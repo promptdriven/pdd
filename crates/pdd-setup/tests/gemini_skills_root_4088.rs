@@ -1,7 +1,7 @@
 use pdd_setup::doctor::{collect_doctor_report, DoctorOptions};
 use pdd_setup::skills::{
-    find_skills, setup_skills, sync_owned_user_skills, SetupSkillsOptions, SyncSkillsOptions,
-    BUNDLED_VERSION,
+    find_skills, setup_skills, sync_owned_user_skills, user_skill_root_paths, user_skill_roots,
+    SetupSkillsOptions, SyncSkillsOptions, BUNDLED_VERSION,
 };
 use pdd_setup::{run_setup, RunSetupOptions};
 use serde_json::Value;
@@ -465,4 +465,147 @@ fn find_skills_discovers_stale_skills_in_either_antigravity_root() {
                 && r.stale.as_deref() == Some("older")),
         "find_skills must flag partially-installed stale ~/.gemini/skills"
     );
+}
+
+#[test]
+fn all_consumers_share_user_skill_roots_single_source_of_truth() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("repo");
+    let state = dir.path().join("state");
+    let custom_claude = dir.path().join("custom-claude");
+    let custom_codex = dir.path().join("custom-codex");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let mut env = base_env(&home);
+    env.insert(
+        "CLAUDE_CONFIG_DIR".to_string(),
+        custom_claude.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "CODEX_HOME".to_string(),
+        custom_codex.to_string_lossy().into_owned(),
+    );
+
+    let all_roots = user_skill_roots(&home, Some(&custom_claude), Some(&custom_codex));
+    let root_paths = user_skill_root_paths(&home, Some(&custom_claude), Some(&custom_codex));
+    assert_eq!(
+        all_roots.len(),
+        6,
+        "expected Codex, Claude, Antigravity (x2), Codex legacy, and CODEX_HOME roots"
+    );
+    assert_eq!(
+        root_paths,
+        all_roots.iter().map(|r| r.path.clone()).collect::<Vec<_>>()
+    );
+
+    // Seed every single canonical user skill root with stale 0.1.66 skills + a retired PDD dir.
+    for entry in &all_roots {
+        write_stale_skill(&entry.path, "pdd", "0.1.66");
+        write_stale_skill(&entry.path, "pdd-autopilot", "0.1.66");
+        write_stale_skill(&entry.path, "pdd-bug", "0.1.39");
+    }
+    // Also add a cross-root retired symlink pointing into ~/.gemini/skills to verify
+    // retired-skill cleanup uses the exact same canonical user roots.
+    symlink(
+        home.join(".gemini/skills/pdd-bug"),
+        custom_claude.join("skills/pdd-merge"),
+    )
+    .unwrap();
+
+    // 1. Doctor must audit and flag every single root.
+    let doc_before = doctor_in(&cwd, &home, &env);
+    assert_eq!(doc_before.checks.skills.status, "warn");
+    for entry in &all_roots {
+        let root_str = entry.path.to_string_lossy().into_owned();
+        let row = doc_before
+            .checks
+            .skills
+            .roots
+            .iter()
+            .find(|r| r.root == root_str)
+            .unwrap_or_else(|| panic!("doctor missed root {root_str}"));
+        assert_eq!(row.status, "stale", "root {root_str} must be stale");
+        assert!(row.retired_skills.contains(&"pdd-bug".to_string()));
+    }
+
+    // 2. find_skills must flag every single root.
+    let discovered =
+        find_skills(None, &cwd, &home, Some(&custom_claude), Some(&custom_codex)).unwrap();
+    for entry in &all_roots {
+        assert!(
+            discovered.iter().any(|r| {
+                r.found.as_deref() == Some(entry.path.as_path())
+                    && r.stale.as_deref() == Some("older")
+                    && r.retired_skills.iter().any(|ret| ret.name == "pdd-bug")
+            }),
+            "find_skills missed stale/retired root {}",
+            entry.path.display()
+        );
+    }
+
+    // 3. sync_owned_user_skills must upgrade every single root and clean retired dirs + symlink.
+    write_file(
+        &state.join("skills-sync.json"),
+        "{\"version\":\"0.1.66\"}\n",
+    );
+    let sync = sync_owned_user_skills(&SyncSkillsOptions {
+        package_root: None,
+        home: &home,
+        claude_config_dir: Some(&custom_claude),
+        codex_home: Some(&custom_codex),
+        state_root: Some(&state),
+        env: &env,
+        force: false,
+    });
+    assert!(sync.errors.is_empty(), "sync errors: {:?}", sync.errors);
+    for entry in &all_roots {
+        assert!(
+            sync.updated.contains(&entry.path),
+            "sync_owned_user_skills missed {}",
+            entry.path.display()
+        );
+        assert_eq!(
+            read_marker_version(&entry.path.join("pdd")),
+            BUNDLED_VERSION
+        );
+        assert!(
+            !entry.path.join("pdd-bug").exists(),
+            "retired pdd-bug should be removed from {}",
+            entry.path.display()
+        );
+    }
+    assert!(
+        fs::symlink_metadata(custom_claude.join("skills/pdd-merge")).is_err(),
+        "cross-root retired symlink into ~/.gemini/skills must be unlinked"
+    );
+
+    // 4. Doctor must now be completely clean across all 6 roots.
+    let doc_after = doctor_in(&cwd, &home, &env);
+    assert_eq!(doc_after.checks.skills.status, "ok");
+
+    // 5. Re-staling every root and running setup_skills must refresh every single root.
+    for entry in &all_roots {
+        write_stale_skill(&entry.path, "pdd", "0.1.66");
+    }
+    let setup_res = setup_skills(&SetupSkillsOptions {
+        package_root: None,
+        cwd: &cwd,
+        home: &home,
+        claude_config_dir: Some(&custom_claude),
+        codex_home: Some(&custom_codex),
+        skills_dir: None,
+        env: &env,
+    })
+    .unwrap();
+    assert!(setup_res.iter().all(|r| r.error.is_none()));
+    for entry in &all_roots {
+        assert_eq!(
+            read_marker_version(&entry.path.join("pdd")),
+            BUNDLED_VERSION,
+            "setup_skills missed {}",
+            entry.path.display()
+        );
+    }
 }

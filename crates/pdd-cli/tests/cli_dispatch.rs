@@ -1555,6 +1555,39 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
             .path()
             .join(".claude/skills/pdd/references/prompting.md")
     );
+
+    // 4. `resolve_help_doc_paths` also discovers `~/.gemini/skills/pdd` via shared user_skill_root_paths.
+    let gemini_home = tempdir().unwrap();
+    let gemini_skill_dir = gemini_home.path().join(".gemini/skills/pdd/references");
+    fs::create_dir_all(&gemini_skill_dir).unwrap();
+    fs::write(
+        gemini_home.path().join(".gemini/skills/pdd/SKILL.md"),
+        "# skill\n",
+    )
+    .unwrap();
+    fs::write(gemini_skill_dir.join("prompting.md"), "# guide\n").unwrap();
+    let mut gemini_env = BTreeMap::new();
+    gemini_env.insert(
+        "HOME".to_string(),
+        gemini_home.path().to_string_lossy().into_owned(),
+    );
+    let gemini_opts = RunCliOptions {
+        cwd: &work_dir,
+        env: &gemini_env,
+        package_root: None,
+        current_bin: Some(&standalone_bin),
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stderr_is_tty: false,
+    };
+    let (sk, gd) = resolve_help_doc_paths(&gemini_opts).expect("gemini installed skill");
+    assert_eq!(sk, gemini_home.path().join(".gemini/skills/pdd/SKILL.md"));
+    assert_eq!(
+        gd,
+        gemini_home
+            .path()
+            .join(".gemini/skills/pdd/references/prompting.md")
+    );
 }
 
 #[test]
