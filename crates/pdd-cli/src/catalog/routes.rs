@@ -24,6 +24,7 @@ const CHOICES_11: &[&str] = &["laptop", "vm", "custom"];
 const CHOICES_12: &[&str] = &["day", "week"];
 const CHOICES_13: &[&str] = &["autopilot", "all"];
 const JIT_PROVIDERS: &[&str] = &["codex", "claude", "pdd-codex", "pdd-claude"];
+const DRAW_THEMES: &[&str] = &["auto", "light", "dark"];
 
 pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
     RouteSpec {
@@ -51,7 +52,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[],
-        forms: &[HelpForm { form: "pdd init", description: "Add or refresh the four-line Prompt Space first block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists) and report detected language and test command; never edits root .gitignore." }],
+        forms: &[HelpForm { form: "pdd init", description: "Add or refresh the four-line Prompt Space first block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists), add *.prompt.svg linguist-generated=true to .gitattributes, and report detected language and test command; never edits root .gitignore." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -95,6 +96,20 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         options: &[OptionSpec::flag("--ai"), OptionSpec::text_with_choices("--provider", CHOICES_3), OptionSpec::hidden_text("--agent"), OptionSpec::hidden_text("--model"), OptionSpec::hidden_flag("--ai-emit-pack"), OptionSpec::hidden_text("--ai-emit-verify"), OptionSpec::hidden_text("--ai-apply"), OptionSpec::flag("--json"), OptionSpec::hidden_flag("--local"), OptionSpec::hidden_flag("--remote"), OptionSpec::hidden_flag("--verbose"), OptionSpec::optional_text("--diff"), OptionSpec::flag("--no-git"), OptionSpec::flag("--graph"), OptionSpec::hidden_flag("--metrics"), OptionSpec::text("--base"), OptionSpec::integer("--timeout", 1, 120), OptionSpec::integer("--maintenance-timeout", 0, 86400), OptionSpec::flag("--fail-fast"), OptionSpec::hidden_integer("--max-calls", 1, 1000)],
         forms: &[HelpForm { form: "pdd lint [TARGET...] [--diff [BASE]] [--base REF] [--no-git] [--json]", description: "Run offline file checks and the runtime client’s local preflight (0 AI, 0 network, read-only). --diff compares changes against BASE (or --base REF; --base implies --diff). Falls back to a .gitignore-aware filesystem walk when .git is absent or --no-git is passed. Exits 0 when no errors are found, 1 on offline errors, 2 on invalid arguments or base ref." }, HelpForm { form: "pdd lint --ai [TARGET...] [--diff [BASE]] [--base REF] [--provider NAME] [--json] [--timeout MIN]", description: "Recommended read-only AI prompt and Story review after offline checks: runs adaptive checklists, verified file:line quotes, and a fresh second-eyes verifier. --diff compares changes against BASE (or --base REF; --base implies --diff). --provider accepts auto (default), codex, claude, gemini, pdd-codex, pdd-claude, or an entry in ~/.config/pdd/agents.json (alias: --agent). Advisory: exits 0 on AI warnings or when no AI provider is available, 1 only on offline errors, 2 on invalid arguments." }, HelpForm { form: "pdd lint --graph [--no-git]", description: "Print the repository's architecture graph (pdd.arch-graph.v1) as JSON: prompts, contracts, drawings, Stories, scenarios, app maps and owned code, and the links between them (0 AI, 0 network, read-only). Takes no targets." }],
         hidden_forms: &[HelpForm { form: "pdd lint --remote [TARGET...] [--json] [--timeout MIN] [--maintenance-timeout SEC] [--fail-fast] [--max-calls N]", description: "Run hosted PDD interpreter cross-prompt lint (0 AI calls) on selected Stories and dependencies; incompatible with --diff." }],
+    },
+    RouteSpec {
+        id: "draw",
+        prefix: &["draw"],
+        local: "draw",
+        quiet: &[],
+        removed: &[],
+        implies: &[],
+        passthrough: false,
+        topics: &[],
+        operands: &[OperandSpec { name: "path", ty: OperandType::Text, optional: true, repeat: true }],
+        options: &[OptionSpec::flag("--check"), OptionSpec::value("--theme", DRAW_THEMES), OptionSpec::text("--out-dir"), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd draw [PATH...] [--check] [--theme auto|light|dark] [--out-dir PATH] [--json]", description: "Render deterministic <stem>.prompt.svg visual cards from each prompt's Inputs, outputs & dependencies table offline (0 AI, 0 network). --check verifies layout validity and on-disk freshness without writing files (exits 1 when a card is missing, stale, or invalid). Prompts without an I/O table are skipped cleanly." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "vector.export",

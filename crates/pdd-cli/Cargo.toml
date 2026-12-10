@@ -13,6 +13,7 @@ dirs.workspace = true
 pdd-accounts = { path = "../pdd-accounts" }
 pdd-autopilot = { path = "../pdd-autopilot" }
 pdd-core = { path = "../pdd-core" }
+pdd-draw = { path = "../pdd-draw" }
 pdd-infra = { path = "../pdd-infra" }
 pdd-lint = { path = "../pdd-lint" }
 pdd-metrics = { path = "../pdd-metrics" }
@@ -26,4 +27,5 @@ serde_json.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+roxmltree.workspace = true
 tempfile.workspace = true

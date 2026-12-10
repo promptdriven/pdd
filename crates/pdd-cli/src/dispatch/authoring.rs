@@ -13,6 +13,7 @@ use pdd_core::discovery::{
 };
 use pdd_core::ownership::{find_owners, run_owner};
 use pdd_core::status::{run_status_with_options, StatusRequest};
+use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
 use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
 use pdd_infra::path::{join_posix, posix_basename, posix_dirname};
 use pdd_infra::redact::cause_text;
@@ -1219,4 +1220,161 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         live_local,
     };
     run_try_ext(opts.cwd, &plan.operands, &ext, opts.env)
+}
+
+pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let check = has_flag(&plan.options, "--check");
+    let json = has_flag(&plan.options, "--json");
+    let theme_str = opt_str(&plan.options, "--theme").unwrap_or("auto");
+    let Some(theme) = Theme::parse(theme_str) else {
+        write_stderr_safe(&format!(
+            "pdd draw: unsupported --theme value {theme_str:?}\n"
+        ));
+        return 2;
+    };
+    let out_dir = opt_str(&plan.options, "--out-dir").map(|p| {
+        let pb = Path::new(p);
+        if pb.is_absolute() {
+            pb.to_path_buf()
+        } else {
+            opts.cwd.join(pb)
+        }
+    });
+
+    let targets: Vec<std::path::PathBuf> = if plan.operands.is_empty() {
+        let local_prompts = opts.cwd.join("prompts");
+        if local_prompts.is_dir() {
+            vec![local_prompts]
+        } else if let Some(root) = git_root(opts.cwd) {
+            let repo_prompts = root.join("prompts");
+            if repo_prompts.is_dir() {
+                vec![repo_prompts]
+            } else {
+                vec![opts.cwd.to_path_buf()]
+            }
+        } else {
+            vec![opts.cwd.to_path_buf()]
+        }
+    } else {
+        plan.operands.iter().map(std::path::PathBuf::from).collect()
+    };
+
+    let report = match draw_paths_in(
+        opts.cwd,
+        &targets,
+        &DrawOptions {
+            check,
+            theme,
+            out_dir,
+        },
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            if json {
+                let payload = serde_json::json!({
+                    "schema_version": "pdd.draw.v1",
+                    "ok": false,
+                    "check": check,
+                    "error": err.message,
+                });
+                let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+            } else {
+                write_stderr_safe(&format!("pdd draw: {}\n", err.message));
+            }
+            return 2;
+        }
+    };
+
+    if json {
+        let payload = serde_json::json!({
+            "schema_version": "pdd.draw.v1",
+            "ok": report.ok,
+            "check": report.check,
+            "written": report.written,
+            "unchanged": report.unchanged,
+            "fresh": report.fresh,
+            "stale": report.stale,
+            "missing": report.missing,
+            "failed": report.failed,
+            "cards": report.cards,
+            "skipped": report.skipped,
+        });
+        let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+        return if report.ok { 0 } else { 1 };
+    }
+
+    if !report.cards.is_empty() {
+        let mut out = format!(
+            "{:<28} {:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {:<22} {:>7} {:>7}  {}\n",
+            "prompt",
+            "rows",
+            "inputs",
+            "outputs",
+            "merged",
+            "on row",
+            "crossings",
+            "below P / C / S / ports",
+            "height",
+            "bytes",
+            "status"
+        );
+        for card in &report.cards {
+            let status_label = match card.status {
+                CardStatus::Written => "WRITTEN",
+                CardStatus::Unchanged => "OK",
+                CardStatus::Fresh => "OK",
+                CardStatus::Stale => "STALE",
+                CardStatus::Missing => "MISSING",
+                CardStatus::Failed => "FAILED",
+            };
+            let rows_col = format!("{} {}", card.entries, card.word);
+            let deps_col = format!(
+                "{} / {} / {} / {}",
+                card.deps[0], card.deps[1], card.deps[2], card.deps[3]
+            );
+            let id_col = if card.id.is_empty() {
+                card.prompt_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                card.id.clone()
+            };
+            out.push_str(&format!(
+                "{id_col:<28} {rows_col:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {deps_col:<22} {:>5}px {:>7}  {status_label}\n",
+                card.inputs,
+                card.outputs,
+                card.merged,
+                card.inline,
+                card.crossings,
+                card.height,
+                card.bytes,
+            ));
+            for pr in card.problems.iter().take(8) {
+                out.push_str(&format!("     - {pr}\n"));
+            }
+        }
+        let _ = write_stdout_epipe_safe(&out);
+    }
+
+    for sk in &report.skipped {
+        let rel = sk.path.strip_prefix(opts.cwd).unwrap_or(&sk.path).display();
+        let _ = write_stdout_epipe_safe(&format!("skipped, no card: {rel} ({})\n", sk.reason));
+    }
+
+    if report.ok {
+        let _ = write_stdout_epipe_safe("all cards OK\n");
+        0
+    } else {
+        if report.stale > 0 || report.missing > 0 {
+            let _ = write_stdout_epipe_safe(&format!(
+                "{} stale, {} missing. Run: pdd draw\n",
+                report.stale, report.missing
+            ));
+        }
+        if report.failed > 0 {
+            let _ = write_stdout_epipe_safe(&format!("{} cards FAILED\n", report.failed));
+        }
+        1
+    }
 }

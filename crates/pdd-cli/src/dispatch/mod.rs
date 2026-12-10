@@ -14,8 +14,8 @@ pub use crate::dispatch::authoring::{
     build_lint_remote_check_options, build_test_check_options, build_try_options,
 };
 use crate::dispatch::authoring::{
-    dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test, dispatch_try,
-    dispatch_vector_export,
+    dispatch_draw, dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test,
+    dispatch_try, dispatch_vector_export,
 };
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
 use crate::dispatch::ecosystem::{
@@ -79,6 +79,7 @@ const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "status",
     "init",
     "lint",
+    "draw",
     "prove",
     "vector-export",
     "mcp",
@@ -456,6 +457,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "status" => dispatch_status(&plan, opts),
         "file-owner" => dispatch_owner(&plan, opts),
         "lint" => dispatch_lint(&plan, opts),
+        "draw" => dispatch_draw(&plan, opts),
         "vector-export" => dispatch_vector_export(&plan, opts),
         "prove" => dispatch_prove(&plan, opts),
         // Only the opt-in --jit flag starts Node; --no-jit is the ordinary Check.
@@ -580,6 +582,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             | "init"
             | "status"
             | "lint"
+            | "draw"
             | "prove"
             | "vector-export"
             | "metrics"

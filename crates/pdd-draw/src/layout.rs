@@ -1,0 +1,1321 @@
+//! V5.2 horizontal layout engine and SVG self-validator matching `render_prompt_svg_v52.py` §5.
+
+use crate::canvas::{crossings, esc, fmt_num, BoxRec, Canvas, Theme, CW, PAD, W, X0, X1};
+use crate::metrics::{caps_w, flow_tokens, stw, tw, wrap, StyledRun, TextStyle};
+use crate::model::{expected_strings, plural, CellKind, Entry, FlowGroup, PillItem, PromptModel};
+use regex::Regex;
+use serde::Serialize;
+use std::sync::OnceLock;
+
+const BAR: f64 = 36.0;
+const BAR_LINE: f64 = 17.0;
+const ROW: f64 = 34.0;
+const LINE: f64 = 16.0;
+const MW_MIN: f64 = 240.0;
+const MW_MAX: f64 = 330.0;
+const LANE: f64 = 56.0;
+const NODE: f64 = 26.0;
+const NLINE: f64 = 15.0;
+const NPAD: f64 = 11.0;
+const NGAP: f64 = 8.0;
+const NSIZE: f64 = 11.5;
+const FLOW: f64 = 30.0;
+const PILL: f64 = 26.0;
+const PITCH: f64 = 32.0;
+const BGAP: f64 = 16.0;
+const REACH: f64 = 52.0;
+const CALL: f64 = 18.0;
+const CALL_GAP: f64 = 4.0;
+const CALL_SIZE: f64 = 10.0;
+const CALL_LINE: f64 = 12.0;
+
+fn name_code_style() -> TextStyle {
+    TextStyle::new(12.0, true, true, "ink")
+}
+fn name_text_style() -> TextStyle {
+    TextStyle::new(12.5, false, true, "ink")
+}
+fn sep_style() -> TextStyle {
+    TextStyle::new(12.0, false, false, "faint")
+}
+fn tag_style() -> TextStyle {
+    TextStyle::new(11.0, true, false, "muted")
+}
+
+fn caps(
+    cv: &mut Canvas,
+    x: f64,
+    y: f64,
+    s: &str,
+    fill: &str,
+    bg: &str,
+    lim: Option<(f64, f64)>,
+) -> f64 {
+    cv.text(
+        x,
+        y,
+        &s.to_uppercase(),
+        10.5,
+        fill,
+        bg,
+        false,
+        true,
+        "start",
+        1.1,
+        lim,
+    )
+}
+
+fn entry_tokens(e: &Entry) -> Vec<(String, TextStyle)> {
+    let st = if e.code {
+        name_code_style()
+    } else {
+        name_text_style()
+    };
+    let mut toks = vec![(e.name.clone(), st)];
+    if !e.tags.is_empty() {
+        toks.push(("·".to_string(), sep_style()));
+        let t_style = tag_style();
+        for (i, t) in e.tags.iter().enumerate() {
+            let suffix = if i + 1 < e.tags.len() { "," } else { "" };
+            toks.push((format!("{t}{suffix}"), t_style.clone()));
+        }
+    }
+    toks
+}
+
+fn pill_runs(it: &PillItem) -> Option<Vec<StyledRun>> {
+    if it.contract.is_empty() {
+        return None;
+    }
+    let fill = format!("{}_text", it.tone);
+    let specs = [
+        (
+            it.name.as_str(),
+            TextStyle::new(11.5, true, true, fill.clone()),
+        ),
+        ("·", TextStyle::new(11.5, true, false, fill.clone())),
+        (
+            it.contract.as_str(),
+            TextStyle::new(11.5, true, false, fill),
+        ),
+    ];
+    let mut runs: Vec<StyledRun> = Vec::with_capacity(3);
+    let mut x = 0.0;
+    for (s, st) in specs {
+        if let Some(prev) = runs.last() {
+            x += stw(&prev.text, &prev.style) + tw(" ", 11.5, true, false, 0.0);
+        }
+        runs.push(StyledRun {
+            x,
+            text: s.to_string(),
+            style: st,
+        });
+    }
+    Some(runs)
+}
+
+fn pill_need(it: &PillItem) -> f64 {
+    let name_w = if let Some(runs) = pill_runs(it) {
+        let last = runs.last().unwrap();
+        last.x + stw(&last.text, &last.style)
+    } else {
+        tw(&it.name, 11.5, true, false, 0.0)
+    };
+    let tag_w = if !it.tag.is_empty() {
+        tw(&it.tag, 10.5, false, false, 0.0) + 14.0
+    } else {
+        0.0
+    };
+    30.0 + name_w + tag_w + 10.0
+}
+
+fn call_w(label: &str) -> f64 {
+    22.0 + tw(label, CALL_SIZE, true, false, 0.0) + 9.0
+}
+
+struct CallItem {
+    x: f64,
+    label: String,
+    text: Vec<String>,
+    w: f64,
+    h: f64,
+}
+
+fn call_lines(labels: &[String], maxw: f64) -> Vec<Vec<CallItem>> {
+    let mut lines: Vec<Vec<CallItem>> = Vec::new();
+    let mut x = 0.0;
+    for label in labels {
+        let mut w = call_w(label);
+        let mut text = vec![label.clone()];
+        if w > maxw {
+            text = wrap(label, (maxw - 31.0).max(12.0), CALL_SIZE, true, false);
+            let max_tw = text
+                .iter()
+                .map(|t| tw(t, CALL_SIZE, true, false, 0.0))
+                .fold(0.0f64, f64::max);
+            w = 22.0 + max_tw + 9.0;
+        }
+        if lines.is_empty() || x + w > maxw {
+            lines.push(Vec::new());
+            x = 0.0;
+        }
+        let h = CALL + CALL_LINE * (text.len().saturating_sub(1) as f64);
+        lines.last_mut().unwrap().push(CallItem {
+            x,
+            label: label.clone(),
+            text,
+            w,
+            h,
+        });
+        x += w + 6.0;
+    }
+    lines
+}
+
+fn calls_height(lines: &[Vec<CallItem>]) -> f64 {
+    lines
+        .iter()
+        .map(|ln| ln.iter().map(|it| it.h).fold(0.0f64, f64::max) + CALL_GAP)
+        .sum()
+}
+
+fn draw_call(cv: &mut Canvas, px: f64, py: f64, item: &CallItem, parent: &BoxRec) {
+    cv.pill(
+        px,
+        py,
+        item.w,
+        item.h,
+        format!("(P) {}", item.label),
+        parent.clone(),
+    );
+    cv.rect(
+        px,
+        py,
+        item.w,
+        item.h,
+        CALL / 2.0,
+        Some("P_fill"),
+        Some("P_line"),
+        None,
+    );
+    cv.circle(px + 10.0, py + CALL / 2.0, 6.0, "P_badge");
+    cv.text(
+        px + 10.0,
+        py + 12.0,
+        "P",
+        8.0,
+        "P_on",
+        "P_badge",
+        false,
+        true,
+        "middle",
+        0.0,
+        Some((px + 3.0, px + 17.0)),
+    );
+    for (k, t) in item.text.iter().enumerate() {
+        cv.text(
+            px + 21.0,
+            py + 12.5 + CALL_LINE * (k as f64),
+            t,
+            CALL_SIZE,
+            "P_text",
+            "P_fill",
+            true,
+            false,
+            "start",
+            0.0,
+            Some((px + 21.0, px + item.w - 4.0)),
+        );
+    }
+}
+
+fn draw_pill(
+    cv: &mut Canvas,
+    px: f64,
+    py: f64,
+    cw: f64,
+    it: &PillItem,
+    letter: &str,
+    parent: Option<&BoxRec>,
+) {
+    let tone = &it.tone;
+    if let Some(p) = parent {
+        cv.pill(
+            px,
+            py,
+            cw,
+            PILL,
+            format!("({letter}) {}", it.name),
+            p.clone(),
+        );
+    }
+    let fill = format!("{tone}_fill");
+    let line = format!("{tone}_line");
+    let badge = format!("{tone}_badge");
+    let on = format!("{tone}_on");
+    let text_c = format!("{tone}_text");
+    cv.rect(px, py, cw, PILL, PILL / 2.0, Some(&fill), Some(&line), None);
+    cv.circle(px + 14.0, py + PILL / 2.0, 8.0, &badge);
+    cv.text(
+        px + 14.0,
+        py + 16.5,
+        letter,
+        9.5,
+        &on,
+        &badge,
+        false,
+        true,
+        "middle",
+        0.0,
+        Some((px + 5.0, px + 23.0)),
+    );
+    let end = if let Some(runs) = pill_runs(it) {
+        let last = runs.last().unwrap();
+        let e = last.x + stw(&last.text, &last.style);
+        cv.rich(
+            px + 28.0,
+            py + 17.0,
+            &runs,
+            &fill,
+            Some((px + 28.0, px + cw - 6.0)),
+        );
+        e
+    } else {
+        cv.text(
+            px + 28.0,
+            py + 17.0,
+            &it.name,
+            11.5,
+            &text_c,
+            &fill,
+            true,
+            false,
+            "start",
+            0.0,
+            Some((px + 28.0, px + cw - 6.0)),
+        )
+    };
+    if !it.tag.is_empty() {
+        cv.text(
+            px + cw - 12.0,
+            py + 17.0,
+            &it.tag,
+            10.5,
+            &text_c,
+            &fill,
+            false,
+            false,
+            "end",
+            0.0,
+            Some((px + 28.0 + end + 4.0, px + cw - 4.0)),
+        );
+    }
+}
+
+fn fit_node(g: &mut FlowGroup, maxw: f64) {
+    if g.kind == CellKind::Contract {
+        let dummy = PillItem {
+            name: g.text.clone(),
+            tag: String::new(),
+            tone: "C".to_string(),
+            contract: String::new(),
+            keys: Vec::new(),
+        };
+        let need = pill_need(&dummy);
+        if need <= maxw {
+            g.lines = vec![g.text.clone()];
+            g.w = need;
+        } else {
+            g.lines = wrap(&g.text, (maxw - 40.0).max(20.0), 11.5, true, false);
+            g.w = g
+                .lines
+                .iter()
+                .map(|t| tw(t, 11.5, true, false, 0.0))
+                .fold(0.0f64, f64::max)
+                + 40.0;
+        }
+        g.h = NODE + NLINE * (g.lines.len().saturating_sub(1) as f64);
+        return;
+    }
+    let mut w = maxw - 2.0 * NPAD;
+    let lines = wrap(&g.text, w, NSIZE, true, false);
+    let max_word = g
+        .text
+        .split_whitespace()
+        .map(|word| tw(word, NSIZE, true, false, 0.0))
+        .fold(0.0f64, f64::max);
+    let floor = w.min(max_word);
+    while w - 6.0 >= floor && wrap(&g.text, w - 6.0, NSIZE, true, false).len() == lines.len() {
+        w -= 6.0;
+    }
+    g.lines = wrap(&g.text, w, NSIZE, true, false);
+    g.w = g
+        .lines
+        .iter()
+        .map(|s| tw(s, NSIZE, true, false, 0.0))
+        .fold(0.0f64, f64::max)
+        + 2.0 * NPAD;
+    g.h = NODE + NLINE * (g.lines.len().saturating_sub(1) as f64);
+}
+
+fn draw_node(cv: &mut Canvas, x: f64, w: f64, g: &FlowGroup, fill: &str, label: &str) {
+    let y = g.y;
+    let h = g.h;
+    let full_label = format!("{label} {}", g.text);
+    cv.block(x, y, w, h, full_label.clone());
+    cv.pill(
+        x,
+        y,
+        w,
+        h,
+        full_label,
+        BoxRec {
+            x: X0,
+            y: 0.0,
+            w: CW,
+            h: 1e9,
+            label: "card".to_string(),
+        },
+    );
+    if g.kind == CellKind::Contract && g.lines.len() == 1 {
+        let pill = PillItem {
+            name: g.text.clone(),
+            tag: String::new(),
+            tone: "C".to_string(),
+            contract: String::new(),
+            keys: Vec::new(),
+        };
+        draw_pill(cv, x, y, w, &pill, "C", None);
+        return;
+    }
+    if g.kind == CellKind::Contract {
+        cv.rect(x, y, w, h, PILL / 2.0, Some("C_fill"), Some("C_line"), None);
+        cv.circle(x + 14.0, y + PILL / 2.0, 8.0, "C_badge");
+        cv.text(
+            x + 14.0,
+            y + 16.5,
+            "C",
+            9.5,
+            "C_on",
+            "C_badge",
+            false,
+            true,
+            "middle",
+            0.0,
+            Some((x + 5.0, x + 23.0)),
+        );
+        for (k, s) in g.lines.iter().enumerate() {
+            cv.text(
+                x + 28.0,
+                y + 17.0 + NLINE * (k as f64),
+                s,
+                11.5,
+                "C_text",
+                "C_fill",
+                true,
+                false,
+                "start",
+                0.0,
+                Some((x + 28.0, x + w - 6.0)),
+            );
+        }
+        return;
+    }
+    cv.rect(x, y, w, h, 6.0, Some(fill), Some("line2"), None);
+    let base = y + h / 2.0 - NLINE * (g.lines.len().saturating_sub(1) as f64) / 2.0 + 4.0;
+    for (k, s) in g.lines.iter().enumerate() {
+        cv.text(
+            x + NPAD,
+            base + NLINE * (k as f64),
+            s,
+            NSIZE,
+            "body",
+            fill,
+            true,
+            false,
+            "start",
+            0.0,
+            Some((x + 4.0, x + w - 4.0)),
+        );
+    }
+}
+
+fn stack(groups: &mut [FlowGroup], top: f64, bottom: f64) -> f64 {
+    if groups.is_empty() {
+        return 0.0;
+    }
+    let mut cur = top;
+    for g in groups.iter_mut() {
+        g.y = (g.want - g.h / 2.0).max(cur);
+        cur = g.y + g.h + NGAP;
+    }
+    let mut limit = bottom;
+    for g in groups.iter_mut().rev() {
+        g.y = g.y.min(limit - g.h);
+        limit = g.y - NGAP;
+    }
+    (top - groups[0].y).max(0.0)
+}
+
+fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64, f64, f64) {
+    let toks: Vec<Vec<(String, TextStyle)>> = m.entries.iter().map(entry_tokens).collect();
+    let mut widest = 0.0f64;
+    for t in &toks {
+        for r in flow_tokens(t, 1e9) {
+            if let Some(last) = r.last() {
+                widest = widest.max(last.x + stw(&last.text, &last.style));
+            }
+        }
+    }
+    for e in &m.entries {
+        for lab in &e.call_labels {
+            widest = widest.max(call_w(lab).min(MW_MAX - 50.0));
+        }
+    }
+    let idw = tw(&m.id, 13.5, true, true, 0.0);
+    let (stats, smono) =
+        if !m.signature.is_empty() && tw(&m.signature, 11.0, true, false, 0.0) <= MW_MAX - 32.0 {
+            (m.signature.clone(), true)
+        } else {
+            (
+                format!(
+                    "{} {}",
+                    m.entries.len(),
+                    plural(&m.entry_word, m.entries.len())
+                ),
+                false,
+            )
+        };
+    let sw = tw(&stats, if smono { 11.0 } else { 11.5 }, smono, false, 0.0);
+    let one_line = 16.0 + idw + 18.0 + sw + 16.0;
+    let base_mw = (widest + 52.0)
+        .max(if narrow { MW_MIN } else { one_line })
+        .max(MW_MIN);
+    let mw = (2.0 * (base_mw / 2.0).ceil()).min(MW_MAX);
+    let id_lines = if one_line <= mw {
+        vec![m.id.clone()]
+    } else {
+        wrap(&m.id, mw - 32.0, 13.5, true, true)
+    };
+    let bar = if one_line <= mw {
+        BAR
+    } else {
+        BAR + BAR_LINE * (id_lines.len() as f64) - 1.0
+    };
+    let mx = (W - mw) / 2.0;
+    let side = mx - LANE - X0;
+    let name_x = mx + 36.0;
+    let name_w = mw - 50.0;
+
+    for g in m.in_groups.iter_mut().chain(m.out_groups.iter_mut()) {
+        fit_node(g, side);
+    }
+    let in_w = m
+        .in_groups
+        .iter()
+        .map(|g| g.w)
+        .fold(caps_w("Inputs"), f64::max);
+    let out_w = m
+        .out_groups
+        .iter()
+        .map(|g| g.w)
+        .fold(caps_w("Outputs"), f64::max);
+    let in_x = mx - LANE - in_w;
+    let out_x = mx + mw + LANE;
+
+    let names: Vec<Vec<Vec<StyledRun>>> = toks.iter().map(|t| flow_tokens(t, name_w)).collect();
+    let pills: Vec<Vec<Vec<CallItem>>> = m
+        .entries
+        .iter()
+        .map(|e| call_lines(&e.call_labels, name_w))
+        .collect();
+    let extra: Vec<f64> = pills.iter().map(|pl| calls_height(pl)).collect();
+    let mut rh: Vec<f64> = names
+        .iter()
+        .zip(extra.iter())
+        .map(|(nl, &ex)| ROW + LINE * (nl.len().saturating_sub(1) as f64) + ex)
+        .collect();
+
+    for g in m.in_groups.iter().chain(m.out_groups.iter()) {
+        let sum_rh: f64 = g.rows.iter().map(|&r| rh[r]).sum();
+        let lack = (g.h + NGAP - sum_rh).max(0.0);
+        if lack > 0.0 && !g.rows.is_empty() {
+            let add = lack / (g.rows.len() as f64);
+            for &r in &g.rows {
+                rh[r] += add;
+            }
+        }
+    }
+
+    let ry = y + bar;
+    let mut tops = vec![0.0; m.entries.len()];
+    let mut mid = vec![0.0; m.entries.len()];
+    let mut bottom = ry;
+    let mut fitted = false;
+    for _ in 0..60 {
+        let mut acc = ry;
+        for i in 0..m.entries.len() {
+            tops[i] = acc;
+            mid[i] = acc + rh[i] / 2.0;
+            acc += rh[i];
+        }
+        bottom = acc;
+        for g in m.in_groups.iter_mut() {
+            g.want = g.rows.iter().map(|&r| mid[r]).sum::<f64>() / (g.rows.len() as f64);
+        }
+        for g in m.out_groups.iter_mut() {
+            g.want = g.rows.iter().map(|&r| mid[r]).sum::<f64>() / (g.rows.len() as f64);
+        }
+        let l1 = stack(&mut m.in_groups, ry + NGAP / 2.0, bottom - NGAP / 2.0);
+        let l2 = stack(&mut m.out_groups, ry + NGAP / 2.0, bottom - NGAP / 2.0);
+        let lack = l1.max(l2);
+        if lack < 0.01 {
+            fitted = true;
+            break;
+        }
+        let add = lack / (rh.len() as f64) + 0.5;
+        for h in &mut rh {
+            *h += add;
+        }
+    }
+    if !fitted {
+        cv.problems
+            .push("the input and output nodes do not fit beside the rows".to_string());
+    }
+    let mh = bottom - y;
+
+    let box_rec = BoxRec {
+        x: mx,
+        y,
+        w: mw,
+        h: mh,
+        label: "MODULE".to_string(),
+    };
+    cv.block(mx, y, mw, mh, "MODULE");
+    cv.rect(
+        mx + 1.0,
+        y + 3.0,
+        mw - 2.0,
+        mh,
+        10.0,
+        Some("bar"),
+        None,
+        Some(0.07),
+    );
+    cv.rect(mx, y, mw, mh, 10.0, Some("surface"), Some("line2"), None);
+    cv.top_round(mx, y, mw, bar, 10.0, "bar");
+    if (bar - BAR).abs() < 1e-9 {
+        cv.text(
+            mx + 16.0,
+            y + 23.0,
+            &m.id,
+            13.5,
+            "bar_ink",
+            "bar",
+            true,
+            true,
+            "start",
+            0.0,
+            Some((mx, mx + mw)),
+        );
+        cv.text(
+            mx + mw - 16.0,
+            y + 23.0,
+            &stats,
+            if smono { 11.0 } else { 11.5 },
+            "bar_muted",
+            "bar",
+            smono,
+            false,
+            "end",
+            0.0,
+            Some((mx + 16.0 + idw + 6.0, mx + mw)),
+        );
+    } else {
+        for (k, t) in id_lines.iter().enumerate() {
+            cv.text(
+                mx + 16.0,
+                y + 22.0 + BAR_LINE * (k as f64),
+                t,
+                13.5,
+                "bar_ink",
+                "bar",
+                true,
+                true,
+                "start",
+                0.0,
+                Some((mx + 8.0, mx + mw - 8.0)),
+            );
+        }
+        cv.text(
+            mx + 16.0,
+            y + 21.0 + BAR_LINE * (id_lines.len() as f64),
+            &stats,
+            if smono { 11.0 } else { 11.5 },
+            "bar_muted",
+            "bar",
+            smono,
+            false,
+            "start",
+            0.0,
+            Some((mx + 8.0, mx + mw - 8.0)),
+        );
+    }
+
+    for (i, nl) in names.iter().enumerate() {
+        if i > 0 {
+            cv.line(mx, tops[i], mx + mw, tops[i], "line");
+        }
+        let base = mid[i] - (LINE * (nl.len().saturating_sub(1) as f64) + extra[i]) / 2.0
+            + if extra[i] > 0.0 { 2.5 } else { 4.5 };
+        let mut py = base + LINE * (nl.len().saturating_sub(1) as f64) + 8.0;
+        for pl in &pills[i] {
+            for item in pl {
+                draw_call(cv, name_x + item.x, py, item, &box_rec);
+            }
+            let row_h = pl.iter().map(|it| it.h).fold(0.0f64, f64::max);
+            py += row_h + CALL_GAP;
+        }
+        cv.text(
+            mx + 14.0,
+            base,
+            &(i + 1).to_string(),
+            11.0,
+            "faint",
+            "surface",
+            false,
+            true,
+            "start",
+            0.0,
+            Some((mx, name_x)),
+        );
+        for (k, runs) in nl.iter().enumerate() {
+            if runs.len() > 1 {
+                cv.rich(
+                    name_x,
+                    base + LINE * (k as f64),
+                    runs,
+                    "surface",
+                    Some((name_x, mx + mw)),
+                );
+            } else if let Some(r0) = runs.first() {
+                cv.text(
+                    name_x,
+                    base + LINE * (k as f64),
+                    &r0.text,
+                    r0.style.size,
+                    &r0.style.fill,
+                    "surface",
+                    r0.style.mono,
+                    r0.style.bold,
+                    "start",
+                    0.0,
+                    Some((name_x, mx + mw)),
+                );
+            }
+        }
+    }
+
+    if !m.in_groups.is_empty() {
+        caps(
+            cv,
+            in_x,
+            y + 23.0,
+            "Inputs",
+            "indigo_t",
+            "canvas",
+            Some((in_x, mx)),
+        );
+    }
+    if !m.out_groups.is_empty() {
+        caps(
+            cv,
+            out_x,
+            y + 23.0,
+            "Outputs",
+            "slate_t",
+            "canvas",
+            Some((out_x, X1)),
+        );
+    }
+    for g in &m.in_groups {
+        draw_node(cv, in_x, in_w, g, "slate_bg", "INPUT");
+        let color = if g.kind == CellKind::Contract {
+            "C_arrow"
+        } else {
+            "slate"
+        };
+        for &r in &g.rows {
+            cv.flow(
+                in_x + in_w,
+                g.y + g.h / 2.0,
+                mx - 1.0,
+                mid[r],
+                color,
+                true,
+                true,
+                format!("input -> {}", m.entries[r].name),
+            );
+        }
+    }
+    for g in &m.out_groups {
+        draw_node(cv, out_x, out_w, g, "surface", "OUTPUT");
+        let color = if g.kind == CellKind::Contract {
+            "C_arrow"
+        } else {
+            "slate"
+        };
+        for &r in &g.rows {
+            cv.flow(
+                mx + mw,
+                mid[r],
+                out_x - 1.0,
+                g.y + g.h / 2.0,
+                color,
+                true,
+                true,
+                format!("{} -> output", m.entries[r].name),
+            );
+        }
+    }
+    (mx, mw, y + mh)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoxMode {
+    Left,
+    Top,
+}
+
+#[derive(Clone)]
+struct PlannedSec {
+    tone: String,
+    label: String,
+    items: Vec<PillItem>,
+    cols: usize,
+    cw: f64,
+    sh: f64,
+}
+
+#[derive(Clone)]
+struct BoxPlan {
+    secs: Vec<PlannedSec>,
+    h: f64,
+    lbl: f64,
+    mode: BoxMode,
+    w: f64,
+    need: f64,
+}
+
+fn grid(items: &[PillItem], width: f64, max_cols: usize) -> (usize, usize, f64) {
+    let need = items.iter().map(pill_need).fold(0.0f64, f64::max);
+    let upper = max_cols.min(items.len()).max(1);
+    for cols in (1..=upper).rev() {
+        let cw = (width - 8.0 * ((cols - 1) as f64)) / (cols as f64);
+        if cols == 1 || need <= cw {
+            let rows = items.len().div_ceil(cols);
+            return (cols, rows, cw);
+        }
+    }
+    (1, items.len(), width)
+}
+
+fn plan_box(
+    sections: &[(String, String, Vec<PillItem>)],
+    width: f64,
+    mode: BoxMode,
+    max_cols: usize,
+) -> BoxPlan {
+    let lbl = if mode == BoxMode::Left {
+        sections
+            .iter()
+            .map(|(_, lab, _)| caps_w(lab))
+            .fold(0.0f64, f64::max)
+            + 18.0
+    } else {
+        0.0
+    };
+    let inner = width - 32.0 - lbl;
+    let mut raw_secs = Vec::with_capacity(sections.len());
+    for (tone, label, items) in sections {
+        let (cols, rows, cw) = grid(items, inner, max_cols);
+        let sh = (if mode == BoxMode::Left { 24.0 } else { 40.0 }) + (rows as f64) * PITCH - 6.0;
+        raw_secs.push((
+            tone.clone(),
+            label.clone(),
+            items.clone(),
+            cols,
+            rows,
+            cw,
+            sh,
+        ));
+    }
+
+    let mut full: Vec<f64> = Vec::new();
+    for (_, _, items, _, rows, cw, _) in &raw_secs {
+        let max_need = items.iter().map(pill_need).fold(0.0f64, f64::max);
+        if (*rows > 1 || (items.len() as f64) * (max_need + 16.0) >= 0.8 * inner)
+            && !full.iter().any(|&v| (v - *cw).abs() < 1e-12)
+        {
+            full.push(*cw);
+        }
+    }
+    full.sort_by(|a, b| a.total_cmp(b));
+
+    let mut out = Vec::with_capacity(raw_secs.len());
+    let mut natural = 0.0f64;
+    for (tone, label, items, cols, rows, mut cw, sh) in raw_secs {
+        let need = items.iter().map(pill_need).fold(0.0f64, f64::max);
+        let in_full = full.iter().any(|&v| (v - cw).abs() < 1e-12);
+        if rows == 1 && !in_full {
+            let fit = full.iter().copied().find(|&c| {
+                need <= c && (cols as f64) * c + 8.0 * ((cols - 1) as f64) <= inner + 0.01
+            });
+            cw = fit.unwrap_or(need + 16.0);
+        }
+        natural =
+            natural.max(32.0 + lbl + (cols as f64) * (need + 4.0) + 8.0 * ((cols - 1) as f64));
+        out.push(PlannedSec {
+            tone,
+            label,
+            items,
+            cols,
+            cw,
+            sh,
+        });
+    }
+    let h = out.iter().map(|s| s.sh).sum();
+    BoxPlan {
+        secs: out,
+        h,
+        lbl,
+        mode,
+        w: width,
+        need: natural,
+    }
+}
+
+fn draw_box(cv: &mut Canvas, x: f64, y: f64, p: &BoxPlan, h: f64, name: &str) {
+    let w = p.w;
+    let add = (h - p.h) / (p.secs.len() as f64);
+    let box_rec = BoxRec {
+        x,
+        y,
+        w,
+        h,
+        label: name.to_string(),
+    };
+    cv.block(x, y, w, h, name);
+    cv.rect(x, y, w, h, 10.0, Some("surface"), Some("line2"), None);
+    let mut sy = y;
+    for (i, sec) in p.secs.iter().enumerate() {
+        if i > 0 {
+            cv.line(x, sy, x + w, sy, "line");
+        }
+        let top = sy + add / 2.0;
+        let fill = format!("{}_text", sec.tone);
+        let (px0, py0) = if p.mode == BoxMode::Left {
+            caps(
+                cv,
+                x + 16.0,
+                top + 29.0,
+                &sec.label,
+                &fill,
+                "surface",
+                Some((x, x + 16.0 + p.lbl)),
+            );
+            (x + 16.0 + p.lbl, top + 12.0)
+        } else {
+            caps(
+                cv,
+                x + 16.0,
+                top + 19.0,
+                &sec.label,
+                &fill,
+                "surface",
+                Some((x, x + w)),
+            );
+            (x + 16.0, top + 28.0)
+        };
+        for (k, it) in sec.items.iter().enumerate() {
+            let px = px0 + ((k % sec.cols) as f64) * (sec.cw + 8.0);
+            let py = py0 + ((k / sec.cols) as f64) * PITCH;
+            draw_pill(cv, px, py, sec.cw, it, &sec.tone, Some(&box_rec));
+        }
+        sy += sec.sh + add;
+    }
+}
+
+fn draw_deps(cv: &mut Canvas, y: f64, m: &PromptModel, mx: f64, mw: f64) -> (f64, bool) {
+    let left: Vec<(String, String, Vec<PillItem>)> = m.groups.clone();
+    let right: Vec<(String, String, Vec<PillItem>)> = m
+        .port_groups
+        .iter()
+        .map(|(lab, items)| ("E".to_string(), lab.clone(), items.clone()))
+        .collect();
+    if left.is_empty() && right.is_empty() {
+        return (y, false);
+    }
+    let top = y + FLOW;
+    let binds = !right.is_empty() && right.iter().all(|(_, lab, _)| lab == "PORT BINDINGS");
+
+    if !left.is_empty() && !right.is_empty() {
+        type SplitScore = (bool, i64, i64, bool, i64, bool, bool, usize);
+        let mut best: Option<(SplitScore, BoxPlan, BoxPlan)> = None;
+        let rmin = X1 - (mx + mw - REACH + BGAP / 2.0);
+        let rmax = X1 - (mx + REACH + BGAP / 2.0);
+        for rmode in [BoxMode::Top, BoxMode::Left] {
+            for pcols in [1usize, 2, 3] {
+                let need = plan_box(&right, rmax, rmode, pcols).need;
+                let rw = need.max(rmin).min(rmax);
+                let pr = plan_box(&right, rw, rmode, pcols);
+                for lmode in [BoxMode::Left, BoxMode::Top] {
+                    let pl = plan_box(&left, CW - BGAP - rw, lmode, 4);
+                    let score = (
+                        pl.need > pl.w + 0.01 || pr.need > pr.w + 0.01,
+                        pl.h.max(pr.h).round_ties_even() as i64,
+                        (pl.h - pr.h).abs().round_ties_even() as i64,
+                        need > rmax,
+                        (rw - need).abs().round_ties_even() as i64,
+                        lmode == BoxMode::Top,
+                        rmode == BoxMode::Left,
+                        pcols,
+                    );
+                    if best.as_ref().is_none_or(|b| score < b.0) {
+                        best = Some((score, pl, pr.clone()));
+                    }
+                }
+            }
+        }
+        let (_, pl, pr) = best.unwrap();
+        let (mut hl, mut hr) = (pl.h, pr.h);
+
+        let mut combined = left.clone();
+        combined.extend(right.clone());
+        let f_left = plan_box(&combined, CW, BoxMode::Left, 4);
+        let f_top = plan_box(&combined, CW, BoxMode::Top, 4);
+        let full = {
+            let k_left = (f_left.need > CW, f_left.h);
+            let k_top = (f_top.need > CW, f_top.h);
+            if (!k_top.0 && k_left.0) || (k_top.0 == k_left.0 && k_top.1 < k_left.1) {
+                f_top
+            } else {
+                f_left
+            }
+        };
+        let tight = pl.need > pl.w + 0.01 || pr.need > pr.w + 0.01;
+        if tight || hl.max(hr) - full.h > 64.0 {
+            draw_box(cv, X0, top, &full, full.h, "DEPENDENCIES");
+            cv.down(
+                W / 2.0,
+                y,
+                top - 1.0,
+                "slate",
+                true,
+                "module -> dependencies",
+            );
+            return (top + full.h, true);
+        }
+        if (hl - hr).abs() <= 64.0 {
+            let h = hl.max(hr);
+            hl = h;
+            hr = h;
+        }
+        let lx = X0;
+        let rx = X1 - pr.w;
+        draw_box(cv, lx, top, &pl, hl, "INTERNAL");
+        draw_box(cv, rx, top, &pr, hr, "PORTS");
+        cv.down(
+            (mx + (mx + mw).min(lx + pl.w)) / 2.0,
+            y,
+            top - 1.0,
+            "slate",
+            true,
+            "module -> internal",
+        );
+        cv.down(
+            (mx.max(rx) + mx + mw) / 2.0,
+            y,
+            top - 1.0,
+            "E_arrow",
+            !binds,
+            "module -> ports",
+        );
+        return (top + hl.max(hr), false);
+    }
+
+    let is_left = !left.is_empty();
+    let secs = if is_left { &left } else { &right };
+    let mut best: Option<((i64, i64, bool), BoxPlan)> = None;
+    for width in [mw.max(400.0), 560.0, 720.0, CW] {
+        for mode in [BoxMode::Left, BoxMode::Top] {
+            let p = plan_box(secs, width, mode, 4);
+            let score = (
+                p.h.round_ties_even() as i64,
+                width.round_ties_even() as i64,
+                mode == BoxMode::Top,
+            );
+            if p.need <= width && best.as_ref().is_none_or(|b| score < b.0) {
+                best = Some((score, p));
+            }
+        }
+    }
+    let p = match best {
+        Some((_, p)) => p,
+        None => plan_box(secs, CW, BoxMode::Top, 4),
+    };
+    draw_box(
+        cv,
+        (W - p.w) / 2.0,
+        top,
+        &p,
+        p.h,
+        if is_left { "INTERNAL" } else { "PORTS" },
+    );
+    cv.down(
+        W / 2.0,
+        y,
+        top - 1.0,
+        if is_left { "slate" } else { "E_arrow" },
+        !binds,
+        "module -> dependencies",
+    );
+    (top + p.h, false)
+}
+
+fn layout(m: &mut PromptModel, theme: Theme) -> (Canvas, i64, bool) {
+    let mut m_narrow = m.clone();
+    let mut m_wide = m.clone();
+    let narrow_bottom = draw_top(&mut Canvas::new(theme), PAD, &mut m_narrow, true).2;
+    let wide_bottom = draw_top(&mut Canvas::new(theme), PAD, &mut m_wide, false).2;
+    let narrow = narrow_bottom < wide_bottom - 12.0;
+
+    let mut cv = Canvas::new(theme);
+    let (mx, mw, bottom) = draw_top(&mut cv, PAD, m, narrow);
+    let (bottom, stacked) = draw_deps(&mut cv, bottom, m, mx, mw);
+    let h = (bottom + PAD).round_ties_even() as i64;
+    (cv, h, stacked)
+}
+
+const ALLOWED_TAGS: &[&str] = &[
+    "svg", "defs", "style", "g", "rect", "line", "path", "circle", "polygon", "text", "tspan",
+    "title", "desc",
+];
+
+fn validate(svg: &str, cv: &Canvas, h: i64, m: &PromptModel) -> Vec<String> {
+    let mut problems = cv.problems.clone();
+    problems.extend(m.notes.iter().cloned());
+
+    match roxmltree::Document::parse(svg) {
+        Ok(doc) => {
+            let root = doc.root_element();
+            for node in doc.descendants().filter(|n| n.is_element()) {
+                let tag = node.tag_name().name();
+                if !ALLOWED_TAGS.contains(&tag) {
+                    problems.push(format!("tag <{tag}> is not GitHub-safe"));
+                }
+                for attr in node.attributes() {
+                    if matches!(attr.name(), "href" | "onload" | "onclick") {
+                        problems.push(format!("attribute {} is not GitHub-safe", attr.name()));
+                    }
+                }
+            }
+            let want_vb = format!("0 0 {} {h}", W as i64);
+            if root.attribute("viewBox") != Some(want_vb.as_str()) {
+                problems.push("viewBox does not match width/height".to_string());
+            }
+        }
+        Err(err) => {
+            problems.push(format!("invalid XML: {err}"));
+        }
+    }
+
+    let hf = h as f64;
+    for &(x, y, w, bh) in &cv.rects {
+        if x < 0.0 || y < 0.0 || x + w > W || y + bh > hf {
+            problems.push(format!("rect outside canvas: ({x}, {y}, {w}, {bh})"));
+        }
+    }
+
+    static FORBIDDEN: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    let forbidden = FORBIDDEN.get_or_init(|| {
+        vec![
+            (
+                Regex::new(r"\+\s*\d+\s+more\b").unwrap(),
+                "a `+N more` string",
+            ),
+            (Regex::new(r"^CALLERS?$").unwrap(), "a CALLERS label"),
+            (Regex::new(r"^CALLED BY$").unwrap(), "a CALLED BY label"),
+            (Regex::new(r"^ERRORS$").unwrap(), "an ERRORS wall"),
+            (Regex::new(r"\d+ internal\b").unwrap(), "an internal count"),
+        ]
+    });
+
+    for t in &cv.texts {
+        let (lo, hi) = t.lim;
+        if t.x < lo - 0.5 || t.x + t.w > hi + 0.5 {
+            problems.push(format!(
+                "text outside its box ({:.1}..{:.1} not in {}..{}): {:?}",
+                t.x,
+                t.x + t.w,
+                fmt_num(lo),
+                fmt_num(hi),
+                t.text
+            ));
+        }
+        if t.y < 0.0 || t.y + t.h > hf {
+            problems.push(format!("text outside canvas: {:?}", t.text));
+        }
+        for (pat, what) in forbidden {
+            if pat.is_match(&t.text) {
+                problems.push(format!("forbidden: {what} in {:?}", t.text));
+            }
+        }
+    }
+
+    fn hit(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+        a.0 < b.0 + b.2 - 0.5
+            && b.0 < a.0 + a.2 - 0.5
+            && a.1 < b.1 + b.3 - 0.5
+            && b.1 < a.1 + a.3 - 0.5
+    }
+
+    for i in 0..cv.texts.len() {
+        for j in (i + 1)..cv.texts.len() {
+            let a = &cv.texts[i];
+            let b = &cv.texts[j];
+            if hit((a.x, a.y, a.w, a.h), (b.x, b.y, b.w, b.h)) {
+                problems.push(format!("text overlap: {:?} / {:?}", a.text, b.text));
+            }
+        }
+    }
+    for i in 0..cv.blocks.len() {
+        for j in (i + 1)..cv.blocks.len() {
+            let a = &cv.blocks[i];
+            let b = &cv.blocks[j];
+            if hit((a.x, a.y, a.w, a.h), (b.x, b.y, b.w, b.h)) {
+                problems.push(format!("box overlap: {:?} / {:?}", a.label, b.label));
+            }
+        }
+    }
+    for (pts, label) in &cv.arrows {
+        for b in &cv.blocks {
+            if pts.iter().any(|&(px, py)| {
+                px > b.x + 2.0 && px < b.x + b.w - 2.0 && py > b.y + 2.0 && py < b.y + b.h - 2.0
+            }) {
+                problems.push(format!("arrow {label:?} goes through box {:?}", b.label));
+            }
+        }
+    }
+    for pill in &cv.pills {
+        let p = &pill.parent;
+        if pill.x < p.x - 0.5
+            || pill.y < p.y - 0.5
+            || pill.x + pill.w > p.x + p.w + 0.5
+            || pill.y + pill.h > p.y + p.h + 0.5
+        {
+            problems.push(format!(
+                "pill {:?} leaves its box {:?}",
+                pill.label, p.label
+            ));
+        }
+    }
+    let k = crossings(&cv.flows);
+    if k > 0 {
+        problems.push(format!("{k} arrow crossings"));
+    }
+    for c in &m.contracts {
+        if c.keys.first().is_some_and(|k| m.drawn_keys.contains(k)) {
+            problems.push(format!("contract {:?} is drawn twice", c.name));
+        }
+    }
+    for it in &m.prompts {
+        if m.inline.contains(&it.name) {
+            problems.push(format!("prompt {:?} is on a row and in PROMPTS", it.name));
+        }
+    }
+
+    static WS_RE: OnceLock<Regex> = OnceLock::new();
+    let ws = WS_RE.get_or_init(|| Regex::new(r"\s+").unwrap());
+    let joined = cv
+        .texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\0");
+    let packed = ws.replace_all(&joined, "").into_owned();
+    let glued = packed.replace('\0', "");
+    for s in expected_strings(m) {
+        let key = ws.replace_all(&s, "");
+        if !packed.contains(key.as_ref()) && !glued.contains(key.as_ref()) {
+            problems.push(format!("hidden or cut: {s:?}"));
+        }
+    }
+    problems
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RenderOutput {
+    pub id: String,
+    pub svg: String,
+    pub height: i64,
+    pub bytes: usize,
+    pub problems: Vec<String>,
+    pub entries: usize,
+    pub word: String,
+    pub inputs: usize,
+    pub outputs: usize,
+    pub merged: usize,
+    pub inline: usize,
+    pub crossings: usize,
+    pub stacked: bool,
+    pub deps: [usize; 4],
+}
+
+pub fn render_model(m: &mut PromptModel, theme: Theme) -> RenderOutput {
+    let (mut cv, h, stacked) = layout(m, theme);
+    let bg_cls = cv.cls(Some("canvas"), Some("line"));
+    let bg = format!(
+        "<rect x=\"0.5\" y=\"0.5\" width=\"{}\" height=\"{}\" rx=\"12\"{bg_cls}/>",
+        (W as i64) - 1,
+        h - 1
+    );
+    let body = cv.finish();
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" role=\"img\"><title>{title}</title>{style}\n{bg}\n{body}\n</svg>\n",
+        w = W as i64,
+        title = esc(&format!("Inputs, outputs and dependencies of {}", m.id)),
+        style = cv.style(),
+    );
+    let problems = validate(&svg, &cv, h, m);
+    let merged = m
+        .in_groups
+        .iter()
+        .chain(m.out_groups.iter())
+        .filter(|g| g.rows.len() > 1)
+        .count();
+    let cross = crossings(&cv.flows);
+    let bytes = svg.len();
+    RenderOutput {
+        id: m.id.clone(),
+        svg,
+        height: h,
+        bytes,
+        problems,
+        entries: m.entries.len(),
+        word: plural(&m.entry_word, m.entries.len()),
+        inputs: m.in_groups.len(),
+        outputs: m.out_groups.len(),
+        merged,
+        inline: m.inline.len(),
+        crossings: cross,
+        stacked,
+        deps: [
+            m.prompts.len(),
+            m.contracts.len(),
+            m.state.len(),
+            m.ports.len(),
+        ],
+    }
+}

@@ -717,6 +717,17 @@ fn is_bullet_file_path(path: &str) -> bool {
         || has_common_file_extension(path)
 }
 
+/// Returns true for generated visual card SVGs (`*.prompt.svg`, `*.arch.svg`) that are
+/// human-facing diagrams only and must never be uploaded to the Prompt Interpreter
+/// (only `*.ui.svg` appearance drawings are uploaded).
+pub fn is_excluded_prompt_svg_target(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let without_frag = trimmed.split(['#', '?']).next().unwrap_or("");
+    let decoded = percent_decode_uri(without_frag).unwrap_or_else(|| without_frag.to_string());
+    let lower = posix_basename(&decoded).to_ascii_lowercase();
+    lower.ends_with(".prompt.svg") || lower.ends_with(".arch.svg")
+}
+
 fn markdown_context_raw_parts(
     prose: &str,
     masked: &str,
@@ -733,6 +744,7 @@ fn markdown_context_raw_parts(
 
     let mut paths = markdown_links(deps_masked, defs, false);
     paths.extend(markdown_links(masked, defs, true));
+    paths.retain(|p| !is_excluded_prompt_svg_target(p));
 
     if deps_raw.contains('`') {
         static BULLET_CODE_RE: OnceLock<Regex> = OnceLock::new();
@@ -748,7 +760,7 @@ fn markdown_context_raw_parts(
                 .is_some_and(|s| s.starts_with(prefix))
             {
                 let p = &cap[1];
-                if is_bullet_file_path(p) {
+                if is_bullet_file_path(p) && !is_excluded_prompt_svg_target(p) {
                     paths.push(p.to_string());
                 }
             }
@@ -885,8 +897,11 @@ pub fn markdown_context_references_with_skips(
     };
     let mut seen = BTreeSet::new();
     for raw in markdown_context_raw(text) {
+        if is_excluded_prompt_svg_target(&raw) {
+            continue;
+        }
         if let Some(resolved) = resolve_context_path(&raw, from_path, visible_set) {
-            if allowed(&resolved) {
+            if !is_excluded_prompt_svg_target(&resolved) && allowed(&resolved) {
                 seen.insert((resolved, fragment(&raw)));
             }
         }
