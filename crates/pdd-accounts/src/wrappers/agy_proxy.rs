@@ -18,6 +18,7 @@ use std::convert::Infallible;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -349,11 +350,13 @@ impl Router {
             return respond(StatusCode::BAD_GATEWAY);
         };
         let status = upstream.status();
+        let already_invalidated = Arc::new(AtomicBool::new(false));
         if matches!(
             status,
             StatusCode::TOO_MANY_REQUESTS | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ) {
             if let Some(invalidate) = self.invalidate_lease.clone() {
+                already_invalidated.store(true, Ordering::SeqCst);
                 // Commit the local invalidation before the child can act on the response.
                 let _ = tokio::task::spawn_blocking(move || invalidate()).await;
             }
@@ -362,14 +365,51 @@ impl Router {
         for name in ["authorization", "set-cookie", "alt-svc", "www-authenticate"] {
             headers.remove(name);
         }
-        let mut response = Response::new(
-            StreamBody::new(upstream.bytes_stream().map(|chunk| chunk.map(Frame::data)))
-                .boxed_unsync(),
-        );
+        let stream_invalidator = self.invalidate_lease.clone();
+        let mut rolling = String::new();
+        let body_stream = upstream.bytes_stream().map(move |chunk| {
+            if let Ok(bytes) = &chunk {
+                if let Some(invalidate) = stream_invalidator.as_ref() {
+                    if !already_invalidated.load(Ordering::Relaxed)
+                        && stream_chunk_reports_low_credit(&mut rolling, bytes)
+                        && !already_invalidated.swap(true, Ordering::SeqCst)
+                    {
+                        let invalidate = Arc::clone(invalidate);
+                        tokio::task::spawn_blocking(move || invalidate());
+                    }
+                }
+            }
+            chunk.map(Frame::data)
+        });
+        let mut response = Response::new(StreamBody::new(body_stream).boxed_unsync());
         *response.status_mut() = status;
         *response.headers_mut() = headers;
         response
     }
+}
+
+const STREAM_LOW_CREDIT_MARKERS: [&str; 4] = [
+    "your ai credits balance is too low to continue",
+    "resource_exhausted",
+    "insufficient_quota",
+    "quota_exhausted",
+];
+
+fn stream_chunk_reports_low_credit(rolling: &mut String, chunk: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(chunk).to_ascii_lowercase();
+    rolling.push_str(&text);
+    let matched = STREAM_LOW_CREDIT_MARKERS
+        .iter()
+        .any(|marker| rolling.contains(marker));
+    const KEEP_TAIL_BYTES: usize = 96;
+    if rolling.len() > KEEP_TAIL_BYTES {
+        let mut cut = rolling.len() - KEEP_TAIL_BYTES;
+        while cut < rolling.len() && !rolling.is_char_boundary(cut) {
+            cut += 1;
+        }
+        rolling.drain(..cut);
+    }
+    matched
 }
 
 fn filtered_headers(source: &HeaderMap) -> HeaderMap {

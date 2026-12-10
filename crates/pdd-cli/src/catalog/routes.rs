@@ -404,8 +404,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
-        options: &[OptionSpec::value("--provider", CHOICES_5)],
-        forms: &[HelpForm { form: "pdd accounts use LABEL [--provider codex|claude]", description: "Pin and materialize LABEL (including cooling accounts) in PDD's isolated Codex home or Claude home. For an agy seat, run pdd agy --account LABEL [AGY_ARGS...] with --account before Antigravity flags such as --conversation." }],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS)],
+        forms: &[HelpForm { form: "pdd accounts use LABEL [--provider codex|claude|agy]", description: "Pin and materialize LABEL (including cooling accounts) in PDD's isolated Codex/Claude home, or set the default agy seat. For one-off agy pinning, run pdd agy --account LABEL [AGY_ARGS...] with --account before Antigravity flags such as --conversation." }],
         hidden_forms: &[],
     },
     RouteSpec {
