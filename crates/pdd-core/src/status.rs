@@ -18,6 +18,7 @@ const PDD_START: &str = "<!-- pdd:start -->";
 const PDD_END: &str = "<!-- pdd:end -->";
 const INSTRUCTION_MAX_BYTES: usize = 256 * 1024;
 const FILES_GROUP_THRESHOLD: usize = 20;
+const DISCOVERY_WARNINGS_DISPLAY_LIMIT: usize = 20;
 const NON_GIT_MESSAGE: &str =
     "pdd status needs a Git repository.\nFix: run it inside your project, or run `git init`.";
 
@@ -40,6 +41,7 @@ pub struct StatusCounts {
     stories: usize,
     tests: usize,
     orphans: usize,
+    discovery_warnings: usize,
     warnings: usize,
     verify_paths: usize,
 }
@@ -90,6 +92,7 @@ pub struct StatusView {
     stories: Vec<String>,
     tests: Vec<String>,
     orphans: Vec<String>,
+    discovery_warnings: Vec<String>,
     verify: StatusVerifySection,
     #[serde(skip_serializing_if = "Option::is_none")]
     changed: Option<Vec<String>>,
@@ -115,6 +118,10 @@ impl StatusView {
 
     pub fn files(&self) -> &[StatusFileRow] {
         &self.files
+    }
+
+    pub fn discovery_warnings(&self) -> &[String] {
+        &self.discovery_warnings
     }
 }
 
@@ -341,6 +348,9 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         None
     };
 
+    let discovery_warnings = discovered.warnings().to_vec();
+    let discovery_warning_count = discovery_warnings.len();
+
     Ok(StatusView {
         schema_version: "pdd.status.v1",
         root: root.to_string_lossy().into_owned(),
@@ -351,13 +361,15 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
             stories: story_paths.len(),
             tests: test_paths.len(),
             orphans: orphan_paths.len(),
-            warnings: discovered.warnings().len(),
+            discovery_warnings: discovery_warning_count,
+            warnings: discovery_warning_count,
             verify_paths: verify_config.paths().len(),
         },
         prompts: prompt_paths,
         stories: story_paths,
         tests: test_paths,
         orphans: orphan_paths,
+        discovery_warnings,
         verify: StatusVerifySection {
             test: verify_config.test_cmd().map(String::from),
             paths: verify_config
@@ -524,6 +536,27 @@ fn format_status_lines(view: &StatusView, check: bool) -> Vec<String> {
             "Touched verify paths: {}",
             view.verify.matched.join(", ")
         ));
+    }
+    if !view.discovery_warnings.is_empty() {
+        lines.push(format!(
+            "Discovery warnings ({}):",
+            view.discovery_warnings.len()
+        ));
+        for warning in view
+            .discovery_warnings
+            .iter()
+            .take(DISCOVERY_WARNINGS_DISPLAY_LIMIT)
+        {
+            lines.push(format!("  {warning}"));
+        }
+        if view.discovery_warnings.len() > DISCOVERY_WARNINGS_DISPLAY_LIMIT {
+            lines.push(format!(
+                "  ... +{} more (run pdd status --json for all {} discovery warnings)",
+                view.discovery_warnings.len() - DISCOVERY_WARNINGS_DISPLAY_LIMIT,
+                view.discovery_warnings.len()
+            ));
+        }
+        lines.push("  (run pdd lint for full prompt/Story warnings)".to_string());
     }
 
     if let Some(ref changed_map) = view.changed_map {
