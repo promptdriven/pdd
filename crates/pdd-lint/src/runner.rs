@@ -145,7 +145,7 @@ pub fn run_local_lint_with_no_git(req: &LocalLintRequest<'_>, no_git: bool) -> i
 pub fn run_local_lint_with_options(req: &LocalLintRequest<'_>, no_git: bool, metrics: bool) -> i32 {
     let mut out = String::new();
     let mut err = String::new();
-    let code = run_lint(req, no_git, true, metrics, &mut out, &mut err);
+    let code = run_lint(req, no_git, metrics, &mut out, &mut err);
     if !err.is_empty() {
         write_stderr_safe(&err);
     }
@@ -155,50 +155,26 @@ pub fn run_local_lint_with_options(req: &LocalLintRequest<'_>, no_git: bool, met
     code
 }
 
-pub fn run_local_lint_with_mode(req: &LocalLintRequest<'_>, _explicit_local: bool) -> i32 {
-    run_local_lint_with_no_git(req, false)
-}
-
 pub fn run_local_lint_buffered(
     req: &LocalLintRequest<'_>,
     stdout_buf: &mut String,
     stderr_buf: &mut String,
 ) -> i32 {
-    run_local_lint_buffered_with_no_git(req, false, false, false, stdout_buf, stderr_buf)
-}
-
-pub fn run_local_lint_buffered_with_mode(
-    req: &LocalLintRequest<'_>,
-    include_upstream: bool,
-    explicit_local: bool,
-    stdout_buf: &mut String,
-    stderr_buf: &mut String,
-) -> i32 {
-    run_local_lint_buffered_with_no_git(
-        req,
-        include_upstream,
-        explicit_local,
-        false,
-        stdout_buf,
-        stderr_buf,
-    )
+    run_lint(req, false, false, stdout_buf, stderr_buf)
 }
 
 pub fn run_local_lint_buffered_with_no_git(
     req: &LocalLintRequest<'_>,
-    _include_upstream: bool,
-    _explicit_local: bool,
     no_git: bool,
     stdout_buf: &mut String,
     stderr_buf: &mut String,
 ) -> i32 {
-    run_lint(req, no_git, false, false, stdout_buf, stderr_buf)
+    run_lint(req, no_git, false, stdout_buf, stderr_buf)
 }
 
 fn run_lint(
     req: &LocalLintRequest<'_>,
     no_git: bool,
-    preflight: bool,
     metrics: bool,
     stdout_buf: &mut String,
     stderr_buf: &mut String,
@@ -565,47 +541,34 @@ fn run_lint(
     if !is_git_repo {
         notes.push("Note: no Git file list; linted the files found on disk.".to_string());
     }
-    if preflight {
-        let single_scenario_target = !is_diff_requested
-            && matches!(req.words, [word] if word.ends_with(".json"))
-            && scope.direct_files().len() == 1;
-        match runtime_findings(
-            &root,
-            &effective_files,
-            &scope,
-            &project,
-            single_scenario_target,
-        ) {
-            Ok((runtime, authored_stories)) => {
-                let superseded: HashSet<_> = findings
-                    .iter()
-                    .filter(|finding| {
-                        finding.code() == "story-unbound-criteria"
-                            && authored_stories.contains(finding.path())
-                    })
-                    .map(|finding| finding.formatted().to_string())
-                    .collect();
-                problems.retain(|problem| !superseded.contains(problem));
-                warnings.retain(|warning| !superseded.contains(warning));
-                findings.retain(|finding| !superseded.contains(finding.formatted()));
-                for finding in runtime {
-                    if finding.severity() == "error" {
-                        problems.push(finding.formatted().to_string());
-                    } else {
-                        warnings.push(finding.formatted().to_string());
-                    }
-                    findings.push(finding);
+    let single_scenario_target = !is_diff_requested
+        && matches!(req.words, [word] if word.ends_with(".json"))
+        && scope.direct_files().len() == 1;
+    match runtime_findings(
+        &root,
+        &effective_files,
+        &scope,
+        &project,
+        single_scenario_target,
+    ) {
+        Ok(runtime) => {
+            for finding in runtime {
+                if finding.severity() == "error" {
+                    problems.push(finding.formatted().to_string());
+                } else {
+                    warnings.push(finding.formatted().to_string());
                 }
+                findings.push(finding);
             }
-            Err(error) => {
-                return write_lint_failure(
-                    req.json,
-                    metrics,
-                    &format!("Local lint failed. Reason: {}", error.message()),
-                    stdout_buf,
-                    stderr_buf,
-                );
-            }
+        }
+        Err(error) => {
+            return write_lint_failure(
+                req.json,
+                metrics,
+                &format!("Local lint failed. Reason: {}", error.message()),
+                stdout_buf,
+                stderr_buf,
+            );
         }
     }
 
@@ -666,7 +629,7 @@ fn runtime_findings(
     scope: &LintScope,
     project: &ProjectLintResult,
     single_scenario_target: bool,
-) -> Result<(Vec<LintFinding>, HashSet<String>), WorkspaceError> {
+) -> Result<Vec<LintFinding>, WorkspaceError> {
     let found = discover_project_with_files(root, Some(files), true)?;
     let offline_errors: HashSet<_> = project
         .findings()
@@ -689,7 +652,6 @@ fn runtime_findings(
             == Some("off");
     let mut causes = BTreeMap::new();
     let mut story_coverage: BTreeMap<&str, StoryCoverage> = BTreeMap::new();
-    let mut authored_stories = HashSet::new();
     for test in found.tests().iter().filter(|test| {
         !is_fixture_dir(test.path())
             && if single_scenario_target {
@@ -704,9 +666,6 @@ fn runtime_findings(
     }) {
         let checked = found.inspect_test_streaming(test);
         if let (Some(story), Some(coverage)) = (test.story_path(), checked.coverage()) {
-            if coverage.authored {
-                authored_stories.insert(story.to_string());
-            }
             if !single_scenario_target || !coverage.authored {
                 story_coverage
                     .entry(story)
@@ -835,5 +794,5 @@ fn runtime_findings(
             ));
         }
     }
-    Ok((findings, authored_stories))
+    Ok(findings)
 }

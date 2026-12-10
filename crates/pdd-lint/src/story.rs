@@ -164,7 +164,7 @@ pub fn lint_story_with_options(
     let (cleaned, criteria_heading_line) = strip_fences_and_comments_preserving_lines(&normalized);
     let mut problems: Vec<StoryProblem> = Vec::new();
 
-    if criteria_hygiene {
+    if criteria_hygiene && has_paired_scenario {
         let criteria = extract_story_criteria(Some(&cleaned));
         if criteria.is_empty() {
             let first_idx = raw_lines.iter().position(|r| !r.trim().is_empty());
@@ -175,50 +175,27 @@ pub fn lint_story_with_options(
                     .copied()
                     .unwrap_or(""),
             );
-            if has_paired_scenario {
-                let message = if criteria_heading_line.is_none() {
-                    "Story paired with a scenario JSON has 0 acceptance criteria. Add \"## Acceptance criteria\" with 1 to 6 concrete, user-observable acceptance items."
-                } else {
-                    "\"## Acceptance criteria\" lists 0 acceptance items. Add 1 to 6 concrete, user-observable numbered or bulleted acceptance items."
-                };
-                problems.push(StoryProblem {
-                    path: path.to_string(),
-                    line: line_no,
-                    code: "story-missing-criteria".to_string(),
-                    severity: "error".to_string(),
-                    message: message.to_string(),
-                    fix: format!(
-                        "Add 1 to 6 numbered acceptance criteria under \"## Acceptance criteria\" in {path}"
-                    ),
-                    excerpt,
-                });
+            let message = if criteria_heading_line.is_none() {
+                "Story paired with a scenario JSON has 0 acceptance criteria. Add \"## Acceptance criteria\" with concrete, user-observable acceptance items."
             } else {
-                let message = if criteria_heading_line.is_none() {
-                    "Story has 0 acceptance criteria and no paired scenario JSON. Add \"## Acceptance criteria\" with concrete user-observable items if this is a testable Story."
-                } else {
-                    "\"## Acceptance criteria\" lists 0 acceptance items."
-                };
-                problems.push(StoryProblem {
-                    path: path.to_string(),
-                    line: line_no,
-                    code: "story-no-criteria".to_string(),
-                    severity: "warn".to_string(),
-                    message: message.to_string(),
-                    fix: format!(
-                        "Add numbered acceptance criteria under \"## Acceptance criteria\" in {path}"
-                    ),
-                    excerpt,
-                });
-            }
+                "\"## Acceptance criteria\" lists 0 acceptance items. Add concrete, user-observable numbered or bulleted acceptance items."
+            };
+            problems.push(StoryProblem {
+                path: path.to_string(),
+                line: line_no,
+                code: "story-missing-criteria".to_string(),
+                severity: "error".to_string(),
+                message: message.to_string(),
+                fix: format!(
+                    "Add numbered acceptance criteria under \"## Acceptance criteria\" in {path}"
+                ),
+                excerpt,
+            });
         }
     }
 
     problems.sort_by_key(|p| p.line);
-    let ok = if has_paired_scenario {
-        problems.is_empty()
-    } else {
-        !problems.iter().any(|p| p.severity == "error")
-    };
+    let ok = !problems.iter().any(|p| p.severity == "error");
     StoryLintResult {
         ok,
         path: path.to_string(),
@@ -230,27 +207,7 @@ pub fn lint_story(text: &str, path: &str, criteria_hygiene: bool) -> StoryLintRe
     lint_story_with_options(text, path, criteria_hygiene, true)
 }
 
-pub fn format_story_lint(result: &StoryLintResult) -> String {
-    if result.ok || result.problems.is_empty() {
-        return String::new();
-    }
-    let mut rows = vec!["Story quality check failed:".to_string()];
-    for p in &result.problems {
-        rows.push(format!(
-            "  {}:{} [{}] {}",
-            p.path, p.line, p.code, p.message
-        ));
-        if !p.excerpt.is_empty() {
-            rows.push(format!("    > {}", p.excerpt));
-        }
-    }
-    rows.push(
-        "Rewrite the Story in user-observable terms: name who uses the behavior, what they do and what they see; keep implementation details in module prompts or tests."
-            .to_string(),
-    );
-    rows.join("\n")
-}
-
+#[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct UnboundCriteriaFinding {
     file_path: String,
@@ -372,6 +329,7 @@ fn check_criterion_ref(val: Option<&Value>) -> Option<String> {
     }
 }
 
+#[doc(hidden)]
 pub fn collect_story_unbound_criteria_findings<F>(
     story_paths: &[String],
     scoped_files: &[String],

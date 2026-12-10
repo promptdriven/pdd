@@ -1,4 +1,5 @@
 pub mod ai_lint;
+#[doc(hidden)]
 pub mod plan_audit;
 pub mod rules;
 pub mod runner;

@@ -1,6 +1,4 @@
-use pdd_lint::runner::{
-    run_local_lint_buffered, run_local_lint_buffered_with_mode, LocalLintRequest,
-};
+use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -83,7 +81,7 @@ fn r03_targeted_story_local_lint_catches_transitive_prompt_hard_error() {
     // 1. Explicit `--local` text mode (matches story-lint-scope-3642.test.mjs:744-746)
     let mut out = String::new();
     let mut err = String::new();
-    let rc = run_local_lint_buffered_with_mode(
+    let rc = run_local_lint_buffered(
         &LocalLintRequest {
             cwd: root,
             words: &words,
@@ -95,8 +93,6 @@ fn r03_targeted_story_local_lint_catches_transitive_prompt_hard_error() {
             include_svg: true,
             include_upstream: false,
         },
-        false,
-        true,
         &mut out,
         &mut err,
     );
@@ -109,7 +105,7 @@ fn r03_targeted_story_local_lint_catches_transitive_prompt_hard_error() {
     // 2. Explicit `--local --json` mode
     let mut j_out = String::new();
     let mut j_err = String::new();
-    let j_rc = run_local_lint_buffered_with_mode(
+    let j_rc = run_local_lint_buffered(
         &LocalLintRequest {
             cwd: root,
             words: &words,
@@ -121,8 +117,6 @@ fn r03_targeted_story_local_lint_catches_transitive_prompt_hard_error() {
             include_svg: true,
             include_upstream: false,
         },
-        false,
-        true,
         &mut j_out,
         &mut j_err,
     );
@@ -226,10 +220,9 @@ fn r09_and_r10_partial_local_lint_schema_and_three_oversized_rules() {
     .unwrap();
     commit_all(root, "oversized fixtures");
 
-    // Explicit `--local --json` must emit the exact 14-key `state: "partial"` envelope
     let mut out = String::new();
     let mut err = String::new();
-    let rc = run_local_lint_buffered_with_mode(
+    let rc = run_local_lint_buffered(
         &LocalLintRequest {
             cwd: root,
             words: &[],
@@ -241,8 +234,6 @@ fn r09_and_r10_partial_local_lint_schema_and_three_oversized_rules() {
             include_svg: true,
             include_upstream: false,
         },
-        false,
-        true,
         &mut out,
         &mut err,
     );
@@ -278,27 +269,19 @@ fn r09_and_r10_partial_local_lint_schema_and_three_oversized_rules() {
         .unwrap()
         .starts_with("Lint OK:"));
 
-    let warnings = doc["warnings"].as_array().unwrap();
-    assert_eq!(warnings.len(), 4);
+    // Prose-policing prompt_health rules (prompt-oversized, prompt-dense-prose) are deleted.
     let findings = doc["findings"].as_array().unwrap();
-    let actual: Vec<_> = findings
-        .iter()
-        .map(|finding| {
-            assert_eq!(finding["severity"], "warn");
-            (
-                finding["path"].as_str().unwrap(),
-                finding["code"].as_str().unwrap(),
+    assert!(
+        !findings.iter().any(|f| matches!(
+            f["code"].as_str(),
+            Some(
+                "prompt-oversized"
+                    | "prompt-dense-prose"
+                    | "prompt-minified-json"
+                    | "prompt-duplicated-block"
             )
-        })
-        .collect();
-    assert_eq!(
-        actual,
-        [
-            ("prompts/elev.prompt.md", "prompt-oversized"),
-            ("prompts/elev.prompt.md", "prompt-dense-prose"),
-            ("prompts/mid.prompt.md", "prompt-oversized"),
-            ("prompts/mid.prompt.md", "prompt-dense-prose"),
-        ]
+        )),
+        "unexpected prompt_health finding: {findings:?}"
     );
 }
 
@@ -398,7 +381,7 @@ fn wave_c_item6_lint_local_json_broken_story_returns_rc4_and_single_bogus_op_war
     let words = vec!["broken-story".to_string()];
     let mut out = String::new();
     let mut err = String::new();
-    let rc = run_local_lint_buffered_with_mode(
+    let rc = run_local_lint_buffered(
         &LocalLintRequest {
             cwd: root,
             words: &words,
@@ -410,8 +393,6 @@ fn wave_c_item6_lint_local_json_broken_story_returns_rc4_and_single_bogus_op_war
             include_svg: true,
             include_upstream: false,
         },
-        false,
-        true,
         &mut out,
         &mut err,
     );

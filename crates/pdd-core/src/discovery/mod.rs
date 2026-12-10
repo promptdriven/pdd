@@ -1,7 +1,6 @@
 mod contract_cap;
 pub mod contract_sections;
 pub mod markdown_refs;
-mod number_warnings;
 pub mod preflight;
 pub mod scenario_cmds;
 
@@ -481,17 +480,6 @@ impl DiscoveredProject {
         );
         let refusals = outcome.refusals;
         warnings.extend(outcome.warnings);
-        if let Some(doc_val) = state.doc.as_ref() {
-            let reviews =
-                number_warnings::load_numeric_reviews(&self.root, &self.visible_set, &mut warnings);
-            let raw_test_text = file_cache.get(test.path()).and_then(|opt| opt.as_deref());
-            warnings.extend(number_warnings::compute_number_warnings(
-                doc_val,
-                test.path(),
-                raw_test_text,
-                &reviews,
-            ));
-        }
 
         if let Some(doc_val) = state.doc.as_ref() {
             let has_source_refusal = refusals.iter().any(|r| r.section() == "source");

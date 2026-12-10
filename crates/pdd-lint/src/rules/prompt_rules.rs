@@ -5,7 +5,6 @@ use pdd_core::discovery::contract_sections::MarkdownSections;
 use pdd_core::prompt_meta::{
     extract_relative_markdown_links, is_markdown_table_separator, is_native_only_prompt,
     scan_markdown_lines_and_fences, split_markdown_table_row, strip_frontmatter_preserving_lines,
-    strip_prompt_metadata_preserving_lines,
 };
 use pdd_infra::redact::format_teaching_detail;
 use regex::Regex;
@@ -253,45 +252,6 @@ pub fn collect_conflict_marker_findings(text: &str, path: &str) -> Vec<RawFindin
             )
         })
         .collect()
-}
-
-pub fn collect_prompt_structure_findings(
-    text: &str,
-    path: &str,
-    _has_owned_code: bool,
-) -> Vec<RawFinding> {
-    static H1_RE: OnceLock<Regex> = OnceLock::new();
-    let h1_re = H1_RE.get_or_init(|| Regex::new(r"^ {0,3}#\s+\S").expect("re"));
-
-    let cleaned = strip_prompt_metadata_preserving_lines(text);
-    let scan = scan_markdown_lines_and_fences(&cleaned);
-
-    let mut has_title = false;
-    for item in scan.prose_lines() {
-        let line = item.text();
-        if line.trim().is_empty() {
-            continue;
-        }
-        if h1_re.is_match(line) {
-            has_title = true;
-            break;
-        }
-    }
-
-    let mut findings = Vec::new();
-    if !has_title {
-        findings.push(RawFinding::new(
-            path,
-            1,
-            0,
-            "prompt-missing-title",
-            "prompt structure",
-            "warn",
-            "Prompt has no top-level \"# <Title>\" heading. Start every prompt with \"# <Title>\" and a plain-English opening sentence.",
-            Some(format!("Add a top-level \"# <Title>\" heading to line 1 of {path}")),
-        ));
-    }
-    findings
 }
 
 pub fn collect_prompt_dependency_findings<F>(

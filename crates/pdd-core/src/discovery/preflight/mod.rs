@@ -41,6 +41,8 @@ pub struct PreflightCache {
     story_criteria: HashMap<String, Vec<String>>,
     sorted_prompts: Option<Vec<String>>,
     stem_to_prompt: Option<HashMap<String, String>>,
+    norm_stem_to_prompt: Option<HashMap<String, String>>,
+    norm_path_to_prompt: Option<HashMap<String, String>>,
 }
 
 impl PreflightCache {
@@ -85,20 +87,60 @@ impl PreflightCache {
             .collect();
         prompts.sort();
         let mut by_stem: HashMap<String, String> = HashMap::with_capacity(prompts.len());
+        let mut by_norm_stem: HashMap<String, String> = HashMap::with_capacity(prompts.len());
+        let mut by_norm_path: HashMap<String, String> = HashMap::with_capacity(prompts.len() * 2);
         for p in &prompts {
             let base = posix_basename(p);
             let stem = base.strip_suffix(".prompt.md").unwrap_or(base).to_string();
+            let norm_stem = normalize_module_key(&stem);
             by_stem.entry(stem).or_insert_with(|| p.clone());
+            by_norm_stem.entry(norm_stem).or_insert_with(|| p.clone());
+            let no_ext = p.strip_suffix(".prompt.md").unwrap_or(p);
+            by_norm_path
+                .entry(normalize_module_key(no_ext))
+                .or_insert_with(|| p.clone());
+            if let Some(after_prompts) = no_ext.strip_prefix("prompts/") {
+                by_norm_path
+                    .entry(normalize_module_key(after_prompts))
+                    .or_insert_with(|| p.clone());
+            }
         }
         self.sorted_prompts = Some(prompts);
         self.stem_to_prompt = Some(by_stem);
+        self.norm_stem_to_prompt = Some(by_norm_stem);
+        self.norm_path_to_prompt = Some(by_norm_path);
     }
 
     fn stem_prompt(&mut self, visible_set: &HashSet<String>, stem: &str) -> Option<String> {
         self.ensure_prompt_index(visible_set);
-        self.stem_to_prompt
+        if let Some(found) = self
+            .stem_to_prompt
             .as_ref()
             .and_then(|map| map.get(stem))
+            .cloned()
+        {
+            return Some(found);
+        }
+        let norm = normalize_module_key(stem);
+        self.norm_stem_to_prompt
+            .as_ref()
+            .and_then(|map| map.get(&norm))
+            .cloned()
+    }
+
+    fn normalized_path_prompt(
+        &mut self,
+        visible_set: &HashSet<String>,
+        module_path: &str,
+    ) -> Option<String> {
+        self.ensure_prompt_index(visible_set);
+        let no_ext = module_path
+            .strip_suffix(".prompt.md")
+            .unwrap_or(module_path);
+        let norm = normalize_module_key(no_ext);
+        self.norm_path_to_prompt
+            .as_ref()
+            .and_then(|map| map.get(&norm))
             .cloned()
     }
 
@@ -368,6 +410,10 @@ pub fn prompt_refusal(prompt: &PromptRead, section: &str) -> Option<PreflightPro
     None
 }
 
+fn normalize_module_key(raw: &str) -> String {
+    raw.replace('-', "_")
+}
+
 fn resolve_plain_markdown_call_target(
     module_name: &str,
     caller_path: &str,
@@ -380,31 +426,56 @@ fn resolve_plain_markdown_call_target(
         return None;
     }
     let caller_dir = posix_dirname(caller_path);
-    let mut candidates = vec![cleaned.clone()];
-    if !cleaned.ends_with(".prompt.md") {
-        candidates.push(format!("{cleaned}.prompt.md"));
+    let mut variants = vec![cleaned.clone()];
+    let dashed = cleaned.replace('_', "-");
+    if dashed != cleaned {
+        variants.push(dashed);
     }
-    if !caller_dir.is_empty() && caller_dir != "." {
-        candidates.push(format!("{caller_dir}/{cleaned}"));
-        if !cleaned.ends_with(".prompt.md") {
-            candidates.push(format!("{caller_dir}/{cleaned}.prompt.md"));
+    let underscored = cleaned.replace('-', "_");
+    if underscored != cleaned && !variants.contains(&underscored) {
+        variants.push(underscored);
+    }
+    for variant in &variants {
+        let mut candidates = vec![variant.clone()];
+        if !variant.ends_with(".prompt.md") {
+            candidates.push(format!("{variant}.prompt.md"));
+        }
+        if !caller_dir.is_empty() && caller_dir != "." {
+            candidates.push(format!("{caller_dir}/{variant}"));
+            if !variant.ends_with(".prompt.md") {
+                candidates.push(format!("{caller_dir}/{variant}.prompt.md"));
+            }
+        }
+        candidates.push(format!("prompts/{variant}"));
+        if !variant.ends_with(".prompt.md") {
+            candidates.push(format!("prompts/{variant}.prompt.md"));
+        }
+        for cand in candidates {
+            if visible_set.contains(&cand) {
+                return Some(cand);
+            }
         }
     }
-    candidates.push(format!("prompts/{cleaned}"));
-    if !cleaned.ends_with(".prompt.md") {
-        candidates.push(format!("prompts/{cleaned}.prompt.md"));
-    }
-    for cand in candidates {
-        if visible_set.contains(&cand) {
-            return Some(cand);
-        }
-    }
+    let cleaned_no_ext = cleaned.strip_suffix(".prompt.md").unwrap_or(&cleaned);
+    let cleaned_norm = normalize_module_key(cleaned_no_ext);
     let linked = cache.targets_for_prompt(caller_path, caller_text, visible_set);
-    for target in linked {
-        let base = posix_basename(&target);
+    for target in &linked {
+        let no_ext = target.strip_suffix(".prompt.md").unwrap_or(target);
+        let no_prompts = no_ext.strip_prefix("prompts/").unwrap_or(no_ext);
+        let base = posix_basename(target);
         let stem = base.strip_suffix(".prompt.md").unwrap_or(base);
-        if stem == cleaned || target == cleaned {
-            return Some(target);
+        if target == &cleaned
+            || stem == cleaned_no_ext
+            || normalize_module_key(no_ext) == cleaned_norm
+            || normalize_module_key(no_prompts) == cleaned_norm
+            || (!cleaned_no_ext.contains('/') && normalize_module_key(stem) == cleaned_norm)
+        {
+            return Some(target.clone());
+        }
+    }
+    if cleaned_no_ext.contains('/') {
+        if let Some(found) = cache.normalized_path_prompt(visible_set, cleaned_no_ext) {
+            return Some(found);
         }
     }
     let cleaned_base = posix_basename(&cleaned);

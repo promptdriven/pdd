@@ -14,9 +14,10 @@ use pdd_lint::rules::prompt_rules::{
 use pdd_lint::rules::{lint_repo_project, ProjectLintRequest};
 use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
 use pdd_lint::story::{is_lintable_story_path, lint_story};
-use pdd_lint::ui::screen_compare::{evaluate_screen_comparison, ScreenPart, ScreenViewport};
-use pdd_lint::ui::screen_design::BoundingBox;
-use pdd_lint::ui::{lint_svg_layouts, SvgLayoutRequest};
+use pdd_lint::ui::screen_compare::{
+    evaluate_screen_comparison, BoundingBox, ScreenPart, ScreenViewport,
+};
+use pdd_lint::ui::{collect_svg_layout_findings, SvgLayoutRequest};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -321,7 +322,7 @@ fn svg_setup(prose: &str, svg: Option<&str>) -> tempfile::TempDir {
 
 fn svg_warnings(root: &Path, files: &[&str]) -> Vec<String> {
     let files: Vec<String> = files.iter().map(|s| s.to_string()).collect();
-    lint_svg_layouts(
+    collect_svg_layout_findings(
         &SvgLayoutRequest {
             root,
             files: &files,
@@ -331,6 +332,9 @@ fn svg_warnings(root: &Path, files: &[&str]) -> Vec<String> {
         None,
         None,
     )
+    .into_iter()
+    .map(|f| f.detail().to_string())
+    .collect()
 }
 
 const GAME: &[&str] = &["game.prompt.md", "game.ui.svg"];
@@ -380,22 +384,26 @@ fn svg_layout_links_viewbox_unsafe_content_comments_and_css() {
     .unwrap();
     assert!(svg_warnings(d.path(), GAME)[0].contains("escapes repository"));
 
-    // Inert DOCTYPE + PNG data URI pass; simple CSS selectors and shortcut reference links pass.
-    // (JS also accepted combinators like `g .card > rect`; Rust warns: recorded as a gap.)
-    let inkscape = "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 420 220\"><image href=\"data:image/png;base64,iVBORw0KGgo=\" width=\"16\" height=\"16\"/><rect width=\"420\" height=\"220\"/></svg>";
-    let d = svg_setup("![drawing](game.ui.svg)", Some(inkscape));
+    // DOCTYPE is refused per hosted allowlist; PNG data URI, CSS combinators, and shortcut ref links pass.
+    let doctype_svg = "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 420 220\"><rect width=\"420\" height=\"220\"/></svg>";
+    let d = svg_setup("![drawing](game.ui.svg)", Some(doctype_svg));
     let w = svg_warnings(d.path(), GAME);
-    assert!(w.is_empty(), "{w:?}");
+    assert!(w.iter().any(|x| x.contains("DOCTYPE")), "{w:?}");
+
+    let png_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 420 220\"><image href=\"data:image/png;base64,iVBORw0KGgo=\" width=\"16\" height=\"16\"/><rect width=\"420\" height=\"220\"/></svg>";
+    let d = svg_setup("![drawing](game.ui.svg)", Some(png_svg));
+    assert!(svg_warnings(d.path(), GAME).is_empty());
+
     let d = svg_setup(
         "![view]\n[view]: game.ui.svg\nVisible",
-        Some("<svg viewBox=\"0 0 200 100\"><style>.hidden { display:none } rect { fill: #fff }</style><text class=\"hidden\">SECRET</text><text>Visible</text></svg>"),
+        Some("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\"><style>g .card > rect { fill: #fff } .hidden { display:none }</style><text class=\"hidden\">SECRET</text><text>Visible</text></svg>"),
     );
     let w = svg_warnings(d.path(), GAME);
     assert!(w.is_empty(), "{w:?}");
 
     // Local fragment paint passes with CSS quotes; external resources warn.
     for resource in ["url(#paint)", "url('#paint')", "url(&quot;#paint&quot;)"] {
-        let src = format!("<svg viewBox=\"0 0 200 100\"><defs><linearGradient id=\"paint\"><stop stop-color=\"red\"/></linearGradient></defs><rect fill=\"{resource}\"/></svg>");
+        let src = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\"><defs><linearGradient id=\"paint\"><stop stop-color=\"red\"/></linearGradient></defs><rect fill=\"{resource}\"/></svg>");
         let d = svg_setup("![drawing](game.ui.svg)", Some(&src));
         assert!(svg_warnings(d.path(), GAME).is_empty(), "{resource}");
         fs::write(
@@ -423,13 +431,15 @@ fn svg_layout_links_viewbox_unsafe_content_comments_and_css() {
 
     // Comments: valid ones ignored, malformed ones warn in drawing.
     let prose = "![drawing](game.ui.svg)\nVisible\n<!-- Missing -->";
-    let d = svg_setup(prose, Some("<svg viewBox=\"0 0 100 50\"><!-- <script>unsafe only as active markup</script> --><text>Visible</text></svg>"));
+    let d = svg_setup(prose, Some("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 50\"><!-- <script>unsafe only as active markup</script> --><text>Visible</text></svg>"));
     let w = svg_warnings(d.path(), GAME);
     assert!(w.is_empty(), "{w:?}");
     for comment in ["<!-- unterminated", "<!-- bad -- content -->"] {
         let d = svg_setup(
             prose,
-            Some(&format!("<svg>{comment}<text>Visible</text></svg>")),
+            Some(&format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\">{comment}<text>Visible</text></svg>"
+            )),
         );
         let w = svg_warnings(d.path(), GAME);
         assert_eq!(w.len(), 1, "{comment}: {w:?}");
@@ -437,7 +447,7 @@ fn svg_layout_links_viewbox_unsafe_content_comments_and_css() {
     }
     let d = svg_setup(
         prose,
-        Some("<svg><!-- harmless --><script>alert(1)</script></svg>"),
+        Some("<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- harmless --><script>alert(1)</script></svg>"),
     );
     assert!(svg_warnings(d.path(), GAME)[0].contains("unsafe"));
 
@@ -1215,21 +1225,26 @@ fn ignored_prompt_remains_available_for_resolution_and_prose_uses_prompt_path() 
     );
     let baseline = lint_json(root, &[], 0);
     let findings = baseline["findings"].as_array().unwrap();
-    for (path, mentioned) in [
-        ("prompts/billing.prompt.md", "tests/test_receipts.py"),
-        (
-            "prompts/totals.test.prompt.md",
-            "prompts/totals.test.prompt.md",
-        ),
-    ] {
-        assert!(
-            findings.iter().any(|f| f["path"] == path
+    // Prose-scraping branch removed: only test-prompt-path, Prompt: headers, and bindings fire.
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["path"] == "prompts/billing.prompt.md"
+                && f["code"] == "misplaced-test-prompt"),
+        "prose-scraping should not fire misplaced-test-prompt: {baseline}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["path"] == "prompts/totals.test.prompt.md"
                 && f["line"] == 1
                 && f["code"] == "misplaced-test-prompt"
-                && f["message"].as_str().unwrap().contains(mentioned)),
-            "{baseline}"
-        );
-    }
+                && f["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("prompts/totals.test.prompt.md")),
+        "{baseline}"
+    );
 
     write(
         root,
@@ -1298,7 +1313,10 @@ fn proof_lint_retains_base_ignores_and_denials_and_accepts_stronger_denials() {
                 r#"{"lint":{"ignore_paths":["legacy/**"],"deny":["misplaced-test-prompt"]}}"#,
             ),
             ("prompts/billing.prompt.md", "# Billing\n"),
-            ("prompts/empty.prompt.md", "Empty\n"),
+            (
+                "prompts/trunc.prompt.md",
+                "# Trunc\n\n| A | B |\n|---|---|\n| 1 | 2\n",
+            ),
             ("legacy/tests/test_old.py", header),
             ("tests/test_billing.py", header),
         ],
@@ -1307,7 +1325,7 @@ fn proof_lint_retains_base_ignores_and_denials_and_accepts_stronger_denials() {
     write(
         root,
         "pdd.json",
-        r#"{"lint":{"ignore_paths":["tests/**"],"deny":["prompt-missing-title"]}}"#,
+        r#"{"lint":{"ignore_paths":["tests/**"],"deny":["truncated-markdown-table"]}}"#,
     );
 
     let trusted = project(root, Some("main"), true);
@@ -1327,8 +1345,8 @@ fn proof_lint_retains_base_ignores_and_denials_and_accepts_stronger_denials() {
         .collect();
     assert_eq!(ownership, [("tests/test_billing.py", "error")]);
     assert!(trusted.findings().iter().any(|f| {
-        f.path() == "prompts/empty.prompt.md"
-            && f.code() == "prompt-missing-title"
+        f.path() == "prompts/trunc.prompt.md"
+            && f.code() == "truncated-markdown-table"
             && f.severity() == "error"
     }));
 }

@@ -376,7 +376,7 @@ fn lint_diff_focus_markers_and_prompt_headers_across_languages() {
 #[test]
 fn lint_counts_nested_drawings_and_fails_unsafe_svg() {
     let s = Sandbox::new();
-    let valid = "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 600\">\n  <image href=\"data:image/png;base64,iVBORw0KGgo=\" width=\"24\" height=\"24\"/>\n  <rect width=\"800\" height=\"600\" fill=\"#fff\"/>\n</svg>\n";
+    let valid = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 600\">\n  <image href=\"data:image/png;base64,iVBORw0KGgo=\" width=\"24\" height=\"24\"/>\n  <rect width=\"800\" height=\"600\" fill=\"#fff\"/>\n</svg>\n";
     s.write(
         "packages/api/prompts/orders.prompt.md",
         "# Orders API\n\nOwn `packages/api/src/orders.ts`.\n",
@@ -417,6 +417,7 @@ fn lint_counts_nested_drawings_and_fails_unsafe_svg() {
     assert_eq!(targets, vec!["packages/api/prompts/orders.prompt.md"]);
 
     for bad in [
+        "<!DOCTYPE svg>\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"/>\n",
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><script>alert(1)</script></svg>\n",
         "<!DOCTYPE svg [<!ENTITY x \"y\">]><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><text>&x;</text></svg>\n",
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><image href=\"data:image/svg+xml;base64,PHN2Zz4=\"/></svg>\n",
@@ -456,13 +457,11 @@ fn lint_unicode_crlf_fenced_conflicts_eof_table_and_utf16() {
     assert_eq!(r.code, 0, "{r:?}");
     let doc = r.json();
     assert_eq!(doc["problems"], json!([]));
-    assert!(doc["findings"]
+    assert!(!doc["findings"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|f| f["path"] == "user_stories/NOTES.md"
-            && f["code"] == "story-no-criteria"
-            && f["severity"] == "warn"));
+        .any(|f| f["path"] == "user_stories/NOTES.md"));
 
     s.write(
         "prompts/café.prompt.md",
@@ -603,7 +602,7 @@ fn lint_config_disables_promotes_and_refuses_invalid_rules() {
     let s = Sandbox::new();
     s.write(
         "prompts/calc.prompt.md",
-        "Own `src/calc.mjs`. Compute tax in cents.\n\n## Dependencies\n- [Other](other.prompt.md)\n",
+        "# Calc\n\nOwn `src/calc.mjs`. Compute tax in cents.\n\n## Dependencies\n- [Other](other.prompt.md)\n\n| A | B |\n|---|---|\n| 1 | 2\n",
     );
     s.write(
         "prompts/other.prompt.md",
@@ -620,15 +619,15 @@ fn lint_config_disables_promotes_and_refuses_invalid_rules() {
     assert_eq!(r.code, 0, "{r:?}");
     let warnings = strs(&r.json()["warnings"]);
     assert!(warnings.iter().any(|w| w.starts_with("Warning:")
-        && w.contains("prompts/calc.prompt.md:1")
-        && w.contains("[prompt-missing-title]")));
+        && w.contains("prompts/calc.prompt.md:")
+        && w.contains("[truncated-markdown-table]")));
     assert!(warnings
         .iter()
         .any(|w| w.contains("[prompt-dependency-cycle]")));
 
     s.write_json(
         "pdd.json",
-        &json!({"lint": {"disable": ["prompt-dependency-cycle"], "rules": {"prompt-missing-title": "error"}}}),
+        &json!({"lint": {"disable": ["prompt-dependency-cycle"], "rules": {"truncated-markdown-table": "error"}}}),
     );
     let r = s.run(&["lint", "--local", "--json"]);
     assert_eq!(r.code, 1, "{r:?}");
@@ -639,15 +638,15 @@ fn lint_config_disables_promotes_and_refuses_invalid_rules() {
     );
     assert!(strs(&doc["problems"])
         .iter()
-        .any(|p| p.starts_with("Error:") && p.contains("[prompt-missing-title]")));
+        .any(|p| p.starts_with("Error:") && p.contains("[truncated-markdown-table]")));
     assert!(!strs(&doc["warnings"])
         .iter()
         .any(|w| w.contains("[prompt-dependency-cycle]")));
     let r = s.run(&["lint", "--local"]);
     assert_eq!(r.code, 1, "{r:?}");
-    assert!(r.stderr.contains("[prompt-missing-title]") && r.stderr.contains("Error:"));
+    assert!(r.stderr.contains("[truncated-markdown-table]") && r.stderr.contains("Error:"));
 
-    let bad = json!({"lint": {"rules": {"prompt-missing-title": "bogus"}}});
+    let bad = json!({"lint": {"rules": {"truncated-markdown-table": "bogus"}}});
     s.write_json("pdd.json", &bad);
     let r = s.run(&["lint"]);
     assert_eq!(r.code, 1, "{bad}: {r:?}");
@@ -687,8 +686,8 @@ fn lint_local_advisory_warnings_story_scope_and_removed_flags() {
         ),
     );
     s.write(
-        "prompts/missing-title.prompt.md",
-        "Own `src/missing-title.mjs` without a top heading.\n",
+        "prompts/trunc-table.prompt.md",
+        "# Trunc\n\n| A | B |\n|---|---|\n| 1 | 2\n",
     );
     s.write("user_stories/bad.md", "# Bad story\n\nAs a shopper, I want a fence.\n\n## Acceptance criteria\n\n1. Check 1 returns 1.\n\n```json\n{\"cut\": true\n");
     s.write_json(
@@ -707,7 +706,7 @@ fn lint_local_advisory_warnings_story_scope_and_removed_flags() {
     assert_eq!(r.code, 0, "{r:?}");
     assert!(!strs(&r.json()["warnings"])
         .iter()
-        .any(|w| w.contains("missing-title") || w.contains("bad.md")));
+        .any(|w| w.contains("trunc-table") || w.contains("bad.md")));
 
     let r = s.run(&["lint", "--local", "user_stories/bad.md"]);
     assert_eq!(r.code, 1, "{r:?}");
@@ -720,8 +719,8 @@ fn lint_local_advisory_warnings_story_scope_and_removed_flags() {
     assert!(strs(&doc["warnings"])
         .iter()
         .any(|w| w.starts_with("Warning:")
-            && w.contains("prompts/missing-title.prompt.md:1")
-            && w.contains("[prompt-missing-title]")));
+            && w.contains("prompts/trunc-table.prompt.md:")
+            && w.contains("[truncated-markdown-table]")));
 
     for removed in [
         &["lint", "--codex"][..],
@@ -864,9 +863,9 @@ fn lint_structural_headers_dependency_links_cycles_and_story_criteria() {
     assert!(!findings
         .iter()
         .any(|f| f["path"] == "prompts/delivery.prompt.md"));
-    assert!(strs(&doc["warnings"])
+    assert!(!strs(&doc["warnings"])
         .iter()
-        .any(|w| w.contains("user_stories/NOTES.md") && w.contains("[story-no-criteria]")));
+        .any(|w| w.contains("user_stories/NOTES.md")));
     assert!(!strs(&doc["problems"])
         .iter()
         .any(|e| e.contains("user_stories/NOTES.md")));
@@ -959,9 +958,8 @@ fn story_lint_domain_story_clean_and_criteria_warn_vs_error() {
     let r = s.run(&["lint", "--local"]);
     assert_eq!(r.code, 0, "{r:?}");
     assert!(
-        r.stdout.contains("user_stories/no-criteria.md")
-            && r.stdout.contains("[story-no-criteria]"),
-        "{r:?}"
+        !r.stdout.contains("[story-no-criteria]"),
+        "unpaired narrative Story should not warn: {r:?}"
     );
 
     s.write_json(
@@ -1085,9 +1083,7 @@ fn lint_target_and_diff_scope_isolate_untouched_files_and_catch_delete_rename_ca
     assert_eq!(r.code, 0, "dot from subdir: {r:?}");
     let r = s.run(&["lint", "--local"]);
     assert_eq!(r.code, 1, "{r:?}");
-    assert!(
-        r.stdout.contains("user_stories/broken.md") && r.stdout.contains("[story-no-criteria]")
-    );
+    assert!(!r.stdout.contains("[story-no-criteria]"));
     assert!(r.stderr.contains("src/old.mjs") && r.stderr.contains("[broken-prompt-header]"));
     assert!(r.stderr.contains("app-map.json") && r.stderr.contains("[invalid-json]"));
 
@@ -1159,13 +1155,13 @@ fn lint_target_and_diff_scope_isolate_untouched_files_and_catch_delete_rename_ca
     s.git(&["reset", "--hard", "-q", "HEAD~1"]);
     s.write(
         "user_stories/untracked-bad.md",
-        "# New broken story\n\nAs a shopper, I forgot acceptance criteria.\n",
+        "# New broken story\n\n```json\n{\"cut\": true\n",
     );
     let r = s.run(&["lint", "--diff", "HEAD"]);
-    assert_eq!(r.code, 0, "{r:?}");
+    assert_eq!(r.code, 1, "{r:?}");
     assert!(
-        r.stdout.contains("user_stories/untracked-bad.md")
-            && r.stdout.contains("[story-no-criteria]"),
+        r.stderr.contains("user_stories/untracked-bad.md")
+            && r.stderr.contains("[truncated-markdown-fence]"),
         "{r:?}"
     );
     assert!(!r.all().contains("user_stories/broken.md"), "{r:?}");
@@ -1276,10 +1272,7 @@ fn lint_targets_scenario_repo_cwd_relative_slugs_and_unmatched_words() {
     let sub = s.repo.join("sub");
     let r = s.run_in(&sub, &["lint", "--local", "../user_stories/broken.md"], &[]);
     assert_eq!(r.code, 0, "{r:?}");
-    assert!(
-        r.stdout.contains("user_stories/broken.md") && r.stdout.contains("[story-no-criteria]"),
-        "{r:?}"
-    );
+    assert!(!r.stdout.contains("[story-no-criteria]"), "{r:?}");
     let r = s.run_in(
         &sub,
         &["lint", "--local", "../prompts/broken.prompt.md"],
@@ -1458,11 +1451,11 @@ fn scenario_oversized_warns_via_runtime_preflight_and_ignores_retired_lint_scena
         12,
         json!({"balance": 100}),
         None,
-        Some(json!({"lint": {"rules": {"prompt-missing-title": "error"}}})),
+        Some(json!({"lint": {"rules": {"truncated-markdown-table": "error"}}})),
     );
     fx.write_json(
         "pdd.json",
-        &json!({"lint": {"rules": {"prompt-missing-title": "warn"}}}),
+        &json!({"lint": {"rules": {"truncated-markdown-table": "warn"}}}),
     );
     let r = fx.run(&["lint", "--diff", "main"]);
     assert_eq!(r.code, 0, "{r:?}");

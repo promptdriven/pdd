@@ -1108,8 +1108,8 @@ fn scen_test_selection_offline_names_missing_tests_and_unknown_stories() {
 }
 
 #[test]
-fn scen_story_lint_and_unbound_criteria_findings_match_for_lf_crlf_and_cr_stories() {
-    use pdd_lint::story::{collect_story_unbound_criteria_findings, lint_story};
+fn scen_story_lint_matches_for_lf_crlf_and_cr_stories() {
+    use pdd_lint::story::lint_story;
     let lf = SCEN_FLOW_STORY;
     let lint = |text: &str| {
         serde_json::to_value(lint_story(text, "user_stories/greet.md", false)).unwrap()
@@ -1117,42 +1117,6 @@ fn scen_story_lint_and_unbound_criteria_findings_match_for_lf_crlf_and_cr_storie
     for variant in [lf.replace('\n', "\r\n"), lf.replace('\n', "\r")] {
         assert_eq!(lint(&variant), lint(lf), "{variant:?}");
     }
-    let partial = json!({
-        "schema_version": "prompt-runtime.program-scenario.v1",
-        "story_path": "user_stories/greet.md",
-        "criteria": [
-            {"id": "AC1", "text": "Prints hello on stdout with trailing newline."},
-            {"id": "AC2", "text": "Exits with code 0."}
-        ],
-        "initial_world": {},
-        "steps": [{"step_id": "s1", "entry_path": "prompts/greet.prompt.md", "operation": "cli", "input": {},
-                   "checks": [{"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "equals", "value": "hello\n"}]}]
-    })
-    .to_string();
-    let findings = |story: String| {
-        let found = collect_story_unbound_criteria_findings(
-            &["user_stories/greet.md".to_string()],
-            &[
-                "user_stories/greet.md".to_string(),
-                "tests/greet.json".to_string(),
-            ],
-            |p| {
-                Some(if p == "user_stories/greet.md" {
-                    story.clone()
-                } else {
-                    partial.clone()
-                })
-            },
-            false,
-        );
-        format!("{found:?}")
-    };
-    let lf_findings = findings(lf.to_string());
-    assert!(
-        lf_findings.contains("story-unbound-criteria"),
-        "{lf_findings}"
-    );
-    assert_eq!(findings(lf.replace('\n', "\r\n")), lf_findings);
 }
 
 #[test]

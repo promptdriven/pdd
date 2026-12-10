@@ -1,23 +1,22 @@
 pub mod boundary_rules;
 pub mod config;
 pub mod diff_spotlight;
-mod prompt_health;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
 pub mod scope;
 
 use crate::plan_audit::audit_product_plan;
 use crate::rules::boundary_rules::{
-    collect_product_boundary_findings, collect_world_key_findings, is_boundary_graph_input,
+    collect_plan_missing_prompt_findings, collect_product_boundary_findings,
+    collect_world_key_findings, is_boundary_graph_input,
 };
 use crate::rules::config::{
     load_base_trusted_lint_overrides, load_project_lint_config,
     load_project_lint_config_from_value, LintPolicy,
 };
-use crate::rules::prompt_health::PromptHealth;
 use crate::rules::prompt_rules::{
     collect_conflict_marker_findings, collect_markdown_integrity_findings,
-    collect_prompt_dependency_findings_with_root, collect_prompt_structure_findings,
+    collect_prompt_dependency_findings_with_root,
 };
 use crate::rules::scenario_compile_lint::collect_scenario_compile_findings;
 use crate::rules::scope::{
@@ -617,9 +616,6 @@ pub fn lint_repo_project_with_svg(
     let base_trusted = (req.config.is_none() && req.enforce_base_trust)
         .then(|| load_base_trusted_lint_overrides(&real_root, req.trust_base_ref));
     let lint_policy = lint_config.effective_policy(base_trusted.as_ref());
-    let prompt_health_limits = base_trusted
-        .as_ref()
-        .map_or_else(|| lint_config.prompt_health(), |base| base.prompt_health());
 
     let has_custom_files = req.files.is_some() && req.scope.is_none();
     let has_explicit_scope = req.scope.as_ref().is_some_and(|s| !s.is_full_repo());
@@ -1056,7 +1052,6 @@ pub fn lint_repo_project_with_svg(
                     format!("Delete {prompt} and keep test assertions in native test files"),
                 ));
             }
-            let mut prose_targets = Vec::new();
             for claim in v.claims() {
                 let test = claim.test_path();
                 if let Some((path, line)) = claim.declaration() {
@@ -1079,20 +1074,7 @@ pub fn lint_repo_project_with_svg(
                         format!("{test} is claimed by {prompt}. Prompts own production modules, not test files."),
                         fix,
                     ));
-                } else if prompt_selected {
-                    prose_targets.push(test);
                 }
-            }
-            if !prose_targets.is_empty() {
-                let tests = prose_targets.join(", ");
-                raw_findings.push(finding(
-                    prompt,
-                    1,
-                    format!(
-                        "{prompt} claims {tests}. Prompts own production modules, not test files."
-                    ),
-                    format!("Remove test-file ownership ({tests}) from {prompt}"),
-                ));
             }
         }
     }
@@ -1105,18 +1087,6 @@ pub fn lint_repo_project_with_svg(
         ));
     }
 
-    let mut prompt_health = PromptHealth::new(
-        &target_prompts,
-        &all_prompts,
-        prompt_health_limits,
-        |rule| {
-            !lint_policy.disabled.contains(rule)
-                && lint_policy
-                    .severities
-                    .get(rule)
-                    .is_none_or(|sev| sev != "off")
-        },
-    );
     let mut prompt_metrics = Vec::new();
     for prompt_path in &target_prompts {
         match read_safe_utf8_detailed(&real_root, prompt_path) {
@@ -1145,23 +1115,11 @@ pub fn lint_repo_project_with_svg(
                     bytes: content.len(),
                     lines,
                 });
-                prompt_health.check_prompt(prompt_path, &content, lines, &mut raw_findings);
                 raw_findings.extend(collect_conflict_marker_findings(&content, prompt_path));
                 raw_findings.extend(collect_markdown_integrity_findings(&content, prompt_path));
-                raw_findings.extend(collect_prompt_structure_findings(
-                    &content,
-                    prompt_path,
-                    false,
-                ));
             }
         }
     }
-    raw_findings.extend(prompt_health.duplicate_findings(|path| {
-        match read_safe_utf8_detailed(&real_root, path) {
-            DetailedUtf8::Ok(content) => Some(content),
-            _ => None,
-        }
-    }));
 
     let stories_with_scenarios =
         build_paired_story_set(&scoped_files, |p| caches.get_full(&real_root, p));
@@ -1226,12 +1184,12 @@ pub fn lint_repo_project_with_svg(
             }
         }
     }
-    if !target_stories.is_empty() {
+    if req.require_full_story_criteria && !target_stories.is_empty() {
         let unbound = collect_story_unbound_criteria_findings(
             &target_stories,
             &scoped_files,
             |p| caches.get_full(&real_root, p),
-            !req.require_full_story_criteria,
+            false,
         );
         for item in unbound {
             raw_findings.push(RawFinding::new(
@@ -1445,23 +1403,37 @@ pub fn lint_repo_project_with_svg(
                         raw_findings.push(item.raw);
                     }
                 }
-                for item in audit_product_plan(&map_text, &plan_text, &prompt_files).findings() {
-                    if !filter_product_by_prompt
-                        || item
-                            .related_prompts()
-                            .iter()
-                            .any(|p| product_prompt_match_set.contains(p))
+                if req.require_full_story_criteria {
+                    for item in audit_product_plan(&map_text, &plan_text, &prompt_files).findings()
                     {
-                        raw_findings.push(RawFinding::new(
-                            item.file_path(),
-                            item.line(),
-                            item.order(),
-                            item.code(),
-                            item.category(),
-                            "warn",
-                            item.detail(),
-                            None,
-                        ));
+                        if !filter_product_by_prompt
+                            || item
+                                .related_prompts()
+                                .iter()
+                                .any(|p| product_prompt_match_set.contains(p))
+                        {
+                            raw_findings.push(RawFinding::new(
+                                item.file_path(),
+                                item.line(),
+                                item.order(),
+                                item.code(),
+                                item.category(),
+                                "warn",
+                                item.detail(),
+                                None,
+                            ));
+                        }
+                    }
+                } else {
+                    for item in collect_plan_missing_prompt_findings(&plan_text, &scoped_set) {
+                        if !filter_product_by_prompt
+                            || item
+                                .related_prompts
+                                .iter()
+                                .any(|p| product_prompt_match_set.contains(p))
+                        {
+                            raw_findings.push(item.raw);
+                        }
                     }
                 }
             }

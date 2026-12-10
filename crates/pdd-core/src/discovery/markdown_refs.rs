@@ -519,7 +519,8 @@ fn slice_h2_section<'a>(
     let rest_raw = &prose[m.end()..];
     let rest_masked = &masked[m.end()..];
     static NEXT_HEADING_RE: OnceLock<Regex> = OnceLock::new();
-    let next_re = NEXT_HEADING_RE.get_or_init(|| Regex::new(r"(?m)^#{1,2}[ \t]+").expect("re"));
+    let next_re = NEXT_HEADING_RE
+        .get_or_init(|| Regex::new(r"(?im)^#{1,2}[ \t]+|^ {0,3}</details\s*>").expect("re"));
     if let Some(end_m) = next_re.find(rest_masked) {
         Some((&rest_raw[..end_m.start()], &rest_masked[..end_m.start()]))
     } else {
@@ -717,6 +718,16 @@ fn is_bullet_file_path(path: &str) -> bool {
         || has_common_file_extension(path)
 }
 
+fn is_excluded_visual_card_path(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .split(['#', '?'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    trimmed.ends_with(".prompt.svg") || trimmed.ends_with(".arch.svg")
+}
+
 fn markdown_context_raw_parts(
     prose: &str,
     masked: &str,
@@ -731,8 +742,15 @@ fn markdown_context_raw_parts(
         None => ("", ""),
     };
 
-    let mut paths = markdown_links(deps_masked, defs, false);
-    paths.extend(markdown_links(masked, defs, true));
+    let mut paths: Vec<String> = markdown_links(deps_masked, defs, false)
+        .into_iter()
+        .filter(|p| !is_excluded_visual_card_path(p))
+        .collect();
+    paths.extend(
+        markdown_links(masked, defs, true)
+            .into_iter()
+            .filter(|p| !is_excluded_visual_card_path(p)),
+    );
 
     if deps_raw.contains('`') {
         static BULLET_CODE_RE: OnceLock<Regex> = OnceLock::new();

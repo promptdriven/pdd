@@ -9,7 +9,6 @@ use pdd_lint::rules::diff_spotlight::{
 };
 use pdd_lint::rules::prompt_rules::{
     collect_markdown_integrity_findings, collect_prompt_dependency_findings_with_root,
-    collect_prompt_structure_findings,
 };
 use pdd_lint::rules::{lint_repo_project, ProjectLintRequest};
 use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
@@ -107,13 +106,7 @@ fn pr3752_tier0_structural_lint_deletes_legacy_heuristics_and_catches_real_defec
     assert_eq!(tbl_findings.len(), 1);
     assert_eq!(tbl_findings[0].code(), "truncated-markdown-table");
 
-    // 3. Structural prompt check emits title + dependencies only (never prompt-missing-diagram)
-    let multi_branch = "# Branchy\n\nIf a then b.\nWhen c then d.\nUnless e then f.\nOtherwise g.\nIf h then i.\nTransitions from A to B.\nTransitions from B to C.\nTransitions from C to D.\n\n## Dependencies\n\nNone.\n";
-    let struct_findings =
-        collect_prompt_structure_findings(multi_branch, "prompts/b.prompt.md", false);
-    assert!(struct_findings.is_empty());
-
-    // 4. Relative link check catches broken-relative-link outside ## Dependencies & inverted-native-only-dependency
+    // 3. Relative link check catches broken-relative-link outside ## Dependencies & inverted-native-only-dependency
     let inverted = "# Checkable\n\nSee [Missing](nope.md).\n\n## Dependencies\n\n- [Adapter](adapter.prompt.md)\n";
     fs::write(root.join("prompts/checkable.prompt.md"), inverted).unwrap();
     let visible = vec![

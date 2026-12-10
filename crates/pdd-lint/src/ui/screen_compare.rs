@@ -3,9 +3,6 @@
 //! implementing the complete `0.1.54` Screen Door Readiness Protocol
 //! (`src/core/ui/screen-compare.mjs` & `src/core/ui/screen-snapshot.mjs`).
 
-use crate::ui::screen_design::{
-    evaluate_screen_look, BoundingBox, ComparisonRow, ScreenLookSnapshot,
-};
 use crate::ui::screen_snapshot_js::{
     build_capture_page_expr, build_prepare_reference_expr, build_reference_snapshot_expr,
 };
@@ -25,6 +22,308 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use url::Url;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BoundingBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookBox {
+    pub id: String,
+    #[serde(rename = "box")]
+    pub rect: BoundingBox,
+    #[serde(default)]
+    pub visible: bool,
+    #[serde(default)]
+    pub painted: bool,
+    pub fill: Option<[f64; 3]>,
+    pub stroke: Option<[f64; 3]>,
+    #[serde(default, alias = "activeState")]
+    pub active_state: bool,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub classes: Vec<String>,
+    #[serde(default)]
+    pub attributes: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScreenLookSnapshot {
+    #[serde(alias = "canvasColor")]
+    pub canvas_color: Option<[f64; 3]>,
+    pub boxes: Vec<LookBox>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ComparisonRow {
+    pub part: String,
+    pub kind: String,
+    pub expected: String,
+    pub actual: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenLookReport {
+    pub rows: Vec<ComparisonRow>,
+    pub passed: bool,
+}
+
+fn rgb_hex(c: [f64; 3]) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (c[0].round() as i64).clamp(0, 255),
+        (c[1].round() as i64).clamp(0, 255),
+        (c[2].round() as i64).clamp(0, 255),
+    )
+}
+
+fn rgb_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dr = a[0] - b[0];
+    let dg = a[1] - b[1];
+    let db = a[2] - b[2];
+    (dr * dr + dg * dg + db * db).sqrt()
+}
+
+fn is_active_interactive_state(hit: &LookBox) -> bool {
+    static ACTIVE_VAL_RE: OnceLock<Regex> = OnceLock::new();
+    static ACTIVE_CLS_RE: OnceLock<Regex> = OnceLock::new();
+    let active_val = ACTIVE_VAL_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:active|selected|current|checked|pressed|on)$").expect("re")
+    });
+    let active_cls = ACTIVE_CLS_RE
+        .get_or_init(|| Regex::new(r"(?i)^(?:is-)?(?:active|selected|current)$").expect("re"));
+    if hit.active_state {
+        return true;
+    }
+    if hit
+        .state
+        .as_deref()
+        .is_some_and(|s| active_val.is_match(s.trim()))
+    {
+        return true;
+    }
+    if let Some(ac) = hit
+        .attributes
+        .get("aria-current")
+        .or_else(|| hit.attributes.get("ariaCurrent"))
+    {
+        let norm = ac.trim().to_ascii_lowercase();
+        if !norm.is_empty() && norm != "false" {
+            return true;
+        }
+    }
+    for key in [
+        "aria-selected",
+        "ariaSelected",
+        "aria-pressed",
+        "ariaPressed",
+        "aria-checked",
+        "ariaChecked",
+        "data-active",
+        "dataActive",
+        "data-selected",
+        "dataSelected",
+    ] {
+        if hit
+            .attributes
+            .get(key)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        {
+            return true;
+        }
+    }
+    if hit
+        .attributes
+        .get("data-state")
+        .or_else(|| hit.attributes.get("dataState"))
+        .is_some_and(|v| active_val.is_match(v.trim()))
+    {
+        return true;
+    }
+    hit.classes.iter().any(|c| active_cls.is_match(c.trim()))
+}
+
+pub fn evaluate_screen_look(
+    reference: &ScreenLookSnapshot,
+    actual: &ScreenLookSnapshot,
+) -> ScreenLookReport {
+    let mut rows = Vec::new();
+    if let Some(ref_canvas) = reference.canvas_color {
+        let expected = format!("canvas {}", rgb_hex(ref_canvas));
+        let pass = actual
+            .canvas_color
+            .is_some_and(|ac| rgb_distance(ref_canvas, ac) <= 80.0);
+        rows.push(ComparisonRow {
+            part: "canvas".to_string(),
+            kind: "look".to_string(),
+            expected,
+            actual: actual
+                .canvas_color
+                .map(|c| format!("canvas {}", rgb_hex(c)))
+                .unwrap_or_else(|| "absent".to_string()),
+            status: if pass { "pass" } else { "look" }.to_string(),
+        });
+    }
+
+    for (index, r) in reference.boxes.iter().enumerate() {
+        let mut spacing: Option<(char, &str, f64)> = None;
+        for prev in &reference.boxes[..index] {
+            let overlap_x = (r.rect.x + r.rect.width).min(prev.rect.x + prev.rect.width)
+                - r.rect.x.max(prev.rect.x);
+            let gap_y = r.rect.y - (prev.rect.y + prev.rect.height);
+            if overlap_x > 0.0 && gap_y >= 6.0 && spacing.is_none_or(|(_, _, g)| gap_y < g) {
+                spacing = Some(('y', prev.id.as_str(), gap_y));
+            }
+        }
+        if spacing.is_none() {
+            for prev in &reference.boxes[..index] {
+                let overlap_y = (r.rect.y + r.rect.height).min(prev.rect.y + prev.rect.height)
+                    - r.rect.y.max(prev.rect.y);
+                let gap_x = r.rect.x - (prev.rect.x + prev.rect.width);
+                if overlap_y > 0.0 && gap_x >= 6.0 && spacing.is_none_or(|(_, _, g)| gap_x < g) {
+                    spacing = Some(('x', prev.id.as_str(), gap_x));
+                }
+            }
+        }
+        let fill_str = r
+            .fill
+            .map(|c| format!(" {}", rgb_hex(c)))
+            .unwrap_or_default();
+        let gap_str = spacing
+            .map(|(_, _, g)| format!(", gap {}px", g.round() as i64))
+            .unwrap_or_default();
+        let expected = format!(
+            "painted {}×{}{fill_str}{gap_str}",
+            r.rect.width.round() as i64,
+            r.rect.height.round() as i64
+        );
+
+        let hits: Vec<&LookBox> = actual.boxes.iter().filter(|b| b.id == r.id).collect();
+        if hits.is_empty() {
+            rows.push(ComparisonRow {
+                part: format!("#{} look", r.id),
+                kind: "look".to_string(),
+                expected,
+                actual: "absent".to_string(),
+                status: "look".to_string(),
+            });
+            continue;
+        }
+        if hits.len() > 1 {
+            rows.push(ComparisonRow {
+                part: format!("#{} look", r.id),
+                kind: "look".to_string(),
+                expected,
+                actual: "duplicate id".to_string(),
+                status: "look".to_string(),
+            });
+            continue;
+        }
+        let hit = hits[0];
+        if !hit.visible {
+            rows.push(ComparisonRow {
+                part: format!("#{} look", r.id),
+                kind: "look".to_string(),
+                expected,
+                actual: "hidden/outside".to_string(),
+                status: "look".to_string(),
+            });
+            continue;
+        }
+
+        let mut failures = Vec::new();
+        if !hit.painted {
+            failures.push("unpainted box".to_string());
+        }
+        let active_interactive = hit.painted && is_active_interactive_state(hit);
+        if !active_interactive {
+            if let Some(ref_fill) = r.fill {
+                let differs_from_canvas = reference
+                    .canvas_color
+                    .is_none_or(|cc| rgb_distance(ref_fill, cc) > 12.0);
+                if differs_from_canvas {
+                    if let Some(hf) = hit.fill {
+                        if rgb_distance(ref_fill, hf) > 90.0 {
+                            failures.push(format!("color {}", rgb_hex(hf)));
+                        }
+                    } else if r.stroke.is_none()
+                        && reference
+                            .canvas_color
+                            .is_none_or(|cc| rgb_distance(ref_fill, cc) > 40.0)
+                    {
+                        failures.push("missing fill".to_string());
+                    }
+                }
+            }
+        }
+        let min_w = (r.rect.width * 0.5 - 12.0).max(12.0);
+        let max_w = r.rect.width * 1.8 + 24.0;
+        let min_h = (r.rect.height * 0.5 - 12.0).max(12.0);
+        let max_h = r.rect.height * 1.8 + 24.0;
+        if hit.rect.width < min_w
+            || hit.rect.width > max_w
+            || hit.rect.height < min_h
+            || hit.rect.height > max_h
+        {
+            failures.push(format!(
+                "size {}×{}",
+                hit.rect.width.round() as i64,
+                hit.rect.height.round() as i64
+            ));
+        }
+
+        let mut actual_gap = None;
+        if let Some((axis, prev_id, ref_gap)) = spacing {
+            let prev_hits: Vec<&LookBox> =
+                actual.boxes.iter().filter(|b| b.id == prev_id).collect();
+            if prev_hits.len() == 1 && prev_hits[0].visible {
+                let prev_hit = prev_hits[0];
+                let ag = if axis == 'y' {
+                    hit.rect.y - (prev_hit.rect.y + prev_hit.rect.height)
+                } else {
+                    hit.rect.x - (prev_hit.rect.x + prev_hit.rect.width)
+                };
+                actual_gap = Some(ag);
+                if ag < (ref_gap * 0.25).min(2.0) || ag > (ref_gap * 3.0 + 24.0).max(48.0) {
+                    failures.push(format!("gap {}px", ag.round() as i64));
+                }
+            }
+        }
+
+        let actual_desc = if !failures.is_empty() {
+            failures.join("; ")
+        } else {
+            let hf = hit
+                .fill
+                .map(|c| format!(" {}", rgb_hex(c)))
+                .unwrap_or_default();
+            let hg = actual_gap
+                .map(|g| format!(", gap {}px", g.round() as i64))
+                .unwrap_or_default();
+            format!(
+                "painted {}×{}{hf}{hg}",
+                hit.rect.width.round() as i64,
+                hit.rect.height.round() as i64
+            )
+        };
+        rows.push(ComparisonRow {
+            part: format!("#{} look", r.id),
+            kind: "look".to_string(),
+            expected,
+            actual: actual_desc,
+            status: if failures.is_empty() { "pass" } else { "look" }.to_string(),
+        });
+    }
+
+    let passed = rows.iter().all(|r| r.status == "pass");
+    ScreenLookReport { rows, passed }
+}
 
 const UNSAFE_SVG_ELEMENTS: &[&str] = &[
     "script",
