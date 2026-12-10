@@ -24,7 +24,7 @@ When behavior changes, update the prompt first and let the code follow.
 
 ## How to ask
 
-Type `/pdd` (`$pdd` in Codex), then say **who** does **what** and **what they see**:
+Type `/pdd` in Claude Code or Antigravity (`$pdd` in Codex), then say **who** does **what** and **what they see**:
 
 | Weak ask | Strong ask |
 |---|---|
@@ -116,7 +116,7 @@ As a person keeping a to-do list in the terminal, I want to mark a task as done,
 3. `todo done 9` prints "todo: no task #9" to stderr, exits with code 1, and saves nothing.
 ```
 
-Run `pdd finish-a-task` to try `todo done 4` in a real shell before writing code.
+Run `pdd finish-a-task` to run `todo done 4` in a real shell before writing code.
 
 </details>
 
@@ -184,7 +184,7 @@ When your agent pauses before coding, check five things:
 1. **Is every rule your decision?** If the agent guessed a product choice, correct it.
 2. **Are expected results exact?** Check wording, numbers, units, and error messages.
 3. **Are failure cases covered?** Invalid input must leave state clean and show the right message.
-4. **Try it with your hands.** Run `pdd .` (or `pdd prompts/<app>.prompt.md`) and click through the live preview.
+4. **Run it with your hands.** Run `pdd .` (or `pdd prompts/<app>.prompt.md`) and interact with the live session.
 5. **Is the scope small?** One Story covers one clear user loop.
 
 ## How to reply

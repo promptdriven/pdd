@@ -117,4 +117,4 @@ The offline native-launch and subprocess transport tests exercise responses larg
 
 </details>
 
-For repository structural maintenance, see `docs/refactor-runbook.md` in the source repository.
+For repository structural maintenance, see `docs/internal/refactor-runbook.md` in the source repository.

@@ -28,11 +28,11 @@ Still stuck? Find your message in the tables below.
 | Agent does not recognize `/pdd` | Run `pdd setup`, then start a brand-new chat so your agent loads the skill. |
 | `/pdd` does nothing in Codex | In Codex, type `$pdd`. |
 | Agent uses an outdated PDD skill | Run `pdd update` (or `pdd setup`) and start a new chat. `pdd --version` warns when the skill is older than `pdd`. |
-| `pdd` says an agent is not installed or signed in | Install and sign in to the agent (`claude`, `codex login`, or `agy`), or pass `--agent NAME`. |
+| `pdd` says an agent is not installed or signed in | Install and sign in to the agent (`claude`, `codex login`, or `agy` / `pdd agy`), or pass `--agent NAME`. |
 
 ## Live preview and `pdd test`
 
-Live previews and `pdd test` run on the PDD Prompt Interpreter and need your GitHub sign-in plus an approved account. Everything else in PDD works locally with no account.
+Live prompt runs (`pdd .`) and `pdd test` run on the PDD Prompt Interpreter and require GitHub sign-in (`gh auth login`) plus an approved PDD Cloud account. Local checks (`pdd lint`, `pdd status`, `pdd prove`) work offline without an account.
 
 | `pdd` prints | Do this |
 |---|---|

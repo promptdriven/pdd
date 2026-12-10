@@ -29,10 +29,13 @@ Your agent reads these files. They are the full rules.
 - [Verification](../skills/pdd/references/verification.md): real-path tests and `pdd prove`.
 - [Formal verification](../skills/pdd/references/formal.md): checks for modules with strict rules.
 
-## Advanced reference
+## Internal & advanced reference
 
-- [CLI details](cli-internals.md): exact limits, file formats, caches, waits and recovery steps.
-- [Interpreter boundaries](runtime-boundaries.md): what the interpreter can and cannot run.
-- [Interpreter capacity and retries](lint-capacity.md): wait queues, slot limits and retries.
-- [Runtime bindings](runtime-bindings.md) and [Runtime interface admission](runtime-interface-admission.md): how resources bind.
-- [Prompt re-entry verification](prompt-reentry-verification.md): checks after an edit to a prompt.
+Low-level interpreter details and repository maintenance guides live under `docs/internal/`:
+
+- [CLI internals](internal/cli-internals.md): exact limits, file formats, caches, waits and recovery steps.
+- [Interpreter boundaries](internal/runtime-boundaries.md): what the interpreter can and cannot run.
+- [Interpreter capacity and retries](internal/lint-capacity.md): wait queues, slot limits and retries.
+- [Runtime bindings](internal/runtime-bindings.md) and [Runtime interface admission](internal/runtime-interface-admission.md): how resources bind.
+- [Prompt re-entry verification](internal/prompt-reentry-verification.md): checks after an edit to a prompt.
+- [Refactor runbook](internal/refactor-runbook.md): structural maintenance for agent-maintained repositories.

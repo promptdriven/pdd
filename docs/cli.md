@@ -16,7 +16,7 @@ To see the same list in your terminal, run `pdd --help` or `pdd <command> --help
 | `pdd prove` | Check that the real code does what the prompts say. |
 | `pdd update` | Update pdd and the skill. |
 
-`pdd .` and `pdd test` run on the PDD interpreter, so they need a [sign-in](USAGE.md#2-sign-in-for-live-previews-optional). The other five need no account.
+`pdd .` and `pdd test` run on the PDD Prompt Interpreter and require [PDD Cloud sign-in](USAGE.md#2-sign-in-to-pdd-cloud). Local commands (`pdd setup`, `pdd doctor`, `pdd status`, `pdd prove`, `pdd update`) run offline without sign-in.
 
 ## All commands
 
@@ -25,9 +25,9 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | Group | Commands |
 |---|---|
 | [Set up your machine and repo](#set-up-your-machine-and-repo) | `pdd setup`, `pdd init`, `pdd status`, `pdd owner`, `pdd update`, `pdd doctor` |
-| [Check, try and prove prompts](#check-try-and-prove-prompts) | `pdd lint`, `pdd test`, `pdd prove`, `pdd <PROMPT.md\|STORY\|.>` |
+| [Check, run and prove prompts](#check-run-and-prove-prompts) | `pdd lint`, `pdd test`, `pdd prove`, `pdd <PROMPT.md\|STORY\|.>` |
 | [Autopilot on this machine](#autopilot-on-this-machine) | `pdd autopilot`, `pdd metrics` |
-| [Try tools for your agent](#try-tools-for-your-agent) | `pdd mcp` |
+| [Run tools for your agent](#run-tools-for-your-agent) | `pdd mcp` |
 | [Other commands](#other-commands) | `pdd help`, `pdd --version`, `pdd completion`, `pdd jobs`, `pdd vector export` |
 | [Advanced](#advanced) | `pdd accounts`, `pdd product` |
 
@@ -56,9 +56,11 @@ Run `pdd init` to set up repository instructions explicitly, including in script
 
 `pdd status`, `pdd owner` and `pdd doctor` only read. They make no network call and no AI call.
 
-More detail: [Setup, skills and health checks](cli-internals.md#setup-skills-and-health-checks), [Inspect authored files](cli-internals.md#inspect-authored-files), [Find the prompt that owns a file](cli-internals.md#find-the-prompt-that-owns-a-file), [Inspect changed code files](cli-internals.md#inspect-changed-code-files-against-owning-prompts).
+More detail: [Setup, skills and health checks](internal/cli-internals.md#setup-skills-and-health-checks), [Inspect authored files](internal/cli-internals.md#inspect-authored-files), [Find the prompt that owns a file](internal/cli-internals.md#find-the-prompt-that-owns-a-file), [Inspect changed code files](internal/cli-internals.md#inspect-changed-code-files-against-owning-prompts).
 
-## Check, try and prove prompts
+<a id="check-try-and-prove-prompts"></a>
+
+## Check, run and prove prompts
 
 The forms that people use most:
 
@@ -134,7 +136,7 @@ The forms that people use most:
 
 `pdd prove` exits 0 for Proved, 1 for Failed, 2 for a usage error and 3 for Not proved. `pdd doctor` exits 0 when your install is healthy, 1 when it finds a problem that you can fix, and 2 for invalid arguments.
 
-More detail: [Tests on the PDD interpreter](cli-internals.md#tests-on-the-pdd-interpreter), [Cache and reuse](cli-internals.md#cache-and-reuse), [Waits, limits and results](cli-internals.md#waits-limits-and-results), [Lint rules and screen checks](cli-internals.md#lint-rules-and-screen-checks).
+More detail: [Tests on the PDD interpreter](internal/cli-internals.md#tests-on-the-pdd-interpreter), [Cache and reuse](internal/cli-internals.md#cache-and-reuse), [Waits, limits and results](internal/cli-internals.md#waits-limits-and-results), [Lint rules and screen checks](internal/cli-internals.md#lint-rules-and-screen-checks).
 
 ## Autopilot on this machine
 
@@ -155,9 +157,11 @@ Autopilot works on your GitHub issues without a chat. Read the [Autopilot guide]
 
 Autopilot reads `WORKFLOW.md` and the files in `.pdd/autopilot/` only from your base branch on GitHub (`origin/<base>`). It never reads them from an open pull request or from uncommitted files.
 
-More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-configuration-workflowmd-and-playbooks), [Tick pipeline](cli-internals.md#tick-pipeline-worktrees-and-trust-boundaries), [Circuit breaker and local state](cli-internals.md#post-merge-circuit-breaker-and-local-state).
+More detail: [Workflow configuration and playbooks](internal/cli-internals.md#workflow-configuration-workflowmd-and-playbooks), [Tick pipeline](internal/cli-internals.md#tick-pipeline-worktrees-and-trust-boundaries), [Circuit breaker and local state](internal/cli-internals.md#post-merge-circuit-breaker-and-local-state).
 
-## Try tools for your agent
+<a id="try-tools-for-your-agent"></a>
+
+## Run tools for your agent
 
 <!-- BEGIN GENERATED: cli-commands:mcp -->
 | Command | What it does |
@@ -165,7 +169,7 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 | `pdd mcp` | Serve the current repository’s Try tools over stdio MCP. |
 <!-- END GENERATED: cli-commands:mcp -->
 
-`pdd setup` offers to connect these tools to your agent. Your agent then opens and runs the live preview for you. The tools are `try_open`, `try_state`, `try_run`, `try_observe`, `try_check` and `try_save_case`. More detail: [Try tools](cli-internals.md#try-tools-for-your-agent).
+`pdd setup` offers to connect these tools to your agent. Your agent then opens and runs the live session for you. The MCP tools are `try_open`, `try_state`, `try_run`, `try_observe`, `try_check` and `try_save_case`. More detail: [Run tools](internal/cli-internals.md#run-tools-for-your-agent).
 
 ## Other commands
 
@@ -190,7 +194,7 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 
 To turn on tab completion, add `source <(pdd completion zsh)` to `~/.zshrc` (after `compinit`), or `source <(pdd completion bash)` to `~/.bashrc`.
 
-More detail: [Version details](cli-internals.md#version-details), [Formal-to-vector export](cli-internals.md#formal-to-vector-export).
+More detail: [Version details](internal/cli-internals.md#version-details), [Formal-to-vector export](internal/cli-internals.md#formal-to-vector-export).
 
 ### Client JIT (opt-in)
 
@@ -211,7 +215,7 @@ Most people do not need these commands. Open a group to see its table.
 <details>
 <summary><b>Cloud accounts:</b> <code>pdd accounts</code>, <code>pdd codex</code>, <code>pdd claude</code>, <code>pdd agy</code></summary>
 
-`pdd accounts` manages Codex and Claude logins in PDD Cloud. Your own `~/.codex/auth.json` and `~/.claude` settings stay untouched. PDD never spends a usage-reset credit.
+`pdd accounts` manages Codex, Claude, and Antigravity (`agy`) logins in PDD Cloud. Your own `~/.codex/auth.json` and `~/.claude` settings stay untouched. PDD never spends a usage-reset credit.
 
 <!-- BEGIN GENERATED: cli-commands:accounts -->
 | Command | What it does |
@@ -253,7 +257,7 @@ The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` still work. Use `pdd c
 
 For a foreground Claude invocation with `--output-format json`, the wrapper adds `pdd_effort.requested_effort` and `pdd_effort.source` to the JSON object when it can read the request from `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, or `effortLevel` in explicit `--settings`. The source is `flag`, `environment`, or `settings`. These fields record the requested effort only. Set `PDD_CLAUDE_PRESERVE_JSON=1` for byte-for-byte stock stdout.
 
-More detail: [Cloud accounts](cli-internals.md#cloud-accounts), [Machine and account health](cli-internals.md#machine-and-account-health).
+More detail: [Cloud accounts](internal/cli-internals.md#cloud-accounts), [Machine and account health](internal/cli-internals.md#machine-and-account-health).
 
 </details>
 
@@ -270,7 +274,7 @@ Use these commands for a product with several parts. See [Build a whole product]
 | `pdd product start RUN [--no-run] [--agent codex\|claude\|gemini\|agy\|ENTRY] [--through prompt-pr\|code] [--base BRANCH]` | Create or reuse the scoped run issue and print a /pdd handoff prompt; --no-run only prepares the issue; --through prompt-pr\|code sets the completion target; --base selects an existing origin branch; ENTRY is a name from ~/.config/pdd/agents.json. No interpreter calls. |
 <!-- END GENERATED: cli-commands:product -->
 
-More detail: [Whole-product sessions](cli-internals.md#whole-product-prompt-interpreter), [Shared records](cli-internals.md#shared-records).
+More detail: [Whole-product sessions](internal/cli-internals.md#whole-product-prompt-interpreter), [Shared records](internal/cli-internals.md#shared-records).
 
 </details>
 
@@ -278,10 +282,10 @@ More detail: [Whole-product sessions](cli-internals.md#whole-product-prompt-inte
 
 Run `pdd test --explain-bindings STORY` before a check. It shows which test data each step uses, and it makes no paid call. Exit 4 means that a binding is missing. Exit 0 means that the local plan is complete.
 
-More detail: [Explain resource bindings](cli-internals.md#explain-resource-bindings).
+More detail: [Explain resource bindings](internal/cli-internals.md#explain-resource-bindings).
 
 ## More detail
 
-[CLI details](cli-internals.md) has the exact rules for agents and power users: limits, file formats, caches, waits and recovery steps.
+[CLI internals](internal/cli-internals.md) has the exact rules for agents and power users: limits, file formats, caches, waits and recovery steps.
 
 To run pdd from a source checkout, see [Contributing](../CONTRIBUTING.md).

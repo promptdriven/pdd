@@ -1,6 +1,6 @@
 # CLI details
 
-This page is the advanced reference for agents and power users. **You do not need it to use PDD.** Start with the [Usage guide](USAGE.md) and the [CLI reference](cli.md).
+This page is the advanced reference for agents and power users. **You do not need it to use PDD.** Start with the [Usage guide](../USAGE.md) and the [CLI reference](../cli.md).
 
 Each section gives the exact rules of one area: limits, file formats, exit codes and recovery steps.
 
@@ -11,7 +11,7 @@ Each section gives the exact rules of one area: limits, file formats, exit codes
 | Autopilot | [Workflow configuration and playbooks](#workflow-configuration-workflowmd-and-playbooks) · [Tick pipeline](#tick-pipeline-worktrees-and-trust-boundaries) · [Circuit breaker and local state](#post-merge-circuit-breaker-and-local-state) · [GitHub API budget](#github-api-budget) |
 | Accounts | [Machine and account health](#machine-and-account-health) · [Cloud accounts](#cloud-accounts) |
 | Tests and lint | [What a check sends](#what-a-check-sends) · [Tests on the PDD interpreter](#tests-on-the-pdd-interpreter) · [Code targets](#code-targets) · [Cache and reuse](#cache-and-reuse) · [Waits, limits and results](#waits-limits-and-results) · [Lint rules and screen checks](#lint-rules-and-screen-checks) · [Prompt coverage](#prompt-coverage-and-native-only-declarations) · [Explain resource bindings](#explain-resource-bindings) · [Inspect a call cap](#inspect-a-call-cap-before-paid-work) |
-| Prompt Interpreter | [Run a prompt or Story interactively](#run-a-prompt-or-story-interactively) · [Use your program for real](#use-your-program-for-real) · [Ask your agent](#ask-your-agent-in-the-prompt-interpreter) · [Many accounts](#many-accounts) · [Sessions, serving and waiting](#sessions-serving-and-waiting) · [Whole-product sessions](#whole-product-prompt-interpreter) · [Try tools](#try-tools-for-your-agent) |
+| Prompt Interpreter | [Run a prompt or Story interactively](#run-a-prompt-or-story-interactively) · [Use your program for real](#use-your-program-for-real) · [Ask your agent](#ask-your-agent-in-the-prompt-interpreter) · [Many accounts](#many-accounts) · [Sessions, serving and waiting](#sessions-serving-and-waiting) · [Whole-product sessions](#whole-product-prompt-interpreter) · [Run tools](#run-tools-for-your-agent) |
 | Other | [Shared records](#shared-records) · [Prompt review and approvals](#prompt-review-and-approvals) · [Version details](#version-details) · [Formal-to-vector export](#formal-to-vector-export) |
 
 ## Setup, skills and health checks
@@ -115,7 +115,7 @@ pdd reads two explicit ownership records, in this order:
 | Source | Record | Certain |
 |---|---|---|
 | `binding` | An entry of the root `pdd-bindings.json` with `module` PATH and a `prompt` | yes |
-| `header` | A `Prompt: PROMPT` or `Generated from PROMPT` comment line (`//`, `#`, `--`, `/* ... */`, `<!-- ... -->`, MDX `{/* ... */}`, or YAML frontmatter `prompt:`) in the first 4 KiB of the file ([header form](../skills/pdd/references/prompting.md#2-100-truth-rule-top-of-file-headers-and-hybrid-brownfield-prs)) | yes |
+| `header` | A `Prompt: PROMPT` or `Generated from PROMPT` comment line (`//`, `#`, `--`, `/* ... */`, `<!-- ... -->`, MDX `{/* ... */}`, or YAML frontmatter `prompt:`) in the first 4 KiB of the file ([header form](../../skills/pdd/references/prompting.md#2-100-truth-rule-top-of-file-headers-and-hybrid-brownfield-prs)) | yes |
 
 Prose mentions and filename stem matches never claim ownership: when no binding or header exists, pdd reports `owner: null`, `owners: []`, `source: null`, `certain: true`, and prints an advisory `note` suggesting an explicit `// Prompt: ...` header or `pdd-bindings.json` entry when a prompt mentions the path. The answer is `certain: false` when a binding or header names a prompt that does not exist, when `pdd-bindings.json` cannot be read and no owner is found, or when the file cannot be read and no binding names a prompt.
 
@@ -221,11 +221,11 @@ Configure repository-specific lint rules and real-path verification recipes in r
 - `"lint"`: tune built-in structural rules (`"off" | "warn" | "error"`), disable rules, set `"scenario"` size limits, or configure merge-base trusted `"commands"` enforced by `pdd lint`.
 - `"verify": { "paths": [...] }`: declare glob-matched real-path verification recipes (CLI, API, browser, or database) that `pdd status` reports and `pdd prove` runs from merge-base trusted configuration.
 
-See [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md) and [the CLI reference](cli.md).
+See [`skills/pdd/references/verification.md`](../../skills/pdd/references/verification.md) and [the CLI reference](../cli.md).
 
 ## Autopilot
 
-The [Autopilot guide](AUTOPILOT.md) has the short path. The [CLI reference](cli.md#autopilot-on-this-machine) has the commands. This section has the full settings and rules.
+The [Autopilot guide](../AUTOPILOT.md) has the short path. The [CLI reference](../cli.md#autopilot-on-this-machine) has the commands. This section has the full settings and rules.
 
 ### Workflow configuration (`WORKFLOW.md`) and playbooks
 
@@ -506,7 +506,7 @@ must be updated before comparison. An unknown action needs read-only state
 reconciliation; the comparator never sends it again. Ordinary page reports and
 exit codes remain as described above.
 
-See [Exit codes](cli.md#exit-codes) for the exit codes, `pdd test --help`, `pdd lint --help` and `pdd . --help` for the options, and [`skills/pdd/references/stories.md`](../skills/pdd/references/stories.md) for the file formats.
+See [Exit codes](../cli.md#exit-codes) for the exit codes, `pdd test --help`, `pdd lint --help` and `pdd . --help` for the options, and [`skills/pdd/references/stories.md`](../../skills/pdd/references/stories.md) for the file formats.
 
 ## Run a prompt or Story interactively
 
@@ -576,7 +576,7 @@ export CLAUDE_CODE_OAUTH_TOKEN
 exec claude "$@"
 ```
 
-The picker shows installation and sign-in state. You can switch agents; pdd remembers the choice for this project. A usage limit or sign-in error is shown in the chat without sending your message to another agent automatically. Codex and Claude use fresh read-only turns with your default model and login. Gemini Try accepts any installed version whose `--help` lists the required options. It checks `--help` for `--approval-mode`, `--admin-policy`, `--extensions`, `--allowed-mcp-server-names` and `--output-format` before applying its restricted configuration. If an option is missing, pdd prints `Gemini Try read-only mode requires <option>; update Gemini CLI.` When its sign-in cannot be checked cheaply, the picker says it will be checked on the first message.
+The picker shows installation and sign-in state. You can switch agents; pdd remembers the choice for this project. A usage limit or sign-in error is shown in the chat without sending your message to another agent automatically. Codex and Claude use fresh read-only turns with your default model and login. Gemini interactive runs accept any installed version whose `--help` lists the required options. It checks `--help` for `--approval-mode`, `--admin-policy`, `--extensions`, `--allowed-mcp-server-names` and `--output-format` before applying its restricted configuration. If an option is missing, pdd prints `Gemini Try read-only mode requires <option>; update Gemini CLI.` When its sign-in cannot be checked cheaply, the picker says it will be checked on the first message.
 
 If an agent cannot start, the chat shows its first error line with recognized secrets removed. Full sanitized diagnostics stay on your computer in `~/.pdd/runtime/agent-chat.log`; the chat shows that path when the log was saved.
 
@@ -650,9 +650,11 @@ association cannot support a fit claim. An interpreter without
 submission. Ordinary remote lint without a cap remains available. Offline `pdd lint`
 (without `--remote`) does not accept `--max-calls`. Reading a saved standalone lint never starts a paid check.
 
-## Try tools for your agent
+<a id="try-tools-for-your-agent"></a>
 
-The tools are `try_open`, `try_state`, `try_run`, `try_observe`, `try_check` and `try_save_case`. `try_open` and `try_state` include `source_sha256` (hash of the uploaded source closure), `engine_sha` (deployed hosted PDD interpreter/service build commit), and `server_commit` (server-side Git snapshot commit of the uploaded source closure, also surfaced as `snapshot_commit` — not the deployed service build commit) for the open Try. Supply `try_id` to bind an existing running session without opening or reopening one, and use `try_observe` to read call and session state without replaying a run. Use them when the person asks to try behavior. Runs count against the session call budget and appear in the Prompt Interpreter. Saved results are separate recorded cases with exact starting data. Complete missing Story coverage before `pdd test`; observations need review and are never approved expected values. MCP protocol messages use stdout; progress and diagnostics use stderr.
+## Run tools for your agent
+
+The MCP tools are `try_open`, `try_state`, `try_run`, `try_observe`, `try_check` and `try_save_case`. `try_open` and `try_state` include `source_sha256` (hash of the uploaded source closure), `engine_sha` (deployed hosted PDD interpreter/service build commit), and `server_commit` (server-side Git snapshot commit of the uploaded source closure, also surfaced as `snapshot_commit` — not the deployed service build commit) for the open run session. Supply `try_id` to bind an existing running session without opening or reopening one, and use `try_observe` to read call and session state without replaying a run. Use them when the person asks to run behavior interactively. Runs count against the session call budget and appear in the Prompt Interpreter. Saved results are separate recorded cases with exact starting data. Complete missing Story coverage before `pdd test`; observations need review and are never approved expected values. MCP protocol messages use stdout; progress and diagnostics use stderr.
 
 ## Shared records
 
@@ -682,7 +684,7 @@ Show prompt and Story changes in chat or on a GitHub pull request before asking 
 
 ## Prompt coverage and native-only declarations
 
-Plain Markdown prompts are checkable by default; the interpreter synthesizes and caches their Runtime interfaces on demand. For pure OS, network, database or byte-level plumbing with `0` Runtime Stories, declare YAML frontmatter at the top of the prompt (`kind: native-only` and a nonblank `reason` naming an effect the bound ports in [Ports and CLI](../skills/pdd/references/ports-and-cli.md) cannot fake). Prompts with an embedded Runtime interface block remain supported (`partial` or `native-only`). A checker reviews a native-only reason. Checks show `not run: <reason>`, with no passing result. Other selected tests can run.
+Plain Markdown prompts are checkable by default; the interpreter synthesizes and caches their Runtime interfaces on demand. For pure OS, network, database or byte-level plumbing with `0` Runtime Stories, declare YAML frontmatter at the top of the prompt (`kind: native-only` and a nonblank `reason` naming an effect the bound ports in [Ports and CLI](../../skills/pdd/references/ports-and-cli.md) cannot fake). Prompts with an embedded Runtime interface block remain supported (`partial` or `native-only`). A checker reviews a native-only reason. Checks show `not run: <reason>`, with no passing result. Other selected tests can run.
 
 Test output and saved PR evidence include prompt coverage counts. Text uses `Runtime coverage: N of M prompts checkable, K native-only` for native declarations and `Interpreter coverage` otherwise. A response with only passed and busy checks uses `Runtime coverage` and retains all coverage counts. Native-only rows retain their paths and reasons, including all-local selections. Invalid native-only scenarios retain refusal details as `not run (broken-test)` and are never uploaded.
 

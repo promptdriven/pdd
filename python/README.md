@@ -32,24 +32,24 @@
 ## How it works
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-steps-light.png" alt="Step 1: ask your agent. Step 2: try a working preview before coding. Step 3: ship verified code." width="890">
+  <img src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-steps-light.png" alt="Step 1: ask your agent. Step 2: run a working preview before coding. Step 3: ship verified code." width="890">
 </p>
 
-- **Runs inside your coding agent:** Keep working in Claude Code or Codex — no new harness or CLI workflow to memorize.
+- **Runs inside your coding agent:** Keep working in Claude Code, Codex, or Antigravity (`agy` / `pdd agy`) — no new harness or CLI workflow to memorize.
 - **Test behavior before writing code:** Click through the live preview and adjust your prompts until it feels right.
 - **Ship verified code:** Once your prompts feel right, your agent builds the code, verifies it against your prompts, and can open a PR when you're ready.
 
 ## Quick start
 
-1. **Paste this into Claude Code or Codex:**
+1. **Paste this into Claude Code, Codex, or Antigravity:**
 
    ```text
    Install and set up pdd-cli
    ```
 
-   <sub>Or run in your terminal: <code>uv tool install pdd-cli &amp;&amp; pdd setup</code> (or <code>pip install pdd-cli &amp;&amp; pdd setup</code>). Wheels for macOS, Linux (x64, arm64) and Windows x64.</sub>
+   <sub>Or run in your terminal: <code>uv tool install pdd-cli &amp;&amp; pdd setup</code> (or <code>pip install pdd-cli &amp;&amp; pdd setup</code>). Wheels for macOS, Linux (x64, arm64) and Windows x64. Launch agents through PDD Cloud with <code>pdd claude</code>, <code>pdd codex</code>, or <code>pdd agy</code>.</sub>
 
-2. **Sign in for live previews (optional):** Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account as `gh auth login`. Approved accounts connect within 1 minute. Local PDD needs no account.
+2. **Sign in to PDD Cloud:** Run `gh auth login`, then sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account. Approved accounts connect within 1 minute. *(Offline checks such as `pdd lint` and `pdd prove` also work locally.)*
 
 3. **Open a new chat in any repo and run:**
 
@@ -57,7 +57,7 @@
    /pdd Build a Tic-Tac-Toe game with turn tracking, win highlighting, and a New Game button
    ```
 
-   <sub>In Codex, type <code>$pdd</code> instead of <code>/pdd</code>.</sub>
+   <sub>Works with <code>/pdd</code> in Claude Code and Antigravity, or <code>$pdd</code> in Codex.</sub>
 
 The wheel needs no Node.js. Opt-in Client JIT (`pdd jit ...`, `pdd test --jit`) needs Node.js 22+ and the Client JIT host from the npm package (`runtime-jit/`): install `@promptdriven/pdd` from npm, or set `PDD_JIT_BRIDGE_PATH` to its `runtime-jit/bridge.mjs`.
 

@@ -18,4 +18,4 @@ A code-entry decision requires the fetched source and the resulting code merge t
 
 ## Native verification
 
-Use [the local verification recipe](../docs/prompt-reentry-verification.md). The native workflow operations in these cases are not declared interpreter entries. The Node tests exercise their public boundaries directly.
+Use [the local verification recipe](../docs/internal/prompt-reentry-verification.md). The native workflow operations in these cases are not declared interpreter entries. The Node tests exercise their public boundaries directly.

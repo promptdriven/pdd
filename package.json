@@ -29,15 +29,15 @@
     "docs/AUTOPILOT.md",
     "docs/TROUBLESHOOTING.md",
     "docs/cli.md",
-    "docs/cli-internals.md",
     "docs/workflows.md",
-    "docs/runtime-boundaries.md",
     "docs/build-a-whole-product.md",
     "docs/ISSUES.md",
-    "docs/lint-capacity.md",
-    "docs/runtime-bindings.md",
-    "docs/runtime-interface-admission.md",
-    "docs/prompt-reentry-verification.md",
+    "docs/internal/cli-internals.md",
+    "docs/internal/runtime-boundaries.md",
+    "docs/internal/lint-capacity.md",
+    "docs/internal/runtime-bindings.md",
+    "docs/internal/runtime-interface-admission.md",
+    "docs/internal/prompt-reentry-verification.md",
     "skills/",
     "examples/",
     "runtime-jit/",
@@ -51,7 +51,7 @@
     "release:publish": "node scripts/publish-release.mjs"
   },
   "engines": {
-    "node": ">=16"
+    "node": ">=22"
   },
   "dependencies": {
     "@promptdriven/runtime-client": "^2.2.0"

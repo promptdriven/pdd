@@ -43,11 +43,11 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-steps-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-steps-light.png">
-    <img alt="Step 1: ask your agent. Step 2: try a working preview before coding. Step 3: ship verified code." src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-steps-light.png" width="890">
+    <img alt="Step 1: ask your agent. Step 2: run a working preview before coding. Step 3: ship verified code." src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-steps-light.png" width="890">
   </picture>
 </p>
 
-- **Runs inside your coding agent:** Keep working in Claude Code or Codex — no new harness or CLI workflow to memorize.
+- **Runs inside your coding agent:** Keep working in Claude Code, Codex, or Antigravity (`agy` / `pdd agy`) — no new harness or CLI workflow to memorize.
 - **Test behavior before writing code:** Click through the live preview and adjust your prompts until it feels right.
 - **Ship verified code:** Once your prompts feel right, your agent builds the code, verifies it against your prompts, and can open a PR when you're ready.
 
@@ -56,15 +56,15 @@
 
 ## Quick start
 
-1. **Paste this into Claude Code or Codex:**
+1. **Paste this into Claude Code, Codex, or Antigravity:**
 
    ```text
    Install and set up pdd-cli
    ```
 
-   <sub>Or run in your terminal: <code>npm install -g @promptdriven/pdd &amp;&amp; pdd setup</code> · Python/PyPI: <code>uv tool install pdd-cli &amp;&amp; pdd setup</code> (or <code>pip install pdd-cli &amp;&amp; pdd setup</code>). The npm install needs Node.js 16 or newer.</sub>
+   <sub>Or run in your terminal: <code>npm install -g @promptdriven/pdd &amp;&amp; pdd setup</code> · Python/PyPI: <code>uv tool install pdd-cli &amp;&amp; pdd setup</code> (or <code>pip install pdd-cli &amp;&amp; pdd setup</code>). The npm install needs Node.js 22 or newer. Launch agents through PDD Cloud with <code>pdd claude</code>, <code>pdd codex</code>, or <code>pdd agy</code>.</sub>
 
-2. **Sign in for live previews (optional):** Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account as `gh auth login`. Approved accounts connect within 1 minute. Local PDD needs no account.
+2. **Sign in to PDD Cloud:** Run `gh auth login`, then sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account. Approved accounts connect within 1 minute. *(Offline checks such as `pdd lint` and `pdd prove` also work locally.)*
 
 3. **Open a new chat in any repo and run:**
 
@@ -72,7 +72,7 @@
    /pdd Build a Tic-Tac-Toe game with turn tracking, win highlighting, and a New Game button
    ```
 
-   <sub>In Codex, type <code>$pdd</code> instead of <code>/pdd</code>.</sub>
+   <sub>Works with <code>/pdd</code> in Claude Code and Antigravity, or <code>$pdd</code> in Codex.</sub>
 
 <a id="autopilot-on-your-own-repository"></a>
 <a id="when-something-goes-wrong"></a>

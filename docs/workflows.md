@@ -1,6 +1,6 @@
 # Workflows in depth
 
-PDD provides one router skill, [`/pdd`](../skills/pdd/SKILL.md) (`$pdd` in Codex, `/pdd` in Claude Code), backed by focused references in `skills/pdd/references/` and headless background execution via `pdd autopilot`.
+PDD provides one router skill, [`/pdd`](../skills/pdd/SKILL.md) (`$pdd` in Codex, `/pdd` in Claude Code, Antigravity, and Gemini CLI), backed by focused references in `skills/pdd/references/` and headless background execution via `pdd autopilot`.
 
 ## The four modes inside `/pdd`
 
@@ -49,7 +49,7 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
 
 | | Interactive (`/pdd` in your coding agent) | Autonomous (`pdd autopilot`) |
 |---|---|---|
-| Start | Invoke `/pdd` (Claude Code) or `$pdd` (Codex) in your repo | `pdd autopilot tick --issue N` or `pdd autopilot start --mode observe\|auto` |
+| Start | Invoke `/pdd` (Claude Code, Antigravity, Gemini CLI) or `$pdd` (Codex) in your repo | `pdd autopilot tick --issue N` or `pdd autopilot start --mode observe\|auto` |
 | Isolation | Works directly in your checkout or chosen branch | Isolated Git worktree (`pdd/issue-<N>`) and single Workpad comment per issue |
 | Inspection | `pdd status`, `pdd lint`, `pdd owner`, `pdd prove` | `pdd autopilot status [--json]`, `pdd autopilot cluster`, `pdd autopilot investigate` |
 | Approvals | Person reviews and approves prompts in chat or GitHub PR review | Trusted `WORKFLOW.md` on `origin/<base>` sets `observe` or `auto` mode; `protected_paths` and required GitHub branch reviews still need a person |

@@ -10,7 +10,7 @@ There is no fixed number of attempts. It keeps the same selected files and saves
 every request ID. Check and saved-batch reads have no default wait limit in any shell; `--timeout`
 sets an explicit limit. Standalone remote lint (`pdd lint --remote`) retains its 90-second agent default
 and unlimited interactive wait, with `--timeout` override. Direct `pdd <PROMPT.md|STORY|.>` sessions use the
-interpreter's Try lint deadline policy (see [Interpreter boundaries](runtime-boundaries.md)).
+interpreter's interactive run lint deadline policy (see [Interpreter boundaries](runtime-boundaries.md)).
 For a new Check with `--timeout MIN`, preliminary lint has its own MIN-minute
 wait, capped at 90 seconds in an agent shell. The paid Check clock starts after
 lint returns. With no explicit timeout, preliminary lint has no default limit.
@@ -79,4 +79,4 @@ If the interpreter confirms that a check ended because the service restarted, pd
 tries that Story row once more. It saves both request IDs, receipts and usage,
 and prevents a second replacement across later or overlapping reads and retries.
 Other uncertain outcomes and paid Prompt Interpreter actions are never sent again automatically.
-`@promptdriven/runtime-client` (bound through `src/runtime-seam.mjs`) defines the exact retry and slot rules; see [Interpreter boundaries](runtime-boundaries.md).
+`@promptdriven/runtime-client` and `crates/pdd-runtime/` define the exact retry and slot rules; see [Interpreter boundaries](runtime-boundaries.md).

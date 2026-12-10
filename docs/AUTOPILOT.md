@@ -168,6 +168,6 @@ git worktree remove ../path/to/worktree
 ## More detail
 
 - [Autopilot commands](cli.md#autopilot-on-this-machine) — Every command and flag.
-- [All `WORKFLOW.md` settings and playbooks](cli-internals.md#workflow-configuration-workflowmd-and-playbooks) — Full schema and trust rules.
-- [Tick pipeline and worktrees](cli-internals.md#tick-pipeline-worktrees-and-trust-boundaries) — Stage-by-stage details.
+- [All `WORKFLOW.md` settings and playbooks](internal/cli-internals.md#workflow-configuration-workflowmd-and-playbooks) — Full schema and trust rules.
+- [Tick pipeline and worktrees](internal/cli-internals.md#tick-pipeline-worktrees-and-trust-boundaries) — Stage-by-stage details.
 - [Troubleshooting](TROUBLESHOOTING.md) — Fix common setup or sign-in errors.

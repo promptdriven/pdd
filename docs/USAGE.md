@@ -2,14 +2,14 @@
 
 You talk to your coding agent. Your agent runs PDD. This page shows the full path, from install to pull request, in five steps.
 
-**Have 2 minutes?** Do step 1 and step 3. You get a first result without an account.
+**Have 2 minutes?** Follow steps 1 through 3 to install, sign in, and create your first prompt-backed app.
 
 | Step | You do | You get |
 |---|---|---|
 | [1. Install](#1-install) | Paste one line into your agent | The `pdd` command and the `/pdd` and `/pdd-autopilot` skills |
-| [2. Sign in](#2-sign-in-for-live-previews-optional) (optional) | Sign in with GitHub | Live previews |
+| [2. Sign in](#2-sign-in-to-pdd-cloud) | Run `gh auth login` and sign in to PDD Cloud | Live prompt runs and hosted prompt tests |
 | [3. Ask](#3-ask-your-agent) | Type `/pdd` and what you want | Prompts, Stories, and tests |
-| [4. Try](#4-try-it-before-code-exists) | Click through the preview | The right behavior, before code exists |
+| [4. Run](#4-run-it-before-code-exists) | Run `pdd .` and interact with your app | The right behavior, before code exists |
 | [5. Ship](#5-review-and-ship) | Tell the agent to continue | Tested code and one pull request |
 
 <a id="1-before-you-start"></a>
@@ -17,7 +17,7 @@ You talk to your coding agent. Your agent runs PDD. This page shows the full pat
 
 ## 1. Install
 
-Do this one time on each machine. Paste this line into **Claude Code** or **Codex**:
+Do this one time on each machine. Paste this line into **Claude Code**, **Codex**, or **Antigravity** (`agy`):
 
 ```text
 Install and set up pdd-cli
@@ -41,7 +41,7 @@ uv tool install pdd-cli && pdd setup
 
 With stdin and stdout on a terminal inside a Git worktree and `CI` unset or empty, setup lists the instruction files it would create or update and asks `Apply repository setup? [Y/n]`. Press Enter to apply or type `n` to skip. Use `--skip-repo` to omit the offer. For scripts and CI, run `pdd init` explicitly if you want the instructions.
 
-You need Git and one signed-in coding agent. The npm install also needs [Node.js](https://nodejs.org) 16 or newer. PDD is tested on macOS and Linux.
+You need Git and one signed-in coding agent: **Claude Code** (`claude` / `pdd claude`), **Codex** (`codex` / `pdd codex`), or **Antigravity** (`agy` / `pdd agy`). The npm install also needs [Node.js](https://nodejs.org) 22 or newer. PDD is tested on macOS and Linux.
 
 Check that everything is healthy:
 
@@ -52,16 +52,18 @@ pdd doctor
 > [!IMPORTANT]
 > The package is `@promptdriven/pdd` on npm and `pdd-cli` on PyPI. The unscoped npm package `pdd` is a different project. When installing a Git tag or branch directly (for example `github:promptdriven/pdd`), npm 12+ requires `--allow-git=root`.
 
-## 2. Sign in for live previews (optional)
+<a id="2-sign-in-for-live-previews-optional"></a>
 
-Local PDD (`pdd lint`, `pdd status`, `pdd prove`, and authoring with `/pdd`) works offline with no account.
+## 2. Sign in to PDD Cloud
 
-You need an account only for live previews and hosted prompt tests (`pdd test`), which run on the PDD Prompt Interpreter:
+Sign in so you can run your prompts live on the PDD Prompt Interpreter (`pdd .`) and run hosted prompt tests (`pdd test`):
 
 1. Run `gh auth login` (install the [GitHub CLI](https://cli.github.com) first if needed).
 2. Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account.
 
 Approved accounts connect within 1 minute.
+
+*(Offline commands such as `pdd lint`, `pdd status`, and `pdd prove` also work locally without signing in.)*
 
 <a id="4-the-pdd-skills"></a>
 <a id="5-set-up-a-repo-and-use-the-skills"></a>
@@ -83,7 +85,7 @@ More examples you can ask for the same way:
 /pdd Fix the typo in the footer
 ```
 
-In Codex, type `$pdd` instead of `/pdd`. In any agent, you can also ask for the `pdd` skill by name.
+In Claude Code and Antigravity, type `/pdd`. In Codex, type `$pdd` instead of `/pdd`. In any agent, you can also ask for the `pdd` skill by name.
 
 The skill picks the right path for your request:
 
@@ -99,9 +101,11 @@ Your agent asks a question only when a product decision is yours. See the [Promp
 <a id="7-check-prompts-on-the-pdd-interpreter"></a>
 <a id="7-check-prompts-on-the-pdd-runtime"></a>
 
-## 4. Try it before code exists
+<a id="4-try-it-before-code-exists"></a>
 
-Before writing code, your agent stops and shows a short summary of the Story and its test cases, plus a command to open a live preview:
+## 4. Run it before code exists
+
+Before writing code, your agent stops and shows a short summary of the Story and its test cases, plus a command to run your prompts live:
 
 Open the whole project:
 
@@ -124,14 +128,14 @@ What opens depends on what your prompt builds:
 | **HTTP API** | A local server on `http://127.0.0.1:8080` (`curl` works) |
 | **Typed logic** | A browser form to test inputs and outputs |
 
-Click through the preview. If something feels wrong, tell your agent in plain words. Your agent updates the prompt, and you try again — fixing wrong ideas in prompts before any code exists.
+Click through or run commands against the live session. If something feels wrong, tell your agent in plain words. Your agent updates the prompt, and you run it again — fixing wrong ideas in prompts before any code exists.
 
 Good to know:
 
-- The live preview runs on the **PDD Prompt Interpreter**. Each link expires after 24 hours.
-- **Keep preview links private.** Anyone with a link can use the session and spend its AI calls.
+- Live runs execute on the **PDD Prompt Interpreter**. Each link expires after 24 hours.
+- **Keep run links private.** Anyone with a link can use the session and spend its AI calls.
 - `pdd test` checks every Story against your prompts. Your agent runs it for you.
-- **No account yet?** You still get the plain-English summary in chat, and all local checks still run.
+- **Need access?** Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with your `gh` GitHub account (step 2). Offline checks (`pdd lint`, `pdd prove`) still run locally.
 
 ## 5. Review and ship
 
@@ -179,8 +183,8 @@ See the [CLI reference](cli.md) for every command and flag.
 
 - **Mark a repo as a PDD repo for teammates:** Run `pdd init` from the Git worktree. It adds or refreshes a four-line Prompt Space first block in `AGENTS.md` and in `CLAUDE.md` when Claude Code is detected or the file exists. It also reports the detected language and test command.
 - **Tab completion:** Add `source <(pdd completion zsh)` to `~/.zshrc` (after `compinit`), or `source <(pdd completion bash)` to `~/.bashrc`.
-- **Project rules (`pdd.json`):** Customize lint rules and real-path checks. See [Project lint and verification rules](cli-internals.md#project-lint-and-verification-rules).
-- **Multiple agent accounts:** Configure named accounts in `~/.config/pdd/agents.json`. See [Many accounts](cli-internals.md#many-accounts).
+- **Project rules (`pdd.json`):** Customize lint rules and real-path checks. See [Project lint and verification rules](internal/cli-internals.md#project-lint-and-verification-rules).
+- **Multiple agent accounts:** Configure named accounts in `~/.config/pdd/agents.json`. See [Many accounts](internal/cli-internals.md#many-accounts).
 
 <a id="23-start-autopilot-on-your-repository"></a>
 <a id="clean-up-after-a-run"></a>
@@ -207,14 +211,14 @@ uv tool upgrade pdd-cli && pdd setup
 
 Start a new agent chat after updating so your agent loads the updated skill.
 
-To uninstall, run `npm uninstall -g @promptdriven/pdd` or `uv tool uninstall pdd-cli`. To also remove skill folders and local state, see [Uninstall](cli-internals.md#uninstall).
+To uninstall, run `npm uninstall -g @promptdriven/pdd` or `uv tool uninstall pdd-cli`. To also remove skill folders and local state, see [Uninstall](internal/cli-internals.md#uninstall).
 
 <a id="12-known-limits"></a>
 
 ## Known limits
 
 - PDD is tested on macOS and Linux.
-- Live previews and `pdd test` require an approved account. All other parts of PDD work locally without an account.
+- Live prompt runs (`pdd .`) and hosted prompt tests (`pdd test`) require PDD Cloud sign-in (`gh auth login` and [promptdriven.ai/login](https://promptdriven.ai/login)). Offline commands (`pdd lint`, `pdd status`, `pdd prove`) work locally.
 - Without `--agent NAME`, PDD picks the first ready agent automatically.
 - Read the test results and `pdd prove` output before merging a pull request.
 

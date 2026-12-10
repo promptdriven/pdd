@@ -44,9 +44,9 @@ timer: 1000ms
 - `pdd lint` checks file-name case, inert XML and `viewBox` offline.
 - **Illustrative vs. comparison reference:** declare fidelity (**Relational**, **Measured**, or **Exact**). `pdd test --screen URL --drawing PATH [--look]` matches every visible non-`context-only` `id` and `<text>` literally, so comparison drawings must match seeded preview values.
 
-## 4. Try and test the screen
+## 4. Run and test the screen
 
 - `pdd prompts/<app>.prompt.md` opens the screen. Add `--new` after a prompt change.
 - A Story opens the screen with a `render` step. It sends each click, key, form or timer tick as a `handle_event` step. [stories.md](stories.md) shows the event shapes.
-- Before the pre-code pause, you can check the live screen with the `pdd mcp` try tools or `pdd prompts/<app>.prompt.md --no-open --no-wait`.
+- Before the pre-code pause, you can check the live screen with the `pdd mcp` Prompt Interpreter tools or `pdd prompts/<app>.prompt.md --no-open --no-wait`.
 - **Link privacy & approvals:** keep Prompt Interpreter URLs private (never paste into files, PRs, issues, or shared channels). Only the person saves cases or approves expected values — never call `try_save_case` or invent expected values.
