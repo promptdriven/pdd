@@ -46,7 +46,7 @@ fn contract_anchor_finding(
     )
 }
 
-fn find_exact_case_on_disk(
+pub(crate) fn find_exact_case_on_disk(
     real_root: &Path,
     rel_path: &str,
     dir_cache: &mut HashMap<PathBuf, Vec<String>>,
