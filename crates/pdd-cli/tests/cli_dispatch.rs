@@ -613,37 +613,18 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
         "expected target line in stdout={aff_stdout}"
     );
 
-    // 9. Unique prompt stem (`pdd adder --help`) from subdirectory `sub/` resolves `prompts/adder.prompt.md` cleanly
+    // 9. Unique prompt stem (`pdd adder --help`) from subdirectory `sub/` resolves `prompts/adder.prompt.md` cleanly.
+    // Use `kind: native-only` frontmatter so `@promptdriven/runtime-client` (2.2.0 through 2.4.0+)
+    // rejects the non-CLI prompt offline with exit 125 without requiring hosted `gh auth` admission.
     fs::write(
         tmp.path().join("prompts/adder.prompt.md"),
-        r#"# Adder
+        r#"---
+kind: native-only
+reason: local non-CLI fixture used to verify prompt-stem dispatch from subdirectories
+---
+# Adder
 
-<details><summary>Runtime interface</summary>
-
-```json
-{
-  "schema_version": "prompt-runtime.interface.v1",
-  "status": "approved",
-  "entries": [
-    {
-      "operation": "add",
-      "input_schema": {
-        "type": "object",
-        "properties": { "a": { "type": "number" }, "b": { "type": "number" } },
-        "required": ["a", "b"]
-      },
-      "result_schema": {
-        "type": "object",
-        "properties": { "sum": { "type": "number" } }
-      }
-    }
-  ],
-  "conventions": [],
-  "resources": [],
-  "calls": []
-}
-```
-</details>
+Non-CLI test fixture.
 "#,
     )
     .unwrap();

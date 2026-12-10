@@ -774,13 +774,29 @@ exit 0
 
     // 1. Standalone `pdd test --jit --json` materializes embedded bridge, auto-installs
     //    @promptdriven/runtime-client on first run, and serves compiled v1 Short-JSON overlay.
-    let out = Command::new(&standalone_bin)
-        .args(["test", "--jit", "--json"])
-        .current_dir(&sb.repo)
-        .env_clear()
-        .envs(&env)
-        .output()
-        .unwrap();
+    //    Retry briefly on Linux ETXTBSY (Text file busy) if a sibling test thread forked while
+    //    `standalone_bin` was being copied above.
+    let out = {
+        let mut attempt = 0;
+        loop {
+            let res = Command::new(&standalone_bin)
+                .args(["test", "--jit", "--json"])
+                .current_dir(&sb.repo)
+                .env_clear()
+                .envs(&env)
+                .output();
+            match res {
+                Ok(output) => break output,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(err) => panic!("failed to run standalone_bin: {err}"),
+            }
+        }
+    };
     assert_eq!(
         out.status.code(),
         Some(0),
