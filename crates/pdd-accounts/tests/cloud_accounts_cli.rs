@@ -1076,25 +1076,30 @@ fn accounts_use_and_next_for_agy_emit_quoted_pdd_agy_command_without_leasing_or_
         ),
     ]);
 
-    // Case-insensitive lookup emits the resolved canonical label.
+    // Case-insensitive lookup persists the default `active.agy` seat with zero lease POSTs.
     let (exit_simple, msg_simple) = run_cmd(
         "accounts.use",
         &["TEST-AGY2"],
-        vec![],
+        vec![("--provider", AccountsOptionValue::Text("agy".to_string()))],
         temp.path(),
         &env,
         None,
     );
-    assert_eq!(exit_simple, 2, "{msg_simple}");
-    let simple_lines: Vec<&str> = msg_simple.lines().collect();
-    assert_eq!(simple_lines.len(), 2, "{msg_simple}");
-    assert_eq!(
-        simple_lines[0],
-        "Select an agy account with: pdd agy --account test-agy2"
-    );
-    assert!(simple_lines[1].contains("--account"));
-    assert!(simple_lines[1].contains("--conversation=ID"));
+    assert_eq!(exit_simple, 0);
+    assert!(msg_simple.contains("Default agy account set to \"test-agy2\""));
+    assert!(msg_simple.contains("pdd agy --account test-agy2"));
     assert!(!msg_simple.contains("pdd-agy"));
+    let state_after_simple: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        state_after_simple["active"]["agy"]["account_id"],
+        "acc_agy_simple"
+    );
+    assert_eq!(state_after_simple["active"]["agy"]["label"], "test-agy2");
+    assert_eq!(
+        state_after_simple["active"]["codex"]["account_id"],
+        "acc_codex_1"
+    );
 
     // Legacy label containing backslash, apostrophe, and spaces is shell-quoted safely.
     let (exit_legacy, msg_legacy) = run_cmd(
@@ -1105,16 +1110,16 @@ fn accounts_use_and_next_for_agy_emit_quoted_pdd_agy_command_without_leasing_or_
         &env,
         None,
     );
-    assert_eq!(exit_legacy, 2, "{msg_legacy}");
-    let legacy_lines: Vec<&str> = msg_legacy.lines().collect();
-    assert_eq!(legacy_lines.len(), 2, "{msg_legacy}");
+    assert_eq!(exit_legacy, 0);
+    assert!(msg_legacy.contains(r"pdd agy --account 'legacy'\\'seat'\''s 1'"));
+    let state_after_legacy: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
     assert_eq!(
-        legacy_lines[0],
-        r"Select an agy account with: pdd agy --account 'legacy'\\'seat'\''s 1'"
+        state_after_legacy["active"]["agy"]["account_id"],
+        "acc_agy_legacy"
     );
-    assert!(legacy_lines[1].contains("--conversation=ID"));
 
-    // `accounts next --provider agy` also points to `pdd agy --account LABEL` with ordering hint.
+    // `accounts next --provider agy` still points to `pdd agy --account LABEL` with ordering hint.
     let (exit_next, msg_next) = run_cmd(
         "accounts.next",
         &[],
@@ -1123,21 +1128,18 @@ fn accounts_use_and_next_for_agy_emit_quoted_pdd_agy_command_without_leasing_or_
         &env,
         None,
     );
-    assert_eq!(exit_next, 2, "{msg_next}");
+    assert_eq!(exit_next, 2);
     assert!(msg_next.starts_with("Select an agy account with: pdd agy --account LABEL\n"));
     assert!(msg_next.contains("--conversation=ID"));
     assert!(!msg_next.contains("pdd-agy"));
 
     // Zero lease POSTs were sent — only read-only GET /v1/accounts lookups.
     let reqs = server.state.lock().unwrap().requests.clone();
-    assert_eq!(reqs.len(), 2, "expected only 2 GET lookups: {reqs:?}");
+    assert_eq!(reqs.len(), 2);
     for req in &reqs {
         assert_eq!(req.method, "GET");
         assert_eq!(req.path, "/v1/accounts");
     }
-
-    // Local accounts-state.json is completely unchanged.
-    assert_eq!(fs::read_to_string(&state_path).unwrap(), initial_state);
 }
 
 #[test]
