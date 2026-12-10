@@ -417,7 +417,10 @@ pub fn classify_install_kind(
         return InstallClassification::invalid(Some(real));
     };
     if let Some(u) = uid {
-        if metadata_uid(&info) != u || metadata_uid(&prefix_info) != u {
+        let pkg_uid = metadata_uid(&info);
+        let prefix_uid = metadata_uid(&prefix_info);
+        if pkg_uid != u || prefix_uid != u {
+            let hint = unowned_npm_global_hint(u, pkg_uid, prefix_uid);
             return InstallClassification {
                 kind: "unowned-prefix".to_string(),
                 prefix: Some(prefix),
@@ -426,7 +429,7 @@ pub fn classify_install_kind(
                 package_name: None,
                 is_legacy_unscoped: false,
                 real_package_root: Some(real),
-                hint: Some("npm install -g @promptdriven/pdd && pdd setup".to_string()),
+                hint: Some(hint.to_string()),
             };
         }
     }
@@ -686,6 +689,14 @@ pub fn format_npm_uninstall_command(install: &InstallClassification) -> String {
     format!("npm uninstall -g --prefix {} pdd", quote_shell_arg(&prefix))
 }
 
+fn unowned_npm_global_hint(invoking_uid: u32, pkg_uid: u32, prefix_uid: u32) -> &'static str {
+    if cfg!(unix) && invoking_uid != 0 && (pkg_uid == 0 || prefix_uid == 0) {
+        "sudo npm install -g @promptdriven/pdd && pdd setup"
+    } else {
+        "npm install -g @promptdriven/pdd && pdd setup"
+    }
+}
+
 fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
@@ -696,5 +707,30 @@ fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
     {
         let _ = meta;
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unowned_npm_global_hint;
+
+    #[test]
+    fn unowned_npm_global_hint_uses_sudo_only_for_root_owned_prefix_or_pkg_on_unix() {
+        let root_expected = if cfg!(unix) {
+            "sudo npm install -g @promptdriven/pdd && pdd setup"
+        } else {
+            "npm install -g @promptdriven/pdd && pdd setup"
+        };
+        assert_eq!(unowned_npm_global_hint(1000, 0, 0), root_expected);
+        assert_eq!(unowned_npm_global_hint(1000, 1000, 0), root_expected);
+        assert_eq!(unowned_npm_global_hint(1000, 0, 1000), root_expected);
+        assert_eq!(
+            unowned_npm_global_hint(1000, 1001, 1001),
+            "npm install -g @promptdriven/pdd && pdd setup"
+        );
+        assert_eq!(
+            unowned_npm_global_hint(0, 1000, 1000),
+            "npm install -g @promptdriven/pdd && pdd setup"
+        );
     }
 }

@@ -1163,9 +1163,35 @@ fn refuse_update(
         &root.to_string_lossy(),
         opts.home.map(|h| h.to_string_lossy()).as_deref(),
     );
+    let fix_block = if install.kind == "unowned-prefix" {
+        if hint.starts_with("sudo ") {
+            let installed_pkg = if root.ends_with("@promptdriven/pdd") {
+                "@promptdriven/pdd"
+            } else if root.file_name().and_then(|n| n.to_str()) == Some("pdd") {
+                "pdd"
+            } else {
+                "@promptdriven/pdd"
+            };
+            [
+                format!("Run `{hint}` (elevates only npm, not `pdd setup`)."),
+                "       Or switch to a user-owned npm prefix (`~/.npm-global`) so future upgrades need no sudo:".to_string(),
+                "         npm config set prefix ~/.npm-global".to_string(),
+                "         export PATH=\"$HOME/.npm-global/bin:$PATH\"  # add ~/.npm-global/bin to PATH in your shell profile".to_string(),
+                "         npm install -g @promptdriven/pdd && pdd setup".to_string(),
+                format!("         sudo npm uninstall -g {installed_pkg}"),
+            ]
+            .join("\n")
+        } else {
+            format!(
+                "Run `{hint}` using a user-owned npm prefix (`npm config set prefix ~/.npm-global`, then add `~/.npm-global/bin` to `PATH`), or upgrade as the directory owner."
+            )
+        }
+    } else {
+        format!("Run `{hint}`.")
+    };
     let _ = writeln!(
         stderr,
-        "pdd update skips {} ({pkg_shown}).\n  Invariant: pdd update requires a supported, user-owned installation.\n  Fix: Run `{hint}`.\n  Rerun: pdd --version",
+        "pdd update skips {} ({pkg_shown}).\n  Invariant: pdd update requires a supported, user-owned installation.\n  Fix: {fix_block}\n  Rerun: pdd --version",
         skip_label(&install.kind),
     );
     CliUpdateResult {
