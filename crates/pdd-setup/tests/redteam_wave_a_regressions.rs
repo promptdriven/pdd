@@ -399,14 +399,11 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
     );
 
     // 2. Real `node` on PATH (mock script printing v23.4.5): probes actual version!
+    //    Keep PATH isolated to `bin_dir` so a global `/usr/bin/pdd` on the host does not leak in.
     let fake_node = bin_dir.join("node");
     fs::write(&fake_node, "#!/bin/sh\necho v23.4.5\n").unwrap();
     fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut env_with_node = env_no_node.clone();
-    env_with_node.insert(
-        "PATH".to_string(),
-        format!("{}:/usr/bin:/bin", bin_dir.display()),
-    );
+    let env_with_node = env_no_node.clone();
     let report_with_node = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: Some(&pdd_bin),

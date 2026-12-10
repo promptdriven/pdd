@@ -228,7 +228,33 @@ fn run_pdd(args: &[&str], cwd: &Path, env: &BTreeMap<String, String>) -> Output 
         .unwrap()
 }
 
-/// `first`, then only system folders for `git`, so no other `pdd` install is on PATH.
+/// `first`, plus an isolated bin dir symlinking only basic system tools (`git`, `sh`, etc.),
+/// so no global `/usr/bin/pdd` install on the host ever leaks onto PATH.
+#[cfg(unix)]
+fn path_with(first: &Path) -> String {
+    use std::os::unix::fs::symlink;
+    let sys_bin = first.parent().unwrap_or(first).join(format!(
+        ".sys-bin-{}",
+        first.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let _ = fs::create_dir_all(&sys_bin);
+    for tool in ["git", "sh", "env", "cat", "rm", "mkdir", "cp", "mv", "pwd"] {
+        let dst = sys_bin.join(tool);
+        if dst.exists() {
+            continue;
+        }
+        for dir in ["/usr/bin", "/bin"] {
+            let src = Path::new(dir).join(tool);
+            if src.exists() {
+                let _ = symlink(&src, &dst);
+                break;
+            }
+        }
+    }
+    format!("{}:{}", first.display(), sys_bin.display())
+}
+
+#[cfg(not(unix))]
 fn path_with(first: &Path) -> String {
     format!("{}:/usr/bin:/bin", first.display())
 }
@@ -758,11 +784,7 @@ exit 0
 
     let mut env = base_env(
         &sb,
-        &format!(
-            "{}:{}:/usr/bin:/bin",
-            sb.fake_bin.display(),
-            node_dir.display()
-        ),
+        &format!("{}:{}", sb.fake_bin.display(), path_with(&node_dir)),
     );
     // Allow first-run auto-install and do NOT set PDD_JIT_BRIDGE_PATH or PDD_PACKAGE_ROOT.
     env.remove("PDD_RUNTIME_CLIENT_NO_INSTALL");
