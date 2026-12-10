@@ -385,6 +385,7 @@ pub fn resolve_help_doc_paths(opts: &RunCliOptions<'_>) -> Option<(PathBuf, Path
     }
     if let Some(ref h) = home {
         skill_dirs.push(h.join(".codex/skills/pdd"));
+        skill_dirs.push(h.join(".gemini/skills/pdd"));
         skill_dirs.push(h.join(".gemini/config/skills/pdd"));
     }
 

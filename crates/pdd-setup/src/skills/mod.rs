@@ -476,6 +476,13 @@ pub(crate) fn resolve_claude_base(home: &Path, claude_config_dir: Option<&Path>)
     }
 }
 
+fn antigravity_skill_roots(home: &Path) -> [PathBuf; 2] {
+    [
+        home.join(".gemini/skills"),
+        home.join(".gemini/config/skills"),
+    ]
+}
+
 fn user_agent_skill_roots(
     home: &Path,
     claude_config_dir: Option<&Path>,
@@ -485,8 +492,7 @@ fn user_agent_skill_roots(
     if !home.as_os_str().is_empty() {
         roots.push(home.join(".agents/skills"));
         roots.push(home.join(".codex/skills"));
-        roots.push(home.join(".gemini/config/skills"));
-        roots.push(home.join(".gemini/skills"));
+        roots.extend(antigravity_skill_roots(home));
     }
     if let Some(ch) = codex_home.filter(|p| p.is_absolute()) {
         roots.push(ch.join("skills"));
@@ -825,7 +831,6 @@ pub fn setup_skills(opts: &SetupSkillsOptions<'_>) -> Result<Vec<AgentSkillSetup
     let codex_root = opts.home.join(".agents/skills");
     let claude_root = resolve_claude_base(opts.home, opts.claude_config_dir).join("skills");
     let plugin_managed = has_claude_plugin_install(opts.home, opts.claude_config_dir);
-    let agy_root = opts.home.join(".gemini/config/skills");
 
     let mut results = vec![
         setup_agent(
@@ -848,19 +853,26 @@ pub fn setup_skills(opts: &SetupSkillsOptions<'_>) -> Result<Vec<AgentSkillSetup
         ),
     ];
 
-    if has_antigravity_install(opts.home, opts.env) || has_owned_skill(&agy_root, &ctx) {
-        results.push(setup_agent(
-            "Antigravity",
-            agy_root.clone(),
-            &[agy_root],
-            None,
-            &bundle.skills,
-            &bundle.version,
-            &ctx,
-        ));
+    let mut seen: HashSet<PathBuf> = results.iter().map(|r| canonical_path(&r.root)).collect();
+    let agy_detected = has_antigravity_install(opts.home, opts.env);
+    for agy_root in antigravity_skill_roots(opts.home) {
+        if agy_detected || has_owned_skill(&agy_root, &ctx) {
+            let key = canonical_path(&agy_root);
+            if !seen.insert(key) {
+                continue;
+            }
+            results.push(setup_agent(
+                "Antigravity",
+                agy_root.clone(),
+                &[agy_root],
+                None,
+                &bundle.skills,
+                &bundle.version,
+                &ctx,
+            ));
+        }
     }
 
-    let mut seen: HashSet<PathBuf> = results.iter().map(|r| canonical_path(&r.root)).collect();
     for root in secondary_codex_roots(opts.home, opts.codex_home) {
         let key = canonical_path(&root);
         if !seen.insert(key) {
@@ -949,7 +961,7 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
     if !claude_plugin {
         candidates.push(claude_root.clone());
     }
-    candidates.push(opts.home.join(".gemini/config/skills"));
+    candidates.extend(antigravity_skill_roots(opts.home));
 
     let mut seen = HashSet::new();
     let mut inspected_roots = Vec::new();
@@ -1116,7 +1128,7 @@ pub fn find_skills(
     }
     claude_read.push(claude_root.clone());
 
-    let agy_read = vec![home.join(".gemini/config/skills")];
+    let agy_read = antigravity_skill_roots(home).to_vec();
 
     let mut results = Vec::new();
     for (agent, read) in [
@@ -1161,7 +1173,9 @@ pub fn find_skills(
         extra_candidates.push((cwd.join(".claude/skills"), "Claude", "project"));
     }
     extra_candidates.push((claude_root, "Claude", "user"));
-    extra_candidates.push((home.join(".gemini/config/skills"), "Antigravity", "user"));
+    for agy_root in antigravity_skill_roots(home) {
+        extra_candidates.push((agy_root, "Antigravity", "user"));
+    }
 
     for (folder, agent, scope) in extra_candidates {
         let key = canonical_path(&folder);

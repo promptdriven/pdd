@@ -396,9 +396,16 @@ pub(super) fn check_skills_health(
     if let Some(h) = home_path {
         candidates.push(Candidate {
             agent: "Antigravity",
-            root: h.join(".gemini/config/skills"),
+            root: h.join(".gemini/skills"),
             primary: false,
             required: agy_detected,
+            plugin_managed: None,
+        });
+        candidates.push(Candidate {
+            agent: "Antigravity",
+            root: h.join(".gemini/config/skills"),
+            primary: false,
+            required: false,
             plugin_managed: None,
         });
         candidates.push(Candidate {
