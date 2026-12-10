@@ -26,6 +26,7 @@ use crate::stuck_watch::{
 use crate::test_isolation::{
     compare_failed_test_against_base, format_test_id_list, BaseTestComparison,
 };
+use pdd_core::cli_version::{check_repo_cli_version, current_cli_version};
 use pdd_core::ownership::is_test_owned_path;
 use pdd_core::verify_paths::{
     classify_recipe_tier, detect_host_capabilities, format_proof_tiers_line,
@@ -718,6 +719,8 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
     rec_map.insert("expect".into(), json!(expect));
     rec_map.insert("base".into(), summarize_phase_json(base_phase.as_ref()));
     rec_map.insert("head".into(), summarize_phase_json(head_phase.as_ref()));
+    let cli_version_check = check_repo_cli_version(root, current_cli_version());
+    rec_map.insert("cliVersionCheck".into(), cli_version_check.to_prove_json());
     rec_map.insert("notProvedReasons".into(), json!(not_proved_reasons));
     let receipt = Value::Object(rec_map);
 
@@ -726,29 +729,30 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
             "{}\n",
             serde_json::to_string_pretty(&receipt).unwrap_or_default()
         ));
-    } else if outcome == OUTCOME_PROVED {
-        let short_sha: String = base_sha.chars().take(7).collect();
-        let _ = write_stdout_epipe_safe(&format!(
-            "Proved: `{test}` failed on base ({short_sha}) with expected {} and passed on head.\n",
-            serde_json::to_string(expect).unwrap_or_else(|_| format!("\"{expect}\""))
-        ));
     } else {
-        let detail = not_proved_reasons.first().cloned().unwrap_or_else(|| {
-            format!(
-                "base exit {}, head exit {}",
-                base_phase
-                    .as_ref()
-                    .and_then(|p| p.exit_code())
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "none".to_string()),
-                head_phase
-                    .as_ref()
-                    .and_then(|p| p.exit_code())
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "none".to_string())
-            )
-        });
-        write_stderr_safe(&format!("{outcome} [{reason}]: {detail}\n"));
+        for line in cli_version_check.warning_lines("Warning: CLI version: ", "  fix: ") {
+            let _ = write_stdout_epipe_safe(&format!("{line}\n"));
+        }
+        if outcome == OUTCOME_PROVED {
+            let short_sha: String = base_sha.chars().take(7).collect();
+            let _ = write_stdout_epipe_safe(&format!(
+                "Proved: `{test}` failed on base ({short_sha}) with expected {} and passed on head.\n",
+                serde_json::to_string(expect).unwrap_or_else(|_| format!("\"{expect}\""))
+            ));
+        } else {
+            let exit_of = |p: Option<&WatchedShellPhase>| {
+                p.and_then(WatchedShellPhase::exit_code)
+                    .map_or_else(|| "none".to_string(), |c| c.to_string())
+            };
+            let detail = not_proved_reasons.first().cloned().unwrap_or_else(|| {
+                format!(
+                    "base exit {}, head exit {}",
+                    exit_of(base_phase.as_ref()),
+                    exit_of(head_phase.as_ref())
+                )
+            });
+            write_stderr_safe(&format!("{outcome} [{reason}]: {detail}\n"));
+        }
     }
 
     ProveOutput {
@@ -803,6 +807,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     };
     let effective_base = base_sha.as_deref().or(base_ref.as_deref());
     let mut completed_phases: Vec<Value> = Vec::new();
+    let cli_version_check = check_repo_cli_version(&root, current_cli_version());
 
     let lint = lint_repo_project(ProjectLintRequest {
         root: &root,
@@ -848,6 +853,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             "touchedFiles": [],
             "changedSurfaces": [],
             "completedPhases": completed_phases,
+            "cliVersionCheck": cli_version_check.to_prove_json(),
             "lint": { "ok": lint.ok(), "errors": lint.errors(), "warnings": lint.warnings() },
             "diff": { "ok": false, "errors": diff_errs, "advisories": diff.advisories() },
             "test": Value::Null,
@@ -1775,6 +1781,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         json!(matched_res.changed_surfaces()),
     );
     receipt_map.insert("completedPhases".into(), json!(completed_phases));
+    receipt_map.insert("cliVersionCheck".into(), cli_version_check.to_prove_json());
     if let Some(ref ap) = aborted_phase {
         receipt_map.insert("abortedPhase".into(), json!(ap));
     }
@@ -1867,6 +1874,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     let mut step_lines = vec![format!(
         "Compared with {base_ref_disp} ({sha7}){scope_suffix}:"
     )];
+    step_lines.extend(cli_version_check.warning_lines("  ⚠ CLI version: ", "    fix: "));
     if lint.ok() {
         step_lines.push("  ✓ Lint clean".to_string());
     } else {

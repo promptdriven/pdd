@@ -1,3 +1,5 @@
+pub use pdd_infra::cli_version;
+
 pub mod discovery;
 pub mod graph;
 pub mod markdown;
