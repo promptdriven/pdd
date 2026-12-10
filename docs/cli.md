@@ -11,12 +11,12 @@ To see the same list in your terminal, run `pdd --help` or `pdd <command> --help
 | `pdd setup` | Install the PDD skill for your agents and offer repository setup in an interactive Git worktree. |
 | `pdd doctor` | Check your install. It prints the fix for each problem. |
 | `pdd status` | See the prompts, Stories and tests of this repo. It works offline. |
-| `pdd .` | Open a live preview of the whole project. |
+| `pdd run .` | Open a live preview of the whole project (shorthand: `pdd .`). |
 | `pdd test` | Check your Stories against your prompts. |
 | `pdd prove` | Check that the real code does what the prompts say. |
 | `pdd update` | Update pdd and the skill. |
 
-`pdd .` and `pdd test` run on the PDD interpreter, so they need a [sign-in](USAGE.md#2-sign-in-for-live-previews-optional). The other five need no account.
+`pdd run` and `pdd test` run on the Prompt Interpreter, so they need a [sign-in](USAGE.md#2-sign-in-for-live-previews-optional). The other five need no account.
 
 ## All commands
 
@@ -25,9 +25,9 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | Group | Commands |
 |---|---|
 | [Set up your machine and repo](#set-up-your-machine-and-repo) | `pdd setup`, `pdd init`, `pdd status`, `pdd owner`, `pdd update`, `pdd doctor` |
-| [Check, try and prove prompts](#check-try-and-prove-prompts) | `pdd lint`, `pdd test`, `pdd prove`, `pdd <PROMPT.md\|STORY\|.>` |
+| [Check, run and prove prompts](#check-run-and-prove-prompts) | `pdd lint`, `pdd test`, `pdd prove`, `pdd run <PROMPT.md\|STORY\|.>` |
 | [Autopilot on this machine](#autopilot-on-this-machine) | `pdd autopilot`, `pdd metrics` |
-| [Try tools for your agent](#try-tools-for-your-agent) | `pdd mcp` |
+| [Prompt Interpreter MCP tools](#prompt-interpreter-mcp-tools) | `pdd mcp` |
 | [Other commands](#other-commands) | `pdd help`, `pdd --version`, `pdd completion`, `pdd jobs`, `pdd vector export` |
 | [Advanced](#advanced) | `pdd accounts`, `pdd product` |
 
@@ -58,7 +58,7 @@ Run `pdd init` to set up repository instructions explicitly, including in script
 
 More detail: [Setup, skills and health checks](cli-internals.md#setup-skills-and-health-checks), [Inspect authored files](cli-internals.md#inspect-authored-files), [Find the prompt that owns a file](cli-internals.md#find-the-prompt-that-owns-a-file), [Inspect changed code files](cli-internals.md#inspect-changed-code-files-against-owning-prompts).
 
-## Check, try and prove prompts
+## Check, run and prove prompts
 
 The forms that people use most:
 
@@ -66,30 +66,30 @@ The forms that people use most:
 |---|---|
 | `pdd lint` | Fast offline check of prompts, Stories, and tests |
 | `pdd lint --diff origin/main` | Offline lint plus diff checks against `main` |
-| `pdd test` | Check all Stories on the PDD interpreter |
+| `pdd test` | Check all Stories on the Prompt Interpreter |
 | `pdd test place-order` | Check one Story |
 | `pdd test --lf` | Re-run the last failures |
 | `pdd test --files` | List the exact files a check uploads (offline) |
 | `pdd test --read` | Read saved results |
-| `pdd place-order` | Open one Story in the live preview |
-| `pdd .` | Open the whole project in the live preview |
-| `pdd --stop place-order` | Close the preview link for that Story |
+| `pdd run place-order` | Open one Story in the live preview |
+| `pdd run .` | Open the whole project in the live preview |
+| `pdd run --stop place-order` | Close the preview link for that Story |
 | `pdd prove --base origin/main` | Prove the code against `main` |
 
-`pdd lint` and `pdd prove` run on your machine. `pdd test` and `pdd <PROMPT.md|STORY|.>` run on the PDD interpreter with your `gh` sign-in. A preview link ends after 24 hours. Keep the link private: anyone who has it can use it.
+`pdd lint` and `pdd prove` run on your machine. `pdd test` and `pdd run <PROMPT.md|STORY|.>` (shorthand: `pdd <PROMPT.md|STORY|.>`) run on the Prompt Interpreter with your `gh` sign-in. A preview link ends after 24 hours. Keep the link private: anyone who has it can use it.
 
 <details>
-<summary><b>Every form of <code>pdd test</code>, <code>pdd lint</code>, <code>pdd prove</code> and <code>pdd &lt;PROMPT.md|STORY|.&gt;</code></b></summary>
+<summary><b>Every form of <code>pdd test</code>, <code>pdd lint</code>, <code>pdd prove</code> and <code>pdd run</code></b></summary>
 
 <!-- BEGIN GENERATED: cli-commands:interpreter -->
 | Command | What it does |
 |---|---|
-| `pdd test [PATH\|STORY...] [--lf] [--cache-clear] [--fresh] [--json] [--verbose] [--details] [--timeout MIN] [--batch-timeout MIN] [--maintenance-timeout SEC] [--fail-fast] [--max-calls N]` | Check stories or individual scenario JSON files (tests/<file>.json) on the PDD interpreter with your gh login: automatically reconciles stale prior reservations when present (fail-open with bounded timeout), reuses unchanged passing Stories from .pdd/cache/test/; --lf selects previous failures in scope or uses the normal selection when none match, --cache-clear clears the cache and sends the selected Stories again (the interpreter may reuse saved answers), --fresh bypasses local cache reuse and server-side saved answers (fresh: true; also accepted with --affected and --journeys); sends selected PATH or STORY dependencies (every Story when you name none), waits for every check (no default limit in any shell; --timeout MIN caps each Story wait, --batch-timeout MIN caps the whole batch wait, --maintenance-timeout SEC bounds upstream maintenance waits in seconds, and --fail-fast stops immediately on maintenance) with a progress line every 30 s, then prints one table with report links. Defaults to 12 calls per step, at least 18 and at most 1000; --max-calls accepts 1 to 1000. |
+| `pdd test [PATH\|STORY...] [--lf] [--cache-clear] [--fresh] [--json] [--verbose] [--details] [--timeout MIN] [--batch-timeout MIN] [--maintenance-timeout SEC] [--fail-fast] [--max-calls N]` | Check stories or individual scenario JSON files (tests/<file>.json) on the Prompt Interpreter with your gh login: automatically reconciles stale prior reservations when present (fail-open with bounded timeout), reuses unchanged passing Stories from .pdd/cache/test/; --lf selects previous failures in scope or uses the normal selection when none match, --cache-clear clears the cache and sends the selected Stories again (the interpreter may reuse saved answers), --fresh bypasses local cache reuse and server-side saved answers (fresh: true; also accepted with --affected and --journeys); sends selected PATH or STORY dependencies (every Story when you name none), waits for every check (no default limit in any shell; --timeout MIN caps each Story wait, --batch-timeout MIN caps the whole batch wait, --maintenance-timeout SEC bounds upstream maintenance waits in seconds, and --fail-fast stops immediately on maintenance) with a progress line every 30 s, then prints one table with report links. Defaults to 12 calls per step, at least 18 and at most 1000; --max-calls accepts 1 to 1000. |
 | `pdd test --target code [PATH\|STORY...] [--verbose] [--json]` | Run Story or individual scenario JSON (tests/<file>.json) cases against declared CLI, HTTP, or MCP code targets without AI calls. |
-| `pdd test --target both [STORY...] [--fresh] [--max-calls N] [--timeout MIN] [--verbose] [--json]` | Run the same Story cases on declared code, then on the interpreter (with --no-jit enforced), and report every step and criterion where the two disagree. The interpreter run reuses unchanged passing Stories like pdd test unless --fresh is passed. |
+| `pdd test --target both [STORY...] [--fresh] [--max-calls N] [--timeout MIN] [--verbose] [--json]` | Run the same Story cases on declared code, then on the Prompt Interpreter (with --no-jit enforced), and report every step and criterion where the two disagree. The interpreter run reuses unchanged passing Stories like pdd test unless --fresh is passed. |
 | `pdd test --blind-build [STORY...] [--builds 1\|2] [--agent NAME] [--timeout MIN] [--json]` | Build CLI or HTTP code from the prompts alone with fresh agents that never see the cases or the code, run the Story cases on it, and with 2 builds compare both builds on every case, decision and probe input. |
 | `pdd test --blind-build --resume ID [--timeout MIN] [--json]` | Continue the unfinished agents of a blind build run from their checkpoints, then check and compare again. |
-| `pdd test --jit [STORY...] [--offline] [--json]` | Opt-in Client JIT Check through the local Client JIT host: steps with a validated local artifact run on this machine (0 AI calls), other steps run on the PDD interpreter with your gh login, and interpreter compile hints build new local artifacts. --offline runs only local artifacts and makes no network call. Needs Node.js 22+ (no other pdd command needs Node). --no-jit forces the ordinary interpreter Check, which is also the default. |
+| `pdd test --jit [STORY...] [--offline] [--json]` | Opt-in Client JIT Check through the local Client JIT host: steps with a validated local artifact run on this machine (0 AI calls), other steps run on the Prompt Interpreter with your gh login, and interpreter compile hints build new local artifacts. --offline runs only local artifacts and makes no network call. Needs Node.js 22+ (no other pdd command needs Node). --no-jit forces the ordinary Prompt Interpreter Check, which is also the default. |
 | `pdd test --affected [--cache-clear] [--json] [--details] [--timeout MIN] [--max-calls N]` | Check every affected Story with conservative full fallback and a separate historical baseline report; required full-pass gates still apply. Also accepts --fresh and --batch-timeout MIN. |
 | `pdd test --affected --files [--app-map PATH] [--json]` | Dry-run affected Story selection and list the exact upload files and byte sizes for affected Stories; 0 AI calls, 0 network calls. |
 | `pdd test --journeys [JOURNEY] [--max-calls N]` | Check all root product journeys or one journey. Also accepts --fresh and --batch-timeout MIN. |
@@ -98,7 +98,7 @@ The forms that people use most:
 | `pdd test --read [BATCH\|CALL_ID] [--json] [--details] [--timeout MIN]` | Read saved results (--details includes step and check detail, outputs, errors, calls and draft interfaces; also accepts --batch-timeout MIN); a normal Check held for lint may continue its original checks. Other reads send no work. |
 | `pdd test --retry BATCH [--json] [--details] [--timeout MIN]` | Retry only confirmed unstarted checks from a saved batch, with the same source and call caps (also accepts --batch-timeout MIN); preserve completed and uncertain runs. |
 | `pdd test --retry-unresolved BATCH [--json] [--details] [--timeout MIN] [--batch-timeout MIN] [--max-calls N] [--max-total-calls N] [--fresh]` | Reconcile expired reservations for a saved batch, skip already-passed scenarios, and re-run all non-passed scenarios (partial, unknown, not_run, and failed) in a new check batch. |
-| `pdd test --reconcile REQUEST_ID\|BATCH [--json]` | Read-only reconciliation of a historical CHECK request UUID against the PDD interpreter, or reconcile unresolved prior reservations for a saved local batch ID without replaying checks. |
+| `pdd test --reconcile REQUEST_ID\|BATCH [--json]` | Read-only reconciliation of a historical CHECK request UUID against the Prompt Interpreter, or reconcile unresolved prior reservations for a saved local batch ID without replaying checks. |
 | `pdd test --reconcile-stale [--json]` | Reconcile unresolved stale prior batch reservations for this repository, settling confirmed receipts or expiring reservations past TTL without replaying checks. |
 | `pdd test --explain-bindings [STORY...] [--json]` | Explain local resource edges, fixture selection and repairs before any paid call. |
 | `pdd test --files [PATH\|STORY...] [--app-map PATH] [--json]` | List the exact selected upload files and byte sizes for Stories or individual scenario JSON files (tests/<file>.json); no network. --app-map selects the Prompt Interpreter's app map. |
@@ -108,15 +108,15 @@ The forms that people use most:
 | `pdd lint --graph [--no-git]` | Print the repository's architecture graph (pdd.arch-graph.v1) as JSON: prompts, contracts, drawings, Stories, scenarios, app maps and owned code, and the links between them (0 AI, 0 network, read-only). Takes no targets. |
 | `pdd prove [--base REF] [--focused] [--require-clean] [--timeout MIN] [--verbose] [--json]` | Run offline lint, diff checks, matched verify.paths recipes, formal checks, and repository tests against REF with progress-aware streaming watch (--focused always skips repo-wide verify.test; unmapped surfaces or unrun modified test files stay Not proved; --require-clean fails closed on uncommitted changes instead of warning on a dirty proof; pass --timeout MIN for a hard per-step limit; pass --verbose for formal and proof-tier details). Exits 0 Proved, 1 Failed, 2 Usage, 3 Not proved. |
 | `pdd prove --base REF --test CMD --expect TEXT [--overlay GLOB] [--setup CMD] [--require-clean] [--timeout MIN] [--json]` | Run isolated base-vs-head bug-contrast proof in temporary worktrees: proves CMD fails on base with TEXT and passes on head (progress-aware watch by default or --timeout MIN; --overlay adds extra files alongside changed tests; --require-clean fails closed on uncommitted changes). Exits 0 Proved, 1 Failed, 2 Usage, 3 Not proved. |
-| `pdd [OPTIONS] <PROMPT.md\|app-map.json> [ARGS...]` | Run a prompt program directly on the PDD interpreter (Python-style: options before the file belong to pdd; trailing args pass verbatim to CLI or typed prompts, or use -- to force passthrough). Direct CLI prefix options: --fresh, --data FILE, --show-data, -q/--quiet, and --no-open. Session options (without trailing program args): --new, --page, --cli, --shell, --serve [PORT], --allow-origins CSV, --trust-proxy, --serve-token TOKEN, --serve-header NAME, --max-calls N, --tab, --app-map PATH, --no-open, --no-wait, --agent NAME, and --stop. |
-| `pdd <PROMPT.md\|STORY\|.> [--max-calls N] [--maintenance-timeout S] [--fail-fast] [--tab call\|screen\|terminal\|world] [--app-map PATH] [--new] [--fresh] [--no-open] [--no-wait] [--agent NAME]` | Open the prompt, Story, or whole project (.) automatically on the Prompt Interpreter: a command-line program opens a shell, HTTP routes start on localhost with an example request, screens (including single-file plain-prose UI prompts without app-map.json or Runtime interface) open the Prompt Interpreter Screen page, and typed operations open its Form tab. Make a session on the PDD interpreter with your gh login; it ends in 24 hours. A new session defaults to 400 calls; --max-calls accepts 1 to 1000. --fresh requests fresh uncached interpreter execution (fresh: true; also accepted with --page, --cli and --serve). With terminal stdout or explicit --agent, it stays running to connect your own agent; otherwise it reads saved cases once and returns. --agent selects a configured name or a default Codex, Claude or Gemini; --no-wait skips the bridge. In a terminal it adds each saved test case to the Story's test file. |
-| `pdd <STORY\|.> --live-local --command-manifest PATH [--allow-live-writes] [--new] [--max-calls N] [--tab call\|screen\|terminal\|world] [--no-open]` | Run a Story or project session on the Prompt Interpreter against allow-listed local commands defined in PATH on your machine (stays in the foreground; read-only by default; --allow-live-writes enables manifest write commands with fresh terminal yes confirmation). |
-| `pdd <PROMPT.md\|STORY\|.> --page [--new] [--fresh]` | Open the Prompt Interpreter browser page explicitly. |
-| `pdd <PROMPT.md\|STORY\|.> --cli [--shell] [--max-calls N] [--new] [--fresh]` | Run your program in your terminal through a Prompt Interpreter session; prints a PATH line, or opens a shell with --shell. Use --shell alone to open the shell. |
-| `pdd <PROMPT.md\|STORY\|.> --serve [PORT] [--allow-origins CSV] [--trust-proxy] [--serve-token TOKEN] [--serve-header NAME] [--max-calls N] [--new] [--fresh]` | Serve real HTTP requests through your Prompt Interpreter session on 127.0.0.1 (default port 8080). Opt-in --allow-origins CSV permits listed cross-origin clients (with CORS), --trust-proxy accepts forwarded Host headers from a local tunnel while binding 127.0.0.1, and --serve-token (with optional --serve-header) gates requests behind a bearer or header token. |
-| `pdd --product [--parts PARTS] [--journey JOURNEY] [--max-calls N] [--no-open] [--no-wait]` | Compose declared product maps, data and planned operations into one Prompt Interpreter session. |
-| `pdd --save-last [STORY]` | Save the last terminal command and its output in the original Story test file. |
-| `pdd --stop [STORY\|PROMPT.md]` | Stop the open Prompt Interpreter link of a Story, prompt, or exact Try ID. |
+| `pdd run [OPTIONS] <PROMPT.md\|app-map.json> [ARGS...]` | Run a prompt program directly on the Prompt Interpreter (options before the file belong to pdd; trailing args pass verbatim to CLI or typed prompts, or use -- to force passthrough). Direct CLI prefix options: --fresh, --data FILE, --show-data, -q/--quiet, and --no-open. Session options (without trailing program args): --new, --page, --cli, --shell, --serve [PORT], --allow-origins CSV, --trust-proxy, --serve-token TOKEN, --serve-header NAME, --max-calls N, --tab, --app-map PATH, --no-open, --no-wait, --agent NAME, and --stop. |
+| `pdd run <PROMPT.md\|STORY\|.> [--max-calls N] [--maintenance-timeout S] [--fail-fast] [--tab call\|screen\|terminal\|world] [--app-map PATH] [--new] [--fresh] [--no-open] [--no-wait] [--agent NAME]` | Open the prompt, Story, or whole project (.) automatically on the Prompt Interpreter: a command-line program opens a shell, HTTP routes start on localhost with an example request, screens open the Prompt Interpreter Screen page, and typed operations open its Form tab. Uses your gh sign-in; sessions end after 24 hours and default to 400 calls (--max-calls 1..1000). --fresh requests uncached execution. --agent selects a configured name or default Codex, Claude, Gemini, or Antigravity; --no-wait skips the bridge. |
+| `pdd run <STORY\|.> --live-local --command-manifest PATH [--allow-live-writes] [--new] [--max-calls N] [--tab call\|screen\|terminal\|world] [--no-open]` | Run a Story or project session on the Prompt Interpreter against allow-listed local commands defined in PATH on your machine (stays in the foreground; read-only by default; --allow-live-writes enables manifest write commands with fresh terminal yes confirmation). |
+| `pdd run <PROMPT.md\|STORY\|.> --page [--new] [--fresh]` | Open the Prompt Interpreter browser page explicitly. |
+| `pdd run <PROMPT.md\|STORY\|.> --cli [--shell] [--max-calls N] [--new] [--fresh]` | Run your program in your terminal through a Prompt Interpreter session; prints a PATH line, or opens a shell with --shell. Use --shell alone to open the shell. |
+| `pdd run <PROMPT.md\|STORY\|.> --serve [PORT] [--allow-origins CSV] [--trust-proxy] [--serve-token TOKEN] [--serve-header NAME] [--max-calls N] [--new] [--fresh]` | Serve real HTTP requests through your Prompt Interpreter session on 127.0.0.1 (default port 8080). Opt-in --allow-origins CSV permits listed cross-origin clients (with CORS), --trust-proxy accepts forwarded Host headers from a local tunnel while binding 127.0.0.1, and --serve-token (with optional --serve-header) gates requests behind a bearer or header token. |
+| `pdd run --save-last [STORY]` | Save the last terminal command and its output in the original Story test file. |
+| `pdd run --stop [STORY\|PROMPT.md]` | Stop the open Prompt Interpreter session for a Story, prompt, or run ID. |
+| `pdd [OPTIONS] <PROMPT.md\|STORY\|.> [ARGS...]` | Shorthand alias for pdd run: run a prompt, Story, or whole project (.) directly on the Prompt Interpreter. |
 <!-- END GENERATED: cli-commands:interpreter -->
 
 </details>
@@ -157,12 +157,12 @@ Autopilot reads `WORKFLOW.md` and the files in `.pdd/autopilot/` only from your 
 
 More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-configuration-workflowmd-and-playbooks), [Tick pipeline](cli-internals.md#tick-pipeline-worktrees-and-trust-boundaries), [Circuit breaker and local state](cli-internals.md#post-merge-circuit-breaker-and-local-state).
 
-## Try tools for your agent
+## Prompt Interpreter MCP tools
 
 <!-- BEGIN GENERATED: cli-commands:mcp -->
 | Command | What it does |
 |---|---|
-| `pdd mcp` | Serve the current repository’s Try tools over stdio MCP. |
+| `pdd mcp` | Serve the current repository's Prompt Interpreter run tools over stdio MCP. |
 <!-- END GENERATED: cli-commands:mcp -->
 
 `pdd setup` offers to connect these tools to your agent. Your agent then opens and runs the live preview for you. The tools are `try_open`, `try_state`, `try_run`, `try_observe`, `try_check` and `try_save_case`. More detail: [Try tools](cli-internals.md#try-tools-for-your-agent).
@@ -173,7 +173,7 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 | Command | What it does |
 |---|---|
 | `pdd vector export [INPUT] [--out PATH] [--story PATH] [--entry PATH] [--op OP] [--criterion ID] [--max-steps N] [--split] [--write] [--json]` | Convert formal test specs (pdd.formal-vectors.v1) or Quint ITF traces into pdd lint-clean Short JSON companion vectors offline (dry-run by default; pass --write with --out PATH to write files). |
-| `pdd jobs` | List active and waiting interpreter jobs on this machine without contacting the interpreter. |
+| `pdd jobs` | List active and waiting local Prompt Interpreter jobs on this machine without contacting the remote service. |
 | `pdd jit status [--json]` | Show the Client JIT thermometer for this repository: percent of prompt operations compiled, cached artifacts, invalidated artifacts and AI calls saved. Needs Node.js 22+. |
 | `pdd jit compile [PROMPT] [--operation OP] [--force] [--provider NAME] [--json]` | Compile prompt operations (all, one PROMPT, or one --operation) into local Client JIT artifacts and keep only artifacts that pass the approved cases. --force recompiles cached artifacts; --provider picks the compiler agent (codex, claude, pdd-codex or pdd-claude). Needs Node.js 22+. |
 | `pdd jit invalidate [PROMPT] [--all] [--json]` | Drop the cached Client JIT artifacts of one PROMPT, or of every prompt with --all (name exactly one). Needs Node.js 22+. |
@@ -185,7 +185,7 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 | `pdd help prompting` | Show how to write prompts, Stories and tests, and where the guide is. |
 | `pdd help all` | Show all commands, including advanced tools and compatibility options. |
 | `pdd --version` | Show CLI version. |
-| `pdd -VV [--verbose] [--json]` | Show CLI version, interpreter build SHA (8 chars by default, full 40 chars with --verbose or --json), and supported formats; unknown when unavailable. Uses existing gh sign-in, with no AI call. |
+| `pdd -VV [--verbose] [--json]` | Show CLI version, Prompt Interpreter build SHA (8 chars by default, full 40 chars with --verbose or --json), and supported formats; unknown when unavailable. Uses existing gh sign-in, with no AI call. |
 <!-- END GENERATED: cli-commands:other -->
 
 To turn on tab completion, add `source <(pdd completion zsh)` to `~/.zshrc` (after `compinit`), or `source <(pdd completion bash)` to `~/.bashrc`.
@@ -211,7 +211,7 @@ Most people do not need these commands. Open a group to see its table.
 <details>
 <summary><b>Cloud accounts:</b> <code>pdd accounts</code>, <code>pdd codex</code>, <code>pdd claude</code>, <code>pdd agy</code></summary>
 
-`pdd accounts` manages Codex and Claude logins in PDD Cloud. Your own `~/.codex/auth.json` and `~/.claude` settings stay untouched. PDD never spends a usage-reset credit.
+`pdd accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud. Your own `~/.codex/auth.json`, `~/.claude`, and Antigravity settings stay untouched. PDD never spends a usage-reset credit.
 
 <!-- BEGIN GENERATED: cli-commands:accounts -->
 | Command | What it does |
@@ -231,7 +231,6 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts reset LABEL [--provider codex\|claude] [--credit-id ID] [--dry-run] [--yes] [--json]` | Inspect (--dry-run) or spend a Codex usage-limit reset credit for LABEL (works on cooling seats). |
 | `pdd accounts codex [ARGS...]` | Launch an interactive Codex session with live Cloud account quota monitoring and automatic mid-session resume rotation. |
 | `pdd accounts sync [--provider codex\|claude] [--quiet] [--timeout-ms MS]` | Refresh the PDD-managed login from PDD Cloud when near expiry or at 100% usage; no-op when cached and healthy; fail-open when offline. |
-| `pdd accounts auto on\|off\|status` | Manage the opt-in fail-open shell wrapper in ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish for plain terminal codex and claude launches (off by default). |
 | `pdd accounts pause LABEL [--provider codex\|claude]` | Pause automatic leasing for LABEL. |
 | `pdd accounts unpause LABEL [--provider codex\|claude]` | Resume automatic leasing for LABEL. |
 | `pdd accounts interpreter on\|off LABEL [--provider codex] [--json]` | Enable or disable Prompt Interpreter use of a Codex account (owner or authorized org admin). |

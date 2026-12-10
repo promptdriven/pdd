@@ -134,6 +134,10 @@ fn explicit_routes_sorted() -> Vec<&'static RouteSpec> {
     list
 }
 
+fn run_route() -> Option<&'static RouteSpec> {
+    public_command_routes().iter().find(|r| r.id == "run")
+}
+
 fn direct_route() -> Option<&'static RouteSpec> {
     public_command_routes().iter().find(|r| r.id == "try")
 }
@@ -509,7 +513,12 @@ fn parse_direct_tail(
         return Err(fail());
     }
     if help_requested {
-        return Ok(help_plan(&[".".to_string()], None));
+        let help_prefix = if direct.prefix.is_empty() {
+            vec![".".to_string()]
+        } else {
+            direct.prefix.iter().map(|s| (*s).to_string()).collect()
+        };
+        return Ok(help_plan(&help_prefix, None));
     }
     Ok(ParsedPlan {
         command_id: direct.id.to_string(),
@@ -522,6 +531,62 @@ fn parse_direct_tail(
     })
 }
 
+fn parse_run_subcommand<F>(
+    run_spec: &'static RouteSpec,
+    rest: &[String],
+    resolve_target: &F,
+) -> Result<ParsedPlan, CommandInputError>
+where
+    F: Fn(&str) -> Option<ResolvedDirectTarget>,
+{
+    let run_prefix = vec!["run".to_string()];
+    if rest.is_empty() {
+        return Ok(help_plan(&run_prefix, None));
+    }
+    if rest.len() == 1 && HELP_WORDS.contains(&rest[0].as_str()) {
+        return Ok(help_plan(&run_prefix, None));
+    }
+    if rest.len() == 2
+        && ((HELP_WORDS.contains(&rest[0].as_str()) && rest[1] == "--all")
+            || (rest[0] == "--all" && HELP_WORDS.contains(&rest[1].as_str())))
+    {
+        return Ok(help_plan_ext(&run_prefix, None, true));
+    }
+    if is_direct_prompt_target(&rest[0]) {
+        return Ok(parse_direct_file(
+            run_spec,
+            &rest[0],
+            &rest[1..],
+            BTreeMap::new(),
+        ));
+    }
+    if is_direct_app_map_target(&rest[0]) {
+        return parse_direct_tail(run_spec, rest, BTreeMap::new(), 1);
+    }
+    if rest[0] == "." {
+        return parse_direct_tail(run_spec, &rest[1..], BTreeMap::new(), 0);
+    }
+    if rest[0].starts_with('-') {
+        return parse_direct_leading_options(run_spec, rest, resolve_target);
+    }
+    if let Some(resolved) = resolve_target(&rest[0]) {
+        if resolved.kind == "prompt" {
+            return Ok(parse_direct_file(
+                run_spec,
+                &resolved.operand,
+                &rest[1..],
+                BTreeMap::new(),
+            ));
+        }
+        if resolved.kind == "story" {
+            let mut words = vec![resolved.operand];
+            words.extend_from_slice(&rest[1..]);
+            return parse_direct_tail(run_spec, &words, BTreeMap::new(), 1);
+        }
+    }
+    parse_direct_tail(run_spec, rest, BTreeMap::new(), 1)
+}
+
 fn parse_direct_leading_options<F>(
     direct: &RouteSpec,
     argv: &[String],
@@ -531,14 +596,19 @@ where
     F: Fn(&str) -> Option<ResolvedDirectTarget>,
 {
     if !direct.options.iter().any(|o| o.name == argv[0]) {
-        return Err(fail());
+        return Err(fail_unknown_option(direct, &argv[0]));
     }
+    let help_prefix = if direct.prefix.is_empty() {
+        vec![".".to_string()]
+    } else {
+        direct.prefix.iter().map(|s| (*s).to_string()).collect()
+    };
     let mut prefix_options = BTreeMap::new();
     let mut index = 0usize;
     while index < argv.len() && argv[index].starts_with('-') {
         let word = &argv[index];
         if index + 1 == argv.len() && HELP_WORDS.contains(&word.as_str()) {
-            return Ok(help_plan(&[".".to_string()], None));
+            return Ok(help_plan(&help_prefix, None));
         }
         if word == "--" {
             break;
@@ -737,6 +807,12 @@ where
             return help_for(&tail[..tail.len() - 1], true);
         }
         return help_for(tail, false);
+    }
+
+    if argv[0] == "run" {
+        if let Some(run_spec) = run_route() {
+            return parse_run_subcommand(run_spec, &argv[1..], &resolve_target);
+        }
     }
 
     let matched = find_route(&argv);

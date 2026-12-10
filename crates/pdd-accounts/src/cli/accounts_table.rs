@@ -668,10 +668,12 @@ pub fn render_accounts_table(
             }
         }
         lines.push(String::new());
-        lines.push(
+        let legend = if show_credits {
             "* = seat in use on this machine   % = quota left   RC = reset credits left   times are your time zone"
-                .to_string(),
-        );
+        } else {
+            "* = seat in use on this machine   % = quota left   times are your time zone"
+        };
+        lines.push(legend.to_string());
         if let Some(hint) = format_owned_reauth_hint(&owned_reauth) {
             lines.push(hint);
         }

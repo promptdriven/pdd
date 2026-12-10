@@ -52,11 +52,13 @@ Usage:
   pdd agy --account <label> [AGY_ARGS...]
   pdd agy --pdd-help
 
-Put --account <label> (or --account=<label>) before Antigravity flags such as
---conversation (for example: pdd agy --account <label> --conversation=ID).
-The pdd-agy alias also works.
+Behavior:
+  - Leaves your personal Antigravity login untouched.
+  - Put --account <label> (or --account=<label>) before Antigravity flags such as
+    --conversation (for example: pdd agy --account <label> --conversation=ID).
+  - The pdd-agy alias also works.
 
-Enroll with pdd accounts add --provider agy or pdd accounts import --provider agy.
+Enroll with: pdd accounts add --provider agy  (or: pdd accounts import --provider agy)
 ";
 
 fn root(env: &BTreeMap<String, String>) -> PathBuf {
