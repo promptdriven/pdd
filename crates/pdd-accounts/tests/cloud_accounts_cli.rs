@@ -921,11 +921,8 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_cleans_legacy_blocks() {
 
     // `pdd accounts auto on` is removed and makes zero profile mutations.
     let (c1, m1) = run_cmd("accounts.auto", &["on"], vec![], tmp.path(), &env, None);
-    assert_eq!(c1, 2, "{m1}");
-    assert!(
-        m1.contains("pdd-codex") && m1.contains("pdd-claude"),
-        "{m1}"
-    );
+    assert_eq!(c1, 2);
+    assert!(m1.contains("pdd-codex") && m1.contains("pdd-claude"));
     assert!(fs::symlink_metadata(home.join(".zshrc"))
         .unwrap()
         .file_type()
@@ -976,10 +973,10 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_cleans_legacy_blocks() {
     .unwrap();
     let (cs, ms) = run_cmd("accounts.auto", &["status"], vec![], tmp.path(), &env, None);
     assert_eq!(cs, 0);
-    assert!(ms.contains("Terminal auto-switch: on ("), "{ms}");
+    assert!(ms.contains("Terminal auto-switch: on ("));
 
-    let (c2, m2) = run_cmd("accounts.auto", &["off"], vec![], tmp.path(), &env, None);
-    assert_eq!(c2, 0, "{m2}");
+    let (c2, _m2) = run_cmd("accounts.auto", &["off"], vec![], tmp.path(), &env, None);
+    assert_eq!(c2, 0);
     let after_off = fs::read_to_string(&target_zshrc).unwrap();
     assert!(after_off.contains("export USER_ZSH=1"));
     assert!(!after_off.contains(AUTO_BEGIN));

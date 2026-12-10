@@ -215,11 +215,10 @@ fn accounts_status_after_upgrade_never_reports_auto_switch_on() {
         stdout_is_tty: false,
         stdin_text: None,
     });
-    assert_eq!(res.exit_code(), 0, "{}", res.message());
+    assert_eq!(res.exit_code(), 0);
     assert!(
         res.message().contains("Auto-switch:  off"),
-        "human status must not report auto-switch on:\n{}",
-        res.message()
+        "human status must report Auto-switch: off"
     );
     assert!(!res.message().contains("Auto-switch:  on"));
 
