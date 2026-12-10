@@ -404,7 +404,6 @@ fn handle_next(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudA
             provider: &provider,
             current_account_id: Some(None),
             preferred_label: None,
-            model_group: None,
             skip_account_ids: &skip_ids,
             holder_id: "local-cli",
             update_state: false,

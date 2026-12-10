@@ -16,13 +16,6 @@ pub(crate) enum AgyModelGroup {
 }
 
 impl AgyModelGroup {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Gemini => "gemini",
-            Self::ClaudeGpt => "claude_gpt",
-        }
-    }
-
     pub(crate) fn display_name(self) -> &'static str {
         match self {
             Self::Gemini => "Gemini",
@@ -202,12 +195,10 @@ pub(crate) fn account_unusable_for_group(account: &Value, group: AgyModelGroup) 
 pub(crate) struct AgySelectionPlan {
     pub(crate) preferred_account_id: Option<String>,
     pub(crate) skip_account_ids: Vec<String>,
-    pub(crate) model_group: AgyModelGroup,
     pub(crate) used_gemini_fallback: bool,
     /// Secondary skip list when the primary tier (e.g. depleted-Gemini Claude
     /// seats, or Gemini-healthy seats on plain launch) turns out cooling live.
     pub(crate) fallback_skip_account_ids: Option<Vec<String>>,
-    pub(crate) fallback_model_group: Option<AgyModelGroup>,
     pub(crate) fallback_is_gemini_exhausted: bool,
 }
 
@@ -322,10 +313,8 @@ pub(crate) fn select_agy_candidate(
             AgySelectionPlan {
                 preferred_account_id,
                 skip_account_ids,
-                model_group: AgyModelGroup::Gemini,
                 used_gemini_fallback: false,
                 fallback_skip_account_ids: None,
-                fallback_model_group: None,
                 fallback_is_gemini_exhausted: false,
             }
         }
@@ -354,10 +343,8 @@ pub(crate) fn select_agy_candidate(
                 AgySelectionPlan {
                     preferred_account_id,
                     skip_account_ids: skip_ids_outside(&all_agy, &depleted_gemini),
-                    model_group: AgyModelGroup::ClaudeGpt,
                     used_gemini_fallback: false,
                     fallback_skip_account_ids: fallback_skip,
-                    fallback_model_group: Some(AgyModelGroup::ClaudeGpt),
                     fallback_is_gemini_exhausted: false,
                 }
             } else {
@@ -375,10 +362,8 @@ pub(crate) fn select_agy_candidate(
                 AgySelectionPlan {
                     preferred_account_id,
                     skip_account_ids,
-                    model_group: AgyModelGroup::ClaudeGpt,
                     used_gemini_fallback: false,
                     fallback_skip_account_ids: None,
-                    fallback_model_group: None,
                     fallback_is_gemini_exhausted: false,
                 }
             }
@@ -409,11 +394,8 @@ pub(crate) fn select_agy_candidate(
                 AgySelectionPlan {
                     preferred_account_id,
                     skip_account_ids: skip_ids_outside(&all_agy, &gemini_healthy),
-                    model_group: AgyModelGroup::Gemini,
                     used_gemini_fallback: false,
                     fallback_skip_account_ids: fallback_skip,
-                    fallback_model_group: (!claude_only.is_empty())
-                        .then_some(AgyModelGroup::ClaudeGpt),
                     fallback_is_gemini_exhausted: !claude_only.is_empty(),
                 }
             } else {
@@ -438,10 +420,8 @@ pub(crate) fn select_agy_candidate(
                 AgySelectionPlan {
                     preferred_account_id,
                     skip_account_ids,
-                    model_group: AgyModelGroup::ClaudeGpt,
                     used_gemini_fallback: !claude_healthy.is_empty(),
                     fallback_skip_account_ids: None,
-                    fallback_model_group: None,
                     fallback_is_gemini_exhausted: false,
                 }
             }
@@ -634,14 +614,12 @@ mod tests {
         let plain = select_agy_candidate(&seats, None, None);
         assert_eq!(plain.preferred_account_id.as_deref(), Some("acc-g"));
         assert_eq!(plain.skip_account_ids, ["acc-c"]);
-        assert_eq!(plain.model_group, AgyModelGroup::Gemini);
         assert!(!plain.used_gemini_fallback);
 
         // --model claude-* picks seat-b (0% Gemini / 45% Claude) to save seat-a for Gemini.
         let claude = select_agy_candidate(&seats, Some(AgyModelGroup::ClaudeGpt), None);
         assert_eq!(claude.preferred_account_id.as_deref(), Some("acc-c"));
         assert_eq!(claude.skip_account_ids, ["acc-g"]);
-        assert_eq!(claude.model_group, AgyModelGroup::ClaudeGpt);
     }
 
     #[test]
@@ -689,7 +667,6 @@ mod tests {
         let plain = select_agy_candidate(&seats, None, None);
         assert_eq!(plain.preferred_account_id.as_deref(), Some("acc-c"));
         assert_eq!(plain.skip_account_ids, ["acc-empty"]);
-        assert_eq!(plain.model_group, AgyModelGroup::ClaudeGpt);
         assert!(plain.used_gemini_fallback);
         assert_eq!(
             format_gemini_fallback_notice(

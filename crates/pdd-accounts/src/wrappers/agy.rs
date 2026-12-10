@@ -531,7 +531,6 @@ fn join(
                 request.holder_id = &holder;
                 request.auto_rotate = Some(false);
                 request.preferred_label = Some(preferred_label);
-                request.model_group = requested.map(AgyModelGroup::as_str);
                 request.allow_cooling = true;
                 request.update_state = false;
                 (lease_cloud_account(&request, cwd, env)?, false)
@@ -539,16 +538,10 @@ fn join(
                 let plan = accounts.as_deref().map(|list| {
                     select_agy_candidate(list, requested, pinned_default_id.as_deref())
                 });
-                let primary_model_group = plan
-                    .as_ref()
-                    .map(|p| p.model_group)
-                    .or(requested)
-                    .unwrap_or(AgyModelGroup::Gemini);
                 let mut request = LeaseRequest::for_provider("agy");
                 request.holder_id = &holder;
                 request.auto_rotate = Some(true);
                 request.preferred_label = None;
-                request.model_group = Some(primary_model_group.as_str());
                 request.allow_cooling = false;
                 request.update_state = false;
                 if let Some(ref p) = plan {
@@ -567,10 +560,6 @@ fn join(
                             fb_req.auto_rotate = Some(true);
                             fb_req.current_account_id = Some(None);
                             fb_req.skip_account_ids = fallback_skips;
-                            fb_req.model_group = p
-                                .fallback_model_group
-                                .map(AgyModelGroup::as_str)
-                                .or(Some(primary_model_group.as_str()));
                             fb_req.allow_cooling = false;
                             fb_req.update_state = false;
                             let fb_reply = lease_cloud_account(&fb_req, cwd, env)?;

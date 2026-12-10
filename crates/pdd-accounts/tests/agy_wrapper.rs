@@ -167,7 +167,39 @@ fn handle_http(
         }
         respond_json(socket, json!({}));
     } else if path == "/v1/accounts/lease" {
+        const ALLOWED_LEASE_FIELDS: &[&str] = &[
+            "provider",
+            "current_account_id",
+            "preferred_label",
+            "skip_account_ids",
+            "machine_label",
+            "holder_id",
+            "auto_rotate",
+            "allow_cooling",
+            "allow_provider_fallback",
+        ];
         let request: Value = serde_json::from_slice(&body).unwrap();
+        if let Some(obj) = request.as_object() {
+            let extra: Vec<&str> = obj
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !ALLOWED_LEASE_FIELDS.contains(k))
+                .collect();
+            if !extra.is_empty() {
+                respond_status(
+                    socket,
+                    422,
+                    json!({
+                        "detail": [{
+                            "type": "extra_forbidden",
+                            "loc": ["body", extra[0]],
+                            "msg": "Extra inputs are not permitted"
+                        }]
+                    }),
+                );
+                return;
+            }
+        }
         let account = {
             let mut cloud = captured.lock().unwrap();
             let skip_ids: Vec<&str> = request["skip_account_ids"]
@@ -1481,10 +1513,10 @@ fn model_group_selection_prefers_gemini_first_saves_gemini_for_claude_and_warns_
         let leases = &cloud.captured.lock().unwrap().leases;
         assert_eq!(leases.len(), 2);
         assert_eq!(leases[0]["current_account_id"], "acc_a");
-        assert_eq!(leases[0]["model_group"], "gemini");
+        assert!(leases[0].get("model_group").is_none());
         assert_eq!(leases[0]["skip_account_ids"], json!(["acc_b"]));
         assert_eq!(leases[1]["current_account_id"], "acc_b");
-        assert_eq!(leases[1]["model_group"], "claude_gpt");
+        assert!(leases[1].get("model_group").is_none());
         assert_eq!(leases[1]["skip_account_ids"], json!(["acc_a"]));
     }
 
@@ -1514,9 +1546,9 @@ fn model_group_selection_prefers_gemini_first_saves_gemini_for_claude_and_warns_
         let leases = &cloud.captured.lock().unwrap().leases;
         assert_eq!(leases.len(), 4);
         assert_eq!(leases[2]["current_account_id"], "acc_a");
-        assert_eq!(leases[2]["model_group"], "gemini");
+        assert!(leases[2].get("model_group").is_none());
         assert_eq!(leases[3]["current_account_id"], "acc_b");
-        assert_eq!(leases[3]["model_group"], "claude_gpt");
+        assert!(leases[3].get("model_group").is_none());
     }
 
     // Scenario 3: Both seats at 0% Gemini, seat-b has 45% Claude -> fallback + stderr heads-up.
