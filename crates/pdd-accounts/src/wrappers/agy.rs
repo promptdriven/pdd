@@ -8,20 +8,23 @@ use super::agy_selection::{
     SharedLeaseDisposition,
 };
 use super::session::{
-    assert_safe_runtime_dir, parse_wrapper_leading_args, spawn_session_binary, sweep_live_pids,
-    HeartbeatConfig, HeartbeatHandle, WrapperInvocation, WrapperSignalGuard,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
+    assert_safe_runtime_dir, is_safe_readable_dir, metadata_uid, parse_wrapper_leading_args,
+    read_safe_json_regular_file, spawn_session_binary, sweep_live_pids, HeartbeatConfig,
+    HeartbeatHandle, WrapperInvocation, WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS,
+    MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::client::{heartbeat_cloud_lease, list_cloud_accounts, release_cloud_lease};
-use crate::cloud::state::read_cloud_accounts_state;
+use crate::cloud::state::{
+    read_cloud_accounts_state, resolve_home_dir_opt, AgySessionMetadata, AGY_SESSION_METADATA_FILE,
+};
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
 };
 use crate::leases::{lease_cloud_account, LeaseRequest};
 use pdd_infra::fs_safe::{
-    create_private_dir_atomic, read_json_object_quiet, resolve_absolute, resolve_pdd_state_base,
-    unlink_quiet, write_atomic_private,
+    create_private_dir_atomic, current_uid, read_json_object_quiet, resolve_absolute,
+    resolve_pdd_state_base, unlink_quiet, write_atomic_private,
 };
 use pdd_infra::redact::{redact_secrets, remember_secret};
 use pdd_infra::subprocess::{default_is_pid_alive, signal_to_exit_code};
@@ -819,6 +822,78 @@ impl Drop for LauncherWatch {
     }
 }
 
+fn extract_pid_from_json_file(path: &Path, expected_uid: Option<u32>) -> Option<u32> {
+    let obj = read_safe_json_regular_file(path, expected_uid)?;
+    let pid = obj.get("pid").and_then(Value::as_u64)?;
+    (pid > 0 && pid <= u64::from(u32::MAX)).then_some(pid as u32)
+}
+
+/// Caller must hold the runtime lock on `root`.
+fn sweep_orphaned_runtime_dirs(
+    root: &Path,
+    current_session_name: Option<&str>,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+) {
+    let expected_uid = Some(current_uid());
+    if !is_safe_readable_dir(root, expected_uid) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = root.join(&name);
+        if let Some(suffix) = name.strip_prefix("session-") {
+            if Uuid::parse_str(suffix).is_err() || current_session_name == Some(name.as_str()) {
+                continue;
+            }
+            if !is_safe_readable_dir(&path, expected_uid) {
+                continue;
+            }
+            let mut pids = Vec::with_capacity(2);
+            if let Some(pid) =
+                extract_pid_from_json_file(&path.join(AGY_SESSION_METADATA_FILE), expected_uid)
+            {
+                pids.push(pid);
+            }
+            if let Some(pid) =
+                extract_pid_from_json_file(&path.join("membership.json"), expected_uid)
+            {
+                pids.push(pid);
+            }
+            if !pids.is_empty() && !pids.iter().any(|&pid| is_pid_alive(pid)) {
+                let _ = fs::remove_dir_all(&path);
+            }
+        } else if let Some(suffix) = name.strip_prefix("lease-") {
+            let Ok(group) = Uuid::parse_str(suffix) else {
+                continue;
+            };
+            if !is_safe_readable_dir(&path, expected_uid) {
+                continue;
+            }
+            let pids_dir = path.join("pids");
+            match fs::symlink_metadata(&pids_dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink()
+                        || !meta.file_type().is_dir()
+                        || expected_uid.is_some_and(|u| metadata_uid(&meta) != u)
+                    {
+                        continue;
+                    }
+                    if !sweep_live_pids(&pids_dir, false, is_pid_alive).is_empty() {
+                        continue;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => continue,
+            }
+            clear_shared_group(root, group);
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 fn run_session(
     parsed: super::session::ParsedLeadingArgs,
     cwd: &Path,
@@ -831,22 +906,33 @@ fn run_session(
     let _launcher = LauncherWatch::start(env).map_err(io_error)?;
     let root = root(env);
     assert_safe_runtime_dir(&root, true, None, LOCK_LABEL)?;
+    let personal = resolve_home_dir_opt(env)
+        .ok_or_else(|| io_error("Cannot locate your Antigravity home."))?;
+    let personal_path = cwd.join(personal);
+    create_private_dir_atomic(&personal_path, true).map_err(io_error)?;
+    let canonical_personal = fs::canonicalize(&personal_path).map_err(io_error)?;
+
     let id = Uuid::new_v4();
-    let session = root.join(format!("session-{id}"));
-    create_private_dir_atomic(&session, false).map_err(io_error)?;
+    let session_name = format!("session-{id}");
+    let session = root.join(&session_name);
+    locked(&root, || {
+        sweep_orphaned_runtime_dirs(&root, Some(&session_name), &default_is_pid_alive);
+        create_private_dir_atomic(&session, false).map_err(io_error)?;
+        let meta = AgySessionMetadata::new(&canonical_personal, std::process::id());
+        if let Err(error) = write_json(&session.join(AGY_SESSION_METADATA_FILE), &meta) {
+            let _ = fs::remove_dir_all(&session);
+            return Err(error);
+        }
+        Ok(())
+    })?;
     let _cleanup =
         CleanupProcess::start(id, &root, &session, cwd, env, invocation).map_err(|error| {
             let _ = fs::remove_dir_all(&session);
             io_error(error)
         })?;
 
-    let personal = env
-        .get("HOME")
-        .map(PathBuf::from)
-        .or_else(dirs::home_dir)
-        .ok_or_else(|| io_error("Cannot locate your Antigravity home."))?;
     let home = session.join("home");
-    let profile = Profile::stage(&cwd.join(personal), &home).map_err(io_error)?;
+    let profile = Profile::stage(&canonical_personal, &home).map_err(io_error)?;
     let requested_group = parse_requested_model_group(parsed.rest_args());
     let (member, lease, notice) = join(
         &root,
@@ -1030,5 +1116,118 @@ fn run_agy(
             let _ = writeln!(stderr, "pdd-agy: {}", redact_secrets(error.message(), &[]));
             error.exit_code()
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod startup_gc_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::tempdir;
+
+    #[test]
+    fn sweeps_dead_sessions_and_leases_while_preserving_live_current_and_symlinks() {
+        let tmp = tempdir().unwrap();
+        let runtime = tmp.path().join("agy-runtime");
+        create_private_dir_atomic(&runtime, true).unwrap();
+
+        let live_pid = 42_001u32;
+        let dead_pid = 42_002u32;
+
+        // 1. Dead session with session.json
+        let dead_session_meta = runtime.join(format!("session-{}", Uuid::new_v4()));
+        create_private_dir_atomic(&dead_session_meta, false).unwrap();
+        write_json(
+            &dead_session_meta.join(AGY_SESSION_METADATA_FILE),
+            &AgySessionMetadata::new(tmp.path(), dead_pid),
+        )
+        .unwrap();
+
+        // 2. Dead legacy session with membership.json only
+        let dead_session_legacy = runtime.join(format!("session-{}", Uuid::new_v4()));
+        create_private_dir_atomic(&dead_session_legacy, false).unwrap();
+        write_json(
+            &dead_session_legacy.join("membership.json"),
+            &Membership {
+                group: Uuid::new_v4(),
+                lease_id: "lse_dead".into(),
+                pid: dead_pid,
+            },
+        )
+        .unwrap();
+
+        // 3. Live session
+        let live_session = runtime.join(format!("session-{}", Uuid::new_v4()));
+        create_private_dir_atomic(&live_session, false).unwrap();
+        write_json(
+            &live_session.join(AGY_SESSION_METADATA_FILE),
+            &AgySessionMetadata::new(tmp.path(), live_pid),
+        )
+        .unwrap();
+
+        // 4. Currently starting session (must never be touched even if pid check returns false)
+        let current_name = format!("session-{}", Uuid::new_v4());
+        let current_session = runtime.join(&current_name);
+        create_private_dir_atomic(&current_session, false).unwrap();
+        write_json(
+            &current_session.join(AGY_SESSION_METADATA_FILE),
+            &AgySessionMetadata::new(tmp.path(), dead_pid),
+        )
+        .unwrap();
+
+        // 5. Symlink session pointing outside agy-runtime
+        let outside = tmp.path().join("outside-sentinel");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let sym_session = runtime.join(format!("session-{}", Uuid::new_v4()));
+        symlink(&outside, &sym_session).unwrap();
+
+        // 6. Dead lease pointed to by shared.json
+        let dead_group = Uuid::new_v4();
+        let dead_lease = group_dir(&runtime, dead_group);
+        create_private_dir_atomic(&dead_lease.join("pids"), true).unwrap();
+        write_json(
+            &dead_lease.join("pids").join(dead_pid.to_string()),
+            &json!({ "pid": dead_pid }),
+        )
+        .unwrap();
+        write_json(
+            &runtime.join("shared.json"),
+            &SharedGroup { group: dead_group },
+        )
+        .unwrap();
+
+        // 7. Dead lease without pids directory
+        let empty_dead_lease = group_dir(&runtime, Uuid::new_v4());
+        create_private_dir_atomic(&empty_dead_lease, false).unwrap();
+
+        // 8. Live lease
+        let live_group = Uuid::new_v4();
+        let live_lease = group_dir(&runtime, live_group);
+        create_private_dir_atomic(&live_lease.join("pids"), true).unwrap();
+        write_json(
+            &live_lease.join("pids").join(live_pid.to_string()),
+            &json!({ "pid": live_pid }),
+        )
+        .unwrap();
+
+        // 9. Lease with symlinked pids dir (must fail closed and stay untouched)
+        let sym_pids_lease = group_dir(&runtime, Uuid::new_v4());
+        create_private_dir_atomic(&sym_pids_lease, false).unwrap();
+        symlink(&outside, sym_pids_lease.join("pids")).unwrap();
+
+        sweep_orphaned_runtime_dirs(&runtime, Some(&current_name), &|pid| pid == live_pid);
+
+        assert!(!dead_session_meta.exists());
+        assert!(!dead_session_legacy.exists());
+        assert!(live_session.exists());
+        assert!(current_session.exists());
+        assert!(fs::symlink_metadata(&sym_session).is_ok());
+        assert!(outside.join("keep.txt").exists());
+        assert!(!dead_lease.exists());
+        assert!(!empty_dead_lease.exists());
+        assert!(!runtime.join("shared.json").exists());
+        assert!(live_lease.exists());
+        assert!(sym_pids_lease.exists());
     }
 }
