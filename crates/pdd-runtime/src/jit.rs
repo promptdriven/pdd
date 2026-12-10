@@ -747,7 +747,8 @@ mod tests {
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
         assert!(!id.contains('/') && !id.contains('\\'), "{id}");
-        let real = fs::canonicalize(dir.path()).unwrap();
+        // The id hashes the native spelling, never the Windows verbatim prefix.
+        let real = native_path(&fs::canonicalize(dir.path()).unwrap());
         assert_eq!(
             id,
             format!(
