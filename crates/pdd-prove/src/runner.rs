@@ -18,6 +18,9 @@ use crate::stuck_watch::{
     exec_shell_watched, format_frozen_tail, StuckWatchConfig, WatchedShellPhase,
     DEFAULT_IDLE_WINDOW_MS,
 };
+use crate::test_isolation::{
+    compare_failed_test_against_base, format_test_id_list, BaseTestComparison,
+};
 use pdd_core::ownership::is_test_owned_path;
 use pdd_core::verify_paths::{
     classify_recipe_tier, detect_host_capabilities, format_proof_tiers_line,
@@ -1002,6 +1005,8 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     let mut test_result: Option<Value> = None;
     let mut test_tier_meta: Option<(String, bool, bool)> = None;
     let mut test_failed_msg: Option<String> = None;
+    let mut test_skipped_reason: Option<String> = None;
+    let mut preexisting_base_failures: Vec<String> = Vec::new();
     let mut formal_result: Option<FormalVerificationResult> = None;
     let mut aborted_phase: Option<String> = None;
 
@@ -1384,10 +1389,30 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             formal_result = Some(fr);
         }
 
-        // 2. Run the full repository test suite after fast checks. `--focused` always
-        // skips it (#3972): unmapped surfaces already make the run `Not proved`
-        // through their own reason, so a repo-wide run could not prove them.
-        if !opts.focused {
+        // 2. Run the full repository test suite after fast checks.
+        // Skip repo-wide `verify.test` when:
+        // - `--focused` is passed (#3972/#3949): unmapped surfaces already yield `Not proved`.
+        // - merge-base `verify.test_paths` is declared, zero touched files match it, and
+        //   all changed production surfaces are covered by `verify.paths` (or zero changed) (#3949).
+        let skip_by_test_paths = !opts.focused
+            && !base_verify.test_paths().is_empty()
+            && !base_verify.matches_test_paths(diff.touched_files())
+            && matched_res.unmapped_surfaces().is_empty();
+        if opts.focused {
+            test_skipped_reason = Some("--focused skipped repo-wide verify.test".to_string());
+            completed_phases.push(json!({
+                "phase": "test",
+                "status": "skipped",
+                "reason": "focused"
+            }));
+        } else if skip_by_test_paths {
+            test_skipped_reason = Some("no touched files matched verify.test_paths".to_string());
+            completed_phases.push(json!({
+                "phase": "test",
+                "status": "skipped",
+                "reason": "test_paths"
+            }));
+        } else {
             let test_untrusted = test_command
                 .as_deref()
                 .map(&untrusted_refs_of)
@@ -1426,9 +1451,8 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                 tr_map.insert("durationMs".into(), json!(r.duration_ms()));
                 tr_map.insert("setupError".into(), json!(r.setup_error()));
                 tr_map.insert("summary".into(), json!(r.summary()));
-                test_result = Some(Value::Object(tr_map));
-                test_tier_meta = Some((tc.clone(), r.ok(), test_not_proved));
 
+                let mut tier_not_proved = test_not_proved;
                 if r.timed_out() {
                     aborted_phase = Some("test".to_string());
                     not_proved_reasons.push(format!(
@@ -1480,21 +1504,60 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                     );
                     not_proved_reasons.push(format!("[test-runner-unavailable] {detail}"));
                     completed_phases.push(json!({ "phase": "test", "status": "not-proved" }));
+                } else if r.ok() {
+                    completed_phases.push(json!({ "phase": "test", "status": "ok" }));
                 } else {
-                    if !r.ok() {
-                        test_failed_msg = Some(format!(
-                            "Test suite failed (`{tc}`, exit {}): {}",
-                            r.exit_code()
-                                .map(|c| c.to_string())
-                                .unwrap_or_else(|| "null".to_string()),
-                            r.summary()
-                        ));
+                    let exit_str = r
+                        .exit_code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "null".to_string());
+                    match compare_failed_test_against_base(
+                        &root,
+                        &base_sha,
+                        tc,
+                        diff.touched_files(),
+                        &r,
+                        &scrubbed_env,
+                        &watch_cfg,
+                    ) {
+                        BaseTestComparison::IsolatedPreexisting { preexisting } => {
+                            tr_map.insert("isolatedPreexistingBaseFailures".into(), json!(true));
+                            tr_map.insert("preexistingBaseFailures".into(), json!(preexisting));
+                            tr_map.insert("status".into(), json!("preexisting-base-failures"));
+                            preexisting_base_failures = preexisting;
+                            tier_not_proved = true;
+                            completed_phases.push(json!({
+                                "phase": "test",
+                                "status": "preexisting-base-failures"
+                            }));
+                        }
+                        BaseTestComparison::NewFailures {
+                            new_failures,
+                            preexisting,
+                        } => {
+                            tr_map.insert("newFailures".into(), json!(new_failures));
+                            if !preexisting.is_empty() {
+                                tr_map.insert("preexistingBaseFailures".into(), json!(preexisting));
+                            }
+                            test_failed_msg = Some(format!(
+                                "Test suite failed (`{tc}`, exit {exit_str}) with {} new failing test{} not present in base: {}",
+                                new_failures.len(),
+                                if new_failures.len() == 1 { "" } else { "s" },
+                                format_test_id_list(&new_failures, 8)
+                            ));
+                            completed_phases.push(json!({ "phase": "test", "status": "failed" }));
+                        }
+                        BaseTestComparison::FailClosed => {
+                            test_failed_msg = Some(format!(
+                                "Test suite failed (`{tc}`, exit {exit_str}): {}",
+                                r.summary()
+                            ));
+                            completed_phases.push(json!({ "phase": "test", "status": "failed" }));
+                        }
                     }
-                    completed_phases.push(json!({
-                        "phase": "test",
-                        "status": if r.ok() { "ok" } else { "failed" }
-                    }));
                 }
+                test_result = Some(Value::Object(tr_map));
+                test_tier_meta = Some((tc.clone(), r.ok(), tier_not_proved));
             } else {
                 not_proved_reasons.push(
                     "No verify.test command configured in merge-base pdd.json and no standard test runner detected."
@@ -1702,6 +1765,15 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         json!({ "ok": diff_ok, "errors": combined_diff_errs, "advisories": diff.advisories() }),
     );
     receipt_map.insert("test".into(), test_result.unwrap_or(Value::Null));
+    if let Some(ref skip_reason) = test_skipped_reason {
+        receipt_map.insert("testSkippedReason".into(), json!(skip_reason));
+    }
+    if !preexisting_base_failures.is_empty() {
+        receipt_map.insert(
+            "preexistingBaseFailures".into(),
+            json!(preexisting_base_failures),
+        );
+    }
     receipt_map.insert(
         "formal".into(),
         formal_result
@@ -1772,7 +1844,18 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     }
     if let Some(tr) = receipt.get("test").filter(|v| v.is_object()) {
         let cmd = tr.get("command").and_then(Value::as_str).unwrap_or("");
-        if tr.get("ok").and_then(Value::as_bool) == Some(true) {
+        if tr
+            .get("isolatedPreexistingBaseFailures")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let n = preexisting_base_failures.len();
+            let ids = format_test_id_list(&preexisting_base_failures, 5);
+            step_lines.push(format!(
+                "  ! Tests {cmd} isolated {n} unchanged pre-existing base failure{}: {ids}",
+                if n == 1 { "" } else { "s" }
+            ));
+        } else if tr.get("ok").and_then(Value::as_bool) == Some(true) {
             step_lines.push(format!("  ✓ Tests {cmd} passed"));
         } else if tr.get("notProved").and_then(Value::as_bool) == Some(true) {
             step_lines.push(format!("  – Tests {cmd} not proved"));
@@ -1784,6 +1867,8 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             .push("  – Tests withheld (untrusted verify-referenced script edits)".to_string());
     } else if opts.focused && !repo_commands_blocked {
         step_lines.push("  – Tests skipped (--focused)".to_string());
+    } else if let Some(ref skip_reason) = test_skipped_reason {
+        step_lines.push(format!("  – Tests skipped ({skip_reason})"));
     } else if test_command.is_some() {
         step_lines.push("  – Tests not run".to_string());
     } else {
