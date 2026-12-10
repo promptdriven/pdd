@@ -215,7 +215,12 @@ fn local_lint_offline_summary_json_schema_and_zero_state_files() {
     for args in [&["lint"][..], &["lint", "--local"][..]] {
         let r = s.run(args);
         assert_eq!(r.code, 0, "{r:?}");
-        assert_eq!(r.stderr, "");
+        let want_err = if args.contains(&"--local") {
+            "Note: --local is deprecated; plain 'pdd lint' is offline by default.\n"
+        } else {
+            ""
+        };
+        assert_eq!(r.stderr, want_err);
         assert_eq!(
             r.stdout,
             "Lint OK: 1 prompt, 1 Story, 0 tests (0 errors, 0 warnings)\n"
@@ -933,7 +938,12 @@ fn story_lint_domain_story_clean_and_criteria_warn_vs_error() {
     s.commit("init");
     for args in [&["lint", "--local"][..], &["lint"][..]] {
         let r = s.run(args);
-        assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{r:?}");
+        let want_err = if args.contains(&"--local") {
+            "Note: --local is deprecated; plain 'pdd lint' is offline by default.\n"
+        } else {
+            ""
+        };
+        assert_eq!((r.code, r.stderr.as_str()), (0, want_err), "{r:?}");
         assert!(
             r.stdout
                 .contains("Lint OK: 0 prompts, 1 Story, 0 tests (0 errors, 0 warnings)"),
@@ -1061,7 +1071,12 @@ fn lint_target_and_diff_scope_isolate_untouched_files_and_catch_delete_rename_ca
         &["lint", "user_stories/clean.md"][..],
     ] {
         let r = s.run(args);
-        assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{args:?} {r:?}");
+        let want_err = if args.contains(&"--local") {
+            "Note: --local is deprecated; plain 'pdd lint' is offline by default.\n"
+        } else {
+            ""
+        };
+        assert_eq!((r.code, r.stderr.as_str()), (0, want_err), "{args:?} {r:?}");
         assert!(r.stdout.contains("(0 errors, 0 warnings)"), "{r:?}");
     }
     let r = s.run(&["lint", "user_stories/"]);
@@ -1416,7 +1431,12 @@ fn scenario_oversized_warns_via_runtime_preflight_and_ignores_retired_lint_scena
     let over = ledger_repo(16, json!({"balance": 100}), None, None);
     for args in [&["lint"][..], &["lint", "--local"][..]] {
         let r = over.run(args);
-        assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{r:?}");
+        let want_err = if args.contains(&"--local") {
+            "Note: --local is deprecated; plain 'pdd lint' is offline by default.\n"
+        } else {
+            ""
+        };
+        assert_eq!((r.code, r.stderr.as_str()), (0, want_err), "{r:?}");
         assert!(
             r.stdout.contains("[runtime-warning]")
                 && r.stdout.contains("16 scenario steps (limit: 15)"),
