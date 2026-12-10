@@ -1169,6 +1169,25 @@ fn run_native_binary_update<WOut: Write, WErr: Write>(
     }
 }
 
+fn suggested_user_npm_prefix(
+    detected_prefix: Option<&Path>,
+    home: Option<&Path>,
+) -> (&'static str, &'static str) {
+    let default_target = ("~/.npm-global", "$HOME/.npm-global/bin");
+    let (Some(prefix), Some(home)) = (detected_prefix, home) else {
+        return default_target;
+    };
+    if home.as_os_str().is_empty() {
+        return default_target;
+    }
+    let default_dir = home.join(".npm-global");
+    if prefix == default_dir || canonical_dir(prefix) == canonical_dir(&default_dir) {
+        ("~/.local/npm-global", "$HOME/.local/npm-global/bin")
+    } else {
+        default_target
+    }
+}
+
 fn refuse_update(
     install: &InstallClassification,
     opts: &CliUpdateOptions<'_>,
@@ -1182,11 +1201,23 @@ fn refuse_update(
         .real_package_root
         .as_deref()
         .unwrap_or(opts.package_root);
+    let effective_home = opts
+        .home
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            opts.env
+                .get("HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(dirs::home_dir);
     let pkg_shown = crate::install::path_diag::shorten_home_path(
         &root.to_string_lossy(),
         opts.home.map(|h| h.to_string_lossy()).as_deref(),
     );
     let fix_block = if install.kind == "unowned-prefix" {
+        let (target_prefix, target_path_expr) =
+            suggested_user_npm_prefix(install.prefix.as_deref(), effective_home.as_deref());
         if hint.starts_with("sudo ") {
             let installed_pkg = install.package_name.as_deref().unwrap_or_else(|| {
                 if install.is_legacy_unscoped {
@@ -1208,16 +1239,16 @@ fn refuse_update(
             };
             [
                 format!("Run `{hint}` (elevates only npm, not `pdd setup`)."),
-                "       Or switch to a user-owned npm prefix (`~/.npm-global`) so future upgrades need no sudo:".to_string(),
-                "         npm config set prefix ~/.npm-global".to_string(),
-                "         export PATH=\"$HOME/.npm-global/bin:$PATH\"  # add ~/.npm-global/bin to PATH in your shell profile".to_string(),
+                format!("       Or switch to a user-owned npm prefix (`{target_prefix}`) so future upgrades need no sudo:"),
+                format!("         npm config set prefix {target_prefix}"),
+                format!("         export PATH=\"{target_path_expr}:$PATH\"  # add {target_prefix}/bin to PATH in your shell profile"),
                 "         npm install -g @promptdriven/pdd && pdd setup".to_string(),
                 format!("         {uninstall_cmd}"),
             ]
             .join("\n")
         } else {
             format!(
-                "Run `{hint}` using a user-owned npm prefix (`npm config set prefix ~/.npm-global`, then add `~/.npm-global/bin` to `PATH`), or upgrade as the directory owner."
+                "Run `{hint}` using a user-owned npm prefix (`npm config set prefix {target_prefix}`, then add `{target_prefix}/bin` to `PATH`), or upgrade as the directory owner."
             )
         }
     } else {

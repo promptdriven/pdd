@@ -367,3 +367,103 @@ fn non_root_foreign_owner_root_invoker_and_unowned_volta_never_suggest_sudo() {
         }
     }
 }
+
+#[test]
+fn unowned_prefix_at_default_npm_global_falls_back_to_distinct_user_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let npm_global = home.join(".npm-global");
+    let pkg_root = npm_global.join("lib/node_modules/@promptdriven/pdd");
+    write_minimal_package(&pkg_root, "@promptdriven/pdd");
+    let env = npm_launcher_env(&home);
+    let quoted_prefix = quote_shell_arg(&npm_global.to_string_lossy());
+
+    // 1. Root-owned `~/.npm-global` must NOT tell the user to set prefix to `~/.npm-global`
+    // and then uninstall from `~/.npm-global`; it falls back to `~/.local/npm-global`.
+    let root_owner = |_: &Path, _: &fs::Metadata| 0u32;
+    for (label, home_opt) in [("explicit-home", Some(home.as_path())), ("env-home", None)] {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let res = check_cli_update_with_owner_uid(
+            &CliUpdateOptions {
+                env: &env,
+                package_root: &pkg_root,
+                current_bin: None,
+                home: home_opt,
+                cwd: &root,
+                state_home: None,
+                uid_override: Some(Some(1000)),
+                fetch_override: Some(&|_| panic!("{label}: must not contact GitHub on refusal")),
+                spawn_override: Some(&|program, _, _, _, _| {
+                    panic!("{label}: must not spawn {program} on refusal")
+                }),
+                skip_host_warnings: true,
+                skip_delegated_setup: false,
+            },
+            Some(&root_owner),
+            &mut stdout,
+            &mut stderr,
+        );
+        let err = String::from_utf8(stderr).unwrap();
+        assert_eq!(res.exit_code, 1, "{label}: {err}");
+        assert!(
+            err.contains(&format!(
+                "sudo npm install -g --prefix {quoted_prefix} @promptdriven/pdd && pdd setup"
+            )),
+            "{label}: {err}"
+        );
+        assert!(
+            err.contains("npm config set prefix ~/.local/npm-global"),
+            "{label}: expected fallback prefix ~/.local/npm-global: {err}"
+        );
+        assert!(
+            err.contains("export PATH=\"$HOME/.local/npm-global/bin:$PATH\""),
+            "{label}: expected fallback PATH export: {err}"
+        );
+        assert!(
+            !err.contains("npm config set prefix ~/.npm-global"),
+            "{label}: must not collide with detected ~/.npm-global prefix: {err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "sudo npm uninstall -g --prefix {quoted_prefix} @promptdriven/pdd\n"
+            )),
+            "{label}: expected uninstall of detected root-owned prefix: {err}"
+        );
+    }
+
+    // 2. Non-root foreign owner of `~/.npm-global` also falls back to `~/.local/npm-global` without sudo.
+    let foreign_owner = |_: &Path, _: &fs::Metadata| 1001u32;
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let res = run_cli_update_with_owner_uid(
+        &CliUpdateOptions {
+            env: &env,
+            package_root: &pkg_root,
+            current_bin: None,
+            home: Some(&home),
+            cwd: &root,
+            state_home: None,
+            uid_override: Some(Some(1000)),
+            fetch_override: Some(&|_| panic!("must not contact GitHub on refusal")),
+            spawn_override: Some(&|program, _, _, _, _| {
+                panic!("must not spawn {program} on refusal")
+            }),
+            skip_host_warnings: true,
+            skip_delegated_setup: false,
+        },
+        Some(&foreign_owner),
+        &mut stdout,
+        &mut stderr,
+    );
+    let err = String::from_utf8(stderr).unwrap();
+    assert_eq!(res.exit_code, 1, "{err}");
+    assert!(!err.contains("sudo"), "{err}");
+    assert!(
+        err.contains("npm config set prefix ~/.local/npm-global"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("npm config set prefix ~/.npm-global"),
+        "{err}"
+    );
+}
