@@ -10,6 +10,7 @@ Use this reference in `product` mode when planning or coordinating a multi-part 
   - **Broad cross-part rollouts:** define vertical slices where Slice 1 is one thin end-to-end journey through the parts.
 - Parts share **contracts**, not internal code. Feature tests fake sibling parts strictly through those contracts. Contract changes go through a plan PR.
 - Inspect and advance planned runs with `pdd product status`, `pdd product next`, and `pdd product start <run>`.
+- **Parallel authoring (Contract-Lock → Fan-Out):** Once `contracts/` and `product/plan.md` are locked (Wave 0), author independent runs in the same Wave in parallel when subagents are available (each part owns its own folder and shares only frozen contracts). Inside a heavy multi-file run, split Prompts, `.ui.svg` mockups, and Stories + Scenario JSON across parallel workers so the scenario worker runs `pdd lint --local` while prompts and mockups finish.
 
 ## 2. `product/map.md`
 

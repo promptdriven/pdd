@@ -241,3 +241,64 @@ fn binds_criteria_with_content_hashes_and_detects_stale_story_edits() {
     let crits = extract_story_criteria(Some(SAMPLE_STORY));
     assert_eq!(crits.len(), 3);
 }
+
+#[test]
+fn html_helper_and_selector_refusals_explain_single_element_and_labels_only_rules() {
+    let bad_count = r#"{
+  "entry_path": "prompts/board.prompt.md",
+  "steps": [
+    {
+      "id": "open",
+      "op": "render",
+      "input": { "state": {} },
+      "checks": {
+        "1": [["html", "div#board > div.cell", "count", 100]]
+      }
+    }
+  ]
+}"#;
+    let res = compile_scenario_text(
+        bad_count,
+        "tests/board.json",
+        Some(SAMPLE_STORY),
+        Some("user_stories/board.md"),
+    )
+    .unwrap();
+    let ref_msg = res
+        .refusal()
+        .expect("expected refusal for html count tuple")
+        .message();
+    assert!(
+        ref_msg.contains("not count") && ref_msg.contains("no >, spaces, or :not()"),
+        "unexpected html helper refusal: {ref_msg}"
+    );
+
+    let bad_combinator = r#"{
+  "entry_path": "prompts/board.prompt.md",
+  "steps": [
+    {
+      "id": "open",
+      "op": "render",
+      "input": { "state": {} },
+      "checks": {
+        "1": [["html_exists", "div#board > div#cell-9-9.cell"]]
+      }
+    }
+  ]
+}"#;
+    let res2 = compile_scenario_text(
+        bad_combinator,
+        "tests/board.json",
+        Some(SAMPLE_STORY),
+        Some("user_stories/board.md"),
+    )
+    .unwrap();
+    let ref_msg2 = res2
+        .refusal()
+        .expect("expected refusal for CSS combinator selector")
+        .message();
+    assert!(
+        ref_msg2.contains("one element only") && ref_msg2.contains("html_attr"),
+        "unexpected selector refusal: {ref_msg2}"
+    );
+}
