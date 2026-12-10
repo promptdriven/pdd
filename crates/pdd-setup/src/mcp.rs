@@ -275,7 +275,7 @@ fn same_entries(actual: &Value, wanted: &Map<String, Value>) -> bool {
         .all(|(k, v)| obj.get(k).is_some_and(|av| av == v))
 }
 
-fn is_stale_pdd_entry(entry: &Value) -> bool {
+pub(crate) fn is_stale_pdd_entry(entry: &Value) -> bool {
     static BIN_RE: OnceLock<Regex> = OnceLock::new();
     let Some(obj) = entry.as_object() else {
         return false;

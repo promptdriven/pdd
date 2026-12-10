@@ -22,6 +22,43 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const DEFAULT_TIMEOUT_MS: u64 = 1500;
+pub const MIN_NODE_VERSION: [u64; 3] = [22, 16, 0];
+pub const MIN_NODE_VERSION_STR: &str = "22.16.0";
+const LEGACY_AUTO_BEGIN: &str = "# >>> pdd accounts auto >>>";
+
+pub fn is_supported_node_version(version: &str) -> bool {
+    parse_semver(version).is_some_and(|v| v >= MIN_NODE_VERSION)
+}
+
+pub fn probe_node_version_on_path(cwd: &Path, env: &BTreeMap<String, String>) -> Option<String> {
+    probe_node_version(cwd, env, &default_spawn, DEFAULT_TIMEOUT_MS)
+}
+
+fn find_legacy_shell_blocks(env: &BTreeMap<String, String>, home: &str) -> Vec<PathBuf> {
+    if home.is_empty() {
+        return Vec::new();
+    }
+    let home_path = Path::new(home);
+    let xdg_config = env
+        .get("XDG_CONFIG_HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_path.join(".config"));
+    let candidates = [
+        home_path.join(".zshrc"),
+        home_path.join(".bashrc"),
+        xdg_config.join("fish").join("config.fish"),
+    ];
+    candidates
+        .into_iter()
+        .filter(|p| {
+            std::fs::read_to_string(p)
+                .map(|text| text.contains(LEGACY_AUTO_BEGIN))
+                .unwrap_or(false)
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorGhCheck {
@@ -331,14 +368,20 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
 
     // A PyPI wheel runs the same native binary.
     let is_native = matches!(install_diag.current.kind.as_str(), "native-binary" | "pypi");
-    // pdd runs as a native program. An npm install starts it with the Node that is
-    // already running, so the Node version is reported for information only.
+    // Offline CLI commands run natively, while hosted `pdd test`, live runs, and `pdd mcp`
+    // delegate through `@promptdriven/runtime-client`, which requires Node.js >= 22.16.0.
     let node_version = match opts.node_version {
-        Some(v) => Some(v.trim().trim_start_matches(['v', 'V']).to_string()),
+        Some(v) => {
+            let trimmed = v.trim().trim_start_matches(['v', 'V']);
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
         None => probe_node_version(opts.cwd, opts.env, spawn_fn, timeout),
     };
+    let node_supported = node_version
+        .as_deref()
+        .is_some_and(is_supported_node_version);
     let pdd_version = install_diag.current.version.clone();
-    let runtime_remediation = if pdd_version.is_none() {
+    let mut runtime_remediation = if pdd_version.is_none() {
         Some(if is_native {
             "Reinstall the native pdd binary from https://github.com/promptdriven/pdd/releases and run: pdd setup".to_string()
         } else {
@@ -365,12 +408,50 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
         });
     }
 
+    if !node_supported {
+        let (code, message, rem) = match node_version.as_deref() {
+            Some(ver) => (
+                "node-too-old",
+                format!(
+                    "Node.js v{ver} is older than required >= {MIN_NODE_VERSION_STR} (needed for hosted pdd test, live runs, and pdd mcp)"
+                ),
+                format!(
+                    "Upgrade Node.js to {MIN_NODE_VERSION_STR} or newer (https://nodejs.org)"
+                ),
+            ),
+            None => (
+                "node-missing",
+                format!(
+                    "Node.js >= {MIN_NODE_VERSION_STR} not found on PATH (needed for hosted pdd test, live runs, and pdd mcp)"
+                ),
+                format!(
+                    "Install Node.js {MIN_NODE_VERSION_STR} or newer (https://nodejs.org)"
+                ),
+            ),
+        };
+        if runtime_remediation.is_none() {
+            runtime_remediation = Some(rem.clone());
+        }
+        findings.push(DoctorFinding {
+            check: "runtime".to_string(),
+            severity: "warn".to_string(),
+            code: code.to_string(),
+            message,
+            path: None,
+            remediation: Some(rem),
+        });
+    }
+
+    let runtime_status = if pdd_version.is_none() {
+        "error"
+    } else if !node_supported {
+        "warn"
+    } else {
+        "ok"
+    };
+
     let runtime_check = DoctorRuntimeCheck {
-        status: if pdd_version.is_some() {
-            "ok".to_string()
-        } else {
-            "error".to_string()
-        },
+        status: runtime_status.to_string(),
         runtime_engine: "rust".to_string(),
         pdd_version: pdd_version.clone(),
         node_version,
@@ -522,6 +603,24 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
         });
     }
 
+    let legacy_shell_blocks = find_legacy_shell_blocks(opts.env, &home);
+    for shell_path in &legacy_shell_blocks {
+        let shown = clean_diag_text(&shorten_home_path(
+            &shell_path.to_string_lossy(),
+            Some(&home),
+        ));
+        let rem = "Run `pdd uninstall` (or `pdd accounts auto off`) to remove legacy shell blocks.";
+        push_inst_rem(Some(rem));
+        findings.push(DoctorFinding {
+            check: "installs".to_string(),
+            severity: "warn".to_string(),
+            code: "legacy-shell-block".to_string(),
+            message: format!("Legacy pdd accounts auto block found in {shown}"),
+            path: Some(shell_path.to_string_lossy().into_owned()),
+            remediation: Some(rem.to_string()),
+        });
+    }
+
     let (skills_check, skills_findings) = check_skills_health(
         opts.package_root,
         opts.env,
@@ -537,7 +636,7 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
     findings.extend(gh_findings);
 
     let installs_check = DoctorInstallsCheck {
-        status: if install_diag.has_conflict {
+        status: if install_diag.has_conflict || !legacy_shell_blocks.is_empty() {
             "warn"
         } else {
             "ok"
@@ -617,15 +716,28 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
         .map(|i| i.path.as_str())
         .unwrap_or(&runtime.current_bin);
     let is_native = matches!(runtime.install_kind.as_str(), "native-binary" | "pypi");
-    let node = runtime
-        .node_version
-        .as_deref()
-        .map(|v| format!("Node v{}", clean_diag_text(v)));
-    let node_detail = match (is_native, node) {
-        (true, Some(n)) => format!("native binary ({n} on PATH)"),
-        (true, None) => "native binary".to_string(),
-        (false, Some(n)) => n,
-        (false, None) => "Node not found".to_string(),
+    let node_detail = match runtime.node_version.as_deref() {
+        Some(v) => {
+            let clean_v = clean_diag_text(v);
+            if is_supported_node_version(v) {
+                if is_native {
+                    format!("native binary (Node v{clean_v} on PATH)")
+                } else {
+                    format!("Node v{clean_v}")
+                }
+            } else if is_native {
+                format!("native binary (Node v{clean_v} < {MIN_NODE_VERSION_STR} required)")
+            } else {
+                format!("Node v{clean_v} (< {MIN_NODE_VERSION_STR} required)")
+            }
+        }
+        None => {
+            if is_native {
+                format!("native binary (Node >= {MIN_NODE_VERSION_STR} not found)")
+            } else {
+                format!("Node >= {MIN_NODE_VERSION_STR} not found")
+            }
+        }
     };
     lines.push(format!(
         "{runtime_icon} CLI & Node      pdd {safe_version} ({} · {}) · {node_detail}",
@@ -762,6 +874,16 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
         if let Some(ref l) = installs.unscoped_npm.legacy {
             lines.push(format!("  • unscoped npm package \"pdd\" at {}", fmt(l)));
             if let Some(ref rem) = installs.unscoped_npm.remediation {
+                lines.push(format!("    fix: {}", clean_diag_text(rem)));
+            }
+        }
+        for legacy in report
+            .findings
+            .iter()
+            .filter(|f| f.check == "installs" && f.code == "legacy-shell-block")
+        {
+            lines.push(format!("  • {}", clean_diag_text(&legacy.message)));
+            if let Some(ref rem) = legacy.remediation {
                 lines.push(format!("    fix: {}", clean_diag_text(rem)));
             }
         }

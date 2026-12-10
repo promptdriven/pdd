@@ -220,7 +220,9 @@ fn pr_3745_ignores_unexposed_uv_pipx_and_reads_exposed_metadata_without_spawning
 
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
-    env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    let empty_bin = root.join("empty-bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    env.insert("PATH".to_string(), empty_bin.to_string_lossy().into_owned());
 
     let spawns = AtomicUsize::new(0);
     let spawn_fn =
@@ -441,10 +443,7 @@ fn npm_launcher_install_is_not_reported_as_competing_with_itself() {
 
         let mut env = BTreeMap::new();
         env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
-        env.insert(
-            "PATH".to_string(),
-            format!("{}:/usr/bin:/bin", bin_dir.display()),
-        );
+        env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
         env.insert("PDD_LAUNCHER".to_string(), "npm-native".to_string());
         env.insert(
             "PDD_PACKAGE_ROOT".to_string(),

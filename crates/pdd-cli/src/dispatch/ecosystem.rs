@@ -4,12 +4,16 @@
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
+use pdd_accounts::config::claude_gateway::restore_local_claude_gateway_config;
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::git::git_context;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_product::cli::{run_product, ProductCommandInput};
 use pdd_product::tracker::github_state::NativeProductPorts;
-use pdd_runtime::manager::{refresh_managed_runtime_client, RefreshOutcome};
+use pdd_runtime::manager::{
+    refresh_managed_runtime_client, resolve_runtime_client, RefreshOutcome, ResolveOptions,
+    RUNTIME_CLIENT_NO_INSTALL_ENV,
+};
 use pdd_runtime::{read_saved_story_evidence, run_jobs, run_mcp, SavedStoryEvidenceInput};
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
 use pdd_setup::install::kind::python_update_command;
@@ -20,7 +24,10 @@ use pdd_setup::release::{
     ReleaseNoticeOptions,
 };
 use pdd_setup::skills::find_skills;
-use pdd_setup::{format_retired_line, format_stale_line, run_setup, RunSetupOptions};
+use pdd_setup::uninstall::{run_uninstall, UninstallOptions};
+use pdd_setup::{
+    format_retired_line, format_stale_line, run_setup_with_hooks, RunSetupOptions, SetupHooks,
+};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -140,32 +147,254 @@ pub(crate) fn dispatch_version(detailed: bool, plan: &ParsedPlan, opts: &RunCliO
 }
 
 pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let interactive = opts.stdin_is_tty && opts.stdout_is_tty;
+    let yes = has_flag(&plan.options, "--yes");
+    let update = has_flag(&plan.options, "--update");
+    let skip_repo = has_flag(&plan.options, "--skip-repo");
     let setup_opts = RunSetupOptions {
         package_root: opts.package_root,
         current_bin: opts.current_bin,
         cwd: opts.cwd,
         env: opts.env,
-        yes: has_flag(&plan.options, "--yes"),
-        update: has_flag(&plan.options, "--update"),
-        interactive: opts.stdin_is_tty && opts.stdout_is_tty,
+        yes,
+        update,
+        interactive,
         skills_dir: opt_str(&plan.options, "--skills-dir"),
         skip_host_warnings: false,
     };
-    let mut stdin = io::stdin().lock();
+
+    let exe_fallback = std::env::current_exe().ok();
+    let effective_bin = opts.current_bin.or(exe_fallback.as_deref());
+
+    let mut cloud_access_hook = |stdin: &mut io::StdinLock<'_>, stdout: &mut io::StdoutLock<'_>| {
+        super::request_access::offer_from_setup_io(opts, interactive, yes, stdin, stdout);
+    };
+
+    let mut stage_rc_hook = |node_supported: bool, stdout: &mut io::StdoutLock<'_>| {
+        let resolve_opts = ResolveOptions {
+            env: opts.env,
+            cwd: opts.cwd,
+            package_root: opts.package_root,
+            current_exe: effective_bin,
+            allow_first_run_install: false,
+        };
+        if let Ok(resolved) = resolve_runtime_client(&resolve_opts) {
+            let _ = writeln!(
+                stdout,
+                "  ✓ Runtime client ready (@promptdriven/runtime-client@{} [{}]).",
+                resolved.version,
+                resolved.source.as_str()
+            );
+            return;
+        }
+        let no_install = opts
+            .env
+            .get(RUNTIME_CLIENT_NO_INSTALL_ENV)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if no_install {
+            return;
+        }
+        if !node_supported {
+            let _ = writeln!(
+                stdout,
+                "  • Runtime client will be staged automatically once Node.js >= 22.16.0 is installed."
+            );
+            return;
+        }
+        match refresh_managed_runtime_client(opts.env, opts.package_root, effective_bin, None) {
+            RefreshOutcome::Updated { version, .. } => {
+                let _ = writeln!(
+                    stdout,
+                    "  ✓ Pre-staged @promptdriven/runtime-client@{version} (managed)."
+                );
+            }
+            RefreshOutcome::SkippedLockBusy { .. } => {
+                let _ = writeln!(
+                    stdout,
+                    "  • Runtime client staging already in progress in another process."
+                );
+            }
+            RefreshOutcome::Failed { reason, .. } => {
+                let _ = writeln!(
+                    stdout,
+                    "  • Runtime client not pre-staged yet ({reason}); it will install on first `pdd test` or `pdd update`."
+                );
+            }
+        }
+    };
+
+    let mut accounts_hook = |gh_connected: bool,
+                             detected_agents: &[&str],
+                             stdin: &mut io::StdinLock<'_>,
+                             stdout: &mut io::StdoutLock<'_>| {
+        if !interactive || yes || !gh_connected {
+            let _ = writeln!(
+                    stdout,
+                    "  • Hook up PDD Cloud accounts anytime with `pdd accounts add <claude|codex|agy>` or `pdd accounts accept <CODE>`."
+                );
+            return;
+        }
+        let _ = write!(
+                stdout,
+                "  Connect or view PDD Cloud accounts now? [a=add / c=accept share / l=list / Enter=skip] "
+            );
+        let _ = stdout.flush();
+        let mut reply = String::new();
+        let Ok(n) = stdin.read_line(&mut reply) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        let choice = reply.trim().to_ascii_lowercase();
+        match choice.as_str() {
+            "" | "s" | "skip" | "n" | "no" => {
+                let _ = writeln!(
+                        stdout,
+                        "  • Skipped. Connect accounts anytime with `pdd accounts add <claude|codex|agy>` or `pdd accounts accept <CODE>`."
+                    );
+            }
+            "l" | "list" => {
+                let res = run_accounts_cli(&AccountsCliInput {
+                    command_id: "accounts.list",
+                    operands: &[],
+                    options: &BTreeMap::new(),
+                    cwd: opts.cwd,
+                    env: opts.env,
+                    stdin_is_tty: opts.stdin_is_tty,
+                    stdout_is_tty: opts.stdout_is_tty,
+                    stdin_text: None,
+                });
+                let msg = res.message().trim_end_matches('\n');
+                if !msg.is_empty() {
+                    let _ = writeln!(stdout, "{msg}");
+                }
+            }
+            "a" | "add" => {
+                let default_provider = detected_agents
+                    .iter()
+                    .copied()
+                    .find(|a| matches!(*a, "claude" | "codex" | "agy"))
+                    .unwrap_or("claude");
+                let _ = write!(
+                    stdout,
+                    "  Provider to add [claude/codex/agy] ({default_provider}): "
+                );
+                let _ = stdout.flush();
+                let mut p_reply = String::new();
+                if stdin.read_line(&mut p_reply).ok().unwrap_or(0) == 0 {
+                    return;
+                }
+                let provider = {
+                    let t = p_reply.trim().to_ascii_lowercase();
+                    if t.is_empty() {
+                        default_provider.to_string()
+                    } else {
+                        t
+                    }
+                };
+                if !matches!(provider.as_str(), "claude" | "codex" | "agy") {
+                    let _ = writeln!(
+                        stdout,
+                        "  • Skipped. Run `pdd accounts add <claude|codex|agy>` anytime."
+                    );
+                    return;
+                }
+                let res = run_accounts_cli(&AccountsCliInput {
+                    command_id: "accounts.add",
+                    operands: &[provider],
+                    options: &BTreeMap::new(),
+                    cwd: opts.cwd,
+                    env: opts.env,
+                    stdin_is_tty: opts.stdin_is_tty,
+                    stdout_is_tty: opts.stdout_is_tty,
+                    stdin_text: None,
+                });
+                let msg = res.message().trim_end_matches('\n');
+                if !msg.is_empty() {
+                    let _ = writeln!(stdout, "{msg}");
+                }
+            }
+            "c" | "accept" => {
+                let _ = write!(stdout, "  Enter share code: ");
+                let _ = stdout.flush();
+                let mut code_reply = String::new();
+                if stdin.read_line(&mut code_reply).ok().unwrap_or(0) == 0 {
+                    return;
+                }
+                let share_code = code_reply.trim().to_string();
+                if share_code.is_empty() {
+                    let _ = writeln!(
+                        stdout,
+                        "  • Skipped. Run `pdd accounts accept <CODE>` anytime."
+                    );
+                    return;
+                }
+                let res = run_accounts_cli(&AccountsCliInput {
+                    command_id: "accounts.accept",
+                    operands: &[share_code],
+                    options: &BTreeMap::new(),
+                    cwd: opts.cwd,
+                    env: opts.env,
+                    stdin_is_tty: opts.stdin_is_tty,
+                    stdout_is_tty: opts.stdout_is_tty,
+                    stdin_text: None,
+                });
+                let msg = res.message().trim_end_matches('\n');
+                if !msg.is_empty() {
+                    let _ = writeln!(stdout, "{msg}");
+                }
+            }
+            _ => {
+                let _ = writeln!(
+                    stdout,
+                    "  • Skipped. Connect accounts anytime with `pdd accounts`."
+                );
+            }
+        }
+    };
+
+    let want_repo_offer = interactive
+        && !update
+        && !skip_repo
+        && !opts.env.get("CI").is_some_and(|value| !value.is_empty());
+    let mut repo_hook = |stdin: &mut io::StdinLock<'_>, stdout: &mut io::StdoutLock<'_>| {
+        offer_repository_setup(opts, stdin, stdout)
+    };
+
+    let hooks = SetupHooks {
+        check_cloud_access: Some(&mut cloud_access_hook),
+        stage_runtime_client: Some(&mut stage_rc_hook),
+        setup_accounts: Some(&mut accounts_hook),
+        offer_repo_setup: want_repo_offer.then_some(&mut repo_hook as &mut _),
+    };
+
+    let stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let mut code = run_setup(&setup_opts, &mut stdin, &mut stdout, &mut stderr);
-    if setup_opts.interactive
-        && !setup_opts.update
-        && !has_flag(&plan.options, "--skip-repo")
-        && !opts.env.get("CI").is_some_and(|value| !value.is_empty())
-    {
-        if let Err(err) = offer_repository_setup(opts, &mut stdin, &mut stdout) {
-            let _ = writeln!(stderr, "pdd setup: {err}");
-            code = 1;
-        }
-    }
-    code
+    run_setup_with_hooks(&setup_opts, hooks, stdin, &mut stdout, &mut stderr)
+}
+
+pub(crate) fn dispatch_uninstall(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let uninstall_opts = UninstallOptions {
+        env: opts.env,
+        yes: has_flag(&plan.options, "--yes"),
+        dry_run: has_flag(&plan.options, "--dry-run"),
+        interactive: opts.stdin_is_tty && opts.stdout_is_tty,
+    };
+    let mut restore_claude = || {
+        let _ = restore_local_claude_gateway_config(opts.env, None, true);
+    };
+    let stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    run_uninstall(
+        &uninstall_opts,
+        Some(&mut restore_claude),
+        stdin,
+        &mut stdout,
+        &mut stderr,
+    )
 }
 
 fn offer_repository_setup(

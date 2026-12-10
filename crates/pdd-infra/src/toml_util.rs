@@ -81,3 +81,47 @@ pub fn replace_toml_pdd_section(before: &str, wanted_block: &str) -> Option<Stri
     }
     Some(joined)
 }
+
+/// Remove a `[mcp_servers.pdd]` section from a TOML file while preserving all
+/// surrounding sections and formatting.
+pub fn remove_toml_pdd_section(before: &str) -> Option<String> {
+    static SECTION_RE: OnceLock<Regex> = OnceLock::new();
+    static ANY_HEADER_RE: OnceLock<Regex> = OnceLock::new();
+
+    let section_re = SECTION_RE
+        .get_or_init(|| Regex::new(r"^\s*\[mcp_servers\.pdd\]\s*(?:#.*)?$").expect("regex"));
+    let any_header_re = ANY_HEADER_RE.get_or_init(|| Regex::new(r"^\s*\[").expect("regex"));
+
+    let lines: Vec<&str> = before
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    let start = lines.iter().position(|line| section_re.is_match(line))?;
+    let mut end = lines.len();
+    for (idx, line) in lines.iter().enumerate().skip(start + 1) {
+        if any_header_re.is_match(line) {
+            end = idx;
+            break;
+        }
+    }
+
+    let mut before_part = lines[..start].to_vec();
+    while before_part.last().is_some_and(|l| l.trim().is_empty()) {
+        before_part.pop();
+    }
+    let after_part = &lines[end..];
+    let mut merged: Vec<&str> = Vec::new();
+    merged.extend(before_part);
+    if !merged.is_empty() && !after_part.is_empty() && !after_part[0].trim().is_empty() {
+        merged.push("");
+    }
+    merged.extend_from_slice(after_part);
+    while merged.last().is_some_and(|l| l.trim().is_empty()) {
+        merged.pop();
+    }
+    if merged.is_empty() {
+        Some(String::new())
+    } else {
+        Some(format!("{}\n", merged.join("\n")))
+    }
+}

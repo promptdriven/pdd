@@ -4,8 +4,12 @@ pub mod mcp;
 pub mod project;
 pub mod release;
 pub mod skills;
+pub mod uninstall;
 
-use doctor::has_gh_hosts_config;
+use doctor::{
+    has_gh_hosts_config, is_supported_node_version, probe_node_version_on_path,
+    MIN_NODE_VERSION_STR,
+};
 use install::path_diag::{format_host_install_warnings, path_diagnostic, DiagnoseHostOptions};
 use mcp::{setup_agent_mcp, SetupMcpOptions};
 use pdd_infra::fs_safe::read_json_object_quiet;
@@ -19,6 +23,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 fn check_pdd_account_non_blocking(env: &BTreeMap<String, String>, home: &str) -> (bool, bool) {
     if env.get("GH_TOKEN").is_some_and(|s| !s.trim().is_empty())
@@ -41,6 +46,31 @@ fn check_pdd_account_non_blocking(env: &BTreeMap<String, String>, home: &str) ->
         && res.exit_code() == Some(0)
         && !res.stdout().trim().is_empty();
     (true, ok)
+}
+
+fn os_install_hint(tool: &str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        match tool {
+            "git" => "xcode-select --install  (or: brew install git)",
+            "node" => "brew install node@22  (or download from https://nodejs.org)",
+            "gh" => "brew install gh  (or https://cli.github.com)",
+            _ => "",
+        }
+    } else if cfg!(target_os = "windows") {
+        match tool {
+            "git" => "winget install Git.Git",
+            "node" => "winget install OpenJS.NodeJS.LTS  (or https://nodejs.org)",
+            "gh" => "winget install GitHub.cli  (or https://cli.github.com)",
+            _ => "",
+        }
+    } else {
+        match tool {
+            "git" => "sudo apt install git  (or: sudo dnf install git)",
+            "node" => "nvm install 22  (or download Node 22+ from https://nodejs.org)",
+            "gh" => "sudo apt install gh  (or https://cli.github.com)",
+            _ => "",
+        }
+    }
 }
 
 fn canonical_folder(folder: &Path) -> PathBuf {
@@ -166,7 +196,7 @@ pub fn format_retired_line(
         "Run: pdd setup".to_string()
     };
     format!(
-        "Retired PDD skills remain in {} (pdd {version} ships only pdd): {names}. {action}",
+        "Retired PDD skills remain in {} (pdd {version} ships pdd and autopilot): {names}. {action}",
         folder.display()
     )
 }
@@ -183,9 +213,47 @@ pub struct RunSetupOptions<'a> {
     pub skip_host_warnings: bool,
 }
 
+#[allow(clippy::type_complexity)]
+pub struct SetupHooks<'a, R, WOut> {
+    /// Step 2: Check PDD Cloud access / offer waitlist when `gh` is signed in.
+    pub check_cloud_access: Option<&'a mut dyn FnMut(&mut R, &mut WOut)>,
+    /// Step 4: Pre-stage `@promptdriven/runtime-client` (receives `node_supported`).
+    pub stage_runtime_client: Option<&'a mut dyn FnMut(bool, &mut WOut)>,
+    /// Step 5: Offer to check/connect PDD Cloud accounts (receives `gh_connected`, `detected_agents`).
+    pub setup_accounts: Option<&'a mut dyn FnMut(bool, &[&str], &mut R, &mut WOut)>,
+    /// Step 6: Optional interactive repository instruction setup preview/apply.
+    pub offer_repo_setup: Option<&'a mut dyn FnMut(&mut R, &mut WOut) -> Result<(), String>>,
+}
+
+impl<R, WOut> Default for SetupHooks<'_, R, WOut> {
+    fn default() -> Self {
+        Self {
+            check_cloud_access: None,
+            stage_runtime_client: None,
+            setup_accounts: None,
+            offer_repo_setup: None,
+        }
+    }
+}
+
 pub fn run_setup<R, WOut, WErr>(
     opts: &RunSetupOptions<'_>,
     stdin: R,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> i32
+where
+    R: BufRead,
+    WOut: Write,
+    WErr: Write,
+{
+    run_setup_with_hooks(opts, SetupHooks::default(), stdin, stdout, stderr)
+}
+
+pub fn run_setup_with_hooks<R, WOut, WErr>(
+    opts: &RunSetupOptions<'_>,
+    mut hooks: SetupHooks<'_, R, WOut>,
+    mut stdin: R,
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> i32
@@ -213,24 +281,134 @@ where
         .unwrap_or_else(|| BUNDLED_VERSION.to_string());
 
     let mut code = 0;
+    let mut gh_connected = false;
+    let mut node_supported = false;
+
     if !opts.update {
-        let (gh_installed, gh_connected) = check_pdd_account_non_blocking(opts.env, &home_str);
+        // ── Step 1/6 — Prerequisites (git, Node >= 22.16.0, gh) ─────────────
+        let _ = writeln!(stdout, "Step 1/6 — Prerequisites");
+
+        if executable_on_path("git", opts.env) {
+            let _ = writeln!(stdout, "  ✓ git found");
+        } else {
+            let _ = writeln!(
+                stdout,
+                "  ⚠ git is not installed — install it: {}",
+                os_install_hint("git")
+            );
+        }
+
+        let node_ver = probe_node_version_on_path(opts.cwd, opts.env);
+        match node_ver.as_deref() {
+            Some(v) if is_supported_node_version(v) => {
+                node_supported = true;
+                let _ = writeln!(stdout, "  ✓ Node.js v{v} found (>= {MIN_NODE_VERSION_STR})");
+            }
+            Some(v) => {
+                let _ = writeln!(
+                    stdout,
+                    "  ⚠ Node.js v{v} is older than {MIN_NODE_VERSION_STR} (needed for hosted pdd test, live runs, and pdd mcp)."
+                );
+                let _ = writeln!(stdout, "    Upgrade: {}", os_install_hint("node"));
+            }
+            None => {
+                let _ = writeln!(
+                    stdout,
+                    "  ⚠ Node.js >= {MIN_NODE_VERSION_STR} is not installed (needed for hosted pdd test, live runs, and pdd mcp)."
+                );
+                let _ = writeln!(stdout, "    Install: {}", os_install_hint("node"));
+            }
+        }
+
+        let (gh_installed, connected) = check_pdd_account_non_blocking(opts.env, &home_str);
+        gh_connected = connected;
         if gh_connected {
             let _ = writeln!(
                 stdout,
-                "GitHub CLI (gh) sign-in detected (for promptdriven.ai)."
+                "  ✓ GitHub CLI (gh) sign-in detected (for promptdriven.ai)."
             );
         } else if !gh_installed {
             let _ = writeln!(
                 stdout,
-                "GitHub CLI (gh) is not installed — install it from https://cli.github.com and run `gh auth login` (needed for live previews; continuing setup)."
+                "  ⚠ GitHub CLI (gh) is not installed — install it from https://cli.github.com and run `gh auth login` (needed for live previews; continuing setup)."
             );
+            let _ = writeln!(stdout, "    Install: {}", os_install_hint("gh"));
+        } else if opts.interactive && !opts.yes {
+            let _ = writeln!(
+                stdout,
+                "  ⚠ GitHub CLI (gh) is not signed in (needed for live previews)."
+            );
+            let _ = write!(stdout, "  Run `gh auth login` now? [Y/n] ");
+            let _ = stdout.flush();
+            let mut reply = String::new();
+            let wants_login = stdin.read_line(&mut reply).ok().is_some_and(|n| {
+                n > 0 && matches!(reply.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
+            });
+            if wants_login {
+                let status = Command::new("gh")
+                    .args(["auth", "login"])
+                    .current_dir(opts.cwd)
+                    .env_clear()
+                    .envs(opts.env)
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .status();
+                match status {
+                    Ok(st) if st.success() => {
+                        let (_, now_connected) =
+                            check_pdd_account_non_blocking(opts.env, &home_str);
+                        gh_connected = now_connected;
+                        if gh_connected {
+                            let _ = writeln!(
+                                stdout,
+                                "  ✓ GitHub CLI (gh) sign-in detected (for promptdriven.ai)."
+                            );
+                        } else {
+                            let _ = writeln!(
+                                stdout,
+                                "  • Continuing setup; finish GitHub sign-in anytime with `gh auth login`."
+                            );
+                        }
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            stdout,
+                            "  • Could not complete `gh auth login`; continuing setup."
+                        );
+                    }
+                }
+            } else {
+                let _ = writeln!(
+                    stdout,
+                    "  • Skipped. Run `gh auth login` anytime later (needed for live previews)."
+                );
+            }
         } else {
             let _ = writeln!(
                 stdout,
-                "GitHub CLI (gh) is not signed in — run `gh auth login` (needed for live previews; continuing setup)."
+                "  ⚠ GitHub CLI (gh) is not signed in — run `gh auth login` (needed for live previews; continuing setup)."
             );
         }
+
+        // ── Step 2/6 — Automatic PDD Cloud access / waitlist (#3914) ────────
+        let _ = writeln!(stdout, "\nStep 2/6 — PDD Cloud access");
+        if !gh_connected {
+            let _ = writeln!(
+                stdout,
+                "  • Run `gh auth login`, then `pdd request-access` to join the waitlist."
+            );
+        } else if let Some(ref mut hook) = hooks.check_cloud_access {
+            hook(&mut stdin, stdout);
+        } else {
+            let _ = writeln!(
+                stdout,
+                "  • Check or join the PDD Cloud waitlist anytime with `pdd request-access`."
+            );
+        }
+
+        // ── Step 3/6 — Lean /pdd & /autopilot skill installation ────────────
+        let _ = writeln!(stdout, "\nStep 3/6 — Agent skills (/pdd & /autopilot)");
     }
 
     let claude_config_dir = opts
@@ -401,6 +579,10 @@ where
         }
     }
 
+    // ── Step 4/6 — Register pdd mcp & pre-stage @promptdriven/runtime-client ─
+    if !opts.update {
+        let _ = writeln!(stdout, "\nStep 4/6 — MCP tools & runtime client");
+    }
     let pdd_exe = opts
         .current_bin
         .map(|p| p.to_string_lossy().into_owned())
@@ -418,8 +600,48 @@ where
         yes: opts.yes,
         update_only: opts.update,
     };
-    if setup_agent_mcp(&mcp_opts, stdin, &mut *stdout, &mut *stderr) != 0 {
+    if setup_agent_mcp(&mcp_opts, &mut stdin, &mut *stdout, &mut *stderr) != 0 {
         code = 1;
+    }
+    if !opts.update {
+        if let Some(ref mut hook) = hooks.stage_runtime_client {
+            hook(node_supported, stdout);
+        }
+    }
+
+    // ── Step 5/6 — Detect AI agents & offer to hook up accounts ─────────────
+    if !opts.update {
+        let _ = writeln!(stdout, "\nStep 5/6 — AI agents & accounts");
+        let mut detected_agents: Vec<&str> = Vec::new();
+        for cli in ["claude", "codex", "agy", "gemini"] {
+            if executable_on_path(cli, opts.env) {
+                detected_agents.push(cli);
+            }
+        }
+        if detected_agents.is_empty() {
+            let _ = writeln!(
+                stdout,
+                "  • No coding agent CLI detected yet (claude, codex, agy). Install one to use /pdd or $pdd:"
+            );
+            let _ = writeln!(
+                stdout,
+                "    Claude Code: npm i -g @anthropic-ai/claude-code  |  Codex: npm i -g @openai/codex  |  Antigravity: https://antigravity.google"
+            );
+        } else {
+            let _ = writeln!(
+                stdout,
+                "  ✓ Detected coding agents: {}",
+                detected_agents.join(", ")
+            );
+        }
+        if let Some(ref mut hook) = hooks.setup_accounts {
+            hook(gh_connected, &detected_agents, &mut stdin, stdout);
+        } else {
+            let _ = writeln!(
+                stdout,
+                "  • Hook up PDD Cloud accounts anytime with `pdd accounts add <claude|codex|agy>` or `pdd accounts accept <CODE>`."
+            );
+        }
     }
 
     if !opts.update && !opts.skip_host_warnings {
@@ -455,10 +677,51 @@ where
         }
     }
 
+    // ── Step 6/6 — Repository setup (optional) & crystal-clear finish screen ─
+    if !opts.update {
+        if let Some(ref mut hook) = hooks.offer_repo_setup {
+            if let Err(err) = hook(&mut stdin, stdout) {
+                let _ = writeln!(stderr, "pdd setup: {err}");
+                code = 1;
+            }
+        }
+    }
+
     if code == 0 && !opts.update {
+        let _ = writeln!(stdout, "\nStep 6/6 — Ready! Two ways to work with PDD:\n");
+        let _ = writeln!(stdout, "  1. Via CLI commands:");
         let _ = writeln!(
             stdout,
-            "Done! Start a new chat in any repo and type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex)."
+            "       pdd init                              Set up repo instructions"
+        );
+        let _ = writeln!(
+            stdout,
+            "       pdd lint                              Check prompts, Stories & SVGs offline"
+        );
+        let _ = writeln!(
+            stdout,
+            "       pdd test                              Run Story tests on the Prompt Interpreter"
+        );
+        let _ = writeln!(
+            stdout,
+            "       pdd <PROMPT.md|STORY|.>               Run prompts live on the Prompt Interpreter\n"
+        );
+        let _ = writeln!(stdout, "  2. Via coding agents:");
+        let _ = writeln!(
+            stdout,
+            "       pdd claude  /  pdd codex  /  pdd agy  Launch an agent with PDD Cloud accounts"
+        );
+        let _ = writeln!(
+            stdout,
+            "       • /pdd (or $pdd in Codex)             Interactive prompt-driven building"
+        );
+        let _ = writeln!(
+            stdout,
+            "       • /autopilot (or $autopilot in Codex) Autonomous GitHub issue-to-PR workflow\n"
+        );
+        let _ = writeln!(
+            stdout,
+            "Done! Run `pdd doctor` anytime to verify your setup."
         );
     }
     code

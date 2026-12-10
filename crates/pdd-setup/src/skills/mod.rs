@@ -167,7 +167,7 @@ fn has_git_dir(dir: &Path) -> bool {
     dir.join(".git").exists()
 }
 
-fn is_inside_git_checkout(target_path: &Path, home: Option<&Path>) -> bool {
+pub(crate) fn is_inside_git_checkout(target_path: &Path, home: Option<&Path>) -> bool {
     let stop_at = home.map(canonical_path);
     let mut cur = target_path.to_path_buf();
     for _ in 0..64 {
@@ -187,7 +187,7 @@ fn is_inside_git_checkout(target_path: &Path, home: Option<&Path>) -> bool {
     false
 }
 
-fn is_inside_any_root(target_path: &Path, roots: &[PathBuf]) -> bool {
+pub(crate) fn is_inside_any_root(target_path: &Path, roots: &[PathBuf]) -> bool {
     let canon_target = canonical_path(target_path);
     for root in roots {
         let canon_root = canonical_path(root);
@@ -239,7 +239,7 @@ fn marker_version(dir: &Path) -> Option<String> {
         .map(String::from)
 }
 
-fn pdd_managed(dest: &Path) -> Result<bool, String> {
+pub(crate) fn pdd_managed(dest: &Path) -> Result<bool, String> {
     let info = match fs::symlink_metadata(dest) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -476,7 +476,7 @@ pub(crate) fn resolve_claude_base(home: &Path, claude_config_dir: Option<&Path>)
     }
 }
 
-fn user_agent_skill_roots(
+pub(crate) fn user_agent_skill_roots(
     home: &Path,
     claude_config_dir: Option<&Path>,
     codex_home: Option<&Path>,
@@ -1235,7 +1235,7 @@ mod tests {
     fn make_pkg(root: &Path, version: &str, body_tag: &str) -> PathBuf {
         let pkg = root.join(format!("pkg-{version}-{body_tag}"));
         fs::create_dir_all(pkg.join("skills/pdd")).unwrap();
-        fs::create_dir_all(pkg.join("skills/pdd-autopilot")).unwrap();
+        fs::create_dir_all(pkg.join("skills/autopilot")).unwrap();
         fs::write(
             pkg.join("package.json"),
             format!("{{\"name\":\"@promptdriven/pdd\",\"version\":\"{version}\"}}\n"),
@@ -1382,7 +1382,7 @@ mod tests {
             .contains("0.1.66 refresh"));
 
         // 5. Missing bundled skill still installs cleanly.
-        fs::remove_dir_all(claude_skills.join("pdd-autopilot")).unwrap();
+        fs::remove_dir_all(claude_skills.join("autopilot")).unwrap();
         let missing_out = sync_owned_user_skills(&SyncSkillsOptions {
             package_root: Some(&pkg_66_alt),
             home: &home,
@@ -1393,7 +1393,7 @@ mod tests {
             force: true,
         });
         assert!(missing_out.updated.contains(&claude_skills));
-        assert!(claude_skills.join("pdd-autopilot/SKILL.md").is_file());
+        assert!(claude_skills.join("autopilot/SKILL.md").is_file());
 
         // 6. Upgrade 0.1.65 -> 0.1.66 succeeds cleanly.
         let home2 = root.join("home2");

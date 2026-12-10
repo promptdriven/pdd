@@ -21,13 +21,12 @@ New to PDD? Read the [README](../README.md), then the [Usage guide](USAGE.md).
 Your agent reads these files. They are the full rules.
 
 - [The `/pdd` skill](../skills/pdd/SKILL.md): the steps for `product`, `bug`, `feature` and `small-change`.
-- [Prompting guide for agents](../skills/pdd/references/prompting.md): module ownership, `// Prompt:` headers and approvals.
-- [Story guide](../skills/pdd/references/stories.md): Stories, test files and checks.
-- [Product roadmaps](../skills/pdd/references/product.md): maps, plans and contracts for a product with several parts.
-- [Ports and CLI](../skills/pdd/references/ports-and-cli.md): fakes for outside services, command-line programs and `pdd mcp`.
-- [UI and screens](../skills/pdd/references/ui-and-screens.md): screens, `.ui.svg` drawings and previews.
-- [Verification](../skills/pdd/references/verification.md): real-path tests and `pdd prove`.
-- [Formal verification](../skills/pdd/references/formal.md): checks for modules with strict rules.
+- [Prompting guide for agents](../skills/pdd/references/prompting.md): module ownership, `// Prompt:` headers, ports/CLI, and approvals.
+- [Story guide](../skills/pdd/references/stories.md): Stories, test files, simulation bindings, and checks.
+- [Product roadmaps](../skills/pdd/references/product.md): maps, plans, contracts, and `product/architecture.md`.
+- [UI and screens](../skills/pdd/references/ui-and-screens.md): screens, `.ui.svg` drawings, and live previews.
+- [Verification](../skills/pdd/references/verification.md): real-path tests, property checks, and `pdd prove`.
+- [Review](../skills/pdd/references/review.md): reader checks, `pdd lint --ai`, premise challenge, and blind review.
 
 ## Advanced reference
 
