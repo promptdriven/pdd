@@ -4,6 +4,7 @@ mod accounts_table;
 pub mod agy_auth;
 pub mod auto_switch;
 pub mod enroll;
+mod enroll_upload;
 pub mod format;
 pub mod import_auth;
 pub mod pty_rotate;
@@ -20,8 +21,8 @@ use enroll::{
 };
 use format::{
     account_display_state, account_email_metadata, account_provider_email,
-    format_account_quota_summary, format_agy_select_hint, sanitize_label, sanitize_status_text,
-    with_left_percent_active_map, with_left_percent_fields,
+    format_account_quota_summary, format_agy_select_hint, quote_shell_arg_portable, sanitize_label,
+    sanitize_status_text, with_left_percent_active_map, with_left_percent_fields,
 };
 use pty_rotate::run_interactive_codex_with_auto_rotate;
 use reset::{run_reset_command, ResetCommandInput};
@@ -166,9 +167,95 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
     }
 
     if acc_provider == "agy" {
+        if account.get("state").and_then(Value::as_str) == Some("paused") {
+            return Ok(AccountsCliResult::new(
+                1,
+                redact_secrets(
+                    &format!(
+                        "Account \"{acc_label}\" is paused. Run pdd accounts unpause {acc_label} --provider agy first."
+                    ),
+                    &[],
+                ),
+            ));
+        }
+        let current = read_cloud_accounts_state(input.env);
+        let mut next_active = current.active().clone();
+        let mut entry = serde_json::Map::new();
+        entry.insert("account_id".to_string(), Value::String(acc_id.to_string()));
+        entry.insert("label".to_string(), Value::String(acc_label.to_string()));
+        entry.insert("provider".to_string(), Value::String("agy".to_string()));
+        if let Some(owner) = account.get("is_owner").and_then(Value::as_bool) {
+            entry.insert("is_owner".to_string(), Value::Bool(owner));
+        }
+        let acc_state = account
+            .get("state")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ready");
+        entry.insert("state".to_string(), Value::String(acc_state.to_string()));
+        entry.insert("auto_rotate".to_string(), Value::Bool(false));
+        entry.insert("materialized_local".to_string(), Value::Bool(false));
+        for key in [
+            "five_hour_used_percent",
+            "five_hour_reset_at",
+            "weekly_used_percent",
+            "weekly_reset_at",
+            "last_refresh_at",
+        ] {
+            if let Some(val) = account.get(key) {
+                entry.insert(key.to_string(), val.clone());
+            }
+        }
+        if let Some(email) = account_email_metadata(account) {
+            entry.insert("provider_email".to_string(), email);
+        }
+        next_active.insert("agy".to_string(), Value::Object(entry));
+
+        let mut all_providers: Vec<String> = Vec::new();
+        for a in resolved.accounts() {
+            if a.get("revoked").and_then(Value::as_bool) != Some(true) {
+                if let Some(p) = a
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !all_providers.iter().any(|x| x == p) {
+                        all_providers.push(p.to_string());
+                    }
+                }
+            }
+        }
+        if !all_providers.iter().any(|p| p == "agy") {
+            all_providers.push("agy".to_string());
+        }
+        let _ = write_cloud_accounts_state(
+            &StateUpdate {
+                enrolled: !all_providers.is_empty(),
+                providers: all_providers,
+                active: next_active,
+                cooling: current.cooling().clone(),
+                reauth: Some(current.reauth().clone()),
+                managed_claude_token_hashes: Some(current.managed_claude_token_hashes().to_vec()),
+            },
+            input.env,
+            None,
+        );
+        invalidate_shared_agy_lease(input.env);
+        let cooling_note = if acc_state == "cooling" {
+            " (pinned while cooling)"
+        } else {
+            ""
+        };
+        let quoted = quote_shell_arg_portable(acc_label);
         return Ok(AccountsCliResult::new(
-            2,
-            redact_secrets(&format_agy_select_hint(Some(acc_label)), &[]),
+            0,
+            redact_secrets(
+                &format!(
+                    "Default agy account set to \"{acc_label}\"{}{cooling_note}.\nRun pdd agy to use it, or pdd agy --account {quoted} for a single pinned session.",
+                    format_account_quota_summary(account)
+                ),
+                &[],
+            ),
         ));
     }
     let mut req = LeaseRequest::for_provider(acc_provider);
@@ -858,7 +945,7 @@ fn handle_interpreter(
     if opt_str(input.options, "--provider").unwrap_or("codex") != "codex" {
         return Ok(AccountsCliResult::new(
             2,
-            "Private Prompt Interpreter access supports only --provider codex.",
+            "Prompt Interpreter access supports only --provider codex.",
         ));
     }
 
@@ -872,9 +959,9 @@ fn handle_interpreter(
     let mut reply = set_cloud_account_interpreter(account_id, enabled, input.cwd, input.env)
         .map_err(|err| {
             let message = match err.status() {
-                403 => "Only the account owner can change private Prompt Interpreter access.",
+                403 => "Only the account owner or an authorized org admin can change Prompt Interpreter access.",
                 404 => "The Codex account is unavailable. Check the label with pdd accounts list.",
-                400 => "Private Prompt Interpreter access requires a Codex account.",
+                400 => "Prompt Interpreter access requires a Codex account.",
                 _ => return err,
             };
             CloudAccountsError::new(message, err.code()).with_status(err.status())
@@ -902,21 +989,16 @@ fn handle_interpreter(
     }
 
     let label = sanitize_status_text(account.get("label").and_then(Value::as_str).or(Some(label)));
-    let state = if is_enabled { "on" } else { "off" };
-    let hint = if is_enabled {
-        format!("Select it for a run with pdd test --account {label}.")
+    let message = if is_enabled {
+        format!(
+            "Prompt Interpreter for \"{label}\" is ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off {label}"
+        )
     } else {
-        format!("Enable it before selecting it with pdd test --account {label}.")
+        format!(
+            "Prompt Interpreter for \"{label}\" is OFF. Turn on anytime: pdd accounts interpreter on {label}"
+        )
     };
-    Ok(AccountsCliResult::new(
-        0,
-        redact_secrets(
-            &format!(
-                "Private Prompt Interpreter access for \"{label}\" is {state}. This setting does not add the account to the general runtime pool. {hint}"
-            ),
-            &[],
-        ),
-    ))
+    Ok(AccountsCliResult::new(0, redact_secrets(&message, &[])))
 }
 
 fn dispatch_accounts_inner(
@@ -998,7 +1080,9 @@ fn dispatch_accounts_inner(
         }
         "add" => {
             let provider_opt = opt_str(input.options, "--provider");
-            let piped = if provider_opt == Some("claude") {
+            let device_auth = opt_flag(input.options, "--device-auth");
+            let no_interpreter = opt_flag(input.options, "--no-interpreter");
+            let piped = if provider_opt == Some("claude") && !device_auth && !no_interpreter {
                 read_piped_stdin_bounded(input.stdin_is_tty, input.stdin_text)
             } else {
                 input.stdin_text.unwrap_or("").to_string()
@@ -1010,7 +1094,8 @@ fn dispatch_accounts_inner(
                 replace: opt_flag(input.options, "--replace"),
                 from_option: None,
                 loop_mode: opt_flag(input.options, "--loop"),
-                device_auth: opt_flag(input.options, "--device-auth"),
+                device_auth,
+                no_interpreter,
                 with_targets: opt_str(input.options, "--with"),
                 cwd: input.cwd,
                 env: input.env,
@@ -1023,7 +1108,8 @@ fn dispatch_accounts_inner(
         "import" => {
             let provider_opt = opt_str(input.options, "--provider");
             let from_opt = opt_str(input.options, "--from");
-            let piped = if provider_opt == Some("claude") && from_opt.is_none() {
+            let no_interpreter = opt_flag(input.options, "--no-interpreter");
+            let piped = if provider_opt == Some("claude") && from_opt.is_none() && !no_interpreter {
                 read_piped_stdin_bounded(input.stdin_is_tty, input.stdin_text)
             } else {
                 input.stdin_text.unwrap_or("").to_string()
@@ -1036,6 +1122,7 @@ fn dispatch_accounts_inner(
                 from_option: from_opt,
                 loop_mode: false,
                 device_auth: false,
+                no_interpreter,
                 with_targets: opt_str(input.options, "--with"),
                 cwd: input.cwd,
                 env: input.env,

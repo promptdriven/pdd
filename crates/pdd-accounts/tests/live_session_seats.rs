@@ -184,3 +184,59 @@ fn pinned_codex_heartbeat_refreshes_only_expiry() {
     assert_eq!(after["account_id"], "acc-pin");
     assert_eq!(after["label"], "glt-oai1");
 }
+
+#[test]
+fn live_agy_lease_groups_report_live_seats_and_skip_invalidated_or_dead() {
+    let tmp = tempdir().unwrap();
+    let state = tmp.path().join("state");
+    let agy_root = state.join("agy-runtime");
+    let env = BTreeMap::from([
+        ("PDD_STATE_DIR".to_string(), state.display().to_string()),
+        (
+            "PDD_CODEX_RUNTIME_ROOT".to_string(),
+            tmp.path().join("cx").display().to_string(),
+        ),
+        (
+            "PDD_CLAUDE_RUNTIME_ROOT".to_string(),
+            tmp.path().join("cl").display().to_string(),
+        ),
+    ]);
+    // Live agy lease group.
+    write_lease(&agy_root.join("lease-live-1"), "agy-live", FUTURE, true);
+    // Invalidated agy lease group must not show `*`.
+    let inv_dir = agy_root.join("lease-invalidated");
+    fs::create_dir_all(inv_dir.join("pids")).unwrap();
+    fs::write(
+        inv_dir.join("lease.json"),
+        json!({
+            "lease_id": "lease-inv",
+            "account_id": "agy-inv",
+            "expires_at": FUTURE,
+            "invalidated": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        inv_dir.join("pids").join(std::process::id().to_string()),
+        "",
+    )
+    .unwrap();
+    // Dead-PID agy lease group must not show `*`.
+    let dead_dir = agy_root.join("lease-dead");
+    fs::create_dir_all(dead_dir.join("pids")).unwrap();
+    fs::write(
+        dead_dir.join("lease.json"),
+        json!({ "lease_id": "lease-dead", "account_id": "agy-dead", "expires_at": FUTURE })
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(dead_dir.join("pids").join(DEAD_PID.to_string()), "").unwrap();
+    // Expired agy lease group must not show `*`.
+    write_lease(&agy_root.join("lease-expired"), "agy-expired", PAST, true);
+
+    let seats = live_session_seats(&env, NOW);
+    let agy: Vec<&str> = seats["agy"].iter().map(String::as_str).collect();
+    assert_eq!(agy, ["agy-live"]);
+    assert!(!state.join("accounts-state.json").exists());
+}

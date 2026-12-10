@@ -70,7 +70,9 @@ fn run_pdd(cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, Strin
     let mut cmd = Command::new(pdd_bin());
     cmd.args(args)
         .current_dir(cwd)
-        .env("PDD_NO_UPDATE_CHECK", "1");
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env_remove("GH_TOKEN")
+        .env_remove("PDD_RUNTIME_TOKEN");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -1020,7 +1022,7 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
         let gh_shim = fake_bin.path().join("gh");
         fs::write(
             &gh_shim,
-            "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo test-token-123; exit 0; fi\nif [ \"$1\" = \"api\" ]; then echo testuser; exit 0; fi\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo test-token-123; exit 0; fi\nif [ \"$1\" = \"api\" ]; then echo 'testuser 4242'; exit 0; fi\nexit 0\n",
         )
         .unwrap();
         fs::set_permissions(&gh_shim, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1032,7 +1034,6 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
     let base_env = [
         ("HOME", home_str.as_str()),
         ("PATH", path_str.as_str()),
-        ("GH_TOKEN", "test-token-123"),
         ("PDD_RUNTIME_URL", origin.as_str()),
         ("PDD_STATE_DIR", state_str.as_str()),
     ];
@@ -1140,7 +1141,6 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
     let env_fail_fast = [
         ("HOME", home_str.as_str()),
         ("PATH", path_str.as_str()),
-        ("GH_TOKEN", "test-token-123"),
         ("PDD_RUNTIME_URL", origin.as_str()),
         ("PDD_STATE_DIR", state_str.as_str()),
         ("PDD_FAIL_FAST", "1"),
@@ -1175,7 +1175,6 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
     let env_503 = [
         ("HOME", home_str.as_str()),
         ("PATH", path_str.as_str()),
-        ("GH_TOKEN", "test-token-123"),
         ("PDD_RUNTIME_URL", origin_503.as_str()),
         ("PDD_STATE_DIR", state_str.as_str()),
     ];
@@ -1224,7 +1223,6 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
     let env_mid = [
         ("HOME", home_str.as_str()),
         ("PATH", path_str.as_str()),
-        ("GH_TOKEN", "test-token-123"),
         ("PDD_RUNTIME_URL", origin_mid.as_str()),
         ("PDD_STATE_DIR", state_str.as_str()),
     ];
@@ -1299,7 +1297,6 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
     let env_chk = [
         ("HOME", home_str.as_str()),
         ("PATH", path_str.as_str()),
-        ("GH_TOKEN", "test-token-123"),
         ("PDD_RUNTIME_URL", origin_chk.as_str()),
         ("PDD_STATE_DIR", state_str.as_str()),
     ];

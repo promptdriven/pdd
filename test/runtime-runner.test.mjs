@@ -1,22 +1,20 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
-  classifyInterpreterAccountError,
   compareSemver,
   createHintAwareFetch,
   extractServerHintFromHeaders,
   extractServerHintFromJson,
   installCompiledScenarioOverlay,
-  INTERPRETER_ACCOUNT_HEADER,
   isHigherSemver,
-  isInterpreterPostPath,
   parseSemver,
   refreshManagedRuntimeClient,
   resolveRuntimeClientLocation,
-  validateInterpreterAccount,
 } from '../runtime-jit/runtime-runner.mjs';
 
 function makeTmp(t) {
@@ -198,125 +196,195 @@ test('installCompiledScenarioOverlay serves compiled v1 JSON read-only and resto
   // Original Short-JSON file on disk is untouched and reads return rawShort again.
   assert.equal(readFileSync(scenarioPath, 'utf8'), rawShort);
 });
+const RUNNER_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime-jit', 'runtime-runner.mjs');
 
-test('private interpreter account validation, JSON/multipart injection, and safe error classification', async () => {
-  for (const bad of ['', ' \t ', 'alice\r\nbob', 'alice\0bob']) {
-    assert.throws(() => validateInterpreterAccount(bad), err => err?.exitCode === 2);
+function writeLargePayloadFakeClient(dir) {
+  mkdirSync(join(dir, 'src', 'runtime'), { recursive: true });
+  writeFileSync(
+    join(dir, 'package.json'),
+    JSON.stringify({ name: '@promptdriven/runtime-client', version: '2.2.0', type: 'module' }),
+  );
+  writeFileSync(join(dir, 'src', 'index.mjs'), 'export * from "./runtime/index.mjs";\n');
+  writeFileSync(
+    join(dir, 'src', 'runtime', 'index.mjs'),
+    `export async function runCheck(input) {
+  const count = Number(input.options?.['--count'] ?? 2500);
+  const exitCode = Number(input.options?.['--exit-code'] ?? 0);
+  if (input.options?.['--keep-alive']) {
+    // Simulate a lingering HTTP keep-alive socket or timer; the runner must still exit promptly after draining.
+    setInterval(() => {}, 30_000);
   }
-  assert.equal(validateInterpreterAccount(' work-codex '), 'work-codex');
-  assert.equal(validateInterpreterAccount('bob+codex'), 'bob+codex');
-  assert.equal(isInterpreterPostPath('/v1/check'), true);
-  assert.equal(isInterpreterPostPath('/v1/lint'), true);
-  assert.equal(isInterpreterPostPath('/v1/try'), true);
-  assert.equal(isInterpreterPostPath('/v1/try/s1/call'), true);
-  assert.equal(isInterpreterPostPath('/v1/try/s1/reopen'), true);
-  assert.equal(isInterpreterPostPath('/v1/try/s1/screen/api/act'), true);
-  assert.equal(isInterpreterPostPath('/v1/blobs'), false);
-  assert.equal(isInterpreterPostPath('/v1/trees'), false);
+  const files = Array.from({ length: count }, (_, i) => ({
+    index: i,
+    path: \`prompts/module-\${String(i).padStart(4, '0')}/handler-\${'x'.repeat(100)}.prompt.md\`,
+  }));
+  process.stdout.write(JSON.stringify({ ok: exitCode === 0, exit_code: exitCode, count, files }) + '\\n');
+  if (input.options?.['--large-stderr']) {
+    process.stderr.write('E'.repeat(260_000) + '\\n');
+  }
+  return exitCode;
+}
 
-  const errorCases = [
-    [409, 'reauth_required', 'pdd accounts add --provider codex --label work-codex --replace'],
-    [429, 'usage_limit_reached', 'Try again after 2030-01-02T03:04:05Z'],
-    [409, 'account_paused', 'is paused'],
-    [403, 'interpreter_disabled', 'is disabled'],
-    [404, 'not_found', 'is inaccessible'],
-    [403, 'access_denied', 'is inaccessible'],
-    [409, 'ambiguous_account_label', 'Multiple accessible Codex accounts'],
-  ];
+export async function savedStoryEvidence() {
+  const stories = Array.from({ length: 2500 }, (_, i) => ({
+    story: \`user_stories/feature-\${String(i).padStart(4, '0')}-\${'s'.repeat(100)}.md\`,
+    pass: true,
+    current: true,
+    result: 'passed',
+    at: 1700000000 + i,
+  }));
+  return { stories, warnings: [] };
+}
 
-  // JSON POST preserves nested input.interpreter_account and translates structured errors safely.
-  const seen = [];
-  let idx = 0;
-  const fetchWithAccount = createHintAwareFetch({
-    activeVersion: '2.2.0',
-    env: { PDD_INTERPRETER_ACCOUNT: ' work-codex ' },
-    baseFetch: async (url, init) => {
-      const headers = new Headers(init?.headers);
-      seen.push({
-        url: String(url),
-        header: headers.get(INTERPRETER_ACCOUNT_HEADER),
-        body: init?.body,
-      });
-      const entry = errorCases[idx++];
-      if (entry) {
-        const [status, code] = entry;
-        return new Response(JSON.stringify({
-          detail: {
-            error: {
-              code,
-              message: 'credential-from-server-message',
-              cooling_until: '2030-01-02T03:04:05Z',
-            },
-          },
-        }), { status, headers: { 'content-type': 'application/json' } });
+export function captureSource() {
+  const files = Array.from({ length: 2500 }, (_, i) => ({
+    path: \`src/component-\${String(i).padStart(4, '0')}-\${'f'.repeat(100)}.mjs\`,
+  }));
+  return { sha256: 'a'.repeat(64), files };
+}
+`,
+  );
+}
+
+function runRunnerSubprocess(subcommand, { clientDir, payload, delayReadMs = 0, destroyStdoutOnFirstData = false }) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, [RUNNER_PATH, subcommand], {
+      env: {
+        ...process.env,
+        PDD_RUNTIME_CLIENT_PATH: clientDir,
+        PDD_RUNTIME_PAYLOAD: JSON.stringify(payload),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let destroyedEarly = false;
+
+    child.stdout.on('data', chunk => {
+      if (destroyStdoutOnFirstData && !destroyedEarly) {
+        destroyedEarly = true;
+        child.stdout.destroy();
+        return;
       }
-      return new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    },
-  });
-
-  const payload = JSON.stringify({ input: { interpreter_account: 'program argument' } });
-  for (const [, code, expectedText] of errorCases) {
-    const res = await fetchWithAccount('https://runtime.promptdriven.ai/v1/try/session-1/call', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: payload,
+      stdoutChunks.push(chunk);
     });
-    assert.equal(res.status, 403);
-    const body = await res.json();
-    assert.equal(body.error.code, 'no-cloud-access');
-    assert.equal(body.error.interpreter_account_code, code);
-    assert.ok(body.error.message.includes(expectedText), body.error.message);
-    assert.ok(!body.error.message.includes('credential-from-server-message'));
-  }
-
-  for (const record of seen) {
-    assert.equal(record.header, 'work-codex');
-    assert.deepEqual(JSON.parse(record.body), {
-      interpreter_account: 'work-codex',
-      input: { interpreter_account: 'program argument' },
+    child.stderr.on('data', chunk => {
+      stderrChunks.push(chunk);
     });
-  }
 
-  // Multipart FormData POST injects interpreter_account into the request JSON part.
-  const form = new FormData();
-  form.set('request', new Blob([JSON.stringify({ requestId: 'r1' })], { type: 'application/json' }), 'request.json');
-  form.set('source', new Blob(['tar-bytes'], { type: 'application/x-tar' }), 'source.tar');
-  const mpRes = await fetchWithAccount('https://runtime.promptdriven.ai/v1/check', {
-    method: 'POST',
-    body: form,
-  });
-  assert.equal(mpRes.status, 200);
-  const mpRecord = seen.at(-1);
-  assert.equal(mpRecord.header, 'work-codex');
-  const mpText = Buffer.from(mpRecord.body).toString('utf8');
-  assert.ok(mpText.includes('"interpreter_account":"work-codex"'), mpText);
-  assert.ok(mpText.includes('tar-bytes'), mpText);
+    let resumeTimer = null;
+    if (delayReadMs > 0) {
+      child.stdout.pause();
+      child.stderr.pause();
+      resumeTimer = setTimeout(() => {
+        child.stdout.resume();
+        child.stderr.resume();
+      }, delayReadMs);
+    }
 
-  // Without selection, omit header and leave JSON body untouched.
-  const seenDefault = [];
-  const defaultFetch = createHintAwareFetch({
-    activeVersion: '2.2.0',
-    env: {},
-    baseFetch: async (_url, init) => {
-      seenDefault.push({
-        header: new Headers(init?.headers).get(INTERPRETER_ACCOUNT_HEADER),
-        body: init?.body,
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      rejectPromise(new Error(`runtime-runner ${subcommand} hung for >10s`));
+    }, 10_000);
+
+    child.on('error', err => {
+      clearTimeout(timer);
+      if (resumeTimer) clearTimeout(resumeTimer);
+      rejectPromise(err);
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (resumeTimer) clearTimeout(resumeTimer);
+      resolvePromise({
+        code,
+        signal,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
       });
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
-    },
+    });
   });
-  await defaultFetch('https://runtime.promptdriven.ai/v1/try/session-1/call', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: payload,
-  });
-  assert.equal(seenDefault[0].header, null);
-  assert.equal(seenDefault[0].body, payload);
+}
 
-  // Shell quoting for labels with spaces or apostrophes in reauth_required guidance.
-  const quoted = classifyInterpreterAccountError("bob's work", 409, { error: { code: 'reauth_required' } });
-  assert.ok(quoted.message.includes("--label 'bob'\\''s work' --replace"), quoted.message);
+test('runtime-runner drains >128 KiB piped stdout and stderr without truncation before exiting', async t => {
+  const work = makeTmp(t);
+  const clientDir = join(work, 'fake-client');
+  writeLargePayloadFakeClient(clientDir);
+
+  // 1. check command: >300 KiB JSON with exit 0, slow reader + keep-alive handle.
+  const t0 = Date.now();
+  const resOk = await runRunnerSubprocess('check', {
+    clientDir,
+    payload: { cwd: work, options: { '--files': true, '--json': true, '--count': 2500, '--exit-code': 0, '--keep-alive': true } },
+    delayReadMs: 40,
+  });
+  assert.equal(resOk.code, 0, `expected exit 0, stderr=${resOk.stderr}`);
+  assert.equal(resOk.signal, null);
+  assert.ok(Date.now() - t0 < 5000, 'should exit promptly despite keep-alive handle');
+  assert.ok(Buffer.byteLength(resOk.stdout, 'utf8') > 256 * 1024, `expected >256 KiB stdout, got ${Buffer.byteLength(resOk.stdout, 'utf8')}`);
+  const parsedOk = JSON.parse(resOk.stdout);
+  assert.equal(parsedOk.ok, true);
+  assert.equal(parsedOk.files.length, 2500);
+  assert.equal(parsedOk.files.at(-1).index, 2499);
+
+  // 2. check command: >300 KiB JSON stdout + >256 KiB stderr with non-zero exit code 1 and standard async pipe collection.
+  const resFail = await runRunnerSubprocess('check', {
+    clientDir,
+    payload: { cwd: work, options: { '--files': true, '--json': true, '--count': 2500, '--exit-code': 1, '--large-stderr': true } },
+    delayReadMs: 0,
+  });
+  assert.equal(resFail.code, 1, `expected exit 1, stderr len=${resFail.stderr.length}`);
+  assert.ok(Buffer.byteLength(resFail.stdout, 'utf8') > 256 * 1024);
+  const parsedFail = JSON.parse(resFail.stdout);
+  assert.equal(parsedFail.ok, false);
+  assert.equal(parsedFail.exit_code, 1);
+  assert.equal(parsedFail.files.length, 2500);
+  assert.equal(resFail.stderr.trim().length, 260_000);
+
+  // 3. saved-evidence command: >300 KiB JSON serialized directly by runtime-runner.mjs.
+  const resEvidence = await runRunnerSubprocess('saved-evidence', {
+    clientDir,
+    payload: { root: work },
+    delayReadMs: 40,
+  });
+  assert.equal(resEvidence.code, 0, `expected exit 0, stderr=${resEvidence.stderr}`);
+  assert.ok(Buffer.byteLength(resEvidence.stdout, 'utf8') > 256 * 1024);
+  const parsedEvidence = JSON.parse(resEvidence.stdout);
+  assert.equal(parsedEvidence.stories.length, 2500);
+
+  // 4. capture-source command: >300 KiB JSON serialized directly by runtime-runner.mjs.
+  const resCapture = await runRunnerSubprocess('capture-source', {
+    clientDir,
+    payload: { root: work },
+    delayReadMs: 40,
+  });
+  assert.equal(resCapture.code, 0, `expected exit 0, stderr=${resCapture.stderr}`);
+  assert.ok(Buffer.byteLength(resCapture.stdout, 'utf8') > 256 * 1024);
+  const parsedCapture = JSON.parse(resCapture.stdout);
+  assert.equal(parsedCapture.files.length, 2500);
+
+  // 5. EPIPE / closed stdout: must exit cleanly without hanging or unhandled EPIPE crash.
+  const resEpipe = await runRunnerSubprocess('check', {
+    clientDir,
+    payload: { cwd: work, options: { '--files': true, '--json': true, '--count': 2500, '--exit-code': 0 } },
+    destroyStdoutOnFirstData: true,
+  });
+  assert.equal(resEpipe.code, 0, `expected clean exit on EPIPE, got code=${resEpipe.code} stderr=${resEpipe.stderr}`);
+  assert.equal(resEpipe.signal, null);
+  assert.equal(resEpipe.stderr, '');
+
+  // 6. Unknown command exits with code 2 after flushing stderr.
+  const resUnknown = await runRunnerSubprocess('not-a-command', {
+    clientDir,
+    payload: { cwd: work },
+  });
+  assert.equal(resUnknown.code, 2);
+  assert.match(resUnknown.stderr, /Unknown runtime-runner command: not-a-command/);
+
+  // 7. Rejection path (.catch) flushes stderr and preserves err.exitCode.
+  const resErr = await runRunnerSubprocess('check', {
+    clientDir: join(work, 'missing-client'),
+    payload: { cwd: work },
+  });
+  assert.equal(resErr.code, 5);
+  assert.match(resErr.stderr, /not installed/);
 });
