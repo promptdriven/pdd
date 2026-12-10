@@ -7,12 +7,11 @@ use crate::rules::{
 use pdd_core::discovery::discover_project_with_files;
 use pdd_core::discovery::preflight::StoryCoverage;
 use pdd_core::workspace::WorkspaceError;
-use pdd_infra::git::{git_files, git_root, walk_workspace_files};
+use pdd_infra::git::{list_project_files, resolve_project_directory_root, resolve_project_root};
 use pdd_infra::redact::{format_diagnostic_line, DiagnosticSpec};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -232,33 +231,19 @@ fn run_lint(
         return 2;
     }
 
-    let (root, is_git_repo) = if no_git {
-        (
-            fs::canonicalize(req.cwd).unwrap_or_else(|_| req.cwd.to_path_buf()),
-            false,
-        )
-    } else if let Some(gr) = git_root(req.cwd) {
-        (fs::canonicalize(&gr).unwrap_or(gr), true)
+    let project = if no_git {
+        resolve_project_directory_root(req.cwd)
     } else {
-        (
-            fs::canonicalize(req.cwd).unwrap_or_else(|_| req.cwd.to_path_buf()),
-            false,
-        )
+        resolve_project_root(req.cwd)
     };
-    let listed_files = if no_git || !is_git_repo {
-        walk_workspace_files(&root)
-    } else {
-        git_files(&root).or_else(|err| {
-            if git_root(&root).is_none() {
-                walk_workspace_files(&root)
-            } else {
-                Err(err)
-            }
-        })
-    };
-    let Ok(repo_files) = listed_files else {
-        let msg = "Local lint failed to list repository files: git ls-files failed. Run inside a Git repository.";
-        return write_lint_failure(req.json, metrics, msg, stdout_buf, stderr_buf);
+    let root = project.path().to_path_buf();
+    let is_git_repo = project.is_git();
+    let repo_files = match list_project_files(&project) {
+        Ok(files) => files,
+        Err(err) => {
+            let msg = format!("Local lint failed to list repository files: {err}");
+            return write_lint_failure(req.json, metrics, &msg, stdout_buf, stderr_buf);
+        }
     };
     let resolved_diff_base: Option<&str> = req
         .diff

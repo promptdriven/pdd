@@ -5,27 +5,19 @@
 use super::{derive_arch_graph, format_arch_graph};
 use crate::ownership::HEAD_LIMIT;
 use pdd_infra::fs_safe::{read_safe_head_utf8, read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
-use pdd_infra::git::{git_files, git_root, walk_workspace_files};
-use std::fs;
+use pdd_infra::git::{list_project_files, resolve_project_directory_root, resolve_project_root};
 use std::path::Path;
 
 /// `pdd lint --graph`: list the repository's files the same way offline lint does, then print
 /// the graph. Returns the exit code, stdout and stderr.
 pub fn run_arch_graph(cwd: &Path, no_git: bool) -> (i32, String, String) {
-    let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let (root, is_git_repo) = if no_git {
-        (canonical_cwd, false)
-    } else if let Some(gr) = git_root(cwd) {
-        (fs::canonicalize(&gr).unwrap_or(gr), true)
+    let project = if no_git {
+        resolve_project_directory_root(cwd)
     } else {
-        (canonical_cwd, false)
+        resolve_project_root(cwd)
     };
-    let listed = if no_git || !is_git_repo {
-        walk_workspace_files(&root)
-    } else {
-        git_files(&root)
-    };
-    let Ok(files) = listed else {
+    let root = project.path().to_path_buf();
+    let Ok(files) = list_project_files(&project) else {
         return (
             2,
             String::new(),

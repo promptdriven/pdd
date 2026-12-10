@@ -6,7 +6,7 @@ use crate::ownership::changed_map::{
 use crate::ownership::{find_owners, normalize_candidate_rel};
 use crate::verify_paths::{load_verify_config, match_verify_paths};
 use pdd_infra::fs_safe::read_bounded_utf8;
-use pdd_infra::git::git_root;
+use pdd_infra::git::resolve_project_root;
 use pdd_infra::path::{is_canonical_repo_path, rel_posix};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde::Serialize;
@@ -203,9 +203,14 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         ));
     }
 
-    let Some(root) = git_root(req.cwd) else {
+    // A plain project folder is enough for the inventory and ownership views. Changed-code
+    // inspection needs Git history, so it keeps its own gate below.
+    let project = resolve_project_root(req.cwd);
+    let root = project.path().to_path_buf();
+    let is_git = project.is_git();
+    if changed_mode && !is_git {
         return Err((2, NON_GIT_MESSAGE.to_string()));
-    };
+    }
 
     let mut changed_files: Vec<String> = Vec::new();
     let mut changed_map_report: Option<EvaluatedChangedMapReport> = None;
@@ -317,7 +322,8 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         }
         out
     } else if !target_paths.is_empty() {
-        find_owners(&root, &target_paths, None)
+        let explicit_files = (!is_git).then(|| discovered.visible().to_vec());
+        find_owners(&root, &target_paths, explicit_files)
             .files()
             .iter()
             .map(|r| StatusFileRow {

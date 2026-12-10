@@ -7,7 +7,7 @@ Provide a fast, 100% offline, zero-AI overview merging PDD inventory (`prompts`,
 ## Domain decisions
 
 - **Offline & read-only:** never touch network, tokens, AI models, or repository files. Never call `preflight()`.
-- **Git root resolution:** resolve the canonical Git repository root via Layer-0 `resolveRepoRoot(cwd)` (`src/shared/git-context.mjs`). Outside Git, write `pdd status needs a Git repository.\nFix: run it inside your project, or run \`git init\`.` to stderr and return exit code `2`.
+- **Project root resolution:** inside Git, resolve the canonical Git repository root via Layer-0 `resolveRepoRoot(cwd)`. Outside Git, use the canonical current directory as the project root so the overview, `--files`, and explicit-path inventory keep working in a plain project folder. Changed-code mode still needs Git history: outside Git, write `pdd status needs a Git repository.\nFix: run it inside your project, or run \`git init\`.` to stderr and return exit code `2` for `--changed`, `--from`, `--branch`, or `--check`.
 - **Mode & option validation (fail closed, exit `2`):**
   - Passing `--from`, `--branch`, or `--check` implies `--changed`.
   - Reject combining `--files` with `--changed`, `--from`, `--branch`, `--check`, or explicit file paths (`exit 2`).
@@ -32,7 +32,7 @@ Provide a fast, 100% offline, zero-AI overview merging PDD inventory (`prompts`,
 ## Public contract
 
 - `inspectStatus({ cwd, paths, files, changed, from, branch, all, check }, ports) -> Promise<StatusView>` (`schema_version: 'pdd.status.v1'`, attaching non-enumerable or explicit `exitCode` / throwing with `exitCode` on input/git errors)
-- `runStatus({ cwd, paths, files, changed, from, branch, all, check, json }, ports) -> Promise<number>` (`0` on success, `1` on `--check` drift or structural error, `2` outside Git or invalid flags/paths)
+- `runStatus({ cwd, paths, files, changed, from, branch, all, check, json }, ports) -> Promise<number>` (`0` on success, `1` on `--check` drift or structural error, `2` outside Git for changed-code mode or on invalid flags/paths)
 
 ## Dependencies
 
