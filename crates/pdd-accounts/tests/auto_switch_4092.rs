@@ -59,11 +59,11 @@ fn remove_auto_switch_block_preserves_surrounding_lines_and_boundary_cases() {
         "alias claude='echo my-claude'\nexport PATH=\"$HOME/bin:$PATH\"\n"
     );
 
-    // 2. Double newline before block removes the extra blank separator cleanly.
+    // 2. A user-authored blank line before the block is outside the markers and preserved verbatim.
     let double_nl = format!("alias codex='echo my-codex'\n\n{}", legacy_sh_block());
     assert_eq!(
         remove_auto_switch_block(&double_nl),
-        "alias codex='echo my-codex'\n"
+        "alias codex='echo my-codex'\n\n"
     );
 
     // 3. Fish config without trailing newline after AUTO_END.
@@ -73,13 +73,13 @@ fn remove_auto_switch_block_preserves_surrounding_lines_and_boundary_cases() {
         "set -gx EDITOR nvim\n"
     );
 
-    // 4. CRLF line endings preserved cleanly.
+    // 4. CRLF line endings and preceding blank line preserved verbatim.
     let crlf = format!(
         "alias claude='echo win'\r\n\r\n{AUTO_BEGIN}\r\nunalias codex claude\r\n{AUTO_END}\r\n"
     );
     assert_eq!(
         remove_auto_switch_block(&crlf),
-        "alias claude='echo win'\r\n"
+        "alias claude='echo win'\r\n\r\n"
     );
 
     // 5. Unclosed AUTO_BEGIN without AUTO_END is left untouched (fail-safe).
@@ -102,7 +102,7 @@ fn remove_auto_switch_block_preserves_surrounding_lines_and_boundary_cases() {
     );
     assert_eq!(
         remove_auto_switch_block(&utf8_double),
-        "echo \"café 🚀\"\nexport OK=1\n"
+        "echo \"café 🚀\"\n\nexport OK=1\n"
     );
 
     // 8. Marker text inside a quoted string / substring on a user line is ignored by both
@@ -197,10 +197,10 @@ fn upgrade_cleanup_removes_all_three_profiles_preserves_symlinks_mode_and_is_ide
         0o600
     );
 
-    // Verify exact cleaned contents
+    // Verify exact cleaned contents (blank line outside markers preserved verbatim)
     assert_eq!(
         fs::read_to_string(&target_zshrc).unwrap(),
-        "alias claude='echo my-zsh-claude'\n"
+        "alias claude='echo my-zsh-claude'\n\n"
     );
     assert_eq!(
         fs::read_to_string(home.join(".bashrc")).unwrap(),

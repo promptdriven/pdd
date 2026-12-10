@@ -960,7 +960,7 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_cleans_legacy_blocks() {
     let cleaned_zsh = fs::read_to_string(&target_zshrc).unwrap();
     assert_eq!(
         cleaned_zsh,
-        "export USER_ZSH=1\nalias claude='echo my-claude'\n"
+        "export USER_ZSH=1\nalias claude='echo my-claude'\n\n"
     );
     let cleaned_bash = fs::read_to_string(home.join(".bashrc")).unwrap();
     assert_eq!(cleaned_bash, "export KEEP=1\nexport AFTER=2\n");

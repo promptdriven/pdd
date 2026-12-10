@@ -52,9 +52,6 @@ pub fn remove_auto_switch_block(existing_text: &str) -> String {
             pending = Some(vec![line]);
         } else if is_end_line(line) && pending.is_some() {
             pending = None;
-            if out.last().is_some_and(|prev| line_body(prev).is_empty()) {
-                out.pop();
-            }
         } else if let Some(buf) = pending.as_mut() {
             buf.push(line);
         } else {

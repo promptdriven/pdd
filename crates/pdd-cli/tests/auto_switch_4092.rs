@@ -119,7 +119,7 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
 
     assert_eq!(
         fs::read_to_string(home.join(".zshrc")).unwrap(),
-        "alias claude='echo my-zsh-claude'\n"
+        "alias claude='echo my-zsh-claude'\n\n"
     );
     assert_eq!(
         fs::read_to_string(home.join(".bashrc")).unwrap(),
