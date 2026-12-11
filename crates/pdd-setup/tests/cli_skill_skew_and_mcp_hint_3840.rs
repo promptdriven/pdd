@@ -601,3 +601,220 @@ fn non_interactive_setup_with_yes_registers_mcp_cleanly() {
     assert!(claude_after.contains("\"mcpServers\""));
     assert!(claude_after.contains("\"pdd\""));
 }
+
+#[test]
+fn equal_version_sync_stamp_still_warns_when_newer_skill_installed_later() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let home = root.join("home");
+    let state = root.join("state");
+    let cwd = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let env = base_env(&home);
+
+    // 1. Initial setup + non-forced sync writes the equal-version skills-sync.json stamp.
+    setup_skills(&SetupSkillsOptions {
+        package_root: None,
+        cwd: &cwd,
+        home: &home,
+        claude_config_dir: None,
+        codex_home: None,
+        skills_dir: None,
+        env: &env,
+    })
+    .unwrap();
+
+    let first_sync = sync_owned_user_skills(&SyncSkillsOptions {
+        package_root: None,
+        home: &home,
+        claude_config_dir: None,
+        codex_home: None,
+        state_root: Some(&state),
+        env: &env,
+        force: false,
+    });
+    assert!(first_sync.errors.is_empty());
+    assert!(first_sync.newer_skills.is_empty());
+    assert!(first_sync.warnings.is_empty());
+    assert!(
+        fs::read_to_string(state.join("skills-sync.json"))
+            .unwrap()
+            .contains(BUNDLED_VERSION),
+        "sync stamp should match current CLI version {BUNDLED_VERSION}"
+    );
+
+    // 2. Later, a newer 9.9.9 skill is installed (e.g. via `npx skills add`) while the equal-version stamp stays on disk.
+    let claude_pdd = home.join(".claude/skills/pdd");
+    let newer_body = "Upgraded later to 9.9.9 via external installer";
+    write_skill_md(&claude_pdd, "pdd", "9.9.9", newer_body);
+
+    // 3. Non-forced sync MUST still scan read-only and emit the version-skew warning without downgrading.
+    let second_sync = sync_owned_user_skills(&SyncSkillsOptions {
+        package_root: None,
+        home: &home,
+        claude_config_dir: None,
+        codex_home: None,
+        state_root: Some(&state),
+        env: &env,
+        force: false,
+    });
+    assert!(second_sync.errors.is_empty());
+    assert!(
+        second_sync.updated.is_empty(),
+        "non-forced sync must not downgrade newer skill"
+    );
+    assert_eq!(second_sync.newer_skills.len(), 1);
+    assert_eq!(second_sync.newer_skills[0].installed_version, "9.9.9");
+    assert_eq!(second_sync.warnings.len(), 1);
+    assert!(
+        second_sync.warnings[0].contains(BUNDLED_VERSION)
+            && second_sync.warnings[0].contains("9.9.9")
+            && second_sync.warnings[0].contains("pdd upgrade"),
+        "expected pdd upgrade skew warning after equal-version stamp: {:?}",
+        second_sync.warnings
+    );
+    assert!(fs::read_to_string(claude_pdd.join("SKILL.md"))
+        .unwrap()
+        .contains(newer_body));
+}
+
+#[test]
+fn older_marker_never_masks_newer_skill_md_frontmatter_in_setup_sync_or_doctor() {
+    for marker_ver in [BUNDLED_VERSION, "0.1.50"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        let state = root.join("state");
+        let cwd = root.join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+
+        let env = base_env(&home);
+
+        // Install bundled skills first, then leave a marker at `marker_ver` (<= CLI)
+        // while overwriting SKILL.md with newer frontmatter `pdd-skills: 9.9.9`.
+        setup_skills(&SetupSkillsOptions {
+            package_root: None,
+            cwd: &cwd,
+            home: &home,
+            claude_config_dir: None,
+            codex_home: None,
+            skills_dir: None,
+            env: &env,
+        })
+        .unwrap();
+        let claude_pdd = home.join(".claude/skills/pdd");
+        let newer_body = "Newer SKILL.md 9.9.9 alongside older .pdd-skill.json marker";
+        write_skill_md(&claude_pdd, "pdd", "9.9.9", newer_body);
+        write_skill_marker(&claude_pdd, marker_ver, "older-marker-digest");
+
+        // 1. run_setup detects skew, warns with pdd upgrade, and refuses downgrade.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_setup(
+            &RunSetupOptions {
+                package_root: None,
+                current_bin: Some(root.join("pdd").as_path()),
+                cwd: &cwd,
+                env: &env,
+                yes: true,
+                update: false,
+                interactive: false,
+                skills_dir: None,
+                skip_host_warnings: true,
+            },
+            Cursor::new(Vec::<u8>::new()),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(
+            code,
+            0,
+            "marker_ver={marker_ver} stderr={}",
+            String::from_utf8_lossy(&err)
+        );
+        let out_str = String::from_utf8_lossy(&out);
+        assert!(
+            out_str.contains(BUNDLED_VERSION)
+                && out_str.contains("9.9.9")
+                && out_str.contains("pdd upgrade"),
+            "run_setup missed skew when marker={marker_ver}:\n{out_str}"
+        );
+        assert!(
+            fs::read_to_string(claude_pdd.join("SKILL.md"))
+                .unwrap()
+                .contains(newer_body),
+            "run_setup must never downgrade 9.9.9 SKILL.md when marker={marker_ver}"
+        );
+
+        // 2. sync_owned_user_skills(force=true) detects skew and refuses downgrade.
+        let sync_out = sync_owned_user_skills(&SyncSkillsOptions {
+            package_root: None,
+            home: &home,
+            claude_config_dir: None,
+            codex_home: None,
+            state_root: Some(&state),
+            env: &env,
+            force: true,
+        });
+        assert!(sync_out.errors.is_empty());
+        assert!(
+            !sync_out.warnings.is_empty()
+                && sync_out.warnings[0].contains(BUNDLED_VERSION)
+                && sync_out.warnings[0].contains("9.9.9")
+                && sync_out.warnings[0].contains("pdd upgrade"),
+            "sync missed skew when marker={marker_ver}: {:?}",
+            sync_out.warnings
+        );
+        assert!(
+            fs::read_to_string(claude_pdd.join("SKILL.md"))
+                .unwrap()
+                .contains(newer_body),
+            "sync must never downgrade 9.9.9 SKILL.md when marker={marker_ver}"
+        );
+
+        // 3. doctor detects skills-newer-than-cli with fix `pdd upgrade` read-only.
+        let report = collect_doctor_report(&DoctorOptions {
+            package_root: None,
+            current_bin: Some(root.join("pdd").as_path()),
+            cwd: &cwd,
+            env: &env,
+            home: Some(&home),
+            json: false,
+            check_login_shells: false,
+            probe_timeout_ms: Some(500),
+            node_version: Some("22.16.0"),
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: None,
+            spawn_override: None,
+        });
+        let skew_finding = report
+            .findings
+            .iter()
+            .find(|f| f.code == "skills-newer-than-cli")
+            .unwrap_or_else(|| {
+                panic!(
+                    "doctor missed skills-newer-than-cli when marker={marker_ver}: {:?}",
+                    report.findings
+                )
+            });
+        assert_eq!(skew_finding.remediation.as_deref(), Some("pdd upgrade"));
+        assert!(
+            skew_finding.message.contains(BUNDLED_VERSION)
+                && skew_finding.message.contains("9.9.9"),
+            "doctor finding missing versions for marker={marker_ver}: {}",
+            skew_finding.message
+        );
+        let home_str = home.to_string_lossy().into_owned();
+        let formatted = format_doctor_report(&report, Some(&home_str));
+        assert!(
+            formatted.contains("fix: pdd upgrade") && formatted.contains("9.9.9"),
+            "formatted doctor output missing pdd upgrade for marker={marker_ver}:\n{formatted}"
+        );
+    }
+}

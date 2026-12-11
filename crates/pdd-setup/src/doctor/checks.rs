@@ -80,6 +80,16 @@ fn inspect_skill_entry(
     bundled_version: &str,
     bundled_digest: Option<&str>,
 ) -> SkillInspectResult {
+    if let Some(newer_ver) = crate::skills::installed_newer_skill_version(dir, bundled_version) {
+        let marked = fs::symlink_metadata(dir.join(SKILL_MARKER))
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+        return SkillInspectResult {
+            state: "newer".to_string(),
+            version: Some(newer_ver),
+            marked,
+        };
+    }
     if let Ok(marker_text) = fs::read_to_string(dir.join(SKILL_MARKER)) {
         let frontmatter_ver = skill_frontmatter_version(dir);
         let Ok(Value::Object(marker)) = serde_json::from_str::<Value>(&marker_text) else {
