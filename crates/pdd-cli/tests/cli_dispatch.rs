@@ -613,37 +613,18 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
         "expected target line in stdout={aff_stdout}"
     );
 
-    // 9. Unique prompt stem (`pdd adder --help`) from subdirectory `sub/` resolves `prompts/adder.prompt.md` cleanly
+    // 9. Unique prompt stem (`pdd adder --help`) from subdirectory `sub/` resolves `prompts/adder.prompt.md` cleanly.
+    // Use `kind: native-only` frontmatter so `@promptdriven/runtime-client` (2.2.0 through 2.4.0+)
+    // rejects the non-CLI prompt offline with exit 125 without requiring hosted `gh auth` admission.
     fs::write(
         tmp.path().join("prompts/adder.prompt.md"),
-        r#"# Adder
+        r#"---
+kind: native-only
+reason: local non-CLI fixture used to verify prompt-stem dispatch from subdirectories
+---
+# Adder
 
-<details><summary>Runtime interface</summary>
-
-```json
-{
-  "schema_version": "prompt-runtime.interface.v1",
-  "status": "approved",
-  "entries": [
-    {
-      "operation": "add",
-      "input_schema": {
-        "type": "object",
-        "properties": { "a": { "type": "number" }, "b": { "type": "number" } },
-        "required": ["a", "b"]
-      },
-      "result_schema": {
-        "type": "object",
-        "properties": { "sum": { "type": "number" } }
-      }
-    }
-  ],
-  "conventions": [],
-  "resources": [],
-  "calls": []
-}
-```
-</details>
+Non-CLI test fixture.
 "#,
     )
     .unwrap();
@@ -1554,6 +1535,39 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
         claude_home
             .path()
             .join(".claude/skills/pdd/references/prompting.md")
+    );
+
+    // 4. `resolve_help_doc_paths` also discovers `~/.gemini/skills/pdd` via shared user_skill_root_paths.
+    let gemini_home = tempdir().unwrap();
+    let gemini_skill_dir = gemini_home.path().join(".gemini/skills/pdd/references");
+    fs::create_dir_all(&gemini_skill_dir).unwrap();
+    fs::write(
+        gemini_home.path().join(".gemini/skills/pdd/SKILL.md"),
+        "# skill\n",
+    )
+    .unwrap();
+    fs::write(gemini_skill_dir.join("prompting.md"), "# guide\n").unwrap();
+    let mut gemini_env = BTreeMap::new();
+    gemini_env.insert(
+        "HOME".to_string(),
+        gemini_home.path().to_string_lossy().into_owned(),
+    );
+    let gemini_opts = RunCliOptions {
+        cwd: &work_dir,
+        env: &gemini_env,
+        package_root: None,
+        current_bin: Some(&standalone_bin),
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stderr_is_tty: false,
+    };
+    let (sk, gd) = resolve_help_doc_paths(&gemini_opts).expect("gemini installed skill");
+    assert_eq!(sk, gemini_home.path().join(".gemini/skills/pdd/SKILL.md"));
+    assert_eq!(
+        gd,
+        gemini_home
+            .path()
+            .join(".gemini/skills/pdd/references/prompting.md")
     );
 }
 

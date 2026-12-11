@@ -30,7 +30,9 @@ use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_setup::install::kind::python_update_command;
 use pdd_setup::install::path_diag::path_diagnostic;
 use pdd_setup::release::{check_release_notice, ReleaseNoticeOptions};
-use pdd_setup::skills::{sync_owned_user_skills, SyncSkillsOptions};
+use pdd_setup::skills::{
+    parse_abs_env_path, sync_owned_user_skills, user_skill_root_paths, SyncSkillsOptions,
+};
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::fs;
@@ -360,35 +362,17 @@ pub fn resolve_help_doc_paths(opts: &RunCliOptions<'_>) -> Option<(PathBuf, Path
         Some(_) => None,
         None => dirs::home_dir(),
     };
-    let claude_config_dir = opts
-        .env
-        .get("CLAUDE_CONFIG_DIR")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
-    let codex_home = opts
-        .env
-        .get("CODEX_HOME")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
+    let claude_config_dir = parse_abs_env_path(opts.env, "CLAUDE_CONFIG_DIR");
+    let codex_home = parse_abs_env_path(opts.env, "CODEX_HOME");
 
-    let mut skill_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(ref h) = home {
-        skill_dirs.push(h.join(".agents/skills/pdd"));
-    }
-    if let Some(ref cc) = claude_config_dir {
-        skill_dirs.push(cc.join("skills/pdd"));
-    } else if let Some(ref h) = home {
-        skill_dirs.push(h.join(".claude/skills/pdd"));
-    }
-    if let Some(ref ch) = codex_home {
-        skill_dirs.push(ch.join("skills/pdd"));
-    }
-    if let Some(ref h) = home {
-        skill_dirs.push(h.join(".codex/skills/pdd"));
-        skill_dirs.push(h.join(".gemini/config/skills/pdd"));
-    }
+    let skill_dirs: Vec<PathBuf> = user_skill_root_paths(
+        home.as_deref().unwrap_or_else(|| Path::new("")),
+        claude_config_dir.as_deref(),
+        codex_home.as_deref(),
+    )
+    .into_iter()
+    .map(|root| root.join("pdd"))
+    .collect();
 
     for skill_dir in skill_dirs {
         let skill = skill_dir.join("SKILL.md");
@@ -581,16 +565,8 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             .or_else(dirs::home_dir)
             .unwrap_or_default();
         if !home.as_os_str().is_empty() {
-            let claude_dir = opts
-                .env
-                .get("CLAUDE_CONFIG_DIR")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
-            let codex_home = opts
-                .env
-                .get("CODEX_HOME")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
+            let claude_dir = parse_abs_env_path(opts.env, "CLAUDE_CONFIG_DIR");
+            let codex_home = parse_abs_env_path(opts.env, "CODEX_HOME");
             let state_root = opts
                 .env
                 .get("PDD_STATE_DIR")
