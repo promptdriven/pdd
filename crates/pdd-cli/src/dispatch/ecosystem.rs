@@ -6,7 +6,9 @@
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
-use pdd_accounts::config::claude_gateway::restore_local_claude_gateway_config;
+use pdd_accounts::config::claude_gateway::{
+    has_local_claude_gateway_config, restore_local_claude_gateway_config,
+};
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_runtime::manager::{
@@ -16,7 +18,7 @@ use pdd_runtime::manager::{
 use pdd_runtime::{run_jobs, run_mcp};
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
 use pdd_setup::install::kind::python_update_command;
-use pdd_setup::install::tool::{run_install_tool, InstallToolOptions};
+use pdd_setup::install::tool::{run_install_tool_with_stdin, InstallToolOptions};
 use pdd_setup::install::update::{check_cli_update, run_cli_update, CliUpdateOptions};
 use pdd_setup::project::{init_project_with_env, preview_repository_setup, InstructionChange};
 use pdd_setup::release::{
@@ -32,8 +34,65 @@ use pdd_setup::{
     SetupHooks,
 };
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+
+/// `BufRead` adapter over `io::stdin()` that acquires and drops `io::stdin().lock()`
+/// per read instead of holding the global non-reentrant `StdinLock` across setup hooks.
+/// This prevents self-deadlocks when Step 5 `accounts_hook` calls `accounts.add` on
+/// the same thread and `enroll_upload` locks `io::stdin()`.
+struct LineLockingStdin {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl LineLockingStdin {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl Read for LineLockingStdin {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let avail = self.fill_buf()?;
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for LineLockingStdin {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            let mut guard = io::stdin().lock();
+            guard.read_until(b'\n', &mut self.buf)?;
+        }
+        Ok(&self.buf[self.pos..])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.buf.len());
+    }
+
+    fn read_line(&mut self, out: &mut String) -> io::Result<usize> {
+        if self.pos < self.buf.len() {
+            let mut tmp = Vec::new();
+            let n = self.read_until(b'\n', &mut tmp)?;
+            let text = String::from_utf8(tmp)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            out.push_str(&text);
+            return Ok(n);
+        }
+        let mut guard = io::stdin().lock();
+        guard.read_line(out)
+    }
+}
 
 fn has_flag(options: &BTreeMap<String, OptionValue>, key: &str) -> bool {
     options.get(key).is_some_and(OptionValue::is_flag)
@@ -177,11 +236,11 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     let exe_fallback = std::env::current_exe().ok();
     let effective_bin = opts.current_bin.or(exe_fallback.as_deref());
 
-    let mut cloud_access_hook = |stdin: &mut io::StdinLock<'_>, stdout: &mut io::StdoutLock<'_>| {
+    let mut cloud_access_hook = |stdin: &mut LineLockingStdin, stdout: &mut io::Stdout| {
         super::request_access::offer_from_setup_io(opts, interactive, yes, stdin, stdout)
     };
 
-    let mut stage_rc_hook = |node_supported: bool, stdout: &mut io::StdoutLock<'_>| -> bool {
+    let mut stage_rc_hook = |node_supported: bool, stdout: &mut io::Stdout| -> bool {
         let resolve_opts = ResolveOptions {
             env: opts.env,
             cwd: opts.cwd,
@@ -239,8 +298,8 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
 
     let mut accounts_hook = |gh_connected: bool,
                              detected_agents: &[&str],
-                             stdin: &mut io::StdinLock<'_>,
-                             stdout: &mut io::StdoutLock<'_>| {
+                             stdin: &mut LineLockingStdin,
+                             stdout: &mut io::Stdout| {
         if !interactive || yes || !gh_connected {
             let _ = writeln!(
                     stdout,
@@ -377,7 +436,7 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         && !update
         && !skip_repo
         && !opts.env.get("CI").is_some_and(|value| !value.is_empty());
-    let mut repo_hook = |stdin: &mut io::StdinLock<'_>, stdout: &mut io::StdoutLock<'_>| {
+    let mut repo_hook = |stdin: &mut LineLockingStdin, stdout: &mut io::Stdout| {
         offer_repository_setup(opts, stdin, stdout)
     };
 
@@ -388,9 +447,9 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         offer_repo_setup: want_repo_offer.then_some(&mut repo_hook as &mut _),
     };
 
-    let stdin = io::stdin().lock();
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
+    let stdin = LineLockingStdin::new();
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
     run_setup_with_cloud_status(
         &setup_opts,
         hooks,
@@ -421,18 +480,19 @@ pub(crate) fn dispatch_uninstall(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
         })
         .into_iter()
         .collect();
+    let has_claude_gateway = has_local_claude_gateway_config(opts.env);
     let mut restore_claude = || -> Result<(), String> {
         restore_local_claude_gateway_config(opts.env, None, true)
             .map(|_| ())
             .map_err(|e| e.to_string())
     };
-    let stdin = io::stdin().lock();
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
+    let stdin = LineLockingStdin::new();
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
     run_uninstall_with_skills_dirs(
         &uninstall_opts,
         &extra_skills_dirs,
-        Some(&mut restore_claude),
+        has_claude_gateway.then_some(&mut restore_claude as &mut _),
         stdin,
         &mut stdout,
         &mut stderr,
@@ -669,15 +729,18 @@ pub(crate) fn dispatch_install(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
         tool: plan.operands.first().map(String::as_str),
         dry_run: has_flag(&plan.options, "--dry-run"),
         json: has_flag(&plan.options, "--json"),
+        yes: has_flag(&plan.options, "--yes"),
+        interactive: opts.stdin_is_tty && opts.stdout_is_tty,
         cwd: opts.cwd,
         env: opts.env,
         home: (!home.as_os_str().is_empty()).then_some(home.as_path()),
         platform_override: None,
         spawn_override: None,
     };
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
-    run_install_tool(&install_opts, &mut stdout, &mut stderr).exit_code
+    let mut stdin = LineLockingStdin::new();
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    run_install_tool_with_stdin(&install_opts, &mut stdin, &mut stdout, &mut stderr).exit_code
 }
 
 pub(crate) fn dispatch_jobs(opts: &RunCliOptions<'_>) -> i32 {
@@ -728,4 +791,89 @@ pub(crate) fn dispatch_accounts(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> 
         }
     }
     res.exit_code()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// P0-1 regression: Step 5 `setup_accounts` hook calls `accounts.add` on the
+    /// same thread, which locks `io::stdin()` via `ask_prompt_raw`. Because
+    /// `dispatch_setup` passes `LineLockingStdin` and unlocked `io::stdout()` /
+    /// `io::stderr()`, re-acquiring `io::stdin().lock()` and `io::stdout().lock()`
+    /// inside Step 5 must never self-deadlock.
+    #[test]
+    fn setup_step5_accounts_hook_can_reacquire_stdin_lock_without_deadlocking() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let home = tmp.path().join("home");
+            let proj = tmp.path().join("proj");
+            let empty_bin = tmp.path().join("bin");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&proj).unwrap();
+            std::fs::create_dir_all(&empty_bin).unwrap();
+
+            let mut env = BTreeMap::new();
+            env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+            env.insert("PATH".to_string(), empty_bin.to_string_lossy().into_owned());
+            env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+            env.insert("PDD_RUNTIME_CLIENT_NO_INSTALL".to_string(), "1".to_string());
+
+            let setup_opts = RunSetupOptions {
+                package_root: None,
+                current_bin: None,
+                cwd: &proj,
+                env: &env,
+                yes: true,
+                update: false,
+                interactive: false,
+                skills_dir: None,
+                skip_host_warnings: true,
+            };
+
+            let mut hook_called = false;
+            let mut accounts_hook = |_gh_connected: bool,
+                                     _detected: &[&str],
+                                     _stdin: &mut LineLockingStdin,
+                                     _stdout: &mut io::Stdout| {
+                hook_called = true;
+                // Re-acquire the exact global locks taken by `enroll_upload::ask_prompt_raw`
+                // on the same thread while `run_setup_with_cloud_status` owns `LineLockingStdin`.
+                let stdin_guard = io::stdin().lock();
+                let stdout_guard = io::stdout().lock();
+                let stderr_guard = io::stderr().lock();
+                drop(stderr_guard);
+                drop(stdout_guard);
+                drop(stdin_guard);
+            };
+            let hooks = SetupHooks {
+                check_cloud_access: None,
+                stage_runtime_client: None,
+                setup_accounts: Some(&mut accounts_hook),
+                offer_repo_setup: None,
+            };
+
+            let stdin = LineLockingStdin::new();
+            let mut stdout = io::stdout();
+            let mut stderr = io::stderr();
+            let code = run_setup_with_cloud_status(
+                &setup_opts,
+                hooks,
+                None,
+                stdin,
+                &mut stdout,
+                &mut stderr,
+            );
+            let _ = tx.send((code, hook_called));
+        });
+
+        let (code, hook_called) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Step 5 setup_accounts hook deadlocked re-acquiring io::stdin().lock()");
+        assert_eq!(code, 0);
+        assert!(hook_called, "Step 5 setup_accounts hook must be invoked");
+    }
 }

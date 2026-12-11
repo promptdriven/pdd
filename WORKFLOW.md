@@ -74,7 +74,7 @@ Autopilot reads this file only from `origin/main`. Invoke `/autopilot` (`$autopi
 ## Mode
 
 - `mode: observe` — Autopilot opens verified, reviewed pull requests. A maintainer merges every one.
-- `code_space: auto` — a pure code bug goes straight to code. A settled bug or feature changes the owning prompt first, then code, in one PR. A new command, flag, file format, or breaking contract stops after the prompt change for a maintainer.
+- `code_space: auto` *(explicit operator opt-in overriding Autopilot's default `on_demand` human approval gate)* — a pure code bug goes straight to code. A settled bug or feature changes the owning prompt first, then code, in one PR. A new command, flag, file format, or breaking contract stops after the prompt change for a maintainer.
 
 ## How to verify a change here
 

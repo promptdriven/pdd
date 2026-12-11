@@ -26,12 +26,12 @@ Every behavior change must exercise the real user-facing surface — real CLI in
 - `when`: path globs covering files that affect that user path.
 - `run`: repo-native verification command (reference verification scripts by repo-relative path).
 - `needs`: capability strings (`tty`, `browser`, `docker`, `ios-simulator`, `account:<name>`, custom).
-- Update `verify.paths` when adding or changing a user-facing surface. `pdd prove` trusts `verify` recipes from the merge base (`base:pdd.json`), so new recipes run locally on their introducing PR and become trusted once merged.
+- Update `verify.paths` when adding or changing a user-facing surface. `pdd prove` enforces merge-base `verify` config (`<base_sha>:pdd.json`) by default (`--trust-base` is an explicit alias); pass `--trust-worktree` while iterating locally on a new or edited recipe (it executes the working-tree recipe and still reports `Not proved` until the recipe merges to base).
 
 ## 2. Single exit command: `pdd prove`
 
-- **General exit check:** `pdd prove [--base REF] [--timeout MIN] [--json]` runs offline diff lint, the declared repo test command, merge-base trusted `verify.paths` recipes, and auto-discovered formal/property checks, reporting **`Proved`** (exit 0), **`Failed`** (exit 1), or **`Not proved`** (exit 3) alongside a `Formal:` status (`not-applicable` on docs/UI/CRUD PRs).
-- **Bug-contrast proof:** `pdd prove --base REF --test CMD --expect TEXT [--overlay GLOB] [--setup CMD] [--json]` verifies the regression test fails with the defect symptom on unpatched base code and passes on head code.
+- **General exit check:** `pdd prove [--base REF] [--trust-base | --trust-worktree] [--focused [CMD]] [--require-clean] [--timeout MIN] [--json]` runs diff-scoped offline lint, diff hygiene, merge-base trusted `verify.paths` recipes, the declared `verify.test` command (requiring execution evidence whenever production files change), and any configured `verify.formal_command`. Wall-clock `--timeout` defaults to **10 minutes** per step (`1..120` minutes). Reports **`Proved`** (exit 0), **`Failed`** (exit 1), or **`Not proved`** (exit 3).
+- **Bug-contrast proof:** `pdd prove --base REF --test CMD --expect TEXT [--overlay GLOB] [--setup CMD] [--timeout MIN] [--json]` verifies the regression test fails with the defect symptom on unpatched base code and passes on head code.
 
 ## 3. Native test strategy by work kind
 
@@ -48,7 +48,7 @@ Every behavior change must exercise the real user-facing surface — real CLI in
 Run code-bound property checks whenever a PR touches real invariants: state transitions, parsers/validators/serializers, auth/permissions/trust boundaries, money/counts/metrics/math, locking/dedup/scheduling, `## Rules to check`, or modules with existing formal tests. Skip as **`not-applicable`** on docs, copy/layout/UI, pure glue/config, or simple CRUD with no invariants.
 
 - **Tier-1 zero-install default:** Use the repo's installed property library (`fast-check`, `Hypothesis`, `proptest`, `rapid`) if present; otherwise write a deterministic seeded PRNG fuzz loop (200+ generated worlds) or finite small-domain grid directly against real production code.
-- **Auto-discovered file names** (run by `pdd prove`): JS/TS `test/*.formal.test.{mjs,js,ts}`, Python `tests/test_formal_*.py` / `*_formal_test.py` / `formal/test_*.py`, Go `*_formal_test.go`, Rust `tests/*formal*.rs`, or merge-base `verify.formal_command` in `pdd.json`.
+- **Where property tests live:** Place them in the repo's native test suite (e.g., `test/*.formal.test.{mjs,js,ts}`, `tests/test_formal_*.py`, `*_formal_test.go`, `tests/*formal*.rs`) or wire a dedicated command via `verify.formal_command` (or a `verify.paths` recipe) in `pdd.json` so `pdd prove` runs it automatically.
 - **Code-bound rule:** Formal checks must import and execute real production code — never standalone spec models (`proved_spec_model` never satisfies code verification). When using an opt-in solver (CrossHair, Kani, Z3, Quint/TLA+ replay), isolate solver contexts and timeouts per test.
 - **Formal mutation control & vector export:** Mutate 1–3 logic conditions in production code, run the formal suite to confirm at least 1 assertion fails (syntax errors don't count), revert, and re-verify green. Export shrunk counterexamples or boundary grids to compact scenario JSON with `pdd vector export --help`.
 

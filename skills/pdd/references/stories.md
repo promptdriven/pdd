@@ -146,10 +146,12 @@ Omitted `null` pointers auto-fill; run fast offline `pdd lint` to validate every
 |---|---|---|
 | Key-value / world | `"kv.get(/kv, key=/key)"`, `"kv.put(/kv, key=/key, value=/value)"`, `"world.read(/p)"`, `"world.write(/p, value=/v)"` | 1-line shorthands (omit `/kv` only when keys sit at root `/`; full `key-value.get\|put`, `world.read\|write` also supported) |
 | Record collection | `collection.get` / `collection.get-or-null` / `collection.merge` | `world_pointer`, `key_argument_pointer`, `item_key_pointer` (+ `value_argument_pointer` on `merge`) |
-| SQL / tables | `sql.execute` | `world_pointer`, `statement`, `result_mode: "rows"` *(in-memory SQLite)* |
-| Blob / UTF-8 files | `blob.read` / `blob.write` / `blob.stat` | `world_pointer`, `path_argument_pointer` (+ `content_argument_pointer` on `write`) |
+| SQL / tables | `"sql.rows(/db)"`, `"sql.exec(/db)"` *(shorthands for `sql.execute`)* | `world_pointer`, `statement_argument_pointer` (`statement=/sql`), `parameters_argument_pointer` (`params=/params`), `result_mode: "rows"\|"execute"` *(in-memory SQLite)* |
+| Clock | `"clock.now"` *(or `"clock.now(result=/now)"`)* | Deterministic ISO-8601 timestamp from `initial_world.clock` |
+| Blob / UTF-8 files | `"blob.read(/files)"` / `"blob.write(/files)"` / `"blob.stat(/files)"` | `world_pointer`, `path_argument_pointer` (+ `content_argument_pointer` on `write`) |
 | Varying service | `fixture.lookup` | `world_pointer` *(counter starting at `0`)*, `cases: [{args, call_index, result}]` |
-| Write / error fake | `port.write` | `world_pointer`, `result_template` *(records args, returns fixed reply)* |
+| Write / error fake | `"port.write(/events)"` | `world_pointer`, `result_template` *(records args, returns fixed reply)* |
+| Peer / adapter prompt | `"fake.prompt(prompts/svc.prompt.md#op)"`, `"http.prompt(target#op)"`, `"port.prompt(target#op)"` | Optional `, max_calls=10` (target under `## Dependencies`; full object form supports `request_mapping`/`response_mapping`) |
 | Deterministic hash | `compute` (`compute.hash_utf8`, `compute.hash_json`) | Built-in `compute.*` ops are auto-bound *(keep keyed crypto/HMAC native)* |
 
 - **Peers & per-step faults:** Assert peer calls with `["calls", "internal:<peer>", "=", 1]`; inject single-step faults via step-level `"simulation_overrides"`.

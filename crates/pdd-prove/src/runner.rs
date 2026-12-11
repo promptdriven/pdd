@@ -7,11 +7,14 @@
 //! - Unified diff-scoped offline `pdd lint` gate (identical to `pdd lint`, including Story
 //!   coverage `unchecked-criteria` and runtime preflight refusals).
 //! - Unified `pdd-core::verify_paths` config reader supporting `verify.checks[]` (alias
-//!   `verify.paths[]`), `verify.test`, `verify.test_paths`, and `verify.trust_files[]`.
+//!   `verify.paths[]`), `verify.test`, `verify.test_paths`, `verify.formal_command`, and
+//!   `verify.trust_files[]`.
 //! - Clean `--focused` (skip repo-wide test when checks cover changed code/tests) and
 //!   `--focused <cmd>` execution with changed-test evidence enforcement.
-//! - Opt-in `--trust-base` mode (used by CI/Autopilot) enforcing merge-base `pdd.json` `verify`,
-//!   `verify.trust_files[]`, and base lint overrides.
+//! - Merge-base trust by default (`--trust-base` accepted as an explicit alias): enforces
+//!   `<base_sha>:pdd.json` `verify`, `verify.trust_files[]`, and base lint overrides.
+//!   `--trust-worktree` opts out for local iteration while still refusing `Proved` when
+//!   working-tree `verify` differs from merge-base or `verify.trust_files[]` changed.
 
 use crate::contrast::run_bug_contrast;
 pub use crate::detect::{
@@ -406,6 +409,17 @@ pub fn run_prove(req: &ProveRequest<'_>) -> ProveOutput {
 }
 
 pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> ProveOutput {
+    if opts.trust_base && opts.trust_worktree {
+        write_stderr_safe(
+            "pdd prove cannot combine --trust-base and --trust-worktree.\nFix: omit both for default merge-base trust, or pass only --trust-worktree for local iteration.\n",
+        );
+        return ProveOutput {
+            exit_code: EXIT_USAGE,
+            outcome: OUTCOME_FAILED.to_string(),
+            receipt: None,
+        };
+    }
+
     let Some(raw_root) = git_root(req.cwd) else {
         write_stderr_safe(
             "pdd prove needs a Git repository.\nFix: run it inside your project, or run `git init`.\n",
@@ -432,6 +446,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         Err(out) => return out,
     };
 
+    let trust_base = !opts.trust_worktree;
     let head_sha = resolve_commit(&root, "HEAD");
     let base_ref = req
         .base
@@ -457,7 +472,8 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             "baseRef": base_ref,
             "baseSha": Value::Null,
             "headSha": head_sha,
-            "trustBase": opts.trust_base,
+            "trustBase": trust_base,
+            "trustWorktree": opts.trust_worktree,
             "includeUntracked": opts.include_untracked,
             "configSource": Value::Null,
             "touchedFiles": [],
@@ -500,7 +516,8 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         rec.insert("baseRef".into(), json!(base_ref));
         rec.insert("baseSha".into(), json!(base_sha));
         rec.insert("headSha".into(), json!(head_sha));
-        rec.insert("trustBase".into(), json!(opts.trust_base));
+        rec.insert("trustBase".into(), json!(trust_base));
+        rec.insert("trustWorktree".into(), json!(opts.trust_worktree));
         rec.insert("includeUntracked".into(), json!(opts.include_untracked));
         rec.insert("dirty".into(), json!(dirty));
         rec.insert("proofScope".into(), json!(proof_scope));
@@ -592,7 +609,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             &root,
             &mut lint_scope,
             Some(&base_sha),
-            opts.trust_base,
+            trust_base,
             true,
             false,
         ) {
@@ -649,12 +666,22 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     }));
 
     // 3. Load verify config via unified `pdd_core::verify_paths::load_verify_config`
-    // (working tree by default; merge-base enforced when `--trust-base`).
+    // (merge-base enforced by default; `--trust-worktree` opts out for local iteration
+    // while still refusing `Proved` when working-tree `verify` differs from merge-base
+    // or `verify.trust_files[]` changed).
+    let base_verify = load_verify_config(&root, Some(&base_sha));
     let wt_verify = load_verify_config(&root, None);
-    let mut untrusted_files: Vec<String> = Vec::new();
+    let base_raw = read_pdd_json_raw(&root, Some(&base_sha));
+    let wt_raw = read_pdd_json_raw(&root, None);
+    let base_fp = raw_verify_fingerprint(base_raw.as_deref());
+    let wt_fp = raw_verify_fingerprint(wt_raw.as_deref());
+    let wt_unreadable_or_invalid = matches!(
+        wt_verify.load_status(),
+        VerifyLoadStatus::Unreadable | VerifyLoadStatus::Invalid
+    );
+    let untrusted_files: Vec<String>;
     let mut trust_base_blocked = false;
-    let active_verify = if opts.trust_base {
-        let base_verify = load_verify_config(&root, Some(&base_sha));
+    let active_verify = if trust_base {
         if matches!(
             base_verify.load_status(),
             VerifyLoadStatus::Unreadable | VerifyLoadStatus::Invalid
@@ -668,25 +695,18 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             not_proved_reasons.push(format!(
                 "[trust-base-verify-config] Merge-base pdd.json verify config is {state}; refusing to execute repository commands."
             ));
-        } else {
-            let base_raw = read_pdd_json_raw(&root, Some(&base_sha));
-            let wt_raw = read_pdd_json_raw(&root, None);
-            let base_fp = raw_verify_fingerprint(base_raw.as_deref());
-            let wt_fp = raw_verify_fingerprint(wt_raw.as_deref());
-            if !base_verify.is_configured()
-                && (wt_verify.is_configured()
-                    || *wt_verify.load_status() == VerifyLoadStatus::Unreadable)
-            {
-                not_proved_reasons.push(
-                    "[trust-base-verify-config] verify config in pdd.json exists only in the working tree/branch and is not yet trusted on merge base; human review required."
-                        .to_string(),
-                );
-            } else if base_verify.is_configured() && wt_fp != base_fp {
-                not_proved_reasons.push(
-                    "[trust-base-verify-config] Working-tree/branch edits to \"verify\" in pdd.json are not yet trusted on merge base; executed merge-base checks only."
-                        .to_string(),
-                );
-            }
+        } else if !base_verify.is_configured()
+            && (wt_verify.is_configured() || wt_unreadable_or_invalid)
+        {
+            not_proved_reasons.push(
+                "[trust-base-verify-config] verify config in pdd.json exists only in the working tree/branch and is not yet trusted on merge base; human review required."
+                    .to_string(),
+            );
+        } else if base_verify.is_configured() && (wt_unreadable_or_invalid || wt_fp != base_fp) {
+            not_proved_reasons.push(
+                "[trust-base-verify-config] Working-tree/branch edits to \"verify\" in pdd.json are not yet trusted on merge base; executed merge-base checks only."
+                    .to_string(),
+            );
         }
         if !untrusted_lint_overrides.is_empty() {
             not_proved_reasons.push(format!(
@@ -704,12 +724,51 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         if opts.focused_command.is_some() {
             trust_base_blocked = true;
             not_proved_reasons.push(
-                "[trust-base-focused-command] Custom --focused CMD overrides are disallowed under --trust-base; run merge-base checks or full verify.test instead."
+                "[trust-base-focused-command] Custom --focused CMD overrides are disallowed under merge-base trust; run merge-base checks, full verify.test, or pass --trust-worktree for local iteration."
                     .to_string(),
             );
         }
         base_verify
     } else {
+        if matches!(
+            base_verify.load_status(),
+            VerifyLoadStatus::Unreadable | VerifyLoadStatus::Invalid
+        ) {
+            let state = if *base_verify.load_status() == VerifyLoadStatus::Unreadable {
+                "unreadable"
+            } else {
+                "invalid"
+            };
+            not_proved_reasons.push(format!(
+                "[trust-worktree-verify-config] --trust-worktree used working-tree pdd.json while merge-base pdd.json verify config is {state}; merge-base trust is required for Proved."
+            ));
+        } else if !base_verify.is_configured()
+            && (wt_verify.is_configured() || wt_unreadable_or_invalid)
+        {
+            not_proved_reasons.push(
+                "[trust-worktree-verify-config] --trust-worktree used untrusted working-tree \"verify\" config in pdd.json that does not exist on merge base; human review required before Proved."
+                    .to_string(),
+            );
+        } else if base_verify.is_configured() && (wt_unreadable_or_invalid || wt_fp != base_fp) {
+            not_proved_reasons.push(
+                "[trust-worktree-verify-config] --trust-worktree used untrusted working-tree \"verify\" config in pdd.json that differs from merge base; human review required before Proved."
+                    .to_string(),
+            );
+        }
+        let mut trust_file_set: BTreeSet<String> = base_verify
+            .matched_trust_files(&collected.touched_files)
+            .into_iter()
+            .collect();
+        for f in wt_verify.matched_trust_files(&collected.touched_files) {
+            trust_file_set.insert(f);
+        }
+        untrusted_files = trust_file_set.into_iter().collect();
+        if !untrusted_files.is_empty() {
+            not_proved_reasons.push(format!(
+                "[trust-worktree-files] --trust-worktree executed with working-tree edits to verify.trust_files ({}); human review required before Proved.",
+                untrusted_files.join(", ")
+            ));
+        }
         wt_verify
     };
 
@@ -724,7 +783,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             active_verify.source().unwrap_or("pdd.json")
         ));
     }
-    if !opts.trust_base && *active_verify.load_status() == VerifyLoadStatus::Unreadable {
+    if !trust_base && *active_verify.load_status() == VerifyLoadStatus::Unreadable {
         not_proved_reasons.push(format!(
             "[verify-config-unreadable] {} is unreadable; refusing to fall back to auto-detected test commands.",
             active_verify.source().unwrap_or("pdd.json")
@@ -785,7 +844,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     let cap_state = detect_host_capabilities(&all_needs, Some(&cap_env_hash));
 
     let commands_blocked = !shadow_bins.is_empty()
-        || !untrusted_files.is_empty()
+        || (trust_base && !untrusted_files.is_empty())
         || trust_base_blocked
         || config_blocked;
     let mut check_results: Vec<CheckRunResult> = Vec::new();
@@ -793,10 +852,13 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     let mut test_tier_meta: Option<(String, bool, bool)> = None;
     let mut test_failed_msg: Option<String> = None;
     let mut test_skipped_reason: Option<String> = None;
+    let mut formal_result: Option<Value> = None;
+    let mut formal_failed_msg: Option<String> = None;
     let mut full_test_ran = false;
     let mut focused_cmd_ran = false;
     let mut unverified_changed_tests: Vec<String> = Vec::new();
     let mut uncovered_focused_files: Vec<String> = Vec::new();
+    let mut uncovered_changed_files: Vec<String> = Vec::new();
 
     let default_test_cmd = if config_blocked {
         None
@@ -988,14 +1050,28 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             );
             test_result = Some(command_result_json(tc, &r, false));
             test_tier_meta = Some((tc.clone(), r.ok, test_np));
-        } else if matched_checks.is_empty() {
+        } else if matched_checks.is_empty() && active_verify.formal_command().is_none() {
             not_proved_reasons.push(
                 "No verify.test command configured in pdd.json and no standard test runner detected."
                     .to_string(),
             );
         }
 
-        // 4c. Require execution evidence for changed/deleted test files and focused code edits.
+        // 4b-formal. Execute configured `verify.formal_command` (never silently skip it).
+        if let Some(formal_cmd) = active_verify.formal_command() {
+            let r = exec_shell(formal_cmd, &root, &scrubbed_env, &exec_cfg);
+            record_formal_outcome(
+                formal_cmd,
+                &r,
+                timeout_label_mins,
+                &mut not_proved_reasons,
+                &mut formal_failed_msg,
+                &mut completed_phases,
+            );
+            formal_result = Some(command_result_json(formal_cmd, &r, false));
+        }
+
+        // 4c. Require execution evidence for changed/deleted test files and uncovered code edits.
         if !full_test_ran && !focused_cmd_ran {
             let mut unverified_set: BTreeSet<String> = changed_test_files
                 .iter()
@@ -1012,21 +1088,22 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                         "Changed or deleted test file(s) were not verified because repo-wide verify.test was skipped and no passing test-executing verify.checks/verify.paths entry covers them: {}",
                         unverified_changed_tests.join(", ")
                     ),
-                    "Add a test-executing verify.checks/verify.paths entry matching these test file(s), pass --focused CMD to execute them, or rerun without --focused",
+                    "Add a test-executing verify.checks/verify.paths entry matching these test file(s), pass --trust-worktree --focused CMD for local iteration, or rerun without --focused",
                     "pdd prove",
                 );
                 not_proved_reasons.push(format!("[unverified-changed-tests] {detail}"));
             }
+            let matched_check_files: HashSet<&str> = matched_checks
+                .iter()
+                .flat_map(|(_, files)| files.iter().map(String::as_str))
+                .collect();
+            let uncovered_code_files: Vec<String> = changed_code_files
+                .iter()
+                .filter(|f| !matched_check_files.contains(f.as_str()))
+                .cloned()
+                .collect();
             if opts.focused {
-                let matched_check_files: HashSet<&str> = matched_checks
-                    .iter()
-                    .flat_map(|(_, files)| files.iter().map(String::as_str))
-                    .collect();
-                uncovered_focused_files = changed_code_files
-                    .iter()
-                    .filter(|f| !matched_check_files.contains(f.as_str()))
-                    .cloned()
-                    .collect();
+                uncovered_focused_files = uncovered_code_files;
                 if matched_checks.is_empty() && !changed_code_files.is_empty() {
                     let detail = format_teaching_detail(
                         "--focused skipped repo-wide verify.test, but no verify.checks/verify.paths entry matched the changed code/test files",
@@ -1045,6 +1122,19 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                     );
                     not_proved_reasons.push(format!("[focused-uncovered-files] {detail}"));
                 }
+            } else if !uncovered_code_files.is_empty() {
+                uncovered_changed_files = uncovered_code_files;
+                let reason_prefix = if skip_by_test_paths {
+                    "Changed code file(s) fell outside verify.test_paths and had no matching verify.checks/verify.paths entry"
+                } else {
+                    "Changed code file(s) were not covered by verify.test or any matching verify.checks/verify.paths entry"
+                };
+                let detail = format_teaching_detail(
+                    &format!("{reason_prefix}: {}", uncovered_changed_files.join(", ")),
+                    "Expand verify.test_paths or add matching verify.checks/verify.paths entries in pdd.json so every changed code file is verified",
+                    "pdd prove",
+                );
+                not_proved_reasons.push(format!("[uncovered-changed-files] {detail}"));
             }
         }
     }
@@ -1054,6 +1144,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     failed_errors.extend(lint_errors.iter().cloned());
     failed_errors.extend(diff_errors.iter().cloned());
     if let Some(msg) = test_failed_msg {
+        failed_errors.push(msg);
+    }
+    if let Some(msg) = formal_failed_msg {
         failed_errors.push(msg);
     }
     for c in check_results.iter().filter(|c| c.status == "failed") {
@@ -1113,7 +1206,8 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     rec.insert("baseRef".into(), json!(base_ref));
     rec.insert("baseSha".into(), json!(base_sha));
     rec.insert("headSha".into(), json!(head_sha));
-    rec.insert("trustBase".into(), json!(opts.trust_base));
+    rec.insert("trustBase".into(), json!(trust_base));
+    rec.insert("trustWorktree".into(), json!(opts.trust_worktree));
     rec.insert("includeUntracked".into(), json!(opts.include_untracked));
     rec.insert("dirty".into(), json!(dirty));
     rec.insert("proofScope".into(), json!(proof_scope));
@@ -1140,6 +1234,12 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             json!(uncovered_focused_files),
         );
     }
+    if !uncovered_changed_files.is_empty() {
+        rec.insert(
+            "uncoveredChangedFiles".into(),
+            json!(uncovered_changed_files),
+        );
+    }
     rec.insert("touchedFiles".into(), json!(collected.touched_files));
     rec.insert("completedPhases".into(), json!(completed_phases));
     rec.insert("cliVersionCheck".into(), cli_version_check.to_prove_json());
@@ -1154,6 +1254,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     rec.insert("test".into(), test_result.unwrap_or(Value::Null));
     if let Some(ref skip_reason) = test_skipped_reason {
         rec.insert("testSkippedReason".into(), json!(skip_reason));
+    }
+    if let Some(val) = formal_result {
+        rec.insert("formal".into(), val);
     }
     rec.insert("checks".into(), checks_json.clone());
     rec.insert("paths".into(), checks_json);
@@ -1257,6 +1360,19 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             step_lines.push(format!("  – Checks {ok_n}/{total} passed"));
         }
     }
+    if let Some(fr) = receipt.get("formal").filter(|v| v.is_object()) {
+        let cmd = fr.get("command").and_then(Value::as_str).unwrap_or("");
+        if fr.get("ok").and_then(Value::as_bool) == Some(true) {
+            step_lines.push(format!("  ✓ Formal {cmd} passed"));
+        } else if fr.get("notProved").and_then(Value::as_bool) == Some(true) {
+            step_lines.push(format!("  – Formal {cmd} not proved"));
+        } else {
+            step_lines.push(format!("  ✗ Formal {cmd} failed"));
+        }
+    } else if commands_blocked && active_verify.formal_command().is_some() {
+        step_lines.push("  – Formal withheld".to_string());
+    }
+
     if opts.verbose {
         step_lines.push(proof_tiers_line);
     }
@@ -1334,6 +1450,67 @@ fn record_test_outcome(
             r.summary
         ));
         completed_phases.push(json!({ "phase": "test", "status": "failed" }));
+    }
+}
+
+fn record_formal_outcome(
+    cmd: &str,
+    r: &CommandResult,
+    timeout_label_mins: i32,
+    not_proved_reasons: &mut Vec<String>,
+    formal_failed_msg: &mut Option<String>,
+    completed_phases: &mut Vec<Value>,
+) {
+    if r.timed_out {
+        not_proved_reasons.push(format!(
+            "Formal check timed out after {timeout_label_mins} min (`{cmd}`); rerun with --timeout MIN. Log tail: {}",
+            format_tail_snippet(&r.tail_lines)
+        ));
+        completed_phases.push(json!({ "phase": "formal", "status": "timeout" }));
+    } else if r.signal_terminated {
+        let detail = format_teaching_detail(
+            &format!(
+                "Formal check was interrupted by {} (`{cmd}`) before it finished; its result is unknown",
+                r.signal_label()
+            ),
+            "Rerun without interrupting the formal check; pass --timeout MIN for a hard per-step limit",
+            "pdd prove",
+        );
+        not_proved_reasons.push(format!("[formal-interrupted] {detail}"));
+        completed_phases.push(json!({ "phase": "formal", "status": "interrupted" }));
+    } else if r.missing_runner {
+        let exit_label = r
+            .exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "error".to_string());
+        let cause = if !r.setup_error.is_empty() {
+            r.setup_error.as_str()
+        } else if !r.summary.is_empty() {
+            r.summary.as_str()
+        } else {
+            "command failed to start"
+        };
+        let detail = format_teaching_detail(
+            &format!(
+                "Formal check runner unavailable or environment setup failed (`{cmd}`, exit {exit_label}): {cause}"
+            ),
+            "Install the formal check runner on PATH or update \"verify.formal_command\" in pdd.json",
+            "pdd prove",
+        );
+        not_proved_reasons.push(format!("[formal-runner-unavailable] {detail}"));
+        completed_phases.push(json!({ "phase": "formal", "status": "not-proved" }));
+    } else if r.ok {
+        completed_phases.push(json!({ "phase": "formal", "status": "ok" }));
+    } else {
+        let exit_str = r
+            .exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "null".to_string());
+        *formal_failed_msg = Some(format!(
+            "Formal check failed (`{cmd}`, exit {exit_str}): {}",
+            r.summary
+        ));
+        completed_phases.push(json!({ "phase": "formal", "status": "failed" }));
     }
 }
 

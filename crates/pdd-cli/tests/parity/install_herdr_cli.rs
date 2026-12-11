@@ -1,6 +1,7 @@
 //! End-to-end CLI tests for `pdd install herdr [--dry-run] [--json]` with zero network calls.
 
 use pdd_cli::render_completion;
+use pdd_setup::install::tool::{HERDR_UNIX_INSTALL_COMMAND, HERDR_WINDOWS_INSTALL_COMMAND};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,7 +60,7 @@ fn install_help_and_completion_surface_herdr() {
         assert_eq!(out.stderr, "", "{args:?}");
         assert!(
             out.stdout
-                .contains("pdd install <tool> [--dry-run] [--json]"),
+                .contains("pdd install <tool> [--yes] [--dry-run] [--json]"),
             "{args:?}: {}",
             out.stdout
         );
@@ -159,10 +160,12 @@ fn install_herdr_dry_run_plain_and_json_never_executes_installer() {
     let path_str = empty_bin.to_string_lossy().into_owned();
 
     let expected_cmd = if cfg!(target_os = "windows") {
-        r#"powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex""#
+        HERDR_WINDOWS_INSTALL_COMMAND
     } else {
-        "curl -fsSL https://herdr.dev/install.sh | sh"
+        HERDR_UNIX_INSTALL_COMMAND
     };
+    assert!(!expected_cmd.contains("| sh"), "{expected_cmd}");
+    assert!(!expected_cmd.contains("| iex"), "{expected_cmd}");
     let expected_platform = if cfg!(target_os = "macos") {
         "macos"
     } else if cfg!(target_os = "windows") {
@@ -252,16 +255,29 @@ fn install_herdr_already_installed_on_isolated_path_and_local_bin() {
     assert_eq!(parsed["version"], "herdr 0.9.5");
     assert_eq!(parsed["path"], herdr_path.to_string_lossy().as_ref());
     assert_eq!(parsed["executed"], false);
-    assert_eq!(
-        parsed["command"],
-        "curl -fsSL https://herdr.dev/install.sh | sh"
-    );
+    assert_eq!(parsed["command"], HERDR_UNIX_INSTALL_COMMAND);
 
-    // 3. --dry-run --json when already installed in ~/.local/bin/herdr (with empty PATH).
+    // 3. --dry-run --json when already installed in ~/.local/bin/herdr (with empty PATH)
+    //    MUST NOT spawn the binary (sentinel marker stays absent, version is null).
     let home2 = tempdir().unwrap();
     let empty_bin = home2.path().join("empty-bin");
     fs::create_dir_all(&empty_bin).unwrap();
-    let local_herdr = write_mock_herdr(&home2.path().join(".local/bin"), "herdr 0.9.5");
+    let sentinel = home2.path().join("herdr-was-executed.marker");
+    let local_bin_dir = home2.path().join(".local/bin");
+    fs::create_dir_all(&local_bin_dir).unwrap();
+    let local_herdr = local_bin_dir.join("herdr");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            &local_herdr,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\necho 'herdr 0.9.5'\n",
+                sentinel.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&local_herdr, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let dry_installed = run_pdd_isolated(
         home2.path(),
         home2.path(),
@@ -270,14 +286,15 @@ fn install_herdr_already_installed_on_isolated_path_and_local_bin() {
     );
     assert_eq!(dry_installed.code, 0, "stderr={}", dry_installed.stderr);
     assert_eq!(dry_installed.stderr, "");
+    assert!(
+        !sentinel.exists(),
+        "--dry-run must NEVER spawn ~/.local/bin/herdr"
+    );
     let parsed2: Value = serde_json::from_str(&dry_installed.stdout).unwrap();
     assert_eq!(parsed2["ok"], true);
     assert_eq!(parsed2["installed"], true);
-    assert_eq!(parsed2["version"], "herdr 0.9.5");
+    assert_eq!(parsed2["version"], Value::Null);
     assert_eq!(parsed2["path"], local_herdr.to_string_lossy().as_ref());
     assert_eq!(parsed2["executed"], false);
-    assert_eq!(
-        parsed2["command"],
-        "curl -fsSL https://herdr.dev/install.sh | sh"
-    );
+    assert_eq!(parsed2["command"], HERDR_UNIX_INSTALL_COMMAND);
 }

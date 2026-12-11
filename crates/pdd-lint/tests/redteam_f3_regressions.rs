@@ -1,3 +1,4 @@
+use pdd_core::scenario::criterion_content_id;
 use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
 use serde_json::{json, Value};
 use std::fs;
@@ -55,12 +56,13 @@ fn r03_targeted_story_local_lint_catches_transitive_prompt_hard_error() {
         "# Transitive chain\n\nAs a buyer, I want checkout confirmed, so that I get a receipt.\n\n## Acceptance criteria\n\n1. Checkout prints \"Done\".\n",
     )
     .unwrap();
+    let trans_ac1 = criterion_content_id("Checkout prints \"Done\".", "user_stories/trans.md");
     fs::write(
         root.join("tests/trans.json"),
         serde_json::to_string_pretty(&json!({
             "schema_version": "prompt-runtime.program-scenario.v1",
             "story_path": "user_stories/trans.md",
-            "criteria": [{ "id": "AC1", "text": "Checkout prints \"Done\"." }],
+            "criteria": [{ "id": trans_ac1, "text": "Checkout prints \"Done\"." }],
             "initial_world": {},
             "simulation": {},
             "steps": [{
@@ -68,7 +70,7 @@ fn r03_targeted_story_local_lint_catches_transitive_prompt_hard_error() {
                 "entry_path": "prompts/entry.prompt.md",
                 "operation": "checkout",
                 "input": {},
-                "checks": [{ "criterion_id": "AC1", "target": "result", "path": "/status", "op": "equals", "value": "Done" }]
+                "checks": [{ "criterion_id": trans_ac1, "target": "result", "path": "/status", "op": "equals", "value": "Done" }]
             }]
         }))
         .unwrap(),
@@ -189,6 +191,7 @@ fn r09_and_r10_partial_local_lint_schema_and_three_oversized_rules() {
         "# Big Story\n\nAs a clerk, I want steps validated, so that totals match.\n\n## Acceptance criteria\n\n1. All 17 steps succeed.\n",
     )
     .unwrap();
+    let big_ac1 = criterion_content_id("All 17 steps succeed.", "user_stories/big-story.md");
     let steps: Vec<Value> = (1..=17)
         .map(|i| {
             json!({
@@ -197,7 +200,7 @@ fn r09_and_r10_partial_local_lint_schema_and_three_oversized_rules() {
                 "operation": "run",
                 "input": {},
                 "checks": [{
-                    "criterion_id": "AC1",
+                    "criterion_id": big_ac1,
                     "target": "result",
                     "path": "/ok",
                     "op": "equals",
@@ -211,7 +214,7 @@ fn r09_and_r10_partial_local_lint_schema_and_three_oversized_rules() {
         serde_json::to_string_pretty(&json!({
             "schema_version": "prompt-runtime.program-scenario.v1",
             "story_path": "user_stories/big-story.md",
-            "criteria": [{ "id": "AC1", "text": "All 17 steps succeed." }],
+            "criteria": [{ "id": big_ac1, "text": "All 17 steps succeed." }],
             "initial_world": {},
             "steps": steps
         }))

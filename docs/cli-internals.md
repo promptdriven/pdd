@@ -165,7 +165,8 @@ The bundled `/autopilot` skill (`skills/autopilot/`) ships three playbooks (`tri
 | Key in `WORKFLOW.md` | Meaning | Default |
 |---|---|---|
 | `mode` | Default merge mode: `observe` (open PR and hold for human merge) or `auto` (merge or enqueue after all gates pass, requiring both `origin/<base>:WORKFLOW.md` and personal profile set to `mode: auto`) | `observe` |
-| `code_space` | Prompt-Space vs Code-Space gate on PDD repos: `auto`, `on_demand`, or `always` | `auto` |
+| `code_space` | Prompt-Space vs Code-Space gate on PDD repos: `on_demand`, `auto`, or `always` | `on_demand` |
+| `allow_same_family_in_observe` | Allow a separate clean-context read-only review from the same provider family in `observe` mode (never permitted in `auto` mode) | `false` |
 | `base` | Trusted base branch name (`origin/<base>`) | `main` |
 | `label` | Priority label for issue selection | `pdd:autopilot` |
 | `max_concurrent` | Parallel worker cap: `auto` (up to 16, bounded by disjoint file lanes and host RAM/CPU/disk headroom) or integer `1–16` | `auto` |

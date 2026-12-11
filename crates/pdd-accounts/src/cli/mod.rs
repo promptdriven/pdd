@@ -1584,14 +1584,31 @@ pub fn run_accounts_cli(input: &AccountsCliInput<'_>) -> AccountsCliResult {
             .strip_prefix("accounts.")
             .unwrap_or(input.command_id)
     };
-    if AUTO_CLEANUP_SUBCOMMANDS.contains(&sub) {
-        let removed = cleanup_installed_auto_switch_blocks(input.env);
-        let is_quiet = opt_flag(input.options, "--quiet")
-            || opt_flag(input.options, "--print-codex-home")
-            || input.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1");
-        if !is_quiet {
-            if let Some(notice) = format_auto_switch_cleanup_notice(&removed) {
-                pdd_infra::subprocess::write_stderr_safe(&format!("{notice}\n"));
+    let is_json = opt_flag(input.options, "--json");
+    if !is_json && AUTO_CLEANUP_SUBCOMMANDS.contains(&sub) {
+        let ver = env!("CARGO_PKG_VERSION");
+        let marker_path = pdd_infra::fs_safe::resolve_pdd_state_base(input.env)
+            .join("pdd-auto-switch-cleanup.version");
+        let already_cleaned = std::fs::read_to_string(&marker_path)
+            .map(|s| s.trim() == ver)
+            .unwrap_or(false);
+        if !already_cleaned {
+            let removed = cleanup_installed_auto_switch_blocks(input.env);
+            if !removed.is_empty() || marker_path.parent().is_some_and(|p| p.is_dir()) {
+                let _ = pdd_infra::fs_safe::write_atomic_private(
+                    &marker_path,
+                    format!("{ver}\n").as_bytes(),
+                    0o700,
+                    0o600,
+                );
+            }
+            let is_quiet = opt_flag(input.options, "--quiet")
+                || opt_flag(input.options, "--print-codex-home")
+                || input.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1");
+            if !is_quiet {
+                if let Some(notice) = format_auto_switch_cleanup_notice(&removed) {
+                    pdd_infra::subprocess::write_stderr_safe(&format!("{notice}\n"));
+                }
             }
         }
     }

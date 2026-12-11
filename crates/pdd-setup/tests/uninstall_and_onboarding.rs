@@ -1015,3 +1015,427 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
         "{text_no_gh}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn p0_3_uninstall_surgically_prunes_pdd_entries_and_preserves_unknown_cache_node_modules_and_runtime_files(
+) {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("custom-pdd-state");
+    let rc_dir = tmp.path().join("custom-runtime-client");
+    fs::create_dir_all(&home).unwrap();
+
+    // Codex's exact scenario: PDD_STATE_DIR has real PDD artifacts (`accounts-state.json`,
+    // `agy-runtime/session-1/...`, verified `cache/lint/<64-hex>.json`) AND an unrelated
+    // user file `cache/user-notes.txt`.
+    fs::create_dir_all(state_dir.join("cache/lint")).unwrap();
+    fs::create_dir_all(state_dir.join("agy-runtime/session-1/home/.gemini")).unwrap();
+    fs::write(state_dir.join("accounts-state.json"), r#"{"accounts":[]}"#).unwrap();
+    fs::write(
+        state_dir.join("agy-runtime/session-1/home/.gemini/settings.json"),
+        "{}\n",
+    )
+    .unwrap();
+    let hex_key = "a".repeat(64);
+    let pdd_lint_cache = state_dir.join(format!("cache/lint/{hex_key}.json"));
+    fs::write(
+        &pdd_lint_cache,
+        serde_json::json!({
+            "cache_schema": "pdd.ai-lint-cache.v1",
+            "cache_key": hex_key,
+            "findings": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let user_cache_notes = state_dir.join("cache/user-notes.txt");
+    fs::write(&user_cache_notes, "keep my personal notes!\n").unwrap();
+
+    // Generic `node_modules/` in runtime-client containing BOTH `@promptdriven/runtime-client`
+    // AND an unrelated user package `my-user-pkg`.
+    let rc_pkg = rc_dir.join("node_modules/@promptdriven/runtime-client");
+    let user_pkg = rc_dir.join("node_modules/my-user-pkg/index.js");
+    fs::create_dir_all(&rc_pkg).unwrap();
+    fs::create_dir_all(user_pkg.parent().unwrap()).unwrap();
+    fs::write(
+        rc_pkg.join("package.json"),
+        r#"{"name":"@promptdriven/runtime-client","version":"2.4.0"}"#,
+    )
+    .unwrap();
+    fs::write(&user_pkg, "export const keep = true;\n").unwrap();
+
+    // Mixed ~/.pdd/runtime with verified PDD artifacts AND unknown sibling files inside repos/ & batches/.
+    let rt_dir = home.join(".pdd/runtime");
+    fs::create_dir_all(rt_dir.join("repos")).unwrap();
+    fs::create_dir_all(rt_dir.join("batches/b1")).unwrap();
+    fs::create_dir_all(rt_dir.join("client-jit")).unwrap();
+    fs::write(
+        rt_dir.join("repos/repo1.json"),
+        r#"{"last_batch_id":"b1","repoRoot":"/tmp/r"}"#,
+    )
+    .unwrap();
+    let rt_repo_user = rt_dir.join("repos/user-repo-notes.txt");
+    fs::write(&rt_repo_user, "keep repo notes\n").unwrap();
+    fs::write(
+        rt_dir.join("batches/b1/summary.json"),
+        r#"{"batch_id":"b1","rows":[]}"#,
+    )
+    .unwrap();
+    let rt_batch_user = rt_dir.join("batches/b1/user-memo.txt");
+    fs::write(&rt_batch_user, "keep batch memo\n").unwrap();
+    fs::write(rt_dir.join("client-jit/inventory.sqlite"), "").unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_STATE_DIR".to_string(),
+        state_dir.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PDD_RUNTIME_CLIENT_HOME".to_string(),
+        rc_dir.to_string_lossy().into_owned(),
+    );
+
+    // 1. Dry-run previews surgical entries, clarifies agy-runtime vs native ~/.claude/~/.codex,
+    //    and changes NOTHING on disk.
+    let mut dry_out = Vec::new();
+    let mut dry_err = Vec::new();
+    let dry_code = run_uninstall(
+        &UninstallOptions {
+            env: &env,
+            yes: false,
+            dry_run: true,
+            interactive: false,
+        },
+        None,
+        Cursor::new(Vec::<u8>::new()),
+        &mut dry_out,
+        &mut dry_err,
+    );
+    assert_eq!(dry_code, 0);
+    let dry_text = String::from_utf8_lossy(&dry_out);
+    assert!(dry_text.contains("accounts-state.json"), "{dry_text}");
+    assert!(dry_text.contains("agy-runtime/session-*"), "{dry_text}");
+    assert!(
+        dry_text.contains("native ~/.claude and ~/.codex"),
+        "{dry_text}"
+    );
+    assert!(!dry_text.contains("user-notes.txt"), "{dry_text}");
+    assert!(!dry_text.contains("my-user-pkg"), "{dry_text}");
+    assert!(state_dir.join("accounts-state.json").is_file());
+    assert!(user_cache_notes.is_file());
+
+    // 2. Real uninstall with --yes removes ONLY verified PDD artifacts and preserves EVERY unknown file!
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_uninstall(
+        &UninstallOptions {
+            env: &env,
+            yes: true,
+            dry_run: false,
+            interactive: false,
+        },
+        None,
+        Cursor::new(Vec::<u8>::new()),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+
+    // Verified PDD artifacts deleted:
+    assert!(!state_dir.join("accounts-state.json").exists());
+    assert!(!state_dir.join("agy-runtime").exists());
+    assert!(!pdd_lint_cache.exists());
+    assert!(
+        !state_dir.join("cache/lint").exists(),
+        "empty cache/lint dir should be pruned"
+    );
+    assert!(!rc_pkg.exists());
+    assert!(
+        !rc_dir.join("node_modules/@promptdriven").exists(),
+        "empty @promptdriven scope dir should be pruned"
+    );
+    assert!(!rt_dir.join("repos/repo1.json").exists());
+    assert!(!rt_dir.join("batches/b1/summary.json").exists());
+    assert!(!rt_dir.join("client-jit").exists());
+
+    // Unrelated user files and their non-empty parent dirs MUST remain 100% intact!
+    assert_eq!(
+        fs::read_to_string(&user_cache_notes).unwrap(),
+        "keep my personal notes!\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&user_pkg).unwrap(),
+        "export const keep = true;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&rt_repo_user).unwrap(),
+        "keep repo notes\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&rt_batch_user).unwrap(),
+        "keep batch memo\n"
+    );
+
+    // 3. Subsequent non-interactive uninstall WITHOUT --yes sees nothing left to remove and exits 0!
+    let mut clean_out = Vec::new();
+    let mut clean_err = Vec::new();
+    let clean_code = run_uninstall(
+        &UninstallOptions {
+            env: &env,
+            yes: false,
+            dry_run: false,
+            interactive: false,
+        },
+        None,
+        Cursor::new(Vec::<u8>::new()),
+        &mut clean_out,
+        &mut clean_err,
+    );
+    assert_eq!(
+        clean_code,
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&clean_err)
+    );
+    assert!(
+        String::from_utf8_lossy(&clean_out).contains("Nothing left to remove"),
+        "{}",
+        String::from_utf8_lossy(&clean_out)
+    );
+    assert!(user_cache_notes.is_file());
+    assert!(user_pkg.is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn p0_3_uninstall_re_verifies_state_dir_against_toctou_foreign_files_before_deleting() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("toctou-state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(state_dir.join("accounts-state.json"), r#"{"accounts":[]}"#).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_STATE_DIR".to_string(),
+        state_dir.to_string_lossy().into_owned(),
+    );
+
+    // Initially pure PDD state dir -> planned as whole state_dir.
+    assert_eq!(
+        plan_uninstall(&env).state_dir.as_deref(),
+        Some(state_dir.as_path())
+    );
+
+    // Simulate TOCTOU: foreign files appear in `state_dir` AFTER planning and right BEFORE
+    // state_dir pruning (inside the restore callback which executes right before state cleanup).
+    let injected_cache_file = state_dir.join("cache/toctou-user-notes.txt");
+    let injected_root_file = state_dir.join("toctou-precious.txt");
+    let mut inject_toctou = || -> Result<(), String> {
+        fs::create_dir_all(injected_cache_file.parent().unwrap()).unwrap();
+        fs::write(&injected_cache_file, "appeared mid-uninstall\n").unwrap();
+        fs::write(&injected_root_file, "do not delete me\n").unwrap();
+        Ok(())
+    };
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_uninstall(
+        &UninstallOptions {
+            env: &env,
+            yes: true,
+            dry_run: false,
+            interactive: false,
+        },
+        Some(&mut inject_toctou),
+        Cursor::new(Vec::<u8>::new()),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+    assert!(!state_dir.join("accounts-state.json").exists());
+    assert_eq!(
+        fs::read_to_string(&injected_cache_file).unwrap(),
+        "appeared mid-uninstall\n",
+        "TOCTOU re-verification must preserve newly added cache/ files"
+    );
+    assert_eq!(
+        fs::read_to_string(&injected_root_file).unwrap(),
+        "do not delete me\n",
+        "TOCTOU re-verification must preserve newly added root files"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn p0_3_clean_machine_exits_0_without_yes_and_claude_restore_previews_and_gates_cleanly() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    assert!(plan_uninstall(&env).is_empty());
+
+    // 1. Clean machine (empty plan + no Claude gateway restore), non-interactive WITHOUT --yes -> exit 0!
+    let mut clean_out = Vec::new();
+    let mut clean_err = Vec::new();
+    let clean_code = run_uninstall(
+        &UninstallOptions {
+            env: &env,
+            yes: false,
+            dry_run: false,
+            interactive: false,
+        },
+        None,
+        Cursor::new(Vec::<u8>::new()),
+        &mut clean_out,
+        &mut clean_err,
+    );
+    assert_eq!(
+        clean_code, 0,
+        "clean machine must exit 0 even without --yes"
+    );
+    assert!(clean_err.is_empty());
+    assert!(String::from_utf8_lossy(&clean_out).contains("Nothing left to remove"));
+
+    // 2. Empty plan WITH Claude gateway restore:
+    //    a) --dry-run previews Claude gateway config restore, does NOT invoke callback, exits 0.
+    let mut calls = 0usize;
+    {
+        let mut restore = || -> Result<(), String> {
+            calls += 1;
+            Ok(())
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_uninstall(
+            &UninstallOptions {
+                env: &env,
+                yes: false,
+                dry_run: true,
+                interactive: false,
+            },
+            Some(&mut restore),
+            Cursor::new(Vec::<u8>::new()),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(calls, 0);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Claude gateway config restore"), "{text}");
+        assert!(text.contains("Dry run: no files were changed"), "{text}");
+    }
+
+    //    b) Non-interactive WITHOUT --yes requires --yes (exit 2) and does NOT call restore.
+    {
+        let mut restore = || -> Result<(), String> {
+            calls += 1;
+            Ok(())
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_uninstall(
+            &UninstallOptions {
+                env: &env,
+                yes: false,
+                dry_run: false,
+                interactive: false,
+            },
+            Some(&mut restore),
+            Cursor::new(Vec::<u8>::new()),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 2);
+        assert_eq!(calls, 0);
+        assert!(String::from_utf8_lossy(&err).contains("requires --yes"));
+    }
+
+    //    c) Interactive decline ("n\n") previews Claude restore, cancels, does NOT call restore.
+    {
+        let mut restore = || -> Result<(), String> {
+            calls += 1;
+            Ok(())
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_uninstall(
+            &UninstallOptions {
+                env: &env,
+                yes: false,
+                dry_run: false,
+                interactive: true,
+            },
+            Some(&mut restore),
+            Cursor::new(b"n\n".to_vec()),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(calls, 0);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Claude gateway config restore"), "{text}");
+        assert!(text.contains("Canceled"), "{text}");
+    }
+
+    //    d) Interactive confirm ("y\n") invokes restore and reports restoration cleanly.
+    {
+        let mut restore = || -> Result<(), String> {
+            calls += 1;
+            Ok(())
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_uninstall(
+            &UninstallOptions {
+                env: &env,
+                yes: false,
+                dry_run: false,
+                interactive: true,
+            },
+            Some(&mut restore),
+            Cursor::new(b"y\n".to_vec()),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(calls, 1);
+        assert!(String::from_utf8_lossy(&out).contains("Restored: Claude gateway config."));
+    }
+
+    // 3. Partial state_dir (with state_entries) preserves PDD state when Claude restore fails.
+    let partial_state = tmp.path().join("partial-state");
+    fs::create_dir_all(partial_state.join("cache")).unwrap();
+    fs::write(partial_state.join("accounts-state.json"), "{}\n").unwrap();
+    fs::write(partial_state.join("cache/user-notes.txt"), "keep\n").unwrap();
+    env.insert(
+        "PDD_STATE_DIR".to_string(),
+        partial_state.to_string_lossy().into_owned(),
+    );
+    let mut failing = || -> Result<(), String> { Err("backup unreadable".to_string()) };
+    let mut out_fail = Vec::new();
+    let mut err_fail = Vec::new();
+    let code_fail = run_uninstall(
+        &UninstallOptions {
+            env: &env,
+            yes: true,
+            dry_run: false,
+            interactive: false,
+        },
+        Some(&mut failing),
+        Cursor::new(Vec::<u8>::new()),
+        &mut out_fail,
+        &mut err_fail,
+    );
+    assert_eq!(code_fail, 1);
+    assert!(
+        partial_state.join("accounts-state.json").is_file(),
+        "partial state_dir PDD entries must be preserved when Claude restore fails"
+    );
+    assert!(partial_state.join("cache/user-notes.txt").is_file());
+}

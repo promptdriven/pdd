@@ -1410,6 +1410,7 @@ fn prove_cli_3958_dirty_warning_require_clean_tier_and_focused_tests() {
     prove_git(&root, &["add", "-A"]);
     prove_git(&root, &["commit", "-q", "-m", "commit outbound and test"]);
 
+    // 4a. Default merge-base trust refuses custom `--focused CMD` overrides (exit 3).
     let (code, out, err) = prove_pdd(
         &root,
         &[
@@ -1423,9 +1424,35 @@ fn prove_cli_3958_dirty_warning_require_clean_tier_and_focused_tests() {
         ],
         &[],
     );
+    assert_eq!(code, 3, "out={out}\nerr={err}");
+    let refused: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(refused["trustBase"], json!(true));
+    assert_eq!(refused["trustWorktree"], json!(false));
+    assert!(
+        out.contains("[trust-base-focused-command]"),
+        "expected trust-base-focused-command diagnostic:\n{out}"
+    );
+
+    // 4b. `--trust-worktree` opts into local iteration with explicit `--focused <cmd>` (exit 0 when base pdd.json is unchanged).
+    let (code, out, err) = prove_pdd(
+        &root,
+        &[
+            "prove",
+            "--base",
+            "main",
+            "--focused",
+            "echo focused-ok",
+            "--trust-worktree",
+            "--require-clean",
+            "--json",
+        ],
+        &[],
+    );
     assert_eq!(code, 0, "out={out}\nerr={err}");
     let rec: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(rec["schema_version"], json!("pdd.prove.v2"));
+    assert_eq!(rec["trustBase"], json!(false));
+    assert_eq!(rec["trustWorktree"], json!(true));
     assert_eq!(rec["dirty"], json!(false));
     assert_eq!(rec["test"]["focused"], json!(true));
     assert_eq!(rec["test"]["command"], json!("echo focused-ok"));

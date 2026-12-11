@@ -130,7 +130,7 @@ fn has_test_dir_segment(path: &str) -> bool {
 
 /// C1 exemption: production Rust modules under `src/` (e.g. `src/compiled_test.rs`,
 /// `crates/pdd-runtime/src/compiled_test.rs`, `src/gates/test_env.rs`,
-/// `crates/pdd-validator/src/probes/test_probes.rs`) follow snake_case naming and are
+/// `crates/pdd-infra/src/test_paths.rs`) follow snake_case naming and are
 /// production modules, not standalone test suites (which live in `tests/` or use `.test.rs`).
 fn is_production_rust_src_module(path: &str) -> bool {
     if path.len() < 3 || !path[path.len() - 3..].eq_ignore_ascii_case(".rs") {

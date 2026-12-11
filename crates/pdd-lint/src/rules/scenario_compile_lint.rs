@@ -5,10 +5,13 @@ use crate::rules::RawFinding;
 use crate::story::is_lintable_story_path;
 use pdd_core::discovery::markdown_refs::markdown_context_paths;
 use pdd_core::discovery::preflight::extract_prose_operations;
+use pdd_core::scenario::criteria::{
+    classify_explicit_criteria_binding, CriteriaBindingClassification,
+};
 use pdd_core::scenario::simulation::validate_scenario_simulation_with_context;
 use pdd_core::scenario::{
-    compile_scenario, needs_scenario_compile, validate_scenario_integer_relations,
-    SHORT_SCENARIO_SCHEMA, V1_SCENARIO_SCHEMA,
+    compile_scenario, criterion_content_id, needs_scenario_compile, numbered_story_criteria,
+    validate_scenario_integer_relations, SHORT_SCENARIO_SCHEMA, V1_SCENARIO_SCHEMA,
 };
 use pdd_infra::path::posix_basename;
 use pdd_infra::test_paths::is_candidate_scenario_json_path;
@@ -151,6 +154,214 @@ fn push_simulation_findings<F>(
     }
 }
 
+fn has_explicit_criteria_objects(doc: &Value) -> bool {
+    doc.get("criteria")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            !arr.is_empty()
+                && arr.iter().any(|item| {
+                    item.as_object().is_some_and(|o| {
+                        o.get("id").is_some_and(Value::is_string)
+                            && o.get("text").is_some_and(Value::is_string)
+                    })
+                })
+        })
+}
+
+fn find_unbound_step_check_ids(
+    doc: &Value,
+    valid_story_ids: &HashSet<String>,
+) -> Vec<(String, String)> {
+    let mut unbound = Vec::new();
+    let Some(steps) = doc.get("steps").and_then(Value::as_array) else {
+        return unbound;
+    };
+    for (step_idx, step) in steps.iter().enumerate() {
+        let Some(checks) = step.get("checks").and_then(Value::as_array) else {
+            continue;
+        };
+        for (chk_idx, chk) in checks.iter().enumerate() {
+            let Some(c_obj) = chk.as_object() else {
+                continue;
+            };
+            for field in ["criterion_id", "criterion"] {
+                let Some(val) = c_obj.get(field) else {
+                    continue;
+                };
+                let is_bound = val.as_str().is_some_and(|s| valid_story_ids.contains(s));
+                if !is_bound {
+                    let display = val
+                        .as_str()
+                        .map(|s| serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")))
+                        .unwrap_or_else(|| val.to_string());
+                    unbound.push((
+                        format!("steps[{step_idx}].checks[{chk_idx}].{field}"),
+                        display,
+                    ));
+                }
+            }
+        }
+    }
+    unbound
+}
+
+fn push_compiled_criteria_binding_findings(
+    raw_doc: &Value,
+    effective_doc: &Value,
+    rel_path: &str,
+    explicit_story: Option<&str>,
+    paired_story: Option<&str>,
+    story_source: Option<&str>,
+    findings: &mut Vec<RawFinding>,
+) {
+    let raw_is_v1 =
+        raw_doc.get("schema_version").and_then(Value::as_str) == Some(V1_SCENARIO_SCHEMA);
+    let raw_has_explicit_criteria = has_explicit_criteria_objects(raw_doc);
+    let raw_needs_compile = needs_scenario_compile(raw_doc);
+
+    // Let runtime preflight report canonical `pdd-no-story` / `pdd-story-mismatch`.
+    if raw_is_v1 && explicit_story.is_none() {
+        return;
+    }
+    if let (Some(exp), Some(paired)) = (explicit_story, paired_story) {
+        if exp != paired {
+            return;
+        }
+    }
+    let story_path = if !raw_needs_compile {
+        let Some(sp) = explicit_story else {
+            return;
+        };
+        sp
+    } else {
+        let Some(sp) = effective_doc
+            .get("story_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(explicit_story)
+            .or(paired_story)
+        else {
+            return;
+        };
+        sp
+    };
+    let Some(story_src) = story_source else {
+        return;
+    };
+    let story_items = numbered_story_criteria(Some(story_src), true);
+    if story_items.is_empty() {
+        return;
+    }
+    let valid_story_ids: HashSet<String> = story_items
+        .iter()
+        .map(|text| criterion_content_id(text, story_path))
+        .collect();
+
+    match classify_explicit_criteria_binding(effective_doc, Some(story_path), Some(story_src), true)
+    {
+        CriteriaBindingClassification::LegacyUnbound {
+            story_path: sp,
+            legacy_ids,
+            ..
+        } => {
+            let ids = legacy_ids
+                .iter()
+                .map(|id| serde_json::to_string(id).unwrap_or_else(|_| format!("\"{id}\"")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            findings.push(
+                RawFinding::new(
+                    rel_path,
+                    1,
+                    10,
+                    "story-criterion-mismatch",
+                    "scenario",
+                    "error",
+                    format!(
+                        "(criteria) Compiled scenario uses unbound legacy criterion ID(s) {ids} instead of content-bound ac-sha256-* IDs for {sp}."
+                    ),
+                    Some(format!(
+                        "Run `pdd test --bind-criteria {rel_path}` to bind content-hashed ac-sha256-* IDs, or rewrite {rel_path} as compact Short JSON (omitting schema_version and criteria)."
+                    )),
+                )
+                .with_rerun("pdd lint"),
+            );
+            return;
+        }
+        CriteriaBindingClassification::StaleContentId {
+            criterion_id,
+            story_path: sp,
+            ..
+        } => {
+            let id_json = serde_json::to_string(&criterion_id)
+                .unwrap_or_else(|_| format!("\"{criterion_id}\""));
+            findings.push(
+                RawFinding::new(
+                    rel_path,
+                    1,
+                    10,
+                    "story-criterion-mismatch",
+                    "scenario",
+                    "error",
+                    format!(
+                        "(criteria) Criterion {id_json} has a stale content-bound ID after {sp} changed."
+                    ),
+                    Some(format!(
+                        "Review {sp} and update {rel_path}'s criteria and checks, then run `pdd test --bind-criteria {rel_path}`."
+                    )),
+                )
+                .with_rerun("pdd lint"),
+            );
+            return;
+        }
+        CriteriaBindingClassification::TextMismatch { .. }
+        | CriteriaBindingClassification::DuplicateCriterion { .. }
+        | CriteriaBindingClassification::NoStoryCriteria { .. } => {
+            return;
+        }
+        CriteriaBindingClassification::AlreadyBound { .. }
+        | CriteriaBindingClassification::NotExplicit => {}
+    }
+
+    let check_doc = if raw_is_v1 && raw_has_explicit_criteria {
+        raw_doc
+    } else {
+        effective_doc
+    };
+    let unbound = find_unbound_step_check_ids(check_doc, &valid_story_ids);
+    if !unbound.is_empty() {
+        let preview = unbound
+            .iter()
+            .take(4)
+            .map(|(sec, id)| format!("{sec}={id}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if unbound.len() > 4 {
+            format!(" (+{} more)", unbound.len() - 4)
+        } else {
+            String::new()
+        };
+        findings.push(
+            RawFinding::new(
+                rel_path,
+                1,
+                10,
+                "story-criterion-mismatch",
+                "scenario",
+                "error",
+                format!(
+                    "Step check references unbound criterion ID(s) ({preview}{suffix}) that do not match any content-bound ac-sha256-* ID in {story_path}."
+                ),
+                Some(format!(
+                    "Run `pdd test --bind-criteria {rel_path}` to bind content-hashed ac-sha256-* IDs, or rewrite {rel_path} as compact Short JSON."
+                )),
+            )
+            .with_rerun("pdd lint"),
+        );
+    }
+}
+
 pub fn collect_scenario_compile_findings<F>(
     scenario_paths: &[String],
     scoped_files: &[String],
@@ -263,6 +474,25 @@ where
         if !is_candidate_short {
             continue;
         }
+        let explicit_story = obj
+            .get("story_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("./").unwrap_or(s));
+        let target_story = explicit_story.or(paired_story);
+        let story_source = target_story.and_then(|sp| {
+            if visible_set.is_empty() || visible_set.contains(sp) {
+                read_file(sp)
+            } else {
+                None
+            }
+        });
+
+        let raw_is_full_v1 = obj.get("schema_version").and_then(Value::as_str)
+            == Some(V1_SCENARIO_SCHEMA)
+            && has_explicit_criteria_objects(&doc);
+
         if !needs_scenario_compile(&doc) {
             if let Some(r) = validate_scenario_integer_relations(&doc) {
                 let loc = if r.section().is_empty() {
@@ -293,24 +523,30 @@ where
                     .with_rerun("pdd lint"),
                 );
             }
+            push_compiled_criteria_binding_findings(
+                &doc,
+                &doc,
+                rel_path,
+                explicit_story,
+                paired_story,
+                story_source.as_deref(),
+                &mut findings,
+            );
             push_simulation_findings(&doc, rel_path, &visible_set, &mut read_file, &mut findings);
             continue;
         }
 
-        let explicit_story = obj
-            .get("story_path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.strip_prefix("./").unwrap_or(s));
-        let target_story = explicit_story.or(paired_story);
-        let story_source = target_story.and_then(|sp| {
-            if visible_set.is_empty() || visible_set.contains(sp) {
-                read_file(sp)
-            } else {
-                None
-            }
-        });
+        if raw_is_full_v1 {
+            push_compiled_criteria_binding_findings(
+                &doc,
+                &doc,
+                rel_path,
+                explicit_story,
+                paired_story,
+                story_source.as_deref(),
+                &mut findings,
+            );
+        }
 
         let compiled = compile_scenario(&doc, rel_path, paired_story, story_source.as_deref());
         if let Some(r) = compiled.refusal() {
@@ -379,6 +615,17 @@ where
                 findings.push(RawFinding::new(
                     rel_path, 1, 11, code, "scenario", "warn", msg, None,
                 ));
+            }
+            if !raw_is_full_v1 {
+                push_compiled_criteria_binding_findings(
+                    &doc,
+                    compiled.doc(),
+                    rel_path,
+                    explicit_story,
+                    paired_story,
+                    story_source.as_deref(),
+                    &mut findings,
+                );
             }
             push_simulation_findings(
                 compiled.doc(),

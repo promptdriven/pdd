@@ -484,10 +484,16 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         "user_stories/invoice.md",
         "# Invoice\n\n## Acceptance criteria\n\n1. Total equals subtotal + 1.\n",
     );
+    let invoice_cid = pdd_core::scenario::criterion_content_id(
+        "Total equals subtotal + 1.",
+        "user_stories/invoice.md",
+    );
+    let nested_cid =
+        pdd_core::scenario::criterion_content_id("Works.", "runtime/user_stories/nested.md");
     let mut compiled_invoice = json!({
         "schema_version": "prompt-runtime.program-scenario.v1",
         "story_path": "user_stories/invoice.md",
-        "criteria": [{ "id": "AC1", "text": "Total equals subtotal + 1." }],
+        "criteria": [{ "id": invoice_cid, "text": "Total equals subtotal + 1." }],
         "initial_world": {},
         "steps": [{
             "step_id": "s1",
@@ -495,7 +501,7 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
             "operation": "calc",
             "input": {},
             "checks": [{
-                "criterion_id": "AC1",
+                "criterion_id": invoice_cid,
                 "target": "result",
                 "path": "",
                 "op": "integer_relation",
@@ -518,14 +524,14 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         "runtime/tests/nested.json",
         &serde_json::to_string_pretty(&json!({
             "schema_version": "prompt-runtime.program-scenario.v1",
-            "criteria": [{ "id": "AC1", "text": "Works." }],
+            "criteria": [{ "id": nested_cid, "text": "Works." }],
             "initial_world": {},
             "steps": [{
                 "step_id": "s1",
                 "entry_path": "prompts/invoice.prompt.md",
                 "operation": "calc",
                 "input": {},
-                "checks": [{ "criterion_id": "AC1", "target": "result", "path": "/ok", "op": "equals", "value": true }]
+                "checks": [{ "criterion_id": nested_cid, "target": "result", "path": "/ok", "op": "equals", "value": true }]
             }]
         }))
         .unwrap(),
@@ -598,14 +604,14 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         &serde_json::to_string_pretty(&json!({
             "schema_version": "prompt-runtime.program-scenario.v1",
             "story_path": "runtime/user_stories/nested.md",
-            "criteria": [{ "id": "AC1", "text": "Works." }],
+            "criteria": [{ "id": nested_cid, "text": "Works." }],
             "initial_world": {},
             "steps": [{
                 "step_id": "s1",
                 "entry_path": "prompts/invoice.prompt.md",
                 "operation": "calc",
                 "input": {},
-                "checks": [{ "criterion_id": "AC1", "target": "result", "path": "/ok", "op": "equals", "value": true }]
+                "checks": [{ "criterion_id": nested_cid, "target": "result", "path": "/ok", "op": "equals", "value": true }]
             }]
         }))
         .unwrap(),

@@ -1,19 +1,19 @@
 // Prompt: prompts/cli/cli-update.prompt.md
 
-//! Optional companion tool installer (`pdd install <tool> [--dry-run] [--json]`).
+//! Optional companion tool installer (`pdd install <tool> [--yes] [--dry-run] [--json]`).
 
 use crate::install::path_diag::ProbeSpawnFn;
-use crate::skills::{find_executable_in_dir, find_executable_on_path};
+use crate::skills::find_executable_in_dir;
 use pdd_infra::subprocess::{run_direct_command, ExecResult};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 pub const SUPPORTED_TOOLS: &[&str] = &["herdr"];
-pub const HERDR_UNIX_INSTALL_COMMAND: &str = "curl -fsSL https://herdr.dev/install.sh | sh";
-pub const HERDR_WINDOWS_INSTALL_COMMAND: &str =
-    r#"powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex""#;
+pub const HERDR_UNIX_INSTALL_COMMAND: &str = r#"set -eu; tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT; curl -fsSL https://herdr.dev/install.sh -o "$tmp"; sh "$tmp""#;
+pub const HERDR_WINDOWS_INSTALL_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'; $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "herdr-install-$([guid]::NewGuid()).ps1"); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://herdr.dev/install.ps1' -OutFile $tmp; & $tmp; if ($LASTEXITCODE) { exit $LASTEXITCODE } } finally { Remove-Item -Force -ErrorAction SilentlyContinue $tmp }"#;
+pub const HERDR_WINDOWS_INSTALL_COMMAND: &str = r#"powershell -NoProfile -ExecutionPolicy Bypass -c "$ErrorActionPreference = 'Stop'; $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), \"herdr-install-$([guid]::NewGuid()).ps1\"); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://herdr.dev/install.ps1' -OutFile $tmp; & $tmp; if ($LASTEXITCODE) { exit $LASTEXITCODE } } finally { Remove-Item -Force -ErrorAction SilentlyContinue $tmp }""#;
 
 const VERSION_PROBE_TIMEOUT_MS: u64 = 3_000;
 const INSTALL_TIMEOUT_MS: u64 = 180_000;
@@ -64,10 +64,11 @@ impl InstallPlatform {
             Self::Windows => (
                 "powershell",
                 vec![
+                    "-NoProfile".to_string(),
                     "-ExecutionPolicy".to_string(),
                     "Bypass".to_string(),
                     "-c".to_string(),
-                    "irm https://herdr.dev/install.ps1 | iex".to_string(),
+                    HERDR_WINDOWS_INSTALL_SCRIPT.to_string(),
                 ],
             ),
         }
@@ -78,6 +79,8 @@ pub struct InstallToolOptions<'a> {
     pub tool: Option<&'a str>,
     pub dry_run: bool,
     pub json: bool,
+    pub yes: bool,
+    pub interactive: bool,
     pub cwd: &'a Path,
     pub env: &'a BTreeMap<String, String>,
     pub home: Option<&'a Path>,
@@ -165,6 +168,16 @@ fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     cleaned.trim().to_string()
 }
 
+fn env_get_ci<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    env.get(key)
+        .or_else(|| {
+            env.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v)
+        })
+        .map(String::as_str)
+}
+
 fn resolve_home_dir(
     env: &BTreeMap<String, String>,
     explicit_home: Option<&Path>,
@@ -174,37 +187,51 @@ fn resolve_home_dir(
             return Some(h.to_path_buf());
         }
     }
-    if let Some(h) = env.get("HOME").map(String::as_str).map(str::trim) {
-        if !h.is_empty() && Path::new(h).is_absolute() {
-            return Some(PathBuf::from(h));
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(h) = env_get_ci(env, key).map(str::trim) {
+            if !h.is_empty() && Path::new(h).is_absolute() {
+                return Some(PathBuf::from(h));
+            }
         }
     }
     dirs::home_dir()
 }
 
-fn find_herdr_binary(
+fn find_herdr_binary_in(
     env: &BTreeMap<String, String>,
     home: Option<&Path>,
     is_windows: bool,
 ) -> Option<FoundBinary> {
-    if let Some(path) = find_executable_on_path("herdr", env) {
-        return Some(FoundBinary {
-            path,
-            on_path: true,
-        });
-    }
-    if !is_windows {
-        if let Some(home_dir) = resolve_home_dir(env, home) {
-            let local_bin = home_dir.join(".local").join("bin");
-            if let Some(path) = find_executable_in_dir(&local_bin, "herdr", None, false) {
+    let pathext = env_get_ci(env, "PATHEXT");
+    if let Some(path_val) = env_get_ci(env, "PATH") {
+        for folder in std::env::split_paths(path_val) {
+            if folder.as_os_str().is_empty() {
+                continue;
+            }
+            if let Some(path) = find_executable_in_dir(&folder, "herdr", pathext, is_windows) {
                 return Some(FoundBinary {
                     path,
-                    on_path: false,
+                    on_path: true,
                 });
             }
         }
     }
+    if let Some(home_dir) = resolve_home_dir(env, home) {
+        let local_bin = home_dir.join(".local").join("bin");
+        if let Some(path) = find_executable_in_dir(&local_bin, "herdr", pathext, is_windows) {
+            return Some(FoundBinary {
+                path,
+                on_path: false,
+            });
+        }
+    }
     None
+}
+
+/// Locate `herdr` on `PATH` (handling Windows `.exe`/`.cmd` via `PATHEXT`) or under
+/// `~/.local/bin` (`herdr` / `herdr.exe`) without spawning the binary.
+pub fn find_herdr_binary(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    find_herdr_binary_in(env, None, cfg!(windows)).map(|found| found.path)
 }
 
 fn probe_herdr_version(
@@ -310,7 +337,10 @@ fn usage_error(
         write_json_line(stdout, &payload);
     } else {
         let _ = writeln!(stderr, "pdd install: {message}");
-        let _ = writeln!(stderr, "Usage: pdd install <tool> [--dry-run] [--json]");
+        let _ = writeln!(
+            stderr,
+            "Usage: pdd install <tool> [--yes] [--dry-run] [--json]"
+        );
     }
     InstallToolOutcome {
         exit_code: 2,
@@ -326,11 +356,28 @@ fn usage_error(
     }
 }
 
-/// Run `pdd install <tool> [--dry-run] [--json]`.
+/// Run `pdd install <tool> [--yes] [--dry-run] [--json]`.
 pub fn run_install_tool(
     opts: &InstallToolOptions<'_>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
+) -> InstallToolOutcome {
+    if opts.interactive && !opts.yes && !opts.dry_run && !opts.json {
+        let stdin = io::stdin();
+        let locked = stdin.lock();
+        run_install_tool_with_stdin(opts, locked, stdout, stderr)
+    } else {
+        run_install_tool_with_stdin(opts, io::empty(), stdout, stderr)
+    }
+}
+
+/// Run `pdd install <tool> [--yes] [--dry-run] [--json]` with an explicit `stdin` reader
+/// for interactive `[y/N]` confirmation.
+pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
+    opts: &InstallToolOptions<'_>,
+    mut stdin: R,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
 ) -> InstallToolOutcome {
     let platform = opts
         .platform_override
@@ -349,11 +396,16 @@ pub fn run_install_tool(
 
     let command = platform.herdr_install_command();
     let spawn = opts.spawn_override.unwrap_or(&default_spawn);
-    let existing = find_herdr_binary(opts.env, opts.home, platform.is_windows());
+    let existing = find_herdr_binary_in(opts.env, opts.home, platform.is_windows());
 
     if let Some(found) = existing {
         let path_str = found.path.to_string_lossy().into_owned();
-        let version = probe_herdr_version(&found.path, opts.cwd, opts.env, spawn);
+        // `--dry-run` MUST NEVER execute `herdr --version` (or any other binary).
+        let version = if opts.dry_run {
+            None
+        } else {
+            probe_herdr_version(&found.path, opts.cwd, opts.env, spawn)
+        };
         if opts.json {
             let payload = InstallToolJsonSuccess {
                 ok: true,
@@ -436,6 +488,32 @@ pub fn run_install_tool(
         };
     }
 
+    if !opts.yes && opts.interactive && !opts.json {
+        let _ = writeln!(stdout, "This will download and run the herdr installer:");
+        let _ = writeln!(stdout, "  {command}");
+        let _ = write!(stdout, "Run installer? [y/N] ");
+        let _ = stdout.flush();
+        let mut reply = String::new();
+        let consented = stdin.read_line(&mut reply).ok().is_some_and(|n| {
+            n > 0 && matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        });
+        if !consented {
+            let _ = writeln!(stdout, "Canceled. herdr was not installed.");
+            return InstallToolOutcome {
+                exit_code: 0,
+                ok: true,
+                tool: Some("herdr".to_string()),
+                installed: false,
+                version: None,
+                path: None,
+                platform: platform.as_str(),
+                command: Some(command.to_string()),
+                executed: false,
+                error: None,
+            };
+        }
+    }
+
     if !opts.json {
         let _ = writeln!(stdout, "Installing herdr using: {command}");
     }
@@ -478,9 +556,9 @@ pub fn run_install_tool(
         };
     }
 
-    let Some(installed) = find_herdr_binary(opts.env, opts.home, platform.is_windows()) else {
+    let Some(installed) = find_herdr_binary_in(opts.env, opts.home, platform.is_windows()) else {
         let err_msg = if platform.is_windows() {
-            "installer completed, but `herdr` was not found on PATH. Open a new shell or add its install folder to PATH.".to_string()
+            "installer completed, but `herdr` was not found on PATH or ~/.local/bin. Open a new shell or add its install folder to PATH.".to_string()
         } else {
             "installer completed, but `herdr` was not found on PATH or ~/.local/bin/herdr. Open a new shell or add its install folder to PATH.".to_string()
         };
@@ -561,6 +639,7 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use std::fs;
+    use std::io::Cursor;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
@@ -598,6 +677,8 @@ mod tests {
                     tool,
                     dry_run: false,
                     json: false,
+                    yes: false,
+                    interactive: false,
                     cwd: tmp.path(),
                     env: &env,
                     home: Some(tmp.path()),
@@ -621,6 +702,8 @@ mod tests {
                     tool,
                     dry_run: false,
                     json: true,
+                    yes: false,
+                    interactive: false,
                     cwd: tmp.path(),
                     env: &env,
                     home: Some(tmp.path()),
@@ -671,6 +754,8 @@ mod tests {
                     tool: Some("HERDR"),
                     dry_run: true,
                     json: true,
+                    yes: false,
+                    interactive: false,
                     cwd: tmp.path(),
                     env: &env,
                     home: Some(tmp.path()),
@@ -710,6 +795,8 @@ mod tests {
                 tool: Some("Herdr"),
                 dry_run: false,
                 json: false,
+                yes: false,
+                interactive: false,
                 cwd: tmp.path(),
                 env: &env,
                 home: Some(tmp.path()),
@@ -728,7 +815,8 @@ mod tests {
         assert!(stdout_s.contains("already installed"), "stdout={stdout_s}");
         assert!(stdout_s.contains("herdr update"), "stdout={stdout_s}");
 
-        // Also detect ~/.local/bin/herdr when PATH is empty, including with --dry-run --json.
+        // Also detect ~/.local/bin/herdr when PATH is empty, including with --dry-run --json,
+        // without spawning `herdr --version` during --dry-run.
         let home2 = tempdir().unwrap();
         let local_bin = home2.path().join(".local/bin");
         let bin2 = write_mock_herdr(&local_bin, "herdr 0.9.5");
@@ -740,6 +828,8 @@ mod tests {
                 tool: Some("herdr"),
                 dry_run: true,
                 json: true,
+                yes: false,
+                interactive: false,
                 cwd: home2.path(),
                 env: &env2,
                 home: Some(home2.path()),
@@ -755,9 +845,386 @@ mod tests {
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["installed"], true);
         assert_eq!(parsed["executed"], false);
-        assert_eq!(parsed["version"], "herdr 0.9.5");
+        assert_eq!(parsed["version"], Value::Null);
         assert_eq!(parsed["path"], bin2.to_string_lossy().as_ref());
         assert_eq!(parsed["command"], HERDR_UNIX_INSTALL_COMMAND);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dry_run_never_spawns_existing_herdr_on_path_or_local_bin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let sentinel_path = tmp.path().join("herdr-spawned.sentinel");
+        let spy_script = format!(
+            "#!/bin/sh\necho spawned > '{}'\necho 'herdr 9.9.9'\n",
+            sentinel_path.display()
+        );
+
+        // 1. Existing herdr on PATH: --dry-run must NOT spawn it.
+        let path_dir = tmp.path().join("path-bin");
+        fs::create_dir_all(&path_dir).unwrap();
+        let path_herdr = path_dir.join("herdr");
+        fs::write(&path_herdr, &spy_script).unwrap();
+        fs::set_permissions(&path_herdr, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env_path = base_env(tmp.path(), &path_dir);
+        let mut out1 = Vec::new();
+        let mut err1 = Vec::new();
+        let res1 = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: true,
+                json: true,
+                yes: false,
+                interactive: false,
+                cwd: tmp.path(),
+                env: &env_path,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: None,
+            },
+            &mut out1,
+            &mut err1,
+        );
+        assert_eq!(res1.exit_code, 0);
+        assert!(res1.installed);
+        assert!(!res1.executed);
+        assert!(res1.version.is_none());
+        assert_eq!(
+            res1.path.as_deref(),
+            Some(path_herdr.to_string_lossy().as_ref())
+        );
+        assert!(
+            !sentinel_path.exists(),
+            "--dry-run must NEVER spawn herdr on PATH"
+        );
+
+        // 2. Existing herdr in ~/.local/bin/herdr: --dry-run must NOT spawn it.
+        let home2 = tempdir().unwrap();
+        let sentinel2 = tmp.path().join("herdr-local-spawned.sentinel");
+        let local_bin = home2.path().join(".local/bin");
+        fs::create_dir_all(&local_bin).unwrap();
+        let local_herdr = local_bin.join("herdr");
+        fs::write(
+            &local_herdr,
+            format!(
+                "#!/bin/sh\necho spawned > '{}'\necho 'herdr 9.9.9'\n",
+                sentinel2.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&local_herdr, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env_local = base_env(home2.path(), &home2.path().join("empty-bin"));
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let res2 = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: true,
+                json: false,
+                yes: false,
+                interactive: false,
+                cwd: home2.path(),
+                env: &env_local,
+                home: Some(home2.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: None,
+            },
+            &mut out2,
+            &mut err2,
+        );
+        assert_eq!(res2.exit_code, 0);
+        assert!(res2.installed);
+        assert!(!res2.executed);
+        assert!(res2.version.is_none());
+        assert!(
+            !sentinel2.exists(),
+            "--dry-run must NEVER spawn ~/.local/bin/herdr"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failing_curl_is_never_masked_by_sh_exit_zero() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let fake_bin = tmp.path().join("fake-bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+
+        // Fake `curl` that fails with HTTP error 22 and writes nothing to `-o <tmp>`.
+        let fake_curl = fake_bin.join("curl");
+        fs::write(
+            &fake_curl,
+            "#!/bin/sh\necho 'curl: (22) The requested URL returned error: 500' >&2\nexit 22\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_curl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Put fake_bin ahead of /usr/bin:/bin so `sh`, `mktemp`, `rm` work while `curl` hits our stub.
+        let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
+        let mut env = BTreeMap::new();
+        env.insert(
+            "HOME".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+        );
+        env.insert("PATH".to_string(), path_env);
+        env.insert(
+            "TMPDIR".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: false,
+                yes: true,
+                interactive: false,
+                cwd: tmp.path(),
+                env: &env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: None,
+            },
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(
+            res.exit_code,
+            1,
+            "failing curl MUST return non-zero exit (never masked by sh): out={} err={}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+        assert!(!res.ok);
+        assert!(res.executed);
+        assert!(!res.installed);
+        let err_s = String::from_utf8_lossy(&err);
+        assert!(
+            err_s.contains("22") || err_s.contains("500"),
+            "expected curl exit/error detail in stderr: {err_s}"
+        );
+        // Verify temp file was cleaned up by EXIT trap (only `fake-bin` remains in tmp).
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["fake-bin".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_confirmation_prompts_and_respects_decline_accept_and_yes() {
+        let tmp = tempdir().unwrap();
+        let empty_path = tmp.path().join("empty-bin");
+        let env = base_env(tmp.path(), &empty_path);
+        let local_bin = tmp.path().join(".local/bin");
+
+        // 1. Declining ("n\n") skips execution and never invokes spawn.
+        let calls = AtomicUsize::new(0);
+        let panic_spawn = |_p: &str,
+                           _a: &[String],
+                           _c: &Path,
+                           _e: &BTreeMap<String, String>,
+                           _t: u64|
+         -> ExecResult {
+            calls.fetch_add(1, Ordering::SeqCst);
+            panic!("declined confirmation must never invoke installer");
+        };
+        let mut out_no = Vec::new();
+        let mut err_no = Vec::new();
+        let res_no = run_install_tool_with_stdin(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: false,
+                yes: false,
+                interactive: true,
+                cwd: tmp.path(),
+                env: &env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: Some(&panic_spawn),
+            },
+            Cursor::new(b"n\n".to_vec()),
+            &mut out_no,
+            &mut err_no,
+        );
+        assert_eq!(res_no.exit_code, 0);
+        assert!(res_no.ok);
+        assert!(!res_no.executed);
+        assert!(!res_no.installed);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let out_no_s = String::from_utf8_lossy(&out_no);
+        assert!(
+            out_no_s.contains(HERDR_UNIX_INSTALL_COMMAND),
+            "prompt must show exact command: {out_no_s}"
+        );
+        assert!(out_no_s.contains("Run installer? [y/N]"), "{out_no_s}");
+        assert!(out_no_s.contains("Canceled"), "{out_no_s}");
+
+        // 2. Empty reply (Enter) defaults to No.
+        let mut out_empty = Vec::new();
+        let mut err_empty = Vec::new();
+        let res_empty = run_install_tool_with_stdin(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: false,
+                yes: false,
+                interactive: true,
+                cwd: tmp.path(),
+                env: &env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: Some(&panic_spawn),
+            },
+            Cursor::new(b"\n".to_vec()),
+            &mut out_empty,
+            &mut err_empty,
+        );
+        assert_eq!(res_empty.exit_code, 0);
+        assert!(!res_empty.executed);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 3. Accepting ("y\n") executes installer.
+        let spawn_install = |program: &str,
+                             args: &[String],
+                             cwd: &Path,
+                             _env: &BTreeMap<String, String>,
+                             _timeout: u64|
+         -> ExecResult {
+            if program == "sh" {
+                assert_eq!(args, &["-c", HERDR_UNIX_INSTALL_COMMAND]);
+                let _ = write_mock_herdr(&local_bin, "herdr 0.9.5");
+                fake_exec(0, "installed\n", "", cwd)
+            } else {
+                fake_exec(0, "herdr 0.9.5\n", "", cwd)
+            }
+        };
+        let mut out_yes = Vec::new();
+        let mut err_yes = Vec::new();
+        let res_yes = run_install_tool_with_stdin(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: false,
+                yes: false,
+                interactive: true,
+                cwd: tmp.path(),
+                env: &env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: Some(&spawn_install),
+            },
+            Cursor::new(b"y\n".to_vec()),
+            &mut out_yes,
+            &mut err_yes,
+        );
+        assert_eq!(res_yes.exit_code, 0);
+        assert!(res_yes.executed);
+        assert!(res_yes.installed);
+
+        // 4. `--yes` skips prompt even on interactive TTY (empty stdin still executes).
+        let tmp2 = tempdir().unwrap();
+        let env2 = base_env(tmp2.path(), &tmp2.path().join("empty-bin"));
+        let local_bin2 = tmp2.path().join(".local/bin");
+        let spawn_install2 = |program: &str,
+                              _args: &[String],
+                              cwd: &Path,
+                              _env: &BTreeMap<String, String>,
+                              _timeout: u64|
+         -> ExecResult {
+            if program == "sh" {
+                let _ = write_mock_herdr(&local_bin2, "herdr 0.9.5");
+                fake_exec(0, "installed\n", "", cwd)
+            } else {
+                fake_exec(0, "herdr 0.9.5\n", "", cwd)
+            }
+        };
+        let mut out_flag = Vec::new();
+        let mut err_flag = Vec::new();
+        let res_flag = run_install_tool_with_stdin(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: false,
+                yes: true,
+                interactive: true,
+                cwd: tmp2.path(),
+                env: &env2,
+                home: Some(tmp2.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: Some(&spawn_install2),
+            },
+            Cursor::new(Vec::<u8>::new()),
+            &mut out_flag,
+            &mut err_flag,
+        );
+        assert_eq!(res_flag.exit_code, 0);
+        assert!(res_flag.executed);
+        assert!(res_flag.installed);
+        assert!(!String::from_utf8_lossy(&out_flag).contains("Run installer? [y/N]"));
+    }
+
+    #[test]
+    fn find_herdr_binary_detects_path_local_bin_and_windows_extensions() {
+        let tmp = tempdir().unwrap();
+        let empty = tmp.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+
+        let env_none = base_env(tmp.path(), &empty);
+        assert_eq!(find_herdr_binary(&env_none), None);
+
+        #[cfg(unix)]
+        {
+            let local_bin = tmp.path().join(".local/bin");
+            let local_herdr = write_mock_herdr(&local_bin, "herdr 1.0.0");
+            assert_eq!(find_herdr_binary(&env_none), Some(local_herdr.clone()));
+
+            let path_bin = tmp.path().join("path-bin");
+            let path_herdr = write_mock_herdr(&path_bin, "herdr 1.0.0");
+            let env_path = base_env(tmp.path(), &path_bin);
+            assert_eq!(find_herdr_binary(&env_path), Some(path_herdr));
+        }
+
+        // Cross-platform Windows `.exe`/`.cmd` detection in both PATH and ~/.local/bin.
+        let win_home = tempdir().unwrap();
+        let win_local_bin = win_home.path().join(".local/bin");
+        fs::create_dir_all(&win_local_bin).unwrap();
+        let win_local_exe = win_local_bin.join("herdr.exe");
+        fs::write(&win_local_exe, b"MZ").unwrap();
+
+        let mut win_env = BTreeMap::new();
+        win_env.insert(
+            "USERPROFILE".to_string(),
+            win_home.path().to_string_lossy().into_owned(),
+        );
+        win_env.insert("PATH".to_string(), empty.to_string_lossy().into_owned());
+        assert_eq!(
+            find_herdr_binary_in(&win_env, None, true).map(|f| f.path),
+            Some(win_local_exe)
+        );
+
+        let win_path_dir = win_home.path().join("bin");
+        fs::create_dir_all(&win_path_dir).unwrap();
+        let win_path_cmd = win_path_dir.join("herdr.cmd");
+        fs::write(&win_path_cmd, b"@echo off\n").unwrap();
+        win_env.insert(
+            "PATH".to_string(),
+            win_path_dir.to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            find_herdr_binary_in(&win_env, None, true).map(|f| f.path),
+            Some(win_path_cmd)
+        );
     }
 
     #[cfg(unix)]
@@ -799,6 +1266,8 @@ mod tests {
                 tool: Some("herdr"),
                 dry_run: false,
                 json: true,
+                yes: true,
+                interactive: false,
                 cwd: tmp.path(),
                 env: &env,
                 home: Some(tmp.path()),
@@ -837,6 +1306,8 @@ mod tests {
                 tool: Some("herdr"),
                 dry_run: false,
                 json: false,
+                yes: true,
+                interactive: false,
                 cwd: tmp_fail.path(),
                 env: &env_fail,
                 home: Some(tmp_fail.path()),
@@ -870,6 +1341,8 @@ mod tests {
                 tool: Some("herdr"),
                 dry_run: false,
                 json: true,
+                yes: true,
+                interactive: false,
                 cwd: tmp_fail.path(),
                 env: &env_fail,
                 home: Some(tmp_fail.path()),
