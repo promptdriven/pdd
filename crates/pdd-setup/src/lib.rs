@@ -1,5 +1,6 @@
 // Prompt: prompts/cli/doctor.prompt.md
 
+pub mod agents;
 pub mod doctor;
 pub mod install;
 pub mod mcp;

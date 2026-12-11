@@ -16,7 +16,7 @@
 | install_state | Installed CLI version, custom skill dirs, companion tools, and release notice cache ([InstallState](setup.md#installstate)) | prompts/cli/install-kind.prompt.md | cli | Updated atomically under `~/.local/state/pdd/` on skill sync or 24-hour release check. |
 | prompt_spines | Parsed `.prompt.md` I/O spines for offline lint and SVG cards ([PromptSpine](lint-and-prove.md#promptspine)) | prompts/cli/prompt-draw.prompt.md | cli | Derived deterministically from `prompts/**/*.prompt.md` during `pdd draw` and `pdd lint`. |
 | scenarios | Authored Short JSON and compiled Story scenarios ([ScenarioSpec](lint-and-prove.md#scenariospec)) | prompts/cli/scenario-compile.prompt.md | cli, jit-host | Compiled in memory during `pdd lint`/`pdd test` or written by `pdd vector export --write`. |
-| verify_paths | Repository `pdd.json` verification recipes and proof receipts ([VerifyPath](lint-and-prove.md#verifypath), [ProveReceipt](lint-and-prove.md#provereceipt)) | prompts/cli/prove.prompt.md | cli | Read from `pdd.json` (merge-base under `--trust-base`) and emitted as `pdd.prove.v2` receipts. |
+| verify_paths | Repository `pdd.json` verification recipes and proof receipts ([VerifyPath](lint-and-prove.md#verifypath), [ProveReceipt](lint-and-prove.md#provereceipt)) | prompts/cli/prove.prompt.md | cli | Read from `pdd.json` (merge-base by default, or working tree under `--trust-worktree`) and emitted as `pdd.prove.v2` receipts. |
 
 ## Contract files
 

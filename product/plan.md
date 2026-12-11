@@ -7,7 +7,7 @@ Through: code
 | From | To | What crosses | Contract |
 |---|---|---|---|
 | terminal caller | cli | CLI arguments, parsed routes, help topics, `pdd autopilot` offline guide, `pdd metrics` reports, and process exit results (`cli/interpreter-version.runDetailedVersion`, `cli/metrics-command.run_metrics_command`) | [CliInvocation](../contracts/cli.md#cliinvocation), [CliOutput](../contracts/cli.md#clioutput), [HelpTopic](../contracts/cli.md#helptopic), [CliConfig](../contracts/cli.md#cliconfig), [CliCommandSpec](../contracts/cli.md#clicommandspec), [PathDiagnostic](../contracts/cli.md#pathdiagnostic) |
-| cli | hosted prompt interpreter | HTTPS `pdd run` previews, `pdd test` Checks, `GET /v1/version`, and PDD Cloud seat lease requests (`PDD_RUNTIME_URL`) | [RuntimeBinding](../contracts/cli.md#runtimebinding), [InterpreterVersionInfo](../contracts/cli.md#interpreterversioninfo), [LeaseRequest](../contracts/accounts.md#leaserequest), [LeaseResponse](../contracts/accounts.md#leaseresponse) |
+| cli | hosted prompt interpreter | HTTPS `pdd run` previews, `pdd test` Checks, `pdd lint --remote`, `GET /v1/version`, and PDD Cloud seat lease requests (`PDD_RUNTIME_URL`) | [RuntimeBinding](../contracts/cli.md#runtimebinding), [InterpreterVersionInfo](../contracts/cli.md#interpreterversioninfo), [LeaseRequest](../contracts/accounts.md#leaserequest), [LeaseResponse](../contracts/accounts.md#leaseresponse) |
 | coding agents | cli | Stdio MCP `try_open`, `try_state`, `try_run`, `try_observe`, `try_check`, and `try_save_case` calls over `pdd mcp`, plus offline `pdd lint`, `pdd draw`, `pdd prove`, `pdd accounts`, and `pdd metrics` calls | [RuntimeBinding](../contracts/cli.md#runtimebinding), [McpRegistration](../contracts/setup.md#mcpregistration), [PromptSpine](../contracts/lint-and-prove.md#promptspine), [ProveReceipt](../contracts/lint-and-prove.md#provereceipt), [LintFinding](../contracts/lint-and-prove.md#lintfinding), [PromptCardSvg](../contracts/lint-and-prove.md#promptcardsvg), [ScreenCompareResult](../contracts/lint-and-prove.md#screencompareresult), [ArchGraphSnapshot](../contracts/lint-and-prove.md#archgraphsnapshot) |
 | cli | jit-host | `runtime-jit/bridge.mjs` stdio JSON commands (`status`, `compile`, `invalidate`, `test`) for local Client JIT execution | [RuntimeBinding](../contracts/cli.md#runtimebinding), [ScenarioSpec](../contracts/lint-and-prove.md#scenariospec) |
 | cli | skills | Bundled `/pdd` and `/autopilot` skill sync, marker checks, retired skill cleanup, and uninstall previews | [SkillRoot](../contracts/setup.md#skillroot), [InstallState](../contracts/setup.md#installstate), [SetupPlan](../contracts/setup.md#setupplan), [UninstallPlan](../contracts/setup.md#uninstallplan) |
@@ -72,7 +72,6 @@ Never crosses: Client JIT never executes a `runtime-jit/` folder inside the targ
 
 ### `crates/pdd-prove` (part: `cli`)
 - `prompts/cli/prove.prompt.md` — stateless diff-scoped `pdd prove` verification and isolated base-vs-head bug-contrast runner
-- `prompts/cli/formal-verify.prompt.md` — language-agnostic code-bound formal verification rules
 
 ### `crates/pdd-setup` and `skills/` (parts: `cli`, `skills`)
 - `prompts/cli/skills-install.prompt.md` — laptop-wide `/pdd` and `/autopilot` skill sync, marker checks, and retired cleanup

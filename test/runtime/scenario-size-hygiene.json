@@ -10,22 +10,22 @@
           "entry_path": "prompts/ledger.prompt.md",
           "initial_world": { "balance": 100 },
           "steps": [
-            { "id": "s1", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s2", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s3", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s4", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s5", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s6", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s7", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s8", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s9", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s10", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s11", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s12", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s13", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s14", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s15", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s16", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } }
+            { "id": "s1", "op": "inc", "input": {} },
+            { "id": "s2", "op": "inc", "input": {} },
+            { "id": "s3", "op": "inc", "input": {} },
+            { "id": "s4", "op": "inc", "input": {} },
+            { "id": "s5", "op": "inc", "input": {} },
+            { "id": "s6", "op": "inc", "input": {} },
+            { "id": "s7", "op": "inc", "input": {} },
+            { "id": "s8", "op": "inc", "input": {} },
+            { "id": "s9", "op": "inc", "input": {} },
+            { "id": "s10", "op": "inc", "input": {} },
+            { "id": "s11", "op": "inc", "input": {} },
+            { "id": "s12", "op": "inc", "input": {} },
+            { "id": "s13", "op": "inc", "input": {} },
+            { "id": "s14", "op": "inc", "input": {} },
+            { "id": "s15", "op": "inc", "input": {} },
+            { "id": "s16", "op": "inc", "input": {} }
           ]
         },
         "options": { "path": "tests/ledger.json" }
@@ -49,21 +49,21 @@
           "entry_path": "prompts/ledger.prompt.md",
           "initial_world": { "balance": 100 },
           "steps": [
-            { "id": "s1", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s2", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s3", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s4", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s5", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s6", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s7", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s8", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s9", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s10", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s11", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s12", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s13", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s14", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s15", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } }
+            { "id": "s1", "op": "inc", "input": {} },
+            { "id": "s2", "op": "inc", "input": {} },
+            { "id": "s3", "op": "inc", "input": {} },
+            { "id": "s4", "op": "inc", "input": {} },
+            { "id": "s5", "op": "inc", "input": {} },
+            { "id": "s6", "op": "inc", "input": {} },
+            { "id": "s7", "op": "inc", "input": {} },
+            { "id": "s8", "op": "inc", "input": {} },
+            { "id": "s9", "op": "inc", "input": {} },
+            { "id": "s10", "op": "inc", "input": {} },
+            { "id": "s11", "op": "inc", "input": {} },
+            { "id": "s12", "op": "inc", "input": {} },
+            { "id": "s13", "op": "inc", "input": {} },
+            { "id": "s14", "op": "inc", "input": {} },
+            { "id": "s15", "op": "inc", "input": {} }
           ]
         },
         "options": { "path": "tests/ledger.json" }
@@ -84,7 +84,7 @@
           "entry_path": "prompts/ledger.prompt.md",
           "initial_world": { "payload": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
           "steps": [
-            { "id": "s1", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } }
+            { "id": "s1", "op": "inc", "input": {} }
           ]
         },
         "options": { "path": "tests/ledger.big.json", "maxSteps": 15, "maxWorldBytes": 32 }
@@ -107,18 +107,18 @@
           "entry_path": "prompts/ledger.prompt.md",
           "initial_world": {},
           "steps": [
-            { "id": "s1", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s2", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s3", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s4", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s5", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s6", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s7", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s8", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s9", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s10", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s11", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "s12", "op": "inc", "input": {}, "checks": { "1": [["result", "/ok", "=", true]] } }
+            { "id": "s1", "op": "inc", "input": {} },
+            { "id": "s2", "op": "inc", "input": {} },
+            { "id": "s3", "op": "inc", "input": {} },
+            { "id": "s4", "op": "inc", "input": {} },
+            { "id": "s5", "op": "inc", "input": {} },
+            { "id": "s6", "op": "inc", "input": {} },
+            { "id": "s7", "op": "inc", "input": {} },
+            { "id": "s8", "op": "inc", "input": {} },
+            { "id": "s9", "op": "inc", "input": {} },
+            { "id": "s10", "op": "inc", "input": {} },
+            { "id": "s11", "op": "inc", "input": {} },
+            { "id": "s12", "op": "inc", "input": {} }
           ]
         },
         "options": { "path": "tests/ledger.json", "maxSteps": 10 }
@@ -143,24 +143,24 @@
           "entry_path": "prompts/connector.prompt.md",
           "initial_world": { "ok": true },
           "simulation": {
-            "port1.call": { "action": "port.write", "world_pointer": "/ok" },
-            "port2.call": { "action": "port.write", "world_pointer": "/ok" },
-            "port3.call": { "action": "port.write", "world_pointer": "/ok" },
-            "port4.call": { "action": "port.write", "world_pointer": "/ok" },
-            "port5.call": { "action": "port.write", "world_pointer": "/ok" },
-            "port6.call": { "action": "port.write", "world_pointer": "/ok" },
-            "port7.call": { "action": "port.write", "world_pointer": "/ok" },
-            "port8.call": { "action": "port.write", "world_pointer": "/ok" },
-            "port9.call": { "action": "port.write", "world_pointer": "/ok" },
-            "port10.call": { "action": "port.write", "world_pointer": "/ok" }
+            "port1.call": "port.write(/ok)",
+            "port2.call": "port.write(/ok)",
+            "port3.call": "port.write(/ok)",
+            "port4.call": "port.write(/ok)",
+            "port5.call": "port.write(/ok)",
+            "port6.call": "port.write(/ok)",
+            "port7.call": "port.write(/ok)",
+            "port8.call": "port.write(/ok)",
+            "port9.call": "port.write(/ok)",
+            "port10.call": "port.write(/ok)"
           },
           "steps": [
-            { "id": "p1", "op": "run", "input": { "step": 1 }, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "p2", "op": "run", "input": { "step": 2 }, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "p3", "op": "run", "input": { "step": 3 }, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "p4", "op": "run", "input": { "step": 4 }, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "p5", "op": "run", "input": { "step": 5 }, "checks": { "1": [["result", "/ok", "=", true]] } },
-            { "id": "p6", "op": "run", "input": { "step": 6 }, "checks": { "1": [["result", "/ok", "=", true]] } }
+            { "id": "p1", "op": "run", "input": { "step": 1 } },
+            { "id": "p2", "op": "run", "input": { "step": 2 } },
+            { "id": "p3", "op": "run", "input": { "step": 3 } },
+            { "id": "p4", "op": "run", "input": { "step": 4 } },
+            { "id": "p5", "op": "run", "input": { "step": 5 } },
+            { "id": "p6", "op": "run", "input": { "step": 6 } }
           ]
         },
         "options": { "path": "tests/connector.approved-chat.json" }

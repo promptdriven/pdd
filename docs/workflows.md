@@ -2,8 +2,8 @@
 
 PDD provides two bundled skills installed globally by `pdd setup`:
 
-- **[`/pdd`](../skills/pdd/SKILL.md)** (`$pdd` in Codex; `/pdd` in Claude Code, Antigravity, and Gemini CLI) — interactive prompt-driven development backed by six on-demand references in `skills/pdd/references/`.
-- **[`/autopilot`](../skills/autopilot/SKILL.md)** (`$autopilot` in Codex; `/autopilot` in Claude Code, Antigravity, and Gemini CLI) — skills-only autonomous GitHub issue-to-PR workflow defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`), paired with the offline `pdd autopilot` guide and `pdd metrics`.
+- **[`/pdd`](../skills/pdd/SKILL.md)** (`$pdd` in Codex; `/pdd` in Claude Code, Gemini CLI, and Antigravity) — interactive prompt-driven development backed by six on-demand references in `skills/pdd/references/`.
+- **[`/autopilot`](../skills/autopilot/SKILL.md)** (`$autopilot` in Codex; `/autopilot` in Claude Code, Gemini CLI, and Antigravity) — skills-only autonomous GitHub issue-to-PR workflow defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`), paired with the offline `pdd autopilot` guide and `pdd metrics`.
 
 ## The four modes inside `/pdd`
 
@@ -16,7 +16,7 @@ PDD provides two bundled skills installed globally by `pdd setup`:
 
 ## Interactive workflow in your coding agent (`/pdd`)
 
-Open **Claude Code**, **Codex**, **Antigravity**, or **Gemini CLI** in your repository and invoke `/pdd` (or `$pdd`):
+Open **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** in your repository and invoke `/pdd` (or `$pdd`):
 
 ```text
 /pdd Add CSV export to the orders command.
@@ -43,7 +43,7 @@ Open **Claude Code**, **Codex**, **Antigravity**, or **Gemini CLI** in your repo
    - Share the 1-screen Story/cases summary and real check/live results in chat or GitHub PR review, then wait for the person's approval before Code Space. Never invent a person's decision.
 6. **Build, prove, and review:**
    - Implement code from the approved prompts and keep `// Prompt: ...` headers or `pdd-bindings.json` current (`pdd status --changed --check`).
-   - Run `pdd prove --base origin/main` to verify offline diff lint, diff hygiene, native repository tests, auto-discovered formal/property suites, and merge-base trusted `verify.paths` recipes. For bug fixes, prove base-vs-head contrast with `pdd prove --base origin/main --test "CMD" --expect "DEFECT_TEXT"`.
+   - Run `pdd prove --base origin/main` to verify offline diff lint, diff hygiene, merge-base trusted `verify.checks` (alias `verify.paths`) recipes, and native repository tests. Merge-base trust is enforced by default (`--trust-worktree` opts out while editing local verification recipes; `--trust-base` is an explicit alias), and every command runs under a 10-minute default wall-clock `--timeout` (accepting `1`–`120` minutes) with clean process-group teardown on timeout or interruption. For bug fixes, prove base-vs-head contrast with `pdd prove --base origin/main --test "CMD" --expect "DEFECT_TEXT"`.
    - On non-trivial changes, run a writable Fresh Verifier (with a Deliberate-Break Probe) plus a Blind Read-Only Reviewer using clean file paths only.
    - Open one PR when ready (or a staged prompt PR when `product/plan.md` sets `Through: prompt-pr`); merge only on an explicit human request under [Prompting guide §5](../skills/pdd/references/prompting.md#5-expected-values-approvals-and-merges).
 
@@ -51,7 +51,7 @@ Open **Claude Code**, **Codex**, **Antigravity**, or **Gemini CLI** in your repo
 
 | | Interactive (`/pdd`) | Autonomous (`/autopilot`) |
 |---|---|---|
-| Start | `/pdd` (Claude Code, Antigravity, Gemini) or `$pdd` (Codex) | `/autopilot` (Claude Code, Antigravity, Gemini) or `$autopilot` (Codex); run `pdd autopilot` for a quick offline guide |
+| Start | `/pdd` (Claude Code, Gemini CLI, Antigravity) or `$pdd` (Codex) | `/autopilot` (Claude Code, Gemini CLI, Antigravity) or `$autopilot` (Codex); run `pdd autopilot` for a quick offline guide |
 | Runner | Current agent chat | Native subagents by default; upgrades automatically to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`) |
 | Isolation | Current checkout or topic branch | Isolated Git worktree (`../wt-<repo>-issue-<N>`) and branch (`pdd/issue-<N>-<slug>`) per issue |
 | Verification | `pdd draw`, `pdd lint`, `pdd test`, `pdd prove` | 3-lane Lead verification at exact `<head_sha>`: deterministic gates, BEFORE/AFTER live proof + Deliberate-Break Probe, and cross-family blind audit |

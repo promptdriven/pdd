@@ -24,15 +24,13 @@ Fidelity: Relational
 
 | Control | Tag#id | Takes | Returns | Calls |
 |---|---|---|---|---|
-| Start | `button#start` | `click` | `state.status`, `state.snake`, `state.direction`, `state.food`, `state.score`, `state.running`, `state.run_generation` | — |
-| Pause | `button#pause` | `click`, key `p` | `state.status`, `state.running`, `state.run_generation` | — |
-| Up | `button#up` | `click`, key `ArrowUp` | `state.direction` | — |
-| Down | `button#down` | `click`, key `ArrowDown` | `state.direction` | — |
-| Left | `button#left` | `click`, key `ArrowLeft` | `state.direction` | — |
-| Right | `button#right` | `click`, key `ArrowRight` | `state.direction` | — |
+| Start | `button#start` | `click` (`start`) | `state.status`, `state.snake`, `state.direction`, `state.food`, `state.score`, `state.running`, `state.run_generation` | — |
+| Pause | `button#pause` | `click` (`pause`), key `p` | `state.status`, `state.running`, `state.run_generation` | — |
+| Up | `button#up` | `click` (`up`), key `ArrowUp` | `state.direction` | — |
+| Down | `button#down` | `click` (`down`), key `ArrowDown` | `state.direction` | — |
+| Left | `button#left` | `click` (`left`), key `ArrowLeft` | `state.direction` | — |
+| Right | `button#right` | `click` (`right`), key `ArrowRight` | `state.direction` | — |
 | Timer | — | `tick` | `state.snake`, `state.food`, `state.score`, `state.status`, `state.running` | — |
-
-Each button carries its action name as `value` (`start`, `pause`, `up`, `down`, `left`, `right`). Handlers read `event.value` and fall back to `event.target` when `value` is `null`.
 
 Display-only: score `span#score`, status `span#status`.
 

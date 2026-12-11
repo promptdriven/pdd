@@ -1,75 +1,86 @@
 {
-  "schema_version": "prompt-runtime.program-scenario.v1",
-  "story_path": "user_stories/name-the-interpreter.md",
-  "criteria": [
-    {"id": "AC1", "text": "`pdd --help` names the `Prompt Interpreter` for `pdd test` and `pdd run`, prints nothing to stderr, and exits with code 0."},
-    {"id": "AC2", "text": "`pdd test --help` states that it runs Story tests on the `Prompt Interpreter`, prints nothing to stderr, and exits with code 0."},
-    {"id": "AC3", "text": "`pdd lint --help --all` states that `pdd lint --remote` runs hosted `Prompt Interpreter` cross-prompt lint with `0 AI calls`, prints nothing to stderr, and exits with code 0."},
-    {"id": "AC4", "text": "`pdd run --help` and `pdd . --help` state that they run prompts live on the `Prompt Interpreter` using `gh sign-in`, print nothing to stderr, and exit with code 0."}
-  ],
-  "initial_world": {},
-  "simulation": {},
-  "context": [],
+  "entry_path": "prompts/cli/pdd-cli.prompt.md",
+  "initial_world": { "unused": [] },
+  "simulation": {
+    "package.readVersion": "port.write(/unused)",
+    "skills.findSkills": "port.write(/unused)",
+    "diagnostics.pathDiagnostic": "port.write(/unused)",
+    "setup.setupSkills": "port.write(/unused)",
+    "setup.setupProject": "port.write(/unused)",
+    "setup.setupAgentMcp": "port.write(/unused)",
+    "dispatch.prove": "port.write(/unused)",
+    "dispatch.startRun": "port.write(/unused)",
+    "dispatch.requestUptake": "port.write(/unused)",
+    "agents.checkWorkflowAgents": "port.write(/unused)",
+    "origin.resolve": "port.write(/unused)",
+    "credentials.readToken": "port.write(/unused)",
+    "metadata.get": "port.write(/unused)"
+  },
   "steps": [
     {
-      "step_id": "root-help-names-prompt-interpreter",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["--help"]},
-      "checks": [
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "Prompt Interpreter"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd run"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "root-help-names-prompt-interpreter",
+      "op": "runPdd",
+      "input": { "argv": ["--help"] },
+      "checks": {
+        "1": [
+          ["result", "/stdout", "contains", "Prompt Interpreter"],
+          ["result", "/stdout", "contains", "pdd test"],
+          ["result", "/stdout", "contains", "pdd run"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "test-help-names-prompt-interpreter",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["test", "--help"]},
-      "checks": [
-        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "Prompt Interpreter"},
-        {"criterion_id": "AC2", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC2", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "test-help-names-prompt-interpreter",
+      "op": "runPdd",
+      "input": { "argv": ["test", "--help"] },
+      "checks": {
+        "2": [
+          ["result", "/stdout", "contains", "Prompt Interpreter"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "lint-all-help-names-prompt-interpreter",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["lint", "--help", "--all"]},
-      "checks": [
-        {"criterion_id": "AC3", "target": "result", "path": "/stdout", "op": "contains", "value": "Prompt Interpreter"},
-        {"criterion_id": "AC3", "target": "result", "path": "/stdout", "op": "contains", "value": "0 AI calls"},
-        {"criterion_id": "AC3", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC3", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "lint-all-help-names-prompt-interpreter",
+      "op": "runPdd",
+      "input": { "argv": ["lint", "--help", "--all"] },
+      "checks": {
+        "3": [
+          ["result", "/stdout", "contains", "Prompt Interpreter"],
+          ["result", "/stdout", "contains", "0 AI calls"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "run-help-names-prompt-interpreter",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["run", "--help"]},
-      "checks": [
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "contains", "value": "Prompt Interpreter"},
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "contains", "value": "gh sign-in"},
-        {"criterion_id": "AC4", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC4", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "run-help-names-prompt-interpreter",
+      "op": "runPdd",
+      "input": { "argv": ["run", "--help"] },
+      "checks": {
+        "4": [
+          ["result", "/stdout", "contains", "Prompt Interpreter"],
+          ["result", "/stdout", "contains", "gh sign-in"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "direct-dot-help-names-prompt-interpreter",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": [".", "--help"]},
-      "checks": [
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "contains", "value": "Prompt Interpreter"},
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "contains", "value": "gh sign-in"},
-        {"criterion_id": "AC4", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC4", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "direct-dot-help-names-prompt-interpreter",
+      "op": "runPdd",
+      "input": { "argv": [".", "--help"] },
+      "checks": {
+        "4": [
+          ["result", "/stdout", "contains", "Prompt Interpreter"],
+          ["result", "/stdout", "contains", "gh sign-in"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     }
   ]
 }

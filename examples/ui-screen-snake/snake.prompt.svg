@@ -9,13 +9,13 @@
 <line x1="312" y1="252" x2="608" y2="252" class="s1a"/>
 <line x1="312" y1="286" x2="608" y2="286" class="s1a"/>
 <line x1="312" y1="320" x2="608" y2="320" class="s1a"/>
-<rect x="79.44" y="82.5" width="176.56" height="26" rx="6" class="f1e s1b"/>
-<rect x="79.44" y="146.5" width="176.56" height="26" rx="6" class="f1e s1b"/>
-<rect x="79.44" y="188" width="176.56" height="26" rx="6" class="f1e s1b"/>
-<rect x="79.44" y="222" width="176.56" height="26" rx="6" class="f1e s1b"/>
-<rect x="79.44" y="256" width="176.56" height="26" rx="6" class="f1e s1b"/>
-<rect x="79.44" y="290" width="176.56" height="26" rx="6" class="f1e s1b"/>
-<rect x="79.44" y="339" width="176.56" height="26" rx="6" class="f1e s1b"/>
+<rect x="20.56" y="82.5" width="235.44" height="26" rx="6" class="f1e s1b"/>
+<rect x="20.56" y="146.5" width="235.44" height="26" rx="6" class="f1e s1b"/>
+<rect x="20.56" y="188" width="235.44" height="26" rx="6" class="f1e s1b"/>
+<rect x="20.56" y="222" width="235.44" height="26" rx="6" class="f1e s1b"/>
+<rect x="20.56" y="256" width="235.44" height="26" rx="6" class="f1e s1b"/>
+<rect x="20.56" y="290" width="235.44" height="26" rx="6" class="f1e s1b"/>
+<rect x="20.56" y="339" width="235.44" height="26" rx="6" class="f1e s1b"/>
 <rect x="664" y="60" width="228.08" height="71" rx="6" class="f1g s1b"/>
 <rect x="664" y="139" width="228.08" height="41" rx="6" class="f1g s1b"/>
 <rect x="664" y="239" width="228.08" height="26" rx="6" class="f1g s1b"/>
@@ -42,11 +42,11 @@
 <g font-size="11.5" text-anchor="end" class="f12"><text x="592" y="43">7 controls</text></g>
 <g font-size="11" font-weight="700" class="f15"><text x="326" y="100">1</text><text x="326" y="164">2</text><text x="326" y="205.5">3</text><text x="326" y="239.5">4</text><text x="326" y="273.5">5</text><text x="326" y="307.5">6</text><text x="326" y="356.5">7</text></g>
 <g font-size="12.5" font-weight="700" class="f19"><text x="348" y="100">Start<tspan font-size="12" font-weight="400" class="f15"> ·</tspan><tspan font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="11" font-weight="400" class="f1c"> button#start</tspan></text><text x="348" y="164">Pause<tspan font-size="12" font-weight="400" class="f15"> ·</tspan><tspan font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="11" font-weight="400" class="f1c"> button#pause</tspan></text><text x="348" y="205.5">Up<tspan font-size="12" font-weight="400" class="f15"> ·</tspan><tspan font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="11" font-weight="400" class="f1c"> button#up</tspan></text><text x="348" y="239.5">Down<tspan font-size="12" font-weight="400" class="f15"> ·</tspan><tspan font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="11" font-weight="400" class="f1c"> button#down</tspan></text><text x="348" y="273.5">Left<tspan font-size="12" font-weight="400" class="f15"> ·</tspan><tspan font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="11" font-weight="400" class="f1c"> button#left</tspan></text><text x="348" y="307.5">Right<tspan font-size="12" font-weight="400" class="f15"> ·</tspan><tspan font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="11" font-weight="400" class="f1c"> button#right</tspan></text><text x="348" y="356.5">Timer</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="79.44" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="20.56" y="43">INPUTS</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="664" y="43">OUTPUTS</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
 <g font-size="13.5" font-weight="700" class="f11"><text x="328" y="43">ui-screen-snake/snake</text></g>
-<g font-size="11.5" class="f13"><text x="90.44" y="99.5">click</text><text x="90.44" y="163.5">click, key p</text><text x="90.44" y="205">click, key ArrowUp</text><text x="90.44" y="239">click, key ArrowDown</text><text x="90.44" y="273">click, key ArrowLeft</text><text x="90.44" y="307">click, key ArrowRight</text><text x="90.44" y="356">tick</text><text x="675" y="77">state.status, state.snake,</text><text x="675" y="92">state.direction, state.food,</text><text x="675" y="107">state.score, state.running,</text><text x="675" y="122">state.run_generation</text><text x="675" y="156">state.status, state.running,</text><text x="675" y="171">state.run_generation</text><text x="675" y="256">state.direction</text><text x="675" y="341">state.snake, state.food,</text><text x="675" y="356">state.score, state.status,</text><text x="675" y="371">state.running</text></g>
+<g font-size="11.5" class="f13"><text x="31.56" y="99.5">click (start)</text><text x="31.56" y="163.5">click (pause), key p</text><text x="31.56" y="205">click (up), key ArrowUp</text><text x="31.56" y="239">click (down), key ArrowDown</text><text x="31.56" y="273">click (left), key ArrowLeft</text><text x="31.56" y="307">click (right), key ArrowRight</text><text x="31.56" y="356">tick</text><text x="675" y="77">state.status, state.snake,</text><text x="675" y="92">state.direction, state.food,</text><text x="675" y="107">state.score, state.running,</text><text x="675" y="122">state.run_generation</text><text x="675" y="156">state.status, state.running,</text><text x="675" y="171">state.run_generation</text><text x="675" y="256">state.direction</text><text x="675" y="341">state.snake, state.food,</text><text x="675" y="356">state.score, state.status,</text><text x="675" y="371">state.running</text></g>
 </g>
 </svg>

@@ -26,7 +26,7 @@ PDD is built as a 10-crate Rust workspace (`crates/pdd-*`) paired with a thin No
 | Visual card renderer | `crates/pdd-draw` | Pure-Rust deterministic `<stem>.prompt.svg` card renderer (`pdd draw` and `pdd draw --check`, `--theme auto\|light\|dark`, `--out-dir`). Zero AI calls and zero external binaries. |
 | Offline & AI lint | `crates/pdd-lint` | Offline structural, SVG safety/`viewBox`, scenario compile, and `--diff` lint engine (`pdd.local-lint.v1`); advisory read-only AI review (`pdd lint --ai`) with 6 compiled checklists; headless Chrome/Chromium screen-vs-drawing comparator (`pdd test --screen`); and `pdd vector export`. |
 | Setup & host health | `crates/pdd-setup` | `pdd setup`, `pdd init`, `pdd doctor` (`pdd.doctor.v1`), `pdd request-access`, `pdd uninstall`, `pdd update`, `pdd install herdr`, bundled `/pdd` and `/autopilot` skills embedded via `include_str!`, and per-agent MCP registration. |
-| Verification gate | `crates/pdd-prove` | `pdd prove`: diff-scoped offline lint, diff hygiene, repo tests, merge-base trusted `verify.paths` recipes, auto-discovered formal/property suites, and isolated base-vs-head bug-contrast proofs in temporary Git worktrees. |
+| Verification gate | `crates/pdd-prove` | `pdd prove`: diff-scoped offline lint, diff hygiene, merge-base trusted `verify.checks` (alias `verify.paths`) recipes (merge-base trust by default, with `--trust-worktree` opt-out and `--trust-base` explicit alias), repository tests, 10-minute default wall-clock `--timeout` (`1`–`120` minutes) with clean process-group teardown on timeout or interruption, and isolated base-vs-head bug-contrast proofs in temporary Git worktrees. |
 | Runtime delegation & local targets | `crates/pdd-runtime` | Thin bridge (`bridge.rs`) to `@promptdriven/runtime-client`, managed version resolver and atomic auto-updater (`manager.rs`, `~/.pdd/runtime-client/current`), `DEFAULT_RUNTIME_URL` (`crates/pdd-runtime/src/client/auth.rs`), local code-target runner (`--target code` / `--target both`), blind-build runner, and Client JIT launcher (`jit.rs`). |
 | Cloud accounts & wrappers | `crates/pdd-accounts` | PDD Cloud account leasing, isolated homes, gateway-grant rotation, seat sharing, and wrapper binaries (`pdd-codex`, `pdd-claude`, `pdd-agy`). |
 | Metrics | `crates/pdd-metrics` | Daily/weekly issue pool, PR throughput, merge conversion, in-review backlog, and regression reporting (`pdd metrics`). |
@@ -34,7 +34,7 @@ PDD is built as a 10-crate Rust workspace (`crates/pdd-*`) paired with a thin No
 | npm launcher | `bin/` | Thin Node.js launcher (`launcher.mjs`, `pdd.mjs`, `pdd-codex.mjs`, `pdd-claude.mjs`, `pdd-agy.mjs`) that execs the prebuilt native Rust binary from `@promptdriven/pdd-<platform>`. |
 | Client JIT & runtime runner host | `runtime-jit/` | Node.js (>= 22.16.0) host scripts: `runtime-runner.mjs` (delegates hosted `pdd test`, `pdd run`, `pdd mcp`, `pdd jobs`, and `pdd lint --remote` to managed `@promptdriven/runtime-client`) and `bridge.mjs` + `module-host.mjs` + `cache.mjs` + `operations.mjs` + `sim-ast-vm.py` (Client JIT local execution host). |
 
-Offline Rust CLI commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd init`, `pdd prove`, `pdd accounts`, `pdd setup`, `pdd doctor`, `pdd uninstall`, `pdd install herdr`, `pdd autopilot`, `pdd metrics`) run natively without invoking Node. Hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`), Client JIT (`pdd test --jit`, `pdd jit`), and the npm launcher require **Node.js >= 22.16.0**.
+**Offline commands** (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd init`, `pdd prove`, `pdd doctor`, `pdd autopilot`, `pdd help`, plus local `pdd uninstall`) run natively in the compiled Rust binary with zero network, zero AI, and zero Node calls. Native Rust **Cloud & network commands** (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) also run natively without Node. Hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`), Client JIT (`pdd test --jit`, `pdd jit`), and the npm launcher require **Node.js >= 22.16.0**.
 
 ### Managed `@promptdriven/runtime-client` seam
 
@@ -148,13 +148,15 @@ Configure repository-specific lint rules, CLI version pin, code targets, and rea
 
 - `"cli_version"`: optional minimum/pinned PDD CLI version verified by `pdd doctor`, `pdd lint`, and `pdd prove`.
 - `"lint"`: tune built-in structural rules (`"off" | "warn" | "error"`), set `"scenario"` size limits, or configure merge-base trusted `"commands"` enforced by `pdd lint`.
-- `"verify": { "test": "...", "paths": [...] }` (alias `"checks"`): declare glob-matched real-path verification recipes (CLI, HTTP, browser, or database) reported by `pdd status` and run from merge-base trusted config by `pdd prove`.
+- `"verify": { "test": "...", "test_paths": [...], "checks": [...], "trust_files": [...] }` (`"paths"` is an alias for `"checks"`): declare repository test commands, scoped `test_paths`, glob-matched real-path verification recipes (CLI, HTTP, browser, or database), and protected `trust_files` globs reported by `pdd status` and run by `pdd prove`.
+
+`pdd prove` enforces merge-base trust by default (loading `pdd.json` `verify` config, `verify.trust_files`, and lint overrides from the merge base). Pass `--trust-worktree` to opt out while editing local verification recipes in your working tree; `--trust-base` is an explicit alias for the default merge-base trust mode. Every verification recipe and repository test runs under a 10-minute default wall-clock `--timeout` (accepting `1`–`120` whole minutes) with clean process-group teardown on timeout or interruption.
 
 See [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md) and [the CLI reference](cli.md).
 
 ## Autopilot
 
-The [Autopilot guide](AUTOPILOT.md) covers everyday usage and the [CLI reference](cli.md#autopilot-on-this-machine) lists the `pdd autopilot`, `pdd install herdr`, and `pdd metrics` commands. Autopilot is skills-only (`/autopilot` in Claude Code, Antigravity, and Gemini CLI; `$autopilot` in Codex), defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`). `pdd autopilot [--json]` prints an offline setup and runner summary (`pdd.autopilot-guide.v1`) reporting whether `herdr` is detected on `PATH`.
+The [Autopilot guide](AUTOPILOT.md) covers everyday usage and the [CLI reference](cli.md#autopilot-on-this-machine) lists the `pdd autopilot`, `pdd install herdr`, and `pdd metrics` commands. Autopilot is skills-only (`/autopilot` in Claude Code, Gemini CLI, and Antigravity; `$autopilot` in Codex), defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`). `pdd autopilot [--json]` prints an offline setup and runner summary (`pdd.autopilot-guide.v1`) reporting whether `herdr` is detected on `PATH`.
 
 ### Workflow configuration (`WORKFLOW.md`) and playbooks
 
@@ -335,7 +337,7 @@ For HTTP prompts, run `pdd run <story> --serve 8080` and test with `curl`. Liste
 
 ## Ask your agent in the Prompt Interpreter
 
-Running `pdd run STORY` in an interactive terminal bridges the Prompt Interpreter's **Ask your agent** panel to your local **Claude Code**, **Codex**, **Antigravity**, or **Gemini CLI** account (pass `--agent NAME` to choose explicitly, or `--no-wait` to skip the bridge). Chat uses your local agent allowance and runs strictly read-only; the agent cannot edit files on disk.
+Running `pdd run STORY` in an interactive terminal bridges the Prompt Interpreter's **Ask your agent** panel to your local **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** account (pass `--agent NAME` to choose explicitly, or `--no-wait` to skip the bridge). Chat uses your local agent allowance and runs strictly read-only; the agent cannot edit files on disk.
 
 <a id="many-accounts"></a>
 Configure named agent launchers in `~/.config/pdd/agents.json` (repository `.pdd/agents.json` files are ignored):
@@ -358,7 +360,7 @@ Session setup, `pdd test`, and `pdd lint --remote` share the same `PDD_MAX_JOBS`
 
 Virtual CLI and HTTP sessions report session AI call usage on stderr and in HTTP response headers (`x-pdd-ai-calls`, `x-pdd-try-used`, `x-pdd-try-remaining`, `x-pdd-try-cap`, `x-pdd-usage-source`), leaving program stdout, bodies, and exit/status codes intact. `pdd test --read CALL_ID` inspects an authenticated owner call receipt by UUID without re-executing the operation.
 
-`pdd prove --base REF --test CMD --expect TEXT` leaves your checkout untouched and executes base and head snapshots inside isolated temporary Git worktrees (reusing unchanged local dependency directories such as `node_modules` or `.venv` via temporary symlinks unless `--setup` is passed, and cleaning up temporary worktrees on exit). Reference `verify.paths` scripts by repository-relative path so protected-path checks cover them; if `pdd.json` sets `verify.report`, add that generated report path to `.gitignore` so repeated `pdd prove` runs keep a clean `commit` scope.
+`pdd prove --base REF --test CMD --expect TEXT` leaves your checkout untouched and executes base and head snapshots inside isolated temporary Git worktrees under the same 10-minute default wall-clock `--timeout` (`1`–`120` minutes) and clean process-group teardown on timeout or interruption (reusing unchanged local dependency directories such as `node_modules` or `.venv` via temporary symlinks unless `--setup` is passed, and cleaning up temporary worktrees on exit). Reference `verify.checks` (alias `verify.paths`) scripts by repository-relative path and list protected harness globs in `verify.trust_files` so merge-base trust covers them by default (opt out locally with `--trust-worktree`; `--trust-base` is an explicit alias); if `pdd.json` sets `verify.report`, add that generated report path to `.gitignore` so repeated `pdd prove` runs keep a clean `commit` scope.
 
 ## Whole-product Prompt Interpreter
 

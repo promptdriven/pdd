@@ -1,4 +1,4 @@
-// Prompt: prompts/cli/command-catalog.prompt.md
+// Prompt: prompts/cli/public-boundary.prompt.md
 
 //! Public CLI command catalog, help text, retired command guidance, and help renderer.
 

@@ -17,7 +17,9 @@ You talk to your coding agent. Your agent runs PDD. This page shows the full pat
 
 ## 1. Install
 
-Do this one time on each machine. Paste this line into **Claude Code**, **Codex**, or **Antigravity**:
+**Prerequisite:** Install [Node.js](https://nodejs.org) **>= 22.16.0** before installing via npm or running hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`) and Client JIT (`pdd test --jit`). PDD is tested on macOS and Linux.
+
+Do this one time on each machine. Paste this line into **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity**:
 
 ```text
 Install and set up pdd-cli
@@ -25,7 +27,7 @@ Install and set up pdd-cli
 
 Or run one of these in your terminal:
 
-With npm:
+With npm (requires Node.js >= 22.16.0):
 
 ```sh
 npm install -g @promptdriven/pdd && pdd setup
@@ -37,11 +39,11 @@ With uv (Python):
 uv tool install pdd-cli && pdd setup
 ```
 
-`pdd setup [--yes] [--skip-repo] [--skills-dir PATH]` checks prerequisites (`git`, `Node >= 22.16.0`, `gh`), checks PDD Cloud access, installs the `/pdd` and `/autopilot` skills globally for Claude Code, Codex, Gemini CLI, and Antigravity, pre-stages `@promptdriven/runtime-client`, and offers to register Prompt Interpreter MCP tools. `--yes` confirms only MCP registration. `--skills-dir PATH` selects a custom skill folder.
+`pdd setup [--yes] [--skip-repo] [--skills-dir PATH]` checks prerequisites (`git`, `Node >= 22.16.0`, `gh`), checks PDD Cloud access, installs the `/pdd` and `/autopilot` skills globally for Codex, Claude Code, Gemini CLI, and Antigravity, pre-stages `@promptdriven/runtime-client`, and offers to register Prompt Interpreter MCP tools. `--yes` confirms only MCP registration. `--skills-dir PATH` selects a custom skill folder.
 
 With stdin and stdout on a terminal inside a Git worktree and `CI` unset or empty, setup lists the repository files it would create or update (`AGENTS.md`, `CLAUDE.md`, `.gitattributes`) and asks `Apply repository setup? [Y/n]`. Press Enter to apply or type `n` to skip. Use `--skip-repo` to omit the offer. For scripts and CI, run `pdd init` explicitly.
 
-`pdd` ships as a compiled native Rust binary: offline commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd init`, `pdd prove`, `pdd accounts`, `pdd setup`, `pdd doctor`, `pdd install herdr`, `pdd autopilot`, `pdd metrics`) run natively with zero Node calls. Installing via npm or running hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd mcp`) and Client JIT requires [Node.js](https://nodejs.org) **>= 22.16.0**. PDD is tested on macOS and Linux.
+`pdd` ships as a compiled native Rust binary. **Offline commands** (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) run locally with zero network, zero AI, and zero Node calls. Native Rust **Cloud & network commands** (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) also run natively without Node. Installing via npm or running hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`) and Client JIT requires [Node.js](https://nodejs.org) **>= 22.16.0**.
 
 Check that everything is healthy:
 
@@ -54,12 +56,17 @@ pdd doctor
 
 ## 2. Sign in for live previews (optional)
 
-Local PDD (`pdd draw`, `pdd lint`, `pdd status`, `pdd owner`, `pdd prove`, and authoring with `/pdd`) works offline with no account.
+Offline commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`, and authoring with `/pdd`) work locally with zero network calls and no account.
 
-You need an account only for live runs (`pdd run`) and hosted prompt tests (`pdd test`), which run on the **Prompt Interpreter**:
+You need PDD Cloud access for live runs (`pdd run`), hosted prompt tests (`pdd test`), `pdd lint --remote`, and `pdd mcp` on the **Prompt Interpreter**:
 
 1. Run `gh auth login` (install the [GitHub CLI](https://cli.github.com) first if needed).
-2. Request or verify access with `pdd request-access --status` (or sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account).
+2. Apply for PDD Cloud access with `pdd request-access`, and check your approval status with `pdd request-access --status` (or sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account):
+
+```sh
+pdd request-access          # apply for PDD Cloud access
+pdd request-access --status # check approval status
+```
 
 Approved accounts connect within 1 minute.
 
@@ -69,7 +76,7 @@ Approved accounts connect within 1 minute.
 
 ## 3. Ask your agent
 
-Start a new chat in any repository so your agent loads the skill. Type `/pdd` in **Claude Code**, **Antigravity**, or **Gemini CLI** (`$pdd` in **Codex**), then say what you want in plain words:
+Start a new chat in any repository so your agent loads the skill. Type `/pdd` in **Claude Code**, **Gemini CLI**, or **Antigravity** (`$pdd` in **Codex**), then say what you want in plain words:
 
 ```text
 /pdd Build a Tic-Tac-Toe game with turn tracking, win highlighting, and a New Game button
@@ -162,15 +169,36 @@ To change behavior later, update the prompt first. Your agent updates prompts, c
 
 Your agent runs these for you, and you can also run them directly:
 
+### Offline commands
+
+Zero network, zero AI, native compiled Rust:
+
 | Command | What it does |
 |---|---|
-| `pdd doctor` | Checks Node.js >= 22.16.0, installs, skills, MCP configs, and `gh` sign-in. |
-| `pdd status` | Shows prompts, Stories, tests, ownership, and `verify.paths` offline. |
-| `pdd draw` | Renders `<stem>.prompt.svg` cards offline (`--check` verifies freshness). |
 | `pdd lint` | Runs fast offline structural, SVG, and scenario checks (`--ai` adds advisory AI review). |
+| `pdd draw` | Renders `<stem>.prompt.svg` cards offline (`--check` verifies freshness). |
+| `pdd status` | Shows prompts, Stories, tests, ownership, and `verify.paths` offline. |
+| `pdd owner` | Shows which prompt owns each code file from `// Prompt:` headers or `pdd-bindings.json`. |
+| `pdd doctor` | Checks Node.js >= 22.16.0, installs, skills, MCP configs, and local `gh` sign-in. |
+| `pdd prove` | Runs offline diff lint, merge-base trusted real-path checks, and repo tests on your code. |
+| `pdd init` | Adds the four-line Prompt Space block to `AGENTS.md`/`CLAUDE.md` and `.prompt.svg` rules to `.gitattributes`. |
+| `pdd autopilot` | Prints a quick offline Autopilot setup and runner guide. |
+| `pdd help` | Shows CLI help (`pdd help all` lists every command). |
+
+### Cloud & network commands
+
+| Command | What it does |
+|---|---|
+| `pdd setup` | Checks prerequisites and PDD Cloud access, installs skills, pre-stages `@promptdriven/runtime-client`, and registers MCP tools. |
+| `pdd update` | Updates `pdd` through npm, Volta, uv tool, or pipx and refreshes skills. |
+| `pdd request-access` | Applies for PDD Cloud access (`--status` checks approval status). |
 | `pdd run .` | Opens a live preview of the project on the Prompt Interpreter. |
 | `pdd test` | Checks Stories against prompts on the Prompt Interpreter. |
-| `pdd prove` | Runs offline diff lint, repo tests, and real-path checks on your code. |
+| `pdd lint --remote` | Runs hosted cross-prompt lint diagnostics on the Prompt Interpreter. |
+| `pdd mcp` | Serves the repository's Prompt Interpreter run tools over stdio MCP. |
+| `pdd accounts` | Manages PDD Cloud account pools (`pdd codex`, `pdd claude`, and `pdd agy` launch wrapped sessions). |
+| `pdd install herdr` | Installs optional Herdr Mission-Control for Autopilot. |
+| `pdd metrics` | Measures GitHub issue pool, PR throughput, merge conversion, and regressions. |
 
 See the [CLI reference](cli.md) for every command and flag.
 
@@ -217,7 +245,7 @@ Then uninstall the package (`npm uninstall -g @promptdriven/pdd` or `uv tool uni
 ## Known limits
 
 - PDD is tested on macOS and Linux.
-- Hosted `pdd test`, `pdd run`, and `pdd mcp` require Node.js >= 22.16.0 and an approved Prompt Interpreter account. Offline Rust CLI commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd init`, `pdd prove`, `pdd doctor`, `pdd accounts`) work without an interpreter account or Node.
+- Hosted `pdd test`, `pdd run`, `pdd lint --remote`, and `pdd mcp` require Node.js >= 22.16.0 and an approved PDD Cloud account. Native Rust Cloud & network commands (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) use network, GitHub, or PDD Cloud without requiring Node. Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) work locally with zero network calls and without Node.
 - Without `--agent NAME`, PDD picks the first ready agent automatically.
 - Read the test results and `pdd prove` output before merging a pull request.
 

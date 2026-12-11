@@ -1,112 +1,128 @@
 {
-  "schema_version": "prompt-runtime.program-scenario.v1",
-  "story_path": "user_stories/help-teaches-pdd.md",
-  "criteria": [
-    {"id": "AC1", "text": "`pdd`, `pdd --help`, `pdd -h`, and `pdd help` each list the core workflow (`pdd lint`, `pdd draw`, `pdd test`, `pdd run`, `pdd prove`, `pdd update`), name `pdd help prompting` and `pdd help all` without dumping raw local install paths in root help, print nothing to stderr, and exit with code 0."},
-    {"id": "AC2", "text": "`pdd help prompting` shows how to write a prompt file, `prompts/NAME.prompt.md`, with its `## Dependencies` section, prints nothing to stderr, and exits with code 0."},
-    {"id": "AC3", "text": "`pdd help prompting` shows how to write a Story file, `user_stories/STORY.md`, with its `Acceptance criteria`, and the Story's test file, `tests/STORY.json`, and exits with code 0."},
-    {"id": "AC4", "text": "`pdd help prompting` names the current workflow commands `pdd lint`, `pdd lint --ai`, `pdd test`, `pdd run`, and `pdd prove`, and exits with code 0."},
-    {"id": "AC5", "text": "`pdd help prompting` names the full paths of the installed `skills/pdd/SKILL.md` and `skills/pdd/references/prompting.md`, and exits with code 0."},
-    {"id": "AC6", "text": "`pdd prompting` is an unknown command: it prints nothing to stdout, prints one line to stderr that says \"Unknown command\" and names `prompting`, and exits with code 2."}
-  ],
-  "initial_world": {},
-  "simulation": {},
-  "context": [],
+  "entry_path": "prompts/cli/pdd-cli.prompt.md",
+  "initial_world": { "unused": [] },
+  "simulation": {
+    "package.readVersion": "port.write(/unused)",
+    "skills.findSkills": "port.write(/unused)",
+    "diagnostics.pathDiagnostic": "port.write(/unused)",
+    "setup.setupSkills": "port.write(/unused)",
+    "setup.setupProject": "port.write(/unused)",
+    "setup.setupAgentMcp": "port.write(/unused)",
+    "dispatch.prove": "port.write(/unused)",
+    "dispatch.startRun": "port.write(/unused)",
+    "dispatch.requestUptake": "port.write(/unused)",
+    "agents.checkWorkflowAgents": "port.write(/unused)",
+    "origin.resolve": "port.write(/unused)",
+    "credentials.readToken": "port.write(/unused)",
+    "metadata.get": "port.write(/unused)"
+  },
   "steps": [
     {
-      "step_id": "bare-pdd-names-the-guide",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": []},
-      "checks": [
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help prompting"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help all"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "/skills/pdd/SKILL.md"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "bare-pdd-names-the-guide",
+      "op": "runPdd",
+      "input": { "argv": [] },
+      "checks": {
+        "1": [
+          ["result", "/stdout", "contains", "pdd help prompting"],
+          ["result", "/stdout", "contains", "pdd help all"],
+          ["result", "/stdout", "not_contains", "/skills/pdd/SKILL.md"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "root-help-names-the-guide",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["--help"]},
-      "checks": [
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd lint"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd draw"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd run"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd prove"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd update"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help prompting"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help all"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "/skills/pdd/SKILL.md"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "root-help-names-the-guide",
+      "op": "runPdd",
+      "input": { "argv": ["--help"] },
+      "checks": {
+        "1": [
+          ["result", "/stdout", "contains", "pdd lint"],
+          ["result", "/stdout", "contains", "pdd draw"],
+          ["result", "/stdout", "contains", "pdd test"],
+          ["result", "/stdout", "contains", "pdd run"],
+          ["result", "/stdout", "contains", "pdd prove"],
+          ["result", "/stdout", "contains", "pdd update"],
+          ["result", "/stdout", "contains", "pdd help prompting"],
+          ["result", "/stdout", "contains", "pdd help all"],
+          ["result", "/stdout", "not_contains", "/skills/pdd/SKILL.md"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "short-help-names-the-guide",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["-h"]},
-      "checks": [
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help prompting"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help all"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "/skills/pdd/SKILL.md"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "short-help-names-the-guide",
+      "op": "runPdd",
+      "input": { "argv": ["-h"] },
+      "checks": {
+        "1": [
+          ["result", "/stdout", "contains", "pdd help prompting"],
+          ["result", "/stdout", "contains", "pdd help all"],
+          ["result", "/stdout", "not_contains", "/skills/pdd/SKILL.md"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "help-word-names-the-guide",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["help"]},
-      "checks": [
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help prompting"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help all"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "/skills/pdd/SKILL.md"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "help-word-names-the-guide",
+      "op": "runPdd",
+      "input": { "argv": ["help"] },
+      "checks": {
+        "1": [
+          ["result", "/stdout", "contains", "pdd help prompting"],
+          ["result", "/stdout", "contains", "pdd help all"],
+          ["result", "/stdout", "not_contains", "/skills/pdd/SKILL.md"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "help-prompting-teaches-pdd",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["help", "prompting"]},
-      "checks": [
-        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "prompts/NAME.prompt.md"},
-        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "## Dependencies"},
-        {"criterion_id": "AC2", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC2", "target": "result", "path": "/exit_code", "op": "equals", "value": 0},
-        {"criterion_id": "AC3", "target": "result", "path": "/stdout", "op": "contains", "value": "user_stories/STORY.md"},
-        {"criterion_id": "AC3", "target": "result", "path": "/stdout", "op": "contains", "value": "Acceptance criteria"},
-        {"criterion_id": "AC3", "target": "result", "path": "/stdout", "op": "contains", "value": "tests/STORY.json"},
-        {"criterion_id": "AC3", "target": "result", "path": "/exit_code", "op": "equals", "value": 0},
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd lint"},
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd lint --ai"},
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test"},
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd run"},
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd prove"},
-        {"criterion_id": "AC4", "target": "result", "path": "/exit_code", "op": "equals", "value": 0},
-        {"criterion_id": "AC5", "target": "result", "path": "/stdout", "op": "contains", "value": "/skills/pdd/SKILL.md"},
-        {"criterion_id": "AC5", "target": "result", "path": "/stdout", "op": "contains", "value": "/skills/pdd/references/prompting.md"},
-        {"criterion_id": "AC5", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "help-prompting-teaches-pdd",
+      "op": "runPdd",
+      "input": { "argv": ["help", "prompting"] },
+      "checks": {
+        "2": [
+          ["result", "/stdout", "contains", "prompts/NAME.prompt.md"],
+          ["result", "/stdout", "contains", "## Dependencies"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ],
+        "3": [
+          ["result", "/stdout", "contains", "user_stories/STORY.md"],
+          ["result", "/stdout", "contains", "Acceptance criteria"],
+          ["result", "/stdout", "contains", "tests/STORY.json"],
+          ["result", "/exit_code", "=", 0]
+        ],
+        "4": [
+          ["result", "/stdout", "contains", "pdd lint"],
+          ["result", "/stdout", "contains", "pdd lint --ai"],
+          ["result", "/stdout", "contains", "pdd test"],
+          ["result", "/stdout", "contains", "pdd run"],
+          ["result", "/stdout", "contains", "pdd prove"],
+          ["result", "/exit_code", "=", 0]
+        ],
+        "5": [
+          ["result", "/stdout", "contains", "/skills/pdd/SKILL.md"],
+          ["result", "/stdout", "contains", "/skills/pdd/references/prompting.md"],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "prompting-is-an-unknown-command",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["prompting"]},
-      "checks": [
-        {"criterion_id": "AC6", "target": "result", "path": "/stdout", "op": "equals", "value": ""},
-        {"criterion_id": "AC6", "target": "result", "path": "/stderr", "op": "contains", "value": "Unknown command"},
-        {"criterion_id": "AC6", "target": "result", "path": "/stderr", "op": "contains", "value": "prompting"},
-        {"criterion_id": "AC6", "target": "result", "path": "/exit_code", "op": "equals", "value": 2}
-      ]
+      "id": "prompting-is-an-unknown-command",
+      "op": "runPdd",
+      "input": { "argv": ["prompting"] },
+      "checks": {
+        "6": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "Unknown command"],
+          ["result", "/stderr", "contains", "prompting"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
     }
   ]
 }

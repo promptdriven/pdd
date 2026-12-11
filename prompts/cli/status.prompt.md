@@ -1,6 +1,6 @@
 # Offline repository status, files inventory, and changed-code inspection
 
-Shows a fast, offline view of a repository's prompts, Stories, tests, orphans, repo init block, `pdd.json` verification paths, file inventory, and changed-code drift.
+Shows a fast, offline view of a repository's prompts, Stories, tests, orphans, setup block, configured verification paths, file inventory, and changed-code drift.
 
 Developers run `pdd status` constantly to check what is tracked and whether code changes left prompts behind. If status called the network, ran slow preflights, or accepted conflicting flags, it would feel sluggish and hide real drift.
 

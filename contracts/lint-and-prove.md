@@ -23,7 +23,7 @@ erDiagram
     }
     ProveReceipt {
         string schema_version "pdd.prove.v2"
-        string mode "verify or contrast"
+        string mode "verify or bug-contrast"
         string outcome "Proved Failed Not proved"
         int exit_code "0 Proved 1 Failed 2 Usage 3 Not proved"
     }
@@ -106,14 +106,14 @@ Writer: prompts/cli/prove.prompt.md. Deterministic JSON receipt (`pdd.prove.v2`)
 | Field | Type | Req | Rules |
 |---|---|---|---|
 | schema_version | text | yes | `pdd.prove.v2`. |
-| mode | text | yes | `verify` or `contrast`. |
+| mode | text | yes | `verify` or `bug-contrast`. |
 | outcome | text | yes | `Proved`, `Failed`, or `Not proved`. |
 | exit_code | integer | yes | `0` Proved, `1` Failed, `2` Usage, `3` Not proved. |
 | base_ref | text | yes | Base Git ref compared against current head. |
 | base_sha | text | no | 40-char merge-base commit SHA. |
 | head_sha | text | no | 40-char HEAD commit SHA. |
 | proof_scope | text | yes | `commit`, `working-tree`, or `unknown`; `--require-clean` fails closed (`exit 3`) when dirty. |
-| trust_base | bool | yes | True when merge-base `pdd.json` `verify`, `verify.trust_files`, and lint overrides apply. |
+| trust_base | bool | yes | True by default when merge-base `pdd.json` `verify`, `verify.trust_files`, and lint overrides apply (`false` under `--trust-worktree`). |
 | touched_files | array | yes | Canonical diff-scoped file paths against `base_ref`. |
 | checks | array | yes | Executed [VerifyPath](#verifypath) outcomes, exit codes, durations, and proof tiers. |
 | lint | object | yes | Offline lint `{ ok, errors, warnings }` summarized from [LintFinding](#lintfinding). |

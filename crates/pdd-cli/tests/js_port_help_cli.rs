@@ -80,8 +80,22 @@ fn assert_lines_fit(label: &str, text: &str, max: usize) {
 /// installed, so each run gets a HOME with the installed skill.
 #[test]
 fn help_teaches_pdd_vectors_replay_on_the_binary() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let raw = fs::read_to_string(js_fixture("runtime/help-teaches-pdd.json")).unwrap();
-    let scenario: Value = serde_json::from_str(&raw).unwrap();
+    let story = fs::read_to_string(repo_root.join("user_stories/help-teaches-pdd.md")).unwrap();
+    let raw_doc: Value = serde_json::from_str(&raw).unwrap();
+    let compiled = pdd_core::scenario::compile_scenario(
+        &raw_doc,
+        "test/runtime/help-teaches-pdd.json",
+        Some("user_stories/help-teaches-pdd.md"),
+        Some(&story),
+    );
+    assert!(
+        compiled.refusal().is_none(),
+        "compile_scenario refused: {:?}",
+        compiled.refusal()
+    );
+    let scenario = compiled.doc();
     let steps = scenario["steps"].as_array().unwrap();
     assert!(steps.len() >= 6);
     let mut checked = 0;

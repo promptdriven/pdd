@@ -14,10 +14,10 @@ Still stuck? Find your message in the tables below.
 
 | You see | Do this |
 |---|---|
-| `command not found: pdd` | Install `pdd`: `npm install -g @promptdriven/pdd && pdd setup` (or `uv tool install pdd-cli && pdd setup`), then open a new terminal. |
+| `command not found: pdd` | Install `pdd`: `npm install -g @promptdriven/pdd && pdd setup` (requires Node.js >= 22.16.0) or `uv tool install pdd-cli && pdd setup`, then open a new terminal. |
 | `pdd` says `@promptdriven/pdd-<platform>` is missing | npm skipped the platform package holding the native Rust binary. Run the reinstall command `pdd` prints, for example `npm install -g @promptdriven/pdd@latest --include=optional`. |
 | `pdd --version` prints `pdd, version 0.0.` and a number | The old Python `pdd` (0.0.x) comes first on your `PATH`, shadowing the current Rust `pdd-cli` package. See [Two pdd commands on one machine](#two-pdd-commands-on-one-machine). |
-| Node.js version warning or Client JIT / hosted interpreter error | Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd init`, `pdd prove`, `pdd accounts`, `pdd setup`) run without Node. Hosted `pdd test`, `pdd run`, `pdd mcp` (via `@promptdriven/runtime-client`), Client JIT (`pdd test --jit`), and npm installs require **Node.js >= 22.16.0**. Upgrade Node with Volta, nvm, or fnm. |
+| Node.js version warning or Client JIT / hosted interpreter error | Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) and native Rust Cloud & network commands (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) run without Node. Hosted `pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp` (via `@promptdriven/runtime-client`), Client JIT (`pdd test --jit`), and npm installs require **Node.js >= 22.16.0**. Upgrade Node with Volta, nvm, or fnm. |
 | `npm error code EEXIST` on `bin/pdd` | The unrelated unscoped npm package `pdd` owns `bin/pdd`. Run `npm uninstall -g pdd && npm install -g @promptdriven/pdd`. Do not use `--force`. |
 | `npm error code EACCES` | Your global npm folder is owned by root. Use a Node version manager (Volta, nvm, or fnm). Do not use `sudo`. |
 | `npm outdated -g` shows `pdd` with an unknown version | That is the unrelated unscoped package. Update with `pdd update`. |
@@ -35,24 +35,24 @@ Still stuck? Find your message in the tables below.
 
 | You see | Do this |
 |---|---|
-| Agent does not recognize `/pdd` or `/autopilot` | Run `pdd setup`, then start a brand-new chat so **Claude Code**, **Codex**, **Antigravity**, or **Gemini CLI** loads the updated skills. |
+| Agent does not recognize `/pdd` or `/autopilot` | Run `pdd setup`, then start a brand-new chat so **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** loads the updated skills. |
 | `/pdd` or `/autopilot` does nothing in Codex | In Codex, invoke `$pdd` or `$autopilot`. |
 | Antigravity (`agy`) is missing skills or MCP registration | Confirm `agy` is on `PATH` (or `~/.gemini/config/mcp_config.json` exists) and run `pdd setup`. `pdd setup` installs skills into `~/.gemini/skills/` and `~/.gemini/config/skills/` and registers `mcpServers.pdd` in `~/.gemini/config/mcp_config.json`. |
 | Agent uses an outdated PDD skill | Run `pdd update` (or `pdd setup`) and start a new chat. `pdd doctor` highlights stale or retired skill folders. |
 | `/autopilot` does not use Herdr Mission-Control | Install Herdr with `pdd install herdr` (pass `--dry-run` to preview) and confirm `herdr` is on `PATH` (or `~/.local/bin/herdr`). Run `pdd autopilot` to verify `Herdr Mission-Control` is detected. |
-| `pdd` says an agent is not installed or signed in | Install and sign in to your agent (`claude`, `codex login`, `gemini`, or `agy`), or pass `--agent NAME`. |
-| Cloud seat error with `pdd claude`, `pdd codex`, or `pdd agy` | Run `pdd accounts status` to inspect lease health, cooling windows, or `reauth_required` seats, then re-authenticate or switch seats with `pdd accounts add` / `pdd accounts use`. |
+| `pdd` says an agent is not installed or signed in | Install and sign in to your agent (`codex login`, `claude`, `gemini`, or `agy`), or pass `--agent NAME`. |
+| Cloud seat error with `pdd codex`, `pdd claude`, or `pdd agy` | Run `pdd accounts status` to inspect lease health, cooling windows, or `reauth_required` seats, then re-authenticate or switch seats with `pdd accounts add` / `pdd accounts use`. |
 | `pdd doctor` flags a legacy shell auto-switch block | Run `pdd accounts auto off` to remove `# >>> pdd accounts auto >>>` blocks cleanly from `~/.zshrc`, `~/.bashrc`, and `~/.config/fish/config.fish`. |
 
 ## Live preview and `pdd test`
 
-Live runs (`pdd run`) and `pdd test` run on the **Prompt Interpreter** (via `@promptdriven/runtime-client` and Node.js >= 22.16.0) and require GitHub sign-in plus an approved account. Everything else in PDD works offline with no account.
+Live runs (`pdd run`), `pdd test`, `pdd lint --remote`, and `pdd mcp` run on the **Prompt Interpreter** (via `@promptdriven/runtime-client` and Node.js >= 22.16.0) and require GitHub sign-in plus an approved PDD Cloud account. Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) work locally with zero network calls and no account.
 
 | `pdd` prints | Do this |
 |---|---|
 | A message about GitHub sign-in | Run `gh auth login` and confirm with `gh auth status`. |
-| `Your GitHub account does not have PDD interpreter access yet.` | Run `pdd request-access --status` or sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account `gh` uses. Approved accounts connect within 1 minute. |
-| `Your GitHub login NAME is not on the PDD interpreter invite list yet.` | Request access with `pdd request-access` or ask the PDD team on [Discord](https://discord.gg/Yp4RTh8bG7). |
+| `Your GitHub account does not have PDD interpreter access yet.` | Apply for PDD Cloud access with `pdd request-access`, check approval status with `pdd request-access --status`, or sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account `gh` uses. Approved accounts connect within 1 minute. |
+| `Your GitHub login NAME is not on the PDD interpreter invite list yet.` | Apply for PDD Cloud access with `pdd request-access` (check status with `pdd request-access --status`) or ask the PDD team on [Discord](https://discord.gg/Yp4RTh8bG7). |
 | `PDD Cloud could not confirm your access. Try again in a minute.` | Temporary hiccup — re-run the same command in a minute. |
 | `Please update pdd` | Run `pdd update`. |
 | `No tests found` | Read the lines printed below it — usually a Story is missing `tests/<slug>.json`, or a prompt filename does not end in `.prompt.md`. |

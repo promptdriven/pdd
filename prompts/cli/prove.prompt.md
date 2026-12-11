@@ -1,13 +1,13 @@
-# Unified stateless proof and feature map verification
+# Unified stateless proof
 
-Runs one stateless, repository-agnostic proof engine (`pdd prove`) backed by merge-base `pdd.json` verification recipes, offline lint, formal verification, and anti-tamper guards, plus isolated base-vs-head bug-contrast proofs.
+Verifies a Git branch offline using diff-scoped lint, configured project checks, repository tests, and isolated base-vs-head bug-contrast proofs.
 
-Passing tests on a branch mean little if the branch weakened its own test scripts, skipped unmapped production files, or broke because a tool was missing. Separating `Proved`, `Failed`, and `Not proved` while trusting only the merge-base configuration guarantees every green receipt reflects real verification.
+Passing tests on a branch mean little if the branch weakened its own checks, broke because a tool was missing, or never failed before a fix. Separating `Proved`, `Failed`, and `Not proved` while trusting merge-base configuration by default keeps every green result honest.
 
 **In short**
-- Starts when a person or check runs `pdd prove` for diff-scoped verification or `pdd prove --test CMD --expect TEXT` for bug-contrast proof.
-- Limits: up to `100` `verify.paths`, `25` `verify.external`, and `25` `verify.perf` recipes (`1..10` samples, `0..500%` max regression), `--timeout` in `1..120` minutes, and `5`-minute default idle window.
-- When it says no: invalid flags or non-Git folders exit `2`; lint, shadow-binary, or test failures exit `1` (`Failed`); missing runners, signals, timeouts, unmapped surfaces, or tampered scripts exit `3` (`Not proved`).
+- Starts when a person or check runs `pdd prove` for branch verification, or `pdd prove --test CMD --expect TEXT` for a bug-contrast proof.
+- Limits: up to `100` configured checks, `10`-minute default per-step wall-clock timeout (`--timeout` accepts `1` to `120` whole minutes), and tracked files only unless `--include-untracked` is passed.
+- When it says no: bad flags or a non-Git folder exit `2`; lint, diff, or test failures exit `1` (`Failed`); missing runners, signals, timeouts, missing capabilities, dirty worktrees under `--require-clean`, or untrusted edits exit `3` (`Not proved`).
 
 ![Inputs, outputs and dependencies of cli/prove](prove.prompt.svg)
 
@@ -18,19 +18,12 @@ Passing tests on a branch mean little if the branch weakened its own test script
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `parse_verify_config` | `raw`, `source_path` | `{ configured, source, test, test_paths, report, formal_command, mutation_command, paths, external, perf, errors }` | — | — |
-| `load_verify_config` | `root_or_object`, `git_ref` | `{ configured, source, test, test_paths, report, formal_command, mutation_command, paths, external, perf, errors, load_status }` | — | `git.show`, `fs.read_file`, `parse_verify_config` |
-| `is_production_surface_file` | `file_path` | `boolean` | — | `file-owner.resolve_owners` |
-| `match_verify_paths` | `verify_config`, `touched_files` | `{ matched, changed_surfaces, unmapped_surfaces }` | — | `is_production_surface_file` |
-| `match_external_checks` | `verify_config`, `touched_files` | `VerifyPath[]` | — | — |
-| `match_perf_checks` | `verify_config`, `touched_files` | `VerifyPath[]` | — | — |
-| `extract_perf_metric` | `metric`, `duration_ms`, `stdout` | `{ ok, value, reason }` | — | — |
-| `evaluate_perf_budget` | `base_samples`, `head_samples`, `max_regression_pct`, `max_absolute_ms`, `min_delta_ms`, `metric` | `{ passed, base_median, head_median, delta, pct_change, reason, summary }` | — | — |
-| `detect_host_capabilities` | `required_needs`, `options` | `{ available, checked }` | — | `host.probe_capability` |
-| `match_capabilities` | `needs`, `capability_state` | `{ satisfied, missing }` | — | — |
-| `detect_repo_test_command` | `root`, `options` | `string \| null` | — | `fs.read_file`, `host.probe_capability` |
-| `summarize_test_output` | `stdout`, `stderr`, `setup_error`, `timed_out`, `stuck_reason` | `string` | — | — |
-| `run_prove` | `options` | `{ exit_code, outcome, receipt }` | `invalid_args`, `not_git_repo` | `repo-hygiene-lint.run_offline_lint`, `formal-verify.run_formal_verification`, `git.exec`, `process.spawn`, `stuck_watch.check` |
+| `parse_verify_config` | `{ raw, source_path: text }` | `{ configured, test, test_paths, trust_files, checks: [VerifyPath](../../contracts/lint-and-prove.md#verifypath)[], errors }` | — | — |
+| `load_verify_config` | `{ root: text, git_ref?: text }` | `{ config, load_status }` | — | `git.show`, `fs.read_file`, `parse_verify_config` |
+| `detect_host_capabilities` | `{ required_needs: text[] }` | `{ available, checked }` | — | `host.probe_capability` |
+| `detect_repo_test_command` | `{ root: text, env }` | `text \| null` | — | `fs.read_file`, `host.probe_capability` |
+| `summarize_output` | `{ stdout: text, stderr: text, setup_error: text, timed_out: bool }` | `text` | — | — |
+| `run_prove` | `{ cwd, base?, focused?, trust_worktree?, trust_base?, require_clean?, timeout_minutes?, test?, expect?, json? }` | `{ exit_code: int, outcome: text, receipt?: [ProveReceipt](../../contracts/lint-and-prove.md#provereceipt) }` | `invalid_args`, `not_git_repo` | `repo-hygiene-lint.run_offline_lint`, `git.exec`, `process.spawn` |
 
 ## External ports
 
@@ -39,7 +32,6 @@ Passing tests on a branch mean little if the branch weakened its own test script
 - `git.exec`
 - `host.probe_capability`
 - `process.spawn`
-- `stuck_watch.check`
 
 ## Dependencies
 
@@ -47,120 +39,100 @@ Passing tests on a branch mean little if the branch weakened its own test script
 - [VerifyPath](../../contracts/lint-and-prove.md#verifypath)
 - [LintFinding](../../contracts/lint-and-prove.md#lintfinding)
 - [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md)
-- [Formal verification](formal-verify.prompt.md)
 - [File owner lookup](file-owner.prompt.md)
 
 </details>
 
-## Proving a change with Sam
+## Sam proves a feature branch
 
-Sam edits `src/billing.rs` on her feature branch and runs `pdd prove`. The engine resolves her local merge base against `main` (`a1b2c3d`) offline, reads `pdd.json` strictly from that merge base, and runs offline lint and shadow-binary checks first. It maps `src/billing.rs` to the matched `billing-unit` recipe in `verify.paths`, verifies no referenced script was tampered with, runs the recipe and code-bound formal checks, and then runs the repository's `cargo test` suite. Every phase passes. It prints `Compared with main (a1b2c3d): Proved`, emits a `pdd.prove.v2` receipt when `--json` is passed, and exits `0`.
+Sam edits `src/billing.rs` on her feature branch and runs `pdd prove`. The verifier finds her local merge base against `main` (`a1b2c3d`) offline and reads `pdd.json` from that merge base. It runs diff-scoped offline lint and diff hygiene checks first. Next it matches `src/billing.rs` to the `billing-unit` check in merge-base `pdd.json`, runs that check, and runs `cargo test`. Every step finishes within the `10`-minute wall-clock limit. It prints `Compared with main (a1b2c3d):` followed by `Proved.` and exits `0`.
 
-## Three distinct outcomes and exit codes
+## Three honest outcomes
 
-**Missing recipes, absent host capabilities, missing runners, environment setup crashes, signals, and stuck or timed-out commands always produce `Not proved` (`exit 3`) with explicit fix guidance, never `Proved` or `Failed`.**
+**Missing tools, signal stops, timeouts, missing capabilities, and untrusted config changes always return `Not proved` (`exit 3`) with clear fix steps, never `Proved` or `Failed`.**
 
-| Condition | Outcome | Exit |
+| Case | Outcome | Exit |
 |---|---|---|
-| Invalid CLI arguments (`--timeout` out of `1..120`, missing `--test` or `--expect`, or outside a Git repository) | `Failed` | `2` |
-| Lint error, diff error, shadow binary, or failing test, verify, or formal assertion | `Failed` | `1` |
-| Missing runner (`126`/`127`, `ENOENT`, missing-runner stderr), signal interruption (`SIGINT`/`130`, `SIGTERM`/`143`, any non-timeout signal or exit `129..192`), stuck or timed-out command, missing capability, unmapped surface, unrun modified test file under `--focused`, dirty or unknown worktree under `--require-clean`, or untrusted config or script edit | `Not proved` | `3` |
-| All checks, matched verify paths, formal verification, and tests green | `Proved` | `0` |
+| Bad flags (`--timeout` outside `1..120`, invalid `--expect-match`, incomplete `--test` and `--expect`, `--overlay` with `--exact-base` or `--no-overlay`, or outside a Git repository) | `Failed` | `2` |
+| Lint error, diff hygiene error (conflict markers, focus markers, or shadow binaries), invalid verify config, or a failing check or test | `Failed` | `1` |
+| Unresolved local base ref, dirty or unknown worktree under `--require-clean`, missing runner (`126`, `127`, or missing-runner output), signal stop (`SIGINT`/`130`, `SIGTERM`/`143`, or exit `129..192`), wall-clock timeout, missing host capability, unverified changed or deleted test files, uncovered code files under `--focused`, unreadable config, or untrusted merge-base edits | `Not proved` | `3` |
+| Lint, diff hygiene, matched checks, and tests all pass | `Proved` | `0` |
 
 For example: if `pytest` is missing (`exit 127`) during `pdd prove`, the outcome is `Not proved` with `[test-runner-unavailable]` and exit `3`, not `Failed` (`exit 1`).
 
-## Reading and matching the verification map
+## Reading project config and picking runners
 
 ### `parse_verify_config`
 
-**Parses and validates a `pdd.json` `verify` object into structured test, path, external, formal, mutation, and performance recipes, collecting any schema errors without throwing.**
+Reads the `verify` section of `pdd.json` into structured test, path-scope, trust-file, and check entries, collecting schema errors instead of throwing.
 
-`verify` accepts optional `test`, `test_paths`, `report`, `formal_command`, `mutation_command`, `paths[]` (up to `100` unique IDs; optional `tier` in `simulated`, `real-host`, or `adversarial`), `external[]` (up to `25` unique IDs; optional `kind` in `cli`, `web`, `playwright`, or `command`; optional `timeout_ms` `100..1800000`; omitted `when` matches every PR), and `perf[]` (up to `25` unique IDs; `metric` defaults to `duration_ms` or `json:<field>`; `max_regression_pct` defaults to `20` in `0..500`; optional `max_absolute_ms > 0`; `min_delta_ms >= 0` defaulting to `50` for `duration_ms` and `0` for `json:*`; `samples` `1..10` defaulting to `1`; optional `timeout_ms` `100..1800000`). For example: declaring `101` items in `verify.paths` records a validation error in `errors`.
+**Every invalid check entry is recorded in `errors` so broken configuration never silently falls back to auto-detected tests.**
+
+The `verify` object accepts `test` (a nonblank command), `test_paths` (globs deciding when `verify.test` must run), `trust_files` (globs guarding sensitive files under merge-base trust), and `checks` (alias `paths`, up to `100` unique IDs with non-empty `when` globs, nonblank `run`, and optional `needs`, `scope`, and `tier` in `simulated`, `real-host`, or `adversarial`).
+
+For example: declaring `101` items under `verify.checks` records a validation error in `errors` and blocks execution.
 
 ### `load_verify_config`
 
-**Loads `pdd.json` safely from disk (rejecting symlinks) or from `git show <git_ref>:pdd.json`, returning `load_status` as `ok`, `absent`, `invalid`, or `unreadable`.**
+Loads `pdd.json` from either a Git ref via `git show <ref>:pdd.json` or from disk, rejecting symlinks and unreadable bytes.
 
-For example: when `pdd.json` does not exist at `base_sha`, `load_verify_config` returns `configured: false` and `load_status: "absent"`.
+**An invalid or unreadable `pdd.json` fails closed instead of falling back to an auto-detected test command.**
 
-### `is_production_surface_file`
+It reports `load_status` as `ok`, `absent`, `invalid`, or `unreadable`.
 
-**Decides whether a touched repository path is a production surface that must be covered by a verification recipe.**
-
-It excludes docs (`docs/**`), prompts (`prompts/**`, `*.prompt.md`), Stories (`user_stories/**`, `pdd/stories/**`), contracts (`contracts/**`), verification harnesses (`verify/**` and repo-relative harness scripts under `verify/`, `tests/`, `__tests__/`, `e2e/`, `harness/`, `scripts/(verify|check|smoke|prove|e2e|integration|test)*`, or root `verify[-_.]*` referenced by `verify.paths[].run`, never stripping `src/`, `bin/`, `lib/`, `app/`, `cmd/`, `pkg/`, `internal/`, `crates/`, or files matched by `verify.paths[].when`), Markdown (`*.md`, `*.mdx`), root docs (`README`, `CHANGELOG`, `LICENSE`, `AGENTS`, `CLAUDE`), PDD configs (`pdd.json`, `pdd-workspace.json`, `pdd-bindings.json`), test-owned paths, cache and OS artifacts (`node_modules/`, `.venv/`, `venv/`, `.DS_Store`, `.gitignore`), `CODEOWNERS` (root and `docs/CODEOWNERS`), and root `.github/**` automation (case-insensitive). Runtime manifests and non-root `.github/` paths stay production surfaces. Explicit `verify.paths` globs still match and run recipes for excluded files, and merge-base tamper guards still protect referenced harness scripts.
-
-For example: `docs/guide.md` returns `false`, while `crates/billing/src/lib.rs` and `Cargo.toml` return `true`.
-
-### `match_verify_paths`
-
-**Matches touched files against `verify.paths` globs and separates covered production surfaces from `unmapped_surfaces`.**
-
-For example: if `src/billing.rs` is touched and no `verify.paths[].when` glob matches it, `unmapped_surfaces` contains `src/billing.rs`.
-
-### `match_external_checks`
-
-**Returns every `verify.external` recipe whose `when` globs match at least one touched file, or that omits `when` to match every change.**
-
-### `match_perf_checks`
-
-**Returns every `verify.perf` recipe whose `when` globs match at least one touched file.**
-
-## Performance budgets, host capabilities, and test detection
-
-### `extract_perf_metric`
-
-**Extracts one finite numeric measurement from either `duration_ms` or a `json:<field>` line in `stdout`, failing closed when missing or non-finite.**
-
-For example: with `metric: "json:p95_ms"` and `stdout` containing `{"p95_ms": 42.5}`, it returns `{ ok: true, value: 42.5 }`.
-
-### `evaluate_perf_budget`
-
-**Compares base and head sample medians deterministically against `max_regression_pct`, optional `max_absolute_ms`, and `min_delta_ms`, failing closed on sparse or non-finite samples or invalid budget settings.**
-
-For example: with base median `100` ms, head median `135` ms, `max_regression_pct: 20`, and `min_delta_ms: 50`, the delta (`35` ms) is under `50` ms so the budget passes; at `160` ms (`+60` ms, `+60%`) it fails.
+For example: when `pdd.json` does not exist at `base_sha`, `load_verify_config` returns `absent` and lets `pdd prove` fall back to auto-detected tests.
 
 ### `detect_host_capabilities`
 
-**Lazily probes only the host capabilities named in `required_needs` (such as `tty`, `browser`, `docker`, `mobile-device`, `account:<name>`, or custom strings) and returns what is available.**
+Probes only the host capabilities named in matched checks' `needs` lists (such as `cargo`, `node`, `npm`, `python3`, `docker`, or `browser`) and reports which ones are ready.
 
-### `match_capabilities`
+**Any matched check missing a required capability is skipped as `not-proved` and marks the overall run `Not proved` (`exit 3`).**
 
-**Checks a recipe's `needs` list against probed host capabilities and reports whether all needs are `satisfied` or lists each `missing` capability.**
+For example: if a matched check lists `needs: ["docker"]` on a machine without Docker, that check does not run and the receipt reports `Not proved`.
 
 ### `detect_repo_test_command`
 
-**Chooses the repository's default test command when merge-base `verify.test` is absent, preferring repo-local environments before global binaries.**
+Picks the repository's default test command when `verify.test` is absent, preferring local project environments over global binaries.
 
-It checks ecosystems in order:
+**Repo-local virtualenvs and lockfile-matched package managers always take priority over bare global commands.**
 
-- Node (`package.json`): lockfile-aware `pnpm test`, `yarn test`, `bun run test`, or `npm test` when `scripts.test` is defined, else `npx vitest run` or `bun test`.
-- Python (`pyproject.toml`, `pytest.ini`, `setup.cfg`, `conftest.py`): untracked non-symlink `.venv/bin/pytest`, `venv/bin/pytest`, `uv run pytest`, `poetry run pytest`, `python3 -m pytest`, else `pytest`; prepends `PYTHONPATH=src ` when `src/` exists.
-- Polyglot fallbacks: `go test ./...`, `cargo test`, `python3 -m unittest discover`, `bundle exec rspec`, `ruby run-test.rb`, `rake test`, `swift test`, `./gradlew test`, `mvn test`, and `ctest`.
+It checks ecosystems in this order:
 
-For example: a Python repository with `.venv/bin/pytest` and `src/` returns `PYTHONPATH=src .venv/bin/pytest`.
+- Node (`package.json`): lockfile-matched `pnpm test`, `yarn test`, `bun run test`, or `npm test` when `scripts.test` is real, else `npx vitest run`, `npx jest`, or `bun test`.
+- Go (`go.mod`): `go test ./...`.
+- Rust (`Cargo.toml`): `cargo test`.
+- Python (`pyproject.toml`, `pytest.ini`, `setup.cfg`, `conftest.py`): untracked non-symlink `.venv/bin/pytest` or `venv/bin/pytest`, then `uv run pytest`, `poetry run pytest`, `python3 -m pytest`, or `pytest`, prepending `PYTHONPATH=src ` on Unix when `src/` exists. Falls back to `python3 -m unittest discover -s <tests|test>` when `setup.py` or `requirements.txt` exists.
+- Other ecosystems: `bundle exec rspec`, `ruby run-test.rb`, `rake test`, `swift test`, `./gradlew test`, `mvn test`, and `ctest`.
 
-### `summarize_test_output`
+For example: a Python project with `.venv/bin/pytest` and a `src/` folder returns `PYTHONPATH=src .venv/bin/pytest`.
 
-**Extracts the most useful failure or summary line from `stdout` and `stderr` while ignoring warning noise, leaving process exit status as the sole pass-or-fail truth.**
+### `summarize_output`
 
-It skips warning lines (`PytestWarning:`, `DeprecationWarning:`, `UserWarning:`, `WARN`, `WARNING:`) and surfaces setup errors, timeouts, or stuck reasons ahead of ordinary output.
+Picks the clearest test summary or failure line from command output while skipping warning lines and blank separators, and redacts any secret values.
 
-## Running full verification and bug-contrast proofs
+**Process exit status stays the sole truth for pass or fail, while warning noise never hides the real test summary.**
+
+It skips warning lines (`Warning:`, `WARN`, `WARNING`, `DeprecationWarning:`, `UserWarning:`, `RuntimeWarning:`, `FutureWarning:`, `Pytest*Warning:`) and prefers a canonical test-runner summary line over trailing warnings.
+
+For example: when a passing suite prints `=== 12 passed in 0.42s ===` followed by `PytestWarning: (rm_rf) error removing /tmp/x`, it reports `=== 12 passed in 0.42s ===`.
+
+## Running branch verification and bug contrast
 
 ### `run_prove`
 
-**Executes the complete diff-scoped proof pipeline or isolated base-vs-head bug-contrast mode, returning `{ exit_code, outcome, receipt }` in schema `pdd.prove.v2`.**
+Runs either the diff-scoped verification pipeline or isolated base-vs-head bug-contrast mode and returns `{ exit_code, outcome, receipt }` in schema `pdd.prove.v2`.
 
-- Merge-base trust and tamper guards: zero-flag `run_prove` reads `verify` config strictly from `git show <base_sha>:pdd.json`, enforces merge-base lint severities and scenario budgets, and compares referenced `package.json` scripts and repo-relative harness scripts against `base_sha`. Shadow binaries under `node_modules/.bin/`, `.venv/bin/`, or `venv/bin/` fail immediately as `Failed` (`[diff-shadow-bin]`) before any command runs. Tampered `package.json` scripts or pytest configs block all repository test, verify, and formal commands as `Not proved`; an edited referenced repo script withholds only commands naming it (`untrusted_scripts` or a `withheld` phase) while untouched commands still run.
-- Multi-part integration: when `product/plan.md` defines at least `2` distinct product parts, require a cross-part integration recipe in merge-base `verify.paths` (`[multi-part-integration-missing]`), report `[multi-part-integration-withheld]` when withheld by tamper checks, and fail closed with `[multi-part-plan-unparseable]`, `[product-boundary-unwired]`, or `[product-boundaries-unparseable]` when boundaries are broken.
-- Phases, output, and CLI pin: resolve the local merge base offline (hinting `pdd prove --base <branch>` when absent). Run offline lint, diff spotlight, tamper and shadow-binary guards, matched `verify.paths[]`, code-bound formal verification (even when `changed_surfaces` is empty; model-only proofs yield `Not proved`), then `verify.test`. Record `completed_phases`, all 3 proof-tier labels (`simulated`, `real-host`, `adversarial`), and `cli_version_check` (`unconstrained`, `ok`, `drift`, `invalid` against `pdd.json` `cli_version` and `min_cli_version`) in `pdd.prove.v2` JSON. Default human text leads with `Compared with <base> (<7-char sha>): ...` and hides `Formal: not-applicable` and `Proof tiers:` unless `--verbose` is set.
-- Timeouts and stuck watching: `--timeout` enforces `1..120` minutes. Without `--timeout`, commands producing fresh output keep running; silence across the idle window (default `5` minutes) with under `5%` CPU usage (or up to `6` idle windows when silently CPU-busy) or repeated normalized output triggers `stuck_watch.check` (disabled by `PDD_PROVE_LLM_WATCH=0` or offline), cleanly killing the POSIX process group and reporting `Not proved` with the aborted phase and frozen log tail. Missing runners produce `[test-runner-unavailable]` or `[verify-path-runner-unavailable]`; external signals produce `[test-interrupted]` or `[verify-path-interrupted]` naming the signal and are never cleared by `--expect`.
-- Scoped skipping, base-failure isolation, and worktree state: skip repo-wide `verify.test` when `--focused` is set (still reporting `Not proved` `[focused-unrun-tests]` for modified runnable test files not covered by executed recipes or formal checks) or when merge-base `verify.test_paths` matches zero touched files and `unmapped_surfaces` is empty. When candidate `verify.test` fails cleanly with structured test IDs (Python `unittest`/`pytest`, Rust `cargo test`, Node/TAP, Jest/Vitest, Go) and no compile, syntax, or collection crash, run `verify.test` once in a disposable `base_sha` worktree and isolate failures as `preexisting_base_failures` only if every candidate failing ID also fails in base. Inspect `git status --porcelain` (`proof_scope`: `commit`, `working-tree`, or `unknown`), failing closed as `Not proved` (`[dirty-worktree]`) under `--require-clean` or warning to `stderr` when exiting `0` on a dirty tree.
-- Bug-contrast mode (`--test CMD --expect TEXT`): mirror modified, deleted, and untracked files (plus colocated or `--overlay` test files) into disposable detached base and head worktrees with symlink-escape rejection (`O_NOFOLLOW`) and safe linking of unchanged local dependency folders when `--setup` is omitted; scrub credential and session env families (`GH_*`, `GITHUB_*`, `CLAUDE*`, `ANTHROPIC_*`, `OPENAI_*`, `CODEX_*`, `HERDR_*`, `PDD_*`, `AWS_*`, `*_TOKEN`, `*_SECRET`, `*_API_KEY`, `*_PASSWORD`); classify setup, import, syntax, compile, and signal errors as `Not proved` (clearing `SyntaxError`, `ImportError`, or `FileNotFoundError` only when no hard failure occurred and `--expect` names that error class with detail matching that exact normalized line); report `Proved` only when base fails cleanly with `--expect` and head passes; always clean up both worktrees.
+**By default `pdd prove` enforces merge-base trust (`--trust-base` is an explicit alias), and `--trust-worktree` opts into local working-tree config for developer iteration.**
+
+- Merge-base trust: by default (and with `--trust-base`), `pdd prove` reads `verify` config and lint overrides strictly from `git show <base_sha>:pdd.json`, rejects custom `--focused CMD` (`[trust-base-focused-command]`), flags branch edits to `pdd.json` `verify` (`[trust-base-verify-config]`) or lint overrides (`[trust-base-lint-config]`), and withholds commands when touched files match `verify.trust_files` (`[trust-base-files]`). Passing `--trust-worktree` runs against working-tree `pdd.json` and allows custom `--focused CMD`.
+- Worktree scope: compares tracked files against the local merge base (opting untracked files in with `--include-untracked`). Records `proofScope` as `commit`, `working-tree`, or `unknown`. Passing `--require-clean` stops before running any command with `[dirty-worktree]` and exit `3` when uncommitted changes exist; otherwise a green run on a dirty tree warns on `stderr`.
+- Pipeline and focused runs: runs diff-scoped offline lint, diff hygiene (blocking shadow binaries with `[diff-shadow-bin]` before commands run), matched `verify.checks` (alias `verify.paths`), and then `verify.test` (or auto-detected tests). Passing `--focused` skips repo-wide `verify.test`, and `--focused CMD` runs `CMD` directly. Whenever repo-wide tests are skipped, any changed or deleted test file lacking a passing covering check reports `[unverified-changed-tests]`, and uncovered code files under `--focused` report `[focused-no-checks-matched]` or `[focused-uncovered-files]`. `verify.test_paths` skips `verify.test` only when no touched file matches `test_paths` and every changed test file is already covered by a passing check. Default human output leads with `Compared with <base> (<7-char sha>):` and hides `Proof tiers:` unless `--verbose` is passed; `--json` prints the `pdd.prove.v2` receipt.
+- Timeouts, signals, and teardown: every shell command runs in an isolated process group with scrubbed credentials and a `10`-minute default wall-clock timeout (`--timeout` accepts `1` to `120` whole minutes). On timeout, it sends `SIGTERM` to the process group, waits `2` seconds for pipes to close, then sends `SIGKILL` (or terminates the Windows Job Object) so silent grandchildren cannot survive, and returns `Not proved` (`exit 3`) with the recent output tail. External signals (`SIGINT`/`130`, `SIGTERM`/`143`, or exit `129..192`) report `[test-interrupted]` or `[check-interrupted]`, and missing runners (`126`, `127`, or missing-runner output) report `[test-runner-unavailable]` or `[check-runner-unavailable]`.
+- Bug-contrast mode (`--test CMD --expect TEXT`): checks out disposable detached base and head worktrees, mirrors tracked changes plus changed tests and optional `--overlay GLOB` files (unless `--exact-base` or `--no-overlay` is passed), safely symlinks unchanged local dependency folders (`node_modules`, `.venv`, `venv`) when `--setup` and `--exact-base` are omitted, runs `--test` on both worktrees, and always cleans up both worktrees. Matches base failure against `--expect` using `--expect-match` (`substring` default, `regex`, or `exit-nonzero`), returning `Proved` (`exit 0`) only when base fails with the expected match and head passes.
 
 For example: running `pdd prove --timeout 180` says no with `invalid_args` and exit `2` before inspecting any files.
 
 It says no when:
 
-- `--timeout` is outside `1..120`, or `--test` and `--expect` are not paired properly → `invalid_args` (exit `2`)
-- the working directory is not inside a Git repository → `not_git_repo` (exit `2`, concise Git-required message on `stderr`)
+- `--timeout` is outside `1..120`, `--expect-match` is invalid, `--test` and `--expect` are incomplete, or `--overlay` is paired with `--exact-base` or `--no-overlay` → `invalid_args`
+- the working directory is not inside a Git repository → `not_git_repo`
