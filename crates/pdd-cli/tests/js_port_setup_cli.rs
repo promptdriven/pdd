@@ -61,6 +61,7 @@ fn sandbox() -> Sandbox {
     .find(|p| Path::new(p).is_file())
     .expect("git");
     symlink(git, tools.join("git")).unwrap();
+    make_exec(&tools.join("node"), "#!/bin/sh\necho v22.16.0\n");
     Sandbox {
         _tmp: tmp,
         root,
@@ -78,6 +79,7 @@ impl Sandbox {
             ("PATH", s(&self.tools)),
             ("PDD_NO_UPDATE_CHECK", "1".to_string()),
             ("PDD_PATH_DIAG_DONE", "1".to_string()),
+            ("PDD_RUNTIME_CLIENT_NO_INSTALL", "1".to_string()),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
@@ -917,8 +919,11 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
         "Step 5/6 — AI agents & accounts",
         "Step 6/6 — Ready! Two ways to work with PDD:",
         "pdd init",
+        "pdd draw",
         "pdd lint",
         "pdd test",
+        "pdd run <PROMPT.md|STORY|.>",
+        "pdd accounts add --provider <claude|codex|agy>",
         "pdd claude",
         "pdd codex",
         "pdd agy",

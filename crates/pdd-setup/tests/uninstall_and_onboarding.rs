@@ -1,10 +1,18 @@
 use pdd_setup::doctor::{collect_doctor_report, format_doctor_report, DoctorOptions};
 use pdd_setup::uninstall::{plan_uninstall, run_uninstall, UninstallOptions};
-use pdd_setup::{run_setup, RunSetupOptions};
+use pdd_setup::{run_setup, run_setup_with_hooks, RunSetupOptions, SetupHooks};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Cursor;
 use tempfile::tempdir;
+
+#[cfg(unix)]
+fn write_exec(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
 
 #[cfg(unix)]
 #[test]
@@ -65,9 +73,13 @@ fn uninstall_dry_run_real_run_idempotent_and_preserves_user_data_and_symlink_tar
     fs::write(state_dir.join("lease.json"), "{}\n").unwrap();
     symlink(&codex_auth, state_dir.join("codex-home/auth.json")).unwrap();
 
+    let bin = tmp.path().join("bin");
+    write_exec(&bin.join("git"), "#!/bin/sh\nexit 0\n");
+    write_exec(&bin.join("node"), "#!/bin/sh\necho v22.16.0\n");
+
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
-    env.insert("PATH".to_string(), String::new());
+    env.insert("PATH".to_string(), bin.to_string_lossy().into_owned());
     env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
 
     // Install skills via pdd setup first.
@@ -228,5 +240,225 @@ fn uninstall_dry_run_real_run_idempotent_and_preserves_user_data_and_symlink_tar
     assert!(
         second_text.contains("Nothing left to remove"),
         "{second_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_protects_foreign_overrides_preserves_adjacent_exports_restores_before_state_and_handles_gemini_and_windows_mcp(
+) {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let foreign_state = tmp.path().join("foreign-state");
+    let foreign_rc = tmp.path().join("foreign-rc");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&foreign_state).unwrap();
+    fs::create_dir_all(&foreign_rc).unwrap();
+    fs::write(foreign_state.join("important-user-doc.txt"), "precious\n").unwrap();
+    fs::write(foreign_rc.join("notes.md"), "keep me\n").unwrap();
+
+    // Adjacent shell exports with NO blank line around the PDD block MUST NOT concatenate!
+    let zshrc = home.join(".zshrc");
+    fs::write(
+        &zshrc,
+        "export A=1\n# >>> pdd accounts auto >>>\ncodex() { pdd-codex \"$@\"; }\n# <<< pdd accounts auto <<<\nexport B=2\n",
+    )
+    .unwrap();
+
+    // Both Antigravity roots (~/.gemini/skills and ~/.gemini/config/skills) + Windows pdd.exe MCP entry.
+    for rel in [".gemini/skills/pdd", ".gemini/config/skills/autopilot"] {
+        let dir = home.join(rel);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: pdd\nmetadata:\n  pdd-skills: 0.1.68\n---\n",
+        )
+        .unwrap();
+    }
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    fs::write(
+        home.join(".gemini/config/mcp_config.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "other": { "command": "other", "args": [] },
+                "pdd": { "command": "C:\\Users\\dev\\pdd.exe", "args": ["mcp"] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Foreign PDD_STATE_DIR and PDD_RUNTIME_CLIENT_HOME MUST NOT be deleted!
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_STATE_DIR".to_string(),
+        foreign_state.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PDD_RUNTIME_CLIENT_HOME".to_string(),
+        foreign_rc.to_string_lossy().into_owned(),
+    );
+
+    let plan = plan_uninstall(&env);
+    assert!(
+        plan.state_dir.is_none(),
+        "foreign PDD_STATE_DIR must not be scheduled for deletion"
+    );
+    assert!(
+        plan.runtime_client_dir.is_none(),
+        "foreign PDD_RUNTIME_CLIENT_HOME must not be scheduled for deletion"
+    );
+    assert_eq!(plan.skills.len(), 2, "must cover both Antigravity roots");
+    assert_eq!(plan.mcp.len(), 1, "must detect Windows pdd.exe MCP entry");
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_uninstall(
+        &UninstallOptions {
+            env: &env,
+            yes: true,
+            dry_run: false,
+            interactive: false,
+        },
+        None,
+        Cursor::new(Vec::<u8>::new()),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert!(foreign_state.join("important-user-doc.txt").is_file());
+    assert!(foreign_rc.join("notes.md").is_file());
+    assert!(!home.join(".gemini/skills/pdd").exists());
+    assert!(!home.join(".gemini/config/skills/autopilot").exists());
+    assert_eq!(
+        fs::read_to_string(&zshrc).unwrap(),
+        "export A=1\nexport B=2\n",
+        "adjacent exports must preserve their newline separator"
+    );
+    let mcp_after: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".gemini/config/mcp_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(mcp_after["mcpServers"].get("pdd").is_none());
+    assert!(mcp_after["mcpServers"]["other"].is_object());
+
+    // 2. Restore callback runs BEFORE state_dir deletion and propagates errors.
+    let real_state = home.join(".local/state/pdd");
+    fs::create_dir_all(&real_state).unwrap();
+    fs::write(
+        real_state.join("skills-sync.json"),
+        "{\"version\":\"0.1.68\"}\n",
+    )
+    .unwrap();
+    let mut env2 = BTreeMap::new();
+    env2.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    let mut saw_state_during_restore = false;
+    let state_probe = real_state.clone();
+    let mut failing_restore = || -> Result<(), String> {
+        saw_state_during_restore = state_probe.join("skills-sync.json").is_file();
+        Err("simulated restore error".to_string())
+    };
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    let code2 = run_uninstall(
+        &UninstallOptions {
+            env: &env2,
+            yes: true,
+            dry_run: false,
+            interactive: false,
+        },
+        Some(&mut failing_restore),
+        Cursor::new(Vec::<u8>::new()),
+        &mut out2,
+        &mut err2,
+    );
+    assert!(
+        saw_state_during_restore,
+        "Claude gateway restore must run BEFORE state_dir deletion"
+    );
+    assert_eq!(code2, 1, "restore failure must propagate to non-zero exit");
+    assert!(
+        String::from_utf8_lossy(&err2).contains("simulated restore error"),
+        "{}",
+        String::from_utf8_lossy(&err2)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_does_not_report_ready_or_exit_0_when_prereqs_or_prestaging_fail() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("work");
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+
+    // Missing git & Node: setup must NOT say Ready! and must exit 1.
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert("PATH".to_string(), bin.to_string_lossy().into_owned());
+    env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_setup(
+        &RunSetupOptions {
+            package_root: None,
+            current_bin: Some(tmp.path().join("pdd").as_path()),
+            cwd: &cwd,
+            env: &env,
+            yes: true,
+            update: false,
+            interactive: false,
+            skills_dir: None,
+            skip_host_warnings: true,
+        },
+        Cursor::new(Vec::<u8>::new()),
+        &mut out,
+        &mut err,
+    );
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(code, 1, "missing prereqs must exit 1:\n{text}");
+    assert!(!text.contains("Step 6/6 — Ready!"), "{text}");
+    assert!(text.contains("Step 6/6 — Setup incomplete"), "{text}");
+    assert!(text.contains("pdd draw"), "{text}");
+    assert!(text.contains("pdd run <PROMPT.md|STORY|.>"), "{text}");
+    assert!(text.contains("pdd accounts add --provider"), "{text}");
+
+    // Prereqs present, but runtime-client pre-staging fails -> exit 1, not Ready!
+    write_exec(&bin.join("git"), "#!/bin/sh\nexit 0\n");
+    write_exec(&bin.join("node"), "#!/bin/sh\necho v22.16.0\n");
+    let mut fail_stage = |_node_ok: bool, _out: &mut Vec<u8>| -> bool { false };
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    let code2 = run_setup_with_hooks(
+        &RunSetupOptions {
+            package_root: None,
+            current_bin: Some(tmp.path().join("pdd").as_path()),
+            cwd: &cwd,
+            env: &env,
+            yes: true,
+            update: false,
+            interactive: false,
+            skills_dir: None,
+            skip_host_warnings: true,
+        },
+        SetupHooks {
+            stage_runtime_client: Some(&mut fail_stage),
+            ..Default::default()
+        },
+        Cursor::new(Vec::<u8>::new()),
+        &mut out2,
+        &mut err2,
+    );
+    let text2 = String::from_utf8_lossy(&out2);
+    assert_eq!(code2, 1, "failed pre-staging must exit 1:\n{text2}");
+    assert!(!text2.contains("Step 6/6 — Ready!"), "{text2}");
+    assert!(
+        text2.contains("@promptdriven/runtime-client pre-staging"),
+        "{text2}"
     );
 }

@@ -66,68 +66,197 @@ fn resolve_home(env: &BTreeMap<String, String>) -> PathBuf {
         .unwrap_or_default()
 }
 
-fn managed_runtime_client_dir(env: &BTreeMap<String, String>, home: &Path) -> Option<PathBuf> {
+fn managed_runtime_client_dir(
+    env: &BTreeMap<String, String>,
+    home: &Path,
+) -> Option<(PathBuf, bool)> {
     if let Some(override_dir) = env
         .get(RUNTIME_CLIENT_HOME_ENV)
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        return Some(PathBuf::from(override_dir));
+        return Some((PathBuf::from(override_dir), true));
     }
-    (!home.as_os_str().is_empty()).then(|| home.join(".pdd").join("runtime-client"))
+    (!home.as_os_str().is_empty()).then(|| (home.join(".pdd").join("runtime-client"), false))
 }
 
-fn pdd_state_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+fn pdd_state_dir(env: &BTreeMap<String, String>) -> Option<(PathBuf, bool)> {
     if let Some(explicit) = env
         .get("PDD_STATE_DIR")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        return Some(PathBuf::from(explicit));
+        return Some((PathBuf::from(explicit), true));
     }
     if let Some(xdg) = env
         .get("XDG_STATE_HOME")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        return Some(PathBuf::from(xdg).join("pdd"));
+        return Some((PathBuf::from(xdg).join("pdd"), false));
     }
     let resolved = resolve_pdd_state_base(env);
-    (!resolved.as_os_str().is_empty()).then_some(resolved)
+    (!resolved.as_os_str().is_empty()).then_some((resolved, false))
 }
 
+fn is_unsafe_delete_root(dir: &Path, home: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return true;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return true;
+    }
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if canon.parent().is_none() {
+        return true;
+    }
+    if !home.as_os_str().is_empty() {
+        let canon_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        if canon == canon_home {
+            return true;
+        }
+    }
+    dir.join(".git").exists()
+}
+
+/// Verify a runtime-client directory carries PDD ownership artifacts before allowing recursive
+/// deletion. Explicit overrides (`PDD_RUNTIME_CLIENT_HOME`) are refused if they lack PDD markers
+/// or contain unrelated user files.
+fn is_verified_runtime_client_dir(dir: &Path, home: &Path, is_override: bool) -> bool {
+    if is_unsafe_delete_root(dir, home) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut saw_pdd_marker = false;
+    let mut saw_foreign = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_known_marker = matches!(
+            name.as_ref(),
+            "current" | "versions" | "runners" | ".install.lock" | ".pdd-owned"
+        ) || name.starts_with(".staging-")
+            || name.starts_with("staging-");
+        let is_known_aux = matches!(
+            name.as_ref(),
+            "node_modules" | "package.json" | "package-lock.json"
+        );
+        if is_known_marker
+            || (name == "node_modules"
+                && entry
+                    .path()
+                    .join("@promptdriven")
+                    .join("runtime-client")
+                    .exists())
+        {
+            saw_pdd_marker = true;
+        } else if !is_known_aux {
+            saw_foreign = true;
+        }
+    }
+    if !saw_pdd_marker {
+        return false;
+    }
+    !(is_override && saw_foreign)
+}
+
+/// Verify a PDD state directory carries PDD state artifacts before allowing recursive deletion.
+/// Explicit overrides (`PDD_STATE_DIR`) are refused if they lack PDD markers or contain unrelated
+/// foreign files/directories.
+fn is_verified_pdd_state_dir(dir: &Path, home: &Path, is_override: bool) -> bool {
+    if is_unsafe_delete_root(dir, home) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    const KNOWN_STATE_ENTRIES: &[&str] = &[
+        "skills-sync.json",
+        "release-check.json",
+        "lease.json",
+        "codex-home",
+        "claude-home",
+        "agy-home",
+        "accounts",
+        "gateway",
+        "ai-lint-cache",
+        "autopilot",
+        "batches",
+        "runs",
+        "jit",
+        "state.json",
+        "request-access.json",
+        "claude-gateway-backup.json",
+        "mcp-cache.json",
+        ".pdd-state",
+    ];
+    let mut saw_pdd_marker = false;
+    let mut saw_foreign = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let known = KNOWN_STATE_ENTRIES.contains(&name.as_ref())
+            || name.starts_with("pdd-")
+            || name.starts_with("skills-sync.")
+            || name.starts_with("release-check.")
+            || name.starts_with("claude-gateway")
+            || name.starts_with("codex-");
+        if known {
+            saw_pdd_marker = true;
+        } else {
+            saw_foreign = true;
+        }
+    }
+    if !saw_pdd_marker {
+        return false;
+    }
+    !(is_override && saw_foreign)
+}
+
+fn has_complete_auto_switch_block(text: &str) -> bool {
+    let mut in_block = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !in_block {
+            if trimmed == AUTO_BEGIN {
+                in_block = true;
+            }
+        } else if trimmed == AUTO_END {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strict line-preserving removal of `# >>> pdd accounts auto >>>` ... `# <<< pdd accounts auto <<<`
+/// blocks. Preserves every surrounding line and its exact newline terminator (never concatenates
+/// adjacent lines, never strips unclosed markers).
 fn remove_auto_switch_block(existing_text: &str) -> String {
-    if !existing_text.contains(AUTO_BEGIN) {
+    if !has_complete_auto_switch_block(existing_text) {
         return existing_text.to_string();
     }
-    let mut text = existing_text.to_string();
-    while let Some(start) = text.find(AUTO_BEGIN) {
-        let Some(rel_end) = text[start + AUTO_BEGIN.len()..].find(AUTO_END) else {
-            break;
-        };
-        let mut end = start + AUTO_BEGIN.len() + rel_end + AUTO_END.len();
-        if text.as_bytes().get(end) == Some(&b'\n') {
-            end += 1;
+    let lines: Vec<&str> = existing_text.split_inclusive('\n').collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == AUTO_BEGIN {
+            if let Some(rel_end) = lines[i + 1..].iter().position(|l| l.trim() == AUTO_END) {
+                let end_idx = i + 1 + rel_end;
+                let prev_blank = out.last().is_some_and(|l| l.trim().is_empty());
+                let next_blank_or_eof = lines.get(end_idx + 1).is_none_or(|l| l.trim().is_empty());
+                if prev_blank && next_blank_or_eof {
+                    out.pop();
+                }
+                i = end_idx + 1;
+                continue;
+            }
         }
-        if start >= 2 && &text[start - 2..start] == "\n\n" {
-            let mut next = String::new();
-            next.push_str(&text[..start - 2]);
-            next.push('\n');
-            next.push_str(&text[end..]);
-            text = next;
-        } else if start >= 1 && &text[start - 1..start] == "\n" {
-            let mut next = String::new();
-            next.push_str(&text[..start - 1]);
-            next.push_str(&text[end..]);
-            text = next;
-        } else {
-            let mut next = String::new();
-            next.push_str(&text[..start]);
-            next.push_str(&text[end..]);
-            text = next;
-        }
+        out.push(lines[i]);
+        i += 1;
     }
-    text
+    out.concat()
 }
 
 fn should_remove_skill_entry(
@@ -362,16 +491,16 @@ pub fn plan_uninstall(env: &BTreeMap<String, String>) -> UninstallPlan {
         }
     }
 
-    // 3. Managed @promptdriven/runtime-client cache.
-    if let Some(rc_dir) = managed_runtime_client_dir(env, &home) {
-        if fs::symlink_metadata(&rc_dir).is_ok() {
+    // 3. Managed @promptdriven/runtime-client cache (verified PDD ownership before deletion).
+    if let Some((rc_dir, is_override)) = managed_runtime_client_dir(env, &home) {
+        if is_verified_runtime_client_dir(&rc_dir, &home, is_override) {
             plan.runtime_client_dir = Some(rc_dir);
         }
     }
 
-    // 4. PDD state folder (~/.local/state/pdd, $XDG_STATE_HOME/pdd, or $PDD_STATE_DIR).
-    if let Some(state_dir) = pdd_state_dir(env) {
-        if fs::symlink_metadata(&state_dir).is_ok() {
+    // 4. PDD state folder (~/.local/state/pdd, $XDG_STATE_HOME/pdd, or $PDD_STATE_DIR — verified).
+    if let Some((state_dir, is_override)) = pdd_state_dir(env) {
+        if is_verified_pdd_state_dir(&state_dir, &home, is_override) {
             plan.state_dir = Some(state_dir);
         }
     }
@@ -390,7 +519,7 @@ pub fn plan_uninstall(env: &BTreeMap<String, String>) -> UninstallPlan {
             xdg_config.join("fish").join("config.fish"),
         ] {
             if let Ok(text) = fs::read_to_string(&profile) {
-                if text.contains(AUTO_BEGIN) && text.contains(AUTO_END) {
+                if has_complete_auto_switch_block(&text) {
                     plan.shell_blocks.push(profile);
                 }
             }
@@ -402,7 +531,7 @@ pub fn plan_uninstall(env: &BTreeMap<String, String>) -> UninstallPlan {
 
 pub fn run_uninstall<R, WOut, WErr>(
     opts: &UninstallOptions<'_>,
-    mut restore_claude_gateway: Option<&mut dyn FnMut()>,
+    mut restore_claude_gateway: Option<&mut dyn FnMut() -> Result<(), String>>,
     mut stdin: R,
     stdout: &mut WOut,
     stderr: &mut WErr,
@@ -546,6 +675,17 @@ where
         }
     }
 
+    // Restore Claude gateway config BEFORE deleting PDD state so backups in state_dir remain readable.
+    if let Some(restore) = restore_claude_gateway.as_mut() {
+        if let Err(e) = restore() {
+            let _ = writeln!(
+                stderr,
+                "pdd uninstall: could not restore Claude gateway config: {e}"
+            );
+            had_error = true;
+        }
+    }
+
     if let Some(ref st) = plan.state_dir {
         match remove_dir_no_follow_symlinks(st) {
             Ok(()) => removed_state = true,
@@ -592,10 +732,6 @@ where
                 had_error = true;
             }
         }
-    }
-
-    if let Some(restore) = restore_claude_gateway.as_mut() {
-        restore();
     }
 
     let mut summary = Vec::new();

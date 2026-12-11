@@ -280,7 +280,8 @@ pub(crate) fn is_stale_pdd_entry(entry: &Value) -> bool {
     let Some(obj) = entry.as_object() else {
         return false;
     };
-    let bin_re = BIN_RE.get_or_init(|| Regex::new(r"(?i)(?:^|[\\/])pdd(?:\.mjs)?$").expect("re"));
+    let bin_re = BIN_RE
+        .get_or_init(|| Regex::new(r"(?i)(?:^|[\\/])pdd(?:\.(?:mjs|exe|cmd))?$").expect("re"));
     let cmd = obj.get("command").and_then(Value::as_str).unwrap_or("");
     let args: Vec<String> = obj
         .get("args")

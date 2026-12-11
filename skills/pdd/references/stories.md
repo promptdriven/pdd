@@ -51,8 +51,8 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
   "entry_path": "prompts/orders.prompt.md",
   "initial_world": {"kv": {"stock": {"sku-1": 1}}, "events": []},
   "simulation": {
-    "stock.get": "kv.get(key=/key)",
-    "stock.put": "kv.put(key=/key, value=/value)",
+    "stock.get": "kv.get(/kv/stock, key=/key)",
+    "stock.put": "kv.put(/kv/stock, key=/key, value=/value)",
     "audit.emit": {"action": "port.write", "world_pointer": "/events", "result_template": {"ok": true}}
   },
   "steps": [
@@ -83,8 +83,8 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
   "entry_path": "prompts/todo.prompt.md",
   "initial_world": {"kv": {"tasks": [{"id": 1, "title": "Buy milk", "done": false}, {"id": 4, "title": "Call mom", "done": false}]}},
   "simulation": {
-    "world_store.get": "kv.get(key=/key)",
-    "world_store.put": "kv.put(key=/key, value=/value)"
+    "world_store.get": "kv.get(/kv, key=/key)",
+    "world_store.put": "kv.put(/kv, key=/key, value=/value)"
   },
   "steps": [
     {"id": "seed-extra", "op": "main", "input": {"argv": ["add", "Pay rent"]}},
@@ -144,7 +144,7 @@ Omitted `null` pointers auto-fill; run fast offline `pdd lint` to validate every
 
 | Family | Action / shorthand | Key fields |
 |---|---|---|
-| Key-value / world | `"kv.get(key=/key)"`, `"kv.put(key=/key, value=/value)"`, `"world.read(/p)"`, `"world.write(/p, value=/v)"` | 1-line shorthands (or `key-value.get\|put`, `world.read\|write` with `world_pointer`) |
+| Key-value / world | `"kv.get(/kv, key=/key)"`, `"kv.put(/kv, key=/key, value=/value)"`, `"world.read(/p)"`, `"world.write(/p, value=/v)"` | 1-line shorthands (omit `/kv` only when keys sit at root `/`; full `key-value.get\|put`, `world.read\|write` also supported) |
 | Record collection | `collection.get` / `collection.get-or-null` / `collection.merge` | `world_pointer`, `key_argument_pointer`, `item_key_pointer` (+ `value_argument_pointer` on `merge`) |
 | SQL / tables | `sql.execute` | `world_pointer`, `statement`, `result_mode: "rows"` *(in-memory SQLite)* |
 | Blob / UTF-8 files | `blob.read` / `blob.write` / `blob.stat` | `world_pointer`, `path_argument_pointer` (+ `content_argument_pointer` on `write`) |

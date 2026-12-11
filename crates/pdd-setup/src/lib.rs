@@ -203,8 +203,9 @@ pub struct RunSetupOptions<'a> {
 pub struct SetupHooks<'a, R, WOut> {
     /// Step 2: Check PDD Cloud access / offer waitlist when `gh` is signed in.
     pub check_cloud_access: Option<&'a mut dyn FnMut(&mut R, &mut WOut)>,
-    /// Step 4: Pre-stage `@promptdriven/runtime-client` (receives `node_supported`).
-    pub stage_runtime_client: Option<&'a mut dyn FnMut(bool, &mut WOut)>,
+    /// Step 4: Pre-stage `@promptdriven/runtime-client` (receives `node_supported`; returns `true`
+    /// when pre-staging succeeded or was intentionally skipped, `false` on failure).
+    pub stage_runtime_client: Option<&'a mut dyn FnMut(bool, &mut WOut) -> bool>,
     /// Step 5: Offer to check/connect PDD Cloud accounts (receives `gh_connected`, `detected_agents`).
     pub setup_accounts: Option<&'a mut dyn FnMut(bool, &[&str], &mut R, &mut WOut)>,
     /// Step 6: Optional interactive repository instruction setup preview/apply.
@@ -269,6 +270,8 @@ where
     let mut code = 0;
     let mut gh_connected = false;
     let mut node_supported = false;
+    let mut missing_prereqs: Vec<&'static str> = Vec::new();
+    let mut prestage_failed = false;
 
     if !opts.update {
         // ── Step 1/6 — Prerequisites (git, Node >= 22.16.0, gh) ─────────────
@@ -277,6 +280,7 @@ where
         if executable_on_path("git", opts.env) {
             let _ = writeln!(stdout, "  ✓ git found");
         } else {
+            missing_prereqs.push("git");
             let _ = writeln!(
                 stdout,
                 "  ⚠ git is not installed — install it: {}",
@@ -291,6 +295,7 @@ where
                 let _ = writeln!(stdout, "  ✓ Node.js v{v} found (>= {MIN_NODE_VERSION_STR})");
             }
             Some(v) => {
+                missing_prereqs.push("Node.js >= 22.16.0");
                 let _ = writeln!(
                     stdout,
                     "  ⚠ Node.js v{v} is older than {MIN_NODE_VERSION_STR} (needed for hosted pdd test, live runs, and pdd mcp)."
@@ -298,6 +303,7 @@ where
                 let _ = writeln!(stdout, "    Upgrade: {}", os_install_hint("node"));
             }
             None => {
+                missing_prereqs.push("Node.js >= 22.16.0");
                 let _ = writeln!(
                     stdout,
                     "  ⚠ Node.js >= {MIN_NODE_VERSION_STR} is not installed (needed for hosted pdd test, live runs, and pdd mcp)."
@@ -583,7 +589,9 @@ where
     }
     if !opts.update {
         if let Some(ref mut hook) = hooks.stage_runtime_client {
-            hook(node_supported, stdout);
+            if !hook(node_supported, stdout) {
+                prestage_failed = true;
+            }
         }
     }
 
@@ -617,7 +625,7 @@ where
         } else {
             let _ = writeln!(
                 stdout,
-                "  • Hook up PDD Cloud accounts anytime with `pdd accounts add <claude|codex|agy>` or `pdd accounts accept <CODE>`."
+                "  • Hook up PDD Cloud accounts anytime with `pdd accounts add --provider <claude|codex|agy>` or `pdd accounts accept <CODE>`."
             );
         }
     }
@@ -665,12 +673,36 @@ where
         }
     }
 
-    if code == 0 && !opts.update {
-        let _ = writeln!(stdout, "\nStep 6/6 — Ready! Two ways to work with PDD:\n");
+    if !opts.update && (!missing_prereqs.is_empty() || prestage_failed) {
+        code = 1;
+    }
+
+    if !opts.update {
+        if code == 0 {
+            let _ = writeln!(stdout, "\nStep 6/6 — Ready! Two ways to work with PDD:\n");
+        } else {
+            let mut blockers = missing_prereqs.clone();
+            if prestage_failed {
+                blockers.push("@promptdriven/runtime-client pre-staging");
+            }
+            let detail = if blockers.is_empty() {
+                "see errors above".to_string()
+            } else {
+                blockers.join(", ")
+            };
+            let _ = writeln!(
+                stdout,
+                "\nStep 6/6 — Setup incomplete (action needed: {detail}). Two ways to work with PDD once fixed:\n"
+            );
+        }
         let _ = writeln!(stdout, "  1. Via CLI commands:");
         let _ = writeln!(
             stdout,
             "       pdd init                              Set up repo instructions"
+        );
+        let _ = writeln!(
+            stdout,
+            "       pdd draw                              Render prompt diagrams (.prompt.svg)"
         );
         let _ = writeln!(
             stdout,
@@ -682,7 +714,7 @@ where
         );
         let _ = writeln!(
             stdout,
-            "       pdd <PROMPT.md|STORY|.>               Run prompts live on the Prompt Interpreter\n"
+            "       pdd run <PROMPT.md|STORY|.>           Run prompts live on the Prompt Interpreter\n"
         );
         let _ = writeln!(stdout, "  2. Via coding agents:");
         let _ = writeln!(
@@ -697,10 +729,17 @@ where
             stdout,
             "       • /autopilot (or $autopilot in Codex) Autonomous GitHub issue-to-PR workflow\n"
         );
-        let _ = writeln!(
-            stdout,
-            "Done! Run `pdd doctor` anytime to verify your setup."
-        );
+        if code == 0 {
+            let _ = writeln!(
+                stdout,
+                "Done! Run `pdd doctor` anytime to verify your setup."
+            );
+        } else {
+            let _ = writeln!(
+                stdout,
+                "Fix the items above, then run `pdd doctor` to verify your setup."
+            );
+        }
     }
     code
 }

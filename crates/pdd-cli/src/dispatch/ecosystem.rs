@@ -180,7 +180,7 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         super::request_access::offer_from_setup_io(opts, interactive, yes, stdin, stdout);
     };
 
-    let mut stage_rc_hook = |node_supported: bool, stdout: &mut io::StdoutLock<'_>| {
+    let mut stage_rc_hook = |node_supported: bool, stdout: &mut io::StdoutLock<'_>| -> bool {
         let resolve_opts = ResolveOptions {
             env: opts.env,
             cwd: opts.cwd,
@@ -195,21 +195,21 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
                 resolved.version,
                 resolved.source.as_str()
             );
-            return;
+            return true;
         }
         let no_install = opts
             .env
             .get(RUNTIME_CLIENT_NO_INSTALL_ENV)
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         if no_install {
-            return;
+            return true;
         }
         if !node_supported {
             let _ = writeln!(
                 stdout,
                 "  • Runtime client will be staged automatically once Node.js >= 22.16.0 is installed."
             );
-            return;
+            return false;
         }
         match refresh_managed_runtime_client(opts.env, opts.package_root, effective_bin, None) {
             RefreshOutcome::Updated { version, .. } => {
@@ -217,18 +217,21 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
                     stdout,
                     "  ✓ Pre-staged @promptdriven/runtime-client@{version} (managed)."
                 );
+                true
             }
             RefreshOutcome::SkippedLockBusy { .. } => {
                 let _ = writeln!(
                     stdout,
                     "  • Runtime client staging already in progress in another process."
                 );
+                true
             }
             RefreshOutcome::Failed { reason, .. } => {
                 let _ = writeln!(
                     stdout,
-                    "  • Runtime client not pre-staged yet ({reason}); it will install on first `pdd test` or `pdd update`."
+                    "  ⚠ Could not pre-stage @promptdriven/runtime-client ({reason}). Retry with `pdd setup` or `pdd update`."
                 );
+                false
             }
         }
     };
@@ -240,7 +243,7 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         if !interactive || yes || !gh_connected {
             let _ = writeln!(
                     stdout,
-                    "  • Hook up PDD Cloud accounts anytime with `pdd accounts add <claude|codex|agy>` or `pdd accounts accept <CODE>`."
+                    "  • Hook up PDD Cloud accounts anytime with `pdd accounts add --provider <claude|codex|agy>` or `pdd accounts accept <CODE>`."
                 );
             return;
         }
@@ -261,7 +264,7 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
             "" | "s" | "skip" | "n" | "no" => {
                 let _ = writeln!(
                         stdout,
-                        "  • Skipped. Connect accounts anytime with `pdd accounts add <claude|codex|agy>` or `pdd accounts accept <CODE>`."
+                        "  • Skipped. Connect accounts anytime with `pdd accounts add --provider <claude|codex|agy>` or `pdd accounts accept <CODE>`."
                     );
             }
             "l" | "list" => {
@@ -306,14 +309,19 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
                 if !matches!(provider.as_str(), "claude" | "codex" | "agy") {
                     let _ = writeln!(
                         stdout,
-                        "  • Skipped. Run `pdd accounts add <claude|codex|agy>` anytime."
+                        "  • Skipped. Run `pdd accounts add --provider <claude|codex|agy>` anytime."
                     );
                     return;
                 }
+                let mut add_opts = BTreeMap::new();
+                add_opts.insert(
+                    "--provider".to_string(),
+                    AccountsOptionValue::Text(provider),
+                );
                 let res = run_accounts_cli(&AccountsCliInput {
                     command_id: "accounts.add",
-                    operands: &[provider],
-                    options: &BTreeMap::new(),
+                    operands: &[],
+                    options: &add_opts,
                     cwd: opts.cwd,
                     env: opts.env,
                     stdin_is_tty: opts.stdin_is_tty,
@@ -392,8 +400,10 @@ pub(crate) fn dispatch_uninstall(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
         dry_run: has_flag(&plan.options, "--dry-run"),
         interactive: opts.stdin_is_tty && opts.stdout_is_tty,
     };
-    let mut restore_claude = || {
-        let _ = restore_local_claude_gateway_config(opts.env, None, true);
+    let mut restore_claude = || -> Result<(), String> {
+        restore_local_claude_gateway_config(opts.env, None, true)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     };
     let stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
