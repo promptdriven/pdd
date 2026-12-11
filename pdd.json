@@ -59,10 +59,11 @@
           "test/runtime/**",
           "crates/pdd-draw/**",
           "crates/pdd-lint/**",
+          "scripts/check-prompt-cards.mjs",
           "pdd.json"
         ],
-        "needs": ["cargo"],
-        "run": "cargo build --locked -p pdd-cli && ${CARGO_TARGET_DIR:-target}/debug/pdd draw --check && ${CARGO_TARGET_DIR:-target}/debug/pdd draw --check examples/ && ${CARGO_TARGET_DIR:-target}/debug/pdd lint"
+        "needs": ["cargo", "node"],
+        "run": "node scripts/check-prompt-cards.mjs"
       }
     ]
   }
