@@ -192,7 +192,7 @@ fn add_table_cell(ops: &mut BTreeSet<String>, cell: &str) {
     }
 }
 
-pub(crate) fn extract_prose_operations(source: &str) -> BTreeSet<String> {
+pub fn extract_prose_operations(source: &str) -> BTreeSet<String> {
     let preserve_newlines = |matched: &regex::Captures<'_>| {
         "\n".repeat(matched[0].bytes().filter(|byte| *byte == b'\n').count())
     };

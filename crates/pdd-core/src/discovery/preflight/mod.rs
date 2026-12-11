@@ -1,9 +1,10 @@
 pub mod calls;
-pub(crate) mod operations;
+mod operations;
 pub mod schema;
 pub mod test_check;
 
 pub use calls::{parse_plain_markdown_calls, parse_plain_markdown_operations, PlainMarkdownCall};
+pub use operations::extract_prose_operations;
 pub use schema::{
     interface_kind_problems, interface_schema_problems, limit_problems, schema_rules,
     valid_local_implementation, SchemaProblem,

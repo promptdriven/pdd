@@ -1,6 +1,7 @@
 use crate::rules::scope::is_fixture_dir;
 use crate::rules::RawFinding;
 use crate::story::is_lintable_story_path;
+use pdd_core::discovery::preflight::extract_prose_operations;
 use pdd_core::scenario::{
     compile_scenario, needs_scenario_compile, validate_scenario_integer_relations,
     validate_scenario_simulation_with_files, SHORT_SCENARIO_SCHEMA, V1_SCENARIO_SCHEMA,
@@ -152,13 +153,17 @@ where
                     .with_rerun("pdd lint"),
                 );
             }
-            for r in validate_scenario_simulation_with_files(&doc, |p| {
-                if scoped_set.is_empty() || scoped_set.contains(p) {
-                    read_file(p)
-                } else {
-                    None
-                }
-            }) {
+            for r in validate_scenario_simulation_with_files(
+                &doc,
+                |p| {
+                    if scoped_set.is_empty() || scoped_set.contains(p) {
+                        read_file(p)
+                    } else {
+                        None
+                    }
+                },
+                extract_prose_operations,
+            ) {
                 let loc = if r.section().is_empty() {
                     String::new()
                 } else {
@@ -265,13 +270,17 @@ where
                     rel_path, 1, 11, code, "scenario", "warn", msg, None,
                 ));
             }
-            for r in validate_scenario_simulation_with_files(compiled.doc(), |p| {
-                if scoped_set.is_empty() || scoped_set.contains(p) {
-                    read_file(p)
-                } else {
-                    None
-                }
-            }) {
+            for r in validate_scenario_simulation_with_files(
+                compiled.doc(),
+                |p| {
+                    if scoped_set.is_empty() || scoped_set.contains(p) {
+                        read_file(p)
+                    } else {
+                        None
+                    }
+                },
+                extract_prose_operations,
+            ) {
                 let loc = if r.section().is_empty() {
                     String::new()
                 } else {
