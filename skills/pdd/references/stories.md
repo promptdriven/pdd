@@ -111,7 +111,7 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
 
 ### Template C: UI screen
 
-**Record clicks instead of hand-typing 600 lines:** drive the live screen with `pdd mcp` (`try_open` → `try_run` → `try_save_case`), then trim to the Story's checks. Open with `render` (`{"state": {}}`), send actions via `handle_event` (`button`, `key`, `submit`, `link`, `tick`), check `html_*` (including `html_count`) on initial render or major view switches, and check `/state/...` for in-screen updates.
+**Record clicks instead of hand-typing 600 lines:** drive the live screen with `pdd mcp` (`try_open` → `try_run` → `try_save_case`), then trim to the Story's checks. Open with `render` (`{"state": {}}`), send actions via `handle_event` (`button`, `key`, `submit`, `link`, `tick`), check `html_*` (including `html_count`) on initial render or major view switches, and check `/state/...` for in-screen updates. HTML selectors must target a single element with a tag prefix (write `tag#id` like `span#score` or `div.cell` — never bare `#score` or CSS combinators like `#board .cell` or `div#board > div.cell`).
 
 ```json
 {
