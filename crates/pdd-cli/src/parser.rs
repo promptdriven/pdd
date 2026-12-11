@@ -737,7 +737,7 @@ fn parse_route(
     let last_is_text = route
         .operands
         .last()
-        .is_some_and(|op| op.ty == OperandType::Text);
+        .is_some_and(|op| matches!(op.ty, OperandType::Text | OperandType::TextWithChoices(_)));
     let mut index = 0usize;
     while index < words.len() {
         let word = &words[index];
@@ -770,7 +770,7 @@ fn parse_route(
     for (idx, word) in operands.iter().enumerate() {
         let spec = &route.operands[idx.min(route.operands.len() - 1)];
         let valid = match spec.ty {
-            OperandType::Text => true,
+            OperandType::Text | OperandType::TextWithChoices(_) => true,
             OperandType::Issue => issue_re.is_match(word),
             OperandType::Choice(choices) => choices.contains(&word.as_str()),
         };
@@ -884,9 +884,9 @@ where
             .any(|c| c.prefix.first().copied() == Some(argv[0].as_str()))
     {
         let passthrough_text = matched.is_some_and(|r| {
-            r.operands
-                .last()
-                .is_some_and(|op| op.ty == OperandType::Text)
+            r.operands.last().is_some_and(|op| {
+                matches!(op.ty, OperandType::Text | OperandType::TextWithChoices(_))
+            })
         }) && argv.iter().any(|w| w == "--");
         if !passthrough_text
             && argv.len() >= 2
