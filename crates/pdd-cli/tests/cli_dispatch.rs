@@ -695,6 +695,8 @@ Non-CLI test fixture.
     );
 }
 
+// Unix-only: the fake `gh` shim is a `#!/bin/sh` script needing the exec bit, colon PATH, and HOME.
+#[cfg(unix)]
 #[test]
 fn timeout_options_convert_minutes_to_seconds_for_test_and_remote_lint() {
     // Unit-level conversion verification: CLI takes minutes, CheckOptions stores seconds.

@@ -13,6 +13,7 @@ use pdd_infra::redact::{
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use tempfile::tempdir;
@@ -241,10 +242,26 @@ fn p1_15_resolve_package_root_never_falls_back_to_cwd_or_manifest_dir() {
 }
 
 #[test]
-fn atomic_private_dir_creates_0700_directory() {
+fn atomic_private_dir_is_private_and_idempotent() {
     let tmp = tempdir().unwrap();
     let private_dir = tmp.path().join("priv-atomic");
     create_private_dir_atomic(&private_dir, false).unwrap();
-    let mode = fs::metadata(&private_dir).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o700);
+    assert!(private_dir.is_dir());
+
+    // Re-creating must stay safe on every platform: the second non-recursive
+    // create reports AlreadyExists (callers decide whether that is contention or
+    // an error) and a recursive create is a no-op.
+    let second = create_private_dir_atomic(&private_dir, false);
+    assert!(
+        matches!(&second, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+        "unexpected second create: {second:?}"
+    );
+    create_private_dir_atomic(&private_dir, true).unwrap();
+
+    // 0o700 bits are Unix-only: Windows ignores the mode (fs_safe.rs sets it under cfg(unix)).
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&private_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
 }
