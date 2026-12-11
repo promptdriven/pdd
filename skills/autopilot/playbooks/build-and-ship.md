@@ -2,17 +2,24 @@
 
 Run a rolling window of single-issue Owners off `origin/<base>`, babysit CI, and land verified PRs safely.
 
-## 1. Profile setup (`setup`)
+## 1. Profile & runner selection (`setup`)
 
-To customize defaults, write `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTOPILOT_PROFILE`) with `mode` (`observe` | `auto`), `cli` (`claude` | `codex` | `agy` | `gemini`), `runner` (`subagents` | `exec`), `reviewer_cli` (a different model family for cross-family blind review), and `state_root`. Never wait on interactive setup when no profile exists — use safe defaults (`mode: observe`).
+To customize defaults, write `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTOPILOT_PROFILE`) with `mode` (`observe` | `auto`), `cli` (`agy` | `claude` | `codex` | `gemini`), `runner` (`subagents` | `herdr` | `exec`), `reviewer_cli` (a different model family for cross-family blind review), and `state_root`. Never wait on interactive setup when no profile exists — use safe defaults (`mode: observe`, `runner: subagents`).
 
-## 2. Rolling window & resource guard
+- **Default (`subagents`):** Works Day-0 inside Antigravity, Claude Code, Codex, and Gemini with zero extra setup.
+- **Herdr Mission-Control auto-upgrade (`herdr`):** When `herdr` is installed on `PATH` (especially inside an active Herdr session, or when `runner: herdr` is set in profile), automatically run in **Herdr Mission-Control mode**. Optional 1-line install: `pdd install herdr`.
 
-- Start a unit from `$RUN/units.tsv` only when its `blocked_by` parents are merged and no active unit overlaps its file fence.
+## 2. Rolling window, Herdr Mission-Control & continuous loop
+
+- Start a unit from `$RUN/units.tsv` only when its `blocked_by` parents are merged and no active unit overlaps its file fence. With `max_concurrent: auto` (default), run up to `min(16, independent_lanes, machine_budget)` parallel workers.
 - Before spawning a worker, verify host headroom (at least 10 GB / 15% free disk, 20% free RAM, load average `<=` CPU cores). If disk is tight, run worktree cleanup first.
 - Serialize heavy builds or full test suites with 1–2 lock directories under `$state_root/heavy-slot-<i/>`.
 - If a provider account is rate-limited (`pdd accounts`), fall back to another ready provider while preserving `worker_family != reviewer_family`. If no different-family reviewer is available, stop at `merge-ready` (`same-family`).
-- In headless runs (`claude -p`, `codex exec`), wait synchronously on child PIDs.
+- **Spawning & monitoring by runner:**
+  - **`subagents`:** Launch each Owner and blind Reviewer as a native subagent in its isolated worktree.
+  - **`herdr` (Mission-Control):** Create one named Herdr workspace/pane per Owner (`herdr workspace create` / `herdr pane run`) inside `../wt-<repo>-issue-<N>` running the chosen CLI (`pdd agy`, `pdd codex`, `pdd claude`, etc.) so the person can watch workers live, mix CLI families, isolate crashes, and jump in to steer directly. Launch each cross-family blind Reviewer in its own Herdr pane (or `exec` subprocess) using a different model family. Monitor completion via `herdr workspace list` (`agent_status: done|working`) and `herdr pane read <pane>` — never blind sleep loops.
+  - **`exec`:** Launch headless CLI subprocesses (`claude -p`, `codex exec`) and wait synchronously on child PIDs.
+- **Continuous autonomous loop (wakeup trigger):** Do not stall forever at the `>` prompt after a batch finishes or while lanes wait on CI/review. Use the host agent's native recurring schedule (e.g. `/schedule` or cron wakeup every 15 minutes, or on PR merge) to re-enter Step 0: `git fetch origin <base>`, refresh open PR fences, reclaim merged worktrees, and dispatch any newly unblocked lanes automatically.
 
 ## 3. Owner lifecycle (1 issue = 1 worktree = 1 PR)
 

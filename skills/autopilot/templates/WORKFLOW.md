@@ -6,7 +6,7 @@ base: main
 label: pdd:autopilot
 require_label: false
 exclude_labels: []
-max_concurrent: 2        # ceiling on parallel workers (1-16, or auto in skill runs)
+max_concurrent: auto     # auto (up to 16, bounded by disjoint lanes & host headroom) or 1-16
 max_triage_per_tick: 10
 max_turns: 40
 timeout_minutes: 30

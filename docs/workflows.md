@@ -1,6 +1,6 @@
 # Workflows in depth
 
-PDD provides one router skill, [`/pdd`](../skills/pdd/SKILL.md) (`$pdd` in Codex, `/pdd` in Claude Code), backed by focused references in `skills/pdd/references/` and headless background execution via `pdd autopilot`.
+PDD provides two skills installed by `pdd setup`: [`/pdd`](../skills/pdd/SKILL.md) (`$pdd` in Codex) backed by focused references in `skills/pdd/references/`, and [`/autopilot`](../skills/autopilot/SKILL.md) (`$autopilot` in Codex) for autonomous issue-to-PR workflows.
 
 ## The four modes inside `/pdd`
 
@@ -46,23 +46,23 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
 
 ## Two ways to run PDD
 
-| | Interactive (`/pdd` in your coding agent) | Autonomous (`pdd autopilot`) |
+| | Interactive (`/pdd` in your coding agent) | Autonomous (`/autopilot` in your coding agent) |
 |---|---|---|
-| Start | Invoke `/pdd` (Claude Code) or `$pdd` (Codex) in your repo | `pdd autopilot tick --issue N` or `pdd autopilot start --mode observe\|auto` |
-| Isolation | Works directly in your checkout or chosen branch | Isolated Git worktree (`pdd/issue-<N>`) and single Workpad comment per issue |
-| Inspection | `pdd status`, `pdd lint`, `pdd owner`, `pdd prove` | `pdd autopilot status [--json]`, `pdd autopilot cluster`, `pdd autopilot investigate` |
-| Approvals | Person reviews and approves prompts in chat or GitHub PR review | Trusted `WORKFLOW.md` on `origin/<base>` sets `observe` or `auto` mode; `protected_paths` and required GitHub branch reviews still need a person |
+| Start | Invoke `/pdd` (Antigravity, Claude Code, Gemini) or `$pdd` (Codex) in your repo | Invoke `/autopilot` (Antigravity, Claude Code, Gemini) or `$autopilot` (Codex); defaults to native subagents and auto-upgrades to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`) |
+| Isolation | Works directly in your checkout or chosen branch | Isolated Git worktree (`../wt-<repo>-issue-<N>`, branch `pdd/issue-<N>-<slug>`) per issue |
+| Inspection | `pdd status`, `pdd lint`, `pdd owner`, `pdd prove` | `pdd autopilot [--json]`, `pdd metrics [--window DUR]`, `herdr workspace list` (in Herdr mode) |
+| Approvals | Person reviews and approves prompts in chat or GitHub PR review | Trusted `WORKFLOW.md` on `origin/<base>` and personal profile set `observe` or `auto` mode; `protected_paths` and required GitHub branch reviews still need a person |
 | PRs and merges | Agent opens PRs and merges only on explicit human request | Autopilot opens one PR per issue; in `auto` mode merges or enqueues after verification, break-testing, cross-family blind review, and CI pass (in `observe` mode holds for a person to merge) |
 
-## Headless Autopilot workflow (`pdd autopilot`)
+## Skill-first Autopilot workflow (`/autopilot`)
 
-Autopilot executes bounded, playbook-driven stages against GitHub issues using declarative provider commands in `WORKFLOW.md` (loaded strictly from trusted `origin/<base>`, falling back to the bundled playbooks in [`crates/pdd-autopilot/assets/playbooks/`](../crates/pdd-autopilot/assets/playbooks/WORKFLOW.md)).
+Autopilot executes bounded, playbook-driven gears against GitHub issues using trusted `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/triage.md` loaded strictly from `origin/<base>` (with starter templates in [`skills/autopilot/templates/`](../skills/autopilot/templates/WORKFLOW.md)):
 
-1. **Customize playbooks (optional):** Run `pdd autopilot eject WORKFLOW.md` (or any playbook name such as `SOLVE.md` or `REVIEW.md`) to copy the bundled file into the repository (`WORKFLOW.md` or `.pdd/autopilot/<NAME>.md`), then commit and push it to your base branch.
-2. **Plan the backlog:** `pdd autopilot cluster` runs the read-only `BACKLOG-PLANNER.md` playbook to identify independent work, small same-file bundles, and native `blocked-by` links.
-3. **Run bounded ticks:** `pdd autopilot tick` (or `pdd autopilot start`) selects the next unblocked issue (prioritizing `pdd:autopilot`), strips untrusted external comments, runs read-only triage (`ISSUE-CLASSIFIER.md` and `ISSUE-BEEFER.md`), solves inside an isolated Git worktree (`SOLVE.md`), verifies deterministically (`verify-gate`), break-tests (`BREAK-IT.md`), and runs blind read-only review (`REVIEW.md`), updating one `## PDD Autopilot Workpad` comment in place.
-4. **Land and guard post-merge health:** `LAND.md` handles open PR conflicts, trusted review threads, and CI fixes. In `auto` mode, Autopilot requires a cross-family reviewer provider, green checks on the exact `HEAD` SHA, and zero `protected_paths` edits. If post-merge base CI fails, a merged PR is reverted, or closed issues reopen, the circuit breaker trips back to `observe` mode until you run `pdd autopilot investigate` and `pdd autopilot stop --clear-breaker`.
-5. **Inspect state:** `pdd autopilot status [--json]` reports the effective mode, workflow ref, runner state, circuit-breaker state, and recent JSONL ledger entries with zero AI calls.
+1. **Customize repository config (optional):** Copy starter `WORKFLOW.md` and `REVIEW.md` from `skills/autopilot/templates/`, commit, and merge them to your base branch (`code_space: auto` and `max_concurrent: auto` are first-class defaults).
+2. **Triage and fence (`triage-and-pick`):** Read-only classification skips issues with open PRs, detects regressions, fences expected files, and groups disjoint parallel lanes in `units.tsv`.
+3. **Build and ship (`build-and-ship`):** Runs one Owner per issue in an isolated Git worktree (`../wt-<repo>-issue-<N>`), defaulting to native subagents and automatically upgrading to Herdr Mission-Control (`herdr workspace create` / `herdr pane run`) when `herdr` is on `PATH`. Runs Prompt Space before Code Space on PDD repos, captures real BEFORE → AFTER live proof and a Deliberate-Break Probe, opens one PR, and babysits CI.
+4. **Review and land (`review-and-retro`):** Runs a 3-lane base-pinned review swarm (deterministic checks, independent live proof + break probe, cross-family blind review). In `auto` mode, lands only on green CI, cross-family `SHIP` on exact `<head_sha>`, and zero `protected_paths` edits. Use the host agent's native recurring schedule (`/schedule` / cron wakeup) to re-enter Step 0 continuously.
+5. **Measure outcomes:** `pdd metrics [--window 24h]` reports PR quality, merge rate, regressions, and open backlog, and `pdd autopilot [--json]` prints the skill setup summary.
 
 ## Product plans (`pdd product`)
 

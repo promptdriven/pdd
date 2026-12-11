@@ -439,30 +439,16 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
         Some("X-API-Key")
     );
 
-    let tick_plan = parse_argv(
-        &[
-            "autopilot".to_string(),
-            "tick".to_string(),
-            "--issue".to_string(),
-            "42".to_string(),
-            "--mode".to_string(),
-            "observe".to_string(),
-            "--dry-run".to_string(),
-            "--json".to_string(),
-        ],
-        |_| None,
-    )
-    .unwrap();
-    assert_eq!(tick_plan.local, "autopilot-tick");
-    assert_eq!(tick_plan.options["--issue"].as_str(), Some("42"));
-    assert!(tick_plan.options["--dry-run"].is_flag());
-    assert!(tick_plan.options["--json"].is_flag());
+    let autopilot_plan =
+        parse_argv(&["autopilot".to_string(), "--json".to_string()], |_| None).unwrap();
+    assert_eq!(autopilot_plan.local, "autopilot");
+    assert!(autopilot_plan.options["--json"].is_flag());
 
     let pr_err = parse_argv(&["autopilot".to_string(), "pr".to_string()], |_| None)
         .expect_err("removed autopilot pr must be rejected");
     assert_eq!(pr_err.exit_code, 2);
 
-    let mode_pr_err = parse_argv(
+    let start_err = parse_argv(
         &[
             "autopilot".to_string(),
             "start".to_string(),
@@ -471,8 +457,11 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
         ],
         |_| None,
     )
-    .expect_err("removed --mode pr must be rejected");
-    assert_eq!(mode_pr_err.exit_code, 2);
+    .expect_err("removed autopilot start must be rejected");
+    assert_eq!(start_err.exit_code, 2);
+    assert!(start_err
+        .message
+        .contains("pdd autopilot start was removed"));
 
     // 2. `pdd vector export` dry-run & --write --split --max-steps --json
     let formal_spec = tmp.path().join("cases.formal.json");
@@ -563,33 +552,27 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
         "rejected autopilot pr must not create pdd.json"
     );
 
-    // 6. `pdd autopilot cluster` and `pdd autopilot eject` parse cleanly in 0.1.57
-    let cluster_plan = parse_argv(
-        &[
-            "autopilot".to_string(),
-            "cluster".to_string(),
-            "--apply".to_string(),
-            "--limit".to_string(),
-            "10".to_string(),
-            "--json".to_string(),
-        ],
-        |_| None,
-    )
-    .unwrap();
-    assert_eq!(cluster_plan.local, "autopilot-cluster");
-    assert_eq!(cluster_plan.options["--limit"].as_str(), Some("10"));
-    let eject_plan = parse_argv(
-        &[
-            "autopilot".to_string(),
-            "eject".to_string(),
-            "WORKFLOW.md".to_string(),
-            "--force".to_string(),
-        ],
-        |_| None,
-    )
-    .unwrap();
-    assert_eq!(eject_plan.local, "autopilot-eject");
-    assert_eq!(eject_plan.operands, vec!["WORKFLOW.md".to_string()]);
+    // 6. `pdd autopilot` and `pdd autopilot --json` return the skill-first guide cleanly
+    let ap_text = run_pdd(&["autopilot"]);
+    assert_eq!(ap_text.status.code(), Some(0));
+    let ap_stdout = String::from_utf8_lossy(&ap_text.stdout);
+    assert!(ap_stdout.contains("/autopilot"), "stdout={ap_stdout}");
+    assert!(ap_stdout.contains("$autopilot"), "stdout={ap_stdout}");
+    assert!(ap_stdout.contains("pdd setup"), "stdout={ap_stdout}");
+    assert!(
+        ap_stdout.contains("pdd install herdr"),
+        "stdout={ap_stdout}"
+    );
+    assert!(ap_stdout.contains("pdd metrics"), "stdout={ap_stdout}");
+
+    let ap_json_out = run_pdd(&["autopilot", "--json"]);
+    assert_eq!(ap_json_out.status.code(), Some(0));
+    let ap_json: Value = serde_json::from_slice(&ap_json_out.stdout).unwrap();
+    assert_eq!(ap_json["schema_version"], "pdd.autopilot-guide.v1");
+    assert_eq!(ap_json["skill"], "/autopilot");
+    assert_eq!(ap_json["codex_skill"], "$autopilot");
+    assert_eq!(ap_json["default_runner"], "subagents");
+    assert_eq!(ap_json["mission_control_runner"], "herdr");
 
     // 7. `pdd test --journeys --files --json` exits 2 when no root journeys exist
     let journeys = run_pdd(&["test", "--journeys", "--files", "--json"]);
@@ -1106,41 +1089,73 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
             .unwrap()
     };
 
-    // 1. Legacy `pdd autopilot pr` and `pdd autopilot start --mode pr` exit 2 matching 0.1.54.
-    for argv in [
-        &["autopilot", "pr"][..],
-        &["autopilot", "start", "--mode", "pr"][..],
+    // 1. Legacy `pdd autopilot pr` exits 2 with generic unsupported error, and removed
+    //    subcommands (`start`, `stop`, `status`, `tick`, `cluster`, `investigate`, `eject`)
+    //    exit 2 pointing to `/autopilot` and `pdd autopilot`.
+    let pr_out = run_pdd(&["autopilot", "pr"]);
+    assert_eq!(pr_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&pr_out.stdout).is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&pr_out.stderr).trim(),
+        "Unsupported command or options in pdd. Run pdd --help for local authoring tools."
+    );
+    for sub in [
+        "start",
+        "stop",
+        "status",
+        "tick",
+        "cluster",
+        "investigate",
+        "eject",
     ] {
-        let out = run_pdd(argv);
-        assert_eq!(out.status.code(), Some(2), "argv={argv:?}");
+        let out = run_pdd(&["autopilot", sub]);
+        assert_eq!(out.status.code(), Some(2), "autopilot {sub}");
         assert!(String::from_utf8_lossy(&out.stdout).is_empty());
-        assert_eq!(
-            String::from_utf8_lossy(&out.stderr).trim(),
-            "Unsupported command or options in pdd. Run pdd --help for local authoring tools."
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("pdd autopilot {sub} was removed")),
+            "autopilot {sub}: stderr={stderr}"
         );
     }
     assert!(!tmp.path().join("pdd.json").exists());
 
-    // 2. `pdd autopilot start` accepts 0.1.57 --mode observe|auto, --provider, --once, --json (and rejects retired --checks).
-    let bad_checks = run_pdd(&["autopilot", "start", "--checks", "4"]);
-    assert_eq!(bad_checks.status.code(), Some(2));
-    let start_plan = parse_argv(
-        &[
-            "autopilot".to_string(),
-            "start".to_string(),
-            "--mode".to_string(),
-            "observe".to_string(),
-            "--provider".to_string(),
-            "codex".to_string(),
-            "--once".to_string(),
-            "--json".to_string(),
-        ],
-        |_| None,
-    )
-    .unwrap();
-    assert_eq!(start_plan.options["--mode"].as_str(), Some("observe"));
-    assert_eq!(start_plan.options["--provider"].as_str(), Some("codex"));
-    assert!(start_plan.options["--once"].is_flag());
+    // 2. `pdd autopilot --json` detects `herdr` on PATH cleanly without side effects.
+    let fake_bin = tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let herdr_bin = fake_bin.path().join("herdr");
+        fs::write(&herdr_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&herdr_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let with_herdr = Command::new(pdd_bin)
+        .args(["autopilot", "--json"])
+        .current_dir(tmp.path())
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", state.path())
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PATH", fake_bin.path())
+        .output()
+        .unwrap();
+    assert_eq!(with_herdr.status.code(), Some(0));
+    let with_herdr_json: Value = serde_json::from_slice(&with_herdr.stdout).unwrap();
+    assert_eq!(with_herdr_json["herdr_detected"], true);
+    assert_eq!(with_herdr_json["active_runner"], "herdr");
+
+    let empty_bin = tempdir().unwrap();
+    let without_herdr = Command::new(pdd_bin)
+        .args(["autopilot", "--json"])
+        .current_dir(tmp.path())
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", state.path())
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PATH", empty_bin.path())
+        .output()
+        .unwrap();
+    assert_eq!(without_herdr.status.code(), Some(0));
+    let without_herdr_json: Value = serde_json::from_slice(&without_herdr.stdout).unwrap();
+    assert_eq!(without_herdr_json["herdr_detected"], false);
+    assert_eq!(without_herdr_json["active_runner"], "subagents");
 
     // 3. `pdd <STORY|PROMPT|.> --no-open` forwards `no_open: true` cleanly in both leading & trailing positions.
     for argv in [

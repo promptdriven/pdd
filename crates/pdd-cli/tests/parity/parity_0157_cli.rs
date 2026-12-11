@@ -240,8 +240,7 @@ fn cli_0157_flag_validation_and_help_surface() {
     // 2. Root help includes all 0.1.57 additions
     let help = String::from_utf8_lossy(&run(&["--help"]).stdout).to_string();
     assert!(help.contains("pdd lint --ai [--diff]"));
-    assert!(help.contains("pdd autopilot cluster"));
-    assert!(help.contains("pdd autopilot eject PLAYBOOK"));
+    assert!(help.contains("pdd autopilot [--json]"));
     assert!(help.contains("pdd metrics [--window DUR]"));
     assert!(help.contains("Help:"));
 

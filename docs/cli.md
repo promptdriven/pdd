@@ -140,24 +140,18 @@ More detail: [Tests on the PDD interpreter](cli-internals.md#tests-on-the-pdd-in
 
 ## Autopilot on this machine
 
-Autopilot works on your GitHub issues without a chat. Read the [Autopilot guide](AUTOPILOT.md) first. Run these commands inside a Git clone, with Node.js 22.20.0 or newer.
+Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent, defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`). Read the [Autopilot guide](AUTOPILOT.md) first.
 
 <!-- BEGIN GENERATED: cli-commands:autopilot -->
 | Command | What it does |
 |---|---|
-| `pdd autopilot start [--mode observe\|auto] [--provider NAME] [--concurrency N] [--profile laptop\|vm\|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--json]` | Start Autopilot for this repository using trusted WORKFLOW.md configuration and optional machine resource limits; pass --once to run a single tick immediately. |
-| `pdd autopilot stop [--clear-breaker] [--json]` | Stop Autopilot for this repository; pass --clear-breaker to clear an active post-merge circuit breaker. |
-| `pdd autopilot status [--json]` | Show Autopilot effective mode, runner state, machine resource capacity, circuit breaker status, and recent ledger entries for this repository. |
-| `pdd autopilot tick [--issue N] [--mode observe\|auto] [--provider NAME] [--concurrency N] [--profile laptop\|vm\|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--json]` | Run one bounded Autopilot tick using trusted base playbooks, WORKFLOW.md, and live machine resource guards; defaults to observe mode without merging. |
-| `pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]` | Analyze open issues with the read-only BACKLOG-PLANNER playbook to group independent work, small same-file bundles, and native blocked-by links (pass --apply to write GitHub blocked-by links). |
-| `pdd autopilot investigate [--provider NAME] [--json]` | Inspect post-merge CI health, circuit breaker state, and recent Autopilot ledger entries with the read-only INVESTIGATE playbook. |
-| `pdd autopilot eject PLAYBOOK [--force] [--json]` | Copy a bundled Autopilot playbook (WORKFLOW.md or .pdd/autopilot/<NAME>) into this repository for local customization; pass --force to overwrite an existing file. |
+| `pdd autopilot [--json]` | Show how to run the /autopilot skill ($autopilot in Codex) in your coding agent, with pdd setup, optional Herdr Mission-Control (pdd install herdr), and pdd metrics pointers. |
 | `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--days N\|--weeks N\|--window DUR\|today\|yesterday] [--by day\|week] [--since ISO] [--until ISO] [--scope autopilot\|all] [--details] [--markdown\|--json] [--offline]` | Measure issue pool, taken rate, PRs, merge conversion, in-review backlog, regressions, and run outcomes across daily or weekly windows for any timezone and day boundary. |
 <!-- END GENERATED: cli-commands:autopilot -->
 
-Autopilot reads `WORKFLOW.md` and the files in `.pdd/autopilot/` only from your base branch on GitHub (`origin/<base>`). It never reads them from an open pull request or from uncommitted files.
+Autopilot reads `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/triage.md` only from your base branch on GitHub (`origin/<base>`). It never reads them from an open pull request or from uncommitted files.
 
-More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-configuration-workflowmd-and-playbooks), [Tick pipeline](cli-internals.md#tick-pipeline-worktrees-and-trust-boundaries), [Circuit breaker and local state](cli-internals.md#post-merge-circuit-breaker-and-local-state).
+More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-configuration-workflowmd-and-playbooks), [Execution pipeline and trust boundaries](cli-internals.md#tick-pipeline-worktrees-and-trust-boundaries), [Local state and personal profile](cli-internals.md#post-merge-circuit-breaker-and-local-state).
 
 ## Prompt Interpreter MCP tools
 

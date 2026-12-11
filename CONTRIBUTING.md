@@ -6,7 +6,7 @@ Not sure where to start? Ask on [Discord](https://discord.gg/Yp4RTh8bG7) or open
 
 ## Set up in 2 minutes
 
-You need **Node.js 22.16** or newer (**22.20+** for Autopilot) and Git. There is no build step, and the only runtime dependency is `@promptdriven/runtime-client`.
+You need **Node.js 22.16** or newer and Git. The only runtime dependency is `@promptdriven/runtime-client`.
 
 ```sh
 git clone --depth 1 https://github.com/promptdriven/pdd.git

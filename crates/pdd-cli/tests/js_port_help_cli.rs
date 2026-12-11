@@ -186,7 +186,7 @@ fn root_help_is_grouped_short_wrapped_and_identical_for_every_alias() {
             "  pdd vector export [INPUT]",
             "  pdd update",
             "Autopilot (pdd autopilot --help):",
-            "  pdd autopilot status",
+            "  pdd autopilot [--json]",
             "Cloud accounts (pdd accounts --help):",
             "  pdd codex [ARGS...]",
             "  pdd claude [ARGS...]",
@@ -325,14 +325,21 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
     assert!(setup_help.contains("--skip-repo"));
     assert!(setup_help.contains("non-interactive"));
     assert!(!setup_help.contains("--update"));
-    let start_help = pdd(&sb, &["autopilot", "start", "--help"]).stdout;
-    for flag in ["--mode observe|auto", "--provider NAME", "--once"] {
+    let autopilot_help = pdd(&sb, &["autopilot", "--help"]).stdout;
+    for needle in [
+        "pdd autopilot [--json]",
+        "/autopilot",
+        "$autopilot",
+        "pdd setup",
+        "pdd install herdr",
+        "pdd metrics",
+    ] {
         assert!(
-            start_help.contains(flag),
-            "autopilot start help lacks {flag}"
+            autopilot_help.contains(needle),
+            "autopilot help lacks {needle}"
         );
     }
-    assert!(!start_help.contains("--engine"));
+    assert!(!autopilot_help.contains("--engine"));
 
     let removed_product = pdd(&sb, &["product"]);
     assert_eq!(removed_product.code, 2);
@@ -668,10 +675,9 @@ fn target_code_notes_no_commits_and_groups_repeated_skip_reasons() {
 }
 
 /// `test/metrics.test.mjs`: the trusted `origin/main:WORKFLOW.md` `metrics:` block sets the
-/// `pdd metrics` window over machine.json, and an unknown key in it stops Autopilot with
-/// exit 2 naming the key.
+/// `pdd metrics` window over machine.json, and `pdd autopilot --json` remains offline & clean.
 #[test]
-fn workflow_metrics_block_sets_metrics_window_and_bad_keys_stop_autopilot() {
+fn workflow_metrics_block_sets_metrics_window_over_machine_json() {
     let sb = sandbox();
     let repo = tempdir().unwrap();
     let root = repo.path();
@@ -685,10 +691,14 @@ fn workflow_metrics_block_sets_metrics_window_and_bad_keys_stop_autopilot() {
             "https://github.com/acme/my-service.git",
         ],
     );
+    let template_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/autopilot/templates/WORKFLOW.md");
     let block = "metrics:\n  timezone: America/New_York\n  day_start: \"08:30\"\n  window: 48h\n  by: day\n  scope: autopilot\n";
-    let wf = pdd_autopilot::workflow::read_bundled_playbook("WORKFLOW.md")
-        .unwrap()
-        .replace("hooks:\n", &format!("{block}hooks:\n"));
+    let base_wf = fs::read_to_string(&template_path).unwrap();
+    let wf = base_wf.replace(
+        "metrics:\n  timezone: UTC\n  day_start: \"00:00\"\n  days: 7\n",
+        block,
+    );
     let publish = |text: &str| {
         fs::write(root.join("WORKFLOW.md"), text).unwrap();
         git(root, &["add", "."]);
@@ -713,7 +723,6 @@ fn workflow_metrics_block_sets_metrics_window_and_bad_keys_stop_autopilot() {
             .env_remove("GH_TOKEN")
             .output()
             .unwrap();
-        // A failing Autopilot command prints its JSON error on stderr.
         let json: Value = serde_json::from_slice(&out.stdout)
             .or_else(|_| serde_json::from_slice(&out.stderr))
             .unwrap_or(Value::Null);
@@ -732,11 +741,10 @@ fn workflow_metrics_block_sets_metrics_window_and_bad_keys_stop_autopilot() {
         assert_eq!(m["window"][key], want, "window.{key}");
     }
 
-    publish(&wf.replace("  scope: autopilot\n", "  scope: autopilot\n  target: 90\n"));
-    let (code, s) = run(&["autopilot", "status", "--json"]);
-    assert_eq!(code, 2, "{s}");
-    assert_eq!(s["error"], "unknown_key");
-    assert!(s["message"].as_str().unwrap().contains("metrics.target"));
+    let (ap_code, ap) = run(&["autopilot", "--json"]);
+    assert_eq!(ap_code, 0, "{ap}");
+    assert_eq!(ap["schema_version"], "pdd.autopilot-guide.v1");
+    assert_eq!(ap["skill"], "/autopilot");
 }
 
 #[test]

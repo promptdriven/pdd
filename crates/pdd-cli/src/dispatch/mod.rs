@@ -78,13 +78,7 @@ const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "version",
     "version-detailed",
     "completion",
-    "autopilot-start",
-    "autopilot-stop",
-    "autopilot-status",
-    "autopilot-tick",
-    "autopilot-cluster",
-    "autopilot-investigate",
-    "autopilot-eject",
+    "autopilot",
     "metrics",
     "file-owner",
     "status",
@@ -524,7 +518,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "update" => dispatch_update(&plan, opts),
         "accounts" => dispatch_accounts(&plan, opts),
         "metrics" => dispatch_metrics(&plan, opts),
-        other if other.starts_with("autopilot") => dispatch_autopilot(&plan, opts),
+        "autopilot" => dispatch_autopilot(&plan, opts),
         _ => {
             write_stderr_safe("Unsupported command in pdd. Run pdd --help.\n");
             2
@@ -632,13 +626,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             | "prove"
             | "vector-export"
             | "metrics"
-            | "autopilot-start"
-            | "autopilot-stop"
-            | "autopilot-status"
-            | "autopilot-tick"
-            | "autopilot-cluster"
-            | "autopilot-investigate"
-            | "autopilot-eject"
+            | "autopilot"
     );
     if !skip_notice
         && !quiet_direct
