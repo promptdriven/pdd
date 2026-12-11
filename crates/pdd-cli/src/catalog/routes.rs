@@ -16,8 +16,6 @@ const CHOICES_4: &[&str] = &["call", "screen", "terminal", "world"];
 const CHOICES_5: &[&str] = &["codex", "claude"];
 const ACCOUNT_ENROLL_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
 const CHOICES_6: &[&str] = &["off", "status"];
-const CHOICES_7: &[&str] = &["prompt-pr", "code"];
-const CHOICES_8: &[&str] = &["codex", "claude", "gemini", "agy"];
 const CHOICES_9: &[&str] = &["observe", "auto"];
 const CHOICES_10: &[&str] = &["bash", "zsh"];
 const CHOICES_11: &[&str] = &["laptop", "vm", "custom"];
@@ -602,48 +600,6 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd accounts log LABEL [--provider codex|claude|agy] [--json]", description: "Show the lease and sharing audit log for LABEL." }],
-        hidden_forms: &[],
-    },
-    RouteSpec {
-        id: "product.status",
-        prefix: &["product", "status"],
-        local: "product-status",
-        quiet: &[],
-        removed: &[],
-        implies: &[],
-        passthrough: false,
-        topics: &[],
-        operands: &[],
-        options: &[OptionSpec::flag("--json"), OptionSpec::value("--through", CHOICES_7)],
-        forms: &[HelpForm { form: "pdd product status [--json] [--through prompt-pr|code]", description: "Count Stories by part and slice from the product plan; --through prompt-pr|code selects the completion target; no interpreter calls." }],
-        hidden_forms: &[],
-    },
-    RouteSpec {
-        id: "product.next",
-        prefix: &["product", "next"],
-        local: "product-next",
-        quiet: &[],
-        removed: &[],
-        implies: &[],
-        passthrough: false,
-        topics: &[],
-        operands: &[],
-        options: &[OptionSpec::value("--through", CHOICES_7)],
-        forms: &[HelpForm { form: "pdd product next [--through prompt-pr|code]", description: "Show ready planned runs and their start commands; --through prompt-pr|code selects the completion target; no interpreter calls." }],
-        hidden_forms: &[],
-    },
-    RouteSpec {
-        id: "product.start",
-        prefix: &["product", "start"],
-        local: "product-start",
-        quiet: &[],
-        removed: &[],
-        implies: &[],
-        passthrough: false,
-        topics: &[],
-        operands: &[OperandSpec { name: "run", ty: OperandType::Text, optional: false, repeat: false }],
-        options: &[OptionSpec::flag("--no-run"), OptionSpec::text_with_choices("--agent", CHOICES_8), OptionSpec::value("--through", CHOICES_7), OptionSpec::text("--base")],
-        forms: &[HelpForm { form: "pdd product start RUN [--no-run] [--agent codex|claude|gemini|agy|ENTRY] [--through prompt-pr|code] [--base BRANCH]", description: "Create or reuse the scoped run issue and print a /pdd handoff prompt; --no-run only prepares the issue; --through prompt-pr|code sets the completion target; --base selects an existing origin branch; ENTRY is a name from ~/.config/pdd/agents.json. No interpreter calls." }],
         hidden_forms: &[],
     },
     RouteSpec {

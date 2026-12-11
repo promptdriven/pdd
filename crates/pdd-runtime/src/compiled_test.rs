@@ -8,7 +8,7 @@ pub mod binding;
 pub mod blind_build;
 pub mod checks;
 pub mod ergonomics;
-pub mod exact_json;
+pub use pdd_core::scenario::exact_json;
 pub mod target_both;
 pub mod transports;
 

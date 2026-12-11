@@ -574,18 +574,18 @@ fn bin_entries_stay_inside_the_package_and_hostile_specs_are_quoted() {
         real_package_root: None,
         hint: None,
     };
-    let git = npm_command_for_install(
+    let reg = npm_command_for_install(
         &volta,
         "install",
-        "github:promptdriven/pdd#v1",
+        "@promptdriven/pdd@latest",
         &BTreeMap::new(),
     );
-    assert_eq!(git.command, "/v/bin/npm");
-    assert!(git.args.iter().any(|a| a == "--allow-git=root"));
-    assert!(!git
+    assert_eq!(reg.command, "/v/bin/npm");
+    assert!(reg.args.iter().any(|a| a == "--ignore-scripts"));
+    assert!(!reg
         .args
         .iter()
-        .any(|a| a == "--prefix" || a == "--allow-git=all"));
+        .any(|a| a == "--prefix" || a.starts_with("--allow-git")));
     for hostile in [
         "github:promptdriven/pdd#v1 --evil",
         "--registry=github:promptdriven/pdd#v1",

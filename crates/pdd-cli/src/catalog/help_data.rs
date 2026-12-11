@@ -12,6 +12,7 @@ pub const REMOVED_COMMANDS: &[RemovedCommand] = &[
     RemovedCommand { words: &["autopilot", "graph"], message: "pdd autopilot graph was removed. Use pdd autopilot cluster or GitHub native issue dependencies instead." },
     RemovedCommand { words: &["contracts"], message: "pdd contracts was removed. Link contracts/*.md under ## Dependencies and run pdd lint instead." },
     RemovedCommand { words: &["product", "contracts"], message: "pdd product contracts was removed. Link contracts/*.md under ## Dependencies and run pdd lint instead." },
+    RemovedCommand { words: &["product"], message: "pdd product was removed. Use pdd status and pdd lint for product plans instead." },
     RemovedCommand { words: &["files"], message: "pdd files was removed. Run pdd status --files instead." },
     RemovedCommand { words: &["accounts", "auto", "on"], message: "pdd accounts auto on was removed. PDD does not override stock codex or claude commands; use pdd-codex or pdd-claude (or pdd codex / pdd claude) instead." },
 ];
@@ -40,10 +41,6 @@ pub const HELP_GROUPS: &[HelpGroup] = &[
             "  pdd vector export [INPUT]      Export formal cases/ITF to Short JSON.",
             "  pdd update                     Update global pdd & installed /pdd skill.",
         ],
-    },
-    HelpGroup {
-        title: "Product (pdd product --help)",
-        lines: &["  pdd product status|next|start  Plan and track multi-part products."],
     },
     HelpGroup {
         title: "Autopilot (pdd autopilot --help)",

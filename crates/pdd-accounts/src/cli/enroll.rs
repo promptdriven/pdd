@@ -36,16 +36,42 @@ use pdd_infra::fs_safe::{
 };
 use pdd_infra::redact::redact_secrets;
 use pdd_infra::subprocess::run_direct_command;
-use pdd_infra::subprocess::{exit_status_is_sigint, terminate_child_pid};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+fn exit_status_is_sigint(status: &std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        status.signal() == Some(libc::SIGINT)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
+}
+
+fn terminate_child_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        if pid > 0 && pid <= i32::MAX as u32 {
+            unsafe {
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
 
 pub fn create_temp_private_dir(
     prefix: &str,

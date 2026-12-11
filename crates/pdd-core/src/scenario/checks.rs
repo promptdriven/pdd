@@ -1,4 +1,6 @@
-use crate::scenario::exact_json::{stringify_exact_json, ExactJson, ExactObj};
+use crate::scenario::exact_json::{
+    stringify_scenario_exact_json as stringify_exact_json, ExactJson, ExactObj,
+};
 use pdd_infra::path::posix_basename;
 use regex::Regex;
 use serde::Serialize;

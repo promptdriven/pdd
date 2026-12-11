@@ -21,9 +21,9 @@ use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
 };
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
+use crate::wrappers::session::signal_to_exit_code;
 use pdd_infra::fs_safe::resolve_absolute;
 use pdd_infra::redact::redact_secrets;
-use pdd_infra::subprocess::signal_to_exit_code;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{IsTerminal, Write};

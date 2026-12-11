@@ -1,6 +1,3 @@
-//! Core time, funnel, cohort, cost-ledger, and telemetry primitives.
+//! Core timezone primitives.
 
-pub mod cost;
-pub mod funnel;
-pub mod telemetry;
 pub mod tz;

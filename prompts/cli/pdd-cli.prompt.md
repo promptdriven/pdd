@@ -106,22 +106,6 @@ For the 7 Autopilot catalog dispositions (`autopilot-start`, `autopilot-stop`, `
 
 For `metrics` (`pdd metrics`), lazily import [Universal Autopilot metrics CLI](metrics-command.prompt.md) (`metrics ?? await import('./cli/metrics-command.mjs')`) and call `runMetricsCommand({ options: { ...plan.options }, cwd, env, deps: metricsPorts })`. Support optional `dependencies.metrics` and `dependencies.metricsPorts` for tests. Validate `exitCode` in `0..255`, write non-empty `stdout`/`stderr` with one trailing newline, and return `exitCode` (on invalid reply or unexpected throw, print `Metrics failed.` plus `reason(error)` to stderr and return `1`). Skip post-command skill sync and cached release notices on `metrics`.
 
-## Product commands
-
-For product-status, product-next and product-start dynamically import
-[Product](product.prompt.md). Resolve the invoking cwd with the shared
-`gitContext(cwd, ports)` from run records; tests may
-inject this callback as `dependencies.gitContext`. Pass its `toplevel` as cwd to
-`runProduct({command, run, noRun, agent, json, cwd, packageRoot, ...}, ports)`
-with the parsed command and options, forwarding `through` only when `--through`
-is supplied and `base` only when `--base` is supplied. A missing repository
-context or resolution error is
-one finite stderr diagnostic and exit 1, before any GitHub or runtime mutation.
-Tests may inject the product module and its ports. Print its returned message once to stdout on
-exitCode 0, stderr otherwise; return that exitCode. A missing export, malformed
-reply or thrown error is one finite diagnostic and exit 1. No PATH probes,
-authentication or runtime-client import belongs to these routes.
-
 ## Help contract
 
 The required [catalog help text](command-catalog.prompt.md#help-text) owns the heading, usage line, quick-start lines, grouped summaries, `advancedGroup` (`pdd help all`), focused-help note, `focusedCommandHelp` everyday help templates, Learn PDD lines and prompting lines. Root help (`pdd`, `pdd --help`, `pdd -h`, `pdd -help`, `pdd help`, `pdd help --help`) prints the heading, one empty line, `usageLine`, one empty line, `Quick start:` followed by `quickStartLines`, one empty line, each `{title, lines}` group from `PUBLIC_HELP_TEXT.groups` separated by one empty line, one empty line, and the concise `focusedHelpLines` footer (without dumping local package paths or Autopilot merge-policy paragraphs). `pdd help all` and `pdd --help --all` also include `PUBLIC_HELP_TEXT.advancedGroup` (`vector export`, `mcp`, `jobs`, `completion`, `-VV`) and any `hiddenForms` under `Compatibility options (--all):`. `pdd WORDS --help` (and bare `pdd product`) returns the catalog's concise `focusedCommandHelp[WORDS]` template when present and `--all` is not requested; otherwise (`--all`, or commands without a concise override) it prints the heading, one empty line, and the complete matching `PUBLIC_COMMAND_MANIFEST` entries (or all forms of the direct Prompt Interpreter `try` route when `helpPrefix` is `['.']`), plus any `hiddenForms` declared on matching routes when `--all` is set (`all: true` / `showAll: true`), wrapped within 80 columns, with no root footer. A removed name (`check`, `try`, `simulate`, `sim`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product contracts`, `files`) gets no help, also with a help flag or after `help`. Print each scoped help entry cleanly.

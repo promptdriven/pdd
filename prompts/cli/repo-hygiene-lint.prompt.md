@@ -109,4 +109,3 @@ Use `lint.disable` to suppress rules and `lint.rules` to set `off`, `warn`, or `
 - [Scenario size hygiene](scenario-hygiene.prompt.md): `collectScenarioHygieneFindings` and `evaluateScenarioHygiene`.
 - [File owner lookup](file-owner.prompt.md): `findTestPromptViolations`, `headerEntries`, `isTestOwnedPath`, and `resolveOwners`.
 - [SVG layout lint](svg-layout.prompt.md): `collectSvgLayoutFindings` and `lintSvgLayouts`.
-- [Product plans and progress](product.prompt.md): `auditProductPlan`.

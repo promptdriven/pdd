@@ -80,15 +80,6 @@ fn signal_name(sig: i32) -> String {
     }
 }
 
-pub fn signal_to_exit_code(signal: &str) -> i32 {
-    match signal {
-        "SIGINT" => 130,
-        "SIGTERM" => 143,
-        "SIGHUP" => 129,
-        _ => 1,
-    }
-}
-
 pub fn run_shell_command(
     command: &str,
     cwd: &Path,
@@ -337,31 +328,6 @@ fn exit_status_signal_name(status: &std::process::ExitStatus) -> Option<String> 
     }
 }
 
-pub fn exit_status_is_sigint(status: &std::process::ExitStatus) -> bool {
-    #[cfg(unix)]
-    {
-        status.signal() == Some(libc::SIGINT)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = status;
-        false
-    }
-}
-
-pub fn terminate_child_pid(pid: u32) {
-    #[cfg(unix)]
-    {
-        if pid > 0 && pid <= i32::MAX as u32 {
-            unsafe {
-                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
-}
-
 pub fn install_sigpipe_ignore() {
     #[cfg(unix)]
     unsafe {
@@ -382,21 +348,6 @@ pub fn write_stderr_safe(text: &str) {
     let mut err = io::stderr().lock();
     let _ = err.write_all(text.as_bytes());
     let _ = err.flush();
-}
-
-/// Check whether an OS process owned by the current user is alive (`kill(pid, 0) == 0`).
-pub fn default_is_pid_alive(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 /// Conservatively determine whether `ENOENT` means `command` has no installed candidate on PATH.

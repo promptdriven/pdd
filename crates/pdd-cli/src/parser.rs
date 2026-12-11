@@ -809,7 +809,7 @@ where
             return parse_route(r, &argv[r.prefix.len()..], true, false);
         }
         let Some(route) = matched else {
-            if argv.len() == 1 && matches!(argv[0].as_str(), "product" | "jit") {
+            if argv.len() == 1 && argv[0].as_str() == "jit" {
                 return Ok(help_plan(&[argv[0].clone()], None));
             }
             return Err(fail());

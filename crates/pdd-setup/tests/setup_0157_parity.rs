@@ -4,7 +4,7 @@
 use pdd_infra::subprocess::{run_direct_command, ExecResult};
 use pdd_setup::doctor::{collect_doctor_report, DoctorOptions};
 use pdd_setup::install::kind::{
-    format_npm_install_command, is_git_install_spec, npm_command_for_install, InstallClassification,
+    format_npm_install_command, npm_command_for_install, InstallClassification,
 };
 use pdd_setup::install::path_diag::{diagnose_host_installs, DiagnoseHostOptions};
 use pdd_setup::{run_setup, RunSetupOptions};
@@ -316,54 +316,7 @@ fn pr_3745_ignores_unexposed_uv_pipx_and_reads_exposed_metadata_without_spawning
 }
 
 #[test]
-fn pr_3786_git_install_spec_and_allow_git_root_for_npm_12() {
-    // Positive Git specs
-    for spec in [
-        "github:promptdriven/pdd",
-        "github:promptdriven/pdd#main",
-        "gitlab:group/sub/repo",
-        "bitbucket:team/repo",
-        "gist:abcdef1234",
-        "git+https://github.com/promptdriven/pdd.git#main",
-        "git+ssh://git@github.com:promptdriven/pdd.git",
-        "git+file:///tmp/my-repo",
-        "https://github.com/promptdriven/pdd",
-        "https://github.com/promptdriven/pdd.git",
-        "https://example.com/custom/repo.git#v1",
-        "git@github.com:promptdriven/pdd.git",
-        "promptdriven/pdd",
-        "promptdriven/pdd#main",
-        "@promptdriven/pdd@github:promptdriven/pdd#main",
-    ] {
-        assert!(
-            is_git_install_spec(spec),
-            "expected Git spec to be detected: {spec}"
-        );
-    }
-
-    // Negative (registry, archive, local path, unsafe) specs
-    for spec in [
-        "",
-        "@promptdriven/pdd",
-        "@promptdriven/pdd@latest",
-        "@promptdriven/pdd@0.1.57",
-        "pdd@1.0.0",
-        "file:../local",
-        "npm:other@1.0.0",
-        "./local/pkg",
-        "/abs/path",
-        "https://registry.npmjs.org/@promptdriven/pdd/-/pdd-0.1.57.tgz",
-        "https://github.com/promptdriven/pdd/archive/main.tar.gz",
-        "github:promptdriven/pdd#",
-        "github:promptdriven/pdd;rm -rf /",
-        "https://999.0.0.1/org/repo.git",
-    ] {
-        assert!(
-            !is_git_install_spec(spec),
-            "expected non-Git spec to return false: {spec}"
-        );
-    }
-
+fn npm_install_command_uses_ignore_scripts_and_quotes_unsafe_specs() {
     let npm_install = InstallClassification {
         kind: "npm-global".to_string(),
         prefix: Some(PathBuf::from("/home/user/.npm-global")),
@@ -376,34 +329,18 @@ fn pr_3786_git_install_spec_and_allow_git_root_for_npm_12() {
     };
     let env = BTreeMap::new();
 
-    let git_cmd = npm_command_for_install(
-        &npm_install,
-        "install",
-        "git+https://github.com/promptdriven/pdd.git#main",
-        &env,
-    );
-    assert!(git_cmd.args.contains(&"--allow-git=root".to_string()));
-    assert!(format_npm_install_command(
-        &npm_install,
-        "git+https://github.com/promptdriven/pdd.git#main"
-    )
-    .contains("--ignore-scripts --allow-git=root"));
-
     let reg_cmd =
         npm_command_for_install(&npm_install, "install", "@promptdriven/pdd@0.1.57", &env);
+    assert!(reg_cmd.args.contains(&"--ignore-scripts".to_string()));
     assert!(!reg_cmd.args.contains(&"--allow-git=root".to_string()));
+    assert_eq!(
+        format_npm_install_command(&npm_install, "@promptdriven/pdd@0.1.57"),
+        "npm install -g --prefix '/home/user/.npm-global' --ignore-scripts @promptdriven/pdd@0.1.57"
+    );
     assert!(
-        !format_npm_install_command(&npm_install, "@promptdriven/pdd@0.1.57")
-            .contains("--allow-git=root")
+        format_npm_install_command(&npm_install, "@promptdriven/pdd;rm -rf /")
+            .contains("'@promptdriven/pdd;rm -rf /'")
     );
-
-    let uninstall_cmd = npm_command_for_install(
-        &npm_install,
-        "uninstall",
-        "git+https://github.com/promptdriven/pdd.git#main",
-        &env,
-    );
-    assert!(!uninstall_cmd.args.contains(&"--allow-git=root".to_string()));
 }
 
 // Started by the npm launcher, the running binary sits in the platform package. The npm

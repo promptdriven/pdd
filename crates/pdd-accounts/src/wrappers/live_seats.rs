@@ -8,8 +8,8 @@ use super::session::{
     shared_codex_runtime_dir_path,
 };
 use crate::core::types::parse_iso_to_epoch_ms;
+use crate::wrappers::session::default_is_pid_alive;
 use pdd_infra::fs_safe::{current_uid, resolve_absolute, resolve_pdd_state_base};
-use pdd_infra::subprocess::default_is_pid_alive;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
