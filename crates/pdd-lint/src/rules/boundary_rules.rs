@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 //! Offline product boundary facts (#3897): `product-boundary-violation`,
 //! `boundary-contract-one-sided` and `world-key-undeclared`. They read the same graph as
 //! `pdd lint --graph`, built only from prompts, contracts and product files, and the existing

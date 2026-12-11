@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 pub mod boundary_rules;
 pub mod config;
 pub mod diff_spotlight;

@@ -1,25 +1,86 @@
 # Markdown contract sections
 
-Provide shared section selection for Runtime source capture and per-prompt contract accounting. Match the Markdown section selection of runtime-client 2.1.0 and preserve section boundaries when the hosted Runtime reads the resulting upload.
+Indexes Markdown headings, matches GitHub-style `#section` anchors, builds smaller upload projections, and accounts for unloaded section bytes against the 64 KiB contract cap.
 
-## Domain decisions
+Loading full contract files for every prompt wastes the 64 KiB budget, while slicing sections carelessly can mis-nest a subsection under the wrong heading. Shared anchor and accounting rules keep local lint and hosted Prompt Interpreter uploads in exact agreement.
 
-- Read ATX levels 1 through 6 with 0–3 leading spaces, space or tab after the opening hashes, and optional closing hashes. Ignore headings inside backtick and tilde fences. Accept a UTF-8 BOM and LF, CRLF, or CR lines. A section includes its heading and ends before the next heading at the same or higher level.
-- Recognize GFM slugs with Unicode letters and numbers, underscores, hyphens, and a hyphen for each space or tab. Normalize inline formatting, link labels, and HTML entities. Give duplicate slugs incrementing numeric suffixes. Resolve exact slugs before matching normalized titles, collapsed hyphens, or leading identifiers. Percent-decode a valid selector and accept a selector with leading hashes.
-- Return matched titles and unmatched selectors in addition to the excerpt. Emit matched sections in document order and include nested text only once. Include the first H1 heading line as optional context when it is outside the selected sections. Trim the excerpt and join sections with a blank line.
-- For upload, return a projection only when every requested selector matches and the projection is smaller in UTF-8 bytes. Keep an original final LF. Archive capture retains whole files for pinned paths, any unanchored reference, and when any included prompt mentions the on-demand `contract.read_section` or `contract.list_sections` tool. Capture follows links in the excerpt when it can slice a dependency and revisits that dependency when more selectors arrive.
-- When joining disjoint upload ranges, read the projected outline as the runtime would. Before each range, emit the nearest omitted ancestor heading line that closes every open heading that is not an ancestor of that range, so no selected section nests under the wrong parent, even when an earlier range is deeper than the next one. Emit the first H1 context line at most once: before the first selected range that follows it, so a preamble section before the H1 never repeats it. When no selected range follows the H1, leave the H1 line out of the upload, so it never sits above ranges that come before it in the file. Include only the heading line, without its unselected body. Follow dependencies from that same projection. Accounting an original file keeps the existing excerpt and table-of-contents rules.
-- The section table of contents used for size accounting lists unloaded H2 headings when present, otherwise unloaded H2–H6 headings. List at most 40, include heading titles and UTF-8 section lengths, and count the other unloaded headings. Match the runtime-client note and its separators because their bytes count against the cap. Omit the note when all headings have been loaded.
+**In short**
+- Starts when lint or upload preparation extracts linked `#section` ranges, calculates accounted contract bytes, builds an upload projection, or checks whether a prompt calls contract-section tools.
+- Limits: ATX headings levels 1 to 6 with 0 to 3 leading spaces; up to 40 unloaded headings listed in the size-accounting table of contents; projections kept only when strictly smaller than the full file.
+- When it fails: `extract` lists missed selectors in `unmatched`, and `project_contract` returns empty so the caller keeps the full contract file.
 
-## Public contract
+![Inputs, outputs and dependencies of cli/contract-markdown-sections](contract-markdown-sections.prompt.svg)
 
-- `MarkdownSections::new(text: &str) -> MarkdownSections` indexes Markdown text for selection and byte accounting.
-- `extract(selectors: &[String], include_h1: bool) -> SectionSelection` returns `text: Option<String>`, matched `titles: Vec<String>`, and `unmatched: Vec<String>`. Empty selectors select no text.
-- `accounted_excerpt(path: &str, selectors: &[String]) -> Option<String>` adds the Runtime table of contents to the selected text, including for partial matches. An entirely unmatched selection returns `None`.
-- `project_contract(text: &str, selectors: &[String]) -> Option<String>` returns a shorter upload excerpt or `None` for a whole-file fallback.
-- `uses_section_tools(text: &str) -> bool` checks for the two case-sensitive tool names at ASCII word boundaries.
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-## What must not change
+## Interface
 
-- `$contract` schema expansion remains a separate H3-only interface requiring exactly one JSON record. H1/H2 may end an H3 record, and both allow 0–3 leading spaces and optional closing hashes.
-- Preserve the repository path and file safety checks used before capture or accounting reads local source.
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `extract` | `{ text: text, selectors: text[], include_h1: bool }` | `{ text?: text, titles: text[], unmatched: text[] }` | — | — |
+| `accounted_excerpt` | `{ text: text, path: text, selectors: text[] }` | `{ excerpt?: text }` | — | — |
+| `project_contract` | `{ text: text, selectors: text[] }` | `{ projected?: text }` | — | — |
+| `uses_section_tools` | `{ text: text }` | `{ uses_tools: bool }` | — | — |
+
+## Dependencies
+
+- [PromptSpine](../../contracts/lint-and-prove.md#promptspine)
+
+</details>
+
+## One contract slice from start to end
+
+Lena links `[SeatLease](../../contracts/accounts.md#seatlease)` from a prompt. The parser reads `accounts.md`, skips the `#` markers inside its Mermaid fence, and finds `### SeatLease` by its GitHub-style slug `seatlease`. `project_contract` keeps the document title `# Cloud accounts, seat leases, and agent wrappers` plus only the `SeatLease` section, shrinking a 9,989-byte file down to 1,140 bytes. Because every selector matched and the slice is smaller, upload uses the projection instead of the full file.
+
+## How headings and anchors match
+
+The parser reads ATX headings at levels 1 through 6 with 0 to 3 leading spaces, a space or tab after the opening `#` marks, and optional closing `#` marks. **Headings inside backtick or tilde code fences are always ignored, and each section ends right before the next heading at the same or higher level.**
+
+Files may start with a UTF-8 BOM and use LF, CRLF, or CR line endings. GitHub-style slugs keep Unicode letters, Unicode numbers, underscores, and hyphens, turn each space or tab into `-`, strip inline formatting, link labels, and HTML entities, and append incrementing numeric suffixes (`-1`, `-2`) for duplicate headings. Selectors are percent-decoded when valid and may start with `#`.
+
+When matching a selector, check these four levels from top to bottom and take the first match:
+
+1. Exact GitHub-style slug
+2. Normalized heading title
+3. Collapsed-hyphen form
+4. Leading identifier token
+
+`$contract` H3 JSON-record expansion stays a separate boundary, and repository path safety checks stay untouched.
+
+For example: a contract contains two headings named `## Limits`. The first gets slug `limits` and the second gets slug `limits-1`, so `#limits-1` matches only the second section.
+
+## Extracting, accounting, and projecting sections
+
+### `extract`
+
+Indexes one Markdown contract and returns `{ text?, titles, unmatched }` for the requested `selectors`. **When `selectors` is empty, `extract` returns empty text with no titles and no unmatched selectors.**
+
+Matched sections come back in document order without duplicating nested subsections when both a parent and child are selected. When `include_h1` is `true`, the first H1 heading line is included before the first selected section that follows it (never placed above an earlier section).
+
+For example: calling `extract` with `selectors: ["seatlease", "missing-anchor"]` returns the `SeatLease` body in `text`, `["SeatLease"]` in `titles`, and `["missing-anchor"]` in `unmatched`.
+
+### `accounted_excerpt`
+
+Builds the size-accounted excerpt for a contract path by combining extracted sections with the unloaded-section table of contents. **The unloaded table of contents counts against the 64 KiB cap, so local byte accounting includes it whenever any heading is left out.**
+
+The table of contents lists up to `40` unloaded H2 headings (or H2 through H6 headings when the file has no H2 headings), showing each title, its UTF-8 byte length, and the remaining unloaded count if more than `40` exist. When every heading in the contract is loaded, the table of contents note is omitted.
+
+For example: a contract has 45 H2 headings and a prompt links only 2 of them. `accounted_excerpt` lists the first 40 unloaded H2 headings with their byte lengths plus a remaining count of `3`.
+
+### `project_contract`
+
+Produces an outline-preserving upload slice for `selectors` so uploads send only needed sections. **It returns empty so the caller falls back to the full file whenever any selector misses or the projected UTF-8 byte length is not strictly smaller than the full file.**
+
+- Emits matched sections in document order without repeating nested text and preserves a trailing LF when the source has one.
+- When joining disjoint sections, inserts only the nearest omitted ancestor heading line needed to close any deeper open heading so a later section never nests under an unrelated earlier heading.
+- Includes the first H1 heading line at most once before the first selected range that follows it.
+- Callers keep the whole file without projecting when the file is pinned, when any unanchored link points to the file, or when any included prompt calls `contract.read_section` or `contract.list_sections`.
+
+For example: a prompt links `### SeatLease` (under `## Records`) and `### LeaseRequest` (under `## Messages`) in a 9,989-byte contract. `project_contract` inserts `## Messages` before `### LeaseRequest` so it does not nest under `## Records`, and returns the smaller slice.
+
+### `uses_section_tools`
+
+Checks prompt text and returns `{ uses_tools: bool }` indicating whether the prompt invokes `contract.read_section` or `contract.list_sections`. **When `uses_tools` is `true`, upload keeps the entire referenced contract file so runtime section reads can see every heading.**
+
+For example: a prompt whose text references `contract.read_section` returns `{ uses_tools: true }`, keeping the full contract available during hosted execution.

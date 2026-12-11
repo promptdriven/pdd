@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/agent-mcp-setup.prompt.md
+
 use crate::skills::{executable_on_path, has_antigravity_install};
 use pdd_infra::fs_safe::{read_bounded_utf8, write_atomic_private};
 use pdd_infra::glob_regex::sha256_hex;

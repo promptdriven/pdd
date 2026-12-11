@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="224" viewBox="0 0 920 224" role="img"><title>Inputs, outputs and dependencies of fakes/factory</title><style>.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="223" rx="12" class="f14 s1a"/>
+<rect x="341" y="23" width="238" height="104" rx="10" class="f10" opacity="0.07"/>
+<rect x="340" y="20" width="240" height="104" rx="10" class="f1g s1b"/>
+<path d="M340 56V30A10 10 0 0 1 350 20H570A10 10 0 0 1 580 30V56Z" class="f10"/>
+<line x1="340" y1="90" x2="580" y2="90" class="s1a"/>
+<rect x="55.92" y="60" width="228.08" height="26" rx="6" class="f1e s1b"/>
+<rect x="55.92" y="94" width="228.08" height="26" rx="6" class="f1e s1b"/>
+<rect x="636" y="60" width="139.76" height="26" rx="6" class="f1g s1b"/>
+<rect x="636" y="94" width="139.76" height="26" rx="6" class="f1g s1b"/>
+<rect x="180" y="154" width="560" height="50" rx="10" class="f1g s1b"/>
+<rect x="342.83" y="166" width="186.59" height="26" rx="13" class="f8 s9"/>
+<circle cx="356.83" cy="179" r="8" class="f7"/>
+<rect x="537.41" y="166" width="186.59" height="26" rx="13" class="f8 s9"/>
+<circle cx="551.41" cy="179" r="8" class="f7"/>
+<g fill="none" stroke-width="1.5">
+<path d="M460 124V146" class="s6"/>
+<path d="M284 73H332M284 107H332M580 73H628M580 107H628" class="s1d"/>
+</g>
+<path d="M460 153l-5 -8h10z" class="f6"/>
+<path d="M339 107l-8 -5v10zM339 73l-8 -5v10zM635 107l-8 -5v10zM635 73l-8 -5v10z" class="f1d"/>
+<circle cx="284" cy="73" r="3" class="f1d"/>
+<circle cx="284" cy="107" r="3" class="f1d"/>
+<circle cx="580" cy="73" r="3" class="f1d"/>
+<circle cx="580" cy="107" r="3" class="f1d"/>
+<circle cx="460" cy="124" r="3" class="f6"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11.5" text-anchor="end" class="f12"><text x="564" y="43">2 operations</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="354" y="77.5">1</text><text x="354" y="111.5">2</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="55.92" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="636" y="43">OUTPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="196" y="183">EXTERNAL PORTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="356.83" y="182.5">E</text><text x="551.41" y="182.5">E</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="356" y="43">fakes/factory</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="376" y="77.5">createGreeter</text><text x="376" y="111.5">greet</text></g>
+<g font-size="11.5" class="f13"><text x="66.92" y="77">{ prefix: text }</text><text x="66.92" y="111">{ handle: text, name: text }</text><text x="647" y="77">{ handle: text }</text><text x="647" y="111">{ text: text }</text></g>
+<g font-size="11.5" class="fb"><text x="370.83" y="183">instances.store</text><text x="565.41" y="183">instances.load</text></g>
+</g>
+</svg>

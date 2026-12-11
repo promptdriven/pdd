@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Auth, reauth, gateway-grant revocation, and quota/rate-limit classifiers
 //! matching `src/accounts/cloud-client.mjs`.
 

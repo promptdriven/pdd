@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/codex-seat-visibility.prompt.md
+
 //! Pure, deterministic seat-visibility logic for `pdd-codex` and `pdd accounts status`
 //! matching `src/accounts/codex-seat-visibility.mjs` (PR #3717).
 

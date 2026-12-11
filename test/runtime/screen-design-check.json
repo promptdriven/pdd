@@ -4,11 +4,11 @@
   "criteria": [
     {
       "id": "AC1",
-      "text": "When `app-map.json` has `\"stylesheets\": []` for HTML screen `\"ledger\"` whose prompt `prompts/ledger_screen.prompt.md` links `prompts/views/ledger__stacked.ui.svg`, lint warns `Warning: SVG layout app-map.json -> prompts/ledger_screen.prompt.md: stylesheets: HTML screen \"ledger\" links prompts/views/ledger__stacked.ui.svg with no stylesheet in \"stylesheets\".`"
+      "text": "When screen manifest `app/maps/ledger.json` has `\"stylesheets\": []` for HTML screen `\"ledger\"` whose prompt `prompts/ledger_screen.prompt.md` links `prompts/views/ledger__stacked.ui.svg`, lint warns `Warning: SVG layout app/maps/ledger.json -> prompts/ledger_screen.prompt.md: stylesheets: HTML screen \"ledger\" links prompts/views/ledger__stacked.ui.svg with no stylesheet in \"stylesheets\".`"
     },
     {
       "id": "AC2",
-      "text": "When `app-map.json` lists `styles/pocket.css` defining `.btn-primary` and `.ledger-card` and `prompts/ledger_screen.prompt.md` names no class from `styles/pocket.css`, lint warns `Warning: SVG layout prompts/ledger_screen.prompt.md -> styles/pocket.css: stylesheet classes: HTML screen \"ledger\" links prompts/views/ledger__stacked.ui.svg and names no CSS class from its stylesheet (for example .btn-primary).`, and emits 0 warnings once the prompt names `.ledger-card`."
+      "text": "When screen manifest `app/maps/ledger.json` lists `styles/pocket.css` defining `.btn-primary` and `.ledger-card` and `prompts/ledger_screen.prompt.md` names no class from `styles/pocket.css`, lint warns `Warning: SVG layout prompts/ledger_screen.prompt.md -> styles/pocket.css: stylesheet classes: HTML screen \"ledger\" links prompts/views/ledger__stacked.ui.svg and names no CSS class from its stylesheet (for example .btn-primary).`, and emits 0 warnings once the prompt names `.ledger-card`."
     },
     {
       "id": "AC3",
@@ -30,7 +30,7 @@
       "input": {
         "appMaps": [
           {
-            "path": "app-map.json",
+            "path": "app/maps/ledger.json",
             "stylesheets": [],
             "screens": [
               {
@@ -71,11 +71,10 @@
           "path": "/warnings",
           "op": "equals",
           "value": [
-            "Warning: SVG layout app-map.json -> prompts/ledger_screen.prompt.md: stylesheets: HTML screen \"ledger\" links prompts/views/ledger__stacked.ui.svg with no stylesheet in \"stylesheets\"."
+            "Warning: SVG layout app/maps/ledger.json -> prompts/ledger_screen.prompt.md: stylesheets: HTML screen \"ledger\" links prompts/views/ledger__stacked.ui.svg with no stylesheet in \"stylesheets\"."
           ]
         }
-      ],
-      "model": "gpt-6.1-sol"
+      ]
     },
     {
       "step_id": "missing-css-classes",
@@ -84,7 +83,7 @@
       "input": {
         "appMaps": [
           {
-            "path": "app-map.json",
+            "path": "app/maps/ledger.json",
             "stylesheets": ["styles/pocket.css"],
             "screens": [
               {
@@ -122,8 +121,7 @@
             "Warning: SVG layout prompts/ledger_screen.prompt.md -> styles/pocket.css: stylesheet classes: HTML screen \"ledger\" links prompts/views/ledger__stacked.ui.svg and names no CSS class from its stylesheet (for example .btn-primary)."
           ]
         }
-      ],
-      "model": "gpt-6.1-sol"
+      ]
     },
     {
       "step_id": "matched-css-classes",
@@ -132,7 +130,7 @@
       "input": {
         "appMaps": [
           {
-            "path": "app-map.json",
+            "path": "app/maps/ledger.json",
             "stylesheets": ["styles/pocket.css"],
             "screens": [
               {
@@ -168,8 +166,7 @@
           "op": "equals",
           "value": []
         }
-      ],
-      "model": "gpt-6.1-sol"
+      ]
     },
     {
       "step_id": "look-styled-pass",
@@ -253,8 +250,7 @@
             }
           ]
         }
-      ],
-      "model": "gpt-6.1-sol"
+      ]
     },
     {
       "step_id": "look-dropped-stylesheet-fail",
@@ -338,8 +334,7 @@
             }
           ]
         }
-      ],
-      "model": "gpt-6.1-sol"
+      ]
     }
   ]
 }

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 use crate::rules::RawFinding;
 use pdd_core::cli_version::{current_cli_version, evaluate_cli_version_from_value};
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};

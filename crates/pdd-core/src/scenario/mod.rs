@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/scenario-compile.prompt.md
+
 pub mod checks;
 pub mod criteria;
 pub mod exact_json;

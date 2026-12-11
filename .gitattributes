@@ -3,13 +3,13 @@
 prompts/*.prompt.md linguist-detectable=true
 prompts/**/*.prompt.md linguist-detectable=true
 
-# Third-party vendored TOML parser (smol-toml, BSD-3-Clause).
-src/shared/toml/** linguist-vendored
+# Deterministic visual cards rendered by `pdd draw`.
+*.prompt.svg linguist-generated=true
 
-# Prompt-owned generated runtime and CLI code.
+# Prompt-owned Rust CLI crates, Node launcher, and Client JIT host.
 # Use linguist-detectable=false instead of linguist-generated=true so PR diffs stay expanded.
-src/*.mjs linguist-detectable=false
-src/**/*.mjs linguist-detectable=false
+crates/**/*.rs linguist-detectable=false
+runtime-jit/** linguist-detectable=false
 bin/*.mjs linguist-detectable=false
 scripts/vm-suite*.sh linguist-detectable=false
 

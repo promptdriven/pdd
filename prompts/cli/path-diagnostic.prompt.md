@@ -1,60 +1,76 @@
 # PATH, multi-manager, and cross-shell install diagnostics
 
-Own `src/path-diagnostic.mjs`, exporting:
+Finds competing `pdd` binaries across `PATH`, version managers, and login shells without changing anything on disk, and writes copy-pasteable cleanup commands.
 
-- `pathDiagnostic({ packageRoot, cwd, env, mode })`
-- `diagnoseHostInstalls(options, ports)`
-- `formatHostInstallWarnings(options, ports)`
-- `formatDualInstallWarnings(diagnosis, options)`
-- `resolveCanonicalPddTarget(binPath, options)`
-- `shortenHomePath(targetPath, home)`
+A stale `pdd` binary earlier on `PATH` or in a login shell silently runs an older release even after a person updates. Read-only checks surface hidden install conflicts while recognizing legitimate shims so clean machines never get false alarms.
 
-All exported functions are strictly read-only: they never write files, delete binaries, modify `PATH`, ask questions, or invoke package managers.
+**In short**
+- Starts when `pdd --version`, `pdd setup`, `pdd update`, or `pdd doctor` checks whether another `pdd` install shadows the running binary.
+- Limits: fast version probes cap at `2` seconds and `64 KiB`; full host scans cap at `32` version folders and `12` probes (`1500` ms default each).
+- When it fails: a timed-out or unreadable probe is skipped or marked `timeout`, and no file, shell profile, or package manager is ever changed.
 
-## Domain decisions
+![Inputs, outputs and dependencies of cli/path-diagnostic](path-diagnostic.prompt.svg)
 
-- **Backward-compatible fast `pathDiagnostic({ packageRoot, cwd, env, mode })`:**
-  - Read this package's version and executable identity locally. Discover executable `pdd` paths in order with `which -a pdd`; if `which` is unavailable, enumerate executable files in `PATH` with the same relative/empty-directory semantics. Deduplicate repeated paths; recognize symlinks to this `pdd` executable, matching Volta shims, and matching shell/cmd wrapper shims (such as `pnpm` global wrappers) as the same program.
-  - **The npm launcher is this install:** when the npm launcher started the native binary (`PDD_LAUNCHER=npm-native` and a package root with `bin/pdd.mjs`), the running install is that package's `bin/pdd.mjs`. A `PATH` entry or login shell that resolves to it is this `pdd`, not a competing install, even though the running binary sits in `node_modules/@promptdriven/pdd-<os>-<cpu>/bin/`.
-  - Probe only a shadowed first candidate with `--version` (bounded to 2 seconds and 64 KiB, with both `PDD_PATH_PROBE=1` and `PDD_PATH_DIAG_DONE=1` recursion guards). Sanitize child text to one readable line.
-  - **Quiet when clean:** for `mode: 'version'` and `mode: 'setup'`, emit `[]` when `PATH` cleanly selects this `pdd` with no conflict, no extra distinct `pdd`, and no unscoped npm `"pdd"` package. For `mode: 'workflow'`, emit a one-line shadowing warning only when shadowed (including `"$PDD_BIN"`).
-  - **Fast `--version` path:** `pathDiagnostic` NEVER spawns login shells (`zsh -lc` / `bash -lc`) or scans unrelated version-manager directories so `pdd --version` stays instant.
-  - **Unscoped npm `"pdd"` remediation:** when an unrelated or legacy unscoped npm `"pdd"` package is detected next to a `PATH` directory, recommend `npm uninstall -g pdd && npm install -g @promptdriven/pdd` (never `--force` and never the old `github:promptdriven/pdd` URL).
-- **Universal host install probing (`diagnoseHostInstalls(options, ports)`):**
-  - Accepts `options`: `{ packageRoot, currentBin, cwd, env, home, checkLoginShells = true, probeTimeoutMs = 1500, systemRoots, loginShells, maxVersionDirs = 32, maxProbes = 12 }` plus optional injected ports (`fs`, `spawnSync`, `platform`, `uid`, `homedir` accepted on either `ports` or `options`).
-  - **Pure filesystem discovery (zero subprocesses for discovery):** probes `PATH` entries in order plus common multi-manager roots:
-    - Volta (`$VOLTA_HOME/bin/pdd`, `~/.volta/bin/pdd`, and Volta `tools/image/packages/{@promptdriven/pdd,pdd}`)
-    - nvm (`$NVM_DIR/versions/node/*/bin/pdd`, `~/.nvm/versions/node/*/bin/pdd`, bounded to `maxVersionDirs` sorted newest-first)
-    - fnm (`$FNM_DIR`, `~/.local/share/fnm`, `~/Library/Application Support/fnm` under `node-versions/*/installation/bin/pdd`, `aliases/*/bin/pdd`, `current/bin/pdd`, bounded)
-    - mise & asdf (`$MISE_DATA_DIR/shims/pdd`, `~/.local/share/mise/shims/pdd`, `installs/node/*/bin/pdd`; `$ASDF_DATA_DIR/shims/pdd`, `~/.asdf/shims/pdd`, `installs/nodejs/*/bin/pdd`, bounded)
-    - pnpm (`$PNPM_HOME/pdd`, `~/Library/pnpm/pdd`, `~/.local/share/pnpm/pdd`)
-    - Global npm / Homebrew / user bin (`~/.npm-global/bin/pdd`, `$NPM_CONFIG_PREFIX/bin/pdd`, `~/.yarn/bin/pdd`, `~/.local/bin/pdd`, `/usr/local/bin/pdd`, `/opt/homebrew/bin/pdd`)
-    - Python / conda (`~/miniconda3/bin/pdd`, `~/anaconda3/bin/pdd`, `~/miniforge3/bin/pdd`, `~/mambaforge/bin/pdd`, `/opt/homebrew/anaconda3/bin/pdd`, `$CONDA_PREFIX/bin/pdd`, `$VIRTUAL_ENV/bin/pdd`). Never scan unexposed internal `uv` (`~/.local/share/uv/tools/pdd-cli/bin`) or `pipx` (`~/.local/pipx/venvs/pdd-cli/bin`) tool venv directories directly; exposed `uv`/`pipx` installs are discovered via `PATH`, `~/.local/bin/pdd`, or login-shell resolution so intentional non-colliding wrappers (such as `pdd-v1`) are not flagged.
-  - **Deduplication without false alarms:** resolve realpaths (case-insensitively on `win32`) AND recognize matching Volta shims (prioritizing `<binParent>` / `$VOLTA_HOME` / `~/.volta` ahead of Homebrew Cellar `volta-shim` targets via `<voltaHome>/tools/user/bins/pdd.json` or `tools/image/packages/...`), pnpm/npm POSIX (`$basedir` / `${basedir}`) and Windows (`%dp0%` / `%~dp0`) wrappers, mise/asdf shims (including custom `$MISE_DATA_DIR` / `$ASDF_DATA_DIR`), and a `pdd-cli` wheel's console script `<prefix>/bin/pdd` (`<prefix>\Scripts\pdd.exe` on Windows) whose prefix holds the running `site-packages/pdd_cli/_bin/pdd`, all targeting the currently running install. A running native binary without a `package.json` reports its own version. Merge aliases pointing to the same canonical target while preserving PATH order and `isCurrent`. Use the same canonical target resolution in fast `pathDiagnostic` so clean Volta/pnpm installs stay quiet on `--version` and `setup`.
-  - **Install kind classification:** classify each discovered binary into `'npm-global'`, `'volta'`, `'pnpm'`, `'homebrew'`, `'pypi'`, `'legacy-unscoped-pdd'`, `'git-checkout'`, or `'other'`, reusing [install kind](install-kind.prompt.md) plus Homebrew formula (`Cellar/pdd`) and Python/conda/shebang detection (keeping `Cellar/node/.../node_modules/@promptdriven/pdd` as `'npm-global'`, not `'homebrew'`).
-  - **Bounded version lookup and recursion guard:** read `package.json` version directly with zero subprocesses whenever available; for `pypi` installs without a `package.json` version, statically read the `Version:` header from `<prefix>/lib/python*/{site,dist}-packages/pdd_cli-*.dist-info/METADATA` (also checking `lib64/python*/...` and `<prefix>/Lib/site-packages/...` on Windows, resolving symlinked or shebang-referenced venv prefixes and reading only the header bytes before any blank line) with zero subprocesses; otherwise fall back to probing `--version` (skipping direct Windows `.cmd`/`.bat` spawns) with `timeout: probeTimeoutMs` (default `1500` ms, clamped `100..5000`), `maxBuffer: 65536`, `stdio: ['ignore', 'pipe', 'pipe']`, and `PDD_PATH_DIAG_DONE: '1'` + `PDD_PATH_PROBE: '1'` + `PDD_NO_UPDATE_CHECK: '1'`. When `env.PDD_PATH_DIAG_DONE === '1'` or `env.PDD_PATH_PROBE === '1'`, skip all subprocess probes (both version probes and login-shell probes).
-  - **Login non-interactive subshell parity:** when `checkLoginShells` (accepted on `options` or `ports`) is `true` and recursion guards are absent, probe available POSIX login shells (`/bin/zsh`, `/bin/bash` by default; skipped on `win32` or when shell binary is absent) with a constant argv `['-lc', LOGIN_PROBE_CMD]` (zero path or user-data interpolation into shell strings; rejects aliases/functions in-shell!) and bounded `probeTimeoutMs` (`1500` ms). Require exit status `0`, the tagged `__PDD_WHICH__=` marker with a path value, and (when `spawnSync` is not injected) an existing executable file. Resolve the reported path using the same deduplication rules and mark `status` as `'match'`, `'mismatch'`, `'not-found'`, `'timeout'`, or `'skipped'`. Any `'mismatch'` records the conflicting path, version, kind, and safe remediation command.
-  - **Actionable single-command remediation & output sanitization:** compute a copy-pasteable, shell-safe cleanup command for every non-current install based on kind (`volta uninstall @promptdriven/pdd` / `volta uninstall pdd`, `npm uninstall -g @promptdriven/pdd [--prefix '...']`, `npm uninstall -g pdd [--prefix '...']`, `pnpm remove -g @promptdriven/pdd`, `brew uninstall pdd`, `uv tool uninstall pdd-cli`, `pipx uninstall pdd-cli`, `pip uninstall pdd-cli`, Git-checkout PATH removal hint, or `rm -f <quoted-path>`). Never wrap `~` inside single quotes; quote paths safely (using ANSI-C `$'...'` escaping when control characters are present) and strip ANSI/control characters from all formatted warning lines. Handle missing or empty `$HOME` cleanly without scanning relative `cwd` paths.
-- **Proactive warnings (`formatDualInstallWarnings` & `formatHostInstallWarnings`):**
-  - Return `[]` when `diagnosis.hasConflict` is `false`.
-  - Otherwise return concise warning lines naming each duplicate install, login-shell split, or unscoped npm `"pdd"` conflict with its single-command remediation and a pointer to `pdd doctor`. Used by `pdd setup` and `pdd update` (never by `pdd --version`).
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-## Public contract
+## Interface
 
-`diagnoseHostInstalls(options, ports)` returns:
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `path_diagnostic` | `{ package_root, cwd, env, mode: "version" \| "setup" \| "workflow" }` | `{ lines: text[] }` | — | `install-kind.classify_install_kind`, `fs.stat`, `process.spawn` |
+| `diagnose_host_installs` | `{ package_root?, current_bin?, cwd, env, home?, check_login_shells: bool, probe_timeout_ms? }` | [PathDiagnostic](../../contracts/cli.md#pathdiagnostic) | — | `install-kind.classify_install_kind`, `fs.stat`, `fs.read`, `process.spawn` |
+| `format_host_install_warnings` | `{ diagnosis, home? }` | `{ lines: text[] }` | — | — |
+| `shorten_home_path` | `{ target_path: text, home?: text }` | `{ display_path: text }` | — | — |
 
-- `current`: `{ path, realPath, packageRoot, version, kind, prefix, packageName }`
-- `installs`: array of deduplicated install records `{ path, aliases, realPath, version, versionTimedOut, kind, prefix, packageName, source, onPath, pathIndex, isCurrent, shadowsCurrent, remediation }`
-- `pathSelected`: `{ path, realPath, version, isCurrent, kind } | null`
-- `shadowedOnPath`: boolean
-- `duplicates`: array of non-current install records
-- `unscopedNpm`: `{ foreign: string | null, legacy: string | null, remediation: string | null }`
-- `loginShells`: array of `{ shell, name, status, resolvedPath, realPath, version, kind, remediation }`
-- `shellSplits`: array of login shell records where `status === 'mismatch'`
-- `hasConflict`: boolean (`shadowedOnPath || duplicates.length > 0 || shellSplits.length > 0 || Boolean(unscopedNpm.foreign || unscopedNpm.legacy)`)
+## External ports
+
+- `fs.stat`
+- `fs.read`
+- `process.spawn`
 
 ## Dependencies
 
-- Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before changing this prompt.
-- Uses `shortenHomePath`, [install kind](install-kind.prompt.md) (`classifyInstallKind`, `quoteShellArg`, `resolveInstalledRoot`), and `src/shared/package-root.mjs`.
-- Navigation only: [CLI](pdd-cli.prompt.md), [Host doctor](doctor.prompt.md), and [CLI update](cli-update.prompt.md) consume these helpers.
+- [Global installation kind and Volta detection](install-kind.prompt.md)
+- [PathDiagnostic](../../contracts/cli.md#pathdiagnostic)
+- [InstallState](../../contracts/setup.md#installstate)
+
+</details>
+
+## Finding a shadowed install with Dev
+
+Dev updates `pdd` with Volta to `0.2.1`, then runs `pdd doctor`. The diagnostic sees that Dev's running binary lives under `~/.volta/bin/pdd`, walks `PATH` and common manager folders, and spots an older global npm binary at `/usr/local/bin/pdd` (`0.1.9`). It reads that binary's sibling `package.json` without spawning a subprocess and checks `/bin/zsh` with a fixed login-shell probe. Both checks finish in under a second without touching any file. The formatter prints two warning lines telling Dev to run `npm uninstall -g @promptdriven/pdd` and pointing to `pdd doctor`.
+
+## Read-only checks and deduplication
+
+**This module never writes files, deletes binaries, edits `PATH`, prompts, or runs a package manager.**
+
+Two installs count as the same running binary when they are symlinks to the same file, an npm-native launcher pair (`PDD_LAUNCHER=npm-native` with `bin/pdd.mjs` and its platform binary), Volta shims, pnpm or npm POSIX and Windows wrappers, mise or asdf shims, or PyPI `pdd-cli` console scripts pointing to the active wheel binary. Before spawning `--version` on another candidate, the diagnostic reads versions statically from `package.json` or PyPI `pdd_cli-*.dist-info/METADATA`. Whenever `PDD_PATH_PROBE=1` or `PDD_PATH_DIAG_DONE=1` is set in the environment, subprocess version probes and login-shell probes are skipped so probes never recurse.
+
+### `path_diagnostic`
+
+Checks `PATH` quickly for a shadowed `pdd` binary and returns concise warning lines, or an empty list when clean.
+
+It walks `PATH` entries in order, deduplicates aliases pointing to the running install, and probes only a shadowed first candidate with `--version` capped at `2` seconds and `64 KiB` with `PDD_PATH_PROBE=1` and `PDD_PATH_DIAG_DONE=1` set. **It never spawns login shells or scans unrelated version-manager roots, so `pdd --version` stays instant.** For example: if `/usr/local/bin/pdd` is a symlink to the running Volta install, it deduplicates the alias and returns `[]`.
+
+### `diagnose_host_installs`
+
+Audits the running `pdd` binary, competing installs across version managers, unscoped legacy npm packages, and POSIX login-shell `PATH` parity.
+
+It scans `PATH` plus common manager locations (Volta, nvm, fnm, mise, asdf, pnpm, global npm, Homebrew, `~/.local/bin`, and Python or conda) capped at `32` version folders and `12` subprocess probes (`1500` ms default timeout). It never scans unexposed internal `uv` or `pipx` virtualenv directories directly so non-colliding wrappers are not flagged.
+
+When `check_login_shells` is `true` on POSIX without recursion guards, it probes available `/bin/zsh` and `/bin/bash` using a fixed `-lc` command with no user-path interpolation, ignoring shell aliases and functions, requiring exit `0` and the tagged `__PDD_WHICH__=` path marker, and classifying each shell as `match`, `mismatch`, `not-found`, `timeout`, or `skipped`.
+
+**It sets `has_conflict` to `true` whenever `PATH` is shadowed, another competing install exists, a login shell disagrees, or an unscoped npm `pdd` package is present.** For example: if the current shell runs `~/.volta/bin/pdd` while `/bin/zsh -lc` resolves `/opt/homebrew/bin/pdd`, the report marks `path_split: true` and `has_conflict: true`.
+
+### `format_host_install_warnings`
+
+Formats safe, single-command cleanup advice for each competing install and adds a pointer to `pdd doctor`.
+
+When `diagnosis.has_conflict` is `false`, it returns `[]`. Otherwise it strips ANSI and control bytes from every line and picks the matching cleanup command for each competing install kind: `volta uninstall ...`, `npm uninstall -g ...`, `pnpm remove -g ...`, `brew uninstall pdd`, `uv tool uninstall pdd-cli`, `pipx uninstall pdd-cli`, `pip uninstall pdd-cli`, or a shell-quoted `rm -f` command. **It never wraps `~` in single quotes, because single quotes stop the shell from expanding the home folder.** For example: a competing install under `~/bin/pdd` prints `rm -f ~/bin/pdd` rather than `rm -f '~/bin/pdd'`.
+
+### `shorten_home_path`
+
+Replaces a leading `home` directory prefix with `~` for readable warning output while leaving all other paths unchanged.
+
+**It replaces the prefix only at a full path boundary so sibling folder names are never mangled.** For example: with `home` set to `/home/dev`, `/home/dev/.local/bin/pdd` becomes `~/.local/bin/pdd`, while `/home/dev2/pdd` stays `/home/dev2/pdd`.

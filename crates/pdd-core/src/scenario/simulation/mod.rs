@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/scenario-compile.prompt.md
+
 //! Universal simulation binding defaults, 1-line compact shorthands, and offline
 //! structural + `initial_world` + `scalar-input` validation matching `prompt-runtime`.
 

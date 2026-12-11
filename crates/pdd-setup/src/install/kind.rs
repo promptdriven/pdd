@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/install-kind.prompt.md
+
 use pdd_infra::fs_safe::{current_uid, read_json_object_quiet};
 use regex::Regex;
 use std::collections::BTreeMap;

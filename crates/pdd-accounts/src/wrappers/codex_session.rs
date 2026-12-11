@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-codex.prompt.md
+
 //! Dedicated PDD Codex launcher (`pdd-codex`) matching `src/pdd-codex.mjs`.
 //!
 //! Shares one `~/.codex` home + one PID-refcounted runtime dir per machine, passes gateway

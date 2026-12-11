@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/secret-redaction.prompt.md
+
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};

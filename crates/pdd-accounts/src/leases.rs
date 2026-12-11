@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Layer 4: Cloud account leasing, pool login selection, and exhaustion/rotation reporting
 //! matching `src/accounts/cloud-leases.mjs`.
 

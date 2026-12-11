@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/metrics-command.prompt.md
+
 //! CLI parsing, `machine.json` + `WORKFLOW.md` config loading, GitHub GraphQL/REST
 //! fetching, local ledger loading, and `run_universal_metrics` entry point.
 

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 use crate::rules::diff_spotlight::find_conflict_markers;
 use crate::rules::scope::is_contract_doc_path;
 use crate::rules::RawFinding;

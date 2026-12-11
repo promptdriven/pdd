@@ -1,31 +1,70 @@
 # Scenario size hygiene
 
-Own `src/core/lint/scenario-hygiene.mjs`. Evaluate parsed PDD scenario documents offline against configurable step and serialized state byte limits while tracking declared simulated ports as factual structural context, so oversized scenarios surface as non-blocking `scenario-oversized` advisories recommending focused companion files (`tests/<story>.<focus>.json`). Run purely in memory with zero AI calls, zero network calls, and zero file writes.
+Checks a parsed scenario file offline against step count and serialized state byte limits, and warns when a scenario grows too large to stay focused.
 
-## Domain decisions
+Oversized scenarios bundle unrelated behaviors into one brittle run that is slow to debug and hard to review. Counting simulated ports or guessing call caps would raise false alarms on normal 10 to 15 step scenarios, so the check uses concrete size limits only.
 
-- **Evidence-calibrated defaults:** Default `DEFAULT_SCENARIO_MAX_STEPS` is `15` (matching `stories.md` cap `15` steps; live hosted-interpreter scaling confirmed 10–15 sequential mutating steps pass cleanly without state-copy drift) and `DEFAULT_SCENARIO_MAX_WORLD_BYTES` is `16384` bytes (16 KiB across serialized `initial_world` and `seeds`).
-- **Non-blocking default:** `scenario-oversized` always emits `defaultSeverity: 'warn'` so offline lint exits `0` unless a repository explicitly sets `"rules": { "scenario-oversized": "error" }` in `pdd.json` (or `"off"` to suppress).
-- **No client-side call-cap guesswork:** `pdd` does not impose a client-side `max_calls` shrink-clamp (`prompt-runtime` owns execution caps). Never compare scenarios against a guessed client call cap and never multiply declared `simulation` port totals by step count (a scenario's `simulation` map may list ports unused on most steps). Count distinct keys in plain-object `doc.simulation` as `simulated_ports` for informational context only; when an oversized scenario declares simulated ports, include `(<simulated_ports> simulated port[s])` in the finding detail.
-- **Companion path guidance:** Given scenario path `dir/stem.json`, derive `<story>` as the prefix before the first `.` in `stem` (or `stem` when no `.` exists) and suggest `dir/<story>.<focus>.json` (defaulting to `tests/<story>.<focus>.json`).
+**In short**
+- Starts when offline `pdd lint` checks a parsed Story scenario document.
+- Limits: default `15` steps and `16384` bytes (`16 KiB`) across compact `initial_world` plus `seeds`.
+- When it fails: `oversized` is `true` with non-blocking `scenario-oversized` (`defaultSeverity: "warn"`) and companion split advice; offline lint still exits `0` unless the repo overrides severity to `"error"`.
 
-| Metric | Formula | Default limit | Reason string when exceeded |
-| --- | --- | --- | --- |
-| `steps` | `doc.steps.length` | `15` (`maxSteps`) | `<steps> scenario steps (limit: <maxSteps>)` |
-| `state_bytes` | UTF-8 byte length of compact JSON `initial_world` (when present) + `seeds` (when present) | `16384` (`maxWorldBytes`) | `<state_bytes> serialized state bytes (limit: <maxWorldBytes>)` |
-| `simulated_ports` | Key count of plain-object `doc.simulation` (`0` otherwise) | Informational only (no limit) | Never triggers `scenario-oversized` on its own; shown as `(<simulated_ports> simulated port[s])` when non-zero on an oversized finding |
+![Inputs, outputs and dependencies of cli/scenario-hygiene](scenario-hygiene.prompt.svg)
 
-## Public contract
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-- `DEFAULT_SCENARIO_MAX_STEPS = 15`, `DEFAULT_SCENARIO_MAX_WORLD_BYTES = 16384`.
-- `evaluateScenarioHygiene(doc, { path = 'tests/story.json', maxSteps = 15, maxWorldBytes = 16384 } = {})`: pure, never mutates `doc`.
-  - When `doc` is not a plain object, `!Array.isArray(doc.steps)`, `Array.isArray(doc.cases)`, or `String(doc.schema_version ?? '').startsWith('pdd.native-cases.')`, return `{ oversized: false, metrics: { steps: 0, state_bytes: 0, simulated_ports: 0 }, reasons: [], finding: null }`.
-  - Use integer `maxSteps` (`>= 1`, fallback `15`) and `maxWorldBytes` (`>= 1`, fallback `16384`).
-  - Collect exceeded reasons in table order (`steps`, `state_bytes`).
-  - When `reasons` is empty, return `{ oversized: false, metrics, reasons: [], finding: null }`.
-  - When `reasons` is non-empty, return `{ oversized: true, metrics, reasons, finding }` where `finding` is `{ filePath: path, line: 1, order: 12, code: 'scenario-oversized', category: 'scenario hygiene', defaultSeverity: 'warn', detail, fix, rerun: 'pdd lint' }`, with `detail` formatted as `Scenario "<path>" has <reasons joined by " and "><portNote>.` (where `<portNote>` is `""` when `simulated_ports === 0`, `" (1 simulated port)"` when `simulated_ports === 1`, and `" (<simulated_ports> simulated ports)"` when `simulated_ports > 1`), and `fix` set to `Split into focused companion scenarios (<companionPath>) or adjust "lint.scenario" in pdd.json`.
-- `collectScenarioHygieneFindings({ realRoot, scenarioPaths = [], readFile, scenarioConfig = {} } = {})`: deduplicate and sort candidate scenario paths via the shared `isCandidateScenarioJsonPath` classifier in `src/shared/test-paths.mjs` (skipping fixtures, tooling configs, `cases.json` / `*-cases.json` / `*.cases.json`, `app-map.json` / `*.app-map.json`, unreadable, non-JSON, and native-cases files), evaluate each with `evaluateScenarioHygiene` using `scenarioConfig` overrides (`{ maxSteps, maxWorldBytes }`), and return the array of non-null `finding` objects.
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `evaluateScenarioHygiene` | `{ doc, options?: { path?, maxSteps?, maxWorldBytes? } }` | `{ oversized: bool, metrics: { steps, state_bytes, simulated_ports }, reasons: text[], finding? }` | — | — |
 
 ## Dependencies
 
-None.
+- [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
+- [LintFinding](../../contracts/lint-and-prove.md#lintfinding)
+
+</details>
+
+## One hygiene check from start to finish
+
+Priya runs `pdd lint` on `tests/ledger.json`, which has `15` steps and `15` bytes of `initial_world`. The check measures `steps: 15`, `state_bytes: 15`, and `simulated_ports: 0`. Both numbers stay at or below the default limits of `15` steps and `16384` bytes. It returns `oversized: false`, empty `reasons`, and `finding: null`. When Priya adds a 16th step, the check returns `oversized: true` with a non-blocking `scenario-oversized` warning suggesting `tests/ledger.<focus>.json`. **A normal 15-step scenario with any number of simulated ports passes with zero warnings.**
+
+## Measuring scenario size
+
+### `evaluateScenarioHygiene`
+
+Inspects one parsed scenario object purely in memory without mutating `doc` or reading files, and returns `{ oversized, metrics, reasons, finding }`.
+
+**Only step count and compact serialized state bytes can trigger `scenario-oversized`; simulated ports are recorded for context only.**
+
+If `doc` is not a plain object, lacks an array `steps`, carries an array `cases`, or has a `schema_version` starting with `pdd.native-cases.`, the check treats it as out of scope and returns `{ oversized: false, metrics: { steps: 0, state_bytes: 0, simulated_ports: 0 }, reasons: [], finding: null }`.
+
+Limits default to `maxSteps: 15` and `maxWorldBytes: 16384` (`16 KiB`). Callers may supply `path`, `maxSteps`, and `maxWorldBytes` inside `options` (or at the top level). Any non-integer override or integer below `1` falls back to its default.
+
+The check measures three metrics and tests the two limits in order (`steps` first, then `state_bytes`):
+
+| Metric | How it is measured | Default limit | Reason text when exceeded |
+|---|---|---|---|
+| `steps` | Length of `doc.steps` | `15` | `<steps> scenario steps (limit: <maxSteps>)` |
+| `state_bytes` | UTF-8 byte length of compact JSON `initial_world` (when present) plus compact JSON `seeds` (when present) | `16384` | `<state_bytes> serialized state bytes (limit: <maxWorldBytes>)` |
+| `simulated_ports` | Distinct key count of plain-object `doc.simulation` (`0` otherwise) | None (context only) | Appends ` (1 simulated port)` or ` (<N> simulated ports)` to the finding detail when non-zero |
+
+When neither limit is exceeded, `oversized` is `false`, `reasons` is `[]`, and `finding` is `null`. Never compare against a guessed call cap and never multiply `simulated_ports` by `steps`.
+
+When one or both limits are exceeded, `oversized` is `true` and `finding` is:
+
+- `filePath`: `path`
+- `line`: `1`
+- `order`: `12`
+- `code`: `"scenario-oversized"`
+- `category`: `"scenario hygiene"`
+- `defaultSeverity`: `"warn"`
+- `detail`: ``Scenario "<path>" has <reasons joined by " and "><portNote>.``
+- `fix`: ``Split into focused companion scenarios (<companionPath>) or adjust "lint.scenario" in pdd.json``
+- `rerun`: `"pdd lint"`
+
+To build `<companionPath>` from `dir/stem.json`, take `<story>` as the prefix before the first `.` in `stem` (or `stem` when there is no dot) and form `dir/<story>.<focus>.json` (defaulting to `tests/<story>.<focus>.json`).
+
+For example: `tests/ledger.json` with `16` steps and `0` simulated ports produces `oversized: true`, `finding.code: "scenario-oversized"`, `finding.defaultSeverity: "warn"`, detail containing `16 scenario steps (limit: 15)`, and fix containing `tests/ledger.<focus>.json`. Meanwhile `tests/connector.approved-chat.json` with `6` steps and `10` simulated ports produces `oversized: false`, `metrics.simulated_ports: 10`, and `finding: null`.

@@ -1,62 +1,105 @@
 # Test ergonomics decision core
 
-Own `src/core/test-ergonomics.mjs`: pure deterministic option planning, unresolved batch row selection, auto-reconciliation preflight planning, and single-scenario sibling-criteria classification for `pdd test`. Perform zero filesystem, Git, network, or AI I/O; never mutate caller inputs.
+Plans `pdd test` ergonomics flags (`--affected --files` and `--retry-unresolved`), chooses non-passed rows from saved batches, decides when to auto-reconcile stale reservations, and checks whether a targeted companion scenario covers its Story alongside siblings.
 
-## Domain decisions
+Developers rely on fast dry runs, targeted retries, and single-file slices during tight feedback loops. Bad flag combinations, unsafe scenario paths, or unguarded single-file runs could spend unneeded AI calls, drop failed tests during retry, or mark an incomplete Story as passed.
 
-1. **Batch ID format:** a valid local batch ID matches `/^\d{8}-\d{6}-[a-z0-9]{4}$/`. Reject non-strings, whitespace-padded strings, and malformed values with exit code `2`.
-2. **Safe repository-relative scenario paths:** accept only non-empty strings without leading `/`, Windows drive prefix (`^[A-Za-z]:`), `\`, ASCII control characters (`\x00-\x1f`, `\x7f`), or empty / `.` / `..` / `.git` (case-insensitive) segments. Reject unsafe paths into `invalid_paths` and never enqueue them for retry.
-3. **Option precedence and compatibility (`planTestErgonomicsOptions`):**
-   - Inspect `{ words, options }` where `words` is an array of string operands and `options` is a map of parsed CLI flags to boolean/string/number values.
-   - Evaluate in order:
+**In short**
+- Starts when `pdd test` parses ergonomics flags, retries a saved batch, checks for stale reservations before dispatch, or grades a targeted companion scenario.
+- Limits: batch IDs match `^\d{8}-\d{6}-[a-z0-9]{4}$`, auto-reconcile timeouts clamp to `[100, 60000]` ms (default `10000` ms), zero I/O, and zero AI calls.
+- When it says no: bad flags or batch IDs exit `2` with `0` AI calls, unsafe paths move into `invalid_paths`, and any uncovered Story criterion blocks a targeted slice from passing.
 
-| Condition | Result `mode` | Allowed flags | Failure outcome |
-|---|---|---|---|
-| `--retry-unresolved` present | `"retry-unresolved"` | `--retry-unresolved`, `--json`, `--details`, `--timeout`, `--batch-timeout`, `--max-calls`, `--max-total-calls`, `--no-restart-replacement`, `--fresh`, `--cache-clear` | Exit `2` on non-matching batch ID, any operand in `words`, or any disallowed option |
-| `--affected === true` and `--files === true` | `"affected-files"` | `--affected`, `--files`, `--json`, `--app-map` | Exit `2` on any operand in `words` or any disallowed option |
-| `--affected` and `--files` both present (not `undefined`) with either value `!== true` | `"invalid"` | none | Exit `2` |
-| All other inputs | `"passthrough"` | caller-owned | `handled: false`, `exit_code: 0` |
+![Inputs, outputs and dependencies of cli/test-ergonomics](test-ergonomics.prompt.svg)
 
-   - Reject combining `--retry-unresolved` with `--affected` or `--files` as `"invalid"` (exit `2`).
-   - Return fresh `{ handled, mode, exit_code, ai_calls, error, batch_id, forwarded_options }`. For `"affected-files"`, `ai_calls` is `0`; for `"retry-unresolved"`, `batch_id` is the valid batch ID and `forwarded_options` holds all allowed options other than `--retry-unresolved` (normalizing `--json` boolean); for `"invalid"`, `handled: true`, `exit_code: 2`, `ai_calls: 0`, and `error` is a single non-empty diagnostic sentence.
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-4. **Non-passed scenario selection (`selectUnresolvedBatchTests`):**
-   - Inputs: `{ batch_id, rows, receipts_by_id }` where each row has `{ test, state, recovery_state, note_code, request_ids, failed_check_count, refusal_count }` (optional fields default to `null` / `0` / `[]`) and `receipts_by_id` is an optional map from request ID string to terminal receipt state string (`"passed"`, `"failed"`, `"refused"`, `"unknown"`, `"not_run"`, etc.).
-   - Resolve each row's effective state:
-     - If the row's latest request ID (`request_ids` last element) maps in `receipts_by_id` to a terminal state (`"passed"`, `"failed"`, `"refused"`), that receipt state takes precedence over stale open states (`"sending"`, `"queued"`, `"running"`, `"waiting"`, `"unknown"`, `"partial"`), except when `note_code === "criteria-not-checked"` or `failed_check_count > 0` or `refusal_count > 0`.
-     - Otherwise use `recovery_state` when non-empty string, else `state`.
-   - A row is **passed** ONLY when its effective state is `"passed"`, `note_code !== "criteria-not-checked"`, `failed_check_count === 0`, and `refusal_count === 0`.
-   - Every other row (`"partial"`, `"unknown"`, `"not_run"`, `"not run"`, `"failed"`, `"refused"`, `"sending"`, `"queued"`, `"running"`, `"waiting"`, `"ready"`, or missing/unrecognized state) is **non-passed** and MUST be included in `retry_tests` (in first-seen row order, deduplicated).
-   - If the same `test` path appears multiple times in `rows`, any non-passed occurrence wins over an earlier passed occurrence.
-   - Return `{ batch_id, retry_tests, passed_tests, skipped_count, all_passed, invalid_paths }` where `skipped_count === passed_tests.length` and `all_passed === (retry_tests.length === 0 && invalid_paths.length === 0)`.
+## Interface
 
-5. **Auto-reconciliation preflight planning (`planAutoReconcile`):**
-   - Inputs: `{ options, stale_batches, default_timeout_ms, configured_timeout_ms }` where `stale_batches` is an array of `{ batch_id, expired_count, within_ttl_count }` records for prior unresolved batches of the current repository.
-   - Non-dispatch flags: `--files`, `--app-map`, `--explain-bindings`, `--read`, `--retry`, `--retry-unresolved`, `--reconcile`, `--reconcile-stale`, `--request`, `--screen`, `--drawing`, `--look`, `--lint`, `--local`, `--bind-criteria`, `--target`.
-   - If any non-dispatch flag is present (value not `undefined` and not `false`), return `should_reconcile: false`, `reason: "non-dispatch-mode"`, `stale_batches: []`, `expired_count: 0`, `within_ttl_count: 0`, `timeout_ms: 0`.
-   - Filter `stale_batches` to valid batch IDs whose `expired_count + within_ttl_count > 0`; deduplicate by `batch_id` (sorted ASCII-lexicographically). If none remain, return `should_reconcile: false`, `reason: "no-stale-reservations"`, `stale_batches: []`, `expired_count: 0`, `within_ttl_count: 0`, `timeout_ms: 0`.
-   - Otherwise compute `timeout_ms`: parse positive finite `configured_timeout_ms` (else `default_timeout_ms`, else `10000`) and clamp to integer `[100, 60000]`. Return `should_reconcile: true`, `reason: "stale-reservations-present"`, `stale_batches` (sorted array of `batch_id` strings), `expired_count` (sum of non-negative integers), `within_ttl_count` (sum of non-negative integers), and `timeout_ms`.
-
-6. **Single-scenario sibling-criteria classification (`classifyTargetedScenarioCriteria`):**
-   - Inputs: `{ explicit_scenario_paths, target_test_path, story_criteria_ids, own_checked_ids, sibling_checked_ids }` (all string arrays except `target_test_path` string).
-   - `is_targeted_slice`: `true` iff `explicit_scenario_paths` contains `target_test_path`.
-   - Deduplicate `story_criteria_ids` preserving order. Let `ownSet` be the subset of `story_criteria_ids` present in `own_checked_ids`, and `siblingSet` be the subset of `story_criteria_ids` present in `sibling_checked_ids`.
-   - `sibling_covered_ids`: IDs in `story_criteria_ids` that are NOT in `ownSet` and ARE in `siblingSet`.
-   - `uncovered_ids`: IDs in `story_criteria_ids` that are NOT in `ownSet` and NOT in `siblingSet`.
-   - `can_pass_as_targeted_slice`: `true` iff `is_targeted_slice === true` AND `story_criteria_ids.length > 0` AND `ownSet.size > 0` AND `uncovered_ids.length === 0`.
-   - Return `{ is_targeted_slice, own_checked_count: ownSet.size, sibling_covered_ids, uncovered_ids, can_pass_as_targeted_slice }`.
-
-## Public contract
-
-Export four synchronous pure functions from `src/core/test-ergonomics.mjs` plus constants `AUTO_RECONCILE_DEFAULT_TIMEOUT_MS` (`10000`), `AUTO_RECONCILE_MIN_TIMEOUT_MS` (`100`), `AUTO_RECONCILE_MAX_TIMEOUT_MS` (`60000`), `isValidBatchId(value)`, and `isSafeScenarioPath(value)`:
-
-- `planTestErgonomicsOptions({ words, options })`
-- `selectUnresolvedBatchTests({ batch_id, rows, receipts_by_id })`
-- `planAutoReconcile({ options, stale_batches, default_timeout_ms, configured_timeout_ms })`
-- `classifyTargetedScenarioCriteria({ explicit_scenario_paths, target_test_path, story_criteria_ids, own_checked_ids, sibling_checked_ids })`
-
-All four functions accept missing/undefined optional fields fail-closed without throwing on malformed caller data (normalizing non-arrays to `[]`, non-objects to `{}`), and never mutate their inputs.
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `planTestErgonomicsOptions` | `{ words: text[], options }` | `{ handled: bool, mode, exit_code: int, ai_calls: int, error?, batch_id?, forwarded_options }` | — | — |
+| `selectUnresolvedBatchTests` | `{ batch_id: text, rows, receipts_by_id? }` | `{ batch_id, retry_tests: text[], passed_tests: text[], skipped_count: int, all_passed: bool, invalid_paths: text[] }` | — | — |
+| `planAutoReconcile` | `{ options, stale_batches, default_timeout_ms?, configured_timeout_ms? }` | `{ should_reconcile: bool, reason, stale_batches: text[], expired_count: int, within_ttl_count: int, timeout_ms: int }` | — | — |
+| `classifyTargetedScenarioCriteria` | `{ explicit_scenario_paths: text[], target_test_path: text, story_criteria_ids: text[], own_checked_ids: text[], sibling_checked_ids: text[] }` | `{ is_targeted_slice: bool, own_checked_count: int, sibling_covered_ids: text[], uncovered_ids: text[], can_pass_as_targeted_slice: bool }` | — | — |
 
 ## Dependencies
 
-None. All four operations are pure deterministic functions over supplied data.
+- [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
+
+</details>
+
+## One recovery run from start to finish
+
+Clara ran a 5-scenario check batch `20261125-100000-ab12` where `tests/calc.json` passed and 4 other scenarios ended as `partial`, `unknown`, `not_run`, and `failed`. She runs `pdd test --retry-unresolved 20261125-100000-ab12`. The option planner validates the batch ID before any network call and returns `mode: "retry-unresolved"` with `exit_code: 0`. Next, batch row selection skips `tests/calc.json` (`skipped_count: 1`) and queues the 4 non-passed scenarios in first-seen order. Auto-reconcile sees `--retry-unresolved` is a non-dispatch route and skips preflight work with `timeout_ms: 0`. **Every decision here is pure, never mutates caller inputs, and normalizes missing optional arrays or objects without throwing.**
+
+## Shared ID and path guards
+
+A valid local batch ID is a string matching `^\d{8}-\d{6}-[a-z0-9]{4}$` with no surrounding whitespace. A safe repo-relative scenario path is non-empty, has no leading `/`, no Windows drive prefix, no backslashes, no ASCII control characters, and no empty, `.`, `..`, or `.git` (case-insensitive) segments.
+
+**Unsafe scenario paths never enter `retry_tests`; they are isolated into `invalid_paths`.**
+
+For example: `20261125-100000-ab12` is a valid batch ID, while `"not-a-batch"` or `" 20261125-100000-ab12 "` is rejected with exit `2`; and `../escape.json` or `.git/x.json` lands in `invalid_paths`.
+
+## Planning flags and retries
+
+### `planTestErgonomicsOptions`
+
+Classifies `--retry-unresolved` and `--affected --files` flag combinations before authentication or network work and returns `{ handled, mode, exit_code, ai_calls, error, batch_id, forwarded_options }`.
+
+**Read these four cases from top to bottom; the first match decides the mode and whether the caller stops with exit `2`.**
+
+| # | Case | `mode` | Allowed flags | Failure outcome |
+|---|---|---|---|---|
+| 1 | `--retry-unresolved` is present | `"retry-unresolved"` | `--retry-unresolved`, `--json`, `--details`, `--timeout`, `--batch-timeout`, `--max-calls`, `--max-total-calls`, `--no-restart-replacement`, `--fresh`, `--cache-clear` | Invalid batch ID, any operand in `words`, or any other option (including `--affected` or `--files`) → `mode: "invalid"`, `handled: true`, `exit_code: 2`, `ai_calls: 0`, one non-empty `error` sentence |
+| 2 | `--affected` is `true` and `--files` is `true` | `"affected-files"` | `--affected`, `--files`, `--json`, optional screen-map path flag | Any operand in `words` or any other option → `mode: "invalid"`, `handled: true`, `exit_code: 2`, `ai_calls: 0`, one non-empty `error` sentence |
+| 3 | `--affected` and `--files` are both present, with either not `true` | `"invalid"` | None | `handled: true`, `exit_code: 2`, `ai_calls: 0`, one non-empty `error` sentence |
+| 4 | All other inputs | `"passthrough"` | Caller-owned | `handled: false`, `exit_code: 0`, `error: null` |
+
+On a valid `"affected-files"` plan, `handled` is `true`, `exit_code` is `0`, `ai_calls` is `0`, and `error` is `null`. On a valid `"retry-unresolved"` plan, `handled` is `true`, `exit_code` is `0`, `error` is `null`, `batch_id` holds the validated ID, and `forwarded_options` holds all allowed flags except `--retry-unresolved`.
+
+For example: `{ words: [], options: { "--affected": true, "--files": true, "--json": true } }` returns `handled: true`, `mode: "affected-files"`, `exit_code: 0`, `ai_calls: 0`, `error: null`; whereas `{ words: [], options: { "--retry-unresolved": "not-a-batch" } }` returns `handled: true`, `mode: "invalid"`, `exit_code: 2`, `ai_calls: 0`, and a non-null `error`.
+
+### `selectUnresolvedBatchTests`
+
+Splits a saved check batch into confirmed passed tests (`passed_tests`) and non-passed tests needing retry (`retry_tests`), returning `{ batch_id, retry_tests, passed_tests, skipped_count, all_passed, invalid_paths }`.
+
+**A row counts as passed only when its effective state is `"passed"`, `note_code` is not `"criteria-not-checked"`, `failed_check_count` is `0`, and `refusal_count` is `0`.**
+
+To find each row's effective state: look up the row's latest `request_ids` entry in `receipts_by_id`. A terminal receipt (`"passed"`, `"failed"`, or `"refused"`) overrides an open state (`sending`, `queued`, `running`, `waiting`, `unknown`, `partial`), except when `note_code` is `"criteria-not-checked"`, `failed_check_count > 0`, or `refusal_count > 0`. Without an applicable terminal receipt, use non-empty `recovery_state`, else `state`.
+
+Valid-path rows that pass go into `passed_tests`; every other valid-path row goes into `retry_tests` in first-seen deduplicated order. If the same `test` path appears twice and either occurrence is non-passed, the non-passed status wins and moves it to `retry_tests`. `skipped_count` equals the length of `passed_tests`. `all_passed` is `true` only when both `retry_tests` and `invalid_paths` are empty.
+
+For example: `tests/other.json` has `state: "unknown"` and `request_ids: ["req-2"]`, and `receipts_by_id["req-2"]` is `"passed"` with `0` failed checks and `0` refusals. Its effective state resolves to `"passed"`, so it moves into `passed_tests` and `retry_tests` stays empty (`all_passed: true`).
+
+## Auto-reconciliation and targeted slices
+
+### `planAutoReconcile`
+
+Decides whether a new check batch should reconcile stale reservations first and computes its bounded wait timeout, returning `{ should_reconcile, reason, stale_batches, expired_count, within_ttl_count, timeout_ms }`.
+
+**Non-dispatch routes and clean repositories with zero stale reservations trigger zero reconciliation work.**
+
+Check these three cases from top to bottom:
+
+1. Any non-dispatch flag is active (`--files`, `--explain-bindings`, `--read`, `--retry`, `--retry-unresolved`, `--reconcile`, `--reconcile-stale`, `--request`, `--screen`, `--drawing`, `--look`, `--lint`, `--bind-criteria`, `--target`, or the screen-map path flag) → `should_reconcile: false`, `reason: "non-dispatch-mode"`, `stale_batches: []`, `expired_count: 0`, `within_ttl_count: 0`, `timeout_ms: 0`.
+2. Filter `stale_batches` to valid batch IDs where `expired_count + within_ttl_count > 0`, deduplicate, and sort in ASCII order. If none remain → `should_reconcile: false`, `reason: "no-stale-reservations"`, `stale_batches: []`, `expired_count: 0`, `within_ttl_count: 0`, `timeout_ms: 0`.
+3. Otherwise choose `timeout_ms` from positive finite `configured_timeout_ms`, else positive finite `default_timeout_ms`, else `10000`, clamped to `[100, 60000]`, and return `should_reconcile: true`, `reason: "stale-reservations-present"`, the sorted `stale_batches` IDs, summed `expired_count`, summed `within_ttl_count`, and `timeout_ms`.
+
+For example: with `stale_batches` containing `20261125-205000-st01` (`within_ttl_count: 1`) and `20261120-100000-st02` (`expired_count: 2`), `default_timeout_ms: 10000`, and `configured_timeout_ms: null`, the plan returns `should_reconcile: true`, `stale_batches: ["20261120-100000-st02", "20261125-205000-st01"]`, `expired_count: 2`, `within_ttl_count: 1`, and `timeout_ms: 10000`.
+
+### `classifyTargetedScenarioCriteria`
+
+Checks whether a single explicitly targeted companion scenario may pass when sibling scenarios cover the remaining Story criteria, returning `{ is_targeted_slice, own_checked_count, sibling_covered_ids, uncovered_ids, can_pass_as_targeted_slice }`.
+
+**A targeted slice passes only when it is explicitly targeted, checks at least one Story criterion itself, and leaves zero Story criteria uncovered across itself and its siblings.**
+
+`is_targeted_slice` is `true` only when `explicit_scenario_paths` contains `target_test_path`. Deduplicate `story_criteria_ids` keeping their original order and partition them into:
+
+- criteria in `own_checked_ids` (counted in `own_checked_count`);
+- criteria not in `own_checked_ids` but in `sibling_checked_ids` (`sibling_covered_ids`);
+- criteria in neither list (`uncovered_ids`).
+
+`can_pass_as_targeted_slice` is `true` only when `is_targeted_slice` is `true`, `story_criteria_ids` is non-empty, `own_checked_count > 0`, and `uncovered_ids` is empty.
+
+For example: targeting `tests/split.a.json` on criteria `["AC1", "AC2"]` with `own_checked_ids: ["AC1"]` and `sibling_checked_ids: ["AC2"]` returns `can_pass_as_targeted_slice: true` and `sibling_covered_ids: ["AC2"]`; clearing `sibling_checked_ids` to `[]` flips `can_pass_as_targeted_slice` to `false` with `uncovered_ids: ["AC2"]`.

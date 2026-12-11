@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/story-lint.prompt.md
+
 pub use pdd_core::graph::facts::is_lintable_story_path;
 use pdd_core::scenario::{extract_story_criteria, normalize_line_endings};
 use pdd_infra::test_paths::is_candidate_scenario_json_path;

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/compiled-test.prompt.md
+
 //! Compiled Code Test Runner (`pdd test --target code` and `pdd test --target both`):
 //! Runs Story scenarios directly against declared `cli`, `http`, or `mcp` code targets
 //! (`pdd.json` `code.targets` / `code.entries` / `code.commands` or interface `implementation`),

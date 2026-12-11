@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prove.prompt.md
+
 pub mod contrast;
 pub mod detect;
 pub mod exec;

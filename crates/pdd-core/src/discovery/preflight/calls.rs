@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/test-selection.prompt.md
+
 pub use super::operations::parse_plain_markdown_operations;
 use crate::discovery::preflight::schema::show_str;
 use crate::prompt_meta::interface_blocks;

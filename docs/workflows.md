@@ -1,19 +1,22 @@
 # Workflows in depth
 
-PDD provides one router skill, [`/pdd`](../skills/pdd/SKILL.md) (`$pdd` in Codex, `/pdd` in Claude Code), backed by focused references in `skills/pdd/references/` and headless background execution via `pdd autopilot`.
+PDD provides two bundled skills installed globally by `pdd setup`:
+
+- **[`/pdd`](../skills/pdd/SKILL.md)** (`$pdd` in Codex; `/pdd` in Claude Code, Antigravity, and Gemini CLI) — interactive prompt-driven development backed by six on-demand references in `skills/pdd/references/`.
+- **[`/autopilot`](../skills/autopilot/SKILL.md)** (`$autopilot` in Codex; `/autopilot` in Claude Code, Antigravity, and Gemini CLI) — plus headless `pdd autopilot` in Rust (`crates/pdd-autopilot`) for unattended GitHub issue-to-PR workflows.
 
 ## The four modes inside `/pdd`
 
 | Mode | Use it for |
 |---|---|
-| `feature` | New behavior: author or update the owning prompt, Story, tests, and implementation. |
-| `bug` | Broken behavior: reproduce with a failing-first test, fix the owning prompt and code, and prove base-vs-head contrast. |
-| `small-change` | Changes outside PDD (docs, guides, packages, config, CI, lockfiles, or test-only maintenance — never prompts, Stories, or product code). Product or prompt-owned code uses `bug` or `feature`. |
-| `product` | Map a multi-part product, shared contracts, and staged runs (`pdd product status`, `pdd product next`, `pdd product start`). |
+| `product` | Plan a multi-part product with `product/map.md`, `product/plan.md`, `product/architecture.md`, shared topic contracts in `contracts/`, and cross-part journeys (`pdd test --journeys`). |
+| `bug` | Broken behavior: reproduce first with a failing test, check ownership, fix the owning prompt (when needed) and code, and prove base-vs-head contrast with `pdd prove`. |
+| `feature` | New or changed behavior: author or update the owning prompt, `.prompt.svg` card, `.ui.svg` mockup (for UI), Story, tests, and implementation. |
+| `small-change` | Non-product paths only (docs, guides, config, CI, lockfiles, or test maintenance — `0` owned or product files touched). |
 
 ## Interactive workflow in your coding agent (`/pdd`)
 
-Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invoke `/pdd` (or `$pdd`):
+Open **Claude Code**, **Codex**, **Antigravity**, or **Gemini CLI** in your repository and invoke `/pdd` (or `$pdd`):
 
 ```text
 /pdd Add CSV export to the orders command.
@@ -21,58 +24,53 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
 /pdd Update the README installation steps.
 ```
 
-1. **Orient offline:** the agent runs `pdd status --json` (and `pdd owner <file...>` for planned files) to inspect prompts, Stories, tests, ownership headers, and `pdd.json` `verify.paths`.
+1. **Orient offline:** The agent runs `pdd status --json` (and `pdd owner <file...>` for planned files) to inspect prompts, Stories, tests, ownership headers, and `pdd.json` `verify.paths`.
 2. **Load only the needed references on demand:**
-   - [`skills/pdd/references/prompting.md`](../skills/pdd/references/prompting.md): module ownership, contracts, ports/CLI, and prompt authoring.
-   - [`skills/pdd/references/stories.md`](../skills/pdd/references/stories.md): Stories (`user_stories/*.md`), scenario JSON (`tests/*.json`), simulation bindings, and `--live-local`.
-   - [`skills/pdd/references/ui-and-screens.md`](../skills/pdd/references/ui-and-screens.md): screens in plain prose, realistic `.ui.svg` mockups, timers, keys and Prompt Interpreter previews.
-   - [`skills/pdd/references/product.md`](../skills/pdd/references/product.md): multi-part roadmaps, shared contracts, and `product/architecture.md`.
-   - [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md): real-path verification, property checks, `pdd prove`, and Deliberate-Break Probe.
+   - [`skills/pdd/references/prompting.md`](../skills/pdd/references/prompting.md): module ownership, `<details>` spine, `// Prompt:` headers, ports/CLI, and `kind: native-only`.
+   - [`skills/pdd/references/stories.md`](../skills/pdd/references/stories.md): Stories (`user_stories/*.md`), compact scenario JSON (`tests/*.json`), simulation bindings, and `--live-local`.
+   - [`skills/pdd/references/ui-and-screens.md`](../skills/pdd/references/ui-and-screens.md): UI screens in plain prose, `.ui.svg` mockups, `Fidelity:`, timers, keys, and live runs.
+   - [`skills/pdd/references/product.md`](../skills/pdd/references/product.md): multi-part roadmaps, topic contracts, and `product/architecture.md`.
+   - [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md): real-path verification, property checks, Deliberate-Break Probe, and `pdd prove`.
    - [`skills/pdd/references/review.md`](../skills/pdd/references/review.md): 30-second human reader check, `pdd lint --ai`, external-premise challenge, and blind review.
-3. **Author prompt space first (`feature` and prompt-level `bug`):**
-   - For a `bug`, reproduce the defect first with the smallest failing test and check ownership. If the owning prompt is already right (a pure code bug), skip prompt edits and proceed straight to Red→Green TDD.
-   - For a `feature` or prompt-level `bug`, edit the owning `prompts/*.prompt.md`, `user_stories/*.md`, and `tests/*.json` before changing product code. Keep 1 Story per cohesive standalone user loop, sizing Story count to genuinely independent user loops. Expected values come from the person and Stories, never from reading code output.
-   - For `small-change` (non-product files only with zero owned/product code touched), skip prompts and Stories.
-4. **Lint, test, and run:**
-   - Run offline `pdd lint` (0 AI, 0 network) to catch structural, SVG, scenario, and diff problems immediately.
-   - Run `pdd test --files STORY && pdd test STORY` on the PDD interpreter (with Node.js 22+, `pdd test --jit STORY` runs compiled operations locally and falls back to the interpreter for the rest), or `pdd STORY` / `pdd prompts/<app>.prompt.md` to run the program interactively on the Prompt Interpreter before writing code.
+3. **Author Prompt Space first (`feature` and prompt-level `bug`):**
+   - For a `bug`, reproduce the defect first with the smallest failing test and check ownership. If the owning prompt is already right (a pure code bug), proceed straight to Red→Green TDD.
+   - For a `feature` or prompt-level `bug`, author or update `prompts/*.prompt.md`, `.ui.svg` mockups (for UI screens), `user_stories/*.md`, and `tests/*.json` before changing product code. Expected values come from the person and Stories, never from code output.
+   - For `small-change` (non-product files only with zero owned/product files touched), edit directly without prompts or Stories.
+4. **Draw, lint, test, and run:**
+   - Run offline `pdd draw` (generating `<stem>.prompt.svg` cards) and `pdd lint` (0 AI, 0 network) to catch structural, SVG, contract-cap, and scenario issues immediately. Add `pdd lint --ai` for advisory read-only semantic review.
+   - Run `pdd test --jit [STORY...]` (Node.js >= 22.16.0; falls back to plain `pdd test [STORY...]` on exit `2`/`5`) to verify Stories on the Prompt Interpreter, and run live previews with `pdd run <PROMPT.md|STORY|.>` (or shorthand `pdd <PROMPT.md|STORY|.>`).
 5. **Review and approve prompts:**
-   - Review prompt changes in chat or on a GitHub pull request and reply in your own words. Never let an agent invent a person's decision or auto-merge without explicit permission.
+   - Share the 1-screen Story/cases summary and real check/live results in chat or GitHub PR review, then wait for the person's approval before Code Space. Never invent a person's decision.
 6. **Build, prove, and review:**
    - Implement code from the approved prompts and keep `// Prompt: ...` headers or `pdd-bindings.json` current (`pdd status --changed --check`).
-   - Run `pdd prove --base origin/main` to verify offline lint, diff checks, the repository test suite, and merge-base trusted `verify.paths` recipes. For bug fixes, prove base-vs-head contrast with `pdd prove --base origin/main --test "CMD" --expect "DEFECT_TEXT"`.
-   - Use a writable Fresh Verifier (running real checks and a Deliberate-Break Probe) plus a Blind Read-Only Reviewer with clean file paths only.
-   - Open one PR when authorized by the person (or a staged prompt PR when `product/plan.md` sets `Through: prompt-pr` / `pdd product start RUN --through prompt-pr`); merge only on an explicit human request under [Prompting guide §5](../skills/pdd/references/prompting.md#5-expected-values-approvals-and-merges).
+   - Run `pdd prove --base origin/main` to verify offline diff lint, diff hygiene, native repository tests, auto-discovered formal/property suites, and merge-base trusted `verify.paths` recipes. For bug fixes, prove base-vs-head contrast with `pdd prove --base origin/main --test "CMD" --expect "DEFECT_TEXT"`.
+   - On non-trivial changes, run a writable Fresh Verifier (with a Deliberate-Break Probe) plus a Blind Read-Only Reviewer using clean file paths only.
+   - Open one PR when ready (or a staged prompt PR when `product/plan.md` sets `Through: prompt-pr`); merge only on an explicit human request under [Prompting guide §5](../skills/pdd/references/prompting.md#5-expected-values-approvals-and-merges).
 
-## Two ways to run PDD
+## Three ways to run PDD
 
-| | Interactive (`/pdd` in your coding agent) | Autonomous (`pdd autopilot`) |
-|---|---|---|
-| Start | Invoke `/pdd` (Claude Code) or `$pdd` (Codex) in your repo | `pdd autopilot tick --issue N` or `pdd autopilot start --mode observe\|auto` |
-| Isolation | Works directly in your checkout or chosen branch | Isolated Git worktree (`pdd/issue-<N>`) and single Workpad comment per issue |
-| Inspection | `pdd status`, `pdd lint`, `pdd owner`, `pdd prove` | `pdd autopilot status [--json]`, `pdd autopilot cluster`, `pdd autopilot investigate` |
-| Approvals | Person reviews and approves prompts in chat or GitHub PR review | Trusted `WORKFLOW.md` on `origin/<base>` sets `observe` or `auto` mode; `protected_paths` and required GitHub branch reviews still need a person |
-| PRs and merges | Agent opens PRs and merges only on explicit human request | Autopilot opens one PR per issue; in `auto` mode merges or enqueues after verification, break-testing, cross-family blind review, and CI pass (in `observe` mode holds for a person to merge) |
+| | Interactive (`/pdd`) | Interactive Autopilot (`/autopilot`) | Headless Autopilot (`pdd autopilot`) |
+|---|---|---|---|
+| Start | `/pdd` (Claude Code, Antigravity, Gemini) or `$pdd` (Codex) | `/autopilot` or `$autopilot` in your agent | `pdd autopilot tick --issue N` or `pdd autopilot start` |
+| Isolation | Current checkout or topic branch | Isolated Git worktree (`../wt-<repo>-issue-<N>`) per issue | Isolated Git worktree (`pdd/issue-<N>`) and single Workpad comment |
+| Verification | `pdd draw`, `pdd lint`, `pdd test`, `pdd prove` | 3-lane Lead verification (gates, BEFORE/AFTER live proof, blind review) | Deterministic `verify-gate`, `BREAK-IT.md`, and blind `REVIEW.md` |
+| Approvals & merges | Person approves prompts and merges PRs | Trusted `origin/<base>` `WORKFLOW.md` + personal profile (`observe` by default) | Trusted `origin/<base>` `WORKFLOW.md` (`observe` by default; `auto` needs cross-family review + CI + zero protected paths) |
 
 ## Headless Autopilot workflow (`pdd autopilot`)
 
-Autopilot executes bounded, playbook-driven stages against GitHub issues using declarative provider commands in `WORKFLOW.md` (loaded strictly from trusted `origin/<base>`, falling back to the bundled playbooks in [`crates/pdd-autopilot/assets/playbooks/`](../crates/pdd-autopilot/assets/playbooks/WORKFLOW.md)).
+`pdd autopilot` runs natively in Rust (`crates/pdd-autopilot`) using bounded, playbook-driven stages against GitHub issues. It loads `WORKFLOW.md` and `.pdd/autopilot/*.md` strictly from trusted `origin/<base>`, falling back to the nine bundled playbooks in [`crates/pdd-autopilot/assets/playbooks/`](../crates/pdd-autopilot/assets/playbooks/WORKFLOW.md):
 
-1. **Customize playbooks (optional):** Run `pdd autopilot eject WORKFLOW.md` (or any playbook name such as `SOLVE.md` or `REVIEW.md`) to copy the bundled file into the repository (`WORKFLOW.md` or `.pdd/autopilot/<NAME>.md`), then commit and push it to your base branch.
-2. **Plan the backlog:** `pdd autopilot cluster` runs the read-only `BACKLOG-PLANNER.md` playbook to identify independent work, small same-file bundles, and native `blocked-by` links.
-3. **Run bounded ticks:** `pdd autopilot tick` (or `pdd autopilot start`) selects the next unblocked issue (prioritizing `pdd:autopilot`), strips untrusted external comments, runs read-only triage (`ISSUE-CLASSIFIER.md` and `ISSUE-BEEFER.md`), solves inside an isolated Git worktree (`SOLVE.md`), verifies deterministically (`verify-gate`), break-tests (`BREAK-IT.md`), and runs blind read-only review (`REVIEW.md`), updating one `## PDD Autopilot Workpad` comment in place.
-4. **Land and guard post-merge health:** `LAND.md` handles open PR conflicts, trusted review threads, and CI fixes. In `auto` mode, Autopilot requires a cross-family reviewer provider, green checks on the exact `HEAD` SHA, and zero `protected_paths` edits. If post-merge base CI fails, a merged PR is reverted, or closed issues reopen, the circuit breaker trips back to `observe` mode until you run `pdd autopilot investigate` and `pdd autopilot stop --clear-breaker`.
-5. **Inspect state:** `pdd autopilot status [--json]` reports the effective mode, workflow ref, runner state, circuit-breaker state, and recent JSONL ledger entries with zero AI calls.
+1. **Customize playbooks (optional):** Run `pdd autopilot eject WORKFLOW.md` (or any playbook such as `SOLVE.md` or `REVIEW.md`) to copy the bundled file into the repository, then commit and push it to your base branch.
+2. **Plan the backlog:** `pdd autopilot cluster` runs the read-only `BACKLOG-PLANNER.md` playbook to group independent work, small same-file bundles, and native `blocked-by` links.
+3. **Run bounded ticks:** `pdd autopilot tick` (or `pdd autopilot start`) selects the next eligible issue (prioritizing `pdd:autopilot`), strips untrusted external comments, runs read-only triage (`ISSUE-CLASSIFIER.md` and `ISSUE-BEEFER.md`), solves inside an isolated Git worktree (`SOLVE.md`), verifies deterministically (`verify-gate`), break-tests (`BREAK-IT.md`), and runs blind read-only review (`REVIEW.md`), updating one `## PDD Autopilot Workpad` comment in place.
+4. **Land and guard post-merge health:** `LAND.md` handles open PR conflicts, trusted review threads, and CI fixes. In `auto` mode, Autopilot requires a cross-family reviewer provider, green checks on the exact `HEAD` SHA, and zero `protected_paths` edits. If post-merge base CI fails, an Autopilot PR is reverted, or closed issues reopen, the circuit breaker trips back to `observe` mode until you run `pdd autopilot investigate` and `pdd autopilot stop --clear-breaker`.
+5. **Inspect state:** `pdd autopilot status [--json]` reports effective mode, workflow ref, runner state, machine capacity, circuit-breaker state, and recent JSONL ledger entries with zero AI calls.
 
-## Product plans (`pdd product`)
+## Multi-part product workflow (`/pdd` in `product` mode)
 
-For multi-part products with shared contracts, use `/pdd` in `product` mode to plan `product/map.md`, `product/plan.md`, and `contracts/`, then track and prepare runs with:
+For multi-part products with shared contracts, `/pdd` in `product` mode authors `product/map.md`, `product/plan.md`, `product/architecture.md`, and `contracts/<topic>.md` plus `contracts/world.md` and `contracts/seed-world.json`:
 
-- `pdd product status [--json] [--through prompt-pr|code]`
-- `pdd product next [--through prompt-pr|code]`
-- `pdd product start RUN [--no-run] [--agent codex|claude|gemini|agy|ENTRY] [--through prompt-pr|code] [--base BRANCH]` (creates or reuses the scoped run issue and prints a `/pdd` handoff prompt)
-
-Each shared topic contract shows its entities in a Mermaid `erDiagram` that GitHub draws, then gives one field table per entity. Prompts link the exact section they need, such as `../../contracts/orders.md#order`, so each prompt loads only those sections:
+Each shared topic contract shows its entities in a Mermaid `erDiagram` under `## Entity map`, followed by four-column field tables (`Field | Type | Req | Rules`) under `## Records` (with one `Writer:`) and `## Messages`. Prompts link exact sections (such as `../../contracts/orders.md#order`) inside `<details>` under `## Dependencies` so every prompt stays within the 64 KiB contract cap:
 
 ````markdown
 # Orders contract
@@ -110,7 +108,7 @@ The phone sends this to the server. It is never saved.
 | id | text | yes | Chosen by the phone. |
 ````
 
-`product/architecture.md` is concise, diagram-first Markdown that you write and PDD never overwrites. `pdd product start` lists it in each new run issue when it exists:
+`product/architecture.md` is concise, diagram-first Markdown that you write and PDD preserves:
 
 ````markdown
 # Coffee pickup: architecture
@@ -142,7 +140,7 @@ flowchart LR
 - The phone and barista board dial the server; the server never dials devices.
 ````
 
-The [product guide](../skills/pdd/references/product.md#4-topic-contracts) has the full rules. See [Build a whole product](build-a-whole-product.md) and [the CLI reference](cli.md).
+Cross-part journeys live in `user_stories/journeys/J1-<slug>.md` with paired `tests/J1.json` and are checked with `pdd test --journeys [J1]` in Prompt Space and unmocked `verify.paths` recipes via `pdd prove` in Code Space. See [Build a whole product](build-a-whole-product.md) and the [product reference](../skills/pdd/references/product.md).
 
 ## Where skills live
 
@@ -151,7 +149,7 @@ The [product guide](../skills/pdd/references/product.md#4-topic-contracts) has t
 | Agent | Global skills folder |
 |---|---|
 | Codex & Gemini CLI | `~/.agents/skills/` (also syncs existing marked `~/.codex/skills/` and `$CODEX_HOME/skills/`) |
-| Claude Code | `~/.claude/skills/` or `$CLAUDE_CONFIG_DIR/skills/` (skips copying the bundled skills when the Claude Code plugin is installed, while cleaning marked retired skills) |
+| Claude Code | `~/.claude/skills/` or `$CLAUDE_CONFIG_DIR/skills/` (skips duplicating bundled skills when the Claude Code plugin is installed, while cleaning marked retired skills) |
 | Antigravity | `~/.gemini/skills/` and `~/.gemini/config/skills/` (when Antigravity is detected or either folder holds marked skills) |
 
-Each copy managed by `pdd` carries `.pdd-skill.json`. `pdd setup`, `pdd update`, and once-per-version automatic sync update older or changed marked copies and remove marked retired split skills (`pdd-autopilot`, `pdd-check`, `pdd-merge`, `pdd-setup`, `pdd-prompting`, `pdd-small-change`, `pdd-bug`, `pdd-feature`, `pdd-product`, `pdd-graph`) while preserving unmarked copies and symlinks untouched.
+Each copy managed by `pdd` carries `.pdd-skill.json`. `pdd setup`, `pdd update`, and once-per-version automatic sync update older or differing marked copies and remove marked retired split skills while leaving unmarked custom skills and developer checkout symlinks untouched.

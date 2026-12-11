@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/doctor.prompt.md
+
 mod checks;
 
 pub use checks::{

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
 //! Top-level `pdd accounts ...` subcommand dispatch matching `src/accounts/cli-dispatch.mjs`.
 
 mod accounts_table;

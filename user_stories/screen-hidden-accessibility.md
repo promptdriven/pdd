@@ -7,12 +7,12 @@ As a developer who runs `pdd test --screen`, I want visually hidden accessibilit
 1. `pdd test --screen` on a 400 by 400 page with a visible `#search-box` region, visible "Search" heading and an unreferenced `.sr-only` HTML label styled with `clip-path: inset(50%)`, `clip: rect(0, 0, 0, 0)` on `position: absolute`, or both exits with code 0 and marks `#search-box` and "Search" as `pass`.
 2. When the `.ui.svg` drawing requires a visible "Search query" label that exists on the page only inside a fully clipped `.sr-only` HTML element, `pdd test --screen` exits with code 1, marks "Search query" as `hidden` and sets `passed` to `false`.
 3. When a page element uses partial or unestablished clipping such as `clip-path: inset(49%)`, `clip-path: circle(0)`, non-empty `clip: rect(0px, 1px, 1px, 0px)` or `clip: rect(0, 0, 0, 0)` on `position: static`, `pdd test --screen` exits with code 5 and prints the unsupported clipping error to stderr.
-4. When a page element combines a collapsed clip with `filter` or `mask-image`, or when a `.ui.svg` drawing or Simulator Screen host or shell ancestor uses `clip-path` or `clip`, `pdd test --screen` rejects it with the existing error instead of passing.
+4. When a page element combines a collapsed clip with `filter` or `mask-image`, or when a `.ui.svg` drawing or Prompt Interpreter Screen host or shell ancestor uses `clip-path` or `clip`, `pdd test --screen` rejects it with the existing error instead of passing.
 
 ## What must not change
 
 - Visible regions, visible text, 15% center-position tolerance, spatial order and region-owned label matching stay the same.
-- Ready Simulator Screen HTML and shadow surfaces treat fully clipped HTML accessibility elements inside the app surface as hidden while keeping host and shell clipping, masking and filter errors at exit code 5.
+- Ready Prompt Interpreter Screen HTML and shadow surfaces treat fully clipped HTML accessibility elements inside the app surface as hidden while keeping host and shell clipping, masking and filter errors at exit code 5.
 
 ## Rules to check
 

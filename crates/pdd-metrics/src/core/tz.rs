@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/metrics-model.prompt.md
+
 //! Pure-Rust DST-exact IANA timezone parser (TZif v1/v2/v3 + POSIX TZ rule fallback).
 //!
 //! Reads `/usr/share/zoneinfo/<IANA>` directly with zero external crates so standup windows

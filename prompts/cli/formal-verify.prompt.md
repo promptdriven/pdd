@@ -1,46 +1,106 @@
 # Language-agnostic code-bound formal verification
 
-The native formal engine in `crates/pdd-prove/src/formal/` owns command target resolution, binding, and classification for Rust `pdd prove`.
+Discovers applicable formal and property test files, inspects whether they statically import real production code, runs each file in its own isolated subprocess, checks a mutation control, and classifies the verified proof tier for `pdd prove`.
 
-Own `src/core/formal-verify.mjs` and `src/core/polyglot-runners.mjs` (Layer-1 Core: imports only Layer-1 `src/core/*`, `file-owner.mjs`, and Layer-0 `src/shared/*`; zero `autopilot/` imports). Provide ONE shared, deterministic, language-agnostic polyglot test runner registry (`detectTestRunner`, `resolvePytestBinary`, `buildRunnerInvocation`, `parseJunitXml`, `parseTapReport`, `parseGoJsonReport`, `parseCargoReport`, `parseTestSummaryOutput`, `extractTestCases`) and formal proof discovery, isolated execution, static code-binding inspection, and formal mutation-control verifier consumed by `pdd prove` (`src/core/prove.mjs`) and test suite recording (`src/test-suite-recorder.mjs`).
+A formal model that never imports the real code proves only a toy copy, not the software that ships. Isolating each formal file and checking a deliberate mutation also keeps solver deadlocks, skipped tests, or empty assertions from passing as proof.
 
-## Domain decisions
+**In short**
+- Starts when `pdd prove` checks whether formal or property tests apply to a change, runs formal suites, or verifies a claimed proof tier.
+- Limits: covers JS/TS, Python, Go, Rust, and Java/Kotlin; each formal file runs in its own isolated subprocess; `proved_solver_code` requires more than 0 executed tests, 0 skipped tests, production binding, solver evidence, and a failing mutation control.
+- When it fails: unbound formal files drop to `proved_spec_model` and never satisfy code verification; missing runners, skipped tests, zero executed tests, timeouts, or syntax-only mutation crashes fail closed.
 
-- **Formal file discovery & invariant triggers (`discoverFormalScope`):**
-  - Discover formal test files matching `FORMAL_TEST_FILE_RE`: `*.formal.test.*`, `test_formal_*.py`, `*_formal_test.py`, `formal/test_*.py`, `*_formal_test.go`, and `tests/*formal*.rs` (strictly canonical repo-relative regular files; symlinks refused).
-  - Identify touched production modules (`PRODUCTION_CODE_FILE_RE` excluding tests, fixtures, docs, prompts, Stories, specs, and standalone models), touched formal files, and existing repo formal files that statically import/reference any touched production module (`linkedFormalFiles`).
-  - Inspect touched `.prompt.md` and Story `.md` files for explicit invariant rules (`## Rules to check` in Stories and invariant-related `## Domain decisions` matching `INVARIANT_DOMAIN_KEYWORD_RE` in prompts) (`invariantRules`, `invariantSources`).
-  - When zero formal files apply, zero explicit invariant rules were touched, and no merge-base `verify.formal_command` is configured, return `applicable: false` (`state: "not-applicable"`, `tier: "not-applicable"`, `summary: "Formal: not-applicable"`) so UI, docs, and glue PRs incur zero busywork.
-  - When `invariantRules` exist with zero applicable formal files and no `verify.formal_command` (and no positive `proved`/`proved_solver_code` claim), report an explicit non-blocking advisory (`state: "missing"`, `tier: "missing"`, `ok: true`, `summary: "Formal: missing (advisory: ...)"`) so existing repos are never broken by busywork while gaps remain visible; if a positive `proved`/`proved_solver_code` claim is made with zero formal files, fail closed (`ok: false`).
-- **Language-agnostic static code-binding analysis (`inspectFormalFileBinding`):**
-  - Lex source with single-pass comment-stripping and string-isolating lexers (handling JS/TS quotes & templates, Python `#` comments, docstrings, and backslash line-continued strings, Go raw backtick strings, and Rust raw strings & `'a` lifetimes vs char literals) so commented-out imports, string literals, TS `import type`/`export type`, and string solver mentions never spoof code binding or solver evidence.
-  - Resolve production module imports/references across JS/TS (`import`/`require`/`export ... from` with up to 2 hops through repo test helpers, excluding `import type`/`export type`), Python (`import` / `from ... import` including parenthesized multi-line `from ... import (...)` and backslash-continued imports / relative imports / `importlib.import_module` against repo root, `src/`, and `lib/`), Go (cross-package imports via `go.mod` module path and same-package tests verified to reference at least one non-trivial symbol from sibling production `.go` files), Rust (`use <crate>::...`, `use crate::...` inside library/bin modules, `mod ...` resolved via `Cargo.toml` workspace members and `[lib].path`; integration tests under `tests/` bind only via the crate name, never `crate::`), and cross-language subprocess invocations (`subprocess.run`/`Popen`/`check_output`/`check_call`/`os.system`, `execFileSync`/`spawnSync`, `Command::new`, `exec.Command`) restricted strictly to actual executable/argv command expressions (never `env`/`cwd`/option arguments or later/out-of-scope assignments). Reject unsupported `verify.formal_targets` / `formal.target_files` config keys explicitly so standalone spec models are never credited as code-bound.
-  - Never count test files, fixtures, `specs/`, `models/`, docs, prompts, or solver libraries (`z3`, `pytest`, `fast-check`, `hypothesis`, `proptest`, `rapid`) as production modules.
-  - Detect code-bound solver markers (`crosshair`, `hypothesis-crosshair`, `#[kani::proof]`, `kani::any`), property-based testing markers (`fast-check`, `hypothesis`, `proptest`, `rapid`, seeded PRNG loops), and standalone Z3 (`import z3` / `from z3 import`) strictly from code and real import specifiers (never arbitrary string literals).
-  - **Hard code-binding rule:** A formal file that imports or references zero production modules is strictly classified as `tier: "proved_spec_model"` (`codeBound: false`, `satisfiesCodeVerification: false`) — NEVER `proved_solver_code` or `bounded`.
-- **Per-file subprocess isolation (`runFormalVerification`):**
-  - Resolve literal runner operands in a merge-base `verify.formal_command`, including simple `&&` and `;` chains. Recognize Python unittest file or module selectors in local packages, pytest paths, Node test paths, named Cargo integration tests, and Gradle test class selectors. Resolve only canonical, tracked, readable repo files with no symlinks in the path. Inspect each resolved file with the same production binding rules as a discovered formal file.
-  - Attribute execution only to files selected by the runner. Reject ambiguous selectors, unsupported shell indirection, and path-like data in unrelated arguments as binding evidence. Check each attributable command stage for failures, zero tests, and skips, including when a later stage succeeds. Run multiple explicit Python, Node, or Cargo operands separately so one file's passing tests cannot credit a different file that executed zero tests. Gradle credit requires fresh JUnit results for the selected classes. Require a production class reference in Java or Kotlin test code as well as a matching repository class, using explicit imports or same-package resolution within the same Gradle project.
-  - When a trusted command succeeds without a verifiable test target, report `proved_spec_model` and point to `verify.formal_command` in `pdd.json` with guidance to name the test files. Never infer a binding from changed production files or automatically discovered files unrelated to the command. An empty changed-surface set still permits binding to actual imported production code.
-  - Execute every formal file in its **own isolated subprocess** with `scrubChildEnv(env)` and bounded timeout/buffer so Python Z3 runs never share global `main_ctx()` and cannot deadlock across files.
-  - Dispatch polyglot runners cleanly with `--` operand separators and `--no-install` for `npx`: JS `node:test` (`node --test-reporter=tap -- <file>`), Vitest (`npx --no-install vitest run --reporter=junit --outputFile=<tmp> -- <file>`), Python (`<untracked .venv/bin/pytest or pytest> -v --junitxml=<tmp> -- <file>` with `PYTHONPATH=src` when `src/` exists and `PYTHONDONTWRITEBYTECODE=1`; git-tracked `.venv`/`venv` binaries are strictly refused), Go (`go test -json`), Rust (`cargo test`), and merge-base trusted `verify.formal_command` stages (with `PDD_FORMAL_FILE` set on invocations attributed to one file).
-  - Parse real structured test output (TAP v13, JUnit XML, `go test -json`, Cargo, or verbose fallback). Fail closed on non-zero exit codes, failing assertions, zero executed tests, skipped/todo tests, timeouts, or missing runner binaries.
-- **Tier classification & formal mutation control (`verifyFormalMutationControl`):**
-  - `proved_solver_code` requires: (1) all formal files pass with `> 0` executed tests and `0` skipped, (2) production modules imported/referenced covering required `targetModules`, (3) code-bound solver evidence, AND (4) a verified failing production-code mutation control (`failedOnMutation: true`, rejecting syntax/import/compile-only crashes and never substituting scenario `test_vectors`).
-  - `bounded` applies when passing formal/property tests import real production modules (Tier 1 PBT / bounded grid) without solver+mutation-control `proved_solver_code` evidence.
-  - `proved_spec_model` applies whenever passing formal files import zero production modules; it NEVER satisfies code verification (`satisfiesCodeVerification: false`) and REFUSES any `proved_solver_code` or `proved` claim.
-  - `verifyFormalMutationControl` executes the formal suite in a disposable temp copy (never mutating the caller checkout, rejecting symlinks and non-regular files, skipping bytecode/cache directories and files such as `__pycache__`, `.pytest_cache`, and `*.pyc` so same-second same-length mutations never execute stale cached bytecode, and resolving repo `.venv/bin/pytest` from the uncopied real root without symlinking `.venv`) with an injected production-code mutation and verifies at least one assertion fails cleanly (rejecting syntax/import/build-only crashes).
+![Inputs, outputs and dependencies of cli/formal-verify](formal-verify.prompt.svg)
 
-## Public contract
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-- `FORMAL_TEST_FILE_RE`, `PRODUCTION_CODE_FILE_RE`, `NON_PRODUCTION_PROOF_PATH_RE`.
-- `resolvePytestBinary(root)` → repo-local non-symlink, non-git-tracked `.venv/bin/pytest` (or `venv/bin/pytest`) when present, else `"pytest"`.
-- `discoverFormalScope({ root, touchedFiles, allFiles, formalCommand })` → `{ applicable, touchedFormalFiles, linkedFormalFiles, formalFiles, touchedProdFiles, invariantRules, invariantSources, allRepoFiles }`.
-- `inspectFormalFileBinding({ root, filePath, targetModules, allRepoFiles })` → `{ file, language, importedProductionModules, coversTargets, codeBound, hasSolverImport, hasCodeBoundSolver, hasPropertyTesting, isStandaloneZ3, tier, satisfiesCodeVerification, reason }`.
-- `runFormalVerification({ root, touchedFiles, allFiles, baseVerify, claimedTier, mutationControl, targetModules, timeoutMs, env }, ports)` → `{ applicable, ok, state, tier, satisfiesCodeVerification, files, formalProofs, targetModules, invariantRules, mutationControl, errors, notProvedReasons, advisory, summary }`.
-- `verifyFormalMutationControl({ root, targetFile, mutatedContent, formalFiles, baseVerify, timeoutMs, env }, ports)` → `{ executed, failedOnMutation, syntaxOnlyCrash, mutatedProductionCode, exitCode, summary }`.
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `discover_formal_scope` | `{ root: text, touched_files: text[], all_files: text[], formal_command? }` | `{ applicable: bool, formal_files: text[], touched_prod_files: text[], invariant_rules: text[] }` | — | `fs.read`, `file-owner.resolve_owners` |
+| `inspect_formal_file_binding` | `{ root: text, file_path: text, target_modules: text[], all_repo_files: text[] }` | `{ code_bound: bool, imported_production_modules: text[], has_code_bound_solver: bool, has_property_testing: bool, tier, satisfies_code_verification: bool }` | — | `fs.read` |
+| `run_formal_verification` | `{ root: text, touched_files: text[], all_files: text[], base_verify?, claimed_tier?, target_modules?, timeout_ms?, env }` | `{ applicable: bool, ok: bool, state, tier, satisfies_code_verification: bool, files, errors, summary }` | — | `discover_formal_scope`, `inspect_formal_file_binding`, `repo-hygiene-lint.run_offline_lint`, `process.spawn` |
+| `verify_formal_mutation_control` | `{ root: text, target_file: text, mutated_content: text, formal_files: text[], timeout_ms?, env }` | `{ executed: bool, failed_on_mutation: bool, syntax_only_crash: bool, exit_code: int, summary }` | — | `fs.write`, `process.spawn` |
+
+## External ports
+
+- `fs.read`
+- `fs.write`
+- `process.spawn`
 
 ## Dependencies
 
-- [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md): `canonicalRepoPath`, `readSafeUtf8`, `scrubChildEnv`, and `formatTeachingDetail`.
-- [File owner lookup](file-owner.prompt.md): `isTestOwnedPath`.
+- [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md)
+- [File owner lookup](file-owner.prompt.md)
+- [ProveReceipt](../../contracts/lint-and-prove.md#provereceipt)
+- [VerifyPath](../../contracts/lint-and-prove.md#verifypath)
+
+</details>
+
+## One formal proof check from start to end
+
+Maya edits `pricing.py` and runs `pdd prove`. Formal scope discovery finds `tests/test_formal_pricing.py` and two invariant rules from the paired Story. Static binding inspection strips comments and strings, confirms `test_formal_pricing.py` imports `pricing` and uses `crosshair`, and runs the file in its own clean subprocess where all 14 checks pass with 0 skipped. A mutation control flips a sign inside a temp copy of `pricing.py`, the formal test catches the mutant cleanly, and the run classifies as `proved_solver_code`.
+
+## Discovering formal scope and code bindings
+
+### `discover_formal_scope`
+
+Finds canonical regular formal test files and explicit invariant rules (`## Rules to check` in Stories or invariant domain rules in prompts) so ordinary PRs with no formal tests incur zero busywork. **When no formal files, no invariant rules, and no merge-base `verify.formal_command` apply, the stage stays `not-applicable`.**
+
+Canonical formal test file patterns are:
+
+- `*.formal.test.*`
+- `test_formal_*.py`
+- `*_formal_test.py`
+- `formal/test_*.py`
+- `*_formal_test.go`
+- `tests/*formal*.rs`
+
+When invariant rules exist with zero formal files:
+
+- no positive `proved` claim is asserted → non-blocking advisory (`state: "missing"`, `ok: true`)
+- a positive `proved` claim is asserted → fails closed (`ok: false`)
+
+For example: Dev fixes a typo in a CLI help string in a repo with no formal files and no invariant rules. `discover_formal_scope` returns `applicable: false` and `pdd prove` skips the formal stage cleanly.
+
+### `inspect_formal_file_binding`
+
+Checks statically whether one formal file actually imports or invokes real production code rather than testing a standalone copy. **A formal file importing zero production modules classifies strictly as `tier: "proved_spec_model"` with `code_bound: false` and `satisfies_code_verification: false`, and never satisfies code verification.**
+
+Before reading imports or references, strip comments and string literals. Recognize production bindings across:
+
+- JS and TS: `import` and `require` (excluding `import type`)
+- Python: `import` and `from`
+- Go: `go.mod` module paths and same-package symbols
+- Rust: `use <crate>::...` resolved through `Cargo.toml`
+- Java and Kotlin: same-project imports and package declarations
+- CLI harnesses: explicit command argv invocations of production entrypoints
+
+Never count test helpers, fixtures, `specs/`, `models/`, or solver libraries (`z3`, `hypothesis`, `fast-check`, `proptest`, `rapid`) as production modules.
+
+For example: `tests/test_formal_model.py` imports only `z3` and `models/pricing_spec.py`. `inspect_formal_file_binding` finds zero production modules and marks it `proved_spec_model` with `satisfies_code_verification: false`.
+
+## Running proofs and mutation controls
+
+### `run_formal_verification`
+
+Runs every applicable formal file in its own isolated subprocess with a scrubbed environment, parses structured test output, and assigns the verified proof tier. **Every formal file runs separately so one passing file can never credit an unexecuted file, and Z3 global context deadlocks cannot cross files.**
+
+- Resolve literal runner operands in merge-base `verify.formal_command` and execute multi-file operands one file at a time. Run merge-base trusted `verify.formal_command` even when touched production files are empty, still requiring attributable code binding for `Proved`.
+- Refuse git-tracked `.venv` binaries so untrusted repository environments cannot execute.
+- Parse structured TAP, JUnit XML, `go test -json`, or Cargo output. Fail closed on non-zero exit, zero executed tests, any skipped or todo test, timeout, or missing runner.
+
+Proof tier classification follows strict evidence rules:
+
+1. `proved_solver_code`: passing formal tests (`> 0` executed, `0` skipped), production binding covering `target_modules`, code-bound solver evidence (`crosshair`, `hypothesis-crosshair`, or `#[kani::proof]`), and a verified failing mutation control (`failed_on_mutation: true`).
+2. `bounded`: passing code-bound property or grid tests without solver and mutation control evidence.
+3. `proved_spec_model`: formal tests with zero production code bindings (`satisfies_code_verification: false`).
+
+For example: a Python suite runs `hypothesis` against `pricing.py` and passes 500 generated examples with `0` skipped, but uses no symbolic solver and runs no mutation control. `run_formal_verification` classifies it as `bounded`, not `proved_solver_code`.
+
+### `verify_formal_mutation_control`
+
+Applies `mutated_content` to `target_file` inside a clean temporary copy with bytecode caches stripped and runs `formal_files` to confirm the formal suite genuinely detects broken code. **Only a real assertion or property failure counts as `failed_on_mutation: true`; syntax, import, or compile-only crashes set `syntax_only_crash: true` and do not pass mutation control.**
+
+For example: mutating `amount >= 0` to `amount > 0` in a temp copy causes `test_formal_pricing.py` to fail with an assertion counterexample on `amount = 0`. `verify_formal_mutation_control` returns `executed: true`, `failed_on_mutation: true`, and `syntax_only_crash: false`.

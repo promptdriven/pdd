@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prompt-draw.prompt.md
+
 //! V5.2 horizontal layout engine and SVG self-validator matching `render_prompt_svg_v52.py` §5.
 
 use crate::canvas::{esc, BoxRec, Canvas, Theme, CW, PAD, W, X0, X1};

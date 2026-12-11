@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/ai-lint.prompt.md
+
 //! Adaptive AI lint dispatch, provider selection, and host plumbing.
 
 use super::readonly_agent::{build_readonly_agent_args, extract_json_object, scrub_readonly_env};

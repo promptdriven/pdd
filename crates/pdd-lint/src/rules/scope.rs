@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 use pdd_core::graph::facts::is_lintable_story_path;
 pub use pdd_core::graph::facts::{
     extract_bound_modules, is_contract_doc_path, is_fixture_dir, scenario_prompt_refs,

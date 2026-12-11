@@ -1,44 +1,55 @@
 # Prose operation discovery
 
-## Domain decisions
+Discovers every public operation name declared by a peer prompt so offline lint and preflight validate cross-prompt `Calls` references identically to the Prompt Interpreter.
 
-Discover the names a peer prompt declares so offline Rust preflight can make the
-same decision as the Prompt Runtime. Use Prompt Runtime's
-`prompt_runtime/prose_calls.py` (`_declared_prompt_operations`,
-`extract_prose_operations`, and their parser helpers) as the authority for
-operation declarations. The shared fixtures record results from that parser.
+If offline lint misses a peer prompt's operations or treats casual prose mentions as callable operations, broken cross-prompt calls slip through or healthy prompts fail locally. Matching the Prompt Interpreter's exact discovery rules keeps offline checks trustworthy with zero disk or network access.
 
-## Operations
+**In short**
+- Starts when offline lint or preflight resolves the operation names offered by a peer `.prompt.md` file.
+- Limits: runs purely in memory with zero disk or network access, scanning only eligible level-two operation sections when no structured interface table is supplied.
+- When it says no: when a peer declares no operations, it returns an empty list so downstream `Calls` validation refuses any call to a missing operation.
 
-`parse_plain_markdown_operations(prompt: &PromptRead) -> BTreeSet<String>`
-returns distinct, case-preserved names sorted by string order. Prefer a parsed
-details-style Runtime interface object. If there is none, read the first legacy
-`<pdd-interface>` JSON object and use its `runtime` object when present, or its
-top-level `entries` otherwise. A nonempty `entries` array takes precedence over
-prose. Return only its nonempty string `operation` values, even if none of the
-entries provide one. Otherwise read the prompt's raw Markdown.
+![Inputs, outputs and dependencies of cli/prose-operations](prose-operations.prompt.svg)
 
-Only level-two Operations, Interface, API, Commands, Functions, Methods, and
-Handlers sections, with the authority's optional Public prefix and heading
-suffixes, contribute prose declarations. A heading at level one or two ends the
-previous section. Inside a supported section, accept operation subheadings and
-skip the authority's metadata subtrees at their recorded heading depth.
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-Within active prose, accept the authority's operation bullets, operation tables,
-Operations/Commands/Exports fields with their indented continuation bullets,
-and explicit inline declarations and signatures. Table headers determine
-whether their first column is eligible. Links and ordinary mentions do not
-declare operations by themselves. Calls and port field lines and metadata
-bullets contribute no names. Apply the authority's candidate rules for naming,
-case, length, reserved words, file suffixes, and dotted handle methods.
+## Interface
 
-Use the authority's preprocessing for leading frontmatter, runtime interface
-blocks, and fenced code. Recognized details-style Runtime interface blocks allow
-whitespace between the summary and the JSON fence, including an indented fence.
-Preserve other source text for the declaration scan.
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `parse_plain_markdown_operations` | `{ prompt_text: text, parsed_interface? }` | `{ operations: text[] }` | — | — |
 
-The parser reads its input only and returns an empty set when it finds no names.
-A readable, resolved peer with an empty declaration set has no valid call
-targets. The existing Calls validator uses this set to refuse any requested
-operation absent from that peer, including when the set is empty. Call parsing,
-port parsing, and target resolution remain in their existing modules.
+## Dependencies
+
+- [PromptSpine](../../contracts/lint-and-prove.md#promptspine)
+
+</details>
+
+## Resolving a peer prompt with Tessa
+
+Tessa writes a checkout prompt whose table calls `orders.place_order`. Offline preflight reads `orders.prompt.md` and passes its text and parsed interface table to `parse_plain_markdown_operations`. Because the parsed interface supplies non-empty entries `place_order` and `mark_ready`, the parser skips prose scanning altogether. It deduplicates the names while keeping their exact letter case and returns `["mark_ready", "place_order"]` sorted lexicographically. Preflight sees `place_order` in that set and accepts the call.
+
+## Precedence and eligible prose forms
+
+**When `parsed_interface` supplies a non-empty `entries` list, only its non-empty string `operation` values are returned and Markdown prose is never scanned.**
+
+When no non-empty structured `entries` list is present, the parser strips leading frontmatter, embedded interface blocks, and fenced code blocks, then scans only level-two headings titled `Operations`, `Interface`, `API`, `Commands`, `Functions`, `Methods`, or `Handlers` (allowing an optional `Public` prefix and standard heading suffixes). Any H1 or H2 heading ends the active section, and metadata subtrees such as `Shared state`, `External ports`, and `Dependencies` are skipped through their heading depth.
+
+Inside an active section, the parser collects five declaration forms:
+
+- operation subheadings such as `` ### `op_name` ``
+- operation bullet items
+- first-column operation tables whose header names an operation, command, or endpoint column
+- `Operations`, `Commands`, or `Exports` field lists including indented continuation bullets
+- explicit inline signatures
+
+It ignores ordinary links, casual prose mentions, `Calls` or port lines, reserved words, file suffixes, and dotted handle methods.
+
+For example: if a prompt with no structured interface lists `` ### `create_ticket` `` under `## Public Operations` and mentions `notes.save()` in a paragraph under `## Notes`, the parser returns `["create_ticket"]` and ignores `notes.save()`.
+
+### `parse_plain_markdown_operations`
+
+**Returns the distinct, case-preserved, lexicographically sorted list of public operation names declared by one prompt, or an empty list when none exist.**
+
+Downstream `Calls` validation treats an empty list as fail-closed, refusing any cross-prompt call whose target operation is missing from that set.

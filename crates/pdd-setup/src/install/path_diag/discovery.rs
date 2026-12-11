@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/path-diagnostic.prompt.md
+
 use super::super::kind::{
     classify_install_kind, is_native_binary, norm_path, quote_shell_arg, resolve_installed_root,
 };

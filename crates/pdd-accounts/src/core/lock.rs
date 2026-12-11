@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Cross-process directory and file locking primitives matching `src/shared/file-lock.mjs`.
 
 use super::types::{now_epoch_ms, CloudAccountsError};

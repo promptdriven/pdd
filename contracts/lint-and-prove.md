@@ -1,0 +1,175 @@
+# Offline lint, SVG prompt cards, scenarios, screen comparison, and stateless proofs
+
+Owner: lint-and-prove
+
+## Entity map
+
+```mermaid
+erDiagram
+    PromptSpine {
+        string path PK "canonical repo-relative prompt path"
+        string part "owning product part"
+        bool native_only "kind native-only flag"
+    }
+    ScenarioSpec {
+        string story_path FK "paired Story path"
+        string schema_version "pdd.scenario.short.v1 or program-scenario.v1"
+        string entry_path FK "default PromptSpine entry"
+    }
+    VerifyPath {
+        string id PK "unique verify recipe id"
+        string scope "nullable integration or part scope"
+        string tier "nullable simulated real-host adversarial"
+    }
+    ProveReceipt {
+        string schema_version "pdd.prove.v2"
+        string mode "verify or contrast"
+        string outcome "Proved Failed Not proved"
+        int exit_code "0 Proved 1 Failed 2 Usage 3 Not proved"
+    }
+    LintFinding {
+        string path "repo-relative file path"
+        int line "1-based line number"
+        string code "stable rule code"
+        string severity "error warn info"
+    }
+    PromptCardSvg {
+        string prompt_path FK "source PromptSpine path"
+        string theme "auto light dark"
+        string status "written unchanged fresh stale missing invalid skipped"
+    }
+    ScreenCompareResult {
+        string url "tested local or preview URL"
+        string drawing_path "reference .ui.svg path"
+        bool passed "all checks passed"
+    }
+    ArchGraphSnapshot {
+        string schema_version "pdd.arch-graph.v1"
+    }
+
+    PromptSpine ||..o{ ScenarioSpec : "tested by steps"
+    PromptSpine ||..o| PromptCardSvg : "renders SVG card"
+    PromptSpine ||..o{ ArchGraphSnapshot : "populates nodes"
+    PromptSpine ||..o{ LintFinding : "checked by lint"
+    ScenarioSpec ||..o{ LintFinding : "checked by scenario lint"
+    VerifyPath ||..o{ ProveReceipt : "executed in receipt"
+    LintFinding ||..o{ ProveReceipt : "summarized in lint"
+    ScreenCompareResult ||..o{ LintFinding : "compares rendered page"
+```
+
+## Records
+
+### PromptSpine
+Writer: prompts/cli/prompt-draw.prompt.md. Parsed structural spine of one `.prompt.md` file from frontmatter, the `Inputs, outputs & dependencies` block, shared state, and external ports.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| path | text | yes | Canonical repo-relative `.prompt.md` path. |
+| part | text | yes | Owning part ID from `product/map.md`, or parent directory name. |
+| title | text | yes | First H1 heading outside code fences. |
+| native_only | bool | yes | True when frontmatter declares `kind: native-only`. |
+| entries | array | yes | Interface table rows `{ name, tags, takes, returns, calls, errors, exits }`. |
+| contract_refs | array | yes | `contracts/<topic>.md#<section>` links; total referenced closure stays under 64 KiB. |
+| prompt_refs | array | yes | Relative `.prompt.md` dependency links checked for cycles and product boundaries. |
+| shared_state | array | yes | `## Shared state` keys tagged against `contracts/world.md` (`r/w`, `reads`, `stores`, `not in world.md`). |
+| ports | array | yes | `<port>.<op>` names from `## External ports` and `## Port bindings`. |
+
+### ScenarioSpec
+Writer: prompts/cli/scenario-compile.prompt.md. Authored Short JSON (`pdd.scenario.short.v1`) or compiled v1 (`prompt-runtime.program-scenario.v1`) scenario under `tests/` or `test/runtime/`.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| schema_version | text | yes | `pdd.scenario.short.v1` or `prompt-runtime.program-scenario.v1`. |
+| story_path | text | no | Repo-relative Story path when not inferred from filename stem. |
+| entry_path | text | no | Default [PromptSpine](#promptspine) entry for steps omitting `entry_path`. |
+| initial_world | object | yes | Starting world object, optional `$seed` file, and `set` pointer overrides. |
+| simulation | object | no | Port bindings (`fixture.lookup`, `key-value.put`, `collection.merge`, `blob.write`, `port.write`); world writes must target keys in `contracts/world.md` or `initial_world`. |
+| steps | array | yes | Ordered `{ id, entry_path, op, input, checks, expected_error }` steps (warn above 15). |
+| criteria | object | no | Acceptance criteria map aligned verbatim with the paired Story. |
+
+### VerifyPath
+Writer: prompts/cli/prove.prompt.md. One verification recipe under `verify.checks` (alias `verify.paths`) in `pdd.json`.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| id | text | yes | Unique identifier matching `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$`. |
+| name | text | yes | Check label; `scope: "integration"` or integration labels satisfy multi-part wiring checks. |
+| when | array | yes | Non-empty repo-relative globs matching touched production surfaces. |
+| run | text | yes | Non-blank shell command executed when `when` matches. |
+| needs | array | yes | Required host capabilities (`cargo`, `node`, `npm`, `python3`); missing caps yield `Not proved` (`exit 3`). |
+| scope | text | no | Optional scope tag (`integration`, `cross-part`, `journey`, `e2e`). |
+| tier | text | no | `simulated`, `real-host`, or `adversarial`. |
+
+### ProveReceipt
+Writer: prompts/cli/prove.prompt.md. Deterministic JSON receipt (`pdd.prove.v2`) emitted by `pdd prove` for diff-scoped verification or isolated base-vs-head bug-contrast proofs.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| schema_version | text | yes | `pdd.prove.v2`. |
+| mode | text | yes | `verify` or `contrast`. |
+| outcome | text | yes | `Proved`, `Failed`, or `Not proved`. |
+| exit_code | integer | yes | `0` Proved, `1` Failed, `2` Usage, `3` Not proved. |
+| base_ref | text | yes | Base Git ref compared against current head. |
+| base_sha | text | no | 40-char merge-base commit SHA. |
+| head_sha | text | no | 40-char HEAD commit SHA. |
+| proof_scope | text | yes | `commit`, `working-tree`, or `unknown`; `--require-clean` fails closed (`exit 3`) when dirty. |
+| trust_base | bool | yes | True when merge-base `pdd.json` `verify`, `verify.trust_files`, and lint overrides apply. |
+| touched_files | array | yes | Canonical diff-scoped file paths against `base_ref`. |
+| checks | array | yes | Executed [VerifyPath](#verifypath) outcomes, exit codes, durations, and proof tiers. |
+| lint | object | yes | Offline lint `{ ok, errors, warnings }` summarized from [LintFinding](#lintfinding). |
+| not_proved_reasons | array | yes | Coded reasons whenever `outcome` is `Not proved`. |
+
+## Messages
+
+### LintFinding
+Emitted by offline `pdd lint` and advisory `pdd lint --ai` for one violation with file, line, invariant, and fix; never saved.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| path | text | yes | Canonical repo-relative file path (prompt, Story, [ScenarioSpec](#scenariospec), contract, drawing, or code). |
+| line | integer | yes | 1-based line number. |
+| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `world-key-undeclared`, `broken-prompt-header`, `prompt-oversized`). |
+| category | text | yes | `prompt dependency`, `product boundary`, `prompt ownership`, `world key`, `Story hygiene`, `svg layout`, `markdown integrity`, or `ai-lint`. |
+| severity | text | yes | `error`, `warn`, or `info`; offline errors exit `1`, AI findings stay advisory (exit `0`). |
+| message | text | yes | Violation detail, invariant, and fix; AI findings require verified file:line quotes. |
+| rerun | text | no | Suggested command (`pdd lint`, `pdd prove`). |
+
+### PromptCardSvg
+Produced by `pdd draw [PATH...] [--check] [--theme auto|light|dark] [--out-dir PATH]` from a [PromptSpine](#promptspine); deterministic 920px SVG output or check result, never saved as runtime state.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| prompt_path | text | yes | Source [PromptSpine](#promptspine) path. |
+| svg_path | text | yes | Sibling `<stem>.prompt.svg` or mapped `--out-dir` path (fail-closed on collisions). |
+| theme | text | yes | `auto`, `light`, or `dark` (WCAG contrast `>= 4.5` verified in light and dark). |
+| status | text | yes | `written`, `unchanged`, `fresh`, `stale`, `missing`, `orphan`, `invalid`, or `skipped`. |
+| svg | text | no | Byte-for-byte deterministic SVG XML payload when valid. |
+| metrics | object | no | Card metrics (`entries`, `inputs`, `outputs`, `merged`, `inline`, `crossings`, `deps`, `width`, `height`, `bytes`). |
+| problems | array | yes | Geometry or overflow errors; non-empty `problems` fails closed without overwriting disk. |
+| sha256 | text | no | Lowercase SHA-256 digest of rendered SVG bytes. |
+
+### ScreenCompareResult
+Returned by `pdd test --screen URL --drawing PATH [--look] [--full-page] [--json]` using headless Chrome/Chromium with zero AI calls; never saved.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| url | text | yes | Rendered local or preview URL. |
+| drawing_path | text | yes | Repo-relative `.ui.svg` reference drawing path. |
+| passed | bool | yes | True when all required parts, label ownership, order, and look checks pass. |
+| look_checked | bool | yes | True when `--look` checked canvas color, box fills/strokes, and spacing tolerances. |
+| full_page | bool | yes | True when `--full-page` included below-the-fold scrollable content. |
+| viewport | object | yes | `{ width, height }` in pixels matching the `.ui.svg` viewBox. |
+| rows | array | yes | Ordered `{ part, kind, expected, actual, status }` rows surfacing mismatches like [LintFinding](#lintfinding). |
+
+### ArchGraphSnapshot
+Returned by `pdd lint --graph [--no-git]` as deterministic JSON (`pdd.arch-graph.v1`) derived from prompts, contracts, drawings, Stories, scenarios, code headers, and product tables; never saved.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| schema_version | text | yes | `pdd.arch-graph.v1`. |
+| parts | array | yes | Declared parts from `product/map.md ## Parts`. |
+| architecture_docs | array | yes | Present architecture docs (`product/architecture.md`). |
+| nodes | array | yes | Sorted nodes (`prompt`, `contract`, `drawing`, `story`, `scenario`, `app_map`, `code`) with [PromptSpine](#promptspine) metadata and `build_module`. |
+| edges | array | yes | Sorted edges (`depends_prompt`, `uses_contract`, `uses_drawing`, `owns_code`, `tests_scenario`, `verifies_story`, `maps`, `world_writer`). |
+| boundaries | array | yes | Parsed `product/plan.md ## Boundaries` rows (`from`, `to`, `what_crosses`, `contract`, `line`). |
+| world_writers | array | yes | Single-writer `{ key, writer, source, line }` rows from `contracts/world.md`. |

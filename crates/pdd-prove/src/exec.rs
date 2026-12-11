@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prove.prompt.md
+
 //! Cross-platform isolated shell execution with explicit wall-clock timeouts,
 //! process-group SIGTERM->SIGKILL teardown, secret redaction, and exact exit/signal
 //! classification (zero `/proc`, `/bin/ps`, idle timers, or repeat-line heuristics).

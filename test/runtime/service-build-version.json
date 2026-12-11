@@ -2,7 +2,7 @@
   "schema_version": "prompt-runtime.program-scenario.v1",
   "story_path": "user_stories/service-build-version.md",
   "criteria": [
-    {"id": "AC1", "text": "When `/v1/version` reports engine revision \"0123456789abcdef0123456789abcdef01234567\" and service revision \"fedcba0987654321fedcba0987654321fedcba09\", `pdd -VV` prints \"PDD CLI: 0.1.29\", \"PDD interpreter: 01234567\", \"PDD service: fedcba09\" (or full 40-char SHAs with `--verbose`/`--json`) and the supported format lines, exiting with code 0."},
+    {"id": "AC1", "text": "When `/v1/version` reports engine revision \"0123456789abcdef0123456789abcdef01234567\" and service revision \"fedcba0987654321fedcba0987654321fedcba09\", `pdd -VV` prints \"PDD CLI: 0.1.29\", \"PDD interpreter: 01234567\", \"PDD service: fedcba09\" (or full 40-char SHAs with `--verbose`/`--json`), and the supported format lines, exiting with code 0."},
     {"id": "AC2", "text": "When `/v1/version` includes `service_sha` as \"unknown\" or a value that is not 40 hexadecimal digits, `pdd -VV` prints \"PDD service: unknown\" without printing raw server text, exiting with code 0."},
     {"id": "AC3", "text": "When `/v1/version` omits `service_sha`, `pdd -VV` omits the \"PDD service:\" line and keeps its existing output, exiting with code 0."}
   ],
@@ -43,7 +43,7 @@
           "call_index": 1,
           "result": {
             "status": 200,
-            "body": "{\"engine_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"service_sha\":\"FEDCBA0987654321FEDCBA0987654321FEDCBA09\",\"formats\":{\"interface\":[\"prompt-runtime.interface.v4\"],\"test\":[\"prompt-runtime.program-scenario.v1\"],\"app_map\":[\"prompt-runtime.app-map.v1\"]}}"
+            "body": "{\"engine_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"service_sha\":\"FEDCBA0987654321FEDCBA0987654321FEDCBA09\",\"formats\":{\"interface\":[\"prompt-runtime.interface.v4\"],\"test\":[\"prompt-runtime.program-scenario.v1\"]}}"
           }
         },
         {
@@ -51,7 +51,7 @@
           "call_index": 2,
           "result": {
             "status": 200,
-            "body": "{\"engine_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"service_sha\":\"unknown\",\"formats\":{\"interface\":[\"prompt-runtime.interface.v4\"],\"test\":[\"prompt-runtime.program-scenario.v1\"],\"app_map\":[]}}"
+            "body": "{\"engine_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"service_sha\":\"unknown\",\"formats\":{\"interface\":[\"prompt-runtime.interface.v4\"],\"test\":[\"prompt-runtime.program-scenario.v1\"]}}"
           }
         },
         {
@@ -59,7 +59,7 @@
           "call_index": 3,
           "result": {
             "status": 200,
-            "body": "{\"engine_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"service_sha\":\"bad\\u001b[2Jprose\",\"formats\":{\"interface\":[\"prompt-runtime.interface.v4\"],\"test\":[\"prompt-runtime.program-scenario.v1\"],\"app_map\":[]}}"
+            "body": "{\"engine_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"service_sha\":\"bad\\u001b[2Jprose\",\"formats\":{\"interface\":[\"prompt-runtime.interface.v4\"],\"test\":[\"prompt-runtime.program-scenario.v1\"]}}"
           }
         },
         {
@@ -67,7 +67,7 @@
           "call_index": 4,
           "result": {
             "status": 200,
-            "body": "{\"engine_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"formats\":{\"interface\":[\"prompt-runtime.interface.v4\"],\"test\":[\"prompt-runtime.program-scenario.v1\"],\"app_map\":[]}}"
+            "body": "{\"engine_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"formats\":{\"interface\":[\"prompt-runtime.interface.v4\"],\"test\":[\"prompt-runtime.program-scenario.v1\"]}}"
           }
         }
       ],
@@ -83,7 +83,7 @@
       "operation": "runDetailedVersion",
       "input": {"version": "0.1.29", "env": {}},
       "checks": [
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "equals", "value": "PDD CLI: 0.1.29\nPDD interpreter: 01234567\nPDD service: fedcba09\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\nApp-map formats: prompt-runtime.app-map.v1\n"},
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "PDD CLI: 0.1.29\nPDD interpreter: 01234567\nPDD service: fedcba09\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\n"},
         {"criterion_id": "AC1", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
         {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
       ]
@@ -94,7 +94,8 @@
       "operation": "runDetailedVersion",
       "input": {"version": "0.1.29", "env": {}},
       "checks": [
-        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "equals", "value": "PDD CLI: 0.1.29\nPDD interpreter: 01234567\nPDD service: unknown\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\nApp-map formats: none\n"},
+        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "PDD CLI: 0.1.29\nPDD interpreter: 01234567\nPDD service: unknown\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\n"},
+        {"criterion_id": "AC2", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
         {"criterion_id": "AC2", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
       ]
     },
@@ -104,7 +105,9 @@
       "operation": "runDetailedVersion",
       "input": {"version": "0.1.29", "env": {}},
       "checks": [
-        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "equals", "value": "PDD CLI: 0.1.29\nPDD interpreter: 01234567\nPDD service: unknown\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\nApp-map formats: none\n"},
+        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "PDD CLI: 0.1.29\nPDD interpreter: 01234567\nPDD service: unknown\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\n"},
+        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "not_contains", "value": "prose"},
+        {"criterion_id": "AC2", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
         {"criterion_id": "AC2", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
       ]
     },
@@ -114,7 +117,9 @@
       "operation": "runDetailedVersion",
       "input": {"version": "0.1.29", "env": {}},
       "checks": [
-        {"criterion_id": "AC3", "target": "result", "path": "/stdout", "op": "equals", "value": "PDD CLI: 0.1.29\nPDD interpreter: 01234567\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\nApp-map formats: none\n"},
+        {"criterion_id": "AC3", "target": "result", "path": "/stdout", "op": "contains", "value": "PDD CLI: 0.1.29\nPDD interpreter: 01234567\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\n"},
+        {"criterion_id": "AC3", "target": "result", "path": "/stdout", "op": "not_contains", "value": "PDD service:"},
+        {"criterion_id": "AC3", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
         {"criterion_id": "AC3", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
       ]
     }

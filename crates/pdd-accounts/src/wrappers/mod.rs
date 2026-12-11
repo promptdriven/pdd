@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-codex.prompt.md
+
 //! Layer 5a: Dedicated native wrappers (`pdd-codex`, `pdd-claude`) and their shared
 //! runtime-session engine.
 

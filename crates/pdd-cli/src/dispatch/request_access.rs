@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-cli.prompt.md
+
 use super::RunCliOptions;
 use crate::parser::OptionValue;
 use pdd_accounts::cloud::client::{cloud_accounts_request, CloudRequestOptions};

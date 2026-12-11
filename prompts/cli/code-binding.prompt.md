@@ -1,28 +1,97 @@
 # Code target binding resolver
 
-Own `src/core/code-binding.mjs`. Resolve language-agnostic target bindings for `pdd test --target code`, `pdd test --target both`, and `pdd test --blind-build` from root `pdd.json` and prompt Runtime interfaces through one unified schema.
+Resolves language-agnostic `cli`, `http`, `mcp`, and `door` target bindings from root `pdd.json` (`code.targets`, `code.entries`, `code.commands`) and prompt metadata while enforcing a strict no-shell command rule.
 
-## Domain decisions
+Running target commands through a shell lets shell characters inject unintended commands, and ambiguous lookup order makes tests hit the wrong target. Strict command checks, HTTP exclusivity, and deterministic precedence keep local code testing safe and predictable.
 
-- **One unified schema.** Root `pdd.json` binds entry prompts under `code.targets` (canonical) or `code.entries` (alias) using typed binding objects with `kind: "cli" | "http" | "mcp" | "door"`. Existing `code.commands` remains a backwards-compatible CLI shorthand alias (`string` or `string[]` mapped to `kind: "cli"`).
-- **Precedence.**
-  1. For a prompt with an embedded Runtime interface: an explicit `entry.implementation` on the matched entry decides its binding first. When `entry.implementation` is absent, `code.targets` then `code.entries` may supply an explicit typed binding; `code.commands` does not override an embedded Runtime interface.
-  2. For a plain-Markdown prompt (no embedded Runtime interface): `code.targets`, then `code.entries`, then `code.commands`.
-  3. Within a `pdd.json` map (`targets`, `entries`, or `commands`), exact `entry_path` keys win first; otherwise glob patterns (`*` within a path segment, `**` across segments, or `"*"` catch-all) match deterministically by longest literal prefix, then lexicographical pattern order.
-- **No-shell security invariant.** Every command execution runs with `shell: false`. Reject command strings containing NUL (`\0`), newlines (`\r`, `\n`), quotes, escapes, globs, or shell metacharacters (`;`, `|`, `&`, `<`, `>`, `` ` ``, `$`, `\`, `'`, `"`, `(`, `)`, `{`, `}`, `*`, `?`, `[`, `]`), except literal `{port}` / `{PORT}` placeholders when `allowPortPlaceholder` is true (managed HTTP servers). Reject argv arrays that are empty or contain non-string, empty, NUL, newline, shell-metacharacter (`;`, `|`, `&`, `<`, `>`, `` ` ``, `$`), or non-placeholder brace tokens.
-- **HTTP binding exclusivity.** An `http` binding must provide either `command` (managed server) or `url` (pre-running server), never both and never neither. `url` must parse as an `http:` or `https:` URL with no embedded credentials or control characters. Optional `ready` must start with `/` and contain no whitespace or control characters.
-- **Future door recognition.** `kind: "door"` bindings validate cleanly with the same no-shell command rules so repositories can declare them ahead of door execution wiring.
+**In short**
+- Starts when `pdd test --target code` or blind build resolves how to invoke a module's real code.
+- Limits: supports 4 target kinds (`cli`, `http`, `mcp`, `door`), 2 port modes (`sim`, `real`), and zero shell execution (`shell: false`).
+- When it says no: shell metacharacters, URL credentials, ambiguous HTTP targets, or malformed `pdd.json` bindings fail closed with a descriptive `reason` or `error`.
 
-## Public contract
+![Inputs, outputs and dependencies of cli/code-binding](code-binding.prompt.svg)
 
-- `SUPPORTED_TARGET_KINDS`: frozen array `['cli', 'http', 'mcp', 'door']`.
-- `SUPPORTED_PORT_MODES`: frozen array `['sim', 'real']`.
-- `validateCommandSpec(command, { allowPortPlaceholder = false } = {})` returns `{ ok: true, words: string[] }` or `{ ok: false, reason: string }`.
-- `validateTargetUrl(rawUrl)` returns `{ ok: true, url: string }` or `{ ok: false, reason: string }`.
-- `normalizeBindingSpec(raw, { defaultKind = null } = {})` returns `{ ok: true, binding }` or `{ ok: false, reason: string }`. Each normalized `binding` has `{ kind, command, url, ready, ready_timeout_ms, headers, tool, env, ports, timeout_ms }` with absent optional fields normalized to `null` (or `{}` for `env`/`headers`).
-- `loadCodeConfig(source, visible)` reads `pdd.json` once through Git-visible `source` when present in `visible` and returns `{ present, valid, targets, entries, commands, error }`.
-- `resolveCodeBinding({ entryPath, operation, prompt, entry, codeConfig })` returns `{ binding, source, error }`, where `source` is `'interface' | 'targets' | 'entries' | 'commands' | null`.
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `validate_command_spec` | `{ command, allow_port_placeholder: bool }` | `{ ok: bool, words?: text[], reason? }` | — | — |
+| `validate_target_url` | `{ raw_url: text }` | `{ ok: bool, url?: text, reason? }` | — | — |
+| `normalize_binding_spec` | `{ raw, default_kind? }` | `{ ok: bool, binding?, reason? }` | — | — |
+| `load_code_config` | `{ visible: text[] }` | `{ present: bool, valid: bool, targets, entries, commands, error? }` | — | `fs.read` |
+| `resolve_code_binding` | `{ entry_path: text, operation: text, prompt, entry?, code_config }` | `{ binding?, source?, error? }` | — | — |
+
+## External ports
+
+- `fs.read`
 
 ## Dependencies
 
-- Read the [Prompting guide](../../skills/pdd/references/prompting.md) before changing this contract.
+- [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
+- [CliConfig](../../contracts/cli.md#cliconfig)
+
+</details>
+
+## One target lookup with Luca
+
+Luca adds a managed HTTP target for `prompts/orders.prompt.md` under `code.targets` in `pdd.json` with `command: ["node", "server.mjs", "--port", "{port}"]` and `ready: "/health"`. When `pdd test --target code` starts, PDD loads `pdd.json` and resolves the entry path against `code.targets`. It checks that the command words contain no shell characters and allows `{port}` because it is a managed HTTP binding. It normalizes absent optional fields to `null` and `env`/`headers` to `{}`, then returns the clean binding with `source: "targets"`.
+
+## Checking commands, URLs, and bindings
+
+### `validate_command_spec`
+
+Validates a raw command array or string and splits it into safe argument `words` for `shell: false` execution.
+
+**Every command runs with `shell: false`, so NUL bytes, newlines, quotes, escapes, globs, and shell metacharacters are always rejected.**
+
+Forbidden metacharacters are `;`, `|`, `&`, `<`, `>`, `` ` ``, `$`, `\`, `'`, `"`, `(`, `)`, `{`, `}`, `*`, `?`, `[`, and `]`. Literal `{port}` and `{PORT}` placeholders are permitted only when `allow_port_placeholder` is `true` on managed HTTP bindings.
+
+For example: `["node", "server.mjs", "--port", "{port}"]` returns `ok: true` when `allow_port_placeholder` is `true`, and `ok: false` with a `reason` when `allow_port_placeholder` is `false` or when a word contains `;`.
+
+### `validate_target_url`
+
+Validates a pre-running HTTP target URL and returns `{ ok, url?, reason? }`.
+
+**Only `http:` or `https:` URLs without embedded credentials or control characters are accepted.**
+
+For example: `http://user:pass@127.0.0.1:8080` returns `ok: false` because embedded URL credentials are forbidden, while `http://127.0.0.1:8080` returns `ok: true`.
+
+### `normalize_binding_spec`
+
+Validates and normalizes one raw binding into the unified schema supporting `kind` in `cli`, `http`, `mcp`, or `door` and port modes in `sim` or `real`.
+
+**Every `http` binding must specify either `command` (managed loopback server) or `url` (pre-running server), never both and never neither.**
+
+Absent optional fields (`command`, `url`, `ready`, `ready_timeout_ms`, `tool`, `ports`, `timeout_ms`) normalize to `null`, while `env` and `headers` normalize to `{}`. Any optional `ready` path must begin with `/` and contain no whitespace or control characters.
+
+For example: an `http` binding that provides both `command` and `url`, or sets `ready: "health"` without a leading `/`, returns `ok: false` with a `reason`.
+
+## Loading config and resolving precedence
+
+### `load_code_config`
+
+Reads root `pdd.json` from `visible` repository files and extracts `code.targets` (canonical), `code.entries` (alias), and `code.commands` (CLI string or argv shorthand).
+
+**A malformed root `pdd.json` fails closed with `valid: false` and a descriptive `error` instead of falling back to an empty config.**
+
+For example: a repo without `pdd.json` returns `present: false` and `valid: true`, while a repo with invalid JSON in `pdd.json` returns `present: true`, `valid: false`, and an `error`.
+
+### `resolve_code_binding`
+
+Selects and normalizes the target binding and its provenance (`interface`, `targets`, `entries`, `commands`, or `null`) for one scenario step.
+
+**Declared prompt implementations win first, followed by `code.targets`, `code.entries`, and `code.commands`, and exact paths always beat globs.**
+
+Read lookup precedence from top to bottom:
+
+| # | Prompt shape | Lookup order |
+|---|---|---|
+| 1 | Prompt declares an explicit `entry.implementation` | Prompt implementation (`source: "interface"`), else explicit typed binding from `code.targets`, then `code.entries` (`code.commands` never overrides a declared prompt implementation) |
+| 2 | Plain-Markdown prompt without an explicit implementation block | `code.targets`, then `code.entries`, then `code.commands` |
+
+Within any map, an exact `entry_path` key wins first; otherwise globs (`*`, `**`) match by longest literal prefix, breaking ties by lexicographic pattern order. Any malformed binding fails closed with a descriptive `error`.
+
+For example: `code.targets` has both `prompts/**/*.prompt.md` and `prompts/orders/*.prompt.md` for `prompts/orders/place.prompt.md`; the longer literal prefix `prompts/orders/` wins.

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prompt-draw.prompt.md
+
 //! Colour tokens (light/dark), CSS class mapping, contrast checks, and SVG Canvas
 //! matching `render_prompt_svg_v52.py` §4.
 

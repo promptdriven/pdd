@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/scenario-compile.prompt.md
+
 use crate::scenario::exact_json::{
     stringify_scenario_exact_json as stringify_exact_json, ExactJson, ExactObj,
 };

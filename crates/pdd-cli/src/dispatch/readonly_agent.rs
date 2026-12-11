@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/agent-adapters.prompt.md
+
 //! Pure read-only AI CLI invocation helpers (`pdd lint --ai`):
 //! provider normalization, secret-scrubbed env construction, sandboxed CLI args,
 //! and balanced JSON object extraction.

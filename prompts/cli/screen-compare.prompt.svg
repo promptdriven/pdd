@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="270" viewBox="0 0 920 270" role="img"><title>Inputs, outputs and dependencies of cli/screen-compare</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="269" rx="12" class="f14 s1a"/>
+<rect x="339" y="23" width="242" height="150" rx="10" class="f10" opacity="0.07"/>
+<rect x="338" y="20" width="244" height="150" rx="10" class="f1g s1b"/>
+<path d="M338 72V30A10 10 0 0 1 348 20H572A10 10 0 0 1 582 30V72Z" class="f10"/>
+<rect x="374" y="103.5" width="152.6" height="18" rx="9" class="fe sf"/>
+<circle cx="384" cy="112.5" r="6" class="fd"/>
+<line x1="338" y1="136" x2="582" y2="136" class="s1a"/>
+<rect x="31.84" y="76" width="250.16" height="56" rx="6" class="f1e s1b"/>
+<rect x="31.84" y="140" width="250.16" height="26" rx="6" class="f1e s1b"/>
+<rect x="638" y="91" width="179.84" height="26" rx="13" class="f2 s3"/>
+<circle cx="652" cy="104" r="8" class="f1"/>
+<rect x="638" y="140" width="179.84" height="26" rx="6" class="f1g s1b"/>
+<rect x="180" y="200" width="560" height="50" rx="10" class="f1g s1b"/>
+<rect x="342.83" y="212" width="186.59" height="26" rx="13" class="f8 s9"/>
+<circle cx="356.83" cy="225" r="8" class="f7"/>
+<rect x="537.41" y="212" width="186.59" height="26" rx="13" class="f8 s9"/>
+<circle cx="551.41" cy="225" r="8" class="f7"/>
+<g fill="none" stroke-width="1.5">
+<path d="M582 104H630" class="s0"/>
+<path d="M460 170V192" class="s6"/>
+<path d="M282 104H330M282 153H330M582 153H630" class="s1d"/>
+</g>
+<path d="M637 104l-8 -5v10z" class="f0"/>
+<path d="M460 199l-5 -8h10z" class="f6"/>
+<path d="M337 104l-8 -5v10zM337 153l-8 -5v10zM637 153l-8 -5v10z" class="f1d"/>
+<circle cx="282" cy="104" r="3" class="f1d"/>
+<circle cx="282" cy="153" r="3" class="f1d"/>
+<circle cx="582" cy="104" r="3" class="f0"/>
+<circle cx="582" cy="153" r="3" class="f1d"/>
+<circle cx="460" cy="170" r="3" class="f6"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11.5" class="f12"><text x="354" y="58">2 operations</text></g>
+<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="384" y="115.5">P</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="352" y="95.5">1</text><text x="352" y="157.5">2</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="31.84" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="638" y="43">OUTPUTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="652" y="107.5">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="196" y="229">EXTERNAL PORTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="356.83" y="228.5">E</text><text x="551.41" y="228.5">E</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="354" y="42">cli/screen-compare</text></g>
+<g font-size="10" class="fh"><text x="395" y="116">screen-design-check</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="374" y="95.5">compare_screen</text><text x="374" y="157.5">format_screen_comparison</text></g>
+<g font-size="11.5" class="f13"><text x="42.84" y="93">{ url: text, drawing_path:</text><text x="42.84" y="108">text, cwd: text, chrome_path?,</text><text x="42.84" y="123">look: bool, full_page: bool }</text><text x="42.84" y="157">{ report: ScreenCompareResult }</text><text x="649" y="157">{ table: text }</text></g>
+<g font-size="11.5" class="f5"><text x="666" y="108">ScreenCompareResult</text></g>
+<g font-size="11.5" class="fb"><text x="370.83" y="229">browser.snapshot</text><text x="565.41" y="229">fs.read</text></g>
+</g>
+</svg>

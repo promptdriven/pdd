@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Cross-platform PTY runner (`#[cfg(unix)]` native POSIX PTY; `#[cfg(not(unix))]` direct stdio fallback).
 
 #[cfg(unix)]

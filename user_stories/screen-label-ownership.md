@@ -1,6 +1,6 @@
 # Keep required labels inside their matched regions
 
-I can trust a drawing comparison to reject a missing label inside its matched box, even if the same words appear elsewhere.
+As a developer comparing a rendered screen with `pdd test --screen`, I want drawing labels inside a matched region to match only text owned by that region, so that outside copies cannot mask a missing label.
 
 ## Acceptance criteria
 
@@ -11,12 +11,6 @@ I can trust a drawing comparison to reject a missing label inside its matched bo
 
 ## Rules to check
 
-When the drawing label belongs to a uniquely matched enclosing id, candidates are only that page element's own text and descendants. An empty owned candidate set means missing; hidden owned candidates mean hidden. Outside copies cannot change either result to pass. Without a matched enclosing id, candidates remain global. Existing occurrence consumption, visibility, geometry, order and table rows still apply.
-
-Forbidden result: a painted matched box and only outside READY produce a passing owned READY row or passing comparison.
-
-## Scope
-
-The cases use newly written synthetic browser snapshots and a simple box drawing. Supplied snapshots check the decision over ownership facts. Real DOM capture, browser effects and public CLI exits require separate native evidence. The broader drawing workflow remains in [Keep the screen aligned with its drawing](svg-layout-spec.md).
-
-Runtime prompt check: Not run. The existing native module has no faithful registered runtime binding. The JSON cases are portable native vectors, not an interpreter scenario. Native public CLI/browser replay supplies the implementation evidence.
+- When a drawing label belongs to a uniquely matched enclosing id, candidates are only that page element's own text and descendants: an empty owned candidate set means `missing`, hidden owned candidates mean `hidden`, and outside copies cannot turn either result into `pass`.
+- Forbidden: a painted matched box with only an outside READY copy producing a passing owned READY row or passing comparison.
+- Native browser and snapshot tests in `crates/pdd-lint` (`crates/pdd-lint/src/ui/screen_compare.rs`) verify DOM capture, label ownership, and CLI exit codes alongside [Keep linked screen drawings structurally safe and aligned](svg-layout-spec.md).

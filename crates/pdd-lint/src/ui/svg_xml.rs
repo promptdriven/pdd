@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/svg-layout.prompt.md
+
 use super::svg_appearance::{line_at, validate_declarations, validate_elements};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use regex::Regex;

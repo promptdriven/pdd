@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/scenario-hygiene.prompt.md
+
 use crate::rules::scope::is_fixture_dir;
 use crate::rules::RawFinding;
 use crate::story::is_lintable_story_path;

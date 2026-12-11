@@ -1,51 +1,96 @@
-# Host health check (`pdd doctor`)
+# Host health check and clean uninstall
 
-Own `src/setup/doctor.mjs` (Layer-1 `setup`), exporting `collectDoctorReport(options, ports)`, `formatDoctorReport(report, options)`, and `runDoctor(options, ports)`.
+Runs a fast, strictly read-only health check across the local `pdd` install, shell `PATH`, skills, agent MCP configs, and GitHub sign-in, and cleanly previews or removes PDD-managed files on uninstall.
 
-`pdd doctor [--json]` is a fast, universal, **100% read-only** host health check covering the running `pdd` CLI and Node.js runtime, competing `pdd` installs and login-subshell `PATH` parity, user agent skills, agent MCP configs, and GitHub CLI (`gh`) sign-in.
+A health check that writes files or triggers logins makes a broken machine worse and surprises scripts. Uninstall must remove PDD-managed files cleanly without ever harming a person's own skills, personal agent data, or repository files.
 
-## Domain decisions
+**In short**
+- Starts when a person runs `pdd doctor` to inspect their machine or `pdd uninstall` to preview or clean up PDD-managed files.
+- Limits: every diagnostic probe finishes within 1,500 ms; `pdd doctor` runs 6 checks and writes zero files.
+- When it fails: `pdd doctor` exits `1` for actionable issues and `0` for advisories only; `pdd uninstall` returns `io_error` if cleanup cannot write or delete a managed path.
 
-- **100% read-only guarantee:** `collectDoctorReport` and `runDoctor` MUST NEVER create, write, modify, chmod, rename, or delete any file or directory in `$HOME`, `$PDD_STATE_DIR`, `cwd`, or the repository. Never invoke `gh` when neither `GH_TOKEN`/`GITHUB_TOKEN` nor a `hosts.yml` config file is present (to prevent `gh` from creating `$HOME/.local/state/gh`), and pass `GH_NO_UPDATE_NOTIFIER=1` whenever `gh` is invoked.
-- **Layer-1 `setup` purity:** import only Node stdlib, `src/shared/*`, `src/path-diagnostic.mjs`, and `src/setup/*` — zero imports from `core`, `autopilot`, `accounts`, or `cli`.
-- **Fail-safe host tolerance:** never crash on missing `/bin/zsh`, missing `/bin/bash`, missing `gh`, missing `$HOME` directories, unreadable files, 0-byte configs, malformed JSON/TOML, symlinks, or hanging child binaries. Bound every subprocess check to `<= 1500` ms (`probeTimeoutMs`, default `1500`) and never interpolate paths or user strings into shell command strings.
-- **Six diagnostic checks:**
-  1. **CLI & Node runtime (`runtime`):** read running `pdd` version from `packageRoot/package.json` (or the compiled native binary version), install kind, canonical binary path, `runtime_engine: 'rust'`, and Node.js version (`ports.nodeVersion ?? process.versions.node`). Report the Node.js version for information only: pdd runs as a native program, and an npm install already runs Node to start it, so no Node version is required. Status is `'ok'` when the `pdd` version is readable, else `'error'`.
-  2. **Project CLI version pin (`version_pin`):** read optional top-level `cli_version` (exact semver pin or comparator/caret/tilde range) and `min_cli_version` (minimum semver) from the nearest repository `pdd.json` (regular file only, read-only, never crashing on absent or invalid JSON). Compare against the running `pdd` version. Status is `'ok'` when no pin is declared or every declared constraint is satisfied (`version_drift: false`). When the running version violates a declared constraint, status is `'warn'` (`version_drift: true`, finding `code: 'cli-version-drift'`) with exact running vs expected versions and an upgrade/install remediation. When a declared constraint is malformed or non-string, status is `'warn'` (`version_drift: false`, finding `code: 'invalid-cli-version-constraint'`) with fix guidance.
-  3. **Installs & shell PATH (`installs`):** invoke [PATH & host install diagnostics](path-diagnostic.prompt.md) `diagnoseHostInstalls({ packageRoot, currentBin, cwd, env, home, checkLoginShells: true, probeTimeoutMs }, ports)`. Status is `'ok'` when `!diagnosis.hasConflict`, else `'warn'` (actionable issue) with one finding and safe cleanup command per duplicate install, PATH shadowing entry, login-shell split, and unscoped npm `"pdd"` conflict.
-  4. **Agent skills (`skills`):** inspect user skill folders read-only (when a valid absolute `$HOME` or explicit override exists): `~/.agents/skills` (required when Codex or Gemini CLI is detected), `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills`, respecting Claude Code plugin installs via `hasClaudePluginInstall`), `~/.gemini/skills` (required when Antigravity is detected, and audited whenever present), `~/.gemini/config/skills` (audited whenever present), and `~/.codex/skills` (plus `$CODEX_HOME/skills` when set and distinct). Detect current `pdd` skill, stale (`older` or `differs`) copies, missing primary copies, and any leftover retired PDD skill folders (`RETIRED_SKILL_NAMES`). Suggest `pdd setup` for marked/missing/marked-retired copies, `npx skills add promptdriven/pdd -g` for unmarked stale copies, and explicit manual removal for unmarked retired folders (never sending users into an unfixable `pdd setup` loop). Status is `'ok'` when at least one primary root (or Claude plugin) is current and zero stale, missing-required, or retired skills exist, else `'warn'`.
-  5. **Agent MCP config (`mcp`):** inspect detected Codex (`$CODEX_HOME/config.toml` / `~/.codex/config.toml`), Claude Code (`$CLAUDE_CONFIG_DIR/.claude.json` / `~/.claude.json`), Gemini (`~/.gemini/settings.json`, named `'Gemini'`), and Antigravity (`~/.gemini/config/mcp_config.json`) configs read-only (same detection rules, `CODEX_HOME`/`CLAUDE_CONFIG_DIR` resolution, and boundary-scoped symlink checks as [agent MCP setup](agent-mcp-setup.prompt.md)). Classify each detected agent as:
-     - `'ok'`: regular file, valid JSON/TOML, `pdd` MCP entry exists with a valid executable command (missing absolute `command` binary is `'stale'`) and resolves (via realpath / Volta shim / pnpm wrapper) to the current `pdd` install (or bare `pdd` only when `PATH` currently selects this `pdd` with zero install conflict).
-     - `'symlink'`: config file or parent within the agent boundary is a symlink (advisory — reported clearly, does not cause exit `1` on its own).
-     - `'missing'`: config file absent or missing the `pdd` MCP entry (actionable issue, fix: `pdd setup --yes`).
-     - `'stale'`: `pdd` MCP entry points to a different or missing `pdd` install or missing command binary (actionable issue, fix: `pdd setup --yes`).
-     - `'empty'`: config file is 0-byte, whitespace-only, or UTF-8 BOM-only JSON (actionable `'warn'`, `code: 'mcp-empty'`, fix: `pdd setup --yes`, aligned with [agent MCP setup](agent-mcp-setup.prompt.md) `#3646` — deduplicated with `'missing'` and never instructing manual editing or file deletion). Also strip a leading UTF-8 BOM before parsing non-empty JSON configs.
-     - `'malformed'` / `'unreadable'` / `'non-regular'`: parse error, I/O error, or non-regular file (actionable issue; `'non-regular'` recommends moving/removing the non-regular path before `pdd setup --yes`).
-     When zero supported agents are detected, status is `'ok'` with an empty `agents` array.
-  6. **GitHub CLI (`gh`):** read-only bounded check (`1500` ms, `maxBuffer: 65536`) for live previews and hosted runs (`pdd <PROMPT.md|STORY>`, `pdd test`). Recognizes `GH_TOKEN`/`GITHUB_TOKEN` without spawning `gh`; checks `gh` on `PATH` and `hosts.yml` (including `%APPDATA%\GitHub CLI\hosts.yml` on `win32`) before invoking `gh auth token` with `GH_NO_UPDATE_NOTIFIER=1`. Status is `'ok'` when authenticated (human line: `gh signed in (ready for live previews)`), else `'advisory'` (`method`: `'missing'`, `'signed-out'`, or `'timeout'`) with consistent remediation (`gh auth login` or install hint). Because local offline PDD works without `gh`, an unauthenticated `gh` is an advisory and never causes exit `1`.
-- **Exit code contract:**
-  - Exit `0`: all checks pass cleanly (advisories such as optional `gh` sign-in or intentional symlinked MCP config may still be shown).
-  - Exit `1`: one or more actionable problems are detected (unreadable CLI metadata, drifted or malformed `pdd.json` CLI version pin, duplicate/shadowed `pdd` installs, login-shell `PATH` split, unscoped npm `"pdd"`, missing/stale/retired agent skills, or missing/stale/0-byte/malformed/unreadable/non-regular MCP config).
-- **Output format:**
-  - Human output (`json: false`): concise ~10–15 line scannable summary (`✓` pass, `⚠` actionable problem, `–` advisory) using real singular/plural counts (`plural()`, e.g., `2 advisories`, `1 issue`), paths under `$HOME` (including `--prefix` paths in `fix:` lines) shortened to `~/...` without quoting `~`, repeated identical `fix:` lines per section deduplicated into one crisp fix line, and all untrusted config/path text sanitized against ANSI escapes and control characters/newlines. No ANSI escape codes. Written to `stdout` on both exit `0` and exit `1`.
-  - JSON output (`json: true`): pretty-printed `pdd.doctor.v1` JSON object with trailing newline written to `stdout` on both exit `0` and exit `1`.
+![Inputs, outputs and dependencies of cli/doctor](doctor.prompt.svg)
 
-## Public contract
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-- `collectDoctorReport({ cwd, env, packageRoot, home, probeTimeoutMs }, ports)` returns the `pdd.doctor.v1` report object:
-  - `schema_version`: `'pdd.doctor.v1'`
-  - `runtime_engine`: `'rust'`
-  - `ok`: boolean (`exit_code === 0`)
-  - `exit_code`: `0 | 1`
-  - `summary`: `{ issues: number, advisories: number }`
-  - `checks`: `{ runtime, version_pin, installs, skills, mcp, gh }` where `runtime` includes `runtime_engine: 'rust'` and `version_pin` reports `{ status, running_version, cli_version, min_cli_version, version_drift, message, remediation }`
-  - `findings`: array of `{ check, severity: 'error' | 'warn' | 'advisory', code, message, path: string | null, remediation: string | null }`
-  - `remediations`: deduplicated array of actionable remediation command strings
-- `formatDoctorReport(report, { home })` returns a newline-terminated plain-text summary string.
-- `runDoctor({ cwd, env, packageRoot, home, json = false, probeTimeoutMs }, ports)` collects the report, writes JSON or formatted text to `ports.stdout` when provided, and returns `{ exitCode, report, output }`.
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `collect_doctor_report` | `{ cwd, env, package_root?, home?, probe_timeout_ms? }` | [DoctorReport](../../contracts/setup.md#doctorreport) | — | `install-kind.classify_install_kind`, `path-diagnostic.diagnose_host_installs`, `skills-install.find_skills`, `agent-mcp-setup.plan_agent_mcp`, `fs.read`, `process.spawn` |
+| `format_doctor_report` | `{ report, home? }` | `{ text: text }` | — | — |
+| `run_doctor` | `{ cwd, env, package_root?, home?, json: bool }` | `{ exit_code: int, report, output: text }` | — | `collect_doctor_report`, `format_doctor_report` |
+| `run_uninstall` | `{ env, dry_run: bool, yes: bool }` | [UninstallPlan](../../contracts/setup.md#uninstallplan) | `io_error` | `fs.read`, `fs.write` |
+
+## External ports
+
+- `fs.read`
+- `fs.write`
+- `process.spawn`
 
 ## Dependencies
 
-- Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before changing this prompt.
-- Uses [PATH & host install diagnostics](path-diagnostic.prompt.md), [skills install](skills-install.prompt.md), [install kind](install-kind.prompt.md), `src/shared/package-root.mjs`, and `src/shared/toml/parse.js`.
-- Navigation only: [CLI](pdd-cli.prompt.md) dispatches `pdd doctor [--json]` to this module.
+- [Global installation kind and Volta detection](install-kind.prompt.md)
+- [PATH, multi-manager, and cross-shell install diagnostics](path-diagnostic.prompt.md)
+- [Global PDD skill installation and automatic sync](skills-install.prompt.md)
+- [Register PDD MCP tools with coding agents](agent-mcp-setup.prompt.md)
+- [DoctorReport](../../contracts/setup.md#doctorreport)
+- [UninstallPlan](../../contracts/setup.md#uninstallplan)
+- [PrerequisiteProbe](../../contracts/setup.md#prerequisiteprobe)
+- [PathDiagnostic](../../contracts/cli.md#pathdiagnostic)
+- [SkillRoot](../../contracts/setup.md#skillroot)
+- [McpRegistration](../../contracts/setup.md#mcpregistration)
+
+</details>
+
+## One machine check from start to end
+
+Sam runs `pdd doctor` after updating `pdd` on her laptop. All six probes finish in under a second without writing a single byte to `$HOME`, `$PDD_STATE_DIR`, or her project folder. Five checks pass cleanly, while the skills check spots an outdated `/pdd` copy in `~/.codex/skills`. `pdd doctor` prints a plain report with `~`-shortened paths, lists `fix: pdd setup`, and exits `1`.
+
+## Six read-only diagnostic checks
+
+Every `pdd doctor` run is strictly read-only: it never creates, writes, changes permissions on, renames, or deletes any file in `$HOME`, `$PDD_STATE_DIR`, or `cwd`. **Each probe is capped at `1500` ms, never crashes on missing shells, missing `$HOME`, empty files, bad JSON or TOML, or symlinks, and never spawns `gh` unless `GH_TOKEN`, `GITHUB_TOKEN`, or a `hosts.yml` file already exists.**
+
+Always set `GH_NO_UPDATE_NOTIFIER=1` when probing `gh` so `gh` creates no state directories on disk.
+
+The six checks in `pdd.doctor.v1` are:
+
+1. `runtime`: running `pdd` version, install kind, canonical binary path, `runtime_engine: "rust"`, and informational Node version (`ok` when readable, else `error`).
+2. `version_pin`: compares the running `pdd` version against optional top-level `cli_version` and `min_cli_version` in the nearest regular `pdd.json` file, reporting `cli-version-drift` or `invalid-cli-version-constraint` as an actionable `warn`.
+3. `installs`: calls `diagnose_host_installs` with `check_login_shells: true`; `ok` when no conflict exists, else actionable `warn` with per-conflict cleanup commands.
+4. `skills`: inspects global skill roots read-only through `find_skills` (respecting Claude plugins), flagging missing primary, stale, or retired skills with exact fixes (`pdd setup` for marked copies, `npx skills add` for unmarked stale copies, manual removal for unmarked retired folders).
+5. `mcp`: classifies each detected agent (`Codex`, `Claude Code`, `Gemini`, `Antigravity`) as `ok`, `symlink` (advisory only), `missing`, `stale`, `empty` (0-byte, whitespace, or BOM JSON pointing to `pdd setup --yes`), or `malformed`, `unreadable`, or `non-regular`.
+6. `gh`: checks `GH_TOKEN`, `GITHUB_TOKEN`, or bounded `gh auth token`. Missing or signed-out `gh` is strictly `advisory` because offline PDD works without `gh`.
+
+For example: Sam has no `gh` sign-in and a symlinked Codex MCP file, with all other checks healthy. Both findings are advisories, so `summary.issues` is `0`, `ok` is `true`, and `pdd doctor` exits `0`.
+
+## Running checks, formatting, and uninstalling
+
+### `collect_doctor_report`
+
+Runs all six read-only host checks and returns a structured `pdd.doctor.v1` [DoctorReport](../../contracts/setup.md#doctorreport). **The report sets `ok: true` and `exit_code: 0` whenever `summary.issues` is `0`, even if advisories exist.**
+
+Populates `ok`, `exit_code`, `summary: { issues, advisories }`, `checks`, `findings`, and deduplicated `remediations`.
+
+### `format_doctor_report`
+
+Turns a [DoctorReport](../../contracts/setup.md#doctorreport) into clean plain terminal text. **Output contains zero ANSI escape sequences, shortens home directory prefixes to `~`, sanitizes untrusted file text, and deduplicates `fix:` lines.**
+
+For example: two skill roots both suggest `pdd setup`. `format_doctor_report` prints `fix: pdd setup` once instead of repeating it.
+
+### `run_doctor`
+
+Collects the diagnostic report, renders plain text or `pdd.doctor.v1` JSON to `stdout`, and returns `{ exit_code, report, output }`. **Both exit `0` (healthy) and exit `1` (actionable issues) write the complete report to `stdout`, while invalid arguments exit `2`.**
+
+### `run_uninstall`
+
+Previews and cleans up PDD-managed skill folders, PDD MCP server entries, managed runtime-client cache, local PDD state directories, and legacy shell auto-switch blocks. **Unrelated user skills, other MCP servers, developer Git checkouts, personal `~/.claude` or `~/.codex` data, and repository files are never touched.**
+
+When `dry_run` is `true`, it returns the full [UninstallPlan](../../contracts/setup.md#uninstallplan) without modifying or deleting anything.
+
+It says no when:
+
+- reading or deleting a managed path fails with a filesystem error → `io_error`
+
+For example: Sam runs `pdd uninstall --dry-run`. She sees the exact PDD skill folders and MCP blocks slated for removal, her own custom skill in `~/.codex/skills/my-helper` is listed as skipped, and zero files change on disk.

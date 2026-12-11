@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/skills-install.prompt.md
+
 pub(crate) mod bundled;
 pub mod roots;
 

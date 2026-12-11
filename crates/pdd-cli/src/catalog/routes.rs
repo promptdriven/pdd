@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/command-catalog.prompt.md
+
 //! Public CLI route table synced 1:1 with `src/command-catalog.mjs`.
 
 use super::{HelpForm, OperandSpec, OperandType, OptionSpec, RouteSpec};

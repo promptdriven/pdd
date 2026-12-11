@@ -1,71 +1,66 @@
 # Detailed interpreter version
 
-Own `src/interpreter-version.mjs`. Export asynchronous module function
-`runDetailedVersion({version, env={}, verbose=false, json=false}, ports={})`, returning exactly
-`{exit_code, stdout, stderr}`. Native env is the full invocation environment;
-the Runtime env schema is its closed fixture projection, not a native filter.
-This diagnostic must keep local version reporting available when the
-interpreter cannot be read. `version` is the CLI's already
-validated package version. Behavioral refinement permits this new module and
-injected callbacks; it changes no existing module signature or version output.
+Fetches the Prompt Interpreter's `/v1/version` build metadata with one bounded GET request for `pdd -VV`, while always keeping local CLI version reporting available when sign-in, network, or remote metadata is missing.
 
-## Read one metadata answer
+Developers reporting a bug need to know which CLI and Prompt Interpreter build answered, without `pdd -VV` failing offline, prompting for sign-in, retrying in a loop, or printing raw untrusted server text into a terminal.
 
-All outside work uses injected callbacks. Call
-`ports.resolveOrigin({env: addressEnv})` once. addressEnv contains only
-PDD_RUNTIME_URL when present. Its default adapts the existing `runtimeOrigin(env)` export from the address owner
-below to `{valid,origin}`, catching rejection as `{valid:false,origin:""}`.
-Use that result; do not create another address setting or default.
-If invalid, finish unknown before reading a token. Otherwise call
-`ports.readToken({timeoutMs:2000})` once. Its native default runs only
-`gh auth token`, ignores stdin and captures both output streams. Use the full
-native invocation environment. Return trimmed successful stdout as `{token}`, otherwise `{token:""}`. No login, account
-lookup or auth-status command runs. A missing, empty or failed token read finishes
-unknown without network access. Tokens stay only in memory and request headers.
+**In short**
+- Starts when a person runs `pdd -VV`, optionally with `--verbose` or `--json`.
+- Limits: at most 1 origin check, 1 token read capped at `2000` ms, and 1 `GET /v1/version` request capped at `10000` ms with redirects disabled; at most `32` format IDs per format list.
+- When it fails: unavailable or malformed remote metadata prints the local version with `PDD interpreter: unknown` and still exits `0` with empty `stderr`.
 
-With a token call `ports.getMetadata({origin,path:"/v1/version",method:"GET",
-token,timeoutMs:10000,redirect:"manual"})` once. Its native default sends an
-Authorization Bearer header through the injected fetch transport, with TLS and
-origin policy from the address owner, bounds the request and response-body read
-to ten seconds, and returns `{status,body}` with body as UTF-8 response text.
-Abort timeout work; never follow redirects, retry, upload source, write state,
-start lint/check/Try jobs, query a model or make an AI call. Any callback throw,
-network error, timeout, non-200 status, invalid JSON, non-object JSON or missing
-or malformed `engine_sha` finishes unknown. A valid engine_sha is exactly 40
-hexadecimal digits, printed in lowercase; never use the CLI's source revision
-or a model name as interpreter identity. Never print raw server prose or errors.
+![Inputs, outputs and dependencies of cli/interpreter-version](interpreter-version.prompt.svg)
 
-## Result
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-Every outcome returns exit_code 0 and stderr "". Every written line ends with
-one newline. When `json` is true, stdout is pretty-printed JSON containing
-`cli_version`, `interpreter_sha` (full 40-char lowercased hex or `null`),
-optional `service_sha` (full 40-char lowercased hex or `null` when present), and
-when known, `formats` (`interface`, `test`, `app_map` arrays or `null`).
-Otherwise begin stdout with `PDD CLI: VERSION`, substituting version unchanged.
-Unknown adds only `PDD interpreter: unknown`. A valid metadata answer adds
-`PDD interpreter: SHA`, optionally `PDD service: SERVICE_SHA` when `metadata` has
-own property `service_sha`, then `Interface formats: VALUE`, `Test formats: VALUE`
-and `App-map formats: VALUE`, in that order. Valid 40-character hexadecimal SHAs
-display as their first 8 lowercase hex characters by default, or all 40 lowercase
-hex characters when `verbose` is true. When `metadata` has own property
-`service_sha`, `SERVICE_SHA` is the formatted SHA if and only if
-`metadata.service_sha` is a string of 40 hexadecimal digits (`^[a-f0-9]{40}$`,
-case-insensitive), and `unknown` for any other present value; when `metadata` has
-no own `service_sha` property, omit the `PDD service:` line. VALUE uses `formats.interface`,
-`formats.test` and `formats.app_map` respectively. A list of at most 32 strings,
-each matching `^prompt-runtime\.[a-z0-9][a-z0-9._-]{0,127}$`, prints its exact IDs
-in received order joined by `, `; an empty list prints `none`. Missing or malformed
-lists print `unknown` for that line. Ignore all other metadata, including model,
-api_version and arbitrary server messages. This prevents control characters and
-unrelated remote prose from reaching terminal output.
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `runDetailedVersion` | `{ version: text, env?, verbose?: bool, json?: bool }` | `{ exit_code: int, stdout: text, stderr: text }` | — | `origin.resolve`, `credentials.readToken`, `metadata.get` |
+
+## External ports
+
+- `origin.resolve`
+- `credentials.readToken`
+- `metadata.get`
 
 ## Dependencies
 
-- [Runtime seam](runtime-seam.prompt.md#public-contract): required native
-  generation/verification context for the existing `runtimeOrigin(env)` export.
-  Runtime execution receives its resolved value through `origin.resolve`;
-  this resource adapter catches rejection but does not own address policy.
-- Native defaults use Node child-process and abortable fetch facilities behind
-  the injected callbacks above. Runtime resources bind those same callbacks;
-  no host process or live service is used in a scenario.
+- [InterpreterVersionInfo](../../contracts/cli.md#interpreterversioninfo)
+- [RuntimeBinding](../../contracts/cli.md#runtimebinding)
+
+</details>
+
+## One version probe from start to end
+
+Sam runs `pdd -VV` on CLI version `0.1.29`. The probe resolves the default HTTPS origin, reads her existing `gh` token within 2 seconds, and sends one `GET /v1/version` request with a 10-second timeout and manual redirects. The server returns valid 40-hex `engine_sha` and `service_sha` values plus its supported format lists. Sam sees `PDD CLI: 0.1.29`, `PDD interpreter: 01234567`, `PDD service: fedcba09`, and the format lines, with empty `stderr` and exit `0`.
+
+## Probing and validating remote metadata
+
+### `runDetailedVersion`
+
+Runs the bounded three-step metadata check once and formats plain text or JSON output. **Every outcome — known, offline, unauthenticated, or malformed — returns `exit_code: 0` and `stderr: ""` without printing credentials, raw server text, or control characters.**
+
+Execute these three steps in exact order and stop as `unknown` at the first step that fails:
+
+1. Call `origin.resolve({ env: addressEnv })` once, passing only `PDD_RUNTIME_URL` when present in `env`. If invalid, finish as `unknown` immediately without calling `credentials.readToken` or `metadata.get`.
+2. Call `credentials.readToken({ timeoutMs: 2000 })` once (native default runs `gh auth token` with ignored stdin and never prompts or signs in). If the token is empty or unreadable, finish as `unknown` immediately without calling `metadata.get`. Keep tokens strictly in memory and request headers.
+3. Call `metadata.get({ origin, path: "/v1/version", method: "GET", token, timeoutMs: 10000, redirect: "manual" })` once. Never follow redirects, retry, upload source, write state, start a job, or invoke an AI model.
+
+Validate every field strictly before printing:
+
+- `engine_sha`: must be exactly `40` hexadecimal digits (any letter case, converted to lowercase). Any transport failure, timeout, non-`200` status, non-JSON or non-object body, or missing or malformed `engine_sha` finishes as `unknown`.
+- `service_sha`: optional own property on the payload validated with the same 40-hex rule. If omitted, omit the `PDD service:` line (and omit `service_sha` in JSON). If present and valid, print it in lowercase; if present as `"unknown"` or any value that is not 40 hex digits, print `PDD service: unknown` and drop raw server text.
+- `formats.interface`, `formats.test`, and `formats.app_map`: each must be a list of at most `32` strings matching `^prompt-runtime\.[a-z0-9][a-z0-9._-]{0,127}$`. Print a valid non-empty list joined by `, `, an empty valid list as `none`, and a missing or invalid list as `unknown`.
+- Ignore every other field (`model`, `api_version`, `message`, arbitrary prose) so untrusted text and control characters never reach `stdout`.
+
+Output formatting:
+
+- Text mode (`json` not `true`): every line ends with `\n`, starting with `PDD CLI: <version>`.
+  - Unknown build prints only `PDD CLI: <version>` followed by `PDD interpreter: unknown`.
+  - Known build prints `PDD CLI: <version>`, `PDD interpreter: <sha>` (first `8` lowercase hex characters by default, or all `40` when `verbose` is `true`), optional `PDD service: <service_sha>` when `service_sha` is an own property (first `8` lowercase hex characters by default, all `40` when `verbose` is `true`, or `unknown` when invalid), then `Interface formats: <value>`, `Test formats: <value>`, and the `app_map` format line (labeled with `App`, a hyphen, and `map formats: <value>`).
+- JSON mode (`json: true`): pretty-printed JSON containing `cli_version`, `interpreter_sha` (full 40-char lowercase hex or `null`), optional `service_sha` (when present on metadata), and `formats` (`interface`, `test`, `app_map` arrays or `null`) when known.
+
+For example: `/v1/version` returns `engine_sha: "0123456789abcdef0123456789abcdef01234567"`, `service_sha: "bad\u001b[2Jprose"`, `formats.interface: ["prompt-runtime.interface.v4"]`, and `formats.test: []`. `runDetailedVersion` prints `PDD CLI: 0.1.29`, `PDD interpreter: 01234567`, `PDD service: unknown`, `Interface formats: prompt-runtime.interface.v4`, and `Test formats: none`, with zero control characters and exit `0`.

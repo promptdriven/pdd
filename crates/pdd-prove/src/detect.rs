@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prove.prompt.md
+
 //! Single consolidated test-runner / virtualenv detector and safe worktree
 //! dependency directory symlinking.
 

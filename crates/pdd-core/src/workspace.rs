@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/test-selection.prompt.md
+
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus};
 use pdd_infra::git::{git_exec, git_files};
 use pdd_infra::path::is_secret_path;

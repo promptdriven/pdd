@@ -1,42 +1,103 @@
 # Universal Autopilot metrics CLI
 
-Own `src/cli/metrics-command.mjs`. Provide `pdd metrics` to measure issue pool, taken rate, PR creation, merge conversion, in-review backlog, post-merge regressions, and local ledger run outcomes for any GitHub repository with user-configurable timezone, day boundary, daily/weekly grouping, range, and scope. Never emit targets or hardcode repository/host names.
+Runs `pdd metrics` to combine local run ledgers with GitHub pull request and issue history, resolve user and repository defaults, and print multi-window throughput metrics with no hardcoded repositories or pass/fail targets.
 
-## Domain decisions
+Teams want honest visibility into issue pool size, merge conversion, and post-merge regressions across their own timezones and day boundaries. Clear configuration precedence and offline fallback keep `pdd metrics` accurate even when GitHub is unreachable or a repository has no local ledger yet.
 
-- **User machine config (`~/.config/pdd/machine.json`).** Read optional `metrics` defaults from `PDD_MACHINE_CONFIG` > `join(XDG_CONFIG_HOME, 'pdd', 'machine.json')` > `join(HOME, '.config', 'pdd', 'machine.json')`. Ignore absent files and reject symlinks cleanly without failing. When the file exists and contains a `metrics` object, validate supported keys (`timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope`, `repos`) and reject invalid values with `MetricsInputError` (`exitCode: 2`), while ignoring unrelated top-level keys in `machine.json`.
-- **Repository discovery.** Accept repeatable or comma-separated `--repo OWNER/REPO` values validated via `validateRepoName` (deduplicated case-insensitively, preserving first-seen order). When `--repo` is omitted, resolve the current checkout's GitHub repository from `git remote origin` via `resolvePinnedRepo`; if outside a GitHub checkout, fall back to validated `metrics.repos` from `machine.json`. If neither is available, exit `2` with a clear usage error asking for `--repo OWNER/REPO` or a GitHub checkout.
-- **Configuration precedence.** Load optional `WORKFLOW.md` defaults (`metrics.timezone`, `metrics.day_start`, `metrics.window`, `metrics.days`, `metrics.weeks`, `metrics.by`, `metrics.scope`, and `label`) via `loadWorkflow` when inside a git checkout (failing open to defaults outside a repo or if `WORKFLOW.md` is absent). Precedence:
-  1. Timezone: `--tz` > `WORKFLOW.md` `metrics.timezone` > `machine.json` `metrics.timezone` > `Intl.DateTimeFormat().resolvedOptions().timeZone` > `'UTC'`.
-  2. Day start: `--day-start` > `WORKFLOW.md` `metrics.day_start` > `machine.json` `metrics.day_start` > `'00:00'`.
-  3. Group by: `--by` > (inferred `'week'` when CLI `--weeks` or `--window <N>w` is passed, or `'day'` when CLI `--days` / `--window <N>d|today|yesterday|<N>h` is passed) > `WORKFLOW.md` `metrics.by` > `machine.json` `metrics.by` > default.
-  4. Range: explicit CLI (`--since`/`--until`, `--window`, `--days`, `--weeks`) > `WORKFLOW.md` (`window`/`days`/`weeks`) > `machine.json` (`window`/`days`/`weeks`) > default (`4w` when `by === 'week'`, else `7d`). Reject conflicting selectors within the same layer (`exitCode: 2`).
-  5. Scope: `--scope` > `WORKFLOW.md` `metrics.scope` > `machine.json` `metrics.scope` > `'autopilot'`.
-- **Dual-source graceful collection (GitHub + local ledger).**
-  - **Local ledger:** Check whether `<stateRoot>/ledger/<shortHash(repo.toLowerCase())>.jsonl` exists as a non-symlink regular file; when present, read entries via `readLedger({ stateRoot, repoKey, limit: 5000, fs, env })` and mark `ledgerAvailable: true`. Never write to the ledger.
-  - **GitHub API (skipped when `--offline` is true):** Use injected `deps.ghApi` or `createGhApi({ purpose: 'other', env, stateRoot })`. For each repository:
-    - Query GraphQL for paginated `pullRequests` (`UPDATED_AT DESC`, up to 15 pages, stopping early once `updatedAt < sinceMs`), including `closingIssuesReferences` with `REOPENED_EVENT` timeline items for reopened-issue regression detection.
-    - Query GraphQL for paginated `openIssues` (`states: OPEN`, up to 20 pages) and `closedIssues` (`states: CLOSED, filterBy: { since: $sinceIso }`, up to 20 pages) to compute exact historical `Pool` per window and current `openIssues` total. Record a concise warning if pagination hits the page cap while `hasNextPage` remains true.
-    - Fall back to REST `GET repos/<owner>/<repo>/pulls?state=all&sort=updated&direction=desc&per_page=100&page=P` when GraphQL is unavailable (leaving `issues: null` so `Pool` renders `-`).
-    - When at least one merged matched PR exists, paginate `GET repos/<owner>/<repo>/commits?since=<sinceIso>&per_page=100&page=P` (up to 5 pages) for revert detection (non-fatal if unavailable).
-  - **Offline / degraded resilience:** When `--offline` is set, compute from local ledger entries (synthesizing PR records from ledger `prNumber` ticks when GitHub is skipped, with `issues: null`). When GitHub fails on a repo that has a local ledger, degrade gracefully with `sources.github = 'unavailable'` and record the concise error in `sources.warnings`. When GitHub fails and no local ledger exists for any requested repo, return exit `1` with an actionable stderr message (mentioning `gh auth login` or `--offline`).
-- **Output modes & exit codes.**
-  - Exit `0`: prints tidy terminal table (default), Markdown (`--markdown`), or indented JSON (`--json`, schema `pdd.metrics.v1`) to `stdout`, with empty `stderr`. Pass `{ details: options['--details'] === true }` to text/Markdown formatters.
-  - Exit `2`: invalid options, mutually exclusive flags (`--json` + `--markdown`, conflicting range flags), invalid `--repo`/`--tz`/`--day-start`/`--days`/`--weeks`/`--by`/`--window`/`--since`/`--until`/`--scope`, invalid `machine.json` `metrics`, or no repository found.
-  - Exit `1`: all data sources failed unexpectedly.
+**In short**
+- Starts when a person runs `pdd metrics` or loads machine-level metrics defaults from `machine.json`.
+- Limits: reads up to `5000` local ledger entries per repo; caps GitHub pagination at `15` PR pages, `20` open-issue pages, `20` closed-issue pages, and `5` commit pages.
+- When it says no: exits `2` on invalid flags, bad `machine.json` (`invalid_machine_config`), conflicting options (`invalid_options`), or no repository (`no_repository`); exits `1` when all data sources fail (`sources_unavailable`).
 
-## Public contract
+![Inputs, outputs and dependencies of cli/metrics-command](metrics-command.prompt.svg)
 
-- `resolveMachineMetricsConfigPath({ env, home }) -> string`
-- `loadMachineMetricsConfig({ env, fs, home, path }) -> { metrics: object, path: string, exists: boolean }`
-- `runMetricsCommand({ options, cwd, env, deps }) -> Promise<{ exitCode: number, stdout: string, stderr: string, report?: object }>`
-  - `options`: parsed CLI flags (`--repo`, `--tz`, `--day-start`, `--days`, `--weeks`, `--by`, `--window`, `--since`, `--until`, `--scope`, `--details`, `--json`, `--markdown`, `--offline`).
-  - `deps`: optional DI overrides (`now`, `fs`, `stateRoot`, `machineConfigPath`, `gitExec`, `ghApi`, `baseRef`, `systemTimezone`).
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `resolve_machine_metrics_config_path` | `env`, `home` | `string` | — | — |
+| `load_machine_metrics_config` | `env`, `home` | `{ metrics, path, exists }` | `invalid_machine_config` | `resolve_machine_metrics_config_path`, `fs.read_file` |
+| `run_metrics_command` | `options`, `cwd`, `env` | `{ exit_code, stdout, stderr, report? }` | `invalid_options`, `no_repository`, `sources_unavailable` | `load_machine_metrics_config`, `workflow.load`, `git.exec`, `ledger.read`, `github.api`, `metrics-model.resolve_time_window`, `metrics-model.calculate_metrics_report`, `metrics-model.format_metrics_text`, `metrics-model.format_metrics_markdown` |
+
+## External ports
+
+- `fs.read_file`
+- `git.exec`
+- `workflow.load`
+- `ledger.read`
+- `github.api`
+- `clock.now`
 
 ## Dependencies
 
-- [Autopilot metrics model](metrics-model.prompt.md): pure window resolution, issue Pool math, Autopilot/all PR classification, revert + reopened-issue matching, aggregation, and text/Markdown formatting.
-- [Autopilot CLI and ledger](../autopilot/cli-and-ledger.prompt.md): `readLedger`.
-- [Autopilot claims and trust](../autopilot/claims-and-trust.prompt.md): `resolvePinnedRepo`, `createGhApi`, `unwrapEnvelope`.
-- [Autopilot workflow loader](../autopilot/workflow-loader.prompt.md): `loadWorkflow`.
-- `src/shared/github-repo.mjs` (`validateRepoName`) and `src/shared/state-dir.mjs` (`autopilotStateRoot`, `shortHash`).
+- [CliConfig](../../contracts/cli.md#cliconfig)
+- [CliOutput](../../contracts/cli.md#clioutput)
+- [Autopilot metrics model](metrics-model.prompt.md)
+
+</details>
+
+## One metrics report from start to end
+
+Maya runs `pdd metrics --tz America/New_York --days 7` inside her checkout of `acme/shop`. The command loads her optional `~/.config/pdd/machine.json` and the repo's optional `WORKFLOW.md`, gives her `--tz` and `--days 7` flags top precedence, and resolves `acme/shop` from `git remote origin`. It reads up to 5,000 entries from the local ledger read-only and fetches recent PRs, issues, and revert commits from GitHub. It prints a 7-day daily table to `stdout` with empty `stderr` and exits `0`.
+
+## Machine config and defaults
+
+### `resolve_machine_metrics_config_path`
+
+Finds the machine-level metrics config path without touching disk. **It checks `PDD_MACHINE_CONFIG`, then `<XDG_CONFIG_HOME>/pdd/machine.json`, and finally `<HOME>/.config/pdd/machine.json`.**
+
+For example: when `PDD_MACHINE_CONFIG` is unset and `XDG_CONFIG_HOME` is `/Users/maya/.config`, the path is `/Users/maya/.config/pdd/machine.json`.
+
+### `load_machine_metrics_config`
+
+Reads `machine.json` safely, ignoring absent files and refusing symlinks cleanly without crashing. **Only supported keys inside `metrics` (`timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope`, `repos`) are validated; unrelated top-level keys are ignored.**
+
+It says no when:
+
+- `machine.json` is malformed or any key inside `metrics` holds an invalid value → `invalid_machine_config` (exit `2`)
+
+For example: `machine.json` sets `"metrics": { "day_start": "25:00" }`. `load_machine_metrics_config` refuses with `invalid_machine_config` and exit `2`.
+
+## Collecting and rendering metrics
+
+### `run_metrics_command`
+
+Resolves target repositories and layered settings, gathers local ledger and GitHub data, calculates the report, and prints a plain terminal table, Markdown (`--markdown`), or indented `pdd.metrics.v1` JSON (`--json`). **CLI flags beat `WORKFLOW.md`, which beats `machine.json`, which beats built-in defaults, and conflicting selectors in the same layer stop with exit `2`.**
+
+Repository resolution works in this order:
+
+1. Explicit repeatable or comma-separated `--repo OWNER/REPO` arguments, validated as legal GitHub names and deduplicated case-insensitively in first-seen order.
+2. Current Git checkout's `origin` remote when `--repo` is omitted.
+3. Validated `metrics.repos` from `machine.json`.
+
+Optional `WORKFLOW.md` defaults fail open when absent or outside a Git checkout. Settings resolve across these five layers from highest to lowest priority:
+
+| Setting | Priority order (highest to lowest) |
+|---|---|
+| Timezone | `--tz`, `WORKFLOW.md` `metrics.timezone`, `machine.json` `metrics.timezone`, system timezone, `UTC` |
+| Day start | `--day-start`, `WORKFLOW.md` `metrics.day_start`, `machine.json` `metrics.day_start`, `00:00` |
+| Group by | `--by`, CLI range inference (`week` for `--weeks` or `<N>w`, `day` for `--days`, `today`, `yesterday`, `<N>h`, or `<N>d`), `WORKFLOW.md` `metrics.by`, `machine.json` `metrics.by`, default |
+| Range | explicit CLI (`--since`/`--until`, `--window`, `--days`, `--weeks`), `WORKFLOW.md`, `machine.json`, default (`4w` weekly, `7d` daily) |
+| Scope | `--scope`, `WORKFLOW.md` `metrics.scope`, `machine.json` `metrics.scope`, `autopilot` |
+
+Data collection stays strictly read-only:
+
+- Local ledger: when `<state_root>/ledger/<short_hash(repo.to_lowercase())>.jsonl` exists as a regular non-symlink file, read up to `5000` entries and set `ledger_available: true`. Never write to the ledger.
+- GitHub API (skipped when `--offline` is set):
+  - Paginate GraphQL `pullRequests` (`UPDATED_AT DESC`, up to `15` pages, stopping early once `updatedAt` is earlier than `since_ms`), including `closingIssuesReferences` and `REOPENED_EVENT` items for regression checks.
+  - Paginate GraphQL `openIssues` (up to `20` pages) and `closedIssues` since `since_iso` (up to `20` pages) for exact historical `Pool` and current `open_issues`, recording a concise warning if a page cap is reached while `hasNextPage` is still `true`.
+  - Fall back to REST `GET repos/<owner>/<repo>/pulls?state=all&sort=updated&direction=desc&per_page=100` when GraphQL is unavailable (leaving `issues: null` so `Pool` renders `-`).
+  - When at least one merged matched PR exists, paginate `GET repos/<owner>/<repo>/commits?since=<since_iso>&per_page=100` (up to `5` pages) for revert detection, failing open if commits are unavailable.
+- Offline and partial failure handling: under `--offline`, synthesize PR records from local ledger `pr_number` ticks with `issues: null`. When GitHub fails on a repo that has a local ledger, degrade gracefully with `sources.github = 'unavailable'` and a concise warning.
+
+Exit codes and refusals:
+
+- clean report written to `stdout` with empty `stderr` (passing `--details` to text and Markdown formatters) → exit `0`
+- mutually exclusive flags (`--json` with `--markdown`), conflicting range selectors, or invalid option values → `invalid_options` (exit `2`)
+- no `--repo`, no `origin` remote, and no `metrics.repos` in `machine.json` → `no_repository` (exit `2`)
+- GitHub fails and no local ledger exists for any requested repository → `sources_unavailable` (exit `1`, with actionable `stderr` mentioning `gh auth login` or `--offline`)
+
+For example: Maya runs `pdd metrics --repo acme/shop` on an airplane with no network. Because `acme/shop` has a local ledger of 420 ticks, the report still succeeds with exit `0`, sets `sources.github = 'unavailable'`, and prints a short warning instead of crashing.

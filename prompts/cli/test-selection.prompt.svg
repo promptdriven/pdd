@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="445" viewBox="0 0 920 445" role="img"><title>Inputs, outputs and dependencies of cli/test-selection</title><style>.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="444" rx="12" class="f14 s1a"/>
+<rect x="319" y="23" width="282" height="277" rx="10" class="f10" opacity="0.07"/>
+<rect x="318" y="20" width="284" height="277" rx="10" class="f1g s1b"/>
+<path d="M318 56V30A10 10 0 0 1 328 20H592A10 10 0 0 1 602 30V56Z" class="f10"/>
+<line x1="318" y1="105" x2="602" y2="105" class="s1a"/>
+<line x1="318" y1="169" x2="602" y2="169" class="s1a"/>
+<line x1="318" y1="218" x2="602" y2="218" class="s1a"/>
+<rect x="56" y="60" width="206" height="41" rx="6" class="f1e s1b"/>
+<rect x="56" y="116.5" width="206" height="41" rx="6" class="f1e s1b"/>
+<rect x="56" y="173" width="206" height="41" rx="6" class="f1e s1b"/>
+<rect x="56" y="229.5" width="206" height="56" rx="6" class="f1e s1b"/>
+<rect x="658" y="67.5" width="228.08" height="26" rx="6" class="f1g s1b"/>
+<rect x="658" y="109" width="228.08" height="56" rx="6" class="f1g s1b"/>
+<rect x="658" y="180.5" width="228.08" height="26" rx="6" class="f1g s1b"/>
+<rect x="658" y="222" width="228.08" height="71" rx="6" class="f1g s1b"/>
+<rect x="20" y="327" width="426.88" height="98" rx="10" class="f1g s1b"/>
+<rect x="36" y="371" width="144.32" height="26" rx="13" class="f2 s3"/>
+<circle cx="50" cy="384" r="8" class="f1"/>
+<rect x="462.88" y="327" width="437.12" height="98" rx="10" class="f1g s1b"/>
+<rect x="478.88" y="355" width="198.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="492.88" cy="368" r="8" class="f7"/>
+<rect x="685.44" y="355" width="198.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="699.44" cy="368" r="8" class="f7"/>
+<rect x="478.88" y="387" width="198.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="492.88" cy="400" r="8" class="f7"/>
+<rect x="685.44" y="387" width="198.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="699.44" cy="400" r="8" class="f7"/>
+<g fill="none" stroke-width="1.5">
+<path d="M532.44 297V319" class="s6"/>
+<path d="M262 80.5H310M262 137H310M262 193.5H310M262 257.5H310M602 80.5H650M602 137H650M602 193.5H650M602 257.5H650M382.44 297V319" class="s1d"/>
+</g>
+<path d="M532.44 326l-5 -8h10z" class="f6"/>
+<path d="M317 137l-8 -5v10zM317 193.5l-8 -5v10zM317 257.5l-8 -5v10zM317 80.5l-8 -5v10zM382.44 326l-5 -8h10zM657 137l-8 -5v10zM657 193.5l-8 -5v10zM657 257.5l-8 -5v10zM657 80.5l-8 -5v10z" class="f1d"/>
+<circle cx="262" cy="80.5" r="3" class="f1d"/>
+<circle cx="262" cy="137" r="3" class="f1d"/>
+<circle cx="262" cy="193.5" r="3" class="f1d"/>
+<circle cx="262" cy="257.5" r="3" class="f1d"/>
+<circle cx="602" cy="80.5" r="3" class="f1d"/>
+<circle cx="602" cy="137" r="3" class="f1d"/>
+<circle cx="602" cy="193.5" r="3" class="f1d"/>
+<circle cx="602" cy="257.5" r="3" class="f1d"/>
+<circle cx="382.44" cy="297" r="3" class="f1d"/>
+<circle cx="532.44" cy="297" r="3" class="f6"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11.5" text-anchor="end" class="f12"><text x="586" y="43">4 operations</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="332" y="85">1</text><text x="332" y="141.5">2</text><text x="332" y="198">3</text><text x="332" y="262">4</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="56" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="658" y="43">OUTPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="362">CONTRACTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="50" y="387.5">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="478.88" y="346">EXTERNAL PORTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="492.88" y="371.5">E</text><text x="699.44" y="371.5">E</text><text x="492.88" y="403.5">E</text><text x="699.44" y="403.5">E</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="334" y="43">cli/test-selection</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="354" y="85">matchTests</text><text x="354" y="141.5">selectTests</text><text x="354" y="198">whyNoTests</text><text x="354" y="262">selectAffectedTests</text></g>
+<g font-size="11.5" class="f13"><text x="67" y="77">{ story_paths: text[],</text><text x="67" y="92">files: text[], root? }</text><text x="67" y="133.5">{ found, words:</text><text x="67" y="148.5">text[], native: bool }</text><text x="67" y="190">{ root: text, visible:</text><text x="67" y="205">text[], found? }</text><text x="67" y="246.5">{ files: text[],</text><text x="67" y="261.5">changed_files: text[],</text><text x="67" y="276.5">base_ref?, smoke_tests? }</text><text x="669" y="84.5">{ tests, untested, orphans }</text><text x="669" y="126">{ selected,</text><text x="669" y="141">native_selections?, unknown:</text><text x="669" y="156">text[], untested: text[] }</text><text x="669" y="197.5">{ lines: text[] }</text><text x="669" y="239">{ mode: &quot;affected&quot; | &quot;full&quot;,</text><text x="669" y="254">selected_tests: text[],</text><text x="669" y="269">total_tests: text[],</text><text x="669" y="284">fallback_reason?, summary }</text></g>
+<g font-size="11.5" class="f5"><text x="64" y="388">ScenarioSpec</text></g>
+<g font-size="11.5" class="fb"><text x="506.88" y="372">fs.read</text><text x="713.44" y="372">git.diff</text><text x="506.88" y="404">source.capture</text><text x="713.44" y="404">workspace.allows_path</text></g>
+</g>
+</svg>

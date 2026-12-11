@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prove.prompt.md
+
 //! Shared request/option/output types, exit codes, and worktree/git helpers for `pdd-prove`.
 
 use crate::exec::DEFAULT_TIMEOUT_MS;

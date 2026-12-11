@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
 //! Native Rust PTY Codex rollout session pinning, structured JSONL quota inspection,
 //! and interactive auto-rotation supervisor (`pdd accounts codex`) — 100% pure Rust PTY.
 

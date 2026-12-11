@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! TOML codec and Codex gateway-config stripping helpers matching `src/accounts/toml-codec.mjs`.
 
 use super::types::CloudAccountsError;

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/test-selection.prompt.md
+
 use crate::discovery::markdown_refs::story_complexity_warning_line;
 use crate::discovery::preflight::schema::{show_str, show_value};
 use crate::discovery::preflight::{prompt_refusal, prompt_schema_refusals, PreflightCache};

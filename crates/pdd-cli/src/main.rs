@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-cli.prompt.md
+
 use pdd_cli::{run_cli, RunCliOptions};
 use pdd_infra::subprocess::{current_env_map, install_sigpipe_ignore};
 use std::env;

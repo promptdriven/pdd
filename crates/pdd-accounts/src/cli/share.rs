@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
 //! Account lookup, GitHub user resolution, and share/unshare payload helpers
 //! matching `src/accounts/share-helpers.mjs`.
 

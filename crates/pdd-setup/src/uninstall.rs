@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/doctor.prompt.md
+
 use crate::mcp::{is_stale_pdd_entry, remove_toml_pdd_section};
 use crate::skills::{
     canonical_path, canonical_user_skill_roots, is_inside_any_root, is_inside_git_checkout,

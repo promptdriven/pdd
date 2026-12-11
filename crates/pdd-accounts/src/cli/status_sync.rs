@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
 //! Sync, listed-state reconciliation, status report, and removal cleanup
 //! matching `src/accounts/cli-status-sync.mjs`.
 

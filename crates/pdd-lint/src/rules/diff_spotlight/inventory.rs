@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 use pdd_infra::git::{git_exec, split_null_tokens};
 use pdd_infra::redact::format_teaching_detail;
 use pdd_infra::test_paths::is_js_test_path;

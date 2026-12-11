@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/cli-update.prompt.md
+
 use super::kind::{
     canonical_dir, classify_install_kind_with_owner_uid, detect_native_pdd_binary,
     format_npm_install_command, format_npm_uninstall_command, has_legacy_unscoped_pdd,

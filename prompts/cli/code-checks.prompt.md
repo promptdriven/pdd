@@ -1,27 +1,79 @@
 # Local code check evaluator
 
-Own `src/core/code-checks.mjs`. Evaluate compiled scenario checks and `$step_result` input references locally against observed step results, errors, inputs, worlds, and calls while preserving exact arbitrary-precision integers (`BigInt`) and honest `not run` status when an observation surface is absent.
+Evaluates all 16 official scenario check operators and resolves `$step_result` input references purely in memory against observed step results, errors, inputs, worlds, and port calls.
 
-## Domain decisions
+Floating-point rounding can hide off-by-one bugs on large integers, and faking a pass when a code target cannot expose world state or port calls turns tests into false confidence. Exact arbitrary-precision math and honest `not run` verdicts keep local code checks faithful to Story cases.
 
-- **Zero port simulation duplication.** This module evaluates checks and resolves `$step_result` references only. It never simulates worlds or external ports.
-- **Exact `BigInt` everywhere.** Parse JSON strings inside `json_path` with `parseScenarioJson` (plus duplicate-key rejection), compare equality via `exactValue`, and compare numeric bounds and `integer_relation` expressions with exact `BigInt` arithmetic so integers above `2^53 - 1` never lose precision.
-- **Real measured `actual` values.** Every evaluated check reports the real observed value at the check's target and pointer, never fabricating `actual = expected` on passing checks.
-- **All 16 official operators.** Support `equals`, `not_equals`, `one_of`, `all_in`, `contains` (string-only), `not_contains` (string-only), `equals_ignore_case` (Unicode case-folding including `ß`/`ẞ` → `ss`), `exists`, `count` (Unicode code points on strings, positive-value entry count on `calls` maps, length on arrays, key count on objects), `at_least`, `at_most`, `lt`, `lte`, `gt`, `gte` (`measure: "value" | "length"`, with code-point string length), and `integer_relation` (`eq`, `le`, `ge` over `{ integer, field, ref_target + ref_path, sum, product }`, accepting string integer literals as well as exact integers).
-- **Fail-closed unsupported checks.** HTML DOM checks (`check.html`) and unknown operators return explicit unsupported status so callers report honest `not run`.
-- **Honest unavailable targets (`--ports real`).** When a check targets `world` without a world snapshot bridge (`worldAvailable !== true`) or targets `calls` without a calls observer (`callsAvailable !== true`)—or uses `ref_target` pointing to an unavailable target—return `{ status: 'not run', reason }` rather than failing falsely or faking a pass.
-- **Prototype-safe RFC 6901 JSON Pointer.** Traverse objects only via `Object.hasOwn` and arrays only via canonical non-negative integer indices; reject malformed `~` escapes.
-- **`$step_result` resolution.** Resolve nested `{"$step_result": {"step_id", "path"}}` objects inside `step.input` from prior completed non-error step results; refuse root-level `$step_result` and missing or failed prior steps.
+**In short**
+- Starts whenever local code testing resolves a step's `$step_result` inputs or grades checks against observed step outputs.
+- Limits: runs 100% in memory across all 16 official operators with arbitrary-precision integers and strict duplicate-key JSON parsing.
+- When it says no: unsupported checks, DOM checks, or unavailable `world` or `calls` surfaces return `status: "not run"` with a clear `reason`, never a fake pass or fail.
 
-## Public contract
+![Inputs, outputs and dependencies of cli/code-checks](code-checks.prompt.svg)
 
-- `SUPPORTED_CHECK_OPS`: frozen array of the 16 canonical check operators.
-- `resolveJsonPointer(value, pointer)` returns `{ found: true, value }` or `{ found: false, missing?: true, invalid?: true }`.
-- `parseStrictScenarioJson(text)` rejects duplicate JSON object keys and returns `{ ok: true, value }` (with exact `BigInt`) or `{ ok: false, reason }`.
-- `resolveStepInputRefs(input, priorStepResults)` returns `{ ok: true, value }` or `{ ok: false, reason }`.
-- `checkSupportError(check)` returns `null` when supported or a concise refusal string when unsupported.
-- `evaluateCodeCheck(check, observation)` evaluates one check against `{ result, error, hasError, input, world, calls, worldAvailable, callsAvailable }` and returns `{ criterion_id, path, status, expected, actual, ...(target !== 'result' ? { target } : {}), ...(op !== 'equals' ? { op } : {}), ...(json_path ? { json_path } : {}), ...(reason ? { reason } : {}) }`.
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `resolve_json_pointer` | `{ value, pointer: text }` | `{ found: bool, value?, missing?: bool, invalid?: bool }` | — | — |
+| `resolve_step_input_refs` | `{ input, prior_step_results }` | `{ ok: bool, value?, reason? }` | — | — |
+| `check_support_error` | `{ check }` | `{ error?: text }` | — | — |
+| `evaluate_code_check` | `{ check, observation }` | `{ criterion_id, path, status, expected, actual?, target?, op?, json_path?, reason? }` | — | — |
 
 ## Dependencies
 
-- Read the [Prompting guide](../../skills/pdd/references/prompting.md) before changing this contract. Exact-integer helpers (`exactValue`, `parseScenarioJson`) are imported via `src/runtime-seam.mjs`.
+- [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
+
+</details>
+
+## One grading pass with Mila
+
+Mila's scenario runs step `create`, which returns `{"id": "ord-9", "total_cents": 9007199254740993}`. Step `fetch` puts `{"$step_result": {"step_id": "create", "path": "/id"}}` inside its input, and `resolve_step_input_refs` replaces it with `"ord-9"`. Next the evaluator parses `total_cents` with arbitrary-precision integers so `9007199254740993` stays exact instead of rounding to `9007199254740992`, checks `equals`, and grades it `passed`. A second check inspects `world` while `world_available` is `false`, so the evaluator grades it `not run` with an honest reason instead of faking pass or fail.
+
+## Resolving pointers and step inputs
+
+### `resolve_json_pointer`
+
+Traverses `value` using a strict RFC 6901 JSON Pointer and returns `{ found, value?, missing?, invalid? }`.
+
+**Objects match own keys only, arrays accept only canonical non-negative indices, and malformed `~` escapes return `invalid: true`.**
+
+For example: pointer `/items/01` on an array has a leading zero so it returns `found: false` and `missing: true`, while pointer `/a~2b` has an invalid `~2` escape so it returns `found: false` and `invalid: true`.
+
+### `resolve_step_input_refs`
+
+Resolves nested `{"$step_result": {"step_id", "path"}}` references inside `step.input` from prior completed non-error step results.
+
+**Root-level `$step_result` objects and references to missing or failed prior steps are refused with `ok: false` and a clear `reason`.**
+
+For example: if step `create` failed with an error, a later step referencing `{"$step_result": {"step_id": "create", "path": "/id"}}` returns `ok: false` instead of reading an undefined value.
+
+## Checking support and grading all 16 operators
+
+### `check_support_error`
+
+Checks whether a scenario check uses a supported local operator and target before grading runs.
+
+**HTML DOM checks and unknown operators are reported as unsupported so they return `not run` rather than guessing.**
+
+For example: a check using an unknown operator `matches_fuzzy` or a DOM selector returns `{ error }` naming why it is unsupported locally.
+
+### `evaluate_code_check`
+
+Grades one compiled scenario check purely in memory against `observation` (never simulating worlds or external ports) and returns `{ criterion_id, path, status, expected, actual?, target?, op?, json_path?, reason? }` with status `passed`, `failed`, or `not run`.
+
+**The evaluator always reports the real measured `actual` value, uses exact arbitrary-precision integers, and returns `not run` whenever `world` or `calls` is unavailable.**
+
+String payloads parsed via `json_path` use strict JSON parsing that rejects duplicate keys and keeps arbitrary-precision integers beyond IEEE-754 safe range so `equals` and `integer_relation` never round. All 16 official operators are supported:
+
+- Equality and membership: `equals`, `not_equals`, `one_of`, `all_in`, `equals_ignore_case` (Unicode case folding including `ß` and `ẞ` to `ss`), and `exists`.
+- Strings: `contains` and `not_contains` (strings only).
+- Counts and order: `count` (Unicode code points on strings, positive entries on `calls`, array length, or object key count), `at_least`, `at_most`, `lt`, `lte`, `gt`, and `gte` (supporting `measure: "value"` or `"length"`).
+- Integer math: `integer_relation` (`eq`, `le`, `ge` over `integer`, `field`, `ref_target` + `ref_path`, `sum`, and `product`).
+
+When a check (or an `integer_relation` `ref_target`) inspects `world` with `world_available: false`, or `calls` with `calls_available: false`, it returns `status: "not run"` with a clear `reason` instead of fabricating pass or fail.
+
+For example: a `count` check runs on `"café"` (4 Unicode code points) expecting `4` and passes, while a check on `calls` when `calls_available` is `false` returns `status: "not run"` with a reason explaining that port calls were not captured.

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Core error type, pool environment constants/isolation, RFC 7914 scrypt, base64url, and time helpers.
 
 use chrono::{DateTime, TimeZone, Utc};

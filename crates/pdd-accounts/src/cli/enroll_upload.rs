@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
 //! Upload conflict, replacement, setup-approval, and transient-retry handling
 //! for `pdd accounts add` and `pdd accounts import`.
 

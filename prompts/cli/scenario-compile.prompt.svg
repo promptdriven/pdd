@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="431" viewBox="0 0 920 431" role="img"><title>Inputs, outputs and dependencies of cli/scenario-compile</title><style>.fp{fill:#B45309}.fq{fill:#FFFBEB}.fs{fill:#FFFFFF}.ft{fill:#92400E}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.sr{stroke:#FDE68A}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.fp{fill:#FBBF24}.fq{fill:#2A1F0A}.fs{fill:#451A03}.ft{fill:#FCD34D}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.sr{stroke:#78350F}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="430" rx="12" class="f14 s1a"/>
+<rect x="310" y="23" width="300" height="311" rx="10" class="f10" opacity="0.07"/>
+<rect x="309" y="20" width="302" height="311" rx="10" class="f1g s1b"/>
+<path d="M309 56V30A10 10 0 0 1 319 20H601A10 10 0 0 1 611 30V56Z" class="f10"/>
+<line x1="309" y1="105" x2="611" y2="105" class="s1a"/>
+<line x1="309" y1="139" x2="611" y2="139" class="s1a"/>
+<line x1="309" y1="203" x2="611" y2="203" class="s1a"/>
+<line x1="309" y1="282" x2="611" y2="282" class="s1a"/>
+<rect x="47" y="67.5" width="206" height="26" rx="6" class="f1e s1b"/>
+<rect x="47" y="109" width="206" height="26" rx="6" class="f1e s1b"/>
+<rect x="47" y="150.5" width="206" height="41" rx="6" class="f1e s1b"/>
+<rect x="47" y="214.5" width="206" height="56" rx="6" class="f1e s1b"/>
+<rect x="47" y="286" width="206" height="41" rx="6" class="f1e s1b"/>
+<rect x="667" y="60" width="228.08" height="41" rx="6" class="f1g s1b"/>
+<rect x="667" y="109" width="228.08" height="26" rx="6" class="f1g s1b"/>
+<rect x="667" y="143" width="228.08" height="56" rx="6" class="f1g s1b"/>
+<rect x="667" y="207" width="228.08" height="71" rx="6" class="f1g s1b"/>
+<rect x="667" y="286" width="228.08" height="41" rx="6" class="f1g s1b"/>
+<rect x="180" y="361" width="560" height="50" rx="10" class="f1g s1b"/>
+<rect x="323.82" y="373" width="264.4" height="26" rx="13" class="fq sr"/>
+<circle cx="337.82" cy="386" r="8" class="fp"/>
+<g fill="none" stroke-width="1.5">
+<path d="M253 80.5H301M253 122H301M253 171H301M253 242.5H301M253 306.5H301M611 80.5H659M611 122H659M611 171H659M611 242.5H659M611 306.5H659M460 331V353" class="s1d"/>
+</g>
+<path d="M308 122l-8 -5v10zM308 171l-8 -5v10zM308 242.5l-8 -5v10zM308 306.5l-8 -5v10zM308 80.5l-8 -5v10zM460 360l-5 -8h10zM666 122l-8 -5v10zM666 171l-8 -5v10zM666 242.5l-8 -5v10zM666 306.5l-8 -5v10zM666 80.5l-8 -5v10z" class="f1d"/>
+<circle cx="253" cy="80.5" r="3" class="f1d"/>
+<circle cx="253" cy="122" r="3" class="f1d"/>
+<circle cx="253" cy="171" r="3" class="f1d"/>
+<circle cx="253" cy="242.5" r="3" class="f1d"/>
+<circle cx="253" cy="306.5" r="3" class="f1d"/>
+<circle cx="611" cy="80.5" r="3" class="f1d"/>
+<circle cx="611" cy="122" r="3" class="f1d"/>
+<circle cx="611" cy="171" r="3" class="f1d"/>
+<circle cx="611" cy="242.5" r="3" class="f1d"/>
+<circle cx="611" cy="306.5" r="3" class="f1d"/>
+<circle cx="460" cy="331" r="3" class="f1d"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11.5" text-anchor="end" class="f12"><text x="595" y="43">5 operations</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="323" y="85">1</text><text x="323" y="126.5">2</text><text x="323" y="175.5">3</text><text x="323" y="247">4</text><text x="323" y="311">5</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="47" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="667" y="43">OUTPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="ft"><text x="196" y="390">SHARED STATE</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fs"><text x="337.82" y="389.5">S</text></g>
+<g font-size="10.5" text-anchor="end" class="ft"><text x="576.21" y="390">r/w</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="325" y="43">cli/scenario-compile</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="345" y="85">extractStoryCriteria</text><text x="345" y="126.5">parseExactScenarioJson</text><text x="345" y="175.5">compileScenario</text><text x="345" y="247">classifyExplicitCriteriaBinding</text><text x="345" y="311">bindScenarioCriteriaText</text></g>
+<g font-size="11.5" class="f13"><text x="58" y="84.5">{ story_source: text }</text><text x="58" y="126">{ text: text }</text><text x="58" y="167.5">{ doc, path?, storyPath?,</text><text x="58" y="182.5">storySource? }</text><text x="58" y="231.5">{ doc, storyPath?,</text><text x="58" y="246.5">storySource,</text><text x="58" y="261.5">allowSubset?: bool }</text><text x="58" y="303">{ text: text, path?,</text><text x="58" y="318">storyPath?, storySource }</text><text x="678" y="77">{ criteria: [{ index:</text><text x="678" y="92">int, text: text }] }</text><text x="678" y="126">{ value }</text><text x="678" y="160">{ doc: ScenarioSpec,</text><text x="678" y="175">changed: bool,</text><text x="678" y="190">refusal?, warnings }</text><text x="678" y="224">{ kind: &quot;already-bound&quot; |</text><text x="678" y="239">&quot;legacy-unbound&quot; |</text><text x="678" y="254">&quot;stale-content-id&quot; |</text><text x="678" y="269">&quot;text-mismatch&quot;, bindings? }</text><text x="678" y="303">{ text: text, changed:</text><text x="678" y="318">bool, refusal? }</text></g>
+<g font-size="11.5" font-weight="700" class="ft"><text x="351.82" y="390">scenarios<tspan font-size="11.5" font-weight="400" class="ft"> ·</tspan><tspan font-size="11.5" font-weight="400" class="ft"> ScenarioSpec</tspan></text></g>
+</g>
+</svg>

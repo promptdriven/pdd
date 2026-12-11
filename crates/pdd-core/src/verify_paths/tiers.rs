@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prove.prompt.md
+
 //! Proof-tier classification and summary helpers for `verify.paths` / `verify.checks`.
 
 use serde::Serialize;
