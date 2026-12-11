@@ -31,6 +31,7 @@ use pdd_core::ownership::{
     find_test_prompt_violations_with_files, header_entries, is_test_owned_path,
 };
 use pdd_core::prompt_meta::count_file_lines;
+use pdd_core::staleness::{evaluate_git_staleness, StaleDirection};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, read_safe_utf8, ReadStatus, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_exec, git_files, split_null_tokens, walk_workspace_files};
@@ -548,12 +549,20 @@ fn resolve_target_stories(
 }
 
 pub fn lint_repo_project(req: ProjectLintRequest<'_>) -> ProjectLintResult {
-    lint_repo_project_with_svg(req, true)
+    lint_repo_project_with_options(req, true, true)
 }
 
 pub fn lint_repo_project_with_svg(
+    req: ProjectLintRequest<'_>,
+    include_svg: bool,
+) -> ProjectLintResult {
+    lint_repo_project_with_options(req, include_svg, true)
+}
+
+pub fn lint_repo_project_with_options(
     mut req: ProjectLintRequest<'_>,
     include_svg: bool,
+    allow_git: bool,
 ) -> ProjectLintResult {
     let Ok(real_root) = fs::canonicalize(req.root) else {
         return ProjectLintResult {
@@ -649,8 +658,12 @@ pub fn lint_repo_project_with_svg(
         .cloned()
         .collect();
     let all_prompt_set: HashSet<&str> = all_prompts.iter().map(String::as_str).collect();
-    let header_candidate_paths: Vec<String> =
-        discover_header_candidates(&real_root, &scoped_files, &scoped_set, !has_custom_files);
+    let header_candidate_paths: Vec<String> = discover_header_candidates(
+        &real_root,
+        &scoped_files,
+        &scoped_set,
+        allow_git && !has_custom_files,
+    );
     let scope_direct_files: HashSet<String> = req
         .scope
         .as_ref()
@@ -995,6 +1008,83 @@ pub fn lint_repo_project_with_svg(
             ),
             None,
         ));
+    }
+
+    if allow_git && !owners_by_code.is_empty() {
+        let mut in_scope_prompts: HashSet<&str> = HashSet::new();
+        let mut all_valid_pairs: Vec<(String, String)> = Vec::new();
+        for (code_path, owners) in &owners_by_code {
+            if is_test_owned_path(code_path) {
+                continue;
+            }
+            for prompt in owners {
+                if !all_prompt_set.contains(prompt.as_str()) {
+                    continue;
+                }
+                all_valid_pairs.push((prompt.clone(), code_path.clone()));
+                let in_scope = match report_code_set {
+                    Some(ref set) => set.contains(code_path) || target_prompt_set.contains(prompt),
+                    None => true,
+                };
+                if in_scope {
+                    in_scope_prompts.insert(prompt.as_str());
+                }
+            }
+        }
+        let stale_candidates: Vec<(String, String)> = all_valid_pairs
+            .into_iter()
+            .filter(|(prompt, _)| in_scope_prompts.contains(prompt.as_str()))
+            .collect();
+        if !stale_candidates.is_empty() {
+            let stale_report = evaluate_git_staleness(&real_root, &stale_candidates);
+            for pair in stale_report.stale {
+                if let Some(ref set) = report_code_set {
+                    if !set.contains(&pair.code) && !target_prompt_set.contains(&pair.prompt) {
+                        continue;
+                    }
+                }
+                let p_ref = pair.prompt_commit.as_deref().unwrap_or("unknown");
+                let c_ref = pair.code_commit.as_deref().unwrap_or("unknown");
+                let (detail, fix) = if pair.direction
+                    == StaleDirection::PromptNewerThanCode.as_str()
+                {
+                    (
+                        format!(
+                            "{} ({}) changed more recently than bound code {} ({}) [{}]",
+                            pair.prompt, p_ref, pair.code, c_ref, pair.direction
+                        ),
+                        format!(
+                            "Update {} to match {} and verify with `pdd test --target both` or `pdd prove`",
+                            pair.code, pair.prompt
+                        ),
+                    )
+                } else {
+                    (
+                        format!(
+                            "Bound code {} ({}) changed more recently than owning prompt {} ({}) [{}]",
+                            pair.code, c_ref, pair.prompt, p_ref, pair.direction
+                        ),
+                        format!(
+                            "Update {} to reflect changes in {} and verify with `pdd test --target both` or `pdd prove`",
+                            pair.prompt, pair.code
+                        ),
+                    )
+                };
+                raw_findings.push(
+                    RawFinding::with_fix(
+                        &pair.code,
+                        1,
+                        3,
+                        "prompt-code-stale",
+                        "prompt staleness",
+                        "warn",
+                        detail,
+                        fix,
+                    )
+                    .with_rerun("pdd status --stale"),
+                );
+            }
+        }
     }
 
     let bindings_selected = scope_direct_files.contains("pdd-bindings.json");

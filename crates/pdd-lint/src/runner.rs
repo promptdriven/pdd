@@ -3,8 +3,8 @@
 use crate::rules::diff_spotlight::{run_diff_spotlight_with_options, DiffSpotlightResult};
 use crate::rules::scope::{is_fixture_dir, resolve_lint_scope, LintScope, LintScopeRequest};
 use crate::rules::{
-    lint_repo_project_with_svg, LintFinding, ProjectLintCounts, ProjectLintRequest,
-    ProjectLintResult, PromptMetrics,
+    lint_repo_project_with_options, lint_repo_project_with_svg, LintFinding, ProjectLintCounts,
+    ProjectLintRequest, ProjectLintResult, PromptMetrics,
 };
 use pdd_core::discovery::discover_project_with_files;
 use pdd_core::discovery::preflight::StoryCoverage;
@@ -385,7 +385,7 @@ fn run_lint(
     }
 
     let effective_files = scope.effective_files().to_vec();
-    let project = lint_repo_project_with_svg(
+    let project = lint_repo_project_with_options(
         ProjectLintRequest {
             root: &root,
             files: Some(&effective_files),
@@ -398,6 +398,7 @@ fn run_lint(
             enforce_base_trust: false,
         },
         req.include_svg,
+        !no_git && is_git_repo,
     );
 
     let disabled = project.effective_disabled();
