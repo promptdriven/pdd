@@ -62,6 +62,8 @@ const NON_SCENARIO_TEST_DIRS: &[&str] = &[
     "golden",
     "cassettes",
 ];
+const SKIP_AUTO_SWITCH_CLEANUP_ROUTES: &[&str] = &["help", "completion", "doctor", "mcp", "setup"];
+
 const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "help",
     "version",
@@ -390,6 +392,36 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             return err.exit_code;
         }
     };
+
+    let quiet_cleanup_notice = (plan.local == "runtime-try"
+        && (plan
+            .options
+            .get("--quiet")
+            .is_some_and(OptionValue::is_flag)
+            || plan.options.get("-q").is_some_and(OptionValue::is_flag)))
+        || (plan.local == "accounts"
+            && (plan
+                .options
+                .get("--quiet")
+                .is_some_and(OptionValue::is_flag)
+                || plan
+                    .options
+                    .get("--print-codex-home")
+                    .is_some_and(OptionValue::is_flag)
+                || opts.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1")));
+    if !SKIP_AUTO_SWITCH_CLEANUP_ROUTES.contains(&plan.local.as_str())
+        && plan.command_id != "accounts.auto"
+    {
+        let removed =
+            pdd_accounts::cli::auto_switch::cleanup_installed_auto_switch_blocks(opts.env);
+        if !quiet_cleanup_notice {
+            if let Some(notice) =
+                pdd_accounts::cli::auto_switch::format_auto_switch_cleanup_notice(&removed)
+            {
+                write_stderr_safe(&format!("{notice}\n"));
+            }
+        }
+    }
 
     if plan.local == "tool" {
         use pdd_accounts::wrappers::{

@@ -1,307 +1,67 @@
-//! Shell auto-switch wrapper generator and atomic profile installer/refresher
-//! matching `src/accounts/auto-switch.mjs` and `runAutoCommand`.
+//! Shell auto-switch cleanup and status inspection for `pdd accounts auto off|status`.
+//! PDD never writes shell wrappers or emits `unalias` / `functions -e` for stock commands.
 
 use crate::cloud::state::resolve_home_dir;
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use pdd_infra::fs_safe::write_atomic_preserving_symlink_and_mode;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const AUTO_BEGIN: &str = "# >>> pdd accounts auto >>>";
 pub const AUTO_END: &str = "# <<< pdd accounts auto <<<";
+pub const AUTO_ON_REMOVED_MESSAGE: &str = "pdd accounts auto on was removed. PDD does not override stock codex or claude commands; use pdd-codex or pdd-claude (or pdd codex / pdd claude) instead.";
 
-const FISH_AUTO_BLOCK: &str = r#"# >>> pdd accounts auto >>>
-functions -e codex claude 2>/dev/null; or true
-function codex --wraps codex
-  set -l _pdd_mhome "$HOME/.local/state/pdd/codex-home"
-  if set -q XDG_STATE_HOME; and test -n "$XDG_STATE_HOME"
-    set _pdd_mhome (string replace -r '/+$' '' -- "$XDG_STATE_HOME")"/pdd/codex-home"
-  end
-  if set -q PDD_STATE_DIR; and test -n "$PDD_STATE_DIR"
-    set _pdd_mhome (string replace -r '/+$' '' -- "$PDD_STATE_DIR")"/codex-home"
-  end
-  set _pdd_mhome (string replace -a '/./' '/' -- "$_pdd_mhome")
-  set -l _pdd_cur_home ""
-  set -l _pdd_is_mhome 0
-  if set -q CODEX_HOME; and test -n "$CODEX_HOME"
-    set _pdd_cur_home (string replace -a '/./' '/' -- (string replace -r '/+$' '' -- "$CODEX_HOME"))
-    if test "$_pdd_cur_home" = "$_pdd_mhome"
-      set _pdd_is_mhome 1
-    else if test -e "$_pdd_cur_home"; and test -e "$_pdd_mhome"; and test "$_pdd_cur_home" -ef "$_pdd_mhome"
-      set _pdd_is_mhome 1
-    end
-  end
-  set -l _pdd_sub ""
-  set -l _pdd_next ""
-  set -l _pdd_skip 0
-  for _pdd_arg in $argv
-    if test $_pdd_skip -eq 1
-      set _pdd_skip 0
-      continue
-    end
-    if test "$_pdd_arg" = "--"
-      break
-    end
-    if test -z "$_pdd_sub"
-      switch "$_pdd_arg"
-        case -c --config --enable --disable --remote --remote-auth-token-env -i --image -m --model --local-provider -p --profile -s --sandbox -C --cd --add-dir -a --ask-for-approval --color -o --output-last-message
-          set _pdd_skip 1
-          continue
-        case '-*'
-          continue
-        case logout login
-          set _pdd_sub "$_pdd_arg"
-          continue
-        case agents exec e review mcp mcp-server plugin app-server remote-control app completion update doctor sandbox debug apply a resume queue archive delete migrate-rollouts migrate-nfs-db unarchive fork cloud exec-server features help
-          set _pdd_sub "$_pdd_arg"
-          break
-        case '*'
-          break
-      end
-    else if test -z "$_pdd_next"
-      switch "$_pdd_arg"
-        case '-*'
-          continue
-      end
-      set _pdd_next "$_pdd_arg"
-      break
-    end
-  end
-  if test "$_pdd_sub" = "logout"; or begin; test "$_pdd_sub" = "login"; and test "$_pdd_next" != "status"; end
-    if test $_pdd_is_mhome -eq 1
-      echo "pdd accounts: refusing to run 'codex $_pdd_sub' inside PDD-managed CODEX_HOME ($_pdd_mhome) so the Cloud token is not revoked. Use 'pdd accounts pause', 'pdd accounts remove', or 'pdd accounts use' instead (or set -e CODEX_HOME to manage ~/.codex)." >&2
-      return 1
-    end
-    command codex $argv
-    return $status
-  end
-  if test -z "$_pdd_cur_home"; or test $_pdd_is_mhome -eq 1
-    if test "$PDD_LEGACY_PTY_ROTATE" = "1"
-      set -l _pdd_cx_home ""
-      if command -sq pdd
-        set _pdd_cx_home (env PDD_PRINT_CODEX_HOME=1 pdd accounts sync --provider codex --quiet --timeout-ms 1200 2>/dev/null; or true)
-      end
-      if test -n "$_pdd_cx_home"; and test -f "$_pdd_cx_home/auth.json"
-        if isatty stdin; and isatty stdout; and begin; test -z "$_pdd_sub"; or test "$_pdd_sub" = "resume"; or test "$_pdd_sub" = "fork"; end
-          CODEX_HOME="$_pdd_cx_home" pdd accounts codex -- $argv
-          return $status
-        end
-        CODEX_HOME="$_pdd_cx_home" command codex $argv
-        return $status
-      end
-    else if command -sq pdd-codex
-      if test $_pdd_is_mhome -eq 1
-        env -u CODEX_HOME PDD_CODEX_AUTO_FAIL_OPEN=1 pdd-codex $argv
-      else
-        PDD_CODEX_AUTO_FAIL_OPEN=1 command pdd-codex $argv
-      end
-      return $status
-    end
-    if set -q CODEX_HOME
-      env -u CODEX_HOME codex $argv
-      return $status
-    end
-  end
-  command codex $argv
-end
-function claude --wraps claude
-  if set -q CLAUDE_CONFIG_DIR; and test -n "$CLAUDE_CONFIG_DIR"
-    command claude $argv
-    return $status
-  end
-  if test (count $argv) -gt 0
-    switch $argv[1]
-      case auth login logout setup-token -v --version -h --help
-        command claude $argv
-        return $status
-    end
-  end
-  if command -sq pdd-claude
-    PDD_CLAUDE_AUTO_FAIL_OPEN=1 command pdd-claude $argv
-    return $status
-  end
-  command claude $argv
-end
-# <<< pdd accounts auto <<<"#;
-
-const SH_AUTO_BLOCK: &str = r#"# >>> pdd accounts auto >>>
-unalias codex claude 2>/dev/null || true
-codex() {
-  local _pdd_mhome="$HOME/.local/state/pdd/codex-home"
-  if [ -n "${XDG_STATE_HOME:-}" ]; then
-    _pdd_mhome="${XDG_STATE_HOME%/}/pdd/codex-home"
-  fi
-  if [ -n "${PDD_STATE_DIR:-}" ]; then
-    _pdd_mhome="${PDD_STATE_DIR%/}/codex-home"
-  fi
-  while [ "${_pdd_mhome#*/./}" != "$_pdd_mhome" ]; do _pdd_mhome="${_pdd_mhome%%/./*}/${_pdd_mhome#*/./}"; done
-  local _pdd_cur_home="${CODEX_HOME:-}" _pdd_is_mhome=0
-  while [ -n "$_pdd_cur_home" ] && [ "${_pdd_cur_home%/}" != "$_pdd_cur_home" ]; do _pdd_cur_home="${_pdd_cur_home%/}"; done
-  while [ "${_pdd_cur_home#*/./}" != "$_pdd_cur_home" ]; do _pdd_cur_home="${_pdd_cur_home%%/./*}/${_pdd_cur_home#*/./}"; done
-  if [ -n "$_pdd_cur_home" ]; then
-    if [ "$_pdd_cur_home" = "$_pdd_mhome" ]; then
-      _pdd_is_mhome=1
-    elif [ -e "$_pdd_cur_home" ] && [ -e "$_pdd_mhome" ] && [ "$_pdd_cur_home" -ef "$_pdd_mhome" ]; then
-      _pdd_is_mhome=1
-    fi
-  fi
-  local _pdd_sub="" _pdd_next="" _pdd_skip=0 _pdd_arg
-  for _pdd_arg in "$@"; do
-    if [ "$_pdd_skip" -eq 1 ]; then
-      _pdd_skip=0
-      continue
-    fi
-    if [ "$_pdd_arg" = "--" ]; then
-      break
-    fi
-    if [ -z "$_pdd_sub" ]; then
-      case "$_pdd_arg" in
-        -c|--config|--enable|--disable|--remote|--remote-auth-token-env|-i|--image|-m|--model|--local-provider|-p|--profile|-s|--sandbox|-C|--cd|--add-dir|-a|--ask-for-approval|--color|-o|--output-last-message)
-          _pdd_skip=1
-          continue
-          ;;
-        -*) continue ;;
-        logout|login)
-          _pdd_sub="$_pdd_arg"
-          continue
-          ;;
-        agents|exec|e|review|mcp|mcp-server|plugin|app-server|remote-control|app|completion|update|doctor|sandbox|debug|apply|a|resume|queue|archive|delete|migrate-rollouts|migrate-nfs-db|unarchive|fork|cloud|exec-server|features|help)
-          _pdd_sub="$_pdd_arg"
-          break
-          ;;
-        *)
-          break
-          ;;
-      esac
-    elif [ -z "$_pdd_next" ]; then
-      case "$_pdd_arg" in
-        -*) continue ;;
-      esac
-      _pdd_next="$_pdd_arg"
-      break
-    fi
-  done
-  if [ "$_pdd_sub" = "logout" ] || { [ "$_pdd_sub" = "login" ] && [ "$_pdd_next" != "status" ]; }; then
-    if [ "$_pdd_is_mhome" -eq 1 ]; then
-      printf '%s\n' "pdd accounts: refusing to run 'codex $_pdd_sub' inside PDD-managed CODEX_HOME ($_pdd_mhome) so the Cloud token is not revoked. Use 'pdd accounts pause', 'pdd accounts remove', or 'pdd accounts use' instead (or unset CODEX_HOME to manage ~/.codex)." >&2
-      return 1
-    fi
-    command codex "$@"
-    return $?
-  fi
-  if [ -z "$_pdd_cur_home" ] || [ "$_pdd_is_mhome" -eq 1 ]; then
-    if [ "${PDD_LEGACY_PTY_ROTATE:-}" = "1" ]; then
-      local _pdd_cx_home=""
-      if command -v pdd >/dev/null 2>&1; then
-        _pdd_cx_home="$(PDD_PRINT_CODEX_HOME=1 pdd accounts sync --provider codex --quiet --timeout-ms 1200 2>/dev/null || true)"
-      fi
-      if [ -n "$_pdd_cx_home" ] && [ -f "$_pdd_cx_home/auth.json" ]; then
-        if [ -t 0 ] && [ -t 1 ] && { [ -z "$_pdd_sub" ] || [ "$_pdd_sub" = "resume" ] || [ "$_pdd_sub" = "fork" ]; }; then
-          CODEX_HOME="$_pdd_cx_home" pdd accounts codex -- "$@"
-          return $?
-        fi
-        CODEX_HOME="$_pdd_cx_home" command codex "$@"
-        return $?
-      fi
-    elif command -v pdd-codex >/dev/null 2>&1; then
-      if [ "$_pdd_is_mhome" -eq 1 ]; then
-        (unset CODEX_HOME; PDD_CODEX_AUTO_FAIL_OPEN=1 command pdd-codex "$@")
-      else
-        PDD_CODEX_AUTO_FAIL_OPEN=1 command pdd-codex "$@"
-      fi
-      return $?
-    fi
-    if [ -n "${CODEX_HOME:-}" ]; then
-      (unset CODEX_HOME; command codex "$@")
-      return $?
-    fi
-  fi
-  command codex "$@"
-}
-claude() {
-  if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
-    command claude "$@"
-    return $?
-  fi
-  case "${1:-}" in
-    auth|login|logout|setup-token|-v|--version|-h|--help)
-      command claude "$@"
-      return $?
-      ;;
-  esac
-  if command -v pdd-claude >/dev/null 2>&1; then
-    PDD_CLAUDE_AUTO_FAIL_OPEN=1 command pdd-claude "$@"
-    return $?
-  fi
-  command claude "$@"
-}
-# <<< pdd accounts auto <<<"#;
-
-pub fn render_auto_switch_block(shell: &str) -> &'static str {
-    if shell == "fish" {
-        FISH_AUTO_BLOCK
-    } else {
-        SH_AUTO_BLOCK
-    }
+fn line_body(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
 }
 
-pub fn apply_auto_switch_block(existing_text: &str, shell: &str) -> String {
-    let block = format!("{}\n", render_auto_switch_block(shell));
-    if let Some(start) = existing_text.find(AUTO_BEGIN) {
-        if let Some(rel_end) = existing_text[start + AUTO_BEGIN.len()..].find(AUTO_END) {
-            let mut end = start + AUTO_BEGIN.len() + rel_end + AUTO_END.len();
-            if existing_text.as_bytes().get(end) == Some(&b'\n') {
-                end += 1;
-            }
-            let mut out = String::with_capacity(existing_text.len() + block.len());
-            out.push_str(&existing_text[..start]);
-            out.push_str(&block);
-            out.push_str(&existing_text[end..]);
-            return out;
+fn is_begin_line(line: &str) -> bool {
+    line_body(line) == AUTO_BEGIN
+}
+
+fn is_end_line(line: &str) -> bool {
+    line_body(line) == AUTO_END
+}
+
+pub fn has_auto_switch_block(text: &str) -> bool {
+    let mut in_block = false;
+    for line in text.split_inclusive('\n') {
+        if is_begin_line(line) {
+            in_block = true;
+        } else if in_block && is_end_line(line) {
+            return true;
         }
     }
-    if existing_text.is_empty() {
-        block
-    } else if existing_text.ends_with('\n') {
-        format!("{existing_text}\n{block}")
-    } else {
-        format!("{existing_text}\n\n{block}")
-    }
+    false
 }
 
 pub fn remove_auto_switch_block(existing_text: &str) -> String {
-    if !existing_text.contains(AUTO_BEGIN) {
+    if !has_auto_switch_block(existing_text) {
         return existing_text.to_string();
     }
-    let mut text = existing_text.to_string();
-    while let Some(start) = text.find(AUTO_BEGIN) {
-        let Some(rel_end) = text[start + AUTO_BEGIN.len()..].find(AUTO_END) else {
-            break;
-        };
-        let mut end = start + AUTO_BEGIN.len() + rel_end + AUTO_END.len();
-        if text.as_bytes().get(end) == Some(&b'\n') {
-            end += 1;
-        }
-        if start >= 2 && &text[start - 2..start] == "\n\n" {
-            let mut next = String::new();
-            next.push_str(&text[..start - 2]);
-            next.push('\n');
-            next.push_str(&text[end..]);
-            text = next;
-        } else if start >= 1 && &text[start - 1..start] == "\n" {
-            let mut next = String::new();
-            next.push_str(&text[..start - 1]);
-            next.push_str(&text[end..]);
-            text = next;
+    let mut out: Vec<&str> = Vec::new();
+    let mut pending: Option<Vec<&str>> = None;
+    for line in existing_text.split_inclusive('\n') {
+        if is_begin_line(line) {
+            if let Some(unclosed) = pending.take() {
+                out.extend(unclosed);
+            }
+            pending = Some(vec![line]);
+        } else if is_end_line(line) && pending.is_some() {
+            pending = None;
+        } else if let Some(buf) = pending.as_mut() {
+            buf.push(line);
         } else {
-            let mut next = String::new();
-            next.push_str(&text[..start]);
-            next.push_str(&text[end..]);
-            text = next;
+            out.push(line);
         }
     }
-    text
+    if let Some(unclosed) = pending {
+        out.extend(unclosed);
+    }
+    out.concat()
 }
 
 pub struct ShellProfileEntry {
@@ -323,11 +83,8 @@ pub fn shell_profile_entries(
     env: &BTreeMap<String, String>,
     require_explicit_home: bool,
 ) -> Vec<ShellProfileEntry> {
-    let has_explicit_home = env
-        .get("HOME")
-        .map(|s| s.trim())
-        .is_some_and(|s| !s.is_empty());
-    if require_explicit_home && !has_explicit_home {
+    let explicit_home = env.get("HOME").map(|s| s.trim()).filter(|s| !s.is_empty());
+    if require_explicit_home && !explicit_home.is_some_and(|h| Path::new(h).is_absolute()) {
         return Vec::new();
     }
     let home = resolve_home_dir(env);
@@ -353,28 +110,40 @@ pub fn shell_profile_entries(
     ]
 }
 
-pub fn refresh_installed_auto_switch_blocks(env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+/// Remove any pre-existing marked `# >>> pdd accounts auto >>>` ... `# <<< pdd accounts auto <<<`
+/// blocks from `~/.zshrc`, `~/.bashrc`, and `${XDG_CONFIG_HOME:-~/.config}/fish/config.fish`.
+/// Runs fail-open, preserves dotfiles symlinks and file permissions, and never creates or touches
+/// profiles that lack a marked block.
+pub fn cleanup_installed_auto_switch_blocks(env: &BTreeMap<String, String>) -> Vec<PathBuf> {
     let entries = shell_profile_entries(env, true);
-    let mut upgraded = Vec::new();
+    let mut removed = Vec::new();
     for entry in entries {
         let Ok(existing) = fs::read_to_string(&entry.path) else {
             continue;
         };
-        let Some(begin_idx) = existing.find(AUTO_BEGIN) else {
-            continue;
-        };
-        if !existing[begin_idx + AUTO_BEGIN.len()..].contains(AUTO_END) {
+        if !has_auto_switch_block(&existing) {
             continue;
         }
-        let next = apply_auto_switch_block(&existing, entry.shell);
+        let next = remove_auto_switch_block(&existing);
         if next == existing {
             continue;
         }
         if write_atomic_preserving_symlink_and_mode(&entry.path, next.as_bytes(), 0o644).is_ok() {
-            upgraded.push(entry.path);
+            removed.push(entry.path);
         }
     }
-    upgraded
+    removed
+}
+
+pub fn format_auto_switch_cleanup_notice(removed: &[PathBuf]) -> Option<String> {
+    if removed.is_empty() {
+        return None;
+    }
+    let paths: Vec<String> = removed.iter().map(|p| p.display().to_string()).collect();
+    Some(format!(
+        "Removed PDD shell auto-switch block from {}. Use pdd-codex or pdd-claude for PDD Cloud seats.",
+        paths.join(", ")
+    ))
 }
 
 pub fn run_auto_command(mode: Option<&str>, env: &BTreeMap<String, String>) -> (i32, String) {
@@ -385,7 +154,7 @@ pub fn run_auto_command(mode: Option<&str>, env: &BTreeMap<String, String>) -> (
                 .iter()
                 .filter(|e| {
                     fs::read_to_string(&e.path)
-                        .map(|s| s.contains(AUTO_BEGIN))
+                        .map(|s| has_auto_switch_block(&s))
                         .unwrap_or(false)
                 })
                 .map(|e| e.path.display().to_string())
@@ -395,35 +164,14 @@ pub fn run_auto_command(mode: Option<&str>, env: &BTreeMap<String, String>) -> (
             } else {
                 (
                     0,
-                    format!("Terminal auto-switch: on ({}).", active.join(", ")),
+                    format!(
+                        "Terminal auto-switch: on ({}). Run `pdd accounts auto off` to remove it.",
+                        active.join(", ")
+                    ),
                 )
             }
         }
-        Some("on") => {
-            for entry in targets {
-                let current = match fs::read_to_string(&entry.path) {
-                    Ok(s) => s,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                    Err(e) => {
-                        return (1, format!("Failed to read {}: {e}", entry.path.display()));
-                    }
-                };
-                let updated = apply_auto_switch_block(&current, entry.shell);
-                if updated != current {
-                    if let Err(e) = write_atomic_preserving_symlink_and_mode(
-                        &entry.path,
-                        updated.as_bytes(),
-                        0o644,
-                    ) {
-                        return (1, format!("Failed to update {}: {e}", entry.path.display()));
-                    }
-                }
-            }
-            (
-                0,
-                "Enabled opt-in terminal auto-switch in ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish. Open a new shell or source your profile.".to_string(),
-            )
-        }
+        Some("on") => (2, AUTO_ON_REMOVED_MESSAGE.to_string()),
         Some("off") => {
             for entry in targets {
                 let current = match fs::read_to_string(&entry.path) {
@@ -450,6 +198,6 @@ pub fn run_auto_command(mode: Option<&str>, env: &BTreeMap<String, String>) -> (
                 "Removed terminal auto-switch wrapper from ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish.".to_string(),
             )
         }
-        _ => (2, "Use pdd accounts auto on|off|status.".to_string()),
+        _ => (2, "Use pdd accounts auto off|status.".to_string()),
     }
 }

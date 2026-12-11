@@ -223,7 +223,7 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts [--json]` | List Cloud accounts by provider with quota left, reset credits, Prompt Interpreter access, and pending invites. |
 | `pdd accounts list [--json]` | List Cloud accounts by provider with quota left, reset credits, Prompt Interpreter access, and pending invites. |
 | `pdd accounts show LABEL [--provider codex\|claude\|agy] [--json]` | Show account metadata, including the owner's sign-in email. |
-| `pdd accounts status [--json]` | Show Cloud account enrollment, isolated Codex home, shell auto-switch status, active leases, and token refresh/expiry health. |
+| `pdd accounts status [--json]` | Show Cloud account enrollment, isolated Codex home, active leases, and token refresh/expiry health. |
 | `pdd accounts add [--provider codex\|claude\|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--no-interpreter] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder and upload the credential bundle to PDD Cloud (Codex enables Prompt Interpreter by default unless --no-interpreter is passed). Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account. |
 | `pdd accounts import [--provider codex\|claude\|agy] [--from PATH] [--label NAME] [--replace] [--no-interpreter] [--with USER\|ORG/TEAM[,...]]` | Import a Codex, Claude, or agy login into PDD Cloud (Codex enables Prompt Interpreter by default unless --no-interpreter is passed). Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account. |
 | `pdd accounts use LABEL [--provider codex\|claude\|agy]` | Pin and materialize LABEL (including cooling accounts) in PDD's isolated Codex/Claude home, or set the default agy seat. For one-off agy pinning, run pdd agy --account LABEL [AGY_ARGS...] with --account before Antigravity flags such as --conversation. |
@@ -231,7 +231,7 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts reset LABEL [--provider codex\|claude] [--credit-id ID] [--dry-run] [--yes] [--json]` | Inspect (--dry-run) or spend a Codex usage-limit reset credit for LABEL (works on cooling seats). |
 | `pdd accounts codex [ARGS...]` | Launch an interactive Codex session with live Cloud account quota monitoring and automatic mid-session resume rotation. |
 | `pdd accounts sync [--provider codex\|claude] [--quiet] [--timeout-ms MS]` | Refresh the PDD-managed login from PDD Cloud when near expiry or at 100% usage; no-op when cached and healthy; fail-open when offline. |
-| `pdd accounts auto on\|off\|status` | Manage the opt-in fail-open shell wrapper in ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish for plain terminal codex and claude launches (off by default). |
+| `pdd accounts auto off\|status` | Remove any shell auto-switch block from ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish, or check whether one is present. |
 | `pdd accounts pause LABEL [--provider codex\|claude]` | Pause automatic leasing for LABEL. |
 | `pdd accounts unpause LABEL [--provider codex\|claude]` | Resume automatic leasing for LABEL. |
 | `pdd accounts interpreter on\|off LABEL [--provider codex] [--json]` | Enable or disable Prompt Interpreter use of a Codex account (owner or authorized org admin). |

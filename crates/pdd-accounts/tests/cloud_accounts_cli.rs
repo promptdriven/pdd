@@ -886,7 +886,7 @@ fn accounts_cli_full_lifecycle_import_list_status_use_next_sync_share_accept_pau
 }
 
 #[test]
-fn auto_switch_preserves_stow_symlinks_permissions_and_self_heals_stale_blocks() {
+fn auto_switch_preserves_stow_symlinks_permissions_and_cleans_legacy_blocks() {
     let server = MockCloudServer::start();
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -898,7 +898,11 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_self_heals_stale_blocks()
 
     // Create Stow-style symlink ~/.zshrc -> dotfiles/zshrc with custom mode 0600
     let target_zshrc = dotfiles.join("zshrc");
-    fs::write(&target_zshrc, "export USER_ZSH=1\n").unwrap();
+    fs::write(
+        &target_zshrc,
+        "export USER_ZSH=1\nalias claude='echo my-claude'\n",
+    )
+    .unwrap();
     fs::set_permissions(&target_zshrc, fs::Permissions::from_mode(0o600)).unwrap();
     symlink(&target_zshrc, home.join(".zshrc")).unwrap();
 
@@ -915,35 +919,64 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_self_heals_stale_blocks()
     assert_eq!(c0, 0);
     assert!(m0.contains("off (default)"));
 
+    // `pdd accounts auto on` is removed and makes zero profile mutations.
     let (c1, m1) = run_cmd("accounts.auto", &["on"], vec![], tmp.path(), &env, None);
-    assert_eq!(c1, 0, "{m1}");
+    assert_eq!(c1, 2);
+    assert!(m1.contains("pdd-codex") && m1.contains("pdd-claude"));
+    assert!(fs::symlink_metadata(home.join(".zshrc"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let zsh_after_on = fs::read_to_string(&target_zshrc).unwrap();
+    assert_eq!(
+        zsh_after_on,
+        "export USER_ZSH=1\nalias claude='echo my-claude'\n"
+    );
+    assert!(!home.join(".bashrc").exists());
+    assert!(!home.join(".config/fish/config.fish").exists());
+
+    // Pre-existing legacy marked blocks are removed automatically on `accounts.list`,
+    // preserving Stow symlinks, custom permissions, and unrelated user lines.
+    fs::write(
+        &target_zshrc,
+        format!(
+            "export USER_ZSH=1\nalias claude='echo my-claude'\n\n{AUTO_BEGIN}\nunalias codex claude\n{AUTO_END}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        home.join(".bashrc"),
+        format!("export KEEP=1\n{AUTO_BEGIN}\n# stale old block\n{AUTO_END}\nexport AFTER=2\n"),
+    )
+    .unwrap();
+    let (cl, _) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
+    assert_eq!(cl, 0);
     assert!(fs::symlink_metadata(home.join(".zshrc"))
         .unwrap()
         .file_type()
         .is_symlink());
     let mode = fs::metadata(&target_zshrc).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "custom permissions must be preserved");
-    let zsh_txt = fs::read_to_string(&target_zshrc).unwrap();
-    assert!(zsh_txt.contains("export USER_ZSH=1"));
-    assert!(zsh_txt.contains(AUTO_BEGIN) && zsh_txt.contains(AUTO_END));
-    assert!(home.join(".bashrc").is_file());
-    assert!(home.join(".config/fish/config.fish").is_file());
+    let cleaned_zsh = fs::read_to_string(&target_zshrc).unwrap();
+    assert_eq!(
+        cleaned_zsh,
+        "export USER_ZSH=1\nalias claude='echo my-claude'\n\n"
+    );
+    let cleaned_bash = fs::read_to_string(home.join(".bashrc")).unwrap();
+    assert_eq!(cleaned_bash, "export KEEP=1\nexport AFTER=2\n");
 
-    // Simulate an outdated auto-switch block -> `accounts.list` self-heals it automatically!
+    // Pre-seed again to verify explicit `accounts.auto status` + `accounts.auto off`.
     fs::write(
-        home.join(".bashrc"),
-        format!("export KEEP=1\n{AUTO_BEGIN}\n# stale old block\n{AUTO_END}\n"),
+        &target_zshrc,
+        format!("export USER_ZSH=1\n\n{AUTO_BEGIN}\ncodex() {{ :; }}\n{AUTO_END}\n"),
     )
     .unwrap();
-    let (cl, _) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
-    assert_eq!(cl, 0);
-    let healed = fs::read_to_string(home.join(".bashrc")).unwrap();
-    assert!(healed.contains("export KEEP=1"));
-    assert!(healed.contains("PDD_CODEX_AUTO_FAIL_OPEN=1"));
-    assert!(!healed.contains("# stale old block"));
+    let (cs, ms) = run_cmd("accounts.auto", &["status"], vec![], tmp.path(), &env, None);
+    assert_eq!(cs, 0);
+    assert!(ms.contains("Terminal auto-switch: on ("));
 
-    let (c2, m2) = run_cmd("accounts.auto", &["off"], vec![], tmp.path(), &env, None);
-    assert_eq!(c2, 0, "{m2}");
+    let (c2, _m2) = run_cmd("accounts.auto", &["off"], vec![], tmp.path(), &env, None);
+    assert_eq!(c2, 0);
     let after_off = fs::read_to_string(&target_zshrc).unwrap();
     assert!(after_off.contains("export USER_ZSH=1"));
     assert!(!after_off.contains(AUTO_BEGIN));
@@ -951,6 +984,8 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_self_heals_stale_blocks()
         .unwrap()
         .file_type()
         .is_symlink());
+    let mode_after_off = fs::metadata(&target_zshrc).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode_after_off, 0o600);
 }
 
 #[test]
@@ -1403,3 +1438,7 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
     assert!(msg_re
         .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo"));
 }
+
+#[cfg(unix)]
+#[path = "support/auto_switch_4092.rs"]
+mod auto_switch_4092;
