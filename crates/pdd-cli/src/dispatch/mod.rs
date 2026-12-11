@@ -29,13 +29,15 @@ use crate::dispatch::ecosystem::{
 pub use crate::dispatch::jit::jit_request_for_plan;
 use crate::dispatch::jit::{dispatch_jit, refuse_offline_without_jit};
 use crate::parser::{parse_argv, OptionValue, ResolvedDirectTarget};
+use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::path::{posix_basename, rel_posix};
-use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
+use pdd_infra::subprocess::{lookup_env_ci, write_stderr_safe, write_stdout_epipe_safe};
 use pdd_setup::install::kind::python_update_command;
 use pdd_setup::install::path_diag::path_diagnostic;
 use pdd_setup::release::{check_release_notice, ReleaseNoticeOptions};
 use pdd_setup::skills::{
-    parse_abs_env_path, sync_owned_user_skills, user_skill_root_paths, SyncSkillsOptions,
+    complete_legacy_update_skill_handoff, parse_abs_env_path, sync_owned_user_skills,
+    user_skill_root_paths, SyncSkillsOptions,
 };
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -72,6 +74,99 @@ const NON_SCENARIO_TEST_DIRS: &[&str] = &[
 /// shell rc files.
 const AUTO_SWITCH_CLEANUP_ROUTES: &[&str] = &["setup", "accounts", "tool"];
 const AUTO_SWITCH_CLEANUP_MARKER_FILE: &str = "pdd-auto-switch-cleanup.version";
+
+/// Entrypoints that complete the strictly-fingerprinted 0.1.68 -> 0.2.0 legacy
+/// `pdd-autopilot` -> `autopilot` skill handoff when present. `doctor` stays
+/// strictly read-only.
+const LEGACY_UPDATE_HANDOFF_ROUTES: &[&str] = &[
+    "setup",
+    "init",
+    "lint",
+    "draw",
+    "prove",
+    "status",
+    "autopilot",
+    "runtime-check",
+    "runtime-try",
+    "mcp",
+    "version",
+    "version-detailed",
+];
+
+fn is_platform_pdd_package(dir: &Path) -> bool {
+    let manifest_name = read_json_object_quiet(&dir.join("package.json"))
+        .and_then(|obj| obj.get("name").and_then(|v| v.as_str()).map(String::from));
+    if let Some(name) = manifest_name {
+        if name.starts_with("@promptdriven/pdd-") {
+            return true;
+        }
+    }
+    let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let parent_name = dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    parent_name == "@promptdriven" && dir_name.starts_with("pdd-")
+}
+
+fn is_main_pdd_package(dir: &Path) -> bool {
+    let manifest = dir.join("package.json");
+    if !manifest.is_file() {
+        return false;
+    }
+    read_json_object_quiet(&manifest)
+        .and_then(|obj| obj.get("name").and_then(|v| v.as_str()).map(String::from))
+        .is_none_or(|name| name == "@promptdriven/pdd")
+}
+
+/// Derive the `@promptdriven/pdd` package root from `PDD_PACKAGE_ROOT` or `current_bin`.
+/// When `current_bin` lives inside a platform binary package (`@promptdriven/pdd-<platform>/bin/pdd`)
+/// and `PDD_PACKAGE_ROOT` is unset (for example an un-updated 0.1.68 MCP config invoking the
+/// platform binary directly), resolves to the sibling or enclosing `@promptdriven/pdd` package
+/// so bundled `@promptdriven/runtime-client` and skills remain discoverable.
+pub fn derive_package_root(
+    env: &BTreeMap<String, String>,
+    current_bin: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = lookup_env_ci(env, "PDD_PACKAGE_ROOT")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    let bin = current_bin?;
+    let candidates = [Some(bin.to_path_buf()), fs::canonicalize(bin).ok()];
+    for cand in candidates.into_iter().flatten() {
+        let Some(pkg_dir) = cand.parent().and_then(|p| p.parent()) else {
+            continue;
+        };
+        if !pkg_dir.join("package.json").is_file() {
+            continue;
+        }
+        if is_platform_pdd_package(pkg_dir) {
+            // 1. Hoisted layout: .../node_modules/@promptdriven/{pdd,pdd-<platform>}
+            if let Some(sibling) = pkg_dir.parent().map(|scope| scope.join("pdd")) {
+                if is_main_pdd_package(&sibling) {
+                    return Some(sibling);
+                }
+            }
+            // 2. Nested layout: .../@promptdriven/pdd/node_modules/@promptdriven/pdd-<platform>
+            if let Some(enclosing) = pkg_dir
+                .parent()
+                .and_then(|scope| scope.parent())
+                .filter(|nm| nm.file_name().and_then(|n| n.to_str()) == Some("node_modules"))
+                .and_then(|nm| nm.parent())
+            {
+                if is_main_pdd_package(enclosing) {
+                    return Some(enclosing.to_path_buf());
+                }
+            }
+        }
+        return Some(pkg_dir.to_path_buf());
+    }
+    None
+}
 
 const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "help",
@@ -458,6 +553,37 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
                     write_stderr_safe(&format!("{notice}\n"));
                 }
             }
+        }
+    }
+
+    let safe_home_for_handoff = lookup_env_ci(opts.env, "HOME")
+        .or_else(|| lookup_env_ci(opts.env, "USERPROFILE"))
+        .map(|h| !h.trim().is_empty() && Path::new(h.trim()).is_absolute())
+        .unwrap_or(true);
+    if safe_home_for_handoff && LEGACY_UPDATE_HANDOFF_ROUTES.contains(&plan.local.as_str()) {
+        let home = lookup_env_ci(opts.env, "HOME")
+            .or_else(|| lookup_env_ci(opts.env, "USERPROFILE"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .unwrap_or_default();
+        if !home.as_os_str().is_empty() {
+            let claude_dir = parse_abs_env_path(opts.env, "CLAUDE_CONFIG_DIR");
+            let codex_home = parse_abs_env_path(opts.env, "CODEX_HOME");
+            let state_root = lookup_env_ci(opts.env, "PDD_STATE_DIR")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let _ = complete_legacy_update_skill_handoff(&SyncSkillsOptions {
+                package_root: opts.package_root,
+                home: &home,
+                claude_config_dir: claude_dir.as_deref(),
+                codex_home: codex_home.as_deref(),
+                state_root: state_root.as_deref(),
+                env: opts.env,
+                force: false,
+            });
         }
     }
 

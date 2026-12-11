@@ -75,7 +75,7 @@ fn has_url_or_import_ascii(text: &str) -> bool {
     bytes.windows(3).any(|w| w.eq_ignore_ascii_case(b"url"))
 }
 
-fn is_safe_data_image(val: &str) -> bool {
+pub(crate) fn is_safe_data_image(val: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(

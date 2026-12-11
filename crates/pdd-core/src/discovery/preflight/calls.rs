@@ -506,8 +506,36 @@ pub(crate) fn parse_plain_markdown_ports(text: &str) -> HashSet<String> {
 
     let lines = strip_fences_and_comments(text);
     let mut ports = HashSet::new();
+    fn unwrap_port_token(raw_piece: &str) -> &str {
+        let mut s = raw_piece.trim();
+        loop {
+            if let Some(rest) = s.strip_prefix("**") {
+                if let Some(end) = rest.find("**") {
+                    s = rest[..end].trim();
+                    continue;
+                }
+            }
+            if let Some(rest) = s.strip_prefix("__") {
+                if let Some(end) = rest.find("__") {
+                    s = rest[..end].trim();
+                    continue;
+                }
+            }
+            if let Some(rest) = s.strip_prefix('`') {
+                if let Some(end) = rest.find('`') {
+                    s = rest[..end].trim();
+                    continue;
+                }
+            }
+            break;
+        }
+        s.trim_end_matches(':').trim()
+    }
     let add_token = |raw_tok: &str, ports: &mut HashSet<String>| {
         let cleaned = raw_tok.strip_suffix('.').unwrap_or(raw_tok).trim();
+        if cleaned.is_empty() || is_none_sentinel(cleaned) {
+            return;
+        }
         if let Some(cap) = token_re.captures(cleaned) {
             ports.insert(cap[1].to_string());
             if let Some(sub) = cap.get(2) {
@@ -516,43 +544,99 @@ pub(crate) fn parse_plain_markdown_ports(text: &str) -> HashSet<String> {
         }
     };
     let add_tokens = |raw: &str, ports: &mut HashSet<String>| {
-        // Strip prose descriptions after an em-dash, en-dash, or spaced hyphen
-        // (e.g. "`code_gen.next_code` — takes `{}`, returns `{ code }`").
-        let head = raw
+        // Strip prose descriptions after an em-dash, en-dash, spaced hyphen, or colon
+        // (e.g. "`code_gen.next_code` — takes `{}`, returns `{ code }`" or "**port.op**: takes `{}`").
+        let before_dash = raw
             .split(" — ")
             .next()
             .and_then(|s| s.split(" – ").next())
             .and_then(|s| s.split(" - ").next())
             .unwrap_or(raw);
+        let head = if let Some(idx) = before_dash.find(": ") {
+            &before_dash[..idx]
+        } else if let Some(idx) = before_dash.find(":** ") {
+            &before_dash[..idx + 3]
+        } else {
+            before_dash
+        };
         for piece in split_calls_list(head) {
-            let trimmed = piece.trim();
-            if let Some(rest) = trimmed.strip_prefix('`') {
-                if let Some(end) = rest.find('`') {
-                    add_token(&rest[..end], ports);
-                    continue;
-                }
-            }
-            add_token(trimmed, ports);
+            add_token(unwrap_port_token(&piece), ports);
         }
     };
 
     let mut in_ports_section = false;
     let mut in_ports_list_indent: Option<usize> = None;
-    for line in &lines {
+    let mut ports_table_col: Option<usize> = None;
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line = &lines[idx];
         if details_close_re.is_match(line.trim_end()) {
             in_ports_section = false;
             in_ports_list_indent = None;
+            ports_table_col = None;
+            idx += 1;
             continue;
         }
         if let Some(cap) = heading_re.captures(line) {
             in_ports_section = ports_title_re.is_match(cap[2].trim());
             in_ports_list_indent = None;
+            ports_table_col = None;
+            idx += 1;
             continue;
         }
         if in_ports_section {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                ports_table_col = None;
+                idx += 1;
+                continue;
+            }
+            if ports_table_col.is_none()
+                && trimmed.contains('|')
+                && lines
+                    .get(idx + 1)
+                    .is_some_and(|next| is_table_separator_line(next))
+            {
+                let headers = split_table_cells(trimmed);
+                let col = headers
+                    .iter()
+                    .position(|h| {
+                        let clean = h.replace(['`', '*', '_'], "").trim().to_ascii_lowercase();
+                        matches!(
+                            clean.as_str(),
+                            "port"
+                                | "ports"
+                                | "resource"
+                                | "resources"
+                                | "binding"
+                                | "bindings"
+                                | "port binding"
+                                | "port bindings"
+                                | "name"
+                        )
+                    })
+                    .unwrap_or(0);
+                ports_table_col = Some(col);
+                idx += 2;
+                continue;
+            }
+            if let Some(col_idx) = ports_table_col {
+                if trimmed.contains('|') {
+                    if !is_table_separator_line(trimmed) {
+                        let cells = split_table_cells(trimmed);
+                        if let Some(cell) = cells.get(col_idx) {
+                            add_tokens(cell, &mut ports);
+                        }
+                    }
+                    idx += 1;
+                    continue;
+                }
+                ports_table_col = None;
+            }
             if let Some(cap) = bullet_re.captures(line) {
                 add_tokens(&cap[1], &mut ports);
             }
+            idx += 1;
             continue;
         }
         if let Some(base_indent) = in_ports_list_indent {
@@ -563,6 +647,7 @@ pub(crate) fn parse_plain_markdown_ports(text: &str) -> HashSet<String> {
             if let Some(cap) = bullet_re.captures(line) {
                 if indent > base_indent {
                     add_tokens(&cap[1], &mut ports);
+                    idx += 1;
                     continue;
                 }
             }
@@ -574,6 +659,76 @@ pub(crate) fn parse_plain_markdown_ports(text: &str) -> HashSet<String> {
             }
             in_ports_list_indent = Some(cap[1].len());
         }
+        idx += 1;
     }
     ports
+}
+
+#[cfg(test)]
+mod ports_tests {
+    use super::parse_plain_markdown_ports;
+
+    #[test]
+    fn parse_plain_markdown_ports_handles_tables_and_bold_bullets() {
+        let md = r#"# Service
+
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## External ports
+
+- **billing.charge** — charges a card
+- **mailer.send**: sends transactional email, logs outcome
+- **audit.record:** appends a row, ignores duplicates
+- **`cache.lookup`** — fetches cached entry
+- None.
+
+## Port bindings
+
+| Port | Takes | Returns |
+|---|---|---|
+| `world_store.get` | `key` | `value` |
+| **world_store.put** | `{ key, value }` | `ok` |
+| **`clock.now`** | `{}` | `{ now }` |
+| — | — | — |
+
+## Resources
+
+| Service | Port | Notes |
+|---|---|---|
+| Queue | `jobs.enqueue`, `jobs.ack` | Background work |
+
+</details>
+"#;
+        let ports = parse_plain_markdown_ports(md);
+        for expected in [
+            "billing",
+            "billing.charge",
+            "mailer",
+            "mailer.send",
+            "audit",
+            "audit.record",
+            "cache",
+            "cache.lookup",
+            "world_store",
+            "world_store.get",
+            "world_store.put",
+            "clock",
+            "clock.now",
+            "jobs",
+            "jobs.enqueue",
+            "jobs.ack",
+        ] {
+            assert!(
+                ports.contains(expected),
+                "missing expected port {expected:?} in {ports:?}"
+            );
+        }
+        for unexpected in ["None", "Port", "Service", "logs", "ignores", "Queue"] {
+            assert!(
+                !ports.contains(unexpected),
+                "unexpected non-port entry {unexpected:?} in {ports:?}"
+            );
+        }
+    }
 }

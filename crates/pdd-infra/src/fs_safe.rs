@@ -16,6 +16,23 @@ pub fn set_unix_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     }
 }
 
+/// Remove a symlink cleanly across Unix and Windows (where directory symlinks
+/// require `remove_dir` rather than `remove_file`).
+pub fn remove_symlink_cross_platform(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(windows)]
+            {
+                if fs::remove_dir(path).is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 fn set_file_unix_mode(file: &File, mode: u32) -> std::io::Result<()> {
     #[cfg(unix)]
     {

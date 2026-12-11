@@ -10,12 +10,22 @@ pub(crate) const PREPARE_REFERENCE_JS: &str = r###"function prepareReference(sou
   const doc = new DOMParser().parseFromString(source, 'image/svg+xml'), svg = doc.documentElement;
   if (doc.querySelector('parsererror') || svg.localName !== 'svg' || svg.namespaceURI !== 'http://www.w3.org/2000/svg') return { error: 'Malformed SVG drawing.' };
   if (doc.doctype || [...doc.childNodes].some(node => node.nodeType === 7)) return { error: 'Unsafe SVG document declarations.' };
+  const safeDataImageRe = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$/i;
   for (const element of doc.querySelectorAll('*')) {
-    if (['script', 'foreignObject', 'iframe', 'object', 'embed', 'image', 'use', 'animate', 'animateMotion', 'animateTransform', 'set'].includes(element.localName)) return { error: `Unsafe or unsupported SVG element: ${element.localName}.` };
+    const tagLow = element.localName.toLowerCase();
+    if (['script', 'foreignobject', 'iframe', 'object', 'embed', 'animate', 'animatemotion', 'animatetransform', 'set'].includes(tagLow)) return { error: `Unsafe or unsupported SVG element: ${element.localName}.` };
     for (const attr of element.attributes) {
-      if (/^on/i.test(attr.name) || /^(?:href|src)$/i.test(attr.localName) && !attr.value.startsWith('#')) return { error: 'Executable or external SVG resources are not allowed.' };
+      const attrLow = attr.localName.toLowerCase();
+      if (/^on/i.test(attr.name)) return { error: 'Executable or external SVG resources are not allowed.' };
+      if (attrLow === 'href' || attrLow === 'src') {
+        const val = attr.value;
+        const allowed = attrLow === 'href' && tagLow === 'image'
+          ? safeDataImageRe.test(val.trim())
+          : attrLow === 'href' && /^#[^\s]+$/.test(val);
+        if (!allowed) return { error: 'Executable or external SVG resources are not allowed.' };
+      }
     }
-    const css = `${[...element.attributes].map(attr => attr.value).join(' ')} ${element.localName === 'style' ? element.textContent : ''}`;
+    const css = `${[...element.attributes].map(attr => attr.value).join(' ')} ${tagLow === 'style' ? element.textContent : ''}`;
     const withoutLocalUrls = css.replace(/url\(\s*(['"]?)#[^)'"\s]+\1\s*\)/gi, '');
     if (/\\|@import|@font-face|url\s*\(/i.test(withoutLocalUrls)) return { error: 'External or unsupported SVG CSS resources are not allowed.' };
   }
@@ -29,7 +39,7 @@ pub(crate) const PREPARE_REFERENCE_JS: &str = r###"function prepareReference(sou
     width = dimension('width'); height = dimension('height');
   }
   if (!(Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0)) return { error: 'SVG needs a positive viewBox or numeric width/height viewport.' };
-  document.head.innerHTML = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">';
+  document.head.innerHTML = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">';
   document.body.style.cssText = 'margin:0;padding:0;overflow:hidden';
   svg.setAttribute('width', width); svg.setAttribute('height', height);
   svg.style.width = `${width}px`; svg.style.height = `${height}px`; svg.style.display = 'block';
@@ -211,6 +221,11 @@ pub(crate) const SNAPSHOT_JS: &str = r###"function snapshot(reference, scope = g
         if (!(el.localName !== 'line' && painted(style.fill, style.fillOpacity)) && !strokePaint) return false;
       } else if (svgContainer.has(el.localName)) {
         return [...el.querySelectorAll('*')].some(child => !excluded(child) && visible(child, child.getBoundingClientRect(), child.localName === 'text' ? 'text' : 'id'));
+      } else if (el.localName === 'image') {
+        return true;
+      } else if (el.localName === 'use') {
+        const ref = (el.getAttribute('href') || el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '').trim();
+        return ref.startsWith('#') && ref.length > 1 && !!scope.getElementById(ref.slice(1));
       } else {
         if (painted(style.fill, style.fillOpacity) || parseFloat(style.strokeWidth) > 0 && painted(style.stroke, style.strokeOpacity)) unsupported = `Unsupported SVG element: ${el.localName}; visible paint cannot be established.`;
         return false;

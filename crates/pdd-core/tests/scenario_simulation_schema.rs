@@ -1184,3 +1184,205 @@ fn adapter_object_entries_json_decode_and_template_caps_are_enforced() {
         "non-finite float in adapter request_template must be rejected"
     );
 }
+
+#[test]
+fn html_text_and_html_attr_emit_measure_and_validate_integer_relation() {
+    let valid_rel = json!({
+        "compare": "eq",
+        "left": {"field": ""},
+        "right": {"ref_target": "input", "ref_path": "/expected"}
+    });
+    let raw = json!({
+        "entry_path": "prompts/ui.prompt.md",
+        "steps": [{
+            "id": "render",
+            "op": "render",
+            "input": {"expected": 42},
+            "checks": {
+                "1": [
+                    ["html_text", "span#title", "len>=", 3],
+                    ["html_text", "span#score", ">=", 10],
+                    ["html_text", "span#total", "integer_relation", valid_rel],
+                    ["html_attr", "input#email", "placeholder", "len<=", 40],
+                    ["html_attr", "div#box", "data-min", "at_least", 1, "/body_html"],
+                    ["html_attr", "div#box", "data-total", "integer_relation", valid_rel, "/body_html"]
+                ]
+            }
+        }]
+    });
+    let compiled = compile_scenario(
+        &raw,
+        "tests/ui.json",
+        Some("user_stories/ui.md"),
+        Some("# UI\n\n## Acceptance criteria\n\n1. HTML checks preserve measure and relation.\n"),
+    );
+    assert!(compiled.refusal().is_none(), "{:?}", compiled.refusal());
+    let checks = compiled.doc()["steps"][0]["checks"].as_array().unwrap();
+    assert_eq!(checks[0]["op"], "at_least");
+    assert_eq!(checks[0]["measure"], "length");
+    assert_eq!(checks[0]["html"]["kind"], "text");
+
+    assert_eq!(checks[1]["op"], "at_least");
+    assert_eq!(checks[1]["measure"], "value");
+    assert_eq!(checks[1]["html"]["kind"], "text");
+
+    assert_eq!(checks[2]["op"], "integer_relation");
+    assert_eq!(checks[2]["value"], valid_rel);
+    assert_eq!(checks[2]["html"]["kind"], "text");
+
+    assert_eq!(checks[3]["op"], "at_most");
+    assert_eq!(checks[3]["measure"], "length");
+    assert_eq!(checks[3]["html"]["kind"], "attribute");
+    assert_eq!(checks[3]["html"]["attribute"], "placeholder");
+
+    assert_eq!(checks[4]["op"], "at_least");
+    assert_eq!(checks[4]["measure"], "value");
+    assert_eq!(checks[4]["path"], "/body_html");
+    assert_eq!(checks[4]["html"]["kind"], "attribute");
+
+    assert_eq!(checks[5]["op"], "integer_relation");
+    assert_eq!(checks[5]["value"], valid_rel);
+    assert_eq!(checks[5]["path"], "/body_html");
+
+    let bad_rel = json!({
+        "compare": "neq",
+        "left": {"field": ""},
+        "right": {"const": "1"}
+    });
+    for (label, tuple) in [
+        (
+            "html_text invalid compare",
+            json!(["html_text", "span#total", "integer_relation", bad_rel]),
+        ),
+        (
+            "html_text omitted value",
+            json!(["html_text", "span#total", "integer_relation"]),
+        ),
+        (
+            "html_attr invalid compare",
+            json!([
+                "html_attr",
+                "div#box",
+                "data-total",
+                "integer_relation",
+                bad_rel
+            ]),
+        ),
+        (
+            "html_attr non-object value",
+            json!(["html_attr", "div#box", "data-total", "integer_relation", 99]),
+        ),
+    ] {
+        let bad_doc = json!({
+            "entry_path": "prompts/ui.prompt.md",
+            "steps": [{
+                "id": "render",
+                "op": "render",
+                "input": {},
+                "checks": {"1": [tuple]}
+            }]
+        });
+        let res = compile_scenario(&bad_doc, "tests/ui.json", None, None);
+        assert_eq!(
+            res.refusal().map(|r| r.code()),
+            Some("invalid-predicate"),
+            "{label}: expected invalid-predicate refusal, got {:?}",
+            res.refusal()
+        );
+    }
+}
+
+#[test]
+fn simulation_shorthands_accept_sql_result_mode_and_key_value_prefix() {
+    let raw = json!({
+        "entry_path": "prompts/store.prompt.md",
+        "initial_world": {
+            "kv": {"a": 1},
+            "db": {"schema": ["CREATE TABLE items (id INTEGER)"], "rows": {}}
+        },
+        "simulation": {
+            "db.json_rows": "sql.rows(/db, result_mode=json-rows)",
+            "db.exec_mode": "sql.exec(/db, result_mode=empty, statement=/query, params=/args)",
+            "kv_scoped.get": "key-value.get(/kv, key=/key)",
+            "kv_root.get": "key-value.get(key=/key)",
+            "kv_scoped.put": "key-value.put(/kv, key=/key, value=/value)",
+            "kv_void.put": "key-value.put(/kv, key=/key, value=/value, result=null)"
+        },
+        "steps": [{
+            "id": "s1",
+            "op": "run",
+            "input": {},
+            "checks": {"1": [["result", "/ok", "=", true]]}
+        }]
+    });
+    assert!(needs_scenario_compile(&raw));
+
+    let compiled = compile_scenario(
+        &raw,
+        "tests/store.json",
+        Some("user_stories/store.md"),
+        Some("# Store\n\n## Acceptance criteria\n\n1. Store shorthands compile.\n"),
+    );
+    assert!(compiled.refusal().is_none(), "{:?}", compiled.refusal());
+    let doc = compiled.doc();
+    let sim = &doc["simulation"];
+
+    assert_eq!(sim["db.json_rows"]["action"], "sql.execute");
+    assert_eq!(sim["db.json_rows"]["world_pointer"], "/db");
+    assert_eq!(sim["db.json_rows"]["result_mode"], "json-rows");
+    assert_eq!(sim["db.json_rows"]["result_value_pointer"], "");
+
+    assert_eq!(sim["db.exec_mode"]["action"], "sql.execute");
+    assert_eq!(sim["db.exec_mode"]["statement_argument_pointer"], "/query");
+    assert_eq!(sim["db.exec_mode"]["parameters_argument_pointer"], "/args");
+    assert_eq!(sim["db.exec_mode"]["result_mode"], "empty");
+    assert_eq!(sim["db.exec_mode"]["result_template"], json!({"ok": true}));
+    assert_eq!(sim["db.exec_mode"]["result_value_pointer"], json!(null));
+
+    assert_exact_state_fields(&sim["kv_scoped.get"], "key-value.get");
+    assert_eq!(sim["kv_scoped.get"]["world_pointer"], "/kv");
+    assert_eq!(sim["kv_scoped.get"]["key_argument_pointer"], "/key");
+
+    assert_exact_state_fields(&sim["kv_root.get"], "key-value.get");
+    assert_eq!(sim["kv_root.get"]["world_pointer"], "");
+
+    assert_exact_state_fields(&sim["kv_scoped.put"], "key-value.put");
+    assert_eq!(sim["kv_scoped.put"]["world_pointer"], "/kv");
+    assert_eq!(sim["kv_scoped.put"]["key_argument_pointer"], "/key");
+    assert_eq!(sim["kv_scoped.put"]["value_argument_pointer"], "/value");
+
+    assert_exact_state_fields(&sim["kv_void.put"], "key-value.put");
+    assert_eq!(sim["kv_void.put"]["result_template"], json!({"ok": true}));
+    assert_eq!(sim["kv_void.put"]["result_value_pointer"], json!(null));
+
+    let errs = validate_scenario_simulation(doc);
+    assert!(
+        errs.is_empty(),
+        "expected 0 validation errors, got {errs:?}"
+    );
+
+    // Bare "key-value.get" without parens must be detected as a shorthand candidate and refused.
+    let bad_kv = json!({
+        "entry_path": "prompts/store.prompt.md",
+        "simulation": {"store.get": "key-value.get"},
+        "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]
+    });
+    assert!(needs_scenario_compile(&bad_kv));
+    let bad_kv_res = compile_scenario(&bad_kv, "tests/store.json", None, None);
+    assert_eq!(
+        bad_kv_res.refusal().map(|r| r.code()),
+        Some("invalid-simulation-binding")
+    );
+
+    // Duplicate mode= + result_mode= must be refused cleanly.
+    let dup_mode = json!({
+        "entry_path": "prompts/store.prompt.md",
+        "simulation": {"db.q": "sql.rows(/db, mode=rows, result_mode=json-rows)"},
+        "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]
+    });
+    let dup_res = compile_scenario(&dup_mode, "tests/store.json", None, None);
+    assert_eq!(
+        dup_res.refusal().map(|r| r.code()),
+        Some("invalid-simulation-binding")
+    );
+}

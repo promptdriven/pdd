@@ -6,6 +6,7 @@ use super::super::kind::{
 use super::python_meta::{extract_python_shebang_prefix, inspect_python_pdd_install};
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::redact::strip_ansi;
+use pdd_infra::subprocess::{lookup_env_ci, lookup_path_env};
 use regex::Regex;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -75,7 +76,10 @@ pub(crate) fn resolve_safe_home(
     if let Some(h) = explicit_home.and_then(|p| valid_abs(&p.to_string_lossy())) {
         return h;
     }
-    if let Some(h) = env.get("HOME").and_then(|s| valid_abs(s)) {
+    if let Some(h) = lookup_env_ci(env, "HOME")
+        .or_else(|| lookup_env_ci(env, "USERPROFILE"))
+        .and_then(valid_abs)
+    {
         return h;
     }
     dirs::home_dir()
@@ -151,18 +155,30 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+pub(super) fn pdd_bin_names_for_platform(is_windows: bool) -> &'static [&'static str] {
+    if is_windows {
+        &["pdd.cmd", "pdd.exe", "pdd"]
+    } else {
+        &["pdd"]
+    }
+}
+
+pub(super) fn pdd_bin_names() -> &'static [&'static str] {
+    pdd_bin_names_for_platform(cfg!(windows))
+}
+
 pub(super) fn path_list(env: &BTreeMap<String, String>, cwd: &Path) -> Vec<PathBuf> {
-    let Some(raw) = env.get("PATH").filter(|s| !s.is_empty()) else {
+    let Some(raw) = lookup_path_env(env).filter(|s| !s.is_empty()) else {
         return Vec::new();
     };
-    raw.split(':')
+    std::env::split_paths(raw)
         .map(|entry| {
-            if entry.is_empty() {
+            if entry.as_os_str().is_empty() {
                 normalize_lexical(cwd)
-            } else if Path::new(entry).is_absolute() {
-                normalize_lexical(Path::new(entry))
+            } else if entry.is_absolute() {
+                normalize_lexical(&entry)
             } else {
-                normalize_lexical(&cwd.join(entry))
+                normalize_lexical(&cwd.join(&entry))
             }
         })
         .collect()
@@ -910,16 +926,18 @@ pub(super) fn collect_candidate_paths(
 
     let mut path_rank = 0usize;
     for dir in path_list(env, cwd) {
-        let full = dir.join("pdd");
-        let key = norm_path(&full.to_string_lossy());
-        if !seen.contains(&key) && is_executable_file(&full) {
-            path_rank += 1;
-            seen.insert(key);
-            entries.push(CandidatePath {
-                path: full,
-                source: "path".to_string(),
-                path_index: Some(path_rank),
-            });
+        for name in pdd_bin_names() {
+            let full = dir.join(name);
+            let key = norm_path(&full.to_string_lossy());
+            if !seen.contains(&key) && is_executable_file(&full) {
+                path_rank += 1;
+                seen.insert(key);
+                entries.push(CandidatePath {
+                    path: full,
+                    source: "path".to_string(),
+                    path_index: Some(path_rank),
+                });
+            }
         }
     }
 
@@ -959,7 +977,9 @@ pub(super) fn collect_candidate_paths(
         }
     }
     for vh in &volta_roots {
-        add(vh.join("bin/pdd"), "volta", None);
+        for name in pdd_bin_names() {
+            add(vh.join("bin").join(name), "volta", None);
+        }
         for pkg_name in ["@promptdriven/pdd", "pdd"] {
             for rel in [
                 format!("tools/image/packages/{pkg_name}/lib/node_modules/{pkg_name}/bin/pdd.mjs"),
@@ -1304,5 +1324,33 @@ fn is_executable_metadata(meta: &std::fs::Metadata) -> bool {
     #[cfg(not(unix))]
     {
         meta.is_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_list_uses_case_insensitive_path_and_windows_pdd_candidates() {
+        let mut env = BTreeMap::new();
+        let joined = std::env::join_paths([Path::new("/first/bin"), Path::new("rel/bin")])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        env.insert("Path".to_string(), joined);
+        let cwd = Path::new("/work/repo");
+        assert_eq!(
+            path_list(&env, cwd),
+            vec![
+                PathBuf::from("/first/bin"),
+                PathBuf::from("/work/repo/rel/bin")
+            ]
+        );
+        assert_eq!(
+            pdd_bin_names_for_platform(true),
+            &["pdd.cmd", "pdd.exe", "pdd"]
+        );
+        assert_eq!(pdd_bin_names_for_platform(false), &["pdd"]);
     }
 }

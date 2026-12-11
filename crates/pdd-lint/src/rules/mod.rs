@@ -19,14 +19,14 @@ use crate::rules::prompt_rules::{
     collect_conflict_marker_findings, collect_markdown_integrity_findings,
     collect_prompt_dependency_findings_with_root,
 };
-use crate::rules::scenario_compile_lint::collect_scenario_compile_findings;
+use crate::rules::scenario_compile_lint::collect_scenario_compile_findings_with_diff_scope;
 use crate::rules::scope::{
     extract_bound_modules, is_app_map_path, is_eligible_production_code_file, is_fixture_dir,
     scenario_prompt_refs, LintScope, ScopeCaches,
 };
 use crate::story::{is_candidate_scenario_json, is_lintable_story_path, lint_story_with_options};
 use crate::ui::{collect_svg_layout_findings, SvgLayoutRequest, SvgLayoutStats};
-use pdd_core::graph::product::WORLD_PATH;
+use pdd_core::graph::product::{PLAN_PATH, WORLD_PATH};
 use pdd_core::ownership::{
     find_test_prompt_violations_with_files, header_entries, is_test_owned_path,
 };
@@ -739,6 +739,7 @@ pub fn lint_repo_project_with_svg(
         })
         .unwrap_or_default();
     let scope_product_plan = req.scope.as_ref().is_some_and(|s| s.product_plan());
+    let is_diff_scope = req.scope.as_ref().is_some_and(|s| s.mode() == "diff");
     let caches: &mut ScopeCaches = match req.scope.as_deref_mut() {
         Some(sc) => sc.caches_mut(),
         None => &mut fallback_caches,
@@ -1242,9 +1243,11 @@ pub fn lint_repo_project_with_svg(
     }
 
     if !target_scenarios.is_empty() {
-        raw_findings.extend(collect_scenario_compile_findings(
+        let diff_direct = is_diff_scope.then_some(&scope_direct_files);
+        raw_findings.extend(collect_scenario_compile_findings_with_diff_scope(
             &target_scenarios,
             &scoped_files,
+            diff_direct,
             |p| caches.get_full(&real_root, p),
         ));
     }
@@ -1346,8 +1349,13 @@ pub fn lint_repo_project_with_svg(
             read_safe_utf8(&real_root, "product/plan.md", DEFAULT_MAX_FILE_BYTES)
         {
             if !plan_text.trim().is_empty() {
-                let filter_product_by_prompt = if has_explicit_scope {
+                let filter_plan_by_prompt = if has_explicit_scope {
                     !scope_product_plan
+                } else {
+                    is_reporting_scoped
+                };
+                let filter_prompt_boundary_by_prompt = if has_explicit_scope {
+                    is_diff_scope || !scope_product_plan
                 } else {
                     is_reporting_scoped
                 };
@@ -1358,7 +1366,12 @@ pub fn lint_repo_project_with_svg(
                     .collect();
                 let read_input = |p: &str| texts.get(p).cloned();
                 for item in collect_product_boundary_findings(&scoped_files, &read_input) {
-                    if !filter_product_by_prompt
+                    let filter_this = if item.raw.file_path() == PLAN_PATH {
+                        filter_plan_by_prompt
+                    } else {
+                        filter_prompt_boundary_by_prompt
+                    };
+                    if !filter_this
                         || item
                             .related_prompts
                             .iter()
@@ -1368,7 +1381,7 @@ pub fn lint_repo_project_with_svg(
                     }
                 }
                 for item in collect_plan_missing_prompt_findings(&plan_text, &scoped_set) {
-                    if !filter_product_by_prompt
+                    if !filter_plan_by_prompt
                         || item
                             .related_prompts
                             .iter()

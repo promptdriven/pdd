@@ -1180,6 +1180,9 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
             }
         }
     }
+    if all_remediations.iter().any(|r| r == "pdd setup --yes") {
+        all_remediations.retain(|r| r != "pdd setup");
+    }
 
     DoctorReport {
         schema_version: "pdd.doctor.v1".to_string(),
@@ -1497,12 +1500,20 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
             skill_findings.len(),
             if skill_findings.len() == 1 { "" } else { "s" }
         ));
+        let mcp_has_setup_yes = mcp.status != "ok"
+            && !mcp.agents.is_empty()
+            && report
+                .findings
+                .iter()
+                .any(|f| f.check == "mcp" && f.remediation.as_deref() == Some("pdd setup --yes"));
         let mut fix_counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         let items: Vec<(String, Option<String>)> = skill_findings
             .iter()
             .map(|f| {
-                let fix = f.remediation.as_deref().map(clean_diag_text);
+                let fix = f.remediation.as_deref().map(clean_diag_text).filter(|fx| {
+                    !(mcp_has_setup_yes && (fx == "pdd setup --yes" || fx == "pdd setup"))
+                });
                 if let Some(ref fx) = fix {
                     *fix_counts.entry(fx.clone()).or_insert(0) += 1;
                 }

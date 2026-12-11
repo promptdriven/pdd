@@ -53,7 +53,7 @@ Load [references/verification.md](references/verification.md) before finalizing 
 
 - Exercise the real user surface, keep `verify.paths` current, and cover every Story criterion 1-to-1 in native tests (Red→Green TDD on bugs).
 - Run `pdd draw --check`, `pdd lint --diff`, native tests, safe local live checks (ask before personal creds), and **`pdd prove`**.
-- **Independent check:** Trivial pure-code fixes (`pdd prove --base ... --expect ...`) verify in-session; non-trivial changes use a Fresh Verifier + Blind Read-Only Reviewer ([references/review.md](references/review.md)).
+- **Independent check:** Trivial pure-code fixes (`pdd prove --base ... --test "<cmd>" --expect ...`) verify in-session; non-trivial changes use a Fresh Verifier + Blind Read-Only Reviewer ([references/review.md](references/review.md)).
 
 ## Rules that never bend
 

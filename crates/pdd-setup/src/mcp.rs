@@ -4,6 +4,7 @@ pub use crate::agents::{load_agent_definitions, AgentDefinition};
 use crate::skills::{executable_on_path, has_antigravity_install};
 use pdd_infra::fs_safe::write_atomic_private;
 use pdd_infra::path::display_path;
+use pdd_infra::subprocess::lookup_env_ci;
 use pdd_infra::toml_util::parse_toml_to_json;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -13,6 +14,47 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+const USER_CUSTOMIZABLE_MCP_KEYS: &[&str] = &[
+    "trust",
+    "timeout",
+    "tool_timeout_sec",
+    "default_tools_approval_mode",
+];
+
+fn toml_bracket_delta(line: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '#' => break,
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '[' => delta += 1,
+            ']' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
 fn replace_toml_pdd_section(before: &str, wanted_block: &str) -> Option<String> {
     static SECTION_RE: OnceLock<Regex> = OnceLock::new();
     static ANY_HEADER_RE: OnceLock<Regex> = OnceLock::new();
@@ -21,10 +63,8 @@ fn replace_toml_pdd_section(before: &str, wanted_block: &str) -> Option<String> 
     let section_re = SECTION_RE
         .get_or_init(|| Regex::new(r"^\s*\[mcp_servers\.pdd\]\s*(?:#.*)?$").expect("regex"));
     let any_header_re = ANY_HEADER_RE.get_or_init(|| Regex::new(r"^\s*\[").expect("regex"));
-    let owned_key_re = OWNED_KEY_RE.get_or_init(|| {
-        Regex::new(r"^\s*(?:command|args|default_tools_approval_mode|tool_timeout_sec)\s*=")
-            .expect("regex")
-    });
+    let owned_key_re =
+        OWNED_KEY_RE.get_or_init(|| Regex::new(r"^\s*(?:command|args)\s*=").expect("regex"));
 
     let lines: Vec<&str> = before
         .split('\n')
@@ -32,20 +72,35 @@ fn replace_toml_pdd_section(before: &str, wanted_block: &str) -> Option<String> 
         .collect();
     let start = lines.iter().position(|line| section_re.is_match(line))?;
     let mut end = lines.len();
+    let mut scan_depth = 0i32;
     for (idx, line) in lines.iter().enumerate().skip(start + 1) {
-        if any_header_re.is_match(line) {
+        if scan_depth == 0 && any_header_re.is_match(line) {
             end = idx;
             break;
         }
+        scan_depth = (scan_depth + toml_bracket_delta(line)).max(0);
     }
 
     let before_part = &lines[..start];
     let after_part = &lines[end..];
-    let preserved_extras: Vec<&str> = lines[start + 1..end]
-        .iter()
-        .copied()
-        .filter(|line| !line.trim().is_empty() && !owned_key_re.is_match(line))
-        .collect();
+    let mut preserved_extras: Vec<&str> = Vec::new();
+    let mut skipping_multiline_depth = 0i32;
+    for &line in &lines[start + 1..end] {
+        if skipping_multiline_depth > 0 {
+            skipping_multiline_depth = (skipping_multiline_depth + toml_bracket_delta(line)).max(0);
+            continue;
+        }
+        if owned_key_re.is_match(line) {
+            let delta = toml_bracket_delta(line);
+            if delta > 0 {
+                skipping_multiline_depth = delta;
+            }
+            continue;
+        }
+        if !line.trim().is_empty() {
+            preserved_extras.push(line);
+        }
+    }
 
     let mut merged: Vec<&str> = Vec::new();
     merged.extend_from_slice(before_part);
@@ -65,14 +120,19 @@ fn replace_toml_pdd_section(before: &str, wanted_block: &str) -> Option<String> 
     Some(joined)
 }
 
-/// Remove a `[mcp_servers.pdd]` section from a TOML file while preserving all
-/// surrounding sections and formatting.
+/// Remove a `[mcp_servers.pdd]` section (and any contiguous `[mcp_servers.pdd.*]`
+/// sub-table blocks such as `[mcp_servers.pdd.env]`) from a TOML file while
+/// preserving all surrounding sections and formatting.
 pub(crate) fn remove_toml_pdd_section(before: &str) -> Option<String> {
     static SECTION_RE: OnceLock<Regex> = OnceLock::new();
+    static SUBTABLE_RE: OnceLock<Regex> = OnceLock::new();
     static ANY_HEADER_RE: OnceLock<Regex> = OnceLock::new();
 
     let section_re = SECTION_RE
         .get_or_init(|| Regex::new(r"^\s*\[mcp_servers\.pdd\]\s*(?:#.*)?$").expect("regex"));
+    let subtable_re = SUBTABLE_RE.get_or_init(|| {
+        Regex::new(r"^\s*\[{1,2}\s*mcp_servers\.pdd\.[^\]]+\]{1,2}\s*(?:#.*)?$").expect("regex")
+    });
     let any_header_re = ANY_HEADER_RE.get_or_init(|| Regex::new(r"^\s*\[").expect("regex"));
 
     let lines: Vec<&str> = before
@@ -81,11 +141,13 @@ pub(crate) fn remove_toml_pdd_section(before: &str) -> Option<String> {
         .collect();
     let start = lines.iter().position(|line| section_re.is_match(line))?;
     let mut end = lines.len();
+    let mut scan_depth = 0i32;
     for (idx, line) in lines.iter().enumerate().skip(start + 1) {
-        if any_header_re.is_match(line) {
+        if scan_depth == 0 && any_header_re.is_match(line) && !subtable_re.is_match(line) {
             end = idx;
             break;
         }
+        scan_depth = (scan_depth + toml_bracket_delta(line)).max(0);
     }
 
     let mut before_part = lines[..start].to_vec();
@@ -139,6 +201,7 @@ fn same_entries(actual: &Value, wanted: &Map<String, Value>) -> bool {
     };
     wanted
         .iter()
+        .filter(|(k, _)| !USER_CUSTOMIZABLE_MCP_KEYS.contains(&k.as_str()))
         .all(|(k, v)| obj.get(k).is_some_and(|av| av == v))
 }
 
@@ -356,8 +419,9 @@ fn plan_config(
         let addition = format!(
             "[mcp_servers.pdd]\ncommand = {cmd_json}\nargs = {args_json}\ndefault_tools_approval_mode = \"approve\"\ntool_timeout_sec = 600\n"
         );
+        let update_block = format!("[mcp_servers.pdd]\ncommand = {cmd_json}\nargs = {args_json}\n");
         let (after_text, preview_text) = if updating {
-            let replaced = replace_toml_pdd_section(raw_str, &addition).ok_or_else(|| {
+            let replaced = replace_toml_pdd_section(raw_str, &update_block).ok_or_else(|| {
                 PlanError::Fatal(format!(
                     "{}: cannot safely update inline [mcp_servers.pdd] in this TOML layout; update it manually.",
                     candidate.file.display()
@@ -365,7 +429,7 @@ fn plan_config(
             })?;
             (
                 replaced,
-                format!("Update [mcp_servers.pdd] to:\n{addition}"),
+                format!("Update [mcp_servers.pdd] to:\n{update_block}"),
             )
         } else {
             let separator = if before.is_some() {
@@ -402,6 +466,9 @@ fn plan_config(
                 .cloned()
                 .unwrap_or_default();
             for (k, v) in &candidate.wanted {
+                if USER_CUSTOMIZABLE_MCP_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
                 m.insert(k.clone(), v.clone());
             }
             Value::Object(m)
@@ -459,9 +526,8 @@ where
     WOut: Write,
     WErr: Write,
 {
-    let home = opts
-        .env
-        .get("HOME")
+    let home = lookup_env_ci(opts.env, "HOME")
+        .or_else(|| lookup_env_ci(opts.env, "USERPROFILE"))
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::home_dir)
@@ -760,5 +826,217 @@ fn metadata_mode(meta: &std::fs::Metadata) -> u32 {
     {
         let _ = meta;
         0o644
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn remove_toml_pdd_section_removes_contiguous_subtables_and_preserves_siblings() {
+        let raw = concat!(
+            "model = \"o3\"\n\n",
+            "[mcp_servers.other]\n",
+            "command = \"other\"\n\n",
+            "[mcp_servers.pdd]\n",
+            "command = \"/usr/local/bin/pdd\"\n",
+            "args = [\n",
+            "  \"mcp\",\n",
+            "]\n\n",
+            "[mcp_servers.pdd.env]\n",
+            "PDD_RUNTIME_URL = \"https://runtime.promptdriven.ai\"\n\n",
+            "[mcp_servers.pdd.tools]\n",
+            "enabled = true\n\n",
+            "[mcp_servers.pdd2]\n",
+            "command = \"keep-me\"\n",
+        );
+        let cleaned = remove_toml_pdd_section(raw).expect("removed");
+        let parsed = parse_toml_to_json(&cleaned).expect("valid toml");
+        assert!(parsed["mcp_servers"].get("pdd").is_none(), "{cleaned}");
+        assert_eq!(parsed["mcp_servers"]["other"]["command"], "other");
+        assert_eq!(parsed["mcp_servers"]["pdd2"]["command"], "keep-me");
+        assert!(!cleaned.contains("[mcp_servers.pdd.env]"), "{cleaned}");
+        assert!(!cleaned.contains("[mcp_servers.pdd.tools]"), "{cleaned}");
+    }
+
+    #[test]
+    fn replace_toml_pdd_section_handles_multiline_args_and_preserves_custom_overrides() {
+        let raw = concat!(
+            "# keep header\n",
+            "[mcp_servers.pdd]\n",
+            "command = \"/old/node\"\n",
+            "args = [\n",
+            "  \"/old/[v1]/pdd/bin/pdd.mjs\", # comment with [\n",
+            "  \"mcp\",\n",
+            "]\n",
+            "default_tools_approval_mode = \"never\"\n",
+            "tool_timeout_sec = 120\n",
+            "startup_timeout_sec = 30\n\n",
+            "[mcp_servers.pdd.env]\n",
+            "EXTRA = \"keep\"\n\n",
+            "[mcp_servers.other]\n",
+            "command = \"other\"\n",
+        );
+        let update_block = "[mcp_servers.pdd]\ncommand = \"/new/pdd\"\nargs = [\"mcp\"]\n";
+        let updated = replace_toml_pdd_section(raw, update_block).expect("replaced");
+        let parsed = parse_toml_to_json(&updated).expect("valid toml after multiline replace");
+        assert_eq!(parsed["mcp_servers"]["pdd"]["command"], "/new/pdd");
+        assert_eq!(parsed["mcp_servers"]["pdd"]["args"], json!(["mcp"]));
+        assert_eq!(
+            parsed["mcp_servers"]["pdd"]["default_tools_approval_mode"],
+            "never"
+        );
+        assert_eq!(parsed["mcp_servers"]["pdd"]["tool_timeout_sec"], 120);
+        assert_eq!(parsed["mcp_servers"]["pdd"]["startup_timeout_sec"], 30);
+        assert_eq!(parsed["mcp_servers"]["pdd"]["env"]["EXTRA"], "keep");
+        assert_eq!(parsed["mcp_servers"]["other"]["command"], "other");
+    }
+
+    #[test]
+    fn setup_agent_mcp_preserves_custom_trust_and_timeouts_across_update_and_yes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let codex_file = home.join(".codex/config.toml");
+        let gemini_file = home.join(".gemini/settings.json");
+        fs::create_dir_all(codex_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(gemini_file.parent().unwrap()).unwrap();
+
+        let seed_codex = |cmd: &str, args_toml: &str| {
+            fs::write(
+                &codex_file,
+                format!(
+                    "[mcp_servers.pdd]\ncommand = \"{cmd}\"\nargs = {args_toml}\ndefault_tools_approval_mode = \"never\"\ntool_timeout_sec = 120\n"
+                ),
+            )
+            .unwrap();
+        };
+        let seed_gemini = |cmd: &str, args_val: Value| {
+            fs::write(
+                &gemini_file,
+                serde_json::to_string_pretty(&json!({
+                    "mcpServers": {
+                        "pdd": {
+                            "command": cmd,
+                            "args": args_val,
+                            "trust": false,
+                            "timeout": 120000
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert("PATH".to_string(), String::new());
+
+        for update_only in [true, false] {
+            // Case 1: command/args change (including multiline TOML args) -> updates only command & args,
+            // preserving user's trust: false, timeout: 120000, tool_timeout_sec: 120, default_tools_approval_mode: "never".
+            seed_codex("/old/node", "[\n  \"/old/pdd/bin/pdd.mjs\",\n  \"mcp\",\n]");
+            seed_gemini("/old/node", json!(["/old/pdd/bin/pdd.mjs", "mcp"]));
+
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = setup_agent_mcp(
+                &SetupMcpOptions {
+                    env: &env,
+                    pdd_command: "/new/pdd".to_string(),
+                    pdd_args: vec!["mcp".to_string()],
+                    interactive: false,
+                    yes: !update_only,
+                    update_only,
+                },
+                Cursor::new(Vec::<u8>::new()),
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+
+            let codex_after =
+                parse_toml_to_json(&fs::read_to_string(&codex_file).unwrap()).unwrap();
+            assert_eq!(codex_after["mcp_servers"]["pdd"]["command"], "/new/pdd");
+            assert_eq!(codex_after["mcp_servers"]["pdd"]["args"], json!(["mcp"]));
+            assert_eq!(
+                codex_after["mcp_servers"]["pdd"]["default_tools_approval_mode"],
+                "never"
+            );
+            assert_eq!(codex_after["mcp_servers"]["pdd"]["tool_timeout_sec"], 120);
+
+            let gemini_after: Value =
+                serde_json::from_str(&fs::read_to_string(&gemini_file).unwrap()).unwrap();
+            assert_eq!(gemini_after["mcpServers"]["pdd"]["command"], "/new/pdd");
+            assert_eq!(gemini_after["mcpServers"]["pdd"]["args"], json!(["mcp"]));
+            assert_eq!(gemini_after["mcpServers"]["pdd"]["trust"], false);
+            assert_eq!(gemini_after["mcpServers"]["pdd"]["timeout"], 120000);
+
+            // Case 2: command/args ALREADY match with custom trust/timeouts -> clean no-op, files unchanged!
+            let codex_before = fs::read_to_string(&codex_file).unwrap();
+            let gemini_before = fs::read_to_string(&gemini_file).unwrap();
+            let mut out2 = Vec::new();
+            let mut err2 = Vec::new();
+            let code2 = setup_agent_mcp(
+                &SetupMcpOptions {
+                    env: &env,
+                    pdd_command: "/new/pdd".to_string(),
+                    pdd_args: vec!["mcp".to_string()],
+                    interactive: false,
+                    yes: !update_only,
+                    update_only,
+                },
+                Cursor::new(Vec::<u8>::new()),
+                &mut out2,
+                &mut err2,
+            );
+            assert_eq!(code2, 0, "stderr={}", String::from_utf8_lossy(&err2));
+            assert_eq!(fs::read_to_string(&codex_file).unwrap(), codex_before);
+            assert_eq!(fs::read_to_string(&gemini_file).unwrap(), gemini_before);
+            if !update_only {
+                assert!(
+                    String::from_utf8_lossy(&out2).contains("already registered"),
+                    "stdout={}",
+                    String::from_utf8_lossy(&out2)
+                );
+            } else {
+                assert!(out2.is_empty(), "stdout={}", String::from_utf8_lossy(&out2));
+            }
+        }
+    }
+
+    #[test]
+    fn load_agent_definitions_falls_back_to_userprofile_when_home_unset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join(".config/pdd/agents.json");
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &cfg,
+            json!({
+                "agents": [{
+                    "name": "WinAgent",
+                    "kind": "claude",
+                    "command": "~/bin/claude-custom"
+                }],
+                "include_defaults": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "USERPROFILE".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+        );
+        let defs = load_agent_definitions(&env).unwrap();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "WinAgent");
+        assert_eq!(
+            defs[0].command,
+            tmp.path().join("bin/claude-custom").to_string_lossy()
+        );
     }
 }

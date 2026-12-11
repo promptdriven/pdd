@@ -1,5 +1,7 @@
 use pdd_core::discovery::discover_project_with_files;
-use pdd_core::discovery::markdown_refs::{markdown_context_paths, markdown_context_raw};
+use pdd_core::discovery::markdown_refs::{
+    markdown_context_paths, markdown_context_raw, parse_prompt_frontmatter,
+};
 use pdd_core::discovery::preflight::{
     parse_plain_markdown_calls, parse_plain_markdown_operations, plain_markdown_calls_problems,
     PreflightCache,
@@ -386,5 +388,127 @@ fn contract_cap_does_not_charge_linked_details_screen_prompts_as_inline_policy()
             .any(|r| r.code() == "referenced-contract-cap-exceeded"),
         "executable <details> prompt must not be charged as inline policy: {:?}",
         outcome.refusals()
+    );
+}
+
+#[test]
+fn prompt_svg_frontmatter_and_table_or_bold_port_declarations_pass_discovery_and_preflight() {
+    let fm_false = parse_prompt_frontmatter("---\nprompt_svg: false\n---\n\n# Helper\n");
+    assert!(fm_false.has_frontmatter);
+    assert_eq!(fm_false.kind, None);
+    assert_eq!(fm_false.reason, None);
+    assert_eq!(fm_false.prompt_svg, Some(false));
+    assert_eq!(fm_false.error, None);
+
+    let fm_true = parse_prompt_frontmatter("---\nprompt_svg: true\n---\n\n# Helper\n");
+    assert_eq!(fm_true.prompt_svg, Some(true));
+    assert_eq!(fm_true.error, None);
+
+    let fm_native = parse_prompt_frontmatter(
+        "---\nkind: native-only\nreason: Binds OS sockets.\nprompt_svg: false\n---\n\n# Net\n",
+    );
+    assert_eq!(fm_native.kind.as_deref(), Some("native-only"));
+    assert_eq!(fm_native.reason.as_deref(), Some("Binds OS sockets."));
+    assert_eq!(fm_native.prompt_svg, Some(false));
+    assert_eq!(fm_native.error, None);
+
+    let fm_bad_val = parse_prompt_frontmatter("---\nprompt_svg: maybe\n---\n\n# Bad\n");
+    assert_eq!(fm_bad_val.error, Some("interface-kind-invalid"));
+
+    let fm_stray_reason =
+        parse_prompt_frontmatter("---\nprompt_svg: false\nreason: stray\n---\n\n# Bad\n");
+    assert_eq!(fm_stray_reason.error, Some("interface-kind-invalid"));
+
+    let fm_dup =
+        parse_prompt_frontmatter("---\nprompt_svg: false\nprompt_svg: true\n---\n\n# Bad\n");
+    assert_eq!(fm_dup.error, Some("interface-kind-invalid"));
+
+    // End-to-end: a normal <details> prompt with `prompt_svg: false` plus Markdown table and
+    // `- **port.op**` bold port declarations must be read as an executable prompt (not native-only)
+    // and satisfy Calls validation cleanly while still catching undeclared calls.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let workspace = WorkspacePolicy::unconfigured();
+
+    let helper_prompt = r#"---
+prompt_svg: false
+---
+
+# Billing helper
+
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `charge_order` | `{ order_id }` | `{ ok }` | `declined` | `world_store.get`, `gateway.charge`, `audit.emit` |
+
+## Port bindings
+
+| Port | Takes | Returns |
+|---|---|---|
+| `world_store.get` | `key` | `value` |
+
+## External ports
+
+- **gateway.charge** — charges the card
+- **`audit.emit`**: emits an event, ignores duplicates
+
+## Dependencies
+
+None.
+
+</details>
+"#;
+    write(root, "prompts/billing.prompt.md", helper_prompt);
+    let visible: HashSet<String> = HashSet::from(["prompts/billing.prompt.md".into()]);
+
+    let pr = read_prompt(root, &visible, "prompts/billing.prompt.md", &workspace).unwrap();
+    assert!(
+        !pr.native_only(),
+        "prompt_svg: false must not force native_only"
+    );
+    assert!(
+        !pr.is_frontmatter(),
+        "prompt_svg: false is not a Runtime interface frontmatter"
+    );
+    assert!(
+        pr.refusal().is_none(),
+        "unexpected refusal: {:?}",
+        pr.refusal()
+    );
+
+    let mut cache = PreflightCache::default();
+    let problems = plain_markdown_calls_problems(root, &visible, &pr, &mut cache, &workspace, None);
+    assert!(
+        problems.is_empty(),
+        "table and bold port declarations must satisfy Calls: {problems:?}"
+    );
+
+    // Still catches an undeclared call on the same `prompt_svg: false` prompt.
+    let bad_prompt = helper_prompt.replace("`audit.emit`", "`audit.emit`, `undeclared.op`");
+    write(root, "prompts/billing-bad.prompt.md", &bad_prompt);
+    let mut visible_bad = visible;
+    visible_bad.insert("prompts/billing-bad.prompt.md".into());
+    let bad_pr = read_prompt(
+        root,
+        &visible_bad,
+        "prompts/billing-bad.prompt.md",
+        &workspace,
+    )
+    .unwrap();
+    let bad_problems = plain_markdown_calls_problems(
+        root,
+        &visible_bad,
+        &bad_pr,
+        &mut PreflightCache::default(),
+        &workspace,
+        None,
+    );
+    assert!(
+        bad_problems.iter().any(|p| p.code() == "unknown-target"),
+        "prompt_svg: false prompt must still catch undeclared Calls: {bad_problems:?}"
     );
 }

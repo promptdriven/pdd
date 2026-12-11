@@ -906,3 +906,297 @@ fn offline_lint_flags_legacy_unbound_criteria_in_compiled_v1_and_allows_bound_an
     );
     assert_eq!(compact_doc["problems"], json!([]), "{compact_doc}");
 }
+
+fn git_run(root: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn lint_diff_json(root: &Path, base: &str) -> (i32, Value) {
+    let mut req = LocalLintRequest::new(root, &[]);
+    req.json = true;
+    req.diff = Some(Some(base));
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let exit_code = run_local_lint_buffered(&req, &mut stdout, &mut stderr);
+    let doc: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("invalid lint json: {e}\nstdout={stdout}\nstderr={stderr}"));
+    (exit_code, doc)
+}
+
+#[test]
+fn diff_lint_warns_untouched_legacy_unbound_scenario_and_errors_when_edited() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git_run(root, &["init", "-q", "-b", "main"]);
+
+    let story_path = "user_stories/orders.md";
+    let ac1_text = "Placing an order returns status \"Ordered\".";
+    let ac2_text = "Marking an order ready returns status \"Ready\".";
+    write(
+        root,
+        "prompts/orders.prompt.md",
+        "# Orders\n\n## Operations\n\n- `place`: places an order.\n- `ready`: marks an order ready.\n",
+    );
+    write(
+        root,
+        story_path,
+        &format!(
+            "# Orders\n\nAs a barista, I want orders tracked, so that the kitchen cooks them.\n\n## Acceptance criteria\n\n1. {ac1_text}\n2. {ac2_text}\n"
+        ),
+    );
+    let legacy_v1 = json!({
+        "schema_version": "prompt-runtime.program-scenario.v1",
+        "story_path": story_path,
+        "criteria": [
+            {"id": "AC1", "text": ac1_text},
+            {"id": "AC2", "text": ac2_text}
+        ],
+        "initial_world": {},
+        "steps": [
+            {
+                "step_id": "place",
+                "entry_path": "prompts/orders.prompt.md",
+                "operation": "place",
+                "input": {},
+                "checks": [{"criterion_id": "AC1", "target": "result", "path": "/status", "op": "equals", "value": "Ordered"}]
+            },
+            {
+                "step_id": "ready",
+                "entry_path": "prompts/orders.prompt.md",
+                "operation": "ready",
+                "input": {},
+                "checks": [{"criterion_id": "AC2", "target": "result", "path": "/status", "op": "equals", "value": "Ready"}]
+            }
+        ]
+    });
+    let legacy_text = serde_json::to_string_pretty(&legacy_v1).unwrap();
+    write(root, "tests/orders.json", &legacy_text);
+    git_run(root, &["add", "-A"]);
+    git_run(root, &["commit", "-q", "-m", "base"]);
+
+    // 1. Edit ONLY the prompt; untouched legacy scenario is pulled into --diff scope as a warning.
+    write(
+        root,
+        "prompts/orders.prompt.md",
+        "# Orders\n\nTracks active shop orders.\n\n## Operations\n\n- `place`: places an order.\n- `ready`: marks an order ready.\n",
+    );
+    let (diff_rc, diff_doc) = lint_diff_json(root, "main");
+    assert_eq!(
+        diff_rc, 0,
+        "untouched legacy AC1/AC2 scenario under --diff must warn rather than fail: {diff_doc}"
+    );
+    assert_eq!(diff_doc["problems"], json!([]), "{diff_doc}");
+    assert!(
+        diff_doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "tests/orders.json"
+                && f["code"] == "story-criterion-mismatch"
+                && f["severity"] == "warn"),
+        "expected story-criterion-mismatch warning for untouched legacy scenario: {diff_doc}"
+    );
+    assert!(
+        diff_doc["warnings"]
+            .to_string()
+            .contains("pdd test --bind-criteria"),
+        "expected bind-criteria hint in warning: {diff_doc}"
+    );
+
+    // 2. Full-repo lint (non-diff) still reports error on the legacy scenario.
+    let (full_rc, full_doc) = lint_json(root);
+    assert_eq!(full_rc, 1, "full-repo lint must still error: {full_doc}");
+    assert!(
+        full_doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "tests/orders.json"
+                && f["code"] == "story-criterion-mismatch"
+                && f["severity"] == "error"),
+        "expected error in full-repo lint: {full_doc}"
+    );
+
+    // 3. Explicitly editing the legacy scenario under --diff reports error.
+    write(root, "tests/orders.json", &format!("{legacy_text}\n"));
+    let (edited_rc, edited_doc) = lint_diff_json(root, "main");
+    assert_eq!(
+        edited_rc, 1,
+        "explicitly edited legacy AC1/AC2 scenario under --diff must error: {edited_doc}"
+    );
+    assert!(
+        edited_doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "tests/orders.json"
+                && f["code"] == "story-criterion-mismatch"
+                && f["severity"] == "error"),
+        "expected story-criterion-mismatch error for edited legacy scenario: {edited_doc}"
+    );
+}
+
+#[test]
+fn offline_lint_validates_file_seed_paths_and_rejects_v1_top_level_entry_path() {
+    use pdd_core::scenario::criterion_content_id;
+
+    let story_path = "user_stories/orders.md";
+    let ac1_text = "Placing an order returns status \"Ordered\".";
+    let story_md = format!("# Orders\n\n## Acceptance criteria\n\n1. {ac1_text}\n");
+    let prompt_md = "# Orders\n\n## Operations\n\n- `place`: places an order.\n";
+    let ac1_bound = criterion_content_id(ac1_text, story_path);
+
+    // 1. Missing initial_world.$seed, nested seed, and escaping path emit `contract-missing` error.
+    let missing_seed_dir = tempdir().unwrap();
+    write(
+        missing_seed_dir.path(),
+        "prompts/orders.prompt.md",
+        prompt_md,
+    );
+    write(missing_seed_dir.path(), story_path, &story_md);
+    write(
+        missing_seed_dir.path(),
+        "tests/orders.json",
+        &serde_json::to_string_pretty(&json!({
+            "entry_path": "prompts/orders.prompt.md",
+            "initial_world": {
+                "$seed": "contracts/missing.json",
+                "nested": {"$seed": "../contracts/also-missing.json"},
+                "escape": {"$seed": "../../outside.json"}
+            },
+            "steps": [{
+                "id": "place",
+                "op": "place",
+                "input": {},
+                "checks": {"1": [["result", "/status", "=", "Ordered"]]}
+            }]
+        }))
+        .unwrap(),
+    );
+    let (missing_rc, missing_doc) = lint_json(missing_seed_dir.path());
+    assert_eq!(missing_rc, 1, "missing $seed must fail lint: {missing_doc}");
+    let missing_findings: Vec<&str> = missing_doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "contract-missing" && f["severity"] == "error")
+        .filter_map(|f| f["message"].as_str())
+        .collect();
+    for needle in [
+        "contracts/missing.json",
+        "../contracts/also-missing.json",
+        "../../outside.json",
+    ] {
+        assert!(
+            missing_findings.iter().any(|m| m.contains(needle)),
+            "expected contract-missing for {needle}: {missing_doc}"
+        );
+    }
+
+    // 2. Existing repo-root and scenario-relative $seed files pass cleanly.
+    let ok_seed_dir = tempdir().unwrap();
+    write(ok_seed_dir.path(), "prompts/orders.prompt.md", prompt_md);
+    write(ok_seed_dir.path(), story_path, &story_md);
+    write(
+        ok_seed_dir.path(),
+        "contracts/seed-world.json",
+        r#"{"orders": []}"#,
+    );
+    write(
+        ok_seed_dir.path(),
+        "tests/orders.json",
+        &serde_json::to_string_pretty(&json!({
+            "entry_path": "prompts/orders.prompt.md",
+            "initial_world": {
+                "$seed": "contracts/seed-world.json",
+                "rel": {"$seed": "../contracts/seed-world.json"}
+            },
+            "steps": [{
+                "id": "place",
+                "op": "place",
+                "input": {},
+                "checks": {"1": [["result", "/status", "=", "Ordered"]]}
+            }]
+        }))
+        .unwrap(),
+    );
+    let (ok_seed_rc, ok_seed_doc) = lint_json(ok_seed_dir.path());
+    assert_eq!(ok_seed_rc, 0, "valid $seed files must pass: {ok_seed_doc}");
+    assert_eq!(ok_seed_doc["problems"], json!([]), "{ok_seed_doc}");
+
+    // 3. Bound full-v1 scenario with accidental compact-only top-level `entry_path` fails with `invalid-document`.
+    let v1_entry_dir = tempdir().unwrap();
+    write(v1_entry_dir.path(), "prompts/orders.prompt.md", prompt_md);
+    write(v1_entry_dir.path(), story_path, &story_md);
+    write(
+        v1_entry_dir.path(),
+        "tests/orders.json",
+        &serde_json::to_string_pretty(&json!({
+            "schema_version": "prompt-runtime.program-scenario.v1",
+            "story_path": story_path,
+            "entry_path": "prompts/orders.prompt.md",
+            "criteria": [{"id": ac1_bound, "text": ac1_text}],
+            "initial_world": {},
+            "steps": [{
+                "step_id": "place",
+                "entry_path": "prompts/orders.prompt.md",
+                "operation": "place",
+                "input": {},
+                "checks": [{"criterion_id": ac1_bound, "target": "result", "path": "/status", "op": "equals", "value": "Ordered"}]
+            }]
+        }))
+        .unwrap(),
+    );
+    let (v1_rc, v1_doc) = lint_json(v1_entry_dir.path());
+    assert_eq!(
+        v1_rc, 1,
+        "full-v1 scenario with top-level entry_path must fail: {v1_doc}"
+    );
+    assert!(
+        v1_doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "invalid-document" && f["severity"] == "error"),
+        "expected invalid-document error on full-v1 top-level entry_path: {v1_doc}"
+    );
+
+    // 4. Compact Short JSON with top-level `entry_path` passes cleanly.
+    let short_dir = tempdir().unwrap();
+    write(short_dir.path(), "prompts/orders.prompt.md", prompt_md);
+    write(short_dir.path(), story_path, &story_md);
+    write(
+        short_dir.path(),
+        "tests/orders.json",
+        &serde_json::to_string_pretty(&json!({
+            "schema_version": "pdd.scenario.short.v1",
+            "entry_path": "prompts/orders.prompt.md",
+            "steps": [{
+                "id": "place",
+                "op": "place",
+                "input": {},
+                "checks": {"1": [["result", "/status", "=", "Ordered"]]}
+            }]
+        }))
+        .unwrap(),
+    );
+    let (short_rc, short_doc) = lint_json(short_dir.path());
+    assert_eq!(
+        short_rc, 0,
+        "compact Short JSON with top-level entry_path must pass: {short_doc}"
+    );
+    assert_eq!(short_doc["problems"], json!([]), "{short_doc}");
+}

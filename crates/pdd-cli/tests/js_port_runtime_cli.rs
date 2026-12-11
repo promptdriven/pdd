@@ -324,12 +324,18 @@ fn test_json_and_read_keep_prompt_tests_lines_and_criterion_coverage() {
             "{total_line}"
         );
         assert!(!out.contains("Runtime check"), "{out}");
+        let ac1_id = pdd_core::scenario::criterion_content_id(
+            "Adding 2 and 3 prints 5.",
+            "user_stories/calc.md",
+        );
+        let ac2_id =
+            pdd_core::scenario::criterion_content_id("It exits 0.", "user_stories/calc.md");
         let coverage = row["criterion_coverage"].clone();
         assert_eq!(
             coverage,
             json!([
-                {"criterion_id": "AC1", "check_count": 1, "exit_code_only": false},
-                {"criterion_id": "AC2", "check_count": 1, "exit_code_only": true}
+                {"criterion_id": ac1_id, "check_count": 1, "exit_code_only": false},
+                {"criterion_id": ac2_id, "check_count": 1, "exit_code_only": true}
             ]),
             "{out}"
         );

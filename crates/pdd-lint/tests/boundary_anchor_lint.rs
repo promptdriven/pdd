@@ -461,3 +461,156 @@ fn simulation_writes_to_undeclared_unseeded_world_keys_are_reported() {
         "{doc}"
     );
 }
+
+#[test]
+fn simulation_shorthands_and_world_write_sql_execute_catch_undeclared_world_keys() {
+    let dir = product_repo();
+    let root = dir.path();
+    write(root, "contracts/world.md", WORLD);
+    write(
+        root,
+        "user_stories/s02.md",
+        "# S02\n\n## Acceptance criteria\n\n1. Writes world data safely.\n",
+    );
+    let scenario = r#"{
+  "entry_path": "prompts/server/orders.prompt.md",
+  "initial_world": {
+    "local_db": {"schema": ["CREATE TABLE t (id TEXT)"], "rows": {"t": []}}
+  },
+  "simulation": {
+    "orders.write_ok": "world.write(/orders, value=/o)",
+    "local_db.exec_ok": "sql.exec(/local_db)",
+    "bad.world_short": "world.write(/phantom_world, value=/o)",
+    "bad.sql_short": "sql.exec(/phantom_sql)",
+    "bad.kv_short": "kv.put(/phantom_kv, key=/k, value=/v)",
+    "bad.world_explicit": {
+      "action": "world.write",
+      "world_pointer": "/explicit_world",
+      "value_argument_pointer": "/v",
+      "result_template": {"ok": true},
+      "result_value_pointer": null
+    },
+    "bad.sql_explicit": {
+      "action": "sql.execute",
+      "world_pointer": "/explicit_sql",
+      "statement_argument_pointer": "/sql",
+      "parameters_argument_pointer": null,
+      "result_mode": "empty",
+      "result_template": {"ok": true},
+      "result_value_pointer": null
+    }
+  },
+  "steps": [{"id": "a", "op": "main", "input": {}, "checks": {"1": [["calls", "orders.write_ok", "=", 0]]}}]
+}
+"#;
+    write(root, "tests/s02.json", scenario);
+    let (_, doc, _) = lint(root, None);
+    let undeclared: Vec<String> = doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "world-key-undeclared")
+        .map(|f| f["message"].as_str().unwrap().to_string())
+        .collect();
+    for expected_key in [
+        "phantom_world",
+        "phantom_sql",
+        "phantom_kv",
+        "explicit_world",
+        "explicit_sql",
+    ] {
+        assert!(
+            undeclared.iter().any(|m| m.contains(expected_key)),
+            "expected world-key-undeclared for {expected_key} in {undeclared:?}"
+        );
+    }
+    for ok_key in ["\"orders\"", "\"local_db\""] {
+        assert!(
+            !undeclared.iter().any(|m| m.contains(ok_key)),
+            "unexpected world-key-undeclared for declared/seeded {ok_key} in {undeclared:?}"
+        );
+    }
+}
+
+#[test]
+fn diff_editing_product_plan_keeps_untouched_legacy_prompts_out_of_scope() {
+    let dir = product_repo();
+    let root = dir.path();
+    // Pre-existing legacy violation in untouched phone prompt (links barista directly).
+    write(
+        root,
+        "prompts/phone/app.prompt.md",
+        &deps(
+            "App",
+            &[
+                "../../contracts/phone-server.md",
+                "../barista/board.prompt.md",
+            ],
+        ),
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "base"]);
+
+    // 1. Edit ONLY product/plan.md (adding a missing prompt under ## Prompts).
+    let updated_plan = format!(
+        "{}\n## Prompts\n\n- `prompts/phone/app.prompt.md`\n- `prompts/server/orders.prompt.md`\n- `prompts/barista/board.prompt.md`\n- `prompts/server/missing-new.prompt.md`\n",
+        plan(
+            ROWS,
+            "| Run | Part | Slice | Stories | Needs |\n|---|---|---|---|---|\n| s1 | server | 1 | S01 | plan PR |\n| s2 | barista | 1 | S02 | s1 |\n",
+        )
+    );
+    write(root, "product/plan.md", &updated_plan);
+
+    let (rc, doc, _) = lint(root, Some(Some("main")));
+    assert_eq!(rc, 0, "warnings only: {doc}");
+    assert!(
+        found(&doc, "product-boundary-violation").is_empty(),
+        "editing product/plan.md under --diff must not flag untouched legacy prompts: {doc}"
+    );
+    assert_eq!(
+        found(&doc, "product-prompt-inventory-drift")
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect::<Vec<_>>(),
+        vec!["product/plan.md"],
+        "plan-level inventory drift on edited product/plan.md should still report: {doc}"
+    );
+
+    // 2. Also touch barista prompt with a cross-part violation; only the touched prompt reports.
+    write(
+        root,
+        "prompts/barista/board.prompt.md",
+        &deps(
+            "Board",
+            &[
+                "../../contracts/server-barista.md",
+                "../phone/app.prompt.md",
+            ],
+        ),
+    );
+    let (_, doc_touched, _) = lint(root, Some(Some("main")));
+    let touched_paths: Vec<String> = found(&doc_touched, "product-boundary-violation")
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(
+        touched_paths,
+        vec!["prompts/barista/board.prompt.md".to_string()],
+        "only touched prompt should report product-boundary-violation under --diff: {doc_touched}"
+    );
+
+    // 3. Full-repo lint still reports both prompts.
+    let (_, doc_full, _) = lint(root, None);
+    let full_paths: Vec<String> = found(&doc_full, "product-boundary-violation")
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(
+        full_paths,
+        vec![
+            "prompts/barista/board.prompt.md".to_string(),
+            "prompts/phone/app.prompt.md".to_string(),
+        ],
+        "full-repo lint should report both violations: {doc_full}"
+    );
+}

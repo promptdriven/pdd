@@ -7,6 +7,7 @@ use pdd_infra::git::git_exec;
 use pdd_infra::glob_regex::{compile_glob_matcher, GlobMatcher};
 use pdd_infra::path::is_canonical_repo_path;
 use pdd_infra::redact::format_teaching_detail;
+use pdd_infra::subprocess::find_executable_on_path;
 use pdd_infra::test_paths::{
     is_configured_test_path, is_non_production_pyproject_edit, read_pytest_testpaths,
 };
@@ -1250,6 +1251,20 @@ fn default_probe_capability(cap: &str, env_map: &HashMap<String, String>) -> boo
             return obj.contains_key(acct) || obj.contains_key(cap);
         }
         return false;
+    }
+    if !cap.is_empty()
+        && cap != "."
+        && cap != ".."
+        && !cap.contains(':')
+        && !cap.contains('/')
+        && !cap.contains('\\')
+        && !cap.chars().any(char::is_whitespace)
+    {
+        let env_bt: BTreeMap<String, String> = env_map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        return find_executable_on_path(cap, &env_bt).is_some();
     }
     false
 }

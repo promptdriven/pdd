@@ -3,6 +3,7 @@
 use pdd_infra::fs_safe::read_bounded_utf8;
 use pdd_infra::glob_regex::sha256_hex;
 use pdd_infra::redact::remember_secret;
+use pdd_infra::subprocess::lookup_env_ci;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -48,7 +49,7 @@ fn has_control_chars(text: &str) -> bool {
 }
 
 fn expand_tilde_strict(value: &str, home: &str) -> Result<String, String> {
-    if value == "~" || value.starts_with("~/") {
+    if value == "~" || value.starts_with("~/") || value.starts_with("~\\") {
         if home.is_empty() {
             return Err(
                 "Invalid agents configuration: HOME is required for tilde paths.".to_string(),
@@ -70,9 +71,22 @@ pub fn load_agent_definitions(
 ) -> Result<Vec<AgentDefinition>, String> {
     static ENV_KEY_RE: OnceLock<Regex> = OnceLock::new();
     static SECRET_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    let Some(home) = env.get("HOME").filter(|h| !h.is_empty()) else {
+    let home = lookup_env_ci(env, "HOME")
+        .or_else(|| lookup_env_ci(env, "USERPROFILE"))
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if cfg!(windows) {
+                dirs::home_dir().map(|p| p.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        });
+    let Some(home) = home else {
         return Ok(default_agents());
     };
+    let home = home.as_str();
     let path = Path::new(home)
         .join(".config")
         .join("pdd")
