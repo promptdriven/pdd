@@ -409,7 +409,9 @@ impl ExactValue {
                     Value::String(s)
                 }
             }
-            ExactValue::Float(f) => Number::from_f64(*f).map(Value::Number).unwrap_or(Value::Null),
+            ExactValue::Float(f) => Number::from_f64(*f)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
             ExactValue::String(s) => Value::String(s.clone()),
             ExactValue::Array(arr) => Value::Array(arr.iter().map(Self::to_serde).collect()),
             ExactValue::Object(entries) => {
@@ -1307,7 +1309,12 @@ pub(crate) fn parse_scenario_exact_json(text: &str) -> Result<ExactJson, String>
         .map(ExactJson::from_exact_value)
 }
 
-fn write_scenario_exact_json(out: &mut String, val: &ExactJson, space: Option<usize>, depth: usize) {
+fn write_scenario_exact_json(
+    out: &mut String,
+    val: &ExactJson,
+    space: Option<usize>,
+    depth: usize,
+) {
     match val {
         ExactJson::Null => out.push_str("null"),
         ExactJson::Bool(true) => out.push_str("true"),
