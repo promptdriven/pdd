@@ -91,26 +91,21 @@ fn is_example_dir(p: &str) -> bool {
         .is_match(p)
 }
 
-fn binary_or_non_code_ext() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\.(?:mdx?|rst|txt|json|jsonl|ndjson|ya?ml|toml|ini|cfg|conf|lock|lockb|csv|tsv|svg|png|jpe?g|gif|webp|avif|ico|bmp|pdf|zip|gz|tar|tgz|7z|rar|woff2?|ttf|otf|eot|mp3|mp4|mov|wav|ogg|webm|exe|dll|so|dylib|a|o|obj|class|jar|pyc|pyo|wasm|bin|dat|sqlite|db)$")
-            .expect("valid regex")
-    })
-}
-
 fn is_eligible_bound_code_file(p: &str) -> bool {
-    static NON_CODE: OnceLock<Regex> = OnceLock::new();
-    let non_code = NON_CODE
-        .get_or_init(|| Regex::new(r"(?i)^(?:user_stories|docs?|\.github)/").expect("valid regex"));
+    static EXCLUDED_DIR: OnceLock<Regex> = OnceLock::new();
+    let excluded_dir = EXCLUDED_DIR.get_or_init(|| {
+        Regex::new(r"(?i)^(?:\.git|user_stories|docs?|\.github|prompts|node_modules|target)/")
+            .expect("valid regex")
+    });
     is_canonical_repo_path(p)
         && !is_secret_path(p)
-        && !binary_or_non_code_ext().is_match(p)
         && !p.ends_with(".prompt.md")
+        && !p.ends_with(".prompt.svg")
+        && !p.ends_with(".ui.svg")
         && !is_test_owned_path(p)
         && !is_fixture_dir(p)
         && !is_example_dir(p)
-        && !non_code.is_match(p)
+        && !excluded_dir.is_match(p)
 }
 
 fn is_valid_prompt_file(p: &str) -> bool {
@@ -180,8 +175,8 @@ fn collect_last_commit_order(
     cmd.args([
         "log",
         "--topo-order",
-        "--full-history",
-        "-c",
+        "--first-parent",
+        "-m",
         "--no-renames",
         &format!("--format={COMMIT_MARKER}%H"),
         "--name-only",

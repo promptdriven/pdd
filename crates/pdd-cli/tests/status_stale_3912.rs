@@ -671,6 +671,157 @@ fn uncommitted_bindings_or_header_edits_never_spoil_committed_lint_staleness() {
 }
 
 #[test]
+fn ours_merge_ignores_discarded_side_branch_edits() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+
+    write_file(
+        root,
+        "prompts/calc.prompt.md",
+        "# Calculator\n\nAdds two integers.\n\n## Dependencies\n\nNone.\n",
+    );
+    write_file(
+        root,
+        "src/calc.js",
+        "// Prompt: prompts/calc.prompt.md\nexport function add(a, b) { return a + b; }\n",
+    );
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "base bound commit"]);
+    let sha_base = git(root, &["rev-parse", "--short=7", "HEAD"]);
+
+    // Side branch modifies src/calc.js (later discarded by `-s ours`).
+    git(root, &["checkout", "-q", "-b", "side"]);
+    write_file(
+        root,
+        "src/calc.js",
+        "// Prompt: prompts/calc.prompt.md\nexport function add(a, b) { return a + b + 1; }\n",
+    );
+    git(root, &["add", "src/calc.js"]);
+    git(
+        root,
+        &["commit", "-q", "-m", "side edits calc.js (to be discarded)"],
+    );
+
+    // Mainline updates prompts/calc.prompt.md only, then merges `side` with `-s ours`
+    // keeping mainline's older src/calc.js verbatim.
+    git(root, &["checkout", "-q", "main"]);
+    write_file(
+        root,
+        "prompts/calc.prompt.md",
+        "# Calculator\n\nAdds and multiplies two integers.\n\n## Dependencies\n\nNone.\n",
+    );
+    git(root, &["add", "prompts/calc.prompt.md"]);
+    git(root, &["commit", "-q", "-m", "main edits prompt only"]);
+    let sha_main_prompt = git(root, &["rev-parse", "--short=7", "HEAD"]);
+
+    git(
+        root,
+        &[
+            "merge",
+            "-q",
+            "-s",
+            "ours",
+            "side",
+            "-m",
+            "merge side -s ours",
+        ],
+    );
+
+    // Because `-s ours` discarded side's calc.js edit, prompts/calc.prompt.md (sha_main_prompt)
+    // is STILL newer than src/calc.js (sha_base) -> prompt-newer-than-code!
+    let (rc_status, out_status, _) = run_pdd_bin(root, &["status", "--stale", "--json"]);
+    assert_eq!(rc_status, 0);
+    let doc: Value = serde_json::from_str(&out_status).expect("valid status json");
+    let stale = doc["stale"].as_array().expect("stale array");
+    assert_eq!(stale.len(), 1, "doc={doc}");
+    assert_eq!(stale[0]["direction"], "prompt-newer-than-code");
+    assert_eq!(stale[0]["prompt_commit"], sha_main_prompt);
+    assert_eq!(stale[0]["code_commit"], sha_base);
+
+    let (rc_lint, out_lint, _) = run_pdd_bin(root, &["lint", "--json"]);
+    assert_eq!(rc_lint, 0);
+    let lint_doc: Value = serde_json::from_str(&out_lint).expect("valid lint json");
+    let stale_findings: Vec<&Value> = lint_doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "prompt-code-stale")
+        .collect();
+    assert_eq!(stale_findings.len(), 1, "lint_doc={lint_doc}");
+    assert!(stale_findings[0]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("prompt-newer-than-code"));
+}
+
+#[test]
+fn yaml_and_toml_files_with_prompt_headers_are_checked_for_staleness() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+
+    write_file(
+        root,
+        "prompts/cfg.prompt.md",
+        "# Service Config\n\nDefines default timeout and port settings.\n\n## Dependencies\n\nNone.\n",
+    );
+    write_file(
+        root,
+        "config/service.yaml",
+        "# Prompt: prompts/cfg.prompt.md\nport: 8080\ntimeout_ms: 5000\n",
+    );
+    write_file(
+        root,
+        "config/service.toml",
+        "# Prompt: prompts/cfg.prompt.md\nport = 8080\ntimeout_ms = 5000\n",
+    );
+    git(root, &["add", "."]);
+    git(
+        root,
+        &["commit", "-q", "-m", "initial yaml and toml config"],
+    );
+
+    // Update service.yaml only without updating prompts/cfg.prompt.md -> code-newer-than-prompt!
+    write_file(
+        root,
+        "config/service.yaml",
+        "# Prompt: prompts/cfg.prompt.md\nport: 9090\ntimeout_ms: 5000\n",
+    );
+    git(root, &["add", "config/service.yaml"]);
+    git(root, &["commit", "-q", "-m", "change yaml port only"]);
+
+    let (rc_status, out_status, _) = run_pdd_bin(root, &["status", "--stale", "--json"]);
+    assert_eq!(rc_status, 0);
+    let doc: Value = serde_json::from_str(&out_status).expect("valid status json");
+    assert_eq!(
+        doc["stale_checked_pairs"], 2,
+        "both yaml and toml must be discovered: {doc}"
+    );
+    let stale = doc["stale"].as_array().expect("stale array");
+    assert_eq!(stale.len(), 1, "doc={doc}");
+    assert_eq!(stale[0]["prompt"], "prompts/cfg.prompt.md");
+    assert_eq!(stale[0]["code"], "config/service.yaml");
+    assert_eq!(stale[0]["direction"], "code-newer-than-prompt");
+
+    let (rc_lint, out_lint, _) = run_pdd_bin(root, &["lint", "--json"]);
+    assert_eq!(rc_lint, 0);
+    let lint_doc: Value = serde_json::from_str(&out_lint).expect("valid lint json");
+    let stale_findings: Vec<&Value> = lint_doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "prompt-code-stale")
+        .collect();
+    assert_eq!(stale_findings.len(), 1, "lint_doc={lint_doc}");
+    assert_eq!(stale_findings[0]["path"], "config/service.yaml");
+    assert!(stale_findings[0]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("code-newer-than-prompt"));
+}
+
+#[test]
 fn stale_flag_rejects_conflicting_status_modes() {
     let (dir, _) = setup_bound_repo();
     let root = dir.path();

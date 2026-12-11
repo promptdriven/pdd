@@ -1018,7 +1018,11 @@ pub fn lint_repo_project_with_options(
             let mut in_scope_prompts: HashSet<&str> = HashSet::new();
             for (prompt, code_path) in &committed_pairs {
                 let in_scope = match report_code_set {
-                    Some(ref set) => set.contains(code_path) || target_prompt_set.contains(prompt),
+                    Some(ref set) => {
+                        set.contains(code_path)
+                            || scope_direct_files.contains(code_path)
+                            || target_prompt_set.contains(prompt)
+                    }
                     None => true,
                 };
                 if in_scope {
@@ -1035,7 +1039,10 @@ pub fn lint_repo_project_with_options(
                     evaluate_git_staleness_with_options(&real_root, &stale_candidates, false);
                 for pair in stale_report.stale {
                     if let Some(ref set) = report_code_set {
-                        if !set.contains(&pair.code) && !target_prompt_set.contains(&pair.prompt) {
+                        if !set.contains(&pair.code)
+                            && !scope_direct_files.contains(&pair.code)
+                            && !target_prompt_set.contains(&pair.prompt)
+                        {
                             continue;
                         }
                     }
