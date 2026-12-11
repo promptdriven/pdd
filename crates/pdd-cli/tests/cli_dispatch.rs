@@ -905,7 +905,7 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
     write_demo_repo(tmp.path());
     commit_all(tmp.path());
 
-    let missing_uuid = "11111111-2222-3333-4444-555555555555";
+    let missing_req_id = "11111111-2222-3333-4444-555555555555";
     let passed_uuid = "22222222-3333-4444-5555-666666666666";
     let recorded: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded_srv = Arc::clone(&recorded);
@@ -931,7 +931,8 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
                 .unwrap()
                 .push((method.clone(), path.clone()));
 
-            let (status, body) = if method == "GET" && path == format!("/v1/runs/{missing_uuid}") {
+            let (status, body) = if method == "GET" && path == format!("/v1/runs/{missing_req_id}")
+            {
                 (
                     "404 Not Found",
                     r#"{"error":{"code":"not-found","message":"Run not found"}}"#.to_string(),
@@ -973,26 +974,29 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
     };
 
     // 1. Invalid UUID and conflicting flags/operands MUST fail with exit 2 and ZERO network calls.
-    for bad in [
+    for (idx, bad) in [
         &["test", "--request", "not-a-uuid"][..],
-        &["test", "--request", missing_uuid, "calc"][..],
-        &["test", "--request", missing_uuid, "--fresh"][..],
-        &["test", "--request", missing_uuid, "--timeout", "5"][..],
-        &["test", "--request", missing_uuid, "--read"][..],
+        &["test", "--request", missing_req_id, "calc"][..],
+        &["test", "--request", missing_req_id, "--fresh"][..],
+        &["test", "--request", missing_req_id, "--timeout", "5"][..],
+        &["test", "--request", missing_req_id, "--read"][..],
         &[
             "test",
             "--request",
-            missing_uuid,
+            missing_req_id,
             "--live-local",
             "--command-manifest",
             "m.json",
         ][..],
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let out = run_in(tmp.path(), bad);
         assert_eq!(
             out.status.code(),
             Some(2),
-            "expected exit 2 for {bad:?}, got {:?}, stderr={}",
+            "expected exit 2 for invalid --request case #{idx}, got {:?}, stderr={}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
         );
@@ -1003,7 +1007,7 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
     );
 
     // 2. Missing UUID lookup inside repo -> exit 3, batch=null, 0 AI calls, ZERO batches created, ONLY GET.
-    let miss = run_in(tmp.path(), &["test", "--request", missing_uuid, "--json"]);
+    let miss = run_in(tmp.path(), &["test", "--request", missing_req_id, "--json"]);
     assert_eq!(
         miss.status.code(),
         Some(3),
@@ -1022,7 +1026,7 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
         "summary_line={}",
         miss_json["summary_line"]
     );
-    assert_eq!(miss_json["rows"][0]["request_id"], missing_uuid);
+    assert_eq!(miss_json["rows"][0]["request_id"], missing_req_id);
     assert!(
         !state.path().join("batches").exists(),
         "read-only --request must never create batch directories"
