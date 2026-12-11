@@ -385,8 +385,7 @@ fn safe_accounts_reset_guards_automated_runs_confirmation_dry_run_and_state_sync
             blocked
                 .message()
                 .contains("blocked by local Autopilot policy"),
-            "env {var}: {}",
-            blocked.message()
+            "env {var} should report blocked local Autopilot policy"
         );
     }
     let mut auto_env = env.clone();

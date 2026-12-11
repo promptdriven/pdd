@@ -202,17 +202,20 @@ fn status_overview_and_secret_redaction_cover_all_secret_classes() {
         "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----"
     );
     let redacted = redact_secrets(sample, &[]);
-    for secret in [
+    for (idx, pattern) in [
         "ghp_1234567890",
         "gho_abcdef1234",
         "sk-proj-abcdef",
         "super_secret_bearer_token_value",
         "AIzaSyDummyGoogleApiKey",
         "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
-    ] {
+    ]
+    .iter()
+    .enumerate()
+    {
         assert!(
-            !redacted.contains(secret),
-            "secret leaked: {secret} in {redacted}"
+            !redacted.contains(pattern),
+            "redaction fixture #{idx} was not masked"
         );
     }
 }
