@@ -15,7 +15,7 @@ As a developer who tests the same prompt many times a day, I want `pdd test --ji
 
 ## What must not change
 
-- A `pdd test` run without `--jit`, against an older server, or with `--interpreter-only` uses the ordinary Prompt Interpreter path.
+- A `pdd test` run without `--jit`, against an older server, or with `--no-jit` uses the ordinary Prompt Interpreter path.
 - The Prompt Interpreter verdict stays the same with and without Client JIT.
 
 ## Rules to check

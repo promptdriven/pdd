@@ -82,7 +82,7 @@ Autopilot reads this file only from `origin/main`. Invoke `/autopilot` (`$autopi
 - Find the owning prompt in this order:
   1. `pdd owner <path>`.
   2. A `// Prompt:` header at the top of the file.
-  3. `rg -l "<file name>|<module name>|<command name>" prompts/`. Many files under `crates/` have no header, yet a prompt in `prompts/cli/`, `prompts/autopilot/`, or another `prompts/` folder describes their command or subsystem.
+  3. `rg -l "<file name>|<module name>|<command name>" prompts/`. Every owning prompt lives under `prompts/cli/` (or another `prompts/` folder) and describes its command or subsystem.
 
   `no owner` from `pdd owner` alone never makes a file unowned.
 - Focused checks on the laptop: `cargo test --locked -p <crate>` and `npm run test:tooling`.

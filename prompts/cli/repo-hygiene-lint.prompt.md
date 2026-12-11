@@ -1,12 +1,12 @@
 # Repo hygiene and offline PDD lint
 
-Runs offline structural lint, prompt health checks, contract anchor and product boundary verification, diff spotlight checks, and local preflight in under a second with zero AI or network calls.
+Runs offline structural lint, contract anchor and product boundary verification, diff spotlight checks, and local preflight in under a second with zero AI or network calls.
 
-Broken dependency links, missing contract anchors, oversized prompts, or boundary crossings waste time if they surface only during hosted runs or code review. Fast offline checks catch every structural defect locally with exact file, line, rule code, and fix advice.
+Broken dependency links, missing contract anchors, or boundary crossings waste time if they surface only during hosted runs or code review. Fast offline checks catch every structural defect locally with exact file, line, rule code, and fix advice.
 
 **In short**
 - Starts when a person, AI lint, or `pdd prove` runs offline lint on the repository, explicit targets, or a Git diff.
-- Limits: flags prompts over `32,768` bytes or `500` lines, dense paragraphs over `1,500` chars, JSON fence lines over `500` chars, `3+` sibling prompts duplicating `3` nonblank lines, and scans the first `4 KiB` of code files for prompt headers.
+- Limits: scans the first `4 KiB` of code files for `Prompt:` headers, validates `contracts/` links and `#section` anchors, checks `.ui.svg` drawings and scenario compilation, and runs with `0` AI or network calls.
 - When it says no: lint errors write to `stderr` with `Lint FAILED: ...` on `stdout` and exit `1`; invalid flags, bad `--diff REF`, unmatched targets, or discovery failures exit `2`.
 
 ![Inputs, outputs and dependencies of cli/repo-hygiene-lint](repo-hygiene-lint.prompt.svg)
@@ -45,15 +45,14 @@ Broken dependency links, missing contract anchors, oversized prompts, or boundar
 
 ## Linting a diff with Clara
 
-Clara edits a record heading in `contracts/cli.md` and runs `pdd lint --diff main`. The linter builds one reporting scope containing `contracts/cli.md` plus every prompt linking that `#anchor`, while keeping the full repository index so unchanged peer links stay valid. It checks links, contract anchors, Stories, scenarios, boundaries, prompt health, and local preflight in under a second with zero AI or network calls. Finding zero errors, it prints `Lint OK: ...` to `stdout` and exits `0`.
+Clara edits a record heading in `contracts/cli.md` and runs `pdd lint --diff main`. The linter builds one reporting scope containing `contracts/cli.md` plus every prompt linking that `#anchor`, while keeping the full repository index so unchanged peer links stay valid. It checks links, contract anchors, Stories, scenarios, boundaries, and local preflight in under a second with zero AI or network calls. Finding zero errors, it prints `Lint OK: ...` to `stdout` and exits `0`.
 
-## Deterministic rules and prompt-health advisories
+## Deterministic rules
 
-**Every error and fixable warning prints `path:line [code]`, the broken invariant, `Fix:`, and `Rerun:`, and project `pdd.json` settings (`lint.rules`, `lint.disable`, `lint.deny`, `lint.ignore_paths`, `lint.prompt_health`) adjust rule severities without ever inventing unverified findings.**
+**Every error and fixable warning prints `path:line [code]`, the broken invariant, `Fix:`, and `Rerun:`, and project `pdd.json` settings (`lint.rules`, `lint.disable`, `lint.deny`, `lint.ignore_paths`) adjust rule severities without ever inventing unverified findings.**
 
 - Deterministic error rules: `broken-dependency-link` and `broken-relative-link` (exact letter case on disk, skipping GitHub `../../pull/` and `../../issues/`), `contract-anchor-missing` (using the shared Markdown section reader), `broken-prompt-header` (polyglot first-`4 KiB` `Prompt:` and `Generated from` scan), `truncated-markdown-fence`, `conflict-marker` and `diff-conflict-marker` (ignoring code fences), `story-missing-criteria`, `compact-scenario-compile`, `pdd-no-story`, `interface-stale`, `invalid-json`, `file-not-utf8` (explicitly flagging non-UTF-8 or NUL bytes), `lint-config-invalid`, `svg-invalid-xml`, `svg-unsafe-content`, and `diff-focus-only` (JS/TS `.only`, `fit`, `fdescribe`; Python `@pytest.mark.only`; Ruby RSpec `focus: true`).
-- Deterministic warning rules: `truncated-markdown-table`, `story-no-criteria`, `story-unbound-criteria`, `duplicate-owner`, `misplaced-test-prompt` (reported at the exact declaration line), `prompt-dependency-cycle` (one warning per strongly connected component across `## Dependencies`), `inverted-native-only-dependency` (checkable prompt depending on `kind: native-only`), `scenario-oversized`, `svg-invalid-viewbox`, `diff-legacy-prompt` (changed `*.prompt` files), `prompt-missing-title`, `cli-version-drift`, `invalid-cli-version-constraint`, and product boundary rules from `arch-graph.derive_arch_graph` (`product-prompt-inventory-drift`, `product-boundary-unwired`, `product-boundary-violation`, `boundary-contract-one-sided`, `world-key-undeclared`).
-- Offline prompt-health advisories (`lint.prompt_health`): `prompt-oversized` (`> 32,768` bytes or `> 500` lines), `prompt-dense-prose` (a paragraph or bullet `> 1,500` chars, or a prompt `> 16,384` bytes averaging `> 220` bytes per nonblank prose line), `prompt-minified-json` (JSON fence line `> 500` chars), and `prompt-duplicated-block` (`3+` distinct sibling prompts sharing `3` consecutive nonblank prose or field lines, or identical closed JSON schema fields).
+- Deterministic warning rules: `truncated-markdown-table`, `story-no-criteria`, `story-unbound-criteria`, `duplicate-owner`, `misplaced-test-prompt` (reported at the exact declaration line), `prompt-dependency-cycle` (one warning per strongly connected component across `## Dependencies`), `inverted-native-only-dependency` (checkable prompt depending on `kind: native-only`), `scenario-oversized`, `svg-invalid-viewbox`, `diff-legacy-prompt` (changed `*.prompt` files), `prompt-missing-title`, `cli-version-drift`, `invalid-cli-version-constraint`, and product boundary rules from `arch-graph.derive_arch_graph` (`product-prompt-inventory-drift`, `product-boundary-violation`, `boundary-contract-one-sided`, `world-key-undeclared`).
 
 For example: if a prompt links `../../contracts/cli.md#missing` on line `22`, lint emits `prompts/cli/demo.prompt.md:22 [contract-anchor-missing]` with `Fix:` and `Rerun: pdd lint`.
 
@@ -61,7 +60,7 @@ For example: if a prompt links `../../contracts/cli.md#missing` on line `22`, li
 
 ### `load_project_lint_config`
 
-**Loads `pdd.json` lint overrides and prompt-health thresholds from disk, or strictly from `base_ref` when `enforce_base_trust` is `true`.**
+**Loads `pdd.json` lint overrides from disk, or strictly from `base_ref` when `enforce_base_trust` is `true`.**
 
 For example: when `pdd prove` runs with `enforce_base_trust: true`, disabling a rule in the working tree's `pdd.json` cannot weaken the merge-base rule set.
 

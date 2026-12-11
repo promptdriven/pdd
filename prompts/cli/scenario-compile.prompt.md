@@ -6,7 +6,7 @@ Hand-written scenarios use shorthands, macros, and large integers that must mean
 
 **In short**
 - Starts when `pdd lint`, `pdd test`, `pdd vector export`, or `pdd test --bind-criteria` reads a scenario file or Story.
-- Limits: exact arbitrary-precision integers, `integer_relation` trees of 2 to 8 args, depth at most `6`, and at most `32` nodes; zero network or disk writes.
+- Limits: exact arbitrary-precision integers, `integer_relation` trees of 2 to 8 args, depth at most `8`, and at most `64` nodes; zero network or disk writes.
 - When it says no: it returns a coded refusal (`invalid-document`, `seed-cycle`, `invalid-step-ref`, `story-criterion-mismatch`, and peers) and leaves the input untouched.
 
 ![Inputs, outputs and dependencies of cli/scenario-compile](scenario-compile.prompt.svg)
@@ -74,7 +74,7 @@ When `criteria` is omitted and `storySource` has criteria, the compiler emits co
 
 Seeds resolve lazily. Value macros `{"$use" | "$from" | "$seed", "patch"?, "set"?}` apply RFC 7396 Merge Patch and then RFC 6901 Pointer `set`, while leaving external file references like `{"$seed": "path.json"}` untouched. Whenever any `patch` sets a property to `null`, the compiler emits the non-breaking warning `patch-null-deletes-key` reminding authors to use `"set": { "/ptr": null }` for nullable fields. `{"$json": inner}` expands to exact JSON text. `{"$step": spec}` expands to `{"$step_result": { step_id, path }}` inside `step.input` only.
 
-Steps normalize `id`, `op`, and `error`, auto-infer `expected_error` from a single `/code = "..."` error check, and normalize operator aliases (`=`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `len>=`, `len<=`, `contains_all`, `includes_all`). Offline `integer_relation` ASTs require `left`, `compare` in `eq`, `le`, or `ge`, `right`, valid leaf pointers, signed 64-bit base-10 string integers, `sum` or `product` with `2` to `8` arguments, depth at most `6`, and at most `32` nodes.
+Steps normalize `id`, `op`, and `error`, auto-infer `expected_error` from a single `/code = "..."` error check, and normalize operator aliases (`=`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `len>=`, `len<=`, `contains_all`, `includes_all`). Offline `integer_relation` ASTs require `left`, `compare` in `eq`, `le`, or `ge`, `right`, valid leaf pointers, signed 64-bit base-10 string integers, `sum` or `product` with `2` to `8` arguments, depth at most `8`, and at most `64` nodes.
 
 It says no when:
 
@@ -86,7 +86,7 @@ It says no when:
 - a check, override, exemption, or scope points to a criterion that does not exist → `unknown-criterion`
 - a `: label` suffix disagrees with the Story's criterion text → `story-criterion-mismatch`
 
-For example: an `integer_relation` node with `9` arguments inside `sum`, or a `checks` entry containing `{"$step": "s1:/id"}`, fails offline with `invalid-check` or `invalid-step-ref` before any test runs.
+For example: an `integer_relation` node with `9` arguments inside `sum`, or a `checks` entry containing `{"$step": "s1#/id"}`, fails offline with `invalid-check` or `invalid-step-ref` before any test runs.
 
 ## Explicit criterion binding
 

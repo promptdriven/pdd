@@ -32,8 +32,8 @@ Teams compare automation throughput across timezones and daylight-saving shifts.
 | `is_autopilot_pr` | `pr`, `ledger_pr_numbers`, `autopilot_label` | `{ match, signals }` | — | — |
 | `classify_ledger_run` | `entry` | `string \| null` | — | — |
 | `calculate_metrics_report` | `repos`, `window_spec`, `now_ms`, `scope` | `MetricsReport` | — | `is_autopilot_pr`, `classify_ledger_run` |
-| `format_metrics_text` | `report`, `details` | `string` | — | `format_day_boundary_label`, `short_timezone_label` |
-| `format_metrics_markdown` | `report`, `details` | `string` | — | `format_day_boundary_label`, `short_timezone_label` |
+| `format_metrics_text` | `report`, `details` | `string` | `conflicting_format` | `format_day_boundary_label`, `short_timezone_label` |
+| `format_metrics_markdown` | `report`, `details` | `string` | `conflicting_format` | `format_day_boundary_label`, `short_timezone_label` |
 
 </details>
 

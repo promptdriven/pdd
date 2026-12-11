@@ -46,6 +46,23 @@
         ],
         "needs": ["node", "npm"],
         "run": "npm run test:tooling"
+      },
+      {
+        "id": "prompt-cards-and-lint",
+        "name": "Prompt SVG cards and offline PDD lint",
+        "when": [
+          "prompts/**",
+          "examples/**",
+          "contracts/**",
+          "product/**",
+          "user_stories/**",
+          "test/runtime/**",
+          "crates/pdd-draw/**",
+          "crates/pdd-lint/**",
+          "pdd.json"
+        ],
+        "needs": ["cargo"],
+        "run": "cargo build --locked -p pdd-cli && ${CARGO_TARGET_DIR:-target}/debug/pdd draw --check && ${CARGO_TARGET_DIR:-target}/debug/pdd draw --check examples/ && ${CARGO_TARGET_DIR:-target}/debug/pdd lint"
       }
     ]
   }

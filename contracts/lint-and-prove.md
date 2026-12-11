@@ -128,7 +128,7 @@ Emitted by offline `pdd lint` and advisory `pdd lint --ai` for one violation wit
 |---|---|---|---|
 | path | text | yes | Canonical repo-relative file path (prompt, Story, [ScenarioSpec](#scenariospec), contract, drawing, or code). |
 | line | integer | yes | 1-based line number. |
-| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `world-key-undeclared`, `broken-prompt-header`, `prompt-oversized`). |
+| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `world-key-undeclared`, `broken-prompt-header`, `prompt-dependency-cycle`). |
 | category | text | yes | `prompt dependency`, `product boundary`, `prompt ownership`, `world key`, `Story hygiene`, `svg layout`, `markdown integrity`, or `ai-lint`. |
 | severity | text | yes | `error`, `warn`, or `info`; offline errors exit `1`, AI findings stay advisory (exit `0`). |
 | message | text | yes | Violation detail, invariant, and fix; AI findings require verified file:line quotes. |

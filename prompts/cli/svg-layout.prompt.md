@@ -61,9 +61,9 @@ Three coded rules check every drawing:
 | Rule code | Default severity | What triggers it |
 |---|---|---|
 | `svg-invalid-xml` | `error` | Bad XML entities, malformed or nested XML comments, unsafe processing instructions, mismatched or malformed tags, duplicate attributes, non-whitespace text outside root, non-`<svg>` root, or multiple root elements |
-| `svg-unsafe-content` | `error` | Any `<!DOCTYPE>` with an internal DTD subset (`[...]`) or `<!ENTITY>`, active tags (`<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`), `on*` event attributes, `@import`, or external resource URLs in `href`, `xlink:href`, `src`, or `url(...)` inside attributes or `<style>` |
+| `svg-unsafe-content` | `error` | Any `<!DOCTYPE>` or `<!ENTITY>` declaration, unsafe processing instructions, active tags (`<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`), `on*` event attributes, `@import`, or external resource URLs in `href`, `xlink:href`, `src`, or `url(...)` inside attributes or `<style>` |
 | `svg-invalid-viewbox` | `warn` | A root `<svg>` `viewBox` whose 4 numbers (`minX minY width height`) are non-finite, have `width` or `height` `< 1e-3`, have aspect ratio `> 50`, or fall outside `[-1_000_000, 1_000_000]` |
 
-Safe content passes cleanly: entity-free `<!DOCTYPE svg ...>` declarations (such as vector-editor exports), local `#id` fragments, standard CSS selectors inside `<style>`, safe base64 raster data URIs (`data:image/png;base64,`, `jpeg`, `webp`, `gif`, excluding `image/svg+xml`), CDATA as literal text, and valid XML comments.
+Safe content passes cleanly: an optional leading `<?xml ...?>` declaration, local `#id` fragments, standard CSS selectors inside `<style>`, safe base64 raster data URIs (`data:image/png;base64,`, `jpeg`, `webp`, `gif`, excluding `image/svg+xml`), CDATA as literal text, and valid XML comments. All `<!DOCTYPE>` declarations are rejected as `svg-unsafe-content`.
 
 For example: `<svg viewBox="0 0 1000 10">` has aspect ratio `100`, which exceeds `50` and emits `svg-invalid-viewbox`, while `<rect onclick="alert(1)"/>` emits `svg-unsafe-content`.
