@@ -36,71 +36,58 @@ As a person who keeps a to-do list in the terminal, I want to mark a task as don
 
 ## 3. Compact scenario JSON (`tests/<slug>.json`)
 
-Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native tests live in `tests/`). Omit `schema_version`, `story_path`, and `criteria` — PDD infers `user_stories/<slug>.md` and binds numbered criteria automatically.
+Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native tests live in `tests/`). Omit `schema_version`, `story_path`, and `criteria` — PDD binds `user_stories/<slug>.md` automatically.
 
 - **Let fast offline `pdd lint` catch schema issues:** Run `pdd lint` right after editing to verify pointers, operators, simulation mocks, and criterion coverage with zero network or AI calls.
-- **Setup steps & coverage:** Omit `"checks"` on intermediate setup/steering steps. Every Story criterion still needs `>= 1` exact check across the file (`result`, `error`, `world`, `calls`, `html_exists`, `html_text`, `html_attr`; exact operators `=`, `!=`, `<`, `<=`, `>`, `>=`, `not_contains`, `one_of`, `count`, `all_in`, `integer_relation`; supplemental `contains`/`exists` must pair with an exact check).
-- **Chaining & shared state:** Chain prior step results in `"input"` via `{"$step": "step-id#/state"}` (never in `"checks"` — write expected values literally). Reuse shared worlds with `"initial_world": {"$seed": "contracts/seed-world.json", "set": {...}}`.
-- **Size discipline:** Keep scenarios lean (`5–8` steps typical, cap `15`, `<= 16 KiB` world/seeds, omit `"model"`). Split large suites into `tests/<Story>.<focus>.json`.
+- **Setup steps & checks:** Omit `"checks"` on setup/steering steps; cover every Story criterion with `>= 1` exact check across the file (`result`, `error`, `world`, `calls`, `html_exists`, `html_text`, `html_attr`, `html_count`; use `/body#json:/field` to inspect JSON-encoded HTTP bodies; exact operators `=`, `!=`, `<`, `<=`, `>`, `>=`, `not_contains`, `one_of`, `count`, `all_in`, `integer_relation`; supplemental `contains`/`exists` must pair with an exact check).
+- **Chaining, seeds & size:** Chain prior outputs in `"input"` via `{"$step": "step-id#/field"}` (never in `"checks"` — write expected values literally). Reuse shared worlds via `"initial_world": {"$seed": "contracts/seed-world.json", "set": {...}}`. Stay lean (`5–8` steps typical, cap `15`, `<= 16 KiB` world/seeds, omit `"model"`).
 
-### Template 1: UI screen test
+### Template A: Backend / API logic & multi-port mock
 
-**Record clicks instead of hand-typing 600 lines:** drive the live screen with `pdd mcp` (`try_open` → `try_run` → `try_save_case`), then trim to the Story's checks. Open with `render` (`{"state": {}}`), send actions via `handle_event` (`button`, `key`, `submit`, `link`, `tick`), check `html_*` (with explicit tags like `span#score`) on initial render or major view changes, and check `/state/...` for in-screen updates.
+*HTTP server/socket transport wrappers are `kind: native-only`; test HTTP handlers, services, libraries, and data pipelines directly with this template (use `/body#json:/field` for JSON-encoded HTTP bodies).*
 
 ```json
 {
-  "entry_path": "prompts/counter.prompt.md",
+  "entry_path": "prompts/orders.prompt.md",
+  "initial_world": {"kv": {"stock": {"sku-1": 1}}, "events": []},
+  "simulation": {
+    "stock.get": "kv.get(key=/key)",
+    "stock.put": "kv.put(key=/key, value=/value)",
+    "audit.emit": {"action": "port.write", "world_pointer": "/events", "result_template": {"ok": true}}
+  },
   "steps": [
     {
-      "id": "open",
-      "op": "render",
-      "input": {"state": {}},
+      "id": "reserve-ok",
+      "op": "handle_request",
+      "input": {"method": "POST", "path": "/orders", "body": {"sku": "sku-1", "qty": 1}},
       "checks": {
-        "1": [["html_exists", "button#start"], ["html_text", "span#score", "=", "0"]]
+        "1": [["result", "/status", "=", 201], ["result", "/body#json:/status", "=", "reserved"], ["world", "/kv/stock/sku-1", "=", 0], ["calls", "audit.emit", "=", 1]]
       }
     },
     {
-      "id": "start",
-      "op": "handle_event",
-      "input": {"state": {"$step": "open#/state"}, "event": {"kind": "button", "target": "start", "value": "start"}}
-    },
-    {
-      "id": "move-up",
-      "op": "handle_event",
-      "input": {"state": {"$step": "start#/state"}, "event": {"kind": "key", "target": "board", "value": "ArrowUp"}},
+      "id": "reserve-empty",
+      "op": "handle_request",
+      "input": {"method": "POST", "path": "/orders", "body": {"sku": "sku-1", "qty": 1}},
       "checks": {
-        "2": [["result", "/state/running", "=", true], ["result", "/state/score", "=", 1]]
+        "2": [["result", "/status", "=", 409], ["result", "/body#json:/code", "=", "out_of_stock"], ["calls", "stock.put", "=", 0]]
       }
     }
   ]
 }
 ```
 
-### Template 2: CLI / logic test
-
-Use 1-line compact simulation mocks (`"kv.get(key=/key)"`, `"kv.put(key=/key, value=/value)"`, `"world.read(/path)"`, `"world.write(/path, value=/value)"`), omit `"checks"` on setup steps, and rely on fast offline `pdd lint` to catch any schema or pointer error.
+### Template B: CLI program
 
 ```json
 {
   "entry_path": "prompts/todo.prompt.md",
-  "initial_world": {
-    "kv": {
-      "tasks": [
-        {"id": 1, "title": "Buy milk", "done": false},
-        {"id": 4, "title": "Call mom", "done": false}
-      ]
-    }
-  },
+  "initial_world": {"kv": {"tasks": [{"id": 1, "title": "Buy milk", "done": false}, {"id": 4, "title": "Call mom", "done": false}]}},
   "simulation": {
     "world_store.get": "kv.get(key=/key)",
     "world_store.put": "kv.put(key=/key, value=/value)"
   },
   "steps": [
-    {
-      "id": "seed-extra",
-      "op": "main",
-      "input": {"argv": ["add", "Pay rent"]}
-    },
+    {"id": "seed-extra", "op": "main", "input": {"argv": ["add", "Pay rent"]}},
     {
       "id": "done-4",
       "op": "main",
@@ -122,10 +109,49 @@ Use 1-line compact simulation mocks (`"kv.get(key=/key)"`, `"kv.put(key=/key, va
 }
 ```
 
+### Template C: UI screen
+
+**Record clicks instead of hand-typing 600 lines:** drive the live screen with `pdd mcp` (`try_open` → `try_run` → `try_save_case`), then trim to the Story's checks. Open with `render` (`{"state": {}}`), send actions via `handle_event` (`button`, `key`, `submit`, `link`, `tick`), check `html_*` (including `html_count`) on initial render or major view switches, and check `/state/...` for in-screen updates.
+
+```json
+{
+  "entry_path": "prompts/counter.prompt.md",
+  "steps": [
+    {
+      "id": "open",
+      "op": "render",
+      "input": {"state": {}},
+      "checks": {
+        "1": [["html_exists", "button#start"], ["html_text", "span#score", "=", "0"], ["html_count", "button", "=", 2]]
+      }
+    },
+    {"id": "start", "op": "handle_event", "input": {"state": {"$step": "open#/state"}, "event": {"kind": "button", "target": "start", "value": "start"}}},
+    {
+      "id": "move-up",
+      "op": "handle_event",
+      "input": {"state": {"$step": "start#/state"}, "event": {"kind": "key", "target": "board", "value": "ArrowUp"}},
+      "checks": {
+        "2": [["result", "/state/running", "=", true], ["result", "/state/score", "=", 1]]
+      }
+    }
+  ]
+}
+```
+
 ## 4. Simulation port bindings and `--live-local`
 
-- **1-line shorthands:** `"kv.get(key=/key)"` (or `"kv.get(/path, key=/key)"`), `"kv.put(key=/key, value=/value)"`, `"world.read(/path)"`, `"world.write(/path, value=/value)"`.
-- **Other built-in actions** *(omitted `null` pointers auto-fill; `pdd lint` validates every key and pointer offline)*: `collection.get|get-or-null|merge`, `sql.execute`, `blob.read|write|stat`, `compute` (`compute.hash_utf8`, `compute.hash_json` — keep keyed crypto/HMAC native), `fixture.lookup` (varying replies by `call_index`), `port.write`.
+Omitted `null` pointers auto-fill; run fast offline `pdd lint` to validate every binding key and pointer.
+
+| Family | Action / shorthand | Key fields |
+|---|---|---|
+| Key-value / world | `"kv.get(key=/key)"`, `"kv.put(key=/key, value=/value)"`, `"world.read(/p)"`, `"world.write(/p, value=/v)"` | 1-line shorthands (or `key-value.get\|put`, `world.read\|write` with `world_pointer`) |
+| Record collection | `collection.get` / `collection.get-or-null` / `collection.merge` | `world_pointer`, `key_argument_pointer`, `item_key_pointer` (+ `value_argument_pointer` on `merge`) |
+| SQL / tables | `sql.execute` | `world_pointer`, `statement`, `result_mode: "rows"` *(in-memory SQLite)* |
+| Blob / UTF-8 files | `blob.read` / `blob.write` / `blob.stat` | `world_pointer`, `path_argument_pointer` (+ `content_argument_pointer` on `write`) |
+| Varying service | `fixture.lookup` | `world_pointer` *(counter starting at `0`)*, `cases: [{args, call_index, result}]` |
+| Write / error fake | `port.write` | `world_pointer`, `result_template` *(records args, returns fixed reply)* |
+| Deterministic hash | `compute` (`compute.hash_utf8`, `compute.hash_json`) | Built-in `compute.*` ops are auto-bound *(keep keyed crypto/HMAC native)* |
+
 - **Peers & per-step faults:** Assert peer calls with `["calls", "internal:<peer>", "=", 1]`; inject single-step faults via step-level `"simulation_overrides"`.
-- **Owner-local commands (`--live-local`):** Run against allow-listed local commands with `pdd test <STORY> --live-local --command-manifest <path>` (manifest outside Git; add `--allow-live-writes` for confirmed writes; see `pdd test --help --all`).
+- **Owner-local commands (`--live-local`):** Run against allow-listed local commands via `pdd test <STORY> --live-local --command-manifest <path>` (manifest outside Git; add `--allow-live-writes` for confirmed writes; see `pdd test --help --all`).
 - **Dates, money & gate:** Use integer minor units ([prompting.md §4](prompting.md#4-behavioral-preservation-and-numerical-meaning)) and ISO-8601 strings with injected clocks. Follow the Prompt-Space gate (`pdd lint`, `pdd test --jit`, `pdd test --read --details`) in [SKILL.md](../SKILL.md) Step 3.
