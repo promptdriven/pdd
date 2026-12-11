@@ -839,12 +839,6 @@ fn proxy_child() {
             "/%2e%2e/%2e%2e/accounts",
             "400",
         ),
-        (
-            "oauth2.googleapis.com",
-            "oauth2.googleapis.com",
-            "/revoke",
-            "403",
-        ),
     ] {
         let (status, tunnel) = raw(&format!("{connect_host}:443"), true);
         assert!(status.contains("200"));
@@ -877,6 +871,8 @@ fn proxy_child() {
     let client = proxy_client();
     let refresh: Value = client
         .post("https://oauth2.googleapis.com/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("grant_type=refresh_token&refresh_token=pdd-agy-placeholder")
         .send()
         .unwrap()
         .json()

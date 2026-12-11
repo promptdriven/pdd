@@ -373,6 +373,38 @@ fn normalize_route(url: &str, id: &str) -> Option<Url> {
     Some(url)
 }
 
+fn parse_direct_upstream_override(
+    env: &BTreeMap<String, String>,
+) -> Result<Option<Url>, CloudAccountsError> {
+    let Some(raw) = env
+        .get("PDD_AGY_DIRECT_UPSTREAM_URL")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    let invalid = || {
+        CloudAccountsError::new(
+            "Invalid PDD_AGY_DIRECT_UPSTREAM_URL: expected a loopback http(s) origin.",
+            "invalid_direct_upstream",
+        )
+    };
+    let url = Url::parse(raw).map_err(|_| invalid())?;
+    let loopback = url
+        .host_str()
+        .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]"));
+    if !matches!(url.scheme(), "http" | "https")
+        || !loopback
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(Some(url))
+}
+
 #[derive(Serialize, Deserialize)]
 struct Membership {
     group: Uuid,
@@ -906,6 +938,7 @@ fn run_session(
 ) -> Result<i32, CloudAccountsError> {
     #[cfg(unix)]
     let _launcher = LauncherWatch::start(env).map_err(io_error)?;
+    let direct_upstream = parse_direct_upstream_override(env)?;
     let root = root(env);
     assert_safe_runtime_dir(&root, true, None, LOCK_LABEL)?;
     let personal = resolve_home_dir_opt(env)
@@ -967,8 +1000,14 @@ fn run_session(
         .preferred_account()
         .is_none()
         .then(|| lease_invalidator(root.clone(), member.group));
-    let proxy =
-        SessionProxy::start(&session, lease.route, lease.grant, invalidate).map_err(io_error)?;
+    let proxy = SessionProxy::start(
+        &session,
+        lease.route,
+        lease.grant,
+        invalidate,
+        direct_upstream,
+    )
+    .map_err(io_error)?;
     let mut child_env = profile.child_env(env);
     proxy.configure_child(&mut child_env);
     let command = env
