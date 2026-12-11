@@ -247,6 +247,7 @@ fn path_with(sb: &Sandbox, first: &Path) -> String {
     }
     for tool in [
         "git", "sh", "env", "cat", "rm", "mkdir", "cp", "mv", "pwd", "dirname", "basename",
+        "python3", "python",
     ] {
         let dst = sys_bin.join(tool);
         if dst.exists() {
@@ -791,9 +792,21 @@ exit 0
         ),
     );
 
+    // Isolate `node` in its own bin dir so local runs (where `node` may live in `/usr/bin`)
+    // match GitHub Actions (`actions/setup-node` in `/opt/hostedtoolcache`) with zero host PATH leakage.
+    let isolated_node = sb.root.join("node-bin");
+    fs::create_dir_all(&isolated_node).unwrap();
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(node_dir.join("node"), isolated_node.join("node"));
+    }
     let mut env = base_env(
         &sb,
-        &format!("{}:{}", sb.fake_bin.display(), path_with(&sb, &node_dir)),
+        &format!(
+            "{}:{}",
+            sb.fake_bin.display(),
+            path_with(&sb, &isolated_node)
+        ),
     );
     // Allow first-run auto-install and do NOT set PDD_JIT_BRIDGE_PATH or PDD_PACKAGE_ROOT.
     env.remove("PDD_RUNTIME_CLIENT_NO_INSTALL");
