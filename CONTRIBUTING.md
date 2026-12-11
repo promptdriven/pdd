@@ -6,7 +6,7 @@ Not sure where to start? Ask on [Discord](https://discord.gg/Yp4RTh8bG7) or open
 
 ## Prerequisites and setup
 
-PDD is an 11-crate Rust workspace (`crates/pdd-*`) paired with a thin Node.js npm launcher (`bin/`), the Client JIT and runtime runner host (`runtime-jit/`), and two bundled skills (`skills/pdd/` and `skills/autopilot/`).
+PDD is a 10-crate Rust workspace (`crates/pdd-*`) paired with a thin Node.js npm launcher (`bin/`), the Client JIT and runtime runner host (`runtime-jit/`), and two bundled skills (`skills/pdd/` and `skills/autopilot/`).
 
 You need:
 

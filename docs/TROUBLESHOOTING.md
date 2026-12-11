@@ -39,6 +39,7 @@ Still stuck? Find your message in the tables below.
 | `/pdd` or `/autopilot` does nothing in Codex | In Codex, invoke `$pdd` or `$autopilot`. |
 | Antigravity (`agy`) is missing skills or MCP registration | Confirm `agy` is on `PATH` (or `~/.gemini/config/mcp_config.json` exists) and run `pdd setup`. `pdd setup` installs skills into `~/.gemini/skills/` and `~/.gemini/config/skills/` and registers `mcpServers.pdd` in `~/.gemini/config/mcp_config.json`. |
 | Agent uses an outdated PDD skill | Run `pdd update` (or `pdd setup`) and start a new chat. `pdd doctor` highlights stale or retired skill folders. |
+| `/autopilot` does not use Herdr Mission-Control | Install Herdr with `pdd install herdr` (pass `--dry-run` to preview) and confirm `herdr` is on `PATH` (or `~/.local/bin/herdr`). Run `pdd autopilot` to verify `Herdr Mission-Control` is detected. |
 | `pdd` says an agent is not installed or signed in | Install and sign in to your agent (`claude`, `codex login`, `gemini`, or `agy`), or pass `--agent NAME`. |
 | Cloud seat error with `pdd claude`, `pdd codex`, or `pdd agy` | Run `pdd accounts status` to inspect lease health, cooling windows, or `reauth_required` seats, then re-authenticate or switch seats with `pdd accounts add` / `pdd accounts use`. |
 | `pdd doctor` flags a legacy shell auto-switch block | Run `pdd accounts auto off` to remove `# >>> pdd accounts auto >>>` blocks cleanly from `~/.zshrc`, `~/.bashrc`, and `~/.config/fish/config.fish`. |
@@ -104,7 +105,7 @@ export PATH="$(npm prefix -g)/bin:$PATH"
 hash -r
 ```
 
-Autopilot invokes the installed `pdd` binary directly, so `PATH` order affects only commands you type by hand.
+Run `which -a pdd` after activating an environment to confirm the current Rust `pdd` comes first.
 
 </details>
 

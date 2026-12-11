@@ -1,13 +1,13 @@
-# Global PDD CLI updater
+# Global PDD CLI updater and companion tool installer
 
-Safely updates user-owned global `pdd` installations across npm, Volta, standalone native binaries, `uv tool`, and `pipx`, refreshes `@promptdriven/runtime-client`, delegates post-update skill and stale-MCP sync to the new binary, and warns about competing host installs.
+Safely updates user-owned global `pdd` installations across npm, Volta, standalone native binaries, `uv tool`, and `pipx`, refreshes `@promptdriven/runtime-client`, delegates post-update skill and stale-MCP sync to the new binary, warns about competing host installs, and installs optional companion tools such as `herdr`.
 
-Running an updater against a Git checkout, a root-owned prefix, or the wrong package manager can break a developer's environment or strip away native binaries. Channel-aware guards, optional native-binary preservation, and post-update verification keep global upgrades safe and reversible.
+Running an updater against a Git checkout, a root-owned prefix, or the wrong package manager can break a developer's environment or strip away native binaries. Channel-aware guards, optional native-binary preservation, safe repeat companion checks, and post-update verification keep global installs safe and reversible.
 
 **In short**
-- Starts when a person runs `pdd update` (optionally with `--dry-run`).
-- Limits: post-update `setup --update` times out at 60 seconds; refuses Git checkouts, plain `pip`, `pnpm`, `npx`, local `node_modules/`, foreign/root prefixes, and `--main`.
-- When it says no: it exits `1` with four-part remediation (never suggesting `sudo pdd update`), or exits `2` on unsupported flags like `--main`.
+- Starts when a person runs `pdd update` or `pdd install herdr` (optionally with `--dry-run` or `--json`).
+- Limits: post-update `setup --update` times out at 60 seconds; companion installs time out at 180 seconds; `pdd install` accepts `herdr` only; `pdd update` refuses Git checkouts, plain `pip`, `pnpm`, `npx`, local `node_modules/`, foreign/root prefixes, and `--main`.
+- When it says no: `pdd update` exits `1` with four-part remediation (never suggesting `sudo pdd update`), unsupported tools or flags like `--main` exit `2`, and failed companion installs exit `1` with a manual retry command.
 
 ![Inputs, outputs and dependencies of cli/cli-update](cli-update.prompt.svg)
 
@@ -19,6 +19,7 @@ Running an updater against a Git checkout, a root-owned prefix, or the wrong pac
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `run_cli_update` | `{ cwd, env, package_root?, dry_run: bool }` | `{ exit_code: int }` | `unowned_prefix`, `git_checkout_refused`, `npm_failed`, `native_binary_missing` | `install-kind.classify_install_kind`, `install-kind.npm_command_for_install`, `release-notice.pick_latest_release`, `path-diagnostic.format_host_install_warnings`, `skills-install.sync_owned_user_skills`, `process.spawn`, `http.get` |
+| `run_install_tool` | `{ tool?: text, dry_run: bool, json: bool, cwd, env }` | `{ exit_code: int, ok: bool, tool?, installed: bool, version?, path?, platform, command?, executed: bool, error? }` | `unsupported_tool`, `install_failed` | `process.spawn` |
 
 ## External ports
 
@@ -76,3 +77,20 @@ It says no when:
 - `pdd` is running from a Git checkout → `git_checkout_refused`
 - npm, Volta, `uv tool`, or `pipx` upgrade returns a failure or hits `EEXIST` → `npm_failed`
 - the platform-native binary is missing or does not match the installed CLI version after upgrade → `native_binary_missing`
+
+## Optional companion tool installer
+
+### `run_install_tool`
+
+Installs an optional companion tool (`herdr` for Herdr Mission-Control) using its official platform installer, or reports what would run under `--dry-run`.
+
+**When `herdr` is already on `PATH` (or `~/.local/bin/herdr` on Unix), doing it twice changes nothing and never re-runs the installer.**
+
+The tool name is normalized case-insensitively and accepts `herdr` only. On Linux and macOS the installer runs `curl -fsSL https://herdr.dev/install.sh | sh`; on Windows it runs `powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"`. When `herdr` is already present, PDD reads `herdr --version` best-effort, prints its path and version, hints `herdr update`, and exits `0`. Under `--dry-run`, PDD makes no shell or network calls and prints the detected install state and platform command with exit `0`. Under `--json`, stdout carries only the structured JSON payload (`ok`, `tool`, `installed`, `version`, `path`, `platform`, `command`, `executed`, and `error` on failure) and never installer subprocess output.
+
+For example: Tessa runs `pdd install herdr --dry-run --json` on Linux before installing Herdr; PDD returns `installed: false`, `executed: false`, the `curl -fsSL https://herdr.dev/install.sh | sh` command, and exit `0`.
+
+It says no when:
+
+- the tool name is missing or not `herdr` → `unsupported_tool` (exit `2`, listing supported tools)
+- the official installer exits non-zero, times out after 180 seconds, or `herdr` is still missing afterward → `install_failed` (exit `1` with manual retry command)

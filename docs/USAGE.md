@@ -41,7 +41,7 @@ uv tool install pdd-cli && pdd setup
 
 With stdin and stdout on a terminal inside a Git worktree and `CI` unset or empty, setup lists the repository files it would create or update (`AGENTS.md`, `CLAUDE.md`, `.gitattributes`) and asks `Apply repository setup? [Y/n]`. Press Enter to apply or type `n` to skip. Use `--skip-repo` to omit the offer. For scripts and CI, run `pdd init` explicitly.
 
-`pdd` ships as a compiled native Rust binary: offline commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd init`, `pdd prove`, `pdd accounts`, `pdd setup`, `pdd doctor`, `pdd autopilot`) run natively with zero Node calls. Installing via npm or running hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd mcp`) and Client JIT requires [Node.js](https://nodejs.org) **>= 22.16.0**. PDD is tested on macOS and Linux.
+`pdd` ships as a compiled native Rust binary: offline commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd init`, `pdd prove`, `pdd accounts`, `pdd setup`, `pdd doctor`, `pdd install herdr`, `pdd autopilot`, `pdd metrics`) run natively with zero Node calls. Installing via npm or running hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd mcp`) and Client JIT requires [Node.js](https://nodejs.org) **>= 22.16.0**. PDD is tested on macOS and Linux.
 
 Check that everything is healthy:
 
@@ -190,7 +190,7 @@ See the [CLI reference](cli.md) for every command and flag.
 
 ## Autopilot
 
-Autopilot works on your GitHub issues using `/autopilot` (`$autopilot` in Codex) or headless `pdd autopilot`. It opens one verified, reviewed pull request per issue in an isolated Git worktree and waits for you to merge by default (`observe` mode). See the [Autopilot guide](AUTOPILOT.md).
+Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent, defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`). It opens one verified, reviewed pull request per issue in an isolated Git worktree and waits for you to merge by default (`observe` mode). Run `pdd autopilot` for a quick offline guide and `pdd metrics` for your PR scorecard. See the [Autopilot guide](AUTOPILOT.md).
 
 <a id="update-and-uninstall"></a>
 
@@ -233,5 +233,5 @@ Run `pdd doctor` first. Then see [Troubleshooting](TROUBLESHOOTING.md) (includin
 
 - [Prompting guide](PROMPTING.md) — Plain-English prompts, `.prompt.svg` cards, Stories, and reviews.
 - [CLI reference](cli.md) — Everyday cheat sheet and every `pdd` command.
-- [Autopilot](AUTOPILOT.md) — Work through GitHub issues with `/autopilot` or `pdd autopilot`.
+- [Autopilot](AUTOPILOT.md) — Work through GitHub issues with `/autopilot`, optional `pdd install herdr`, and `pdd metrics`.
 - [Build a whole product](build-a-whole-product.md) — Plan and build a product with several parts.

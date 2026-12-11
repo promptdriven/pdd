@@ -68,7 +68,7 @@ Writer: prompts/cli/skills-install.prompt.md. One user-level or read-only projec
 | scope | text | yes | `user` or `project`; project roots are read-only and PDD never copies skills into a repo. |
 | install_policy | text | yes | `always`, `if_agent_detected_or_owned`, or `if_owned_only`. |
 | managed_skills | array | yes | Bundled skills (`pdd`, `autopilot`) marked with `.pdd-skill.json` or `pdd-skills: VERSION`; non-PDD skills and developer git symlinks stay untouched. |
-| retired_skills | array | yes | PDD-managed retired folders (`pdd-autopilot`, `pdd-check`, `pdd-merge`, `pdd-setup`, `pdd-prompting`, `pdd-small-change`, `pdd-bug`, `pdd-feature`, `pdd-product`, `pdd-graph`) and dangling retired symlinks removed on sync. |
+| retired_skills | array | yes | PDD-managed retired skill folders (`RETIRED_SKILL_NAMES`) and dangling retired symlinks removed on sync. |
 | plugin_managed | bool | yes | True when Claude Code `installed_plugins.json` owns the plugin, skipping duplicate copies. |
 
 ### McpRegistration

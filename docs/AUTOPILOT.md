@@ -19,7 +19,7 @@ Autopilot turns open GitHub issues into verified, reviewed pull requests inside 
    /autopilot
    ```
 
-Run `pdd autopilot` in your terminal anytime for a quick setup summary, or `pdd metrics --window 24h` for your live PR scorecard.
+Run `pdd autopilot` in your terminal anytime for a quick offline setup guide, or `pdd metrics --window 24h` for your live PR scorecard. `/autopilot` needs only `git`, `gh`, and your coding agent (plus **Node.js >= 22.16.0** when PDD repositories run hosted `pdd test` / `pdd run` / `pdd mcp` or Client JIT).
 
 ## Runners: Native Subagents + Herdr Mission-Control
 

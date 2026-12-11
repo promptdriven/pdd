@@ -6,41 +6,37 @@ Through: code
 
 | From | To | What crosses | Contract |
 |---|---|---|---|
-| terminal caller | cli | CLI arguments, parsed routes, help topics, and process exit results (`cli/interpreter-version.runDetailedVersion`) | [CliInvocation](../contracts/cli.md#cliinvocation), [CliOutput](../contracts/cli.md#clioutput), [HelpTopic](../contracts/cli.md#helptopic), [CliConfig](../contracts/cli.md#cliconfig), [CliCommandSpec](../contracts/cli.md#clicommandspec), [PathDiagnostic](../contracts/cli.md#pathdiagnostic) |
+| terminal caller | cli | CLI arguments, parsed routes, help topics, `pdd autopilot` offline guide, `pdd metrics` reports, and process exit results (`cli/interpreter-version.runDetailedVersion`, `cli/metrics-command.run_metrics_command`) | [CliInvocation](../contracts/cli.md#cliinvocation), [CliOutput](../contracts/cli.md#clioutput), [HelpTopic](../contracts/cli.md#helptopic), [CliConfig](../contracts/cli.md#cliconfig), [CliCommandSpec](../contracts/cli.md#clicommandspec), [PathDiagnostic](../contracts/cli.md#pathdiagnostic) |
 | cli | hosted prompt interpreter | HTTPS `pdd run` previews, `pdd test` Checks, `GET /v1/version`, and PDD Cloud seat lease requests (`PDD_RUNTIME_URL`) | [RuntimeBinding](../contracts/cli.md#runtimebinding), [InterpreterVersionInfo](../contracts/cli.md#interpreterversioninfo), [LeaseRequest](../contracts/accounts.md#leaserequest), [LeaseResponse](../contracts/accounts.md#leaseresponse) |
-| coding agents | cli | Stdio MCP `try_open`, `try_state`, `try_run`, `try_observe`, `try_check`, and `try_save_case` calls over `pdd mcp` | [RuntimeBinding](../contracts/cli.md#runtimebinding), [McpRegistration](../contracts/setup.md#mcpregistration) |
+| coding agents | cli | Stdio MCP `try_open`, `try_state`, `try_run`, `try_observe`, `try_check`, and `try_save_case` calls over `pdd mcp`, plus offline `pdd lint`, `pdd draw`, `pdd prove`, `pdd accounts`, and `pdd metrics` calls | [RuntimeBinding](../contracts/cli.md#runtimebinding), [McpRegistration](../contracts/setup.md#mcpregistration), [PromptSpine](../contracts/lint-and-prove.md#promptspine), [ProveReceipt](../contracts/lint-and-prove.md#provereceipt), [LintFinding](../contracts/lint-and-prove.md#lintfinding), [PromptCardSvg](../contracts/lint-and-prove.md#promptcardsvg), [ScreenCompareResult](../contracts/lint-and-prove.md#screencompareresult), [ArchGraphSnapshot](../contracts/lint-and-prove.md#archgraphsnapshot) |
 | cli | jit-host | `runtime-jit/bridge.mjs` stdio JSON commands (`status`, `compile`, `invalidate`, `test`) for local Client JIT execution | [RuntimeBinding](../contracts/cli.md#runtimebinding), [ScenarioSpec](../contracts/lint-and-prove.md#scenariospec) |
 | cli | skills | Bundled `/pdd` and `/autopilot` skill sync, marker checks, retired skill cleanup, and uninstall previews | [SkillRoot](../contracts/setup.md#skillroot), [InstallState](../contracts/setup.md#installstate), [SetupPlan](../contracts/setup.md#setupplan), [UninstallPlan](../contracts/setup.md#uninstallplan) |
-| cli | coding agents | Per-agent MCP config writes, host diagnostics, and isolated `pdd codex`, `pdd claude`, and `pdd agy` seat launches | [McpRegistration](../contracts/setup.md#mcpregistration), [PrerequisiteProbe](../contracts/setup.md#prerequisiteprobe), [DoctorReport](../contracts/setup.md#doctorreport), [RepoInstructionBlock](../contracts/setup.md#repoinstructionblock), [AgentWrapperConfig](../contracts/accounts.md#agentwrapperconfig), [SeatVisibilityReport](../contracts/accounts.md#seatvisibilityreport), [UsageLimitWindow](../contracts/accounts.md#usagelimitwindow) |
-| cli | autopilot | `pdd autopilot` subcommand dispatch and `pdd metrics` ledger, workflow, and claim reads (`autopilot/cli-and-ledger.append_ledger_entry`, `autopilot/workflow-loader.validate_workflow_config`) | [WorkflowConfig](../contracts/autopilot.md#workflowconfig), [LedgerEntry](../contracts/autopilot.md#ledgerentry), [BreakerState](../contracts/autopilot.md#breakerstate) |
-| autopilot | cli | Cloud seat leases, deterministic `pdd prove` verification, Story lint, offline graph/card checks, and live machine headroom (`autopilot/verify-gate.run_verify_gate`, `autopilot/parallel-scheduler.evaluate_machine_headroom`) | [AccountPool](../contracts/accounts.md#accountpool), [AccountSeat](../contracts/accounts.md#accountseat), [SeatLease](../contracts/accounts.md#seatlease), [CooldownWindow](../contracts/accounts.md#cooldownwindow), [LeaseRequest](../contracts/accounts.md#leaserequest), [PromptSpine](../contracts/lint-and-prove.md#promptspine), [VerifyPath](../contracts/lint-and-prove.md#verifypath), [ProveReceipt](../contracts/lint-and-prove.md#provereceipt), [LintFinding](../contracts/lint-and-prove.md#lintfinding), [PromptCardSvg](../contracts/lint-and-prove.md#promptcardsvg), [ScreenCompareResult](../contracts/lint-and-prove.md#screencompareresult), [ArchGraphSnapshot](../contracts/lint-and-prove.md#archgraphsnapshot), [MachineHeadroom](../contracts/autopilot.md#machineheadroom) |
-| autopilot | github | Trusted `origin/<base>` `WORKFLOW.md` fetch, `pdd:working` claim leases, GraphQL blocked-by links, CI check inspection, and merge queue mutations (`autopilot/claims-and-trust.claim_issue`, `autopilot/merge-and-protected-gate.execute_merge_gate`) | [IssueClaim](../contracts/autopilot.md#issueclaim), [MergeGateDecision](../contracts/autopilot.md#mergegatedecision), [BreakerState](../contracts/autopilot.md#breakerstate) |
-| autopilot | coding agents | Bounded child stage turns (`SOLVE`, `BREAK-IT`, `REVIEW`, `BACKLOG-PLANNER`, `INVESTIGATE`) in isolated worktrees (`autopilot/workspace-runner.run_stage_in_worktree`, `autopilot/providers.run_provider`) | [WorkspaceRun](../contracts/autopilot.md#workspacerun), [VerifyGateResult](../contracts/autopilot.md#verifygateresult) |
+| cli | coding agents | Per-agent MCP config writes, host diagnostics, optional `pdd install herdr`, and isolated `pdd codex`, `pdd claude`, and `pdd agy` seat launches | [McpRegistration](../contracts/setup.md#mcpregistration), [PrerequisiteProbe](../contracts/setup.md#prerequisiteprobe), [DoctorReport](../contracts/setup.md#doctorreport), [RepoInstructionBlock](../contracts/setup.md#repoinstructionblock), [AccountPool](../contracts/accounts.md#accountpool), [AccountSeat](../contracts/accounts.md#accountseat), [SeatLease](../contracts/accounts.md#seatlease), [CooldownWindow](../contracts/accounts.md#cooldownwindow), [AgentWrapperConfig](../contracts/accounts.md#agentwrapperconfig), [SeatVisibilityReport](../contracts/accounts.md#seatvisibilityreport), [UsageLimitWindow](../contracts/accounts.md#usagelimitwindow) |
+| cli | github | Bounded `gh` token lookup, conditional API reads for `pdd metrics` PR/issue/revert history, and `pdd.json` merge-base verification | [VerifyPath](../contracts/lint-and-prove.md#verifypath), [CliOutput](../contracts/cli.md#clioutput) |
 
-Never crosses: Autopilot never reads `WORKFLOW.md` or `.pdd/autopilot/` playbooks from open PR heads or uncommitted files; Client JIT never executes a `runtime-jit/` folder inside the target repository; `pdd setup`, `pdd uninstall`, and agent wrappers never mutate personal `~/.codex`, `~/.claude`, or Antigravity user data; `pdd accounts` never spends usage-reset credits automatically.
+Never crosses: Client JIT never executes a `runtime-jit/` folder inside the target repository; `pdd setup`, `pdd uninstall`, and agent wrappers never mutate personal `~/.codex`, `~/.claude`, or Antigravity user data; `pdd accounts` never spends usage-reset credits automatically; `/autopilot` never reads `WORKFLOW.md`, `REVIEW.md`, or `.pdd/autopilot/triage.md` from PR heads or uncommitted files.
 
 ## Runs
 
 | Run | Part | Slice | Stories | Needs | Shared surfaces |
 |---|---|---|---|---|---|
-| R1-cli | cli | 1 | S04, S07, S08, S16 | plan PR | autopilot |
-| R2-accounts | cli | 1 | S11, S12 | R1-cli | autopilot |
+| R1-cli | cli | 1 | S04, S07, S08, S14 | plan PR | skills |
+| R2-accounts | cli | 1 | S11, S12 | R1-cli | - |
 | R3-setup | cli, skills | 1 | S01, S02, S03 | R1-cli | skills |
-| R4-lint-prove | cli | 1 | S05, S06, S08, S10 | R1-cli | autopilot |
-| R5-autopilot | autopilot | 2 | S13, S14, S15 | R1-cli, R2-accounts, R4-lint-prove | cli |
-| R6-jit-host | jit-host | 2 | S09 | R1-cli, R4-lint-prove | cli |
-| R7-journeys | all | 3 | J1, J2, J3, J4 | R1-cli, R2-accounts, R3-setup, R4-lint-prove, R5-autopilot, R6-jit-host | all |
+| R4-lint-prove | cli | 1 | S05, S06, S08, S10 | R1-cli | - |
+| R5-jit-host | jit-host | 2 | S09 | R1-cli, R4-lint-prove | cli |
+| R6-skills-autopilot | skills | 2 | S02, S13 | R3-setup, R4-lint-prove | cli |
+| R7-journeys | all | 3 | J1, J2, J3, J4 | R1-cli, R2-accounts, R3-setup, R4-lint-prove, R5-jit-host, R6-skills-autopilot | all |
 
 ## Prompts
 
 ### `crates/pdd-infra` (part: `cli`)
 - `prompts/cli/secret-redaction.prompt.md` — shared secret redaction and bounded teaching diagnostics
 - `prompts/cli/github-calls.prompt.md` — GitHub API call counting, budgets, and conditional reads
-- `prompts/cli/machine-resources.prompt.md` — host RAM, disk, and CPU load observations
 
 ### `crates/pdd-cli` and `bin/` (part: `cli`)
 - `prompts/cli/bin-entry.prompt.md` — npm/PyPI binary launchers (`bin/launcher.mjs`, `bin/pdd.mjs`, `bin/pdd-codex.mjs`, `bin/pdd-claude.mjs`, `bin/pdd-agy.mjs`)
-- `prompts/cli/pdd-cli.prompt.md` — top-level CLI dispatcher, post-command skill sync, and release notices
+- `prompts/cli/pdd-cli.prompt.md` — top-level CLI dispatcher, lean offline `pdd autopilot` guide, post-command skill sync, and release notices
 - `prompts/cli/command-catalog.prompt.md` — canonical CLI command catalog, help text, and `docs/cli.md` export
 - `prompts/cli/argument-parser.prompt.md` — strict CLI argument parser and retired command refusals
 - `prompts/cli/public-boundary.prompt.md` — local authoring-kit command boundary
@@ -86,7 +82,7 @@ Never crosses: Autopilot never reads `WORKFLOW.md` or `.pdd/autopilot/` playbook
 - `prompts/cli/path-diagnostic.prompt.md` — host `PATH`, competing install, and login-shell split diagnostics
 - `prompts/cli/doctor.prompt.md` — read-only `pdd doctor` host health check (`pdd.doctor.v1`)
 - `prompts/cli/release-notice.prompt.md` — 24-hour cached npm release notice
-- `prompts/cli/cli-update.prompt.md` — `pdd update` across npm, Volta, uv tool, and pipx
+- `prompts/cli/cli-update.prompt.md` — `pdd update` across npm, Volta, uv tool, and pipx, plus companion tool installer `pdd install herdr` (`crates/pdd-setup/src/install/tool.rs`)
 
 ### `crates/pdd-runtime` (part: `cli`)
 - `prompts/cli/runtime-seam.prompt.md` — Prompt Interpreter HTTPS client (`PDD_RUNTIME_URL`), `pdd run`, `pdd test`, and stdio `pdd mcp` server
@@ -114,21 +110,8 @@ Never crosses: Autopilot never reads `WORKFLOW.md` or `.pdd/autopilot/` playbook
 - `prompts/cli/metrics-model.prompt.md` — Autopilot issue/PR throughput, merge conversion, and regression model
 - `prompts/cli/metrics-command.prompt.md` — `pdd metrics` CLI window aggregation and Markdown/JSON reporting
 
-### `crates/pdd-autopilot` (part: `autopilot`)
-- `prompts/autopilot/workflow-loader.prompt.md` — trusted `origin/<base>` `WORKFLOW.md` YAML parser and bundled playbook ejector
-- `prompts/autopilot/claims-and-trust.prompt.md` — collaborator trust filtering, `pdd:working` claim leases, and native blocked-by ordering
-- `prompts/autopilot/providers.prompt.md` — pluggable coding-agent provider invocation and output parsing
-- `prompts/autopilot/account-pool-adapter.prompt.md` — Cloud seat lease acquisition and quota-cooling release for Autopilot stages
-- `prompts/autopilot/secret-redaction.prompt.md` — outbound secret scrubbing for workpads, comments, and JSONL ledgers
-- `prompts/autopilot/workspace-runner.prompt.md` — isolated git worktree lifecycle, scrubbed child env, and bounded stage execution
-- `prompts/autopilot/parallel-scheduler.prompt.md` — machine-headroom concurrency guard, active worker registry, and file-conflict checks
-- `prompts/autopilot/verify-gate.prompt.md` — deterministic pre-merge `pdd prove` verification and untrusted-script hold gate
-- `prompts/autopilot/merge-and-protected-gate.prompt.md` — protected-path guard, exact-SHA receipt matching, CI check inspection, and merge execution
-- `prompts/autopilot/post-merge-breaker.prompt.md` — fail-closed post-merge base-CI and revert circuit breaker
-- `prompts/autopilot/cli-and-ledger.prompt.md` — `pdd autopilot` subcommands, GitHub workpad comments, and append-only JSONL ledger
-
 ### Startup, persistence, and wiring
-- **Entrypoints:** Native Rust binaries `pdd` (`crates/pdd-cli`), `pdd-codex`, `pdd-claude`, and `pdd-agy` (`crates/pdd-accounts`), fronted by `bin/launcher.mjs` (`Node.js >= 22.16.0`) in npm installs; `pdd mcp` serves Prompt Interpreter `try_*` tools over stdio; `pdd jit` and `pdd test --jit` spawn packaged `runtime-jit/bridge.mjs` over stdio JSON; `pdd autopilot start/tick` runs directly inside a Git clone.
-- **Persistence ownership:** Every persisted state key has one single writer declared in [contracts/world.md](../contracts/world.md) across `~/.local/state/pdd/` (`accounts-state.json`, `client-jit/inventory.sqlite`, `autopilot/{breaker,ledger,workers}/`), `~/.config/pdd/agents.json`, user skill roots, and Git repository files.
-- **Auth, trust, and clock perimeters:** Hosted Prompt Interpreter and PDD Cloud calls authenticate exclusively with the caller's `gh auth token` (`GH_TOKEN`/`GITHUB_TOKEN`) against validated `PDD_RUNTIME_URL`; Autopilot reads `WORKFLOW.md` and playbooks only from `origin/<base>`; all leases, cooldowns, and ledger timestamps use host UTC clocks with bounded skew validation.
+- **Entrypoints:** Native Rust binaries `pdd` (`crates/pdd-cli`), `pdd-codex`, `pdd-claude`, and `pdd-agy` (`crates/pdd-accounts`), fronted by `bin/launcher.mjs` (`Node.js >= 22.16.0`) in npm installs; `pdd mcp` serves Prompt Interpreter `try_*` tools over stdio; `pdd jit` and `pdd test --jit` spawn packaged `runtime-jit/bridge.mjs` over stdio JSON; `/autopilot` runs inside the user's coding agent using native subagents by default or Herdr Mission-Control when installed via `pdd install herdr`.
+- **Persistence ownership:** Every persisted state key has one single writer declared in [contracts/world.md](../contracts/world.md) across `~/.local/state/pdd/` (`accounts-state.json`, `client-jit/inventory.sqlite`), `~/.config/pdd/agents.json`, `~/.config/pdd/machine.json`, user skill roots, and Git repository files.
+- **Auth, trust, and clock perimeters:** Hosted Prompt Interpreter and PDD Cloud calls authenticate exclusively with the caller's `gh auth token` (`GH_TOKEN`/`GITHUB_TOKEN`) against validated `PDD_RUNTIME_URL`; `/autopilot` reads `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/triage.md` strictly from `origin/<base>`; leases, cooldowns, and metrics windows use host UTC/IANA clocks.
 - **Verification commands:** `npm test` (public full suite: `cargo test --locked --workspace`, `npm run test:tooling`, Client JIT host tests), `pdd lint`, `pdd draw --check prompts/`, and `pdd prove --base origin/main`.

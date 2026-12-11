@@ -98,11 +98,11 @@ flowchart LR
 <a id="autopilot-on-your-own-repository"></a>
 
 - **Cloud account wrappers:** Launch your installed agents through PDD Cloud seats while leaving personal logins untouched: `pdd claude`, `pdd codex`, and `pdd agy` (also `pdd-claude`, `pdd-codex`, `pdd-agy`). Manage pools with `pdd accounts`.
-- **Autopilot:** Turn open GitHub issues into verified, reviewed pull requests in isolated Git worktrees using `/autopilot` (`$autopilot` in Codex) or headless `pdd autopilot tick` / `pdd autopilot start`. See the [Autopilot guide](docs/AUTOPILOT.md).
+- **Autopilot:** Turn open GitHub issues into verified, reviewed pull requests in isolated Git worktrees with `/autopilot` (`$autopilot` in Codex) — running on native subagents by default and upgrading automatically to Herdr Mission-Control when you run `pdd install herdr`. Run `pdd autopilot` for a quick offline guide and `pdd metrics` for your PR scorecard. See the [Autopilot guide](docs/AUTOPILOT.md).
 
 ## How PDD itself is built
 
-This repository is structured as a PDD project across an 11-crate Rust workspace (`crates/pdd-*`), a thin Node.js launcher (`bin/`), the Client JIT & runtime runner host (`runtime-jit/`), and two bundled skills (`skills/pdd/` and `skills/autopilot/`):
+This repository is structured as a PDD project across a 10-crate Rust workspace (`crates/pdd-*`), a thin Node.js launcher (`bin/`), the Client JIT & runtime runner host (`runtime-jit/`), and two bundled skills (`skills/pdd/` and `skills/autopilot/`):
 
 - [**Architecture**](product/architecture.md) — System diagram, parts, journeys, and design rules.
 - [**Product map**](product/map.md) — Parts, Stories, and journeys.

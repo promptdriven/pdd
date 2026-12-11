@@ -94,7 +94,7 @@ Writer: prompts/cli/login-pool.prompt.md. One enrolled PDD Cloud seat for Codex,
 | cooldown | object | no | Embedded [CooldownWindow](#cooldownwindow) while `status` is `cooling`. |
 
 ### SeatLease
-Writer: prompts/cli/login-pool.prompt.md. Active materialized credential lease binding one [AccountSeat](#accountseat) to an isolated PDD home or Autopilot step.
+Writer: prompts/cli/login-pool.prompt.md. Active materialized credential lease binding one [AccountSeat](#accountseat) to an isolated PDD home or step overlay.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
@@ -134,7 +134,7 @@ Writer: prompts/cli/pdd-agy.prompt.md. Isolated launch settings for `pdd codex`,
 ## Messages
 
 ### LeaseRequest
-Sent by wrappers (`pdd-codex`, `pdd-claude`, `pdd-agy`), `pdd accounts`, or Autopilot `account-pool-adapter` to PDD Cloud; never saved.
+Sent by wrappers (`pdd-codex`, `pdd-claude`, `pdd-agy`), `pdd accounts`, or isolated step runners to PDD Cloud; never saved.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|

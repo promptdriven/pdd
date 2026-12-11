@@ -3,7 +3,7 @@
 PDD provides two bundled skills installed globally by `pdd setup`:
 
 - **[`/pdd`](../skills/pdd/SKILL.md)** (`$pdd` in Codex; `/pdd` in Claude Code, Antigravity, and Gemini CLI) — interactive prompt-driven development backed by six on-demand references in `skills/pdd/references/`.
-- **[`/autopilot`](../skills/autopilot/SKILL.md)** (`$autopilot` in Codex; `/autopilot` in Claude Code, Antigravity, and Gemini CLI) — plus headless `pdd autopilot` in Rust (`crates/pdd-autopilot`) for unattended GitHub issue-to-PR workflows.
+- **[`/autopilot`](../skills/autopilot/SKILL.md)** (`$autopilot` in Codex; `/autopilot` in Claude Code, Antigravity, and Gemini CLI) — skills-only autonomous GitHub issue-to-PR workflow defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`), paired with the offline `pdd autopilot` guide and `pdd metrics`.
 
 ## The four modes inside `/pdd`
 
@@ -47,24 +47,25 @@ Open **Claude Code**, **Codex**, **Antigravity**, or **Gemini CLI** in your repo
    - On non-trivial changes, run a writable Fresh Verifier (with a Deliberate-Break Probe) plus a Blind Read-Only Reviewer using clean file paths only.
    - Open one PR when ready (or a staged prompt PR when `product/plan.md` sets `Through: prompt-pr`); merge only on an explicit human request under [Prompting guide §5](../skills/pdd/references/prompting.md#5-expected-values-approvals-and-merges).
 
-## Three ways to run PDD
+## Two ways to run PDD
 
-| | Interactive (`/pdd`) | Interactive Autopilot (`/autopilot`) | Headless Autopilot (`pdd autopilot`) |
-|---|---|---|---|
-| Start | `/pdd` (Claude Code, Antigravity, Gemini) or `$pdd` (Codex) | `/autopilot` or `$autopilot` in your agent | `pdd autopilot tick --issue N` or `pdd autopilot start` |
-| Isolation | Current checkout or topic branch | Isolated Git worktree (`../wt-<repo>-issue-<N>`) per issue | Isolated Git worktree (`pdd/issue-<N>`) and single Workpad comment |
-| Verification | `pdd draw`, `pdd lint`, `pdd test`, `pdd prove` | 3-lane Lead verification (gates, BEFORE/AFTER live proof, blind review) | Deterministic `verify-gate`, `BREAK-IT.md`, and blind `REVIEW.md` |
-| Approvals & merges | Person approves prompts and merges PRs | Trusted `origin/<base>` `WORKFLOW.md` + personal profile (`observe` by default) | Trusted `origin/<base>` `WORKFLOW.md` (`observe` by default; `auto` needs cross-family review + CI + zero protected paths) |
+| | Interactive (`/pdd`) | Autonomous (`/autopilot`) |
+|---|---|---|
+| Start | `/pdd` (Claude Code, Antigravity, Gemini) or `$pdd` (Codex) | `/autopilot` (Claude Code, Antigravity, Gemini) or `$autopilot` (Codex); run `pdd autopilot` for a quick offline guide |
+| Runner | Current agent chat | Native subagents by default; upgrades automatically to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`) |
+| Isolation | Current checkout or topic branch | Isolated Git worktree (`../wt-<repo>-issue-<N>`) and branch (`pdd/issue-<N>-<slug>`) per issue |
+| Verification | `pdd draw`, `pdd lint`, `pdd test`, `pdd prove` | 3-lane Lead verification at exact `<head_sha>`: deterministic gates, BEFORE/AFTER live proof + Deliberate-Break Probe, and cross-family blind audit |
+| Approvals & merges | Person approves prompts and merges PRs | Trusted `origin/<base>:WORKFLOW.md` + personal profile (`observe` by default; `auto` requires both files set to `mode: auto`, cross-family `SHIP`, zero protected paths, and green CI) |
 
-## Headless Autopilot workflow (`pdd autopilot`)
+## Autonomous Autopilot workflow (`/autopilot`)
 
-`pdd autopilot` runs natively in Rust (`crates/pdd-autopilot`) using bounded, playbook-driven stages against GitHub issues. It loads `WORKFLOW.md` and `.pdd/autopilot/*.md` strictly from trusted `origin/<base>`, falling back to the nine bundled playbooks in [`crates/pdd-autopilot/assets/playbooks/`](../crates/pdd-autopilot/assets/playbooks/WORKFLOW.md):
+`/autopilot` runs inside your coding agent using three playbooks in [`skills/autopilot/playbooks/`](../skills/autopilot/SKILL.md) and reads repository policy strictly from `git show origin/<base>:<path>` (`WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`):
 
-1. **Customize playbooks (optional):** Run `pdd autopilot eject WORKFLOW.md` (or any playbook such as `SOLVE.md` or `REVIEW.md`) to copy the bundled file into the repository, then commit and push it to your base branch.
-2. **Plan the backlog:** `pdd autopilot cluster` runs the read-only `BACKLOG-PLANNER.md` playbook to group independent work, small same-file bundles, and native `blocked-by` links.
-3. **Run bounded ticks:** `pdd autopilot tick` (or `pdd autopilot start`) selects the next eligible issue (prioritizing `pdd:autopilot`), strips untrusted external comments, runs read-only triage (`ISSUE-CLASSIFIER.md` and `ISSUE-BEEFER.md`), solves inside an isolated Git worktree (`SOLVE.md`), verifies deterministically (`verify-gate`), break-tests (`BREAK-IT.md`), and runs blind read-only review (`REVIEW.md`), updating one `## PDD Autopilot Workpad` comment in place.
-4. **Land and guard post-merge health:** `LAND.md` handles open PR conflicts, trusted review threads, and CI fixes. In `auto` mode, Autopilot requires a cross-family reviewer provider, green checks on the exact `HEAD` SHA, and zero `protected_paths` edits. If post-merge base CI fails, an Autopilot PR is reverted, or closed issues reopen, the circuit breaker trips back to `observe` mode until you run `pdd autopilot investigate` and `pdd autopilot stop --clear-breaker`.
-5. **Inspect state:** `pdd autopilot status [--json]` reports effective mode, workflow ref, runner state, machine capacity, circuit-breaker state, and recent JSONL ledger entries with zero AI calls.
+1. **Customize repository policy (optional):** Copy the starter `WORKFLOW.md` and `REVIEW.md` from [`skills/autopilot/templates/`](../skills/autopilot/templates/), commit them, and merge them into your base branch.
+2. **Triage and fence (`triage-and-pick`):** Read-only classification skips issues with open PRs, detects regressions, fences expected files, and groups disjoint parallel lanes (`units.tsv`).
+3. **Build and prove (`build-and-ship`):** Assigns one Owner per unit in an isolated Git worktree (`../wt-<repo>-issue-<N>`), runs Prompt Space before Code Space on PDD repos, captures real BEFORE → AFTER live proof and a Deliberate-Break Probe, opens one PR, and shepherds CI.
+4. **Review and ship (`review-and-retro`):** Runs a 3-lane base-pinned review swarm at the exact `<head_sha>` (deterministic gates, independent live proof + break probe, and cross-family blind audit against `REVIEW.md`). In `observe` mode, holds for a person to merge; in `auto` mode (when both `origin/<base>:WORKFLOW.md` and your personal profile set `mode: auto`), merges only with a cross-family `SHIP`, green CI, and zero `protected_paths` edits.
+5. **Scale and measure:** Install optional Herdr Mission-Control with `pdd install herdr` to watch parallel workers live in named workspaces/panes and mix CLI families (`pdd agy`, `pdd codex`, `pdd claude`). Track PR throughput, merge conversion, and regressions with `pdd metrics --window 24h` (or `--window 7d`).
 
 ## Multi-part product workflow (`/pdd` in `product` mode)
 

@@ -9,7 +9,7 @@ Each section gives the architecture and exact rules of one area: workspace crate
 | Architecture | [Rust workspace and runtime architecture](#rust-workspace-and-runtime-architecture) |
 | Setup | [Setup, skills and health checks](#setup-skills-and-health-checks) · [Where the skill goes](#where-the-skill-goes) · [Uninstall](#uninstall) |
 | Inspect a repository | [Inspect authored files](#inspect-authored-files) · [Find the prompt that owns a file](#find-the-prompt-that-owns-a-file) · [Inspect changed code files against owning prompts](#inspect-changed-code-files-against-owning-prompts) · [Project lint and verification rules](#project-lint-and-verification-rules) |
-| Autopilot | [Workflow configuration and playbooks](#workflow-configuration-workflowmd-and-playbooks) · [Tick pipeline](#tick-pipeline-worktrees-and-trust-boundaries) · [Circuit breaker and local state](#post-merge-circuit-breaker-and-local-state) · [GitHub API budget](#github-api-budget) |
+| Autopilot | [Workflow configuration and playbooks](#workflow-configuration-workflowmd-and-playbooks) · [Execution pipeline and trust boundaries](#tick-pipeline-worktrees-and-trust-boundaries) · [Local state and personal profile](#post-merge-circuit-breaker-and-local-state) · [GitHub API budget](#github-api-budget) |
 | Accounts | [Machine and account health](#machine-and-account-health) · [Cloud accounts](#cloud-accounts) |
 | Tests, cards and lint | [What a check sends](#what-a-check-sends) · [Tests on the Prompt Interpreter](#tests-on-the-pdd-interpreter) · [Code targets](#code-targets) · [Cache and reuse](#cache-and-reuse) · [Waits, limits and results](#waits-limits-and-results) · [Lint rules and screen checks](#lint-rules-and-screen-checks) · [Prompt SVG cards](#prompt-svg-cards) · [Prompt coverage](#prompt-coverage-and-native-only-declarations) · [Explain resource bindings](#explain-resource-bindings) · [Inspect a call cap](#inspect-a-call-cap-before-paid-work) |
 | Prompt Interpreter | [Run a prompt or Story interactively](#run-a-prompt-or-story-interactively) · [Use your program for real](#use-your-program-for-real) · [Ask your agent](#ask-your-agent-in-the-prompt-interpreter) · [Many accounts](#many-accounts) · [Sessions, serving and waiting](#sessions-serving-and-waiting) · [Whole-product journeys](#whole-product-prompt-interpreter) · [Prompt Interpreter MCP tools](#try-tools-for-your-agent) |
@@ -17,7 +17,7 @@ Each section gives the architecture and exact rules of one area: workspace crate
 
 ## Rust workspace and runtime architecture
 
-PDD is built as an 11-crate Rust workspace (`crates/pdd-*`) paired with a thin Node.js npm launcher (`bin/`), the Client JIT and runtime runner host (`runtime-jit/`), and the managed `@promptdriven/runtime-client` package:
+PDD is built as a 10-crate Rust workspace (`crates/pdd-*`) paired with a thin Node.js npm launcher (`bin/`), the Client JIT and runtime runner host (`runtime-jit/`), and the managed `@promptdriven/runtime-client` package:
 
 | Component | Path | Responsibility |
 |---|---|---|
@@ -25,17 +25,16 @@ PDD is built as an 11-crate Rust workspace (`crates/pdd-*`) paired with a thin N
 | Core discovery & ownership | `crates/pdd-core` | Prompt/Story/test/contract discovery, GFM heading section slicing (`MarkdownSections`), 64 KiB contract-cap accounting, `<details>` table parsing, ownership (`pdd owner`, `pdd status --changed`), compact scenario compiler, `pdd.arch-graph.v1` graph, and `verify.paths` metadata. |
 | Visual card renderer | `crates/pdd-draw` | Pure-Rust deterministic `<stem>.prompt.svg` card renderer (`pdd draw` and `pdd draw --check`, `--theme auto\|light\|dark`, `--out-dir`). Zero AI calls and zero external binaries. |
 | Offline & AI lint | `crates/pdd-lint` | Offline structural, SVG safety/`viewBox`, scenario compile, and `--diff` lint engine (`pdd.local-lint.v1`); advisory read-only AI review (`pdd lint --ai`) with 6 compiled checklists; headless Chrome/Chromium screen-vs-drawing comparator (`pdd test --screen`); and `pdd vector export`. |
-| Setup & host health | `crates/pdd-setup` | `pdd setup`, `pdd init`, `pdd doctor` (`pdd.doctor.v1`), `pdd request-access`, `pdd uninstall`, `pdd update`, bundled `/pdd` and `/autopilot` skills embedded via `include_str!`, and per-agent MCP registration. |
+| Setup & host health | `crates/pdd-setup` | `pdd setup`, `pdd init`, `pdd doctor` (`pdd.doctor.v1`), `pdd request-access`, `pdd uninstall`, `pdd update`, `pdd install herdr`, bundled `/pdd` and `/autopilot` skills embedded via `include_str!`, and per-agent MCP registration. |
 | Verification gate | `crates/pdd-prove` | `pdd prove`: diff-scoped offline lint, diff hygiene, repo tests, merge-base trusted `verify.paths` recipes, auto-discovered formal/property suites, and isolated base-vs-head bug-contrast proofs in temporary Git worktrees. |
 | Runtime delegation & local targets | `crates/pdd-runtime` | Thin bridge (`bridge.rs`) to `@promptdriven/runtime-client`, managed version resolver and atomic auto-updater (`manager.rs`, `~/.pdd/runtime-client/current`), `DEFAULT_RUNTIME_URL` (`crates/pdd-runtime/src/client/auth.rs`), local code-target runner (`--target code` / `--target both`), blind-build runner, and Client JIT launcher (`jit.rs`). |
 | Cloud accounts & wrappers | `crates/pdd-accounts` | PDD Cloud account leasing, isolated homes, gateway-grant rotation, seat sharing, and wrapper binaries (`pdd-codex`, `pdd-claude`, `pdd-agy`). |
 | Metrics | `crates/pdd-metrics` | Daily/weekly issue pool, PR throughput, merge conversion, in-review backlog, and regression reporting (`pdd metrics`). |
-| Headless Autopilot | `crates/pdd-autopilot` | Bounded GitHub issue-to-PR tick engine and daemon (`pdd autopilot`), trusted `origin/<base>` `WORKFLOW.md` loader, 9 embedded playbooks (`crates/pdd-autopilot/assets/playbooks/`), isolated worktrees, verify gate, merge gate, and post-merge circuit breaker. |
-| Primary CLI | `crates/pdd-cli` | `pdd` binary entrypoint, command catalog (`routes.rs`, `help_data.rs`), parser, dispatcher, and `bash`/`zsh` shell completion generator. |
+| Primary CLI | `crates/pdd-cli` | `pdd` binary entrypoint, command catalog (`routes.rs`, `help_data.rs`), parser, dispatcher (including the offline `pdd autopilot` guide and `pdd install herdr`), and `bash`/`zsh` shell completion generator. |
 | npm launcher | `bin/` | Thin Node.js launcher (`launcher.mjs`, `pdd.mjs`, `pdd-codex.mjs`, `pdd-claude.mjs`, `pdd-agy.mjs`) that execs the prebuilt native Rust binary from `@promptdriven/pdd-<platform>`. |
 | Client JIT & runtime runner host | `runtime-jit/` | Node.js (>= 22.16.0) host scripts: `runtime-runner.mjs` (delegates hosted `pdd test`, `pdd run`, `pdd mcp`, `pdd jobs`, and `pdd lint --remote` to managed `@promptdriven/runtime-client`) and `bridge.mjs` + `module-host.mjs` + `cache.mjs` + `operations.mjs` + `sim-ast-vm.py` (Client JIT local execution host). |
 
-Offline Rust CLI commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd init`, `pdd prove`, `pdd accounts`, `pdd setup`, `pdd doctor`, `pdd uninstall`, `pdd autopilot`) run natively without invoking Node. Hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`), Client JIT (`pdd test --jit`, `pdd jit`), and the npm launcher require **Node.js >= 22.16.0**.
+Offline Rust CLI commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd init`, `pdd prove`, `pdd accounts`, `pdd setup`, `pdd doctor`, `pdd uninstall`, `pdd install herdr`, `pdd autopilot`, `pdd metrics`) run natively without invoking Node. Hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`), Client JIT (`pdd test --jit`, `pdd jit`), and the npm launcher require **Node.js >= 22.16.0**.
 
 ### Managed `@promptdriven/runtime-client` seam
 
@@ -155,55 +154,44 @@ See [`skills/pdd/references/verification.md`](../skills/pdd/references/verificat
 
 ## Autopilot
 
-The [Autopilot guide](AUTOPILOT.md) covers everyday usage and the [CLI reference](cli.md#autopilot-on-this-machine) lists every command. This section gives the complete `crates/pdd-autopilot` configuration and trust rules.
+The [Autopilot guide](AUTOPILOT.md) covers everyday usage and the [CLI reference](cli.md#autopilot-on-this-machine) lists the `pdd autopilot`, `pdd install herdr`, and `pdd metrics` commands. Autopilot is skills-only (`/autopilot` in Claude Code, Antigravity, and Gemini CLI; `$autopilot` in Codex), defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`). `pdd autopilot [--json]` prints an offline setup and runner summary (`pdd.autopilot-guide.v1`) reporting whether `herdr` is detected on `PATH`.
 
 ### Workflow configuration (`WORKFLOW.md`) and playbooks
 
-`crates/pdd-autopilot` embeds nine bundled playbooks under `crates/pdd-autopilot/assets/playbooks/`: `WORKFLOW.md`, `BACKLOG-PLANNER.md`, `ISSUE-CLASSIFIER.md`, `ISSUE-BEEFER.md`, `SOLVE.md`, `BREAK-IT.md`, `REVIEW.md`, `LAND.md`, and `INVESTIGATE.md`. Run `pdd autopilot eject <PLAYBOOK>` (`--force` to overwrite) to copy `WORKFLOW.md` to the repository root or another playbook to `.pdd/autopilot/<NAME>.md`, then commit and push it to `origin/<base>`.
+The bundled `/autopilot` skill (`skills/autopilot/`) ships three playbooks (`triage-and-pick.md`, `build-and-ship.md`, `review-and-retro.md`) plus starter `WORKFLOW.md` and `REVIEW.md` templates in `skills/autopilot/templates/`. To customize repository policy, commit `WORKFLOW.md`, `REVIEW.md`, and optional `.pdd/autopilot/triage.md` to your base branch (`origin/<base>`). Autopilot reads these files strictly via `git show origin/<base>:<path>` — never from a pull request, topic branch, or working tree.
 
 | Key in `WORKFLOW.md` | Meaning | Default |
 |---|---|---|
-| `mode` | Default merge mode: `observe` (open PR and hold for human merge) or `auto` (merge or enqueue after all gates pass) | `observe` |
-| `code_space` | Prompt-Space vs Code-Space gate: `auto`, `on_demand`, or `always` | `auto` |
-| `allow_same_family_in_observe` | Allow a separate clean-context read-only review from the same provider family in `observe` mode (never permitted in `auto` mode) | `false` |
+| `mode` | Default merge mode: `observe` (open PR and hold for human merge) or `auto` (merge or enqueue after all gates pass, requiring both `origin/<base>:WORKFLOW.md` and personal profile set to `mode: auto`) | `observe` |
+| `code_space` | Prompt-Space vs Code-Space gate on PDD repos: `auto`, `on_demand`, or `always` | `auto` |
 | `base` | Trusted base branch name (`origin/<base>`) | `main` |
 | `label` | Priority label for issue selection | `pdd:autopilot` |
-| `require_label` | Optional label filter requiring issues to carry the label | unset |
-| `exclude_labels` | Labels that disqualify an issue from selection | `[]` |
-| `max_concurrent` | Maximum concurrent issue runs | `2` |
-| `max_triage_per_tick` | Maximum issues triaged per tick | `3` |
-| `max_turns` | Maximum turns per provider stage | `40` |
-| `timeout_minutes` | Per-stage timeout ceiling in minutes | `30` |
-| `max_cost_usd` | Per-stage cost cap in USD | `15` |
-| `max_repair_rounds` | Maximum repair rounds after verification, break-testing, or review findings | `2` |
-| `verify_command` | Optional repository test command run by `verify-gate` (empty auto-detects) | `""` |
-| `merge_strategy` | Merge action in `auto` mode: `merge-queue` (with `expectedHeadOid` and fallback when Merge Queue is off), `squash`, or `merge` | `merge-queue` |
+| `max_concurrent` | Parallel worker cap: `auto` (up to 16, bounded by disjoint file lanes and host RAM/CPU/disk headroom) or integer `1–16` | `auto` |
+| `max_repair_rounds` | Maximum repair rounds between review passes (`2` = at most 3 review rounds) | `2` |
 | `trusted_users` | Extra explicitly trusted GitHub logins (empty trusts repo owner and write collaborators) | `[]` |
-| `protected_paths` | Extra path globs that always hold for human merge, unioned with immutable policy paths (`WORKFLOW.md`, `.pdd/autopilot/**`, `pdd.json`, `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `.github/workflows/**`, `.github/actions/**`, `CODEOWNERS`, build manifests) | immutable list |
-| `hooks` | Optional worktree lifecycle hooks: `after_create` and `before_remove` | empty |
-| `resources` | Machine headroom guards: `profile` (`laptop`, `vm`, `custom`), `max_parallel`, `min_free_ram_gb`, `min_free_disk_gb`, `max_cpu_load`, `quota_backoff_ms` | `laptop` defaults |
+| `protected_paths` | File globs that always hold for human merge (`WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**`, plus custom globs) | immutable policy list |
+| `live_proof_cmd`, `live_proof_repos` | Optional command and sample repositories for BEFORE/AFTER live proof (empty discovers the user surface from the diff) | empty |
 | `metrics` | Default window settings for `pdd metrics`: `timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope` | system timezone, `00:00`, `7d` |
-| `providers` | `default`, optional `reviewer`, and declarative CLI provider entries (`family`, `cmd`, `read_only_cmd`, `prompt_via` (`stdin` or `file` with `{prompt_file}`), optional `model`, and `account_pool`) | `agy`, `codex`, `claude`, `gemini` |
 
-### Tick pipeline, worktrees, and trust boundaries
+<a id="tick-pipeline-worktrees-and-trust-boundaries"></a>
+### Execution pipeline, worktrees, and trust boundaries
 
-Each `pdd autopilot tick` runs one bounded pass under a local repository lock:
+Each `/autopilot` run follows three playbook gears under strict trust boundaries:
 
-1. **Pin and select:** Resolves the repository from `origin`, checks the post-merge circuit breaker and machine resource capacity, and selects the next eligible open issue (prioritizing `label`, skipping issues with open GitHub `blocked-by` parents). When no issue is eligible, Autopilot shepherds open same-repository PRs with failing checks, conflicts, or unresolved trusted review threads via `LAND.md`.
-2. **Sanitize and triage:** Strips untrusted comments outside `trusted_users` and repository write collaborators before assembling any prompt, redacts secrets from all outbound comments, PR bodies, workpads, and JSONL logs, and runs read-only `ISSUE-CLASSIFIER.md` (plus `ISSUE-BEEFER.md` when needed). `--dry-run` stops here with zero GitHub mutations.
-3. **Claim and solve:** Claims the issue with `pdd:working`, creates an isolated Git worktree on branch `pdd/issue-<N>`, and runs `SOLVE.md` (updating owning prompts, `.prompt.svg` cards, Stories, and regression tests first on PDD repositories).
-4. **Verify, break-test, and review:** Runs deterministic verification (`verify-gate`: `pdd lint --diff`, repo test / `verify_command`, and `pdd prove` when configured) on the committed `HEAD` SHA. If the diff modifies untrusted build or test scripts, Autopilot pushes a reviewable hold branch and halts (`review-before-exec-hold`). After verification passes, Autopilot runs clean-context adversarial break-testing (`BREAK-IT.md`) and blind read-only review (`REVIEW.md`) on that exact `HEAD` SHA, repairing up to `max_repair_rounds` times.
-5. **Workpad and merge gate:** Opens or updates one PR, updates a single `## PDD Autopilot Workpad` comment in place on the issue, and runs the merge gate. In `observe` mode, Autopilot holds the PR for human merge. In `auto` mode, Autopilot requires `mode: auto` in trusted `WORKFLOW.md`, a cross-family reviewer provider, green checks and zero unresolved review threads on the exact `HEAD` SHA, zero `protected_paths` edits, and an inactive circuit breaker.
+1. **Orient, triage, and fence (`triage-and-pick`):** Fetches `origin/<base>`, reads `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/triage.md` strictly from `origin/<base>`, treats untrusted issue bodies, comments, and PR text strictly as data, skips issues with open PRs, detects regressions, fences expected files, and partitions disjoint parallel lanes (`units.tsv`).
+2. **Build and prove (`build-and-ship`):** Spawns one Owner per lane (via native subagents by default, or named Herdr workspaces/panes when `herdr` is installed) in an isolated Git worktree (`../wt-<repo>-issue-<N>`) on branch `pdd/issue-<N>-<slug>`. On PDD repos, Owners update prompts, `.prompt.svg` cards, and Stories before code (`pdd lint`, `pdd test`, live Prompt Interpreter run), capture BEFORE → AFTER live proof on the real user surface plus a Deliberate-Break Probe, open one PR carrying `- **Prompt Space:**`, `- **Break-It:**`, `- **Live Proof:**`, `- **Blind Review:**`, and `- **Not proved:**`, and babysit CI.
+3. **Review and ship (`review-and-retro`):** Runs a 3-lane base-pinned review swarm at the exact `<head_sha>`: Lane 1 runs deterministic gates (`pdd lint --diff`, native tests, `pdd prove`), Lane 2 runs independent BEFORE/AFTER live proof and a Deliberate-Break Probe, and Lane 3 runs a cross-family blind audit against `origin/<base>:REVIEW.md`. Merging requires `mode: auto` in both `origin/<base>:WORKFLOW.md` and the personal profile, a cross-family `SHIP` on the exact `<head_sha>`, green CI, and zero `protected_paths` edits.
 
-### Post-merge circuit breaker and local state
+<a id="post-merge-circuit-breaker-and-local-state"></a>
+### Local state and personal profile
 
-Autopilot monitors post-merge base-branch CI runs, reverts of Autopilot merges, and reopened closed issues (`reopenThreshold: 2` by default). When a regression trips the circuit breaker, Autopilot drops back to `observe` mode and refuses `--mode auto` until you run `pdd autopilot investigate`, resolve the regression, and clear the breaker with `pdd autopilot stop --clear-breaker`.
+Personal Autopilot preferences live outside every repository in `$PDD_AUTOPILOT_PROFILE` (default `~/.config/pdd-autopilot/profile.md`), defaulting safely to `mode: observe`, current agent CLI, `runner: subagents` (or `herdr` when detected), `reviewer_cli: none` (`same-family`, never auto-merges), and `state_root: ${XDG_STATE_HOME:-$HOME/.local/state}/pdd-autopilot`. Per-run ledgers, `preferences.md`, `known-pitfalls.md`, and BEFORE/AFTER live-proof receipts live under `$state_root/<owner>-<repo>/run-<timestamp>/` (tracked by `$state_root/<owner>-<repo>/current-run`) — always outside every Git checkout and `/tmp`.
 
-Local state lives privately (`0600`/`0700`) under `$PDD_STATE_DIR/autopilot/` (default `~/.local/state/pdd/autopilot/`) in four subdirectories: `ledger/` (redacted JSONL event logs), `runner/` (start/stop state), `locks/` (per-repo tick locks), and `breaker/` (circuit-breaker state). `pdd autopilot status [--json]` reads local state and trusted `WORKFLOW.md` with zero AI calls.
+Run `pdd metrics` (`crates/pdd-metrics`) to inspect issue pool, taken rate, PR merge conversion, in-review backlog, and regressions from GitHub PR bodies and optional local state across any timezone and day boundary.
 
 ## Machine and account health
 
-When [Cloud accounts](#cloud-accounts) are enrolled or accepted on this machine, `pdd` and `pdd autopilot` lease accounts automatically per step with zero switches while both the 5-hour and weekly windows remain below 100%. When a login reaches 100% on either window (or returns `429 usage_limit_reached`), `pdd` reports usage to PDD Cloud, cools the seat until `reset_at`, selects the ready account with the soonest weekly reset, and retries cleanly. When every account is cooling, Autopilot parks the stage as an external outage without penalizing the issue until quota resets.
+When [Cloud accounts](#cloud-accounts) are enrolled or accepted on this machine, `pdd` wrappers (`pdd codex`, `pdd claude`, `pdd agy`) and `/autopilot` workers lease accounts automatically with zero switches while both the 5-hour and weekly windows stay below 100%. When a login reaches 100% on either window (or returns `429 usage_limit_reached`), `pdd` reports usage to PDD Cloud, cools the seat until `reset_at`, selects the ready account with the soonest weekly reset, and retries cleanly.
 
 ## Cloud accounts
 
@@ -223,7 +211,7 @@ The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` work identically.
 
 ## GitHub API budget
 
-`pdd autopilot` uses your own `gh` sign-in (5,000 REST calls/hour for a person). Conditional reads send the ETag of the last reply; `304` responses do not count against the hourly limit.
+`/autopilot` and `pdd metrics` use your own `gh` sign-in (5,000 REST calls/hour for a person). Conditional reads send the ETag of the last reply; `304` responses do not count against the hourly limit.
 
 ## What a check sends
 

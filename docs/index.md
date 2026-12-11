@@ -11,7 +11,7 @@ New to PDD? Read the [README](../README.md), then the [Usage guide](USAGE.md).
 ## Do more
 
 - [CLI reference](cli.md): the everyday cheat sheet and every `pdd` command.
-- [Autopilot](AUTOPILOT.md): let PDD work on your GitHub issues with `/autopilot` or `pdd autopilot`.
+- [Autopilot](AUTOPILOT.md): turn GitHub issues into verified PRs with `/autopilot`, optional Herdr Mission-Control (`pdd install herdr`), and `pdd metrics`.
 - [Build a whole product](build-a-whole-product.md): multi-part maps, plans, topic contracts, and cross-part journeys.
 - [Workflows in depth](workflows.md): the four modes of `/pdd`, `pdd prove`, and Autopilot.
 - [Report a problem](ISSUES.md): how you or your agent files a clear issue about `pdd`.
@@ -21,7 +21,7 @@ New to PDD? Read the [README](../README.md), then the [Usage guide](USAGE.md).
 - [Product architecture](../product/architecture.md): system diagram, Rust crates, runtime host, journeys, and design rules.
 - [Product map](../product/map.md): parts, Stories, and journeys of PDD itself.
 - [Product plan](../product/plan.md): part boundaries, runs, and prompt ownership.
-- [Contracts index](../contracts/world.md): shared state ownership and topic contracts (`cli`, `accounts`, `setup`, `lint-and-prove`, `autopilot`).
+- [Contracts index](../contracts/world.md): shared state ownership and topic contracts (`cli`, `accounts`, `setup`, `lint-and-prove`).
 
 ## For agents
 

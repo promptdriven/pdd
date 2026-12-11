@@ -1,6 +1,6 @@
 # Report a problem with pdd
 
-Use this guide to report a problem with `pdd` itself: the Rust `pdd` CLI, `pdd draw`, `pdd lint`, `pdd prove`, the `/pdd` and `/autopilot` skills, `pdd autopilot`, `pdd accounts`, the Prompt Interpreter (`pdd test`, `pdd run`, `pdd lint --remote`, and the Prompt Interpreter MCP tools in `pdd mcp`), or these docs. Most issues are filed by coding agents alongside their users, so each step is written as an instruction an agent can follow.
+Use this guide to report a problem with `pdd` itself: the Rust `pdd` CLI, `pdd draw`, `pdd lint`, `pdd prove`, the `/pdd` and `/autopilot` skills, `pdd install herdr`, `pdd metrics`, `pdd accounts`, the Prompt Interpreter (`pdd test`, `pdd run`, `pdd lint --remote`, and the Prompt Interpreter MCP tools in `pdd mcp`), or these docs. Most issues are filed by coding agents alongside their users, so each step is written as an instruction an agent can follow.
 
 For a bug in your own project, use `/pdd` (`$pdd` in Codex). For Prompt Interpreter access, see [Access](../README.md#access).
 
@@ -57,7 +57,7 @@ Then collect:
 - **The goal.** What the person set out to do, in one sentence.
 - **The command.** The exact command that failed.
 - **The output.** The full output, copied verbatim as text, plus the exit code (`echo $?` immediately after the command).
-- **The link or ID.** The report link printed by `pdd test` (`https://…/r/…`), or a request ID printed by `pdd`. For an Autopilot issue, include the issue number and `pdd autopilot status --json` plus `git --version`.
+- **The link or ID.** The report link printed by `pdd test` (`https://…/r/…`), or a request ID printed by `pdd`. For an Autopilot or metrics issue, include the issue number and the output of `pdd autopilot --json`, `pdd metrics --window 24h --json`, and `git --version`.
 - **The expected result.** What the person expected to see.
 - **The smallest example.** The smallest repo or file set that reproduces the issue (for example, one plain-English `.prompt.md`, one Story with 2 criteria, and its scenario JSON). `pdd test --files` lists the exact files a check uploads.
 - **The agent.** The agent name and version (Claude Code, Codex, Antigravity, Gemini CLI), or `"none"` when run directly in a terminal.
@@ -107,7 +107,7 @@ Exit code: N
 What the person expected to see.
 
 ### Runtime link or run id
-Report link, request ID, or Autopilot status. Write "none" if none.
+Report link, request ID, or `pdd autopilot --json` / `pdd metrics` output. Write "none" if none.
 
 ### Smallest example
 Smallest repo or file shape that reproduces the problem.
