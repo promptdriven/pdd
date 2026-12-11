@@ -37,20 +37,8 @@ pub(crate) fn signal_to_exit_code(signal: &str) -> i32 {
     }
 }
 
-/// Check whether an OS process owned by the current user is alive (`kill(pid, 0) == 0`).
-pub(crate) fn default_is_pid_alive(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
+pub(crate) use crate::core::lock::default_is_pid_alive;
+
 pub const MIN_REUSABLE_LEASE_REMAINING_MS: i64 = 5 * 60 * 1000;
 
 const AUTO_FAIL_CLOSED_CODES: &[&str] = &[
