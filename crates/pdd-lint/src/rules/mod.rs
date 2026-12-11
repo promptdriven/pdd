@@ -5,7 +5,6 @@ pub mod prompt_rules;
 pub mod scenario_compile_lint;
 pub mod scope;
 
-use crate::plan_audit::audit_product_plan;
 use crate::rules::boundary_rules::{
     collect_plan_missing_prompt_findings, collect_product_boundary_findings,
     collect_world_key_findings, is_boundary_graph_input,
@@ -20,13 +19,10 @@ use crate::rules::prompt_rules::{
 };
 use crate::rules::scenario_compile_lint::collect_scenario_compile_findings;
 use crate::rules::scope::{
-    extract_bound_modules, is_app_map_path, is_eligible_production_code_file, is_example_dir,
-    is_fixture_dir, scenario_prompt_refs, LintScope, ScopeCaches,
+    extract_bound_modules, is_app_map_path, is_eligible_production_code_file, is_fixture_dir,
+    scenario_prompt_refs, LintScope, ScopeCaches,
 };
-use crate::story::{
-    collect_story_unbound_criteria_findings, is_candidate_scenario_json, is_lintable_story_path,
-    lint_story_with_options,
-};
+use crate::story::{is_candidate_scenario_json, is_lintable_story_path, lint_story_with_options};
 use crate::ui::{collect_svg_layout_findings, SvgLayoutRequest, SvgLayoutStats};
 use pdd_core::graph::product::WORLD_PATH;
 use pdd_core::ownership::{
@@ -378,7 +374,6 @@ pub struct ProjectLintRequest<'a> {
     pub workspace_policy: Option<&'a WorkspacePolicy>,
     pub trust_base_ref: Option<&'a str>,
     pub enforce_base_trust: bool,
-    pub require_full_story_criteria: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -1184,26 +1179,6 @@ pub fn lint_repo_project_with_svg(
             }
         }
     }
-    if req.require_full_story_criteria && !target_stories.is_empty() {
-        let unbound = collect_story_unbound_criteria_findings(
-            &target_stories,
-            &scoped_files,
-            |p| caches.get_full(&real_root, p),
-            false,
-        );
-        for item in unbound {
-            raw_findings.push(RawFinding::new(
-                item.file_path(),
-                item.line(),
-                item.order(),
-                item.code(),
-                item.category(),
-                item.default_severity(),
-                item.detail(),
-                None,
-            ));
-        }
-    }
 
     let target_scenarios: Vec<String> = if has_explicit_scope {
         scope_scenarios
@@ -1369,19 +1344,6 @@ pub fn lint_repo_project_with_svg(
             read_safe_utf8(&real_root, "product/plan.md", DEFAULT_MAX_FILE_BYTES)
         {
             if !plan_text.trim().is_empty() {
-                let map_text = if scoped_set.contains("product/map.md") {
-                    read_safe_utf8(&real_root, "product/map.md", DEFAULT_MAX_FILE_BYTES)
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let mentions_examples = map_text.to_ascii_lowercase().contains("examples")
-                    || plan_text.to_ascii_lowercase().contains("examples");
-                let prompt_files: Vec<(String, String)> = all_prompts
-                    .iter()
-                    .filter(|p| mentions_examples || !is_example_dir(p))
-                    .filter_map(|p| Some((p.clone(), caches.get_prompt(&real_root, p)?)))
-                    .collect();
                 let filter_product_by_prompt = if has_explicit_scope {
                     !scope_product_plan
                 } else {
@@ -1403,37 +1365,14 @@ pub fn lint_repo_project_with_svg(
                         raw_findings.push(item.raw);
                     }
                 }
-                if req.require_full_story_criteria {
-                    for item in audit_product_plan(&map_text, &plan_text, &prompt_files).findings()
+                for item in collect_plan_missing_prompt_findings(&plan_text, &scoped_set) {
+                    if !filter_product_by_prompt
+                        || item
+                            .related_prompts
+                            .iter()
+                            .any(|p| product_prompt_match_set.contains(p))
                     {
-                        if !filter_product_by_prompt
-                            || item
-                                .related_prompts()
-                                .iter()
-                                .any(|p| product_prompt_match_set.contains(p))
-                        {
-                            raw_findings.push(RawFinding::new(
-                                item.file_path(),
-                                item.line(),
-                                item.order(),
-                                item.code(),
-                                item.category(),
-                                "warn",
-                                item.detail(),
-                                None,
-                            ));
-                        }
-                    }
-                } else {
-                    for item in collect_plan_missing_prompt_findings(&plan_text, &scoped_set) {
-                        if !filter_product_by_prompt
-                            || item
-                                .related_prompts
-                                .iter()
-                                .any(|p| product_prompt_match_set.contains(p))
-                        {
-                            raw_findings.push(item.raw);
-                        }
+                        raw_findings.push(item.raw);
                     }
                 }
             }

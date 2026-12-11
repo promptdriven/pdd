@@ -10,6 +10,7 @@ export const VECTOR_DIRS = Object.freeze(['test/client-jit', 'tests/client-jit']
 const SCENARIO_DIRS = ['test/runtime', 'tests/runtime', 'tests'];
 const CASE_PATH = /(?:^|\/)(?:test|tests|user_stories)\//;
 const FILE_BYTES = 1024 * 1024;
+const CONTRACT_CAP_BYTES = 64 * 1024;
 const CAPTURE_BYTES = 32 * 1024 * 1024;
 const plainObject = value => value !== null && typeof value === 'object' &&
   [null, Object.prototype].includes(Object.getPrototypeOf(value));
@@ -36,10 +37,10 @@ function walk(root, dir, out, accept, depth = 0) {
   }
 }
 
-function readSource(root, path) {
+function readSource(root, path, maxBytes = FILE_BYTES) {
   try {
     const stat = lstatSync(join(root, path));
-    if (!stat.isFile() || stat.size > FILE_BYTES) return null;
+    if (!stat.isFile() || stat.size > maxBytes) return null;
     return readFileSync(join(root, path));
   } catch {
     return null;
@@ -54,10 +55,11 @@ export function captureRepository(root) {
   for (const dir of [...VECTOR_DIRS, ...SCENARIO_DIRS]) walk(root, dir, paths, path => path.endsWith('.json'));
   const sources = new Map();
   let total = 0;
-  const add = path => {
+  const add = (path, maxBytes = FILE_BYTES) => {
     if (isExcludedPromptSvgPath(path) || sources.has(path)) return;
-    const bytes = readSource(root, path);
-    if (!bytes || (total += bytes.byteLength) > CAPTURE_BYTES) return;
+    const bytes = readSource(root, path, maxBytes);
+    if (!bytes || total + bytes.byteLength > CAPTURE_BYTES) return;
+    total += bytes.byteLength;
     sources.set(path, bytes);
   };
   for (const path of paths) add(path);
@@ -66,7 +68,7 @@ export function captureRepository(root) {
     const path = pending.pop();
     for (const edge of dependencyLinks(path, sources.get(path).toString('utf8'))) {
       if (!sources.has(edge.path) && !CASE_PATH.test(edge.path)) {
-        add(edge.path);
+        add(edge.path, edge.path.endsWith('.prompt.md') ? FILE_BYTES : CONTRACT_CAP_BYTES);
         if (sources.has(edge.path) && edge.path.endsWith('.md')) pending.push(edge.path);
       }
     }
@@ -93,25 +95,36 @@ function scenarioStories(sources) {
 export function dependencyLinks(path, text) {
   const lines = String(text).split(/\r?\n/);
   let inDeps = false;
-  let fence = null;
+  let fenceChar = null;
+  let fenceLen = 0;
   const bodyLines = [];
   for (const line of lines) {
     const trimmed = line.trim();
-    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
-    if (fenceMatch) {
-      if (!fence) fence = fenceMatch[1][0];
-      else if (trimmed.startsWith(fence.repeat(3))) fence = null;
-      if (inDeps) bodyLines.push(line);
+    if (fenceChar) {
+      let closeLen = 0;
+      while (closeLen < trimmed.length && trimmed[closeLen] === fenceChar) closeLen += 1;
+      if (closeLen >= fenceLen && trimmed.slice(closeLen).trim() === '') {
+        fenceChar = null;
+        fenceLen = 0;
+      }
       continue;
     }
-    if (fence) {
-      if (inDeps) bodyLines.push(line);
+    const openFence = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    if (openFence && !(openFence[1][0] === '`' && openFence[2].includes('`'))) {
+      fenceChar = openFence[1][0];
+      fenceLen = openFence[1].length;
       continue;
     }
     if (inDeps) {
-      if (/^##\s+/.test(line) || /^<\/details>\s*$/i.test(trimmed)) break;
+      if (/^ {0,3}#{1,2}[ \t]+/.test(line)) break;
+      const detailsEnd = /<\/details\s*>/i.exec(line);
+      if (detailsEnd) {
+        const before = line.slice(0, detailsEnd.index);
+        if (before.trim()) bodyLines.push(before);
+        break;
+      }
       bodyLines.push(line);
-    } else if (/^## Dependencies[ \t]*$/.test(line)) {
+    } else if (/^ {0,3}##[ \t]+dependencies[ \t]*$/i.test(line)) {
       inDeps = true;
     }
   }
@@ -121,7 +134,7 @@ export function dependencyLinks(path, text) {
   for (const [, label, href] of body.matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g)) {
     if (/^[a-z]+:/i.test(href) || href.startsWith('#')) continue;
     let decoded;
-    try { decoded = decodeURI(href.split('#')[0]); } catch { continue; }
+    try { decoded = decodeURIComponent(href.split(/[?#]/, 1)[0]); } catch { continue; }
     const target = posix.normalize(posix.join(posix.dirname(path), decoded));
     if (!target || target.startsWith('..') || target.startsWith('/') || isExcludedPromptSvgPath(target)) continue;
     if ([...edges.values()].some(edge => edge.path === target)) continue;

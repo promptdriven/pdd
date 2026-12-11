@@ -284,7 +284,7 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
             .iter()
             .filter(|r| {
                 if family == "." {
-                    r.id == "try"
+                    r.id == "run"
                 } else {
                     r.prefix.first() == Some(&family)
                 }
@@ -737,4 +737,92 @@ fn workflow_metrics_block_sets_metrics_window_and_bad_keys_stop_autopilot() {
     assert_eq!(code, 2, "{s}");
     assert_eq!(s["error"], "unknown_key");
     assert!(s["message"].as_str().unwrap().contains("metrics.target"));
+}
+
+#[test]
+fn canonical_pdd_run_help_passthrough_and_removed_targets() {
+    use pdd_cli::parser::ResolvedDirectTarget;
+
+    let rt = |w: &str| match w {
+        "todo" => Some(ResolvedDirectTarget {
+            kind: "prompt".into(),
+            operand: "prompts/todo.prompt.md".into(),
+        }),
+        "my-story" => Some(ResolvedDirectTarget {
+            kind: "story".into(),
+            operand: "my-story".into(),
+        }),
+        _ => None,
+    };
+
+    // 1. pdd run --help <target> and pdd run --fresh --help <target> print run help (no bogus unknown option).
+    for words in [
+        &["run", "--help"][..],
+        &["run", "-h"],
+        &["run", "--help", "prompts/a.prompt.md"],
+        &["run", "--fresh", "--help", "prompts/a.prompt.md"],
+        &["run", ".", "--help"],
+    ] {
+        let p = parse_argv(&argv(words), rt).unwrap_or_else(|e| panic!("{words:?}: {}", e.message));
+        assert_eq!(p.local, "help", "{words:?}");
+        assert_eq!(p.help_prefix, vec!["run".to_string()], "{words:?}");
+        assert!(!p.show_all, "{words:?}");
+    }
+
+    // 2. pdd run --help --all, pdd run . --help --all, pdd run . --all --help all set show_all=true
+    //    and render identically to pdd . --help --all.
+    for words in [
+        &["run", "--help", "--all"][..],
+        &["run", "--all", "--help"],
+        &["run", ".", "--help", "--all"],
+        &["run", ".", "--all", "--help"],
+    ] {
+        let p = parse_argv(&argv(words), rt).unwrap_or_else(|e| panic!("{words:?}: {}", e.message));
+        assert_eq!(p.local, "help", "{words:?}");
+        assert_eq!(p.help_prefix, vec!["run".to_string()], "{words:?}");
+        assert!(p.show_all, "{words:?}");
+    }
+    let sb = sandbox();
+    let run_all = pdd(&sb, &["run", "--help", "--all"]);
+    let dot_all = pdd(&sb, &[".", "--help", "--all"]);
+    assert_eq!(run_all.code, 0);
+    assert_eq!(dot_all.code, 0);
+    assert_eq!(
+        run_all.stdout, dot_all.stdout,
+        "pdd run --help --all must match pdd . --help --all"
+    );
+    assert!(
+        !run_all.stdout.contains("app-map.json"),
+        "app-map.json must not appear in pdd run --help --all:\n{}",
+        run_all.stdout
+    );
+    assert!(
+        !run_all.stdout.contains("--product"),
+        "--product must not appear in pdd run --help --all:\n{}",
+        run_all.stdout
+    );
+
+    // 3. Post-target --help passes through for prompt targets and after `--` for Story targets.
+    let prompt_help = parse_argv(&argv(&["run", "prompts/a.prompt.md", "--help"]), rt).unwrap();
+    assert_eq!(prompt_help.local, "runtime-try");
+    assert_eq!(prompt_help.operands, vec!["prompts/a.prompt.md", "--help"]);
+    let slug_help = parse_argv(&argv(&["run", "todo", "--help"]), rt).unwrap();
+    assert_eq!(slug_help.local, "runtime-try");
+    assert_eq!(slug_help.operands, vec!["prompts/todo.prompt.md", "--help"]);
+
+    let story_passthrough = parse_argv(&argv(&["run", "my-story", "--", "--help"]), rt).unwrap();
+    assert_eq!(story_passthrough.local, "runtime-try");
+    assert_eq!(story_passthrough.operands, vec!["my-story", "--help"]);
+
+    // 4. app-map.json and pdd product are rejected cleanly (exit 2).
+    for words in [
+        &["run", "app-map.json"][..],
+        &["app-map.json"],
+        &["run", "--fresh", "app-map.json"],
+        &["product"],
+        &["product", "status"],
+    ] {
+        let err = parse_argv(&argv(words), rt).expect_err(&format!("{words:?} must fail"));
+        assert_eq!(err.exit_code, 2, "{words:?}");
+    }
 }

@@ -15,7 +15,7 @@ use pdd_core::ownership::{find_owners, run_owner};
 use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
 use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
-use pdd_infra::path::{join_posix, posix_basename, posix_dirname};
+use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::redact::cause_text;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_lint::runner::{run_local_lint_with_options, LocalLintRequest};
@@ -160,8 +160,7 @@ const DIFF_BASE_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
 ];
 
 fn is_standalone_program_target(word: &str) -> bool {
-    let lower = word.to_ascii_lowercase();
-    lower.ends_with(".prompt.md") || posix_basename(&lower) == "app-map.json"
+    word.to_ascii_lowercase().ends_with(".prompt.md")
 }
 
 fn validate_live_local_plan(
@@ -215,7 +214,7 @@ fn validate_live_local_plan(
             });
         if standalone_arg || solo_no_stories {
             write_stderr_safe(
-                "--live-local applies to Story runs, not standalone .prompt.md or app-map.json targets.\n",
+                "--live-local applies to Story runs, not standalone .prompt.md targets.\n",
             );
             return Err(2);
         }

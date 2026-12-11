@@ -476,14 +476,11 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
                     hs.summary
                 ));
             }
-        } else {
+        } else if !opts.exact_base {
             // Under `--exact-base`, never symlink caller's local dependency directories into
-            // the base worktree so base cannot inherit mutated caller dependencies.
-            let target_wts: Vec<&Path> = if opts.exact_base {
-                vec![head_worktree.as_path()]
-            } else {
-                vec![base_worktree.as_path(), head_worktree.as_path()]
-            };
+            // either worktree so base and head run under symmetric dependency isolation
+            // (preventing false `Proved` on zero-diff branches when caller deps exist).
+            let target_wts = [base_worktree.as_path(), head_worktree.as_path()];
             let (links, dirs) =
                 symlink_local_dependency_dirs(root, &target_wts, &tracked_from_base);
             linked_dep_links = links;

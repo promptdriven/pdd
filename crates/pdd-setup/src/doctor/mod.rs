@@ -10,21 +10,35 @@ use crate::install::path_diag::{
     CurrentInstallInfo, DiagnoseHostOptions, HostInstallRecord, LoginShellProbe, PathSelectedInfo,
     ProbeSpawnFn, UnscopedNpmInfo,
 };
-use crate::skills::executable_on_path;
+use crate::skills::{executable_on_path, find_executable_on_path};
 use checks::{check_mcp_health, check_skills_health, parse_semver};
 use pdd_infra::cli_version::{check_repo_cli_version, current_cli_version};
+use pdd_infra::fs_safe::{read_json_object_quiet, resolve_pdd_state_base};
 use pdd_infra::subprocess::{run_direct_command, ExecResult};
 use regex::Regex;
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use url::Url;
 
 const DEFAULT_TIMEOUT_MS: u64 = 1500;
+const DEFAULT_RUNTIME_URL: &str = "https://runtime.promptdriven.ai";
+const RUNTIME_CLIENT_PACKAGE_NAME: &str = "@promptdriven/runtime-client";
 pub const MIN_NODE_VERSION: [u64; 3] = [22, 16, 0];
 pub const MIN_NODE_VERSION_STR: &str = "22.16.0";
 const LEGACY_AUTO_BEGIN: &str = "# >>> pdd accounts auto >>>";
+const LEGACY_AUTO_END: &str = "# <<< pdd accounts auto <<<";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitProbeStatus {
+    Missing,
+    Broken,
+    Working { version: Option<String> },
+}
 
 pub fn is_supported_node_version(version: &str) -> bool {
     parse_semver(version).is_some_and(|v| v >= MIN_NODE_VERSION)
@@ -32,6 +46,35 @@ pub fn is_supported_node_version(version: &str) -> bool {
 
 pub fn probe_node_version_on_path(cwd: &Path, env: &BTreeMap<String, String>) -> Option<String> {
     probe_node_version(cwd, env, &default_spawn, DEFAULT_TIMEOUT_MS)
+}
+
+pub fn probe_git_on_path(cwd: &Path, env: &BTreeMap<String, String>) -> GitProbeStatus {
+    probe_git(cwd, env, &default_spawn, DEFAULT_TIMEOUT_MS, false)
+}
+
+fn os_git_install_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "xcode-select --install  (or: brew install git)"
+    } else if cfg!(target_os = "windows") {
+        "winget install Git.Git"
+    } else {
+        "sudo apt install git  (or: sudo dnf install git)"
+    }
+}
+
+fn has_legacy_auto_switch_block(text: &str) -> bool {
+    let mut in_block = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !in_block {
+            if trimmed == LEGACY_AUTO_BEGIN {
+                in_block = true;
+            }
+        } else if trimmed == LEGACY_AUTO_END {
+            return true;
+        }
+    }
+    false
 }
 
 fn find_legacy_shell_blocks(env: &BTreeMap<String, String>, home: &str) -> Vec<PathBuf> {
@@ -54,7 +97,7 @@ fn find_legacy_shell_blocks(env: &BTreeMap<String, String>, home: &str) -> Vec<P
         .into_iter()
         .filter(|p| {
             std::fs::read_to_string(p)
-                .map(|text| text.contains(LEGACY_AUTO_BEGIN))
+                .map(|text| has_legacy_auto_switch_block(&text))
                 .unwrap_or(false)
         })
         .collect()
@@ -108,13 +151,48 @@ pub struct DoctorInstallsCheck {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DoctorGitCheck {
+    pub status: String,
+    pub installed: bool,
+    pub working: bool,
+    pub version: Option<String>,
+    pub advisory: Option<String>,
+    pub remediation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorRuntimeClientCheck {
+    pub status: String,
+    pub installed: bool,
+    pub source: Option<String>,
+    pub version: Option<String>,
+    pub path: Option<String>,
+    pub advisory: Option<String>,
+    pub remediation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorCloudAccessCheck {
+    pub status: String,
+    pub ready: bool,
+    pub gh_authenticated: bool,
+    pub runtime_url: String,
+    pub enrolled_accounts: usize,
+    pub advisory: Option<String>,
+    pub remediation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DoctorChecks {
     pub runtime: DoctorRuntimeCheck,
+    pub git: DoctorGitCheck,
+    pub runtime_client: DoctorRuntimeClientCheck,
     pub version_pin: DoctorVersionPinCheck,
     pub installs: DoctorInstallsCheck,
     pub skills: DoctorSkillsCheck,
     pub mcp: DoctorMcpCheck,
     pub gh: DoctorGhCheck,
+    pub cloud_access: DoctorCloudAccessCheck,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -338,6 +416,420 @@ fn probe_node_version(
     let first = reply.stdout().lines().next().unwrap_or("").trim();
     let stripped = first.trim_start_matches(['v', 'V']);
     parse_semver(stripped).map(|_| stripped.to_string())
+}
+
+fn probe_git(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    spawn_fn: ProbeSpawnFn<'_>,
+    timeout_ms: u64,
+    use_bare_name: bool,
+) -> GitProbeStatus {
+    let Some(git_bin) = find_executable_on_path("git", env) else {
+        return GitProbeStatus::Missing;
+    };
+    let program = if use_bare_name {
+        "git".to_string()
+    } else {
+        git_bin.to_string_lossy().into_owned()
+    };
+    let args = vec!["--version".to_string()];
+    let reply = spawn_fn(&program, &args, cwd, env, timeout_ms);
+    if reply.timed_out()
+        || reply.spawn_error().is_some()
+        || reply.signal().is_some()
+        || reply.exit_code() != Some(0)
+    {
+        return GitProbeStatus::Broken;
+    }
+    let first = reply.stdout().lines().next().unwrap_or("").trim();
+    let version = first
+        .strip_prefix("git version ")
+        .or_else(|| first.strip_prefix("Git version "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    GitProbeStatus::Working { version }
+}
+
+fn check_git_health(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    spawn_fn: ProbeSpawnFn<'_>,
+    timeout_ms: u64,
+    has_spawn_override: bool,
+) -> (DoctorGitCheck, Vec<DoctorFinding>) {
+    let rem = os_git_install_hint();
+    match probe_git(cwd, env, spawn_fn, timeout_ms, has_spawn_override) {
+        GitProbeStatus::Working { version } => (
+            DoctorGitCheck {
+                status: "ok".to_string(),
+                installed: true,
+                working: true,
+                version,
+                advisory: None,
+                remediation: None,
+            },
+            Vec::new(),
+        ),
+        GitProbeStatus::Broken => {
+            let msg = "git is on PATH but `git --version` failed (install Git or finish macOS Xcode Command Line Tools)";
+            (
+                DoctorGitCheck {
+                    status: "warn".to_string(),
+                    installed: true,
+                    working: false,
+                    version: None,
+                    advisory: None,
+                    remediation: Some(rem.to_string()),
+                },
+                vec![DoctorFinding {
+                    check: "git".to_string(),
+                    severity: "warn".to_string(),
+                    code: "git-broken".to_string(),
+                    message: msg.to_string(),
+                    path: None,
+                    remediation: Some(rem.to_string()),
+                }],
+            )
+        }
+        GitProbeStatus::Missing => {
+            let advisory = "git not found on PATH";
+            (
+                DoctorGitCheck {
+                    status: "advisory".to_string(),
+                    installed: false,
+                    working: false,
+                    version: None,
+                    advisory: Some(advisory.to_string()),
+                    remediation: Some(rem.to_string()),
+                },
+                vec![DoctorFinding {
+                    check: "git".to_string(),
+                    severity: "advisory".to_string(),
+                    code: "git-missing".to_string(),
+                    message: advisory.to_string(),
+                    path: None,
+                    remediation: Some(rem.to_string()),
+                }],
+            )
+        }
+    }
+}
+
+fn validate_runtime_client_pkg(dir: &Path) -> Option<(PathBuf, String)> {
+    let pkg_json = dir.join("package.json");
+    let index_mjs = dir.join("src").join("index.mjs");
+    let runtime_index = dir.join("src").join("runtime").join("index.mjs");
+    if !pkg_json.is_file() || !index_mjs.is_file() || !runtime_index.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&pkg_json).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    if val.get("name").and_then(Value::as_str) != Some(RUNTIME_CLIENT_PACKAGE_NAME) {
+        return None;
+    }
+    let version = val
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| parse_semver(v).is_some())?;
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    Some((canon, version.to_string()))
+}
+
+fn check_runtime_client_health(
+    opts: &DoctorOptions<'_>,
+    home: &str,
+) -> (DoctorRuntimeClientCheck, Vec<DoctorFinding>) {
+    if let Some(explicit) = opts
+        .env
+        .get("PDD_RUNTIME_CLIENT_PATH")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let cand = PathBuf::from(explicit);
+        if let Some((dir, version)) = validate_runtime_client_pkg(&cand) {
+            return (
+                DoctorRuntimeClientCheck {
+                    status: "ok".to_string(),
+                    installed: true,
+                    source: Some("env".to_string()),
+                    version: Some(version),
+                    path: Some(dir.to_string_lossy().into_owned()),
+                    advisory: None,
+                    remediation: None,
+                },
+                Vec::new(),
+            );
+        }
+        let msg = format!(
+            "PDD_RUNTIME_CLIENT_PATH \"{}\" is not a valid {RUNTIME_CLIENT_PACKAGE_NAME} package",
+            clean_diag_text(&shorten_home_path(explicit, Some(home)))
+        );
+        let rem =
+            "Unset PDD_RUNTIME_CLIENT_PATH or point it to a valid @promptdriven/runtime-client package";
+        return (
+            DoctorRuntimeClientCheck {
+                status: "warn".to_string(),
+                installed: false,
+                source: Some("env".to_string()),
+                version: None,
+                path: Some(explicit.to_string()),
+                advisory: None,
+                remediation: Some(rem.to_string()),
+            },
+            vec![DoctorFinding {
+                check: "runtime_client".to_string(),
+                severity: "warn".to_string(),
+                code: "runtime-client-override-invalid".to_string(),
+                message: msg,
+                path: Some(explicit.to_string()),
+                remediation: Some(rem.to_string()),
+            }],
+        );
+    }
+
+    let managed_base = opts
+        .env
+        .get("PDD_RUNTIME_CLIENT_HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| (!home.is_empty()).then(|| Path::new(home).join(".pdd/runtime-client")));
+    if let Some(base) = managed_base {
+        for cand in [
+            base.join("current/node_modules/@promptdriven/runtime-client"),
+            base.join("current"),
+        ] {
+            if let Some((dir, version)) = validate_runtime_client_pkg(&cand) {
+                return (
+                    DoctorRuntimeClientCheck {
+                        status: "ok".to_string(),
+                        installed: true,
+                        source: Some("managed".to_string()),
+                        version: Some(version),
+                        path: Some(dir.to_string_lossy().into_owned()),
+                        advisory: None,
+                        remediation: None,
+                    },
+                    Vec::new(),
+                );
+            }
+        }
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(root) = opts.package_root {
+        roots.push(root.to_path_buf());
+    }
+    if let Some(env_root) = opts
+        .env
+        .get("PDD_PACKAGE_ROOT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        roots.push(PathBuf::from(env_root));
+    }
+    if let Some(exe) = opts.current_bin {
+        let canon = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        for anc in canon.ancestors().skip(1).take(6) {
+            roots.push(anc.to_path_buf());
+        }
+    }
+    for root in roots {
+        for (source, cand) in [
+            ("vendor", root.join("runtime-jit/vendor/runtime-client")),
+            (
+                "package",
+                root.join("node_modules/@promptdriven/runtime-client"),
+            ),
+        ] {
+            if let Some((dir, version)) = validate_runtime_client_pkg(&cand) {
+                return (
+                    DoctorRuntimeClientCheck {
+                        status: "ok".to_string(),
+                        installed: true,
+                        source: Some(source.to_string()),
+                        version: Some(version),
+                        path: Some(dir.to_string_lossy().into_owned()),
+                        advisory: None,
+                        remediation: None,
+                    },
+                    Vec::new(),
+                );
+            }
+        }
+    }
+
+    let advisory =
+        "@promptdriven/runtime-client cache not staged yet (stages on first hosted run, or run `pdd setup`)";
+    let rem = "pdd setup";
+    (
+        DoctorRuntimeClientCheck {
+            status: "advisory".to_string(),
+            installed: false,
+            source: None,
+            version: None,
+            path: None,
+            advisory: Some(advisory.to_string()),
+            remediation: Some(rem.to_string()),
+        },
+        vec![DoctorFinding {
+            check: "runtime_client".to_string(),
+            severity: "advisory".to_string(),
+            code: "runtime-client-not-staged".to_string(),
+            message: advisory.to_string(),
+            path: None,
+            remediation: Some(rem.to_string()),
+        }],
+    )
+}
+
+fn validate_runtime_url_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|_| "invalid URL".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("embedded credentials are not allowed".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("query strings and fragments are not allowed".to_string());
+    }
+    if !parsed.path().is_empty() && parsed.path() != "/" {
+        return Err("path segments are not allowed".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "missing host".to_string())?;
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
+        return Err("only https:// or loopback http:// is allowed".to_string());
+    }
+    let mut origin = format!("{}://{host}", parsed.scheme());
+    if let Some(port) = parsed.port() {
+        origin.push_str(&format!(":{port}"));
+    }
+    Ok(origin)
+}
+
+fn check_cloud_access_health(
+    env: &BTreeMap<String, String>,
+    home: &str,
+    gh_check: &DoctorGhCheck,
+) -> (DoctorCloudAccessCheck, Vec<DoctorFinding>) {
+    let raw_url = env
+        .get("PDD_RUNTIME_URL")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_RUNTIME_URL);
+
+    let mut env_copy = env.clone();
+    if !home.is_empty() {
+        env_copy
+            .entry("HOME".to_string())
+            .or_insert_with(|| home.to_string());
+    }
+    let state_base = resolve_pdd_state_base(&env_copy);
+    let enrolled_accounts = if state_base.as_os_str().is_empty() {
+        0
+    } else {
+        read_json_object_quiet(&state_base.join("accounts-state.json"))
+            .and_then(|obj| obj.get("accounts").and_then(Value::as_array).map(Vec::len))
+            .unwrap_or(0)
+    };
+
+    let runtime_url = match validate_runtime_url_origin(raw_url) {
+        Ok(origin) => origin,
+        Err(reason) => {
+            let msg = format!(
+                "Invalid PDD_RUNTIME_URL \"{}\" ({reason})",
+                clean_diag_text(raw_url)
+            );
+            let rem = "Unset PDD_RUNTIME_URL or set it to a valid https:// origin";
+            return (
+                DoctorCloudAccessCheck {
+                    status: "warn".to_string(),
+                    ready: false,
+                    gh_authenticated: gh_check.authenticated,
+                    runtime_url: raw_url.to_string(),
+                    enrolled_accounts,
+                    advisory: None,
+                    remediation: Some(rem.to_string()),
+                },
+                vec![DoctorFinding {
+                    check: "cloud_access".to_string(),
+                    severity: "warn".to_string(),
+                    code: "cloud-runtime-url-invalid".to_string(),
+                    message: msg,
+                    path: None,
+                    remediation: Some(rem.to_string()),
+                }],
+            );
+        }
+    };
+
+    if !gh_check.authenticated {
+        let advisory =
+            "GitHub CLI not signed in (optional; needed for PDD Cloud waitlist & live runs)";
+        let rem = "gh auth login && pdd request-access";
+        return (
+            DoctorCloudAccessCheck {
+                status: "advisory".to_string(),
+                ready: false,
+                gh_authenticated: false,
+                runtime_url,
+                enrolled_accounts,
+                advisory: Some(advisory.to_string()),
+                remediation: Some(rem.to_string()),
+            },
+            vec![DoctorFinding {
+                check: "cloud_access".to_string(),
+                severity: "advisory".to_string(),
+                code: "cloud-access-unauthenticated".to_string(),
+                message: advisory.to_string(),
+                path: None,
+                remediation: Some(rem.to_string()),
+            }],
+        );
+    }
+
+    if enrolled_accounts > 0 {
+        return (
+            DoctorCloudAccessCheck {
+                status: "ok".to_string(),
+                ready: true,
+                gh_authenticated: true,
+                runtime_url,
+                enrolled_accounts,
+                advisory: None,
+                remediation: None,
+            },
+            Vec::new(),
+        );
+    }
+
+    let advisory = "gh signed in — run `pdd request-access --status` to check PDD Cloud access";
+    let rem = "pdd request-access --status";
+    (
+        DoctorCloudAccessCheck {
+            status: "advisory".to_string(),
+            ready: false,
+            gh_authenticated: true,
+            runtime_url,
+            enrolled_accounts,
+            advisory: Some(advisory.to_string()),
+            remediation: Some(rem.to_string()),
+        },
+        vec![DoctorFinding {
+            check: "cloud_access".to_string(),
+            severity: "advisory".to_string(),
+            code: "cloud-access-unverified".to_string(),
+            message: advisory.to_string(),
+            path: None,
+            remediation: Some(rem.to_string()),
+        }],
+    )
 }
 
 pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
@@ -621,6 +1113,18 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
         });
     }
 
+    let (git_check, git_findings) = check_git_health(
+        opts.cwd,
+        opts.env,
+        spawn_fn,
+        timeout,
+        opts.spawn_override.is_some(),
+    );
+    findings.extend(git_findings);
+
+    let (runtime_client_check, runtime_client_findings) = check_runtime_client_health(opts, &home);
+    findings.extend(runtime_client_findings);
+
     let (skills_check, skills_findings) = check_skills_health(
         opts.package_root,
         opts.env,
@@ -634,6 +1138,10 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
 
     let (gh_check, gh_findings) = check_gh_health(opts.cwd, opts.env, &home, spawn_fn, timeout);
     findings.extend(gh_findings);
+
+    let (cloud_access_check, cloud_access_findings) =
+        check_cloud_access_health(opts.env, &home, &gh_check);
+    findings.extend(cloud_access_findings);
 
     let installs_check = DoctorInstallsCheck {
         status: if install_diag.has_conflict || !legacy_shell_blocks.is_empty() {
@@ -682,11 +1190,14 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
         },
         checks: DoctorChecks {
             runtime: runtime_check,
+            git: git_check,
+            runtime_client: runtime_client_check,
             version_pin: version_pin_check,
             installs: installs_check,
             skills: skills_check,
             mcp: mcp_check,
             gh: gh_check,
+            cloud_access: cloud_access_check,
         },
         findings,
         remediations: all_remediations,
@@ -700,10 +1211,13 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
 
     let fmt = |p: &str| clean_diag_text(&shorten_home_path(p, home));
     let runtime = &report.checks.runtime;
+    let git = &report.checks.git;
+    let runtime_client = &report.checks.runtime_client;
     let installs = &report.checks.installs;
     let skills = &report.checks.skills;
     let mcp = &report.checks.mcp;
     let gh = &report.checks.gh;
+    let cloud_access = &report.checks.cloud_access;
 
     let safe_version = clean_diag_text(runtime.pdd_version.as_deref().unwrap_or("unknown"));
     let mut lines = vec![format!("pdd doctor ({safe_version})"), String::new()];
@@ -746,6 +1260,65 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
     ));
     if let Some(ref rem) = runtime.remediation {
         lines.push(format!("    fix: {}", clean_diag_text(rem)));
+    }
+
+    match git.status.as_str() {
+        "ok" => {
+            let ver = git
+                .version
+                .as_deref()
+                .map(|v| format!("git {}", clean_diag_text(v)))
+                .unwrap_or_else(|| "git found".to_string());
+            lines.push(format!("✓ Git             {ver}"));
+        }
+        "warn" => {
+            lines.push(
+                "⚠ Git             git on PATH failed `git --version` (stub or broken install)"
+                    .to_string(),
+            );
+            if let Some(ref rem) = git.remediation {
+                lines.push(format!("    fix: {}", clean_diag_text(rem)));
+            }
+        }
+        _ => {
+            let hint = git
+                .remediation
+                .as_deref()
+                .map(|r| format!(" — {}", clean_diag_text(r)))
+                .unwrap_or_default();
+            let adv = clean_diag_text(git.advisory.as_deref().unwrap_or("git not found on PATH"));
+            lines.push(format!("– Git             {adv}{hint}"));
+        }
+    }
+
+    match runtime_client.status.as_str() {
+        "ok" => {
+            let ver = clean_diag_text(runtime_client.version.as_deref().unwrap_or("unknown"));
+            let src = clean_diag_text(runtime_client.source.as_deref().unwrap_or("managed"));
+            lines.push(format!(
+                "✓ Runtime client  {RUNTIME_CLIENT_PACKAGE_NAME}@{ver} ({src})"
+            ));
+        }
+        "warn" => {
+            let detail = runtime_client
+                .path
+                .as_deref()
+                .map(|p| format!("invalid override ({})", fmt(p)))
+                .unwrap_or_else(|| "invalid configuration".to_string());
+            lines.push(format!("⚠ Runtime client  {detail}"));
+            if let Some(ref rem) = runtime_client.remediation {
+                lines.push(format!("    fix: {}", clean_diag_text(rem)));
+            }
+        }
+        _ => {
+            let adv = clean_diag_text(
+                runtime_client
+                    .advisory
+                    .as_deref()
+                    .unwrap_or("@promptdriven/runtime-client cache not staged yet"),
+            );
+            lines.push(format!("– Runtime client  {adv}"));
+        }
     }
 
     let version_pin = &report.checks.version_pin;
@@ -1047,6 +1620,34 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
             .unwrap_or_default();
         let adv = clean_diag_text(gh.advisory.as_deref().unwrap_or(""));
         lines.push(format!("{gh_icon} GitHub CLI      {adv}{hint}"));
+    }
+
+    match cloud_access.status.as_str() {
+        "ok" => {
+            let n = cloud_access.enrolled_accounts;
+            lines.push(format!(
+                "✓ PDD Cloud       gh authenticated · {n} account{} cached",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        "warn" => {
+            lines.push(format!(
+                "⚠ PDD Cloud       invalid PDD_RUNTIME_URL ({})",
+                clean_diag_text(&cloud_access.runtime_url)
+            ));
+            if let Some(ref rem) = cloud_access.remediation {
+                lines.push(format!("    fix: {}", clean_diag_text(rem)));
+            }
+        }
+        _ => {
+            let adv = clean_diag_text(
+                cloud_access
+                    .advisory
+                    .as_deref()
+                    .unwrap_or("run `pdd request-access --status` to check PDD Cloud access"),
+            );
+            lines.push(format!("– PDD Cloud       {adv}"));
+        }
     }
 
     lines.push(String::new());

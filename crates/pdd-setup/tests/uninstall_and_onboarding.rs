@@ -1,6 +1,13 @@
 use pdd_setup::doctor::{collect_doctor_report, format_doctor_report, DoctorOptions};
-use pdd_setup::uninstall::{plan_uninstall, run_uninstall, UninstallOptions};
-use pdd_setup::{run_setup, run_setup_with_hooks, RunSetupOptions, SetupHooks};
+use pdd_setup::skills::{setup_skills, SetupSkillsOptions};
+use pdd_setup::uninstall::{
+    plan_uninstall, plan_uninstall_with_skills_dirs, run_uninstall, run_uninstall_with_skills_dirs,
+    UninstallOptions,
+};
+use pdd_setup::{
+    run_setup, run_setup_with_cloud_status, run_setup_with_hooks, CloudAccessStatus,
+    RunSetupOptions, SetupHooks,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Cursor;
@@ -63,10 +70,17 @@ fn uninstall_dry_run_real_run_idempotent_and_preserves_user_data_and_symlink_tar
     )
     .unwrap();
 
-    // Managed runtime-client cache + PDD state dir containing a symlink into ~/.codex/auth.json!
-    let rc_dir = home.join(".pdd/runtime-client/current");
-    fs::create_dir_all(&rc_dir).unwrap();
-    fs::write(rc_dir.join("marker.txt"), "cached\n").unwrap();
+    // Managed runtime-client cache + ~/.pdd/runtime + PDD state dir containing a symlink into ~/.codex/auth.json!
+    let rc_pkg = home.join(".pdd/runtime-client/current/node_modules/@promptdriven/runtime-client");
+    fs::create_dir_all(&rc_pkg).unwrap();
+    fs::write(
+        rc_pkg.join("package.json"),
+        r#"{"name":"@promptdriven/runtime-client","version":"2.4.0"}"#,
+    )
+    .unwrap();
+    let rt_dir = home.join(".pdd/runtime/client-jit");
+    fs::create_dir_all(&rt_dir).unwrap();
+    fs::write(rt_dir.join("inventory.sqlite"), "").unwrap();
 
     let state_dir = home.join(".local/state/pdd");
     fs::create_dir_all(state_dir.join("codex-home")).unwrap();
@@ -150,6 +164,7 @@ fn uninstall_dry_run_real_run_idempotent_and_preserves_user_data_and_symlink_tar
     assert!(dry_text.contains("MCP entry (Codex)"), "{dry_text}");
     assert!(dry_text.contains("MCP entry (Claude Code)"), "{dry_text}");
     assert!(dry_text.contains("Runtime client cache:"), "{dry_text}");
+    assert!(dry_text.contains("Runtime state folder:"), "{dry_text}");
     assert!(dry_text.contains("PDD state folder:"), "{dry_text}");
     assert!(dry_text.contains("Legacy shell block:"), "{dry_text}");
     assert!(home.join(".agents/skills/pdd/SKILL.md").is_file());
@@ -187,6 +202,8 @@ fn uninstall_dry_run_real_run_idempotent_and_preserves_user_data_and_symlink_tar
     assert!(!home.join(".agents/skills/pdd").exists());
     assert!(!home.join(".claude/skills/pdd").exists());
     assert!(!home.join(".pdd/runtime-client").exists());
+    assert!(!home.join(".pdd/runtime").exists());
+    assert!(!home.join(".pdd").exists());
     assert!(!state_dir.exists());
 
     // Verify user data and symlink targets are 100% intact!
@@ -383,6 +400,10 @@ fn uninstall_protects_foreign_overrides_preserves_adjacent_exports_restores_befo
         "{}",
         String::from_utf8_lossy(&err2)
     );
+    assert!(
+        real_state.join("skills-sync.json").is_file(),
+        "state_dir MUST be preserved when Claude gateway restore fails"
+    );
 }
 
 #[cfg(unix)]
@@ -461,5 +482,536 @@ fn setup_never_reports_ready_when_prereqs_or_prestaging_need_action() {
     assert!(
         text2.contains("@promptdriven/runtime-client pre-staging"),
         "{text2}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_safety_guards_reject_generic_git_subdirs_and_foreign_default_dirs_and_accept_real_overrides(
+) {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // 1. Generic state.json without PDD keys and bare current/ without @promptdriven/runtime-client MUST be refused.
+    let generic_state = tmp.path().join("my-app-state");
+    fs::create_dir_all(generic_state.join("accounts")).unwrap();
+    fs::write(generic_state.join("state.json"), r#"{"app":"my-app"}"#).unwrap();
+
+    let generic_rc = tmp.path().join("my-app-rc");
+    fs::create_dir_all(generic_rc.join("current")).unwrap();
+    fs::write(generic_rc.join("current/marker.txt"), "not pdd\n").unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_STATE_DIR".to_string(),
+        generic_state.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PDD_RUNTIME_CLIENT_HOME".to_string(),
+        generic_rc.to_string_lossy().into_owned(),
+    );
+    let plan = plan_uninstall(&env);
+    assert!(
+        plan.state_dir.is_none(),
+        "generic state.json + accounts/ must NOT prove PDD ownership"
+    );
+    assert!(
+        plan.runtime_client_dir.is_none(),
+        "bare current/ without @promptdriven/runtime-client must NOT prove PDD ownership"
+    );
+    assert!(
+        !plan.skipped_warnings.is_empty(),
+        "skipped dirs must emit warnings"
+    );
+
+    // 2. Subdirectory inside a git repository MUST NEVER be deleted even with PDD markers!
+    let repo = tmp.path().join("git-repo");
+    let repo_sub_state = repo.join("nested/state");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&repo_sub_state).unwrap();
+    fs::write(repo_sub_state.join("accounts-state.json"), "{}\n").unwrap();
+    let mut env_git = BTreeMap::new();
+    env_git.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env_git.insert(
+        "PDD_STATE_DIR".to_string(),
+        repo_sub_state.to_string_lossy().into_owned(),
+    );
+    let plan_git = plan_uninstall(&env_git);
+    assert!(
+        plan_git.state_dir.is_none(),
+        "subdir inside a git checkout must never be scheduled for deletion"
+    );
+
+    // 3. Foreign files inside DEFAULT ~/.local/state/pdd, ~/.pdd/runtime-client, and ~/.pdd/runtime MUST block deletion!
+    let default_state = home.join(".local/state/pdd");
+    fs::create_dir_all(&default_state).unwrap();
+    fs::write(default_state.join("accounts-state.json"), "{}\n").unwrap();
+    fs::write(default_state.join("user-precious.txt"), "keep\n").unwrap();
+
+    let default_rc = home.join(".pdd/runtime-client");
+    fs::create_dir_all(&default_rc).unwrap();
+    fs::write(default_rc.join(".pdd-owned"), "1\n").unwrap();
+    fs::write(default_rc.join("user-notes.md"), "keep\n").unwrap();
+
+    let default_rt = home.join(".pdd/runtime");
+    fs::create_dir_all(default_rt.join("client-jit")).unwrap();
+    fs::write(default_rt.join("user-extra.txt"), "keep\n").unwrap();
+
+    let mut env_default = BTreeMap::new();
+    env_default.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    let plan_def = plan_uninstall(&env_default);
+    assert!(
+        plan_def.state_dir.is_none(),
+        "default state dir with foreign file must be skipped"
+    );
+    assert!(
+        plan_def.runtime_client_dir.is_none(),
+        "default runtime-client dir with foreign file must be skipped"
+    );
+    assert!(
+        plan_def.runtime_dir.is_none(),
+        "default ~/.pdd/runtime dir with foreign file must be skipped"
+    );
+    assert_eq!(plan_def.skipped_warnings.len(), 3);
+
+    // 4. Real PDD overrides with accounts-state.json/claude-runtime/agy-runtime and refresh.lock/.prev-* ARE accepted!
+    let real_state = tmp.path().join("real-pdd-state");
+    fs::create_dir_all(real_state.join("claude-runtime")).unwrap();
+    fs::create_dir_all(real_state.join("agy-runtime")).unwrap();
+    fs::write(real_state.join("accounts-state.json"), "{}\n").unwrap();
+
+    let real_rc = tmp.path().join("real-pdd-rc");
+    fs::create_dir_all(real_rc.join(".prev-12345-abcdef")).unwrap();
+    fs::write(real_rc.join("refresh.lock"), r#"{"pid":1,"at_secs":1}"#).unwrap();
+
+    let mut env_real = BTreeMap::new();
+    env_real.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env_real.insert(
+        "PDD_STATE_DIR".to_string(),
+        real_state.to_string_lossy().into_owned(),
+    );
+    env_real.insert(
+        "PDD_RUNTIME_CLIENT_HOME".to_string(),
+        real_rc.to_string_lossy().into_owned(),
+    );
+    let plan_real = plan_uninstall(&env_real);
+    assert_eq!(plan_real.state_dir.as_deref(), Some(real_state.as_path()));
+    assert_eq!(
+        plan_real.runtime_client_dir.as_deref(),
+        Some(real_rc.as_path())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_calls_claude_restore_even_when_plan_is_empty_and_cleans_custom_skills_dir() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("work");
+    let custom_dir = tmp.path().join("custom-skills");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&custom_dir).unwrap();
+
+    // Unrelated user skill in the custom dir must survive uninstall.
+    let user_skill = custom_dir.join("my-own-skill/SKILL.md");
+    fs::create_dir_all(user_skill.parent().unwrap()).unwrap();
+    fs::write(&user_skill, "# Custom user skill\n").unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+
+    // 1. Empty plan: --dry-run must NOT call restore_claude_gateway; --yes MUST call it and propagate errors.
+    assert!(plan_uninstall(&env).is_empty());
+    let mut called = 0usize;
+    {
+        let mut restore = || -> Result<(), String> {
+            called += 1;
+            Ok(())
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_uninstall(
+            &UninstallOptions {
+                env: &env,
+                yes: true,
+                dry_run: true,
+                interactive: false,
+            },
+            Some(&mut restore),
+            Cursor::new(Vec::<u8>::new()),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            called, 0,
+            "dry-run must never invoke restore_claude_gateway"
+        );
+    }
+    {
+        let mut restore = || -> Result<(), String> {
+            called += 1;
+            Err("empty-plan restore failure".to_string())
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_uninstall(
+            &UninstallOptions {
+                env: &env,
+                yes: true,
+                dry_run: false,
+                interactive: false,
+            },
+            Some(&mut restore),
+            Cursor::new(Vec::<u8>::new()),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(
+            called, 1,
+            "real uninstall on empty plan must invoke restore"
+        );
+        assert_eq!(code, 1, "empty-plan restore error must return exit 1");
+        assert!(String::from_utf8_lossy(&err).contains("empty-plan restore failure"));
+    }
+
+    // 2. Installing with --skills-dir records the custom dir in state and uninstall removes PDD skills cleanly!
+    let custom_str = custom_dir.to_string_lossy().into_owned();
+    let res = setup_skills(&SetupSkillsOptions {
+        package_root: None,
+        cwd: &cwd,
+        home: &home,
+        claude_config_dir: None,
+        codex_home: None,
+        skills_dir: Some(&custom_str),
+        env: &env,
+    })
+    .unwrap();
+    assert!(res.iter().all(|r| r.error.is_none()));
+    assert!(custom_dir.join("pdd/SKILL.md").is_file());
+    assert!(custom_dir.join("autopilot/SKILL.md").is_file());
+    assert!(home
+        .join(".local/state/pdd/custom-skills-dirs.json")
+        .is_file());
+
+    let plan = plan_uninstall(&env);
+    assert!(
+        plan.skills.iter().any(|s| s.path == custom_dir.join("pdd")),
+        "plan_uninstall must discover tracked custom --skills-dir: {:?}",
+        plan.skills
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_uninstall(
+        &UninstallOptions {
+            env: &env,
+            yes: true,
+            dry_run: false,
+            interactive: false,
+        },
+        None,
+        Cursor::new(Vec::<u8>::new()),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert!(!custom_dir.join("pdd").exists());
+    assert!(!custom_dir.join("autopilot").exists());
+    assert!(
+        user_skill.is_file(),
+        "unrelated user skill in custom --skills-dir must stay intact"
+    );
+
+    // 3. Explicit extra_skills_dirs works even when state_dir was deleted beforehand.
+    let explicit_dir = tmp.path().join("explicit-skills");
+    fs::create_dir_all(explicit_dir.join("pdd")).unwrap();
+    fs::write(
+        explicit_dir.join("pdd/SKILL.md"),
+        "---\nname: pdd\nmetadata:\n  pdd-skills: 0.1.68\n---\n",
+    )
+    .unwrap();
+    let extra_plan = plan_uninstall_with_skills_dirs(&env, std::slice::from_ref(&explicit_dir));
+    assert!(extra_plan
+        .skills
+        .iter()
+        .any(|s| s.path == explicit_dir.join("pdd")));
+    let mut out3 = Vec::new();
+    let mut err3 = Vec::new();
+    let code3 = run_uninstall_with_skills_dirs(
+        &UninstallOptions {
+            env: &env,
+            yes: true,
+            dry_run: false,
+            interactive: false,
+        },
+        std::slice::from_ref(&explicit_dir),
+        None,
+        Cursor::new(Vec::<u8>::new()),
+        &mut out3,
+        &mut err3,
+    );
+    assert_eq!(code3, 0);
+    assert!(!explicit_dir.join("pdd").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_checks_new_signals() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("work");
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+
+    // 1. Xcode CLT git stub (exists and executable, but `git --version` exits 1) -> caught by BOTH setup and doctor!
+    write_exec(
+        &bin.join("git"),
+        "#!/bin/sh\necho 'xcode-select: note: No developer tools were found' >&2\nexit 1\n",
+    );
+    write_exec(&bin.join("node"), "#!/bin/sh\necho v22.16.0\n");
+    write_exec(&bin.join("claude"), "#!/bin/sh\nexit 0\n");
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert("PATH".to_string(), bin.to_string_lossy().into_owned());
+    env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+    env.insert("GH_TOKEN".to_string(), "gho_test_token".to_string());
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_setup(
+        &RunSetupOptions {
+            package_root: None,
+            current_bin: Some(tmp.path().join("pdd").as_path()),
+            cwd: &cwd,
+            env: &env,
+            yes: true,
+            update: false,
+            interactive: false,
+            skills_dir: None,
+            skip_host_warnings: true,
+        },
+        Cursor::new(Vec::<u8>::new()),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0);
+    let text = String::from_utf8_lossy(&out);
+    assert!(!text.contains("Step 6/6 — Ready!"), "{text}");
+    assert!(
+        text.contains("Needs action (git)"),
+        "broken git stub must trigger Needs action: {text}"
+    );
+
+    // Doctor reports git-broken (warn, exit 1), and ignores substring-only legacy shell comments!
+    fs::write(
+        home.join(".zshrc"),
+        "# comment mentioning # >>> pdd accounts auto >>> inline\nexport FOO=1\n",
+    )
+    .unwrap();
+    let doc_broken = collect_doctor_report(&DoctorOptions {
+        package_root: None,
+        current_bin: Some(tmp.path().join("pdd").as_path()),
+        cwd: &cwd,
+        env: &env,
+        home: Some(&home),
+        json: false,
+        check_login_shells: false,
+        probe_timeout_ms: Some(1000),
+        node_version: Some("22.16.0"),
+        system_roots: Some(&[]),
+        login_shells: Some(&[]),
+        uid_override: None,
+        spawn_override: None,
+    });
+    assert_eq!(doc_broken.exit_code, 1);
+    assert_eq!(doc_broken.checks.git.status, "warn");
+    assert!(!doc_broken.checks.git.working);
+    assert!(doc_broken.findings.iter().any(|f| f.code == "git-broken"));
+    assert!(
+        !doc_broken
+            .findings
+            .iter()
+            .any(|f| f.code == "legacy-shell-block"),
+        "substring comment must not trigger legacy-shell-block"
+    );
+    assert_eq!(doc_broken.checks.runtime_client.status, "advisory");
+    assert_eq!(doc_broken.checks.cloud_access.status, "advisory");
+
+    // 2. Working git + managed runtime-client + accounts-state.json -> doctor passes all new checks cleanly!
+    write_exec(&bin.join("git"), "#!/bin/sh\necho 'git version 2.45.0'\n");
+    let rc_pkg = home.join(".pdd/runtime-client/current/node_modules/@promptdriven/runtime-client");
+    fs::create_dir_all(rc_pkg.join("src/runtime")).unwrap();
+    fs::write(
+        rc_pkg.join("package.json"),
+        r#"{"name":"@promptdriven/runtime-client","version":"2.4.0"}"#,
+    )
+    .unwrap();
+    fs::write(rc_pkg.join("src/index.mjs"), "export {};\n").unwrap();
+    fs::write(rc_pkg.join("src/runtime/index.mjs"), "export {};\n").unwrap();
+    fs::create_dir_all(home.join(".local/state/pdd")).unwrap();
+    fs::write(
+        home.join(".local/state/pdd/accounts-state.json"),
+        r#"{"accounts":[{"account_id":"a1"}]}"#,
+    )
+    .unwrap();
+
+    let doc_ok = collect_doctor_report(&DoctorOptions {
+        package_root: None,
+        current_bin: Some(tmp.path().join("pdd").as_path()),
+        cwd: &cwd,
+        env: &env,
+        home: Some(&home),
+        json: false,
+        check_login_shells: false,
+        probe_timeout_ms: Some(1000),
+        node_version: Some("22.16.0"),
+        system_roots: Some(&[]),
+        login_shells: Some(&[]),
+        uid_override: None,
+        spawn_override: None,
+    });
+    assert_eq!(doc_ok.checks.git.status, "ok");
+    assert_eq!(doc_ok.checks.git.version.as_deref(), Some("2.45.0"));
+    assert_eq!(doc_ok.checks.runtime_client.status, "ok");
+    assert_eq!(
+        doc_ok.checks.runtime_client.version.as_deref(),
+        Some("2.4.0")
+    );
+    assert_eq!(doc_ok.checks.cloud_access.status, "ok");
+    assert_eq!(doc_ok.checks.cloud_access.enrolled_accounts, 1);
+    let doc_ok_text = format_doctor_report(&doc_ok, Some(&home.to_string_lossy()));
+    assert!(doc_ok_text.contains("✓ Git"), "{doc_ok_text}");
+    assert!(doc_ok_text.contains("✓ Runtime client"), "{doc_ok_text}");
+    assert!(doc_ok_text.contains("✓ PDD Cloud"), "{doc_ok_text}");
+
+    // 3. Setup `Needs action` for pending/rejected/offline cloud status, skipped non-interactive MCP,
+    //    missing gh, and missing coding agent CLI — and `Ready!` when everything is ready!
+    for (status, needle) in [
+        (CloudAccessStatus::Pending, "pending review"),
+        (CloudAccessStatus::Rejected, "not approved"),
+        (CloudAccessStatus::Offline, "offline"),
+        (CloudAccessStatus::Skipped, "PDD Cloud access"),
+    ] {
+        let mut cloud_hook = |_: &mut Cursor<Vec<u8>>, _: &mut Vec<u8>| status;
+        let mut out_c = Vec::new();
+        let mut err_c = Vec::new();
+        run_setup_with_cloud_status(
+            &RunSetupOptions {
+                package_root: None,
+                current_bin: Some(tmp.path().join("pdd").as_path()),
+                cwd: &cwd,
+                env: &env,
+                yes: true,
+                update: false,
+                interactive: false,
+                skills_dir: None,
+                skip_host_warnings: true,
+            },
+            SetupHooks::default(),
+            Some(&mut cloud_hook),
+            Cursor::new(Vec::<u8>::new()),
+            &mut out_c,
+            &mut err_c,
+        );
+        let s = String::from_utf8_lossy(&out_c);
+        assert!(!s.contains("Step 6/6 — Ready!"), "{status:?}:\n{s}");
+        assert!(
+            s.contains("Needs action") && s.contains(needle),
+            "{status:?} expected {needle:?} in:\n{s}"
+        );
+    }
+
+    // Skipped non-interactive MCP registration (yes=false, interactive=false, detected codex config) -> Needs action!
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::write(home.join(".codex/config.toml"), "model = \"o3\"\n").unwrap();
+    let mut approved_hook = |_: &mut Cursor<Vec<u8>>, _: &mut Vec<u8>| CloudAccessStatus::Approved;
+    let mut out_mcp = Vec::new();
+    let mut err_mcp = Vec::new();
+    run_setup_with_cloud_status(
+        &RunSetupOptions {
+            package_root: None,
+            current_bin: Some(tmp.path().join("pdd").as_path()),
+            cwd: &cwd,
+            env: &env,
+            yes: false,
+            update: false,
+            interactive: false,
+            skills_dir: None,
+            skip_host_warnings: true,
+        },
+        SetupHooks::default(),
+        Some(&mut approved_hook),
+        Cursor::new(Vec::<u8>::new()),
+        &mut out_mcp,
+        &mut err_mcp,
+    );
+    let text_mcp = String::from_utf8_lossy(&out_mcp);
+    assert!(!text_mcp.contains("Step 6/6 — Ready!"), "{text_mcp}");
+    assert!(
+        text_mcp.contains("Needs action") && text_mcp.contains("MCP registration"),
+        "{text_mcp}"
+    );
+
+    // Everything ready (git + node + GH_TOKEN + Approved + yes=true MCP + claude CLI) -> Ready!
+    let mut out_ready = Vec::new();
+    let mut err_ready = Vec::new();
+    let code_ready = run_setup_with_cloud_status(
+        &RunSetupOptions {
+            package_root: None,
+            current_bin: Some(tmp.path().join("pdd").as_path()),
+            cwd: &cwd,
+            env: &env,
+            yes: true,
+            update: false,
+            interactive: false,
+            skills_dir: None,
+            skip_host_warnings: true,
+        },
+        SetupHooks::default(),
+        Some(&mut approved_hook),
+        Cursor::new(Vec::<u8>::new()),
+        &mut out_ready,
+        &mut err_ready,
+    );
+    assert_eq!(code_ready, 0);
+    let text_ready = String::from_utf8_lossy(&out_ready);
+    assert!(
+        text_ready.contains("Step 6/6 — Ready! Two ways to work with PDD:"),
+        "{text_ready}"
+    );
+
+    // Missing GH_TOKEN / gh AND missing agent CLI -> Needs action!
+    fs::remove_file(bin.join("claude")).unwrap();
+    let mut env_no_gh = env.clone();
+    env_no_gh.remove("GH_TOKEN");
+    let mut out_no_gh = Vec::new();
+    let mut err_no_gh = Vec::new();
+    run_setup(
+        &RunSetupOptions {
+            package_root: None,
+            current_bin: Some(tmp.path().join("pdd").as_path()),
+            cwd: &cwd,
+            env: &env_no_gh,
+            yes: true,
+            update: false,
+            interactive: false,
+            skills_dir: None,
+            skip_host_warnings: true,
+        },
+        Cursor::new(Vec::<u8>::new()),
+        &mut out_no_gh,
+        &mut err_no_gh,
+    );
+    let text_no_gh = String::from_utf8_lossy(&out_no_gh);
+    assert!(!text_no_gh.contains("Step 6/6 — Ready!"), "{text_no_gh}");
+    assert!(
+        text_no_gh.contains("GitHub CLI (gh)") && text_no_gh.contains("coding agent CLI"),
+        "{text_no_gh}"
     );
 }

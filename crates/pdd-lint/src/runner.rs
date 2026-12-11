@@ -394,7 +394,6 @@ fn run_lint(
             workspace_policy: None,
             trust_base_ref: resolved_diff_base,
             enforce_base_trust: false,
-            require_full_story_criteria: false,
         },
         req.include_svg,
     );
@@ -821,7 +820,6 @@ pub fn run_offline_lint_gate(
             workspace_policy: None,
             trust_base_ref,
             enforce_base_trust,
-            require_full_story_criteria: false,
         },
         include_svg,
     );

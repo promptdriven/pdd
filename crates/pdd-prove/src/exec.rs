@@ -3,6 +3,7 @@
 //! classification (zero `/proc`, `/bin/ps`, idle timers, or repeat-line heuristics).
 
 use pdd_infra::redact::{cause_text, known_secret_values, redact_secrets, scrub_child_env};
+#[cfg(unix)]
 use pdd_infra::subprocess::{signal_process_group, spawn_shell_isolated};
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -158,6 +159,156 @@ fn pipes_closed(out_eof: &AtomicBool, err_eof: &AtomicBool) -> bool {
     out_eof.load(Ordering::Acquire) && err_eof.load(Ordering::Acquire)
 }
 
+#[cfg(any(windows, test))]
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+#[cfg(any(windows, test))]
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Default)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateJobObjectW(
+        lp_job_attributes: *const std::ffi::c_void,
+        lp_name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn SetInformationJobObject(
+        h_job: *mut std::ffi::c_void,
+        job_object_information_class: i32,
+        lp_job_object_information: *const std::ffi::c_void,
+        cb_job_object_information_length: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(
+        h_job: *mut std::ffi::c_void,
+        h_process: *mut std::ffi::c_void,
+    ) -> i32;
+    fn TerminateJobObject(h_job: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
+    fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
+struct WindowsJobObject(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl WindowsJobObject {
+    fn attach(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return None;
+        }
+        let info = JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation {
+                limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ok_info = unsafe {
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if ok_info == 0 {
+            unsafe {
+                let _ = CloseHandle(job);
+            }
+            return None;
+        }
+        let ok_assign = unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) };
+        if ok_assign == 0 {
+            unsafe {
+                let _ = CloseHandle(job);
+            }
+            return None;
+        }
+        Some(Self(job))
+    }
+
+    fn terminate(&self) {
+        unsafe {
+            let _ = TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsJobObject {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+struct ProcessGroupGuard {
+    pgid: u32,
+    #[cfg(windows)]
+    job: Option<WindowsJobObject>,
+}
+
+impl ProcessGroupGuard {
+    fn attach(child: &Child) -> Self {
+        Self {
+            pgid: child.id(),
+            #[cfg(windows)]
+            job: WindowsJobObject::attach(child),
+        }
+    }
+
+    /// Release platform process-group resources (on Windows, drops the Job Object handle so
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminates any remaining detached descendants).
+    fn close(self) {
+        #[cfg(windows)]
+        drop(self.job);
+    }
+}
+
 #[cfg(windows)]
 fn kill_windows_process_tree(pid: u32) {
     let _ = std::process::Command::new("taskkill")
@@ -172,16 +323,17 @@ fn kill_windows_process_tree(pid: u32) {
 /// On Unix, sends `SIGTERM` to `-pgid`, waits up to `KILL_GRACE_MS` for all pipes to close
 /// WITHOUT reaping the leader first (pinning `pgid` against PID reuse), then sends `SIGKILL`
 /// to `-pgid` to guarantee even silent `SIGTERM`-ignoring grandchildren are terminated before
-/// reaping the leader. On Windows, invokes `taskkill /F /T /PID <pid>` before `child.kill()`.
+/// reaping the leader. On Windows, terminates the attached Win32 Job Object (or falls back to
+/// `taskkill /F /T /PID <pid>` while `child` is still unreaped) before `child.kill()`.
 fn terminate_process_group(
     child: &mut Child,
-    pgid: u32,
+    guard: &ProcessGroupGuard,
     out_eof: &AtomicBool,
     err_eof: &AtomicBool,
 ) -> Option<std::process::ExitStatus> {
     #[cfg(unix)]
     {
-        signal_process_group(pgid, false);
+        signal_process_group(guard.pgid, false);
         let grace = Instant::now() + Duration::from_millis(KILL_GRACE_MS);
         while Instant::now() < grace {
             if pipes_closed(out_eof, err_eof) {
@@ -192,13 +344,17 @@ fn terminate_process_group(
             }
             thread::sleep(Duration::from_millis(15));
         }
-        signal_process_group(pgid, true);
+        signal_process_group(guard.pgid, true);
         let _ = child.kill();
     }
     #[cfg(windows)]
     {
         let _ = (out_eof, err_eof);
-        kill_windows_process_tree(pgid);
+        if let Some(ref job) = guard.job {
+            job.terminate();
+        } else {
+            kill_windows_process_tree(guard.pgid);
+        }
         let _ = child.kill();
     }
     let final_deadline = Instant::now() + Duration::from_millis(1_000);
@@ -212,8 +368,8 @@ fn terminate_process_group(
 }
 
 /// If the leader shell exited normally while an orphaned grandchild still holds stdout/stderr
-/// open in the same process group, clean up the process group after a brief drain window.
-fn cleanup_lingering_group(pgid: u32, out_eof: &AtomicBool, err_eof: &AtomicBool) {
+/// open in the same process group / job, clean up the lingering group after a brief drain window.
+fn cleanup_lingering_group(guard: &ProcessGroupGuard, out_eof: &AtomicBool, err_eof: &AtomicBool) {
     let drain_deadline = Instant::now() + Duration::from_millis(150);
     while !pipes_closed(out_eof, err_eof) && Instant::now() < drain_deadline {
         thread::sleep(Duration::from_millis(10));
@@ -223,18 +379,23 @@ fn cleanup_lingering_group(pgid: u32, out_eof: &AtomicBool, err_eof: &AtomicBool
     }
     #[cfg(unix)]
     {
-        signal_process_group(pgid, false);
+        signal_process_group(guard.pgid, false);
         let grace = Instant::now() + Duration::from_millis(250);
         while !pipes_closed(out_eof, err_eof) && Instant::now() < grace {
             thread::sleep(Duration::from_millis(10));
         }
         if !pipes_closed(out_eof, err_eof) {
-            signal_process_group(pgid, true);
+            signal_process_group(guard.pgid, true);
         }
     }
     #[cfg(windows)]
     {
-        kill_windows_process_tree(pgid);
+        // Terminate the attached Win32 Job Object (safe after `cmd.exe` has already been reaped
+        // by `try_wait()`, with zero PID-reuse hazard). Never invoke `taskkill /PID` against an
+        // already-reaped PID if Job Object attachment was unavailable.
+        if let Some(ref job) = guard.job {
+            job.terminate();
+        }
     }
 }
 
@@ -383,7 +544,7 @@ pub fn exec_shell(
         }
     };
 
-    let pgid = child.id();
+    let guard = ProcessGroupGuard::attach(&child);
     let out_eof = Arc::new(AtomicBool::new(false));
     let err_eof = Arc::new(AtomicBool::new(false));
     let out_rx = child
@@ -409,7 +570,7 @@ pub fn exec_shell(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    break terminate_process_group(&mut child, pgid, &out_eof, &err_eof);
+                    break terminate_process_group(&mut child, &guard, &out_eof, &err_eof);
                 }
                 let rem = deadline.saturating_duration_since(Instant::now());
                 thread::sleep(rem.min(Duration::from_millis(15)));
@@ -419,7 +580,7 @@ pub fn exec_shell(
     };
 
     if !timed_out {
-        cleanup_lingering_group(pgid, &out_eof, &err_eof);
+        cleanup_lingering_group(&guard, &out_eof, &err_eof);
     }
 
     let recv_timeout = Duration::from_millis(if timed_out { 500 } else { 2_000 });
@@ -429,6 +590,9 @@ pub fn exec_shell(
     let raw_stderr = err_rx
         .and_then(|rx| rx.recv_timeout(recv_timeout).ok())
         .unwrap_or_default();
+    // Explicitly close the guard after output capture so Windows Job Objects configured with
+    // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminate any remaining detached silent descendants.
+    guard.close();
 
     let stdout = redact_secrets(&raw_stdout, &secrets);
     let stderr = redact_secrets(&raw_stderr, &secrets);
@@ -569,6 +733,26 @@ mod tests {
             !marker.exists(),
             "SIGTERM-ignoring silent grandchild must be killed by SIGKILL to -pgid"
         );
+    }
+
+    #[test]
+    fn windows_job_object_struct_sizes_match_win32_abi() {
+        assert_eq!(JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, 9);
+        assert_eq!(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0x2000);
+        assert_eq!(std::mem::size_of::<IoCounters>(), 48);
+        if std::mem::size_of::<usize>() == 8 {
+            assert_eq!(std::mem::size_of::<JobObjectBasicLimitInformation>(), 64);
+            assert_eq!(
+                std::mem::size_of::<JobObjectExtendedLimitInformation>(),
+                144
+            );
+        } else if std::mem::size_of::<usize>() == 4 {
+            assert_eq!(std::mem::size_of::<JobObjectBasicLimitInformation>(), 48);
+            assert_eq!(
+                std::mem::size_of::<JobObjectExtendedLimitInformation>(),
+                112
+            );
+        }
     }
 
     #[test]

@@ -321,7 +321,7 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
         "{out}"
     );
     assert!(
-        out.contains("Done!") && out.contains("$pdd") && out.contains("/autopilot"),
+        out.contains("Needs action") && out.contains("$pdd") && out.contains("/autopilot"),
         "{out}"
     );
     assert!(
@@ -897,14 +897,19 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
     write(&sb.home.join(".codex/config.toml"), "model = \"o3\"\n");
     write(&sb.home.join(".local/state/pdd/lease.json"), "{}\n");
     write(
-        &sb.home.join(".pdd/runtime-client/current/marker"),
-        "cached\n",
+        &sb.home.join(
+            ".pdd/runtime-client/current/node_modules/@promptdriven/runtime-client/package.json",
+        ),
+        "{\"name\":\"@promptdriven/runtime-client\",\"version\":\"2.4.0\"}\n",
     );
     write(&sb.home.join(".claude/history.jsonl"), "{\"keep\":true}\n");
+    let zshrc_with_legacy = "export PATH=\"$HOME/bin:$PATH\"\n\n# >>> pdd accounts auto >>>\ncodex() { pdd-codex \"$@\"; }\n# <<< pdd accounts auto <<<\n";
+    write(&sb.home.join(".zshrc"), zshrc_with_legacy);
 
     let env = sb.env(&[("PDD_RUNTIME_CLIENT_NO_INSTALL", "1")]);
 
-    // 1. 6-step setup wizard runs cleanly and shows BOTH ways to work (CLI + agents).
+    // 1. 6-step setup wizard runs cleanly, reports Needs action when gh/agents are missing,
+    //    and shows BOTH ways to work (CLI + agents).
     let (code, out, err) = text(&pdd(&sb.project, &env, &["setup", "--yes"]));
     assert_eq!(code, Some(0), "{err}");
     for needle in [
@@ -913,7 +918,8 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
         "Step 3/6 — Agent skills (/pdd & /autopilot)",
         "Step 4/6 — MCP tools & runtime client",
         "Step 5/6 — AI agents & accounts",
-        "Step 6/6 — Ready! Two ways to work with PDD:",
+        "Step 6/6 — Setup complete — Needs action",
+        "Two ways to work with PDD",
         "pdd init",
         "pdd draw",
         "pdd lint",
@@ -933,27 +939,28 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
     assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
     assert!(sb.home.join(".agents/skills/autopilot/SKILL.md").is_file());
     assert!(read(&sb.home.join(".codex/config.toml")).contains("[mcp_servers.pdd]"));
+    // Setup is in SKIP_AUTO_SWITCH_CLEANUP_ROUTES so ~/.zshrc is untouched before request-access / uninstall.
+    assert_eq!(read(&sb.home.join(".zshrc")), zshrc_with_legacy);
 
-    // 2. request-access rejects conflicting or non-interactive missing-consent args cleanly (exit 2).
+    // 2. request-access rejects conflicting or non-interactive missing-consent args cleanly (exit 2)
+    //    WITHOUT silently mutating ~/.zshrc via pre-dispatch auto-switch cleanup.
     let (code, _, err) = text(&pdd(&sb.project, &env, &["request-access"]));
     assert_eq!(code, Some(2), "{err}");
+    assert_eq!(read(&sb.home.join(".zshrc")), zshrc_with_legacy);
     let (code, _, err) = text(&pdd(
         &sb.project,
         &env,
         &["request-access", "--status", "--wait"],
     ));
     assert_eq!(code, Some(2), "{err}");
+    assert_eq!(read(&sb.home.join(".zshrc")), zshrc_with_legacy);
 
-    // 3. uninstall --dry-run previews without modifying anything (seed legacy shell block after setup
-    //    so this assertion stays independent of setup's own auto-switch cleanup).
-    write(
-        &sb.home.join(".zshrc"),
-        "export PATH=\"$HOME/bin:$PATH\"\n\n# >>> pdd accounts auto >>>\ncodex() { pdd-codex \"$@\"; }\n# <<< pdd accounts auto <<<\n",
-    );
+    // 3. uninstall --dry-run previews without modifying anything (including ~/.zshrc!).
     let (code, out, err) = text(&pdd(&sb.project, &env, &["uninstall", "--dry-run"]));
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("Dry run: no files were changed"), "{out}");
     assert!(out.contains("Legacy shell block:"), "{out}");
+    assert_eq!(read(&sb.home.join(".zshrc")), zshrc_with_legacy);
     assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
     assert!(sb.home.join(".local/state/pdd/lease.json").is_file());
 

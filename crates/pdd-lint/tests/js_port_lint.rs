@@ -72,7 +72,6 @@ fn project(
         workspace_policy: None,
         trust_base_ref,
         enforce_base_trust: enforce,
-        require_full_story_criteria: false,
     })
 }
 

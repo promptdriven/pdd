@@ -23,9 +23,10 @@ use pdd_setup::release::{
 use pdd_setup::skills::{
     complete_legacy_update_skill_handoff, find_skills, parse_abs_env_path, SyncSkillsOptions,
 };
-use pdd_setup::uninstall::{run_uninstall, UninstallOptions};
+use pdd_setup::uninstall::{run_uninstall_with_skills_dirs, UninstallOptions};
 use pdd_setup::{
-    format_retired_line, format_stale_line, run_setup_with_hooks, RunSetupOptions, SetupHooks,
+    format_retired_line, format_stale_line, run_setup_with_cloud_status, RunSetupOptions,
+    SetupHooks,
 };
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
@@ -174,7 +175,7 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     let effective_bin = opts.current_bin.or(exe_fallback.as_deref());
 
     let mut cloud_access_hook = |stdin: &mut io::StdinLock<'_>, stdout: &mut io::StdoutLock<'_>| {
-        super::request_access::offer_from_setup_io(opts, interactive, yes, stdin, stdout);
+        super::request_access::offer_from_setup_io(opts, interactive, yes, stdin, stdout)
     };
 
     let mut stage_rc_hook = |node_supported: bool, stdout: &mut io::StdoutLock<'_>| -> bool {
@@ -378,7 +379,7 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     };
 
     let hooks = SetupHooks {
-        check_cloud_access: Some(&mut cloud_access_hook),
+        check_cloud_access: None,
         stage_runtime_client: Some(&mut stage_rc_hook),
         setup_accounts: Some(&mut accounts_hook),
         offer_repo_setup: want_repo_offer.then_some(&mut repo_hook as &mut _),
@@ -387,7 +388,14 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     let stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    run_setup_with_hooks(&setup_opts, hooks, stdin, &mut stdout, &mut stderr)
+    run_setup_with_cloud_status(
+        &setup_opts,
+        hooks,
+        Some(&mut cloud_access_hook),
+        stdin,
+        &mut stdout,
+        &mut stderr,
+    )
 }
 
 pub(crate) fn dispatch_uninstall(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
@@ -397,6 +405,19 @@ pub(crate) fn dispatch_uninstall(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
         dry_run: has_flag(&plan.options, "--dry-run"),
         interactive: opts.stdin_is_tty && opts.stdout_is_tty,
     };
+    let extra_skills_dirs: Vec<PathBuf> = opt_str(&plan.options, "--skills-dir")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                opts.cwd.join(p)
+            }
+        })
+        .into_iter()
+        .collect();
     let mut restore_claude = || -> Result<(), String> {
         restore_local_claude_gateway_config(opts.env, None, true)
             .map(|_| ())
@@ -405,8 +426,9 @@ pub(crate) fn dispatch_uninstall(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
     let stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    run_uninstall(
+    run_uninstall_with_skills_dirs(
         &uninstall_opts,
+        &extra_skills_dirs,
         Some(&mut restore_claude),
         stdin,
         &mut stdout,
@@ -530,7 +552,7 @@ pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
                 ));
             }
             let _ = write_stdout_epipe_safe(
-                "Next: type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex), or run `pdd status`.\n",
+                "Next: type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex), or run `pdd status`, `pdd draw`, or `pdd run .`.\n",
             );
             0
         }

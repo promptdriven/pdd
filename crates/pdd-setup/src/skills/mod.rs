@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub(crate) const SKILL_MARKER: &str = ".pdd-skill.json";
+pub(crate) const CUSTOM_SKILLS_DIRS_FILE: &str = "custom-skills-dirs.json";
 const MAX_PLUGIN_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -475,19 +476,116 @@ pub(crate) fn has_skill(folder: &Path, name: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn executable_on_path(name: &str, env: &BTreeMap<String, String>) -> bool {
-    let Some(path_val) = env.get("PATH") else {
-        return false;
+fn env_get_case_insensitive<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    env.get(key)
+        .or_else(|| {
+            env.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v)
+        })
+        .map(String::as_str)
+}
+
+fn parse_windows_pathext(pathext: Option<&str>) -> Vec<String> {
+    let mut exts: Vec<String> = Vec::new();
+    let push_ext = |exts: &mut Vec<String>, raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let with_dot = if trimmed.starts_with('.') {
+            trimmed.to_string()
+        } else {
+            format!(".{trimmed}")
+        };
+        if !exts.iter().any(|e| e.eq_ignore_ascii_case(&with_dot)) {
+            exts.push(with_dot);
+        }
     };
-    for folder in path_val.split(':').filter(|s| !s.is_empty()) {
-        let full = Path::new(folder).join(name);
+    if let Some(raw) = pathext.map(str::trim).filter(|s| !s.is_empty()) {
+        for part in raw.split(';') {
+            push_ext(&mut exts, part);
+        }
+    }
+    if exts.is_empty() {
+        for fallback in [".EXE", ".CMD", ".BAT", ".COM"] {
+            push_ext(&mut exts, fallback);
+        }
+    }
+    exts
+}
+
+fn find_executable_in_dir(
+    folder: &Path,
+    name: &str,
+    pathext: Option<&str>,
+    windows_exts: bool,
+) -> Option<PathBuf> {
+    if !windows_exts {
+        let full = folder.join(name);
         if let Ok(meta) = fs::metadata(&full) {
             if is_executable_metadata(&meta) {
-                return true;
+                return Some(full);
+            }
+        }
+        return None;
+    }
+
+    let exts = parse_windows_pathext(pathext);
+    let has_known_ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            let dotted = format!(".{ext}");
+            exts.iter().any(|known| known.eq_ignore_ascii_case(&dotted))
+        });
+
+    let mut candidates = Vec::new();
+    if has_known_ext {
+        candidates.push(name.to_string());
+    } else {
+        for ext in &exts {
+            candidates.push(format!("{name}{ext}"));
+            let lower = ext.to_ascii_lowercase();
+            if lower != *ext {
+                candidates.push(format!("{name}{lower}"));
+            }
+        }
+        if Path::new(name).extension().is_some() {
+            candidates.push(name.to_string());
+        }
+    }
+
+    for candidate in candidates {
+        let full = folder.join(&candidate);
+        if let Ok(meta) = fs::metadata(&full) {
+            if meta.is_file() {
+                return Some(full);
             }
         }
     }
-    false
+    None
+}
+
+pub(crate) fn find_executable_on_path(
+    name: &str,
+    env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    let path_val = env_get_case_insensitive(env, "PATH")?;
+    let pathext = env_get_case_insensitive(env, "PATHEXT");
+    for folder in std::env::split_paths(path_val) {
+        if folder.as_os_str().is_empty() {
+            continue;
+        }
+        if let Some(found) = find_executable_in_dir(&folder, name, pathext, cfg!(windows)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub(crate) fn executable_on_path(name: &str, env: &BTreeMap<String, String>) -> bool {
+    find_executable_on_path(name, env).is_some()
 }
 
 pub fn has_claude_plugin_install(home: &Path, claude_config_dir: Option<&Path>) -> Option<PathBuf> {
@@ -746,6 +844,81 @@ fn has_owned_retired_skill(root: &Path, ctx: &RetiredCtx) -> bool {
     })
 }
 
+fn custom_skills_dirs_state_file(home: &Path, env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let mut env_copy = env.clone();
+    if !home.as_os_str().is_empty() {
+        env_copy
+            .entry("HOME".to_string())
+            .or_insert_with(|| home.to_string_lossy().into_owned());
+    }
+    let state_base = resolve_pdd_state_base(&env_copy);
+    (!state_base.as_os_str().is_empty()).then(|| state_base.join(CUSTOM_SKILLS_DIRS_FILE))
+}
+
+fn read_custom_skills_dirs_file(file: &Path) -> Vec<PathBuf> {
+    let Ok(raw) = fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = parsed.get("dirs").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let path = PathBuf::from(s);
+        if !path.is_absolute() {
+            continue;
+        }
+        let key = canonical_path(&path);
+        if seen.insert(key) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn record_custom_skills_dir(
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    custom_root: &Path,
+    known_roots: &[PathBuf],
+) {
+    let canon = canonical_path(custom_root);
+    if !canon.is_absolute() || known_roots.iter().any(|root| canonical_path(root) == canon) {
+        return;
+    }
+    let Some(state_file) = custom_skills_dirs_state_file(home, env) else {
+        return;
+    };
+    let mut dirs = read_custom_skills_dirs_file(&state_file);
+    if !dirs
+        .iter()
+        .any(|existing| canonical_path(existing) == canon)
+    {
+        dirs.push(canon);
+    }
+    let list: Vec<String> = dirs
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let payload = format!("{}\n", serde_json::json!({ "dirs": list }));
+    let _ = write_atomic_private(&state_file, payload.as_bytes(), 0o700, 0o600);
+}
+
+pub(crate) fn recorded_custom_skills_dirs(env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+    let state_base = resolve_pdd_state_base(env);
+    if state_base.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    read_custom_skills_dirs_file(&state_base.join(CUSTOM_SKILLS_DIRS_FILE))
+}
+
 pub fn setup_skills(opts: &SetupSkillsOptions<'_>) -> Result<Vec<AgentSkillSetupResult>, String> {
     let bundle = load_bundled_skills(opts.package_root)?;
     let ctx = RetiredCtx {
@@ -764,15 +937,19 @@ pub fn setup_skills(opts: &SetupSkillsOptions<'_>) -> Result<Vec<AgentSkillSetup
         } else {
             opts.cwd.join(custom)
         };
-        return Ok(vec![setup_agent(
+        let res = setup_agent(
             "Custom",
             custom_root.clone(),
-            &[custom_root],
+            std::slice::from_ref(&custom_root),
             None,
             &bundle.skills,
             &bundle.version,
             &ctx,
-        )]);
+        );
+        if res.error.is_none() {
+            record_custom_skills_dir(opts.home, opts.env, &custom_root, &ctx.known_agent_roots);
+        }
+        return Ok(vec![res]);
     }
 
     let plugin_managed = has_claude_plugin_install(opts.home, opts.claude_config_dir);
@@ -1406,6 +1583,67 @@ mod tests {
         assert_eq!(
             read_sync_state_version(&state2.join("skills-sync.json")).as_deref(),
             Some("0.1.66")
+        );
+    }
+
+    #[test]
+    fn executable_on_path_uses_split_paths_and_windows_pathext_matching() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("bin a");
+        let dir_b = tmp.path().join("bin b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        // Cross-platform PATH splitting with std::env::join_paths (handles spaces and OS separator).
+        let tool_path = dir_b.join("mytool");
+        fs::write(&tool_path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tool_path, fs::Permissions::from_mode(0o755)).unwrap();
+            // Non-executable file in earlier PATH dir must be skipped on Unix.
+            let non_exec = dir_a.join("mytool");
+            fs::write(&non_exec, "not executable\n").unwrap();
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let joined = std::env::join_paths([&dir_a, &dir_b]).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), joined.to_string_lossy().into_owned());
+        #[cfg(not(windows))]
+        {
+            assert_eq!(find_executable_on_path("mytool", &env), Some(tool_path));
+            assert!(executable_on_path("mytool", &env));
+            assert!(!executable_on_path("absent-tool", &env));
+        }
+
+        // Windows PATHEXT extension matching (tested directly on every platform).
+        let win_dir = tmp.path().join("win-bin");
+        fs::create_dir_all(&win_dir).unwrap();
+        fs::write(win_dir.join("git.exe"), "MZ").unwrap();
+        fs::write(win_dir.join("codex.CMD"), "@echo off\r\n").unwrap();
+        fs::write(win_dir.join("claude.bat"), "@echo off\r\n").unwrap();
+        fs::write(win_dir.join("bare-only"), "no ext").unwrap();
+
+        assert_eq!(
+            find_executable_in_dir(&win_dir, "git", None, true),
+            Some(win_dir.join("git.exe"))
+        );
+        assert_eq!(
+            find_executable_in_dir(&win_dir, "git.exe", None, true),
+            Some(win_dir.join("git.exe"))
+        );
+        assert_eq!(
+            find_executable_in_dir(&win_dir, "codex", Some(".EXE;.CMD;.BAT"), true),
+            Some(win_dir.join("codex.CMD"))
+        );
+        assert_eq!(
+            find_executable_in_dir(&win_dir, "claude", Some(".EXE;.CMD;.BAT"), true),
+            Some(win_dir.join("claude.bat"))
+        );
+        assert_eq!(
+            find_executable_in_dir(&win_dir, "bare-only", Some(".EXE;.CMD;.BAT"), true),
+            None,
+            "extensionless file must not match under Windows PATHEXT rules"
         );
     }
 }

@@ -27,9 +27,9 @@ pub use crate::types::{
 use pdd_core::cli_version::{check_repo_cli_version, current_cli_version};
 use pdd_core::ownership::is_test_owned_path;
 use pdd_core::verify_paths::{
-    classify_verify_path_tier, detect_host_capabilities, format_proof_tiers_line,
-    load_verify_config, summarize_proof_tiers, ProofTierPathInput, ProofTierTestInput,
-    VerifyLoadStatus, VerifyPathRecipe,
+    check_command_covers_test_file, classify_verify_path_tier, detect_host_capabilities,
+    format_proof_tiers_line, load_verify_config, summarize_proof_tiers, ProofTierPathInput,
+    ProofTierTestInput, VerifyLoadStatus, VerifyPathRecipe,
 };
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{
@@ -649,23 +649,32 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     // 3. Load verify config via unified `pdd_core::verify_paths::load_verify_config`
     // (working tree by default; merge-base enforced when `--trust-base`).
     let wt_verify = load_verify_config(&root, None);
-    let config_errors: Vec<String> = wt_verify.errors().to_vec();
     let mut untrusted_files: Vec<String> = Vec::new();
     let mut trust_base_blocked = false;
     let active_verify = if opts.trust_base {
         let base_verify = load_verify_config(&root, Some(&base_sha));
-        if *base_verify.load_status() == VerifyLoadStatus::Unreadable {
+        if matches!(
+            base_verify.load_status(),
+            VerifyLoadStatus::Unreadable | VerifyLoadStatus::Invalid
+        ) {
             trust_base_blocked = true;
-            not_proved_reasons.push(
-                "[trust-base-verify-config] Merge-base pdd.json verify config is unreadable; refusing to execute repository commands."
-                    .to_string(),
-            );
+            let state = if *base_verify.load_status() == VerifyLoadStatus::Unreadable {
+                "unreadable"
+            } else {
+                "invalid"
+            };
+            not_proved_reasons.push(format!(
+                "[trust-base-verify-config] Merge-base pdd.json verify config is {state}; refusing to execute repository commands."
+            ));
         } else {
             let base_raw = read_pdd_json_raw(&root, Some(&base_sha));
             let wt_raw = read_pdd_json_raw(&root, None);
             let base_fp = raw_verify_fingerprint(base_raw.as_deref());
             let wt_fp = raw_verify_fingerprint(wt_raw.as_deref());
-            if !base_verify.is_configured() && wt_verify.is_configured() {
+            if !base_verify.is_configured()
+                && (wt_verify.is_configured()
+                    || *wt_verify.load_status() == VerifyLoadStatus::Unreadable)
+            {
                 not_proved_reasons.push(
                     "[trust-base-verify-config] verify config in pdd.json exists only in the working tree/branch and is not yet trusted on merge base; human review required."
                         .to_string(),
@@ -702,6 +711,24 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         wt_verify
     };
 
+    let mut config_errors: Vec<String> = active_verify.errors().to_vec();
+    let config_blocked = matches!(
+        active_verify.load_status(),
+        VerifyLoadStatus::Invalid | VerifyLoadStatus::Unreadable
+    );
+    if *active_verify.load_status() == VerifyLoadStatus::Invalid && config_errors.is_empty() {
+        config_errors.push(format!(
+            "{}: verify config is invalid.",
+            active_verify.source().unwrap_or("pdd.json")
+        ));
+    }
+    if !opts.trust_base && *active_verify.load_status() == VerifyLoadStatus::Unreadable {
+        not_proved_reasons.push(format!(
+            "[verify-config-unreadable] {} is unreadable; refusing to fall back to auto-detected test commands.",
+            active_verify.source().unwrap_or("pdd.json")
+        ));
+    }
+
     // 4. Match `verify.checks[]` / `verify.paths[]` against touched files (no denylist guessing).
     let matched_checks: Vec<(&VerifyPathRecipe, Vec<String>)> = active_verify
         .checks()
@@ -722,7 +749,25 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         .filter(|p| is_changed_test_file(p))
         .cloned()
         .collect();
-    let has_code_or_test_changes = active_touched.iter().any(|p| is_code_or_test_file(p));
+    let deleted_test_files: Vec<String> = collected
+        .spotlight_entries
+        .iter()
+        .filter_map(|e| {
+            let deleted_test = (e.status == "D" && is_changed_test_file(&e.old_path))
+                || (e.status.starts_with('R')
+                    && is_changed_test_file(&e.old_path)
+                    && !is_changed_test_file(&e.new_path));
+            deleted_test.then(|| e.old_path.clone())
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let changed_code_files: Vec<String> = collected
+        .touched_files
+        .iter()
+        .filter(|p| is_code_or_test_file(p) && !is_changed_test_file(p))
+        .cloned()
+        .collect();
 
     let scrubbed_env = scrub_child_env(req.env);
     let exec_cfg = ExecConfig::with_timeout_ms(timeout_ms, true);
@@ -737,8 +782,10 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         .collect();
     let cap_state = detect_host_capabilities(&all_needs, Some(&cap_env_hash));
 
-    let commands_blocked =
-        !shadow_bins.is_empty() || !untrusted_files.is_empty() || trust_base_blocked;
+    let commands_blocked = !shadow_bins.is_empty()
+        || !untrusted_files.is_empty()
+        || trust_base_blocked
+        || config_blocked;
     let mut check_results: Vec<CheckRunResult> = Vec::new();
     let mut test_result: Option<Value> = None;
     let mut test_tier_meta: Option<(String, bool, bool)> = None;
@@ -747,11 +794,16 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     let mut full_test_ran = false;
     let mut focused_cmd_ran = false;
     let mut unverified_changed_tests: Vec<String> = Vec::new();
+    let mut uncovered_focused_files: Vec<String> = Vec::new();
 
-    let default_test_cmd = active_verify
-        .test_cmd()
-        .map(String::from)
-        .or_else(|| detect_repo_test_command_with_env(&root, req.env));
+    let default_test_cmd = if config_blocked {
+        None
+    } else {
+        active_verify
+            .test_cmd()
+            .map(String::from)
+            .or_else(|| detect_repo_test_command_with_env(&root, req.env))
+    };
 
     if !commands_blocked {
         // 4a. Run matched `verify.checks[]` / `verify.paths[]`.
@@ -873,17 +925,20 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         }
 
         // 4b. Run focused command OR scoped `verify.test` / auto-detected runner.
-        let passed_check_files: HashSet<&str> = check_results
-            .iter()
-            .filter(|c| c.status == "proved")
-            .flat_map(|c| c.matched_files.iter().map(String::as_str))
-            .collect();
-        let all_changed_tests_covered_by_checks = changed_test_files
-            .iter()
-            .all(|t| passed_check_files.contains(t.as_str()));
+        let is_test_covered_by_passed_check = |test_file: &str| {
+            check_results.iter().any(|c| {
+                c.status == "proved"
+                    && c.matched_files.iter().any(|m| m == test_file)
+                    && check_command_covers_test_file(&c.run, test_file)
+            })
+        };
+        let all_changed_tests_covered_by_checks = deleted_test_files.is_empty()
+            && changed_test_files
+                .iter()
+                .all(|t| is_test_covered_by_passed_check(t));
 
-        // Never skip `verify.test` via `verify.test_paths` when a changed test file lacks
-        // passing check coverage.
+        // Never skip `verify.test` via `verify.test_paths` when a changed or deleted test
+        // file lacks passing test-executing check coverage.
         let skip_by_test_paths = !opts.focused
             && !active_verify.test_paths().is_empty()
             && !active_verify.matches_test_paths(&collected.touched_files)
@@ -938,30 +993,56 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             );
         }
 
-        // 4c. Require execution evidence for changed test files and focused code edits.
+        // 4c. Require execution evidence for changed/deleted test files and focused code edits.
         if !full_test_ran && !focused_cmd_ran {
-            unverified_changed_tests = changed_test_files
+            let mut unverified_set: BTreeSet<String> = changed_test_files
                 .iter()
-                .filter(|t| !passed_check_files.contains(t.as_str()))
+                .filter(|t| !is_test_covered_by_passed_check(t))
                 .cloned()
                 .collect();
+            for dt in &deleted_test_files {
+                unverified_set.insert(dt.clone());
+            }
+            unverified_changed_tests = unverified_set.into_iter().collect();
             if !unverified_changed_tests.is_empty() {
                 let detail = format_teaching_detail(
                     &format!(
-                        "Changed test file(s) were not verified because repo-wide verify.test was skipped and no passing verify.checks/verify.paths entry covers them: {}",
+                        "Changed or deleted test file(s) were not verified because repo-wide verify.test was skipped and no passing test-executing verify.checks/verify.paths entry covers them: {}",
                         unverified_changed_tests.join(", ")
                     ),
-                    "Add a verify.checks/verify.paths entry matching these test file(s), pass --focused CMD to execute them, or rerun without --focused",
+                    "Add a test-executing verify.checks/verify.paths entry matching these test file(s), pass --focused CMD to execute them, or rerun without --focused",
                     "pdd prove",
                 );
                 not_proved_reasons.push(format!("[unverified-changed-tests] {detail}"));
-            } else if opts.focused && matched_checks.is_empty() && has_code_or_test_changes {
-                let detail = format_teaching_detail(
-                    "--focused skipped repo-wide verify.test, but no verify.checks/verify.paths entry matched the changed code/test files",
-                    "Add a matching verify.checks/verify.paths entry, pass --focused CMD, or rerun without --focused to run verify.test",
-                    "pdd prove",
-                );
-                not_proved_reasons.push(format!("[focused-no-checks-matched] {detail}"));
+            }
+            if opts.focused {
+                let matched_check_files: HashSet<&str> = matched_checks
+                    .iter()
+                    .flat_map(|(_, files)| files.iter().map(String::as_str))
+                    .collect();
+                uncovered_focused_files = changed_code_files
+                    .iter()
+                    .filter(|f| !matched_check_files.contains(f.as_str()))
+                    .cloned()
+                    .collect();
+                if matched_checks.is_empty() && !changed_code_files.is_empty() {
+                    let detail = format_teaching_detail(
+                        "--focused skipped repo-wide verify.test, but no verify.checks/verify.paths entry matched the changed code/test files",
+                        "Add a matching verify.checks/verify.paths entry, pass --focused CMD, or rerun without --focused to run verify.test",
+                        "pdd prove",
+                    );
+                    not_proved_reasons.push(format!("[focused-no-checks-matched] {detail}"));
+                } else if !uncovered_focused_files.is_empty() {
+                    let detail = format_teaching_detail(
+                        &format!(
+                            "--focused skipped repo-wide verify.test, but changed code file(s) have no matching verify.checks/verify.paths entry: {}",
+                            uncovered_focused_files.join(", ")
+                        ),
+                        "Add matching verify.checks/verify.paths entries for all changed code files, pass --focused CMD, or rerun without --focused to run verify.test",
+                        "pdd prove",
+                    );
+                    not_proved_reasons.push(format!("[focused-uncovered-files] {detail}"));
+                }
             }
         }
     }
@@ -1013,7 +1094,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     let proof_tiers = summarize_proof_tiers(test_tier_input.as_ref(), &check_tier_inputs);
     let proof_tiers_line = format_proof_tiers_line(&proof_tiers);
 
-    let config_source: Option<String> = if active_verify.is_configured() {
+    let config_source: Option<String> = if active_verify.is_configured() || config_blocked {
         active_verify.source().map(String::from)
     } else if default_test_cmd.is_some() {
         Some("auto-detected".to_string())
@@ -1049,6 +1130,12 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         rec.insert(
             "unverifiedChangedTests".into(),
             json!(unverified_changed_tests),
+        );
+    }
+    if !uncovered_focused_files.is_empty() {
+        rec.insert(
+            "uncoveredFocusedFiles".into(),
+            json!(uncovered_focused_files),
         );
     }
     rec.insert("touchedFiles".into(), json!(collected.touched_files));

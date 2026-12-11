@@ -260,7 +260,6 @@ fn lint_repo_project_has_no_c1_false_positive_on_rust_src_test_modules() {
         workspace_policy: None,
         trust_base_ref: None,
         enforce_base_trust: false,
-        require_full_story_criteria: false,
     });
     assert!(
         !res.findings()

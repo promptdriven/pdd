@@ -811,18 +811,25 @@ pub fn run_try(
     run_try_ext(cwd, words, &ext, env)
 }
 
+fn is_app_map_operand(word: &str) -> bool {
+    word.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .eq_ignore_ascii_case("app-map.json")
+}
+
 pub fn run_try_ext(
     cwd: &Path,
     words: &[String],
     ext: &TryOptionsExt,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    if ext.base.product
-        && words
-            .iter()
-            .any(|w| w.ends_with(".prompt.md") || w.ends_with("app-map.json"))
-    {
-        write_err("--product runs the product map; omit prompt files or app-map.json.\n");
+    if words.iter().any(|w| is_app_map_operand(w)) {
+        write_err("app-map.json was removed; pass a .prompt.md, Story, or . target instead.\n");
+        return 2;
+    }
+    if ext.base.product && words.iter().any(|w| w.ends_with(".prompt.md")) {
+        write_err("--product runs the product map; omit prompt files.\n");
         return 2;
     }
     let bridge = match prepare_bridge(cwd, env, true) {

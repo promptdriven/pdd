@@ -10,6 +10,6 @@ export async function runShim(descriptorPath, argv = process.argv.slice(2), port
     throw new Error('The @promptdriven/runtime-client package is not installed.');
   }
   const mod = await import(pathToFileURL(join(located.dir, 'src', 'runtime', 'index.mjs')).href);
-  const hostPorts = buildHostPorts({ env: ports.env ?? process.env, activeVersion: located.version });
+  const hostPorts = buildHostPorts({ env: ports.env ?? process.env, activeVersion: located.version, runtimeMod: mod });
   return mod.runShim(descriptorPath, argv, { ...hostPorts, ...ports });
 }

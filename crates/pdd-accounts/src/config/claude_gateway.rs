@@ -376,13 +376,23 @@ pub fn restore_local_claude_gateway_config(
     remove_managed_file: bool,
 ) -> Result<RestoreClaudeOutcome, CloudAccountsError> {
     let managed_path = managed_claude_settings_path(env);
-    let mut removed_managed = false;
-    if remove_managed_file && fs::remove_file(&managed_path).is_ok() {
-        removed_managed = true;
-    }
+    let remove_managed = |path: &Path| -> Result<bool, CloudAccountsError> {
+        if !remove_managed_file {
+            return Ok(false);
+        }
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(CloudAccountsError::new(
+                format!("remove {}: {err}", path.display()),
+                "io_error",
+            )),
+        }
+    };
 
     let settings_path = local_claude_paths(env).settings_path().to_path_buf();
     let Some(settings) = read_json_object_quiet(&settings_path) else {
+        let removed_managed = remove_managed(&managed_path)?;
         return Ok(RestoreClaudeOutcome {
             settings_path,
             managed_path,
@@ -391,6 +401,7 @@ pub fn restore_local_claude_gateway_config(
         });
     };
     let Some(settings_env_orig) = settings.get("env").and_then(Value::as_object) else {
+        let removed_managed = remove_managed(&managed_path)?;
         return Ok(RestoreClaudeOutcome {
             settings_path,
             managed_path,
@@ -476,19 +487,12 @@ pub fn restore_local_claude_gateway_config(
             serde_json::to_string_pretty(&Value::Object(next_settings))
                 .unwrap_or_else(|_| "{}".to_string())
         );
-        match write_atomic_private(&write_target, text.as_bytes(), 0o700, 0o600) {
-            Ok(()) => restored = true,
-            Err(err) => {
-                let lower = err.to_ascii_lowercase();
-                if !(lower.contains("permission denied")
-                    || lower.contains("read-only file system")
-                    || lower.contains("operation not permitted"))
-                {
-                    return Err(CloudAccountsError::new(err, "io_error"));
-                }
-            }
-        }
+        write_atomic_private(&write_target, text.as_bytes(), 0o700, 0o600)
+            .map_err(|err| CloudAccountsError::new(err, "io_error"))?;
+        restored = true;
     }
+
+    let removed_managed = remove_managed(&managed_path)?;
 
     Ok(RestoreClaudeOutcome {
         settings_path,
@@ -549,4 +553,77 @@ pub fn build_claude_step_env(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_propagates_permission_error_instead_of_swallowing_and_preserves_managed_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = tmp.path().join("state");
+        let claude_dir = home.join(".claude");
+        let managed_dir = state.join("claude-home");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&managed_dir).unwrap();
+
+        let settings_path = claude_dir.join("settings.json");
+        fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&json!({
+                "env": {
+                    "CLAUDE_CODE_OAUTH_TOKEN": "pddg_test_token_12345",
+                    "ANTHROPIC_BASE_URL": "https://pdd.example/v1/accounts/claude-gateway",
+                    "KEEP": "yes"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let managed_settings = managed_dir.join("settings.json");
+        fs::write(&managed_settings, "{}\n").unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert(
+            "PDD_STATE_DIR".to_string(),
+            state.to_string_lossy().into_owned(),
+        );
+
+        // Make ~/.claude read-only so atomic temp-file creation fails with EACCES.
+        fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let res = restore_local_claude_gateway_config(&env, None, true);
+        // Restore writable permissions immediately so TempDir cleans up cleanly.
+        fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let err = match res {
+            Ok(_) => panic!("permission error must return Err, not Ok"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), "io_error");
+        assert!(
+            managed_settings.is_file(),
+            "managed settings file must be preserved when user settings restore fails"
+        );
+
+        // Restoring settings succeeds once writable, and read-only managed_dir removal failure returns Err.
+        fs::set_permissions(&managed_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let res2 = restore_local_claude_gateway_config(&env, None, true);
+        fs::set_permissions(&managed_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let err2 = match res2 {
+            Ok(_) => panic!("unremovable managed settings file must return Err"),
+            Err(err) => err,
+        };
+        assert_eq!(err2.code(), "io_error");
+    }
 }

@@ -183,8 +183,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "target", ty: OperandType::Text, optional: true, repeat: true }],
         options: DIRECT_RUN_OPTIONS,
         forms: &[
-            HelpForm { form: "pdd run [OPTIONS] <PROMPT.md|app-map.json> [ARGS...]", description: "Run a prompt program directly on the Prompt Interpreter (options before the file belong to pdd; trailing args pass verbatim to CLI or typed prompts, or use -- to force passthrough). Direct CLI prefix options: --fresh, --data FILE, --show-data, -q/--quiet, and --no-open. Session options (without trailing program args): --new, --page, --cli, --shell, --serve [PORT], --allow-origins CSV, --trust-proxy, --serve-token TOKEN, --serve-header NAME, --max-calls N, --tab, --app-map PATH, --no-open, --no-wait, --agent NAME, and --stop." },
-            HelpForm { form: "pdd run <PROMPT.md|STORY|.> [--max-calls N] [--maintenance-timeout S] [--fail-fast] [--tab call|screen|terminal|world] [--app-map PATH] [--new] [--fresh] [--no-open] [--no-wait] [--agent NAME]", description: "Open the prompt, Story, or whole project (.) automatically on the Prompt Interpreter: a command-line program opens a shell, HTTP routes start on localhost with an example request, screens open the Prompt Interpreter Screen page, and typed operations open its Form tab. Uses your gh sign-in; sessions end after 24 hours and default to 400 calls (--max-calls 1..1000). --fresh requests uncached execution. --agent selects a configured name or default Codex, Claude, Gemini, or Antigravity; --no-wait skips the bridge." },
+            HelpForm { form: "pdd run [OPTIONS] <PROMPT.md> [ARGS...]", description: "Run a prompt program directly on the Prompt Interpreter (options before the file belong to pdd; trailing args pass verbatim to CLI or typed prompts, or use -- to force passthrough). Direct CLI prefix options: --fresh, --data FILE, --show-data, -q/--quiet, and --no-open. Session options (without trailing program args): --new, --page, --cli, --shell, --serve [PORT], --allow-origins CSV, --trust-proxy, --serve-token TOKEN, --serve-header NAME, --max-calls N, --tab, --no-open, --no-wait, --agent NAME, and --stop." },
+            HelpForm { form: "pdd run <PROMPT.md|STORY|.> [--max-calls N] [--maintenance-timeout S] [--fail-fast] [--tab call|screen|terminal|world] [--new] [--fresh] [--no-open] [--no-wait] [--agent NAME]", description: "Open the prompt, Story, or whole project (.) automatically on the Prompt Interpreter: a command-line program opens a shell, HTTP routes start on localhost with an example request, screens open the Prompt Interpreter Screen page, and typed operations open its Form tab. Uses your gh sign-in; sessions end after 24 hours and default to 400 calls (--max-calls 1..1000). --fresh requests uncached execution. --agent selects a configured name or default Codex, Claude, Gemini, or Antigravity; --no-wait skips the bridge." },
             HelpForm { form: "pdd run <STORY|.> --live-local --command-manifest PATH [--allow-live-writes] [--new] [--max-calls N] [--tab call|screen|terminal|world] [--no-open]", description: "Run a Story or project session on the Prompt Interpreter against allow-listed local commands defined in PATH on your machine (stays in the foreground; read-only by default; --allow-live-writes enables manifest write commands with fresh terminal yes confirmation)." },
             HelpForm { form: "pdd run <PROMPT.md|STORY|.> --page [--new] [--fresh]", description: "Open the Prompt Interpreter browser page explicitly." },
             HelpForm { form: "pdd run <PROMPT.md|STORY|.> --cli [--shell] [--max-calls N] [--new] [--fresh]", description: "Run your program in your terminal through a Prompt Interpreter session; prints a PATH line, or opens a shell with --shell. Use --shell alone to open the shell." },
@@ -192,9 +192,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
             HelpForm { form: "pdd run --save-last [STORY]", description: "Save the last terminal command and its output in the original Story test file." },
             HelpForm { form: "pdd run --stop [STORY|PROMPT.md]", description: "Stop the open Prompt Interpreter session for a Story, prompt, or run ID." },
         ],
-        hidden_forms: &[
-            HelpForm { form: "pdd run --product [--parts PARTS] [--journey JOURNEY] [--max-calls N] [--no-open] [--no-wait]", description: "Compose declared product maps, data and planned operations into one Prompt Interpreter session." },
-        ],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "try",
@@ -207,8 +205,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[OperandSpec { name: "target", ty: OperandType::Text, optional: true, repeat: true }],
         options: DIRECT_RUN_OPTIONS,
-        forms: &[HelpForm { form: "pdd [OPTIONS] <PROMPT.md|STORY|.> [ARGS...]", description: "Shorthand alias for pdd run: run a prompt, Story, or whole project (.) directly on the Prompt Interpreter." }],
-        hidden_forms: &[],
+        forms: &[],
+        hidden_forms: &[HelpForm { form: "pdd [OPTIONS] <PROMPT.md|STORY|.> [ARGS...]", description: "Shorthand alias for pdd run: run a prompt, Story, or whole project (.) directly on the Prompt Interpreter." }],
     },
     RouteSpec {
         id: "owner",
@@ -361,8 +359,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--yes"), OptionSpec::flag("--dry-run")],
-        forms: &[HelpForm { form: "pdd uninstall [--yes] [--dry-run]", description: "Cleanly remove PDD skills, MCP registrations, managed runtime-client cache, PDD state folder, and legacy shell blocks without touching your own ~/.claude or ~/.codex data." }],
+        options: &[OptionSpec::flag("--yes"), OptionSpec::flag("--dry-run"), OptionSpec::text("--skills-dir")],
+        forms: &[HelpForm { form: "pdd uninstall [--yes] [--dry-run] [--skills-dir PATH]", description: "Cleanly remove PDD skills, MCP registrations, managed runtime-client cache, PDD state folder, and legacy shell blocks without touching your own ~/.claude or ~/.codex data." }],
         hidden_forms: &[],
     },
     RouteSpec {

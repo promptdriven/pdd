@@ -25,4 +25,3 @@ fn toml_to_json(value: toml::Value) -> Value {
         }
     }
 }
-

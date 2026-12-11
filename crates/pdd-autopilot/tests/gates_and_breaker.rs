@@ -584,8 +584,9 @@ fn verify_gate_fails_closed_on_unreadable_pdd_json_and_auto_runs_pdd_prove_focus
         vc_chk.summary
     );
 
-    // 2. Trusted origin/main:pdd.json with verify.paths automatically runs `pdd prove --base origin/main --focused`
-    //    when run_pdd_prove is None (default from tick.rs), and suppresses redundant detect_repo_test_command!
+    // 2. Trusted origin/main:pdd.json with explicit substantive `verify.checks` automatically runs
+    //    `pdd prove --base origin/main --trust-base --focused` when run_pdd_prove is None (default
+    //    from tick.rs), and suppresses redundant detect_repo_test_command.
     let tmp2 = TempDir::new().unwrap();
     let origin2 = tmp2.path().join("origin.git");
     let wt2 = tmp2.path().join("wt");
@@ -615,7 +616,7 @@ fn verify_gate_fails_closed_on_unreadable_pdd_json_and_auto_runs_pdd_prove_focus
     );
     fs::write(
         wt2.join("pdd.json"),
-        r#"{"verify":{"test":"true","paths":[{"id":"src-unit","when":["src/**"],"run":"true"}]}}"#,
+        r#"{"verify":{"test":"true","checks":[{"id":"src-unit","when":["src/**"],"run":"node --test test/app.test.mjs"}]}}"#,
     )
     .unwrap();
     // Package.json with failing test script proves detect_repo_test_command is suppressed when auto-prove runs.
@@ -668,4 +669,144 @@ fn verify_gate_fails_closed_on_unreadable_pdd_json_and_auto_runs_pdd_prove_focus
         logged.contains("prove --base origin/main --trust-base --focused"),
         "expected fake pdd to receive `prove --base origin/main --trust-base --focused`, got:\n{logged}"
     );
+
+    // 3. When `pdd_bin` is None and `run_pdd_prove == Some(true)` (so `ran_prove == false`),
+    //    verify_gate MUST NOT suppress `detect_repo_test_command` and approve with zero tests!
+    let mut env_with_path = BTreeMap::new();
+    env_with_path.insert(
+        "PATH".to_string(),
+        std::env::var("PATH").unwrap_or_default(),
+    );
+    let receipt_no_bin = run_verify_gate(&RunVerifyGateOptions {
+        worktree_path: &wt2,
+        base_ref: Some("main"),
+        expected_head_sha: &head2,
+        config: &cfg,
+        pdd_bin: None,
+        review_before_exec_approved: false,
+        run_pdd_test: Some(false),
+        run_pdd_prove: Some(true),
+        timeout_ms: Some(15_000),
+        env: &env_with_path,
+        now_override_ms: None,
+        base_worktree_path: None,
+    });
+    assert!(
+        !receipt_no_bin.passed,
+        "missing pdd_bin with run_pdd_prove=Some(true) must not suppress repo-tests and pass: {:?}",
+        receipt_no_bin.checks
+    );
+    let repo_tests_chk = receipt_no_bin
+        .checks
+        .iter()
+        .find(|c| c.name == "repo-tests")
+        .expect("repo-tests fallback must run when pdd_bin is None");
+    assert!(!repo_tests_chk.passed);
+}
+
+#[test]
+fn verify_gate_never_activates_focused_for_legacy_paths_noop_or_lib_only_integration_tests() {
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "legacy-verify-paths-rust-workspace-lib",
+            r#"{"verify":{"test":"cargo test --locked --workspace","paths":[{"id":"rust-workspace","when":["crates/**"],"run":"cargo test --locked --workspace --lib"}]}}"#,
+            "crates/demo/tests/integration.rs",
+        ),
+        (
+            "explicit-checks-lib-only-integration-test",
+            r#"{"verify":{"test":"cargo test --locked --workspace","checks":[{"id":"rust-workspace","when":["crates/**"],"run":"cargo test --locked --workspace --lib"}]}}"#,
+            "crates/demo/tests/integration.rs",
+        ),
+        (
+            "explicit-checks-noop-true",
+            r#"{"verify":{"test":"npm test","checks":[{"id":"noop","when":["crates/**"],"run":"true"}]}}"#,
+            "crates/demo/src/lib.rs",
+        ),
+    ];
+
+    let cfg = make_config("observe", "");
+    let env = BTreeMap::new();
+
+    for (label, pdd_json, changed_rel) in cases {
+        let tmp = TempDir::new().unwrap();
+        let origin = tmp.path().join("origin.git");
+        let wt = tmp.path().join("wt");
+        let log_file = tmp.path().join("pdd-calls.log");
+        let fake_pdd = tmp.path().join("fake-pdd.sh");
+        fs::create_dir_all(&origin).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(
+            &fake_pdd,
+            format!(
+                "#!/usr/bin/env sh\necho \"$*\" >> '{}'\nexit 0\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_pdd, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        git(&origin, &["init", "--bare", "-b", "main"]);
+        git(&wt, &["init", "-b", "main"]);
+        git(&wt, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        fs::write(wt.join("pdd.json"), pdd_json).unwrap();
+        let target = wt.join(changed_rel);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "// v1\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-m", "base"]);
+        git(&wt, &["push", "-u", "origin", "main"]);
+
+        fs::write(&target, "// v2\n").unwrap();
+        git(&wt, &["add", changed_rel]);
+        git(&wt, &["commit", "-m", "edit"]);
+        let head = git(&wt, &["rev-parse", "HEAD"]);
+
+        let receipt = run_verify_gate(&RunVerifyGateOptions {
+            worktree_path: &wt,
+            base_ref: Some("main"),
+            expected_head_sha: &head,
+            config: &cfg,
+            pdd_bin: Some(&fake_pdd),
+            review_before_exec_approved: false,
+            run_pdd_test: Some(false),
+            run_pdd_prove: None,
+            timeout_ms: Some(15_000),
+            env: &env,
+            now_override_ms: None,
+            base_worktree_path: None,
+        });
+        assert!(receipt.passed, "{label}: {:?}", receipt.checks);
+        let logged = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            logged.contains("prove --base origin/main --trust-base"),
+            "{label}: expected full prove call, got:\n{logged}"
+        );
+        assert!(
+            !logged.contains("--focused"),
+            "{label}: MUST NOT pass --focused, got:\n{logged}"
+        );
+    }
 }

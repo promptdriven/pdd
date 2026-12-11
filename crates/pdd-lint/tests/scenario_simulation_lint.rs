@@ -411,3 +411,264 @@ fn offline_lint_closes_codex_audit_false_greens_adapter_fixture_bypass_and_sql_p
         );
     }
 }
+
+#[test]
+fn offline_lint_closes_p1_10_adapter_sql_ddl_deps_snapshot_entries_decode_and_caps() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "prompts/app.prompt.md",
+        "# App\n\n## Operations\n\n- `run`: runs.\n\n## Dependencies\n\n- [Empty](./empty.prompt.md)\n- [Peer](./peer.prompt.md)\n- [Empty SQL](../db/empty.sql)\n- [Garbage SQL](../db/garbage.sql)\n",
+    );
+    write(
+        root,
+        "prompts/empty.prompt.md",
+        "# Empty\n\nThis prompt declares zero operations.\n",
+    );
+    write(
+        root,
+        "prompts/peer.prompt.md",
+        "# Peer\n\n## Operations\n\n- `fetch`: fetches.\n",
+    );
+    write(root, "README.md", "# Readme\n");
+    write(root, "db/empty.sql", "-- comments only\n");
+    write(
+        root,
+        "db/garbage.sql",
+        "CREATE TABLE items (id TEXT);\nDROP TABLE items;\n",
+    );
+    write(
+        root,
+        "db/undeclared.sql",
+        "CREATE TABLE items (id TEXT PRIMARY KEY);\n",
+    );
+    write(
+        root,
+        "user_stories/app.md",
+        "# App\n\n## Acceptance criteria\n\n1. Runs.\n",
+    );
+
+    let too_many_keys: Vec<String> = (0..129).map(|i| format!("k{i}")).collect();
+    let huge_pad = "z".repeat(1024 * 1024 + 32);
+
+    let scenario = json!({
+        "entry_path": "prompts/app.prompt.md",
+        "initial_world": {
+            "db_empty_file": {"schema_paths": ["db/empty.sql"], "rows": {"items": []}},
+            "db_garbage_file": {"schema_paths": ["db/garbage.sql"], "rows": {"items": []}},
+            "db_undeclared": {"schema_paths": ["db/undeclared.sql"], "rows": {"items": []}},
+            "db_multi_stmt": {"schema": ["CREATE TABLE items (id TEXT); DROP TABLE items"], "rows": {"items": []}},
+            "db_truncated": {"schema": ["CREATE TABLE"], "rows": {"items": []}},
+            "db_bad_snap": "not-a-valid-sqlite-snapshot"
+        },
+        "simulation": {
+            "a.zero_op_prompt": "fake.prompt(prompts/empty.prompt.md#bogus)",
+            "b.non_prompt_target": "fake.prompt(README.md#bogus)",
+            "c.dot_slash_target": "fake.prompt(./prompts/peer.prompt.md#fetch)",
+            "d.sql_empty_file": "sql.rows(/db_empty_file)",
+            "e.sql_garbage_file": "sql.rows(/db_garbage_file)",
+            "f.sql_undeclared": "sql.rows(/db_undeclared)",
+            "g.sql_multi_stmt": "sql.rows(/db_multi_stmt)",
+            "h.sql_truncated": "sql.rows(/db_truncated)",
+            "i.sql_bad_snap": "sql.rows(/db_bad_snap)",
+            "j.entries_dup": {
+                "action": "fake.prompt",
+                "target": "prompts/peer.prompt.md",
+                "operation": "fetch",
+                "max_calls": 3,
+                "request_template": {"out": null},
+                "request_mapping": [{"from": "", "to": "/out", "transform": "object.entries", "keys": ["a", "a"]}],
+                "response_template": null,
+                "response_mapping": [{"from": "", "to": ""}]
+            },
+            "k.entries_129": {
+                "action": "fake.prompt",
+                "target": "prompts/peer.prompt.md",
+                "operation": "fetch",
+                "max_calls": 3,
+                "request_template": {"out": null},
+                "request_mapping": [{"from": "", "to": "/out", "transform": "object.entries", "keys": too_many_keys}],
+                "response_template": null,
+                "response_mapping": [{"from": "", "to": ""}]
+            },
+            "l.entries_513": {
+                "action": "fake.prompt",
+                "target": "prompts/peer.prompt.md",
+                "operation": "fetch",
+                "max_calls": 3,
+                "request_template": {"out": null},
+                "request_mapping": [{"from": "", "to": "/out", "transform": "object.entries", "keys": ["a".repeat(513)]}],
+                "response_template": null,
+                "response_mapping": [{"from": "", "to": ""}]
+            },
+            "m.decode_bad_schema": {
+                "action": "fake.prompt",
+                "target": "prompts/peer.prompt.md",
+                "operation": "fetch",
+                "max_calls": 3,
+                "request_template": {"out": null},
+                "request_mapping": [{
+                    "from": "/raw",
+                    "to": "/out",
+                    "transform": "json.decode",
+                    "decoded_schema": {},
+                    "select": ""
+                }],
+                "response_template": null,
+                "response_mapping": [{"from": "", "to": ""}]
+            },
+            "n.decode_bad_select": {
+                "action": "fake.prompt",
+                "target": "prompts/peer.prompt.md",
+                "operation": "fetch",
+                "max_calls": 3,
+                "request_template": {"out": null},
+                "request_mapping": [{
+                    "from": "/raw",
+                    "to": "/out",
+                    "transform": "json.decode",
+                    "decoded_schema": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    "select": "/missing"
+                }],
+                "response_template": null,
+                "response_mapping": [{"from": "", "to": ""}]
+            },
+            "o.huge_template": {
+                "action": "fake.prompt",
+                "target": "prompts/peer.prompt.md",
+                "operation": "fetch",
+                "max_calls": 3,
+                "request_template": {"out": null, "blob": huge_pad},
+                "request_mapping": [{"from": "", "to": "/out"}],
+                "response_template": null,
+                "response_mapping": [{"from": "", "to": ""}]
+            }
+        },
+        "steps": [{
+            "id": "s1",
+            "op": "run",
+            "input": {},
+            "checks": {"1": [["result", "/ok", "=", true]]}
+        }]
+    });
+    write(
+        root,
+        "tests/app.json",
+        &serde_json::to_string_pretty(&scenario).unwrap(),
+    );
+
+    let (code, doc) = lint_json(root);
+    assert_ne!(code, 0, "expected offline lint failures: {doc}");
+    let findings = doc["findings"].as_array().unwrap();
+    let messages: Vec<&str> = findings
+        .iter()
+        .filter(|f| f["code"] == "invalid-simulation-binding")
+        .filter_map(|f| f["message"].as_str())
+        .collect();
+    for needle in [
+        "a.zero_op_prompt",
+        "b.non_prompt_target",
+        "c.dot_slash_target",
+        "d.sql_empty_file",
+        "e.sql_garbage_file",
+        "f.sql_undeclared",
+        "g.sql_multi_stmt",
+        "h.sql_truncated",
+        "i.sql_bad_snap",
+        "j.entries_dup",
+        "k.entries_129",
+        "l.entries_513",
+        "m.decode_bad_schema",
+        "n.decode_bad_select",
+        "o.huge_template",
+    ] {
+        assert!(
+            messages.iter().any(|m| m.contains(needle)),
+            "missing offline refusal for {needle} in {messages:?}"
+        );
+    }
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("f.sql_undeclared") && m.contains("## Dependencies")),
+        "expected ## Dependencies refusal for f.sql_undeclared: {messages:?}"
+    );
+}
+
+#[test]
+fn offline_lint_accepts_valid_sql_schema_path_in_transitive_prompt_dependencies() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "prompts/app.prompt.md",
+        "# App\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Operations\n\n- `run`: runs.\n\n## Dependencies\n\n- [Store](./store.prompt.md)\n\n</details>\n",
+    );
+    write(
+        root,
+        "prompts/store.prompt.md",
+        "# Store\n\n## Operations\n\n- `list`: lists items.\n\n## Dependencies\n\n- [Schema](../db/schema.sql)\n",
+    );
+    write(
+        root,
+        "db/schema.sql",
+        "CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, name TEXT NOT NULL);\nCREATE INDEX idx_items_name ON items (name);\n",
+    );
+    write(
+        root,
+        "user_stories/app.md",
+        "# App\n\n## Acceptance criteria\n\n1. Lists items cleanly.\n",
+    );
+    let scenario = json!({
+        "entry_path": "prompts/app.prompt.md",
+        "initial_world": {
+            "db": {
+                "schema_paths": ["db/schema.sql"],
+                "rows": {"items": [{"id": "1", "name": "Alpha"}]}
+            }
+        },
+        "simulation": {
+            "db.query": "sql.rows(/db)",
+            "store.list": {
+                "action": "fake.prompt",
+                "target": "prompts/store.prompt.md",
+                "operation": "list",
+                "max_calls": 4,
+                "request_template": {"name": null},
+                "request_mapping": [{
+                    "from": "/raw",
+                    "to": "/name",
+                    "transform": "json.decode",
+                    "decoded_schema": {"type": "object", "properties": {"name": {"type": "string"}}},
+                    "select": "/name"
+                }],
+                "response_template": {"entries": null},
+                "response_mapping": [{
+                    "from": "/map",
+                    "to": "/entries",
+                    "transform": "object.entries",
+                    "keys": ["a", "b"]
+                }]
+            }
+        },
+        "steps": [{
+            "id": "s1",
+            "op": "run",
+            "input": {},
+            "checks": {"1": [["result", "/ok", "=", true]]}
+        }]
+    });
+    write(
+        root,
+        "tests/app.json",
+        &serde_json::to_string_pretty(&scenario).unwrap(),
+    );
+
+    let (code, doc) = lint_json(root);
+    assert_eq!(
+        code, 0,
+        "valid transitive ## Dependencies SQL + json.decode + object.entries should pass: {doc}"
+    );
+    assert_eq!(doc["problems"], json!([]), "{doc}");
+}

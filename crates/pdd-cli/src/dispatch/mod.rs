@@ -63,7 +63,15 @@ const NON_SCENARIO_TEST_DIRS: &[&str] = &[
     "golden",
     "cassettes",
 ];
-const SKIP_AUTO_SWITCH_CLEANUP_ROUTES: &[&str] = &["help", "completion", "doctor", "mcp", "setup"];
+const SKIP_AUTO_SWITCH_CLEANUP_ROUTES: &[&str] = &[
+    "help",
+    "completion",
+    "doctor",
+    "mcp",
+    "setup",
+    "uninstall",
+    "request-access",
+];
 
 const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "help",

@@ -341,11 +341,41 @@ fn focused_requires_evidence_for_changed_tests_and_allows_explicit_focused_cmd()
             .unwrap_or("")
             .contains("[trust-base-focused-command]")));
 
-    // 4. When a passing check explicitly covers `tests/test_app.py`, bare `--focused` proves.
+    // 4a. A no-op check (`"run": "true"`) whose `when` globs match `tests/test_app.py` MUST NOT
+    //     count as verifying the changed test file under bare `--focused`!
     write_file(
         repo.path(),
         "pdd.json",
         r#"{"verify":{"test":"exit 99","checks":[{"id":"src-and-tests","when":["src/**","tests/**"],"run":"true"}]}}"#,
+    );
+    let out_noop = prove(
+        repo.path(),
+        ProveOptions {
+            focused: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(out_noop.exit_code, EXIT_NOT_PROVED);
+    let rec_noop = out_noop.receipt.unwrap();
+    assert_eq!(
+        rec_noop["unverifiedChangedTests"],
+        json!(["tests/test_app.py"])
+    );
+    assert!(rec_noop["notProvedReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("[unverified-changed-tests]")));
+
+    // 4b. When a real test-executing check explicitly covers `tests/test_app.py`, bare `--focused` proves.
+    write_file(repo.path(), "scripts/run_tests.sh", "#!/bin/sh\nexit 0\n");
+    write_file(
+        repo.path(),
+        "pdd.json",
+        r#"{"verify":{"test":"exit 99","checks":[{"id":"src-and-tests","when":["src/**","tests/**"],"run":"sh scripts/run_tests.sh"}]}}"#,
     );
     let out_covered = prove(
         repo.path(),
@@ -354,7 +384,11 @@ fn focused_requires_evidence_for_changed_tests_and_allows_explicit_focused_cmd()
             ..Default::default()
         },
     );
-    assert_eq!(out_covered.exit_code, EXIT_PROVED);
+    assert_eq!(
+        out_covered.exit_code, EXIT_PROVED,
+        "receipt={:?}",
+        out_covered.receipt
+    );
 
     // 5. Bare `--focused` with zero matched checks on changed code fails closed.
     write_file(
@@ -859,4 +893,442 @@ fn bug_contrast_require_clean_and_setup_failure() {
     let o_setup = run_prove_with_options(&req_bad_setup, &ProveOptions::default());
     assert_eq!(o_setup.exit_code, EXIT_NOT_PROVED);
     assert_eq!(o_setup.receipt.unwrap()["reason"], json!("setup-error"));
+}
+
+#[test]
+fn focused_rejects_cargo_lib_doc_and_non_test_checks_for_changed_rust_integration_tests() {
+    let fake_bin = TempDir::new().unwrap();
+    let fake_cargo = fake_bin.path().join("cargo");
+    fs::write(&fake_cargo, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut env = host_env();
+    let orig_path = env.get("PATH").cloned().unwrap_or_default();
+    env.insert(
+        "PATH".to_string(),
+        format!("{}:{orig_path}", fake_bin.path().display()),
+    );
+
+    let repo = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"verify":{"test":"cargo test --locked --workspace","paths":[{"id":"rust-workspace","when":["crates/**"],"run":"cargo test --locked --workspace --lib"}]}}"#,
+        ),
+        ("crates/demo/tests/integration.rs", "#[test] fn v1() {}\n"),
+    ]);
+    git(repo.path(), &["checkout", "-q", "-b", "feat"]);
+    write_file(
+        repo.path(),
+        "crates/demo/tests/integration.rs",
+        "#[test] fn v2() {}\n",
+    );
+    git(repo.path(), &["add", "-A"]);
+    git(
+        repo.path(),
+        &["commit", "-q", "-m", "edit integration test"],
+    );
+
+    let run_focused = |pdd_json: &str| {
+        write_file(repo.path(), "pdd.json", pdd_json);
+        let req = ProveRequest {
+            cwd: repo.path(),
+            base: Some("main"),
+            test: None,
+            expect: None,
+            overlay: None,
+            setup: None,
+            timeout_minutes: 2,
+            json: true,
+            env: &env,
+        };
+        run_prove_with_options(
+            &req,
+            &ProveOptions {
+                focused: true,
+                ..Default::default()
+            },
+        )
+    };
+
+    for (label, cmd) in [
+        ("lib-only", "cargo test --locked --workspace --lib"),
+        ("doc-only", "cargo test --doc"),
+        ("no-run", "cargo test --workspace --no-run"),
+        ("clippy", "cargo clippy --workspace --all-targets"),
+        ("check", "cargo check --workspace --tests"),
+        (
+            "mismatched-target",
+            "cargo test --locked -p demo --test other_suite",
+        ),
+    ] {
+        let cfg = format!(
+            r#"{{"verify":{{"test":"exit 99","checks":[{{"id":"chk","when":["crates/**"],"run":"{cmd}"}}]}}}}"#
+        );
+        let out = run_focused(&cfg);
+        assert_eq!(
+            out.exit_code, EXIT_NOT_PROVED,
+            "{label} (`{cmd}`) must not verify changed integration test: {:?}",
+            out.receipt
+        );
+        let rec = out.receipt.unwrap();
+        assert_eq!(
+            rec["unverifiedChangedTests"],
+            json!(["crates/demo/tests/integration.rs"]),
+            "{label}"
+        );
+        assert!(
+            rec["notProvedReasons"].as_array().unwrap().iter().any(|r| r
+                .as_str()
+                .unwrap_or("")
+                .contains("[unverified-changed-tests]")),
+            "{label}: {:?}",
+            rec["notProvedReasons"]
+        );
+    }
+
+    for (label, cmd) in [
+        (
+            "matching-target",
+            "cargo test --locked -p demo --test integration",
+        ),
+        ("full-workspace", "cargo test --locked --workspace"),
+    ] {
+        let cfg = format!(
+            r#"{{"verify":{{"test":"exit 99","checks":[{{"id":"chk","when":["crates/**"],"run":"{cmd}"}}]}}}}"#
+        );
+        let out = run_focused(&cfg);
+        assert_eq!(
+            out.exit_code, EXIT_PROVED,
+            "{label} (`{cmd}`) should verify changed integration test: {:?}",
+            out.receipt
+        );
+    }
+}
+
+#[test]
+fn focused_rejects_uncovered_code_files_and_deleted_test_files() {
+    // 1. Editing matched `src/a.py` + unmatched `src/b.py` must return NotProved under bare `--focused`.
+    let repo = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"verify":{"test":"true","checks":[{"id":"a-only","when":["src/a.py"],"run":"sh scripts/test.sh"}]}}"#,
+        ),
+        ("scripts/test.sh", "#!/bin/sh\nexit 0\n"),
+        ("src/a.py", "a = 1\n"),
+        ("src/b.py", "b = 1\n"),
+    ]);
+    git(repo.path(), &["checkout", "-q", "-b", "feat"]);
+    write_file(repo.path(), "src/a.py", "a = 2\n");
+    write_file(repo.path(), "src/b.py", "b = 2\n");
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "edit a and b"]);
+
+    let out_partial = prove(
+        repo.path(),
+        ProveOptions {
+            focused: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        out_partial.exit_code, EXIT_NOT_PROVED,
+        "receipt={:?}",
+        out_partial.receipt
+    );
+    let rec_p = out_partial.receipt.unwrap();
+    assert_eq!(rec_p["uncoveredFocusedFiles"], json!(["src/b.py"]));
+    assert!(rec_p["notProvedReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("[focused-uncovered-files]")));
+
+    // 2. A commit that ONLY deletes a test file MUST NOT pass bare `--focused` as Proved,
+    //    even if a check matches `tests/**`.
+    let del_repo = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"verify":{"test":"true","checks":[{"id":"tests-chk","when":["tests/**"],"run":"sh scripts/test.sh"}]}}"#,
+        ),
+        ("scripts/test.sh", "#!/bin/sh\nexit 0\n"),
+        ("tests/test_app.py", "def test_ok(): assert True\n"),
+    ]);
+    git(del_repo.path(), &["checkout", "-q", "-b", "delete-test"]);
+    git(del_repo.path(), &["rm", "-q", "tests/test_app.py"]);
+    git(del_repo.path(), &["commit", "-q", "-m", "delete test"]);
+
+    let out_del_focused = prove(
+        del_repo.path(),
+        ProveOptions {
+            focused: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        out_del_focused.exit_code, EXIT_NOT_PROVED,
+        "deleting a test file must fail closed under bare --focused: {:?}",
+        out_del_focused.receipt
+    );
+    let rec_d = out_del_focused.receipt.unwrap();
+    assert_eq!(
+        rec_d["unverifiedChangedTests"],
+        json!(["tests/test_app.py"])
+    );
+    assert!(rec_d["notProvedReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("[unverified-changed-tests]")));
+
+    // Running full `pdd prove` (without `--focused`) executes `verify.test` and proves.
+    let out_del_full = prove(del_repo.path(), ProveOptions::default());
+    assert_eq!(
+        out_del_full.exit_code, EXIT_PROVED,
+        "receipt={:?}",
+        out_del_full.receipt
+    );
+}
+
+#[test]
+fn bug_contrast_exact_base_zero_diff_with_caller_node_modules_does_not_falsely_prove() {
+    let repo = make_repo(&[(
+        "tests/check.sh",
+        "#!/bin/sh\nif [ -d node_modules ]; then exit 0; fi\necho MISSING_DEPS >&2\nexit 1\n",
+    )]);
+    // Zero-diff branch (`HEAD == main`) with untracked caller `node_modules`.
+    git(repo.path(), &["checkout", "-q", "-b", "noop-branch"]);
+    write_file(
+        repo.path(),
+        "node_modules/pkg/index.js",
+        "module.exports = 1;\n",
+    );
+
+    let env = host_env();
+    let req = ProveRequest {
+        cwd: repo.path(),
+        base: Some("main"),
+        test: Some("sh tests/check.sh"),
+        expect: None,
+        overlay: None,
+        setup: None,
+        timeout_minutes: 2,
+        json: true,
+        env: &env,
+    };
+    let out = run_prove_with_options(
+        &req,
+        &ProveOptions {
+            exact_base: true,
+            expect_match: Some("exit-nonzero".to_string()),
+            ..Default::default()
+        },
+    );
+    assert_ne!(
+        out.exit_code, EXIT_PROVED,
+        "zero-diff branch under --exact-base must never falsely report Proved: {:?}",
+        out.receipt
+    );
+    assert_eq!(out.exit_code, EXIT_FAILED);
+    let rec = out.receipt.unwrap();
+    assert_eq!(rec["reason"], json!("head-fails"));
+    assert!(rec.get("linkedDependencyDirs").is_none());
+}
+
+#[test]
+fn invalid_and_unreadable_pdd_json_fail_closed_with_and_without_trust_base() {
+    // 1. Invalid JSON `pdd.json` outside `--trust-base` fails closed and NEVER falls back to
+    //    `detect_repo_test_command` (package.json test script creates `ran_fallback.txt`).
+    let invalid_repo = make_repo(&[
+        ("pdd.json", "{ invalid json"),
+        (
+            "package.json",
+            r#"{"name":"demo","scripts":{"test":"touch ran_fallback.txt"}}"#,
+        ),
+        ("src/app.txt", "v1\n"),
+    ]);
+    git(invalid_repo.path(), &["checkout", "-q", "-b", "feat"]);
+    write_file(invalid_repo.path(), "src/app.txt", "v2\n");
+    git(invalid_repo.path(), &["add", "-A"]);
+    git(invalid_repo.path(), &["commit", "-q", "-m", "edit src"]);
+
+    let out_inv_dev = prove(invalid_repo.path(), ProveOptions::default());
+    assert_eq!(
+        out_inv_dev.exit_code, EXIT_FAILED,
+        "receipt={:?}",
+        out_inv_dev.receipt
+    );
+    let rec_inv_dev = out_inv_dev.receipt.unwrap();
+    assert!(rec_inv_dev["test"].is_null());
+    assert!(!rec_inv_dev["configErrors"].as_array().unwrap().is_empty());
+    assert!(
+        !invalid_repo.path().join("ran_fallback.txt").exists(),
+        "invalid pdd.json must not execute fallback repo tests"
+    );
+
+    // 2. Invalid JSON on merge-base, even when fixed in working tree, fails closed under `--trust-base`
+    //    and reports merge-base `active_verify.errors()` (not empty `wt_verify.errors()`).
+    write_file(
+        invalid_repo.path(),
+        "pdd.json",
+        r#"{"verify":{"test":"touch ran_fallback.txt"}}"#,
+    );
+    git(invalid_repo.path(), &["add", "pdd.json"]);
+    git(
+        invalid_repo.path(),
+        &["commit", "-q", "-m", "fix pdd.json in branch"],
+    );
+
+    let out_inv_tb = prove(
+        invalid_repo.path(),
+        ProveOptions {
+            trust_base: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        out_inv_tb.exit_code, EXIT_FAILED,
+        "receipt={:?}",
+        out_inv_tb.receipt
+    );
+    let rec_inv_tb = out_inv_tb.receipt.unwrap();
+    assert!(rec_inv_tb["test"].is_null());
+    assert!(
+        rec_inv_tb["configErrors"]
+            .as_array()
+            .is_some_and(|errs| errs
+                .iter()
+                .any(|e| e.as_str().unwrap_or("").contains("invalid JSON"))),
+        "expected merge-base invalid JSON error in configErrors: {rec_inv_tb:?}"
+    );
+    assert!(rec_inv_tb["notProvedReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("[trust-base-verify-config]")));
+    assert!(
+        !invalid_repo.path().join("ran_fallback.txt").exists(),
+        "invalid merge-base pdd.json must not execute commands under --trust-base"
+    );
+
+    // 3. Unreadable `pdd.json` (non-UTF8 bytes, cross-platform) fails closed outside `--trust-base`
+    //    and never falls back to `detect_repo_test_command`.
+    let bad_utf8_repo = make_repo(&[
+        (
+            "package.json",
+            r#"{"name":"demo","scripts":{"test":"touch ran_fallback.txt"}}"#,
+        ),
+        ("src/app.txt", "v1\n"),
+    ]);
+    fs::write(bad_utf8_repo.path().join("pdd.json"), [0xff_u8, 0xfe, 0x00]).unwrap();
+    git(bad_utf8_repo.path(), &["add", "pdd.json"]);
+    git(
+        bad_utf8_repo.path(),
+        &["commit", "-q", "-m", "add unreadable binary pdd.json"],
+    );
+    git(bad_utf8_repo.path(), &["checkout", "-q", "-b", "feat"]);
+    write_file(bad_utf8_repo.path(), "src/app.txt", "v2\n");
+    git(bad_utf8_repo.path(), &["add", "src/app.txt"]);
+    git(bad_utf8_repo.path(), &["commit", "-q", "-m", "edit src"]);
+
+    let out_bin_dev = prove(bad_utf8_repo.path(), ProveOptions::default());
+    assert!(
+        matches!(out_bin_dev.exit_code, EXIT_FAILED | EXIT_NOT_PROVED),
+        "unreadable binary pdd.json outside --trust-base must fail closed: {:?}",
+        out_bin_dev.receipt
+    );
+    let rec_bin_dev = out_bin_dev.receipt.unwrap();
+    assert!(rec_bin_dev["test"].is_null());
+    assert!(rec_bin_dev["notProvedReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("[verify-config-unreadable]")));
+    assert!(
+        !bad_utf8_repo.path().join("ran_fallback.txt").exists(),
+        "unreadable pdd.json must not fall back to detect_repo_test_command"
+    );
+
+    // 4. Unreadable `pdd.json` (symlink refused by safe reader) fails closed BOTH without
+    //    `--trust-base` and with `--trust-base` (never falls back to `detect_repo_test_command`).
+    #[cfg(unix)]
+    {
+        let sym_repo = make_repo(&[
+            ("real.json", r#"{"verify":{"test":"true"}}"#),
+            (
+                "package.json",
+                r#"{"name":"demo","scripts":{"test":"touch ran_fallback.txt"}}"#,
+            ),
+            ("src/app.txt", "v1\n"),
+        ]);
+        std::os::unix::fs::symlink("real.json", sym_repo.path().join("pdd.json")).unwrap();
+        git(sym_repo.path(), &["add", "pdd.json"]);
+        git(
+            sym_repo.path(),
+            &["commit", "-q", "-m", "add symlink pdd.json"],
+        );
+        git(sym_repo.path(), &["checkout", "-q", "-b", "feat"]);
+        write_file(sym_repo.path(), "src/app.txt", "v2\n");
+        git(sym_repo.path(), &["add", "src/app.txt"]);
+        git(sym_repo.path(), &["commit", "-q", "-m", "edit src"]);
+
+        let out_unr_dev = prove(sym_repo.path(), ProveOptions::default());
+        assert!(
+            matches!(out_unr_dev.exit_code, EXIT_FAILED | EXIT_NOT_PROVED),
+            "unreadable symlink pdd.json outside --trust-base must fail closed: {:?}",
+            out_unr_dev.receipt
+        );
+        let rec_unr_dev = out_unr_dev.receipt.unwrap();
+        assert!(rec_unr_dev["test"].is_null());
+        assert!(rec_unr_dev["notProvedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r
+                .as_str()
+                .unwrap_or("")
+                .contains("[verify-config-unreadable]")));
+        assert!(
+            !sym_repo.path().join("ran_fallback.txt").exists(),
+            "unreadable pdd.json must not fall back to detect_repo_test_command"
+        );
+
+        let out_unr_tb = prove(
+            sym_repo.path(),
+            ProveOptions {
+                trust_base: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(out_unr_tb.exit_code, EXIT_FAILED | EXIT_NOT_PROVED),
+            "unreadable merge-base pdd.json under --trust-base must fail closed: {:?}",
+            out_unr_tb.receipt
+        );
+        let rec_unr_tb = out_unr_tb.receipt.unwrap();
+        assert!(rec_unr_tb["test"].is_null());
+        assert!(rec_unr_tb["notProvedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r
+                .as_str()
+                .unwrap_or("")
+                .contains("[trust-base-verify-config]")));
+        assert!(!sym_repo.path().join("ran_fallback.txt").exists());
+    }
 }

@@ -35,6 +35,7 @@ pub struct VerifyPathRecipe {
     matchers: Vec<GlobMatcher>,
     run: String,
     needs: Vec<String>,
+    legacy_path: bool,
 }
 
 impl VerifyPathRecipe {
@@ -66,6 +67,10 @@ impl VerifyPathRecipe {
         &self.needs
     }
 
+    pub fn is_legacy_path(&self) -> bool {
+        self.legacy_path
+    }
+
     pub fn matches_file(&self, file_path: &str) -> bool {
         self.matchers.iter().any(|m| m.matches(file_path))
     }
@@ -86,6 +91,12 @@ impl MatchedVerifyPath {
         &self.matched_files
     }
 }
+
+mod coverage;
+pub use coverage::{
+    check_command_covers_test_file, is_rust_integration_test_path,
+    is_substantive_test_check_command, rust_integration_test_target_name,
+};
 
 mod hooks;
 pub use hooks::{
@@ -220,6 +231,17 @@ impl VerifyConfig {
     /// Alias for `paths()` covering both `verify.checks[]` and `verify.paths[]`.
     pub fn checks(&self) -> &[VerifyPathRecipe] {
         &self.paths
+    }
+
+    /// True when at least one recipe was declared under explicit `verify.checks[]`
+    /// (as opposed to legacy `verify.paths[]`).
+    pub fn has_explicit_checks(&self) -> bool {
+        self.paths.iter().any(|r| !r.legacy_path)
+    }
+
+    /// Recipes declared explicitly under `verify.checks[]` (excluding legacy `verify.paths[]`).
+    pub fn explicit_checks(&self) -> impl Iterator<Item = &VerifyPathRecipe> {
+        self.paths.iter().filter(|r| !r.legacy_path)
     }
 
     pub fn external(&self) -> &[VerifyExternalCheck] {
@@ -663,6 +685,7 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
                             matchers: compiled_matchers,
                             run: run.to_string(),
                             needs,
+                            legacy_path: field == "paths",
                         });
                     }
                 }

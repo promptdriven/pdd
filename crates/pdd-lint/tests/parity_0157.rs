@@ -85,7 +85,6 @@ fn pr3752_tier0_structural_lint_deletes_legacy_heuristics_and_catches_real_defec
         workspace_policy: None,
         trust_base_ref: None,
         enforce_base_trust: false,
-        require_full_story_criteria: false,
     });
     assert!(res.ok(), "expected 0 errors: {:?}", res.errors());
     assert!(

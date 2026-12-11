@@ -1,14 +1,14 @@
 // Prompt: prompts/cli/runtime-seam.prompt.md
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import childProcess, { spawn, spawnSync } from 'node:child_process';
 import fs, {
   closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync,
   renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -65,12 +65,39 @@ export function compareSemver(aRaw, bRaw) {
   return 0;
 }
 
+export const RUNTIME_CLIENT_PACKAGE_NAME = '@promptdriven/runtime-client';
+export const RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE = 3;
+export const RUNTIME_CLIENT_MIN_VERSION = '2.2.0';
+export const RUNTIME_CLIENT_DEFAULT_SPEC =
+  `${RUNTIME_CLIENT_PACKAGE_NAME}@>=${RUNTIME_CLIENT_MIN_VERSION} <${RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE}.0.0`;
+
+export function isWithinSemverCeiling(version) {
+  const parsed = typeof version === 'object' && version !== null ? version : parseSemver(version);
+  return Boolean(parsed && parsed.major < RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE);
+}
+
 export function isHigherSemver(candidate, active) {
   const c = parseSemver(candidate);
   const a = parseSemver(active);
   if (!c) return false;
   if (!a) return true;
   return compareSemver(c, a) > 0;
+}
+
+export function resolveRefreshSpec({ env = process.env, spec = null } = {}) {
+  if (typeof spec === 'string' && spec.trim()) return spec.trim();
+  const hintRaw = env?.PDD_RUNTIME_CLIENT_HINT_VERSION?.trim();
+  if (hintRaw) {
+    const parsed = parseSemver(hintRaw);
+    if (
+      parsed
+      && isWithinSemverCeiling(parsed)
+      && compareSemver(parsed, RUNTIME_CLIENT_MIN_VERSION) >= 0
+    ) {
+      return `${RUNTIME_CLIENT_PACKAGE_NAME}@${parsed.raw}`;
+    }
+  }
+  return RUNTIME_CLIENT_DEFAULT_SPEC;
 }
 
 // ---------------------------------------------------------------------------
@@ -109,7 +136,7 @@ export function findManagedRuntimeClient(env = process.env) {
     join(base, 'current'),
   ]) {
     const valid = validateRuntimeClientDir(rel);
-    if (valid) return { ...valid, source: 'managed' };
+    if (valid && isWithinSemverCeiling(valid.version)) return { ...valid, source: 'managed' };
   }
   return null;
 }
@@ -211,7 +238,8 @@ function acquireRefreshLock(baseDir) {
   return null;
 }
 
-export function refreshManagedRuntimeClient({ env = process.env, spec = '@promptdriven/runtime-client@latest' } = {}) {
+export function refreshManagedRuntimeClient({ env = process.env, spec = null } = {}) {
+  const effectiveSpec = resolveRefreshSpec({ env, spec });
   const baseDir = managedRuntimeClientBase(env);
   const release = acquireRefreshLock(baseDir);
   if (!release) {
@@ -226,7 +254,7 @@ export function refreshManagedRuntimeClient({ env = process.env, spec = '@prompt
     const npmBin = env.PDD_NPM_BIN?.trim() || (process.platform === 'win32' ? 'npm.cmd' : 'npm');
     const res = spawnSync(
       npmBin,
-      ['install', '--no-audit', '--no-fund', '--ignore-scripts', '--prefix', staging, spec],
+      ['install', '--no-audit', '--no-fund', '--ignore-scripts', '--prefix', staging, effectiveSpec],
       { encoding: 'utf8', env, timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     if (res.error || res.status !== 0) {
@@ -240,6 +268,13 @@ export function refreshManagedRuntimeClient({ env = process.env, spec = '@prompt
     const valid = validateRuntimeClientDir(installedDir);
     if (!valid) {
       return { ok: false, reason: 'installed package failed verification (missing package.json or src/index.mjs)', active: resolveRuntimeClientLocation(env) };
+    }
+    if (!isWithinSemverCeiling(valid.version)) {
+      return {
+        ok: false,
+        reason: `Downloaded ${RUNTIME_CLIENT_PACKAGE_NAME}@${valid.version} exceeds supported ceiling (<${RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE}.0.0); upgrade pdd first.`,
+        active: resolveRuntimeClientLocation(env),
+      };
     }
     let swappedOld = false;
     if (existsSync(current)) {
@@ -286,7 +321,7 @@ export function createHintAwareFetch({
   let triggered = false;
   const maybeTrigger = hint => {
     if (triggered || !hint || env.PDD_RUNTIME_CLIENT_NO_BG_REFRESH === '1') return;
-    if (!isHigherSemver(hint, activeVersion)) return;
+    if (!isWithinSemverCeiling(hint) || !isHigherSemver(hint, activeVersion)) return;
     triggered = true;
     try {
       const child = spawn(process.execPath, [RUNNER_PATH, 'refresh-managed'], {
@@ -544,9 +579,256 @@ export function isExcludedPromptSvgPath(rawPath) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
   const pathPart = rawPath.trim().split(/[?#]/, 1)[0];
   let decoded = pathPart;
-  try { decoded = decodeURI(pathPart); } catch { /* keep raw */ }
+  try { decoded = decodeURIComponent(pathPart); } catch {
+    try { decoded = decodeURI(pathPart); } catch { /* keep raw */ }
+  }
   const base = decoded.replaceAll('\\', '/').split('/').at(-1)?.toLowerCase() ?? '';
   return base.endsWith('.prompt.svg') || base.endsWith('.arch.svg');
+}
+
+function isSafeRepoRelPath(rel) {
+  if (typeof rel !== 'string' || !rel || rel === '.' || rel.includes('\\') || /[\0-\x1f]/.test(rel)) return false;
+  if (rel.startsWith('/') || /^[A-Za-z]:/.test(rel)) return false;
+  const parts = rel.split('/');
+  return !parts.includes('..') && parts[0] !== '.git';
+}
+
+function stripMarkdownFences(text) {
+  const out = [];
+  let fenceChar = null;
+  let fenceLen = 0;
+  for (const line of String(text).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (fenceChar) {
+      let closeLen = 0;
+      while (closeLen < trimmed.length && trimmed[closeLen] === fenceChar) closeLen += 1;
+      if (closeLen >= fenceLen && trimmed.slice(closeLen).trim() === '') {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const openFence = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    if (openFence && !(openFence[1][0] === '`' && openFence[2].includes('`'))) {
+      fenceChar = openFence[1][0];
+      fenceLen = openFence[1].length;
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+function decodeExcludedSvgTarget(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('#') || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(trimmed)) return null;
+  const pathPart = trimmed.split(/[?#]/, 1)[0];
+  if (!pathPart || pathPart.startsWith('/') || pathPart.includes('\\')) return null;
+  let decoded;
+  try { decoded = decodeURIComponent(pathPart); } catch {
+    try { decoded = decodeURI(pathPart); } catch { return null; }
+  }
+  if (!decoded || decoded.startsWith('/') || decoded.includes('\\') || !isExcludedPromptSvgPath(decoded)) return null;
+  return decoded;
+}
+
+function extractRawExcludedSvgRefs(text, isJson) {
+  if (typeof text !== 'string' || !/\.(?:prompt|arch)\.svg/i.test(text)) return [];
+  const rawTargets = [];
+  if (isJson) {
+    for (const m of text.matchAll(/"([^"\\\r\n]+\.(?:prompt|arch)\.svg(?:[?#][^"\\\r\n]*)?)"/gi)) {
+      rawTargets.push(m[1]);
+    }
+  } else {
+    const prose = stripMarkdownFences(text);
+    for (const m of prose.matchAll(/!?\[[^\]\r\n]*\]\(\s*(?:<([^<>\r\n]+)>|([^\s()<>]+(?:\([^\s()<>]*\)[^\s()<>]*)*))/g)) {
+      rawTargets.push(m[1] ?? m[2]);
+    }
+    for (const m of prose.matchAll(/^ {0,3}\[[^\]\r\n]+\]:[ \t]*(?:<([^>\r\n]+)>|(\S+))/gm)) {
+      rawTargets.push(m[1] ?? m[2]);
+    }
+    for (const m of prose.matchAll(/`([^`\r\n]+)`/g)) {
+      rawTargets.push(m[1]);
+    }
+    for (const m of prose.matchAll(/\b(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi)) {
+      rawTargets.push(m[1] ?? m[2] ?? m[3]);
+    }
+  }
+  const decoded = [];
+  for (const raw of rawTargets) {
+    const target = decodeExcludedSvgTarget(raw);
+    if (target) decoded.push(target);
+  }
+  return decoded;
+}
+
+function collectVirtualExcludedSvgPaths(rootAbs, origSpawnSync, origLstatSync, origReadFileSync) {
+  const extraGitPaths = new Set();
+  const virtualDirs = new Set();
+  const listed = origSpawnSync('git', ['ls-files', '-z', '-co', '--exclude-standard'], {
+    cwd: rootAbs,
+    maxBuffer: 512 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (listed.status !== 0 || !listed.stdout) return { extraGitPaths, virtualDirs };
+  const gitVisible = new Set(listed.stdout.toString('utf8').split('\0').filter(Boolean));
+  const existsOnDisk = rel => {
+    try { origLstatSync(join(rootAbs, rel)); return true; } catch { return false; }
+  };
+  for (const file of gitVisible) {
+    const isMd = file.endsWith('.md');
+    const isJson = file === 'pdd-source.json' || (file.endsWith('.json') && /(?:^|\/)tests?\//i.test(file));
+    if (!isMd && !isJson) continue;
+    let text;
+    try {
+      const fullPath = join(rootAbs, file);
+      const st = origLstatSync(fullPath);
+      if (!st.isFile() || st.size > 10 * 1024 * 1024) continue;
+      text = origReadFileSync(fullPath, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const decoded of extractRawExcludedSvgRefs(text, isJson)) {
+      const relative = posix.normalize(posix.join(posix.dirname(file), decoded));
+      const fromRoot = posix.normalize(decoded.replace(/^\.\//, ''));
+      const relOk = isSafeRepoRelPath(relative) && isExcludedPromptSvgPath(relative);
+      const rootOk = isSafeRepoRelPath(fromRoot) && isExcludedPromptSvgPath(fromRoot);
+      if ((relOk && gitVisible.has(relative)) || (rootOk && gitVisible.has(fromRoot))) continue;
+      if (relOk && existsOnDisk(relative)) extraGitPaths.add(relative);
+      else if (rootOk && fromRoot !== relative && existsOnDisk(fromRoot)) extraGitPaths.add(fromRoot);
+      else if (relOk) extraGitPaths.add(relative);
+      else if (rootOk) extraGitPaths.add(fromRoot);
+    }
+  }
+  for (const rel of extraGitPaths) {
+    const parts = rel.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      const dir = parts.slice(0, i).join('/');
+      if (!existsOnDisk(dir)) virtualDirs.add(dir);
+    }
+  }
+  return { extraGitPaths, virtualDirs };
+}
+
+/**
+ * Scoped read-only pre-capture overlay so @promptdriven/runtime-client treats any
+ * excluded *.prompt.svg / *.arch.svg reference as a 0-byte virtual file during
+ * discovery and capture:
+ * - Undrawn or .gitignore'd *.prompt.svg / *.arch.svg links never fail closed (exit 4).
+ * - Oversized *.prompt.svg / *.arch.svg files (>10 MB) never trip LIMITS.bytes.
+ * - *.ui.svg and all other files pass through untouched; zero repo files are mutated.
+ */
+export function withExcludedPromptSvgOverlay(root, fn) {
+  if (typeof root !== 'string' || !root || !existsSync(root)) return fn();
+  const rootAbs = resolve(root);
+  let rootReal = rootAbs;
+  try { rootReal = realpathSync(rootAbs); } catch { /* keep rootAbs */ }
+  const roots = rootReal === rootAbs ? [rootAbs] : [rootAbs, rootReal];
+  const rootPrefixes = roots.map(r => (r.endsWith(sep) ? r : r + sep));
+  const rootSet = new Set(roots);
+
+  const origLstat = fs.lstatSync;
+  const origStat = fs.statSync;
+  const origOpen = fs.openSync;
+  const origReadFile = fs.readFileSync;
+  const origSpawnSync = childProcess.spawnSync;
+
+  const { extraGitPaths, virtualDirs } = collectVirtualExcludedSvgPaths(
+    rootAbs,
+    origSpawnSync,
+    origLstat,
+    origReadFile,
+  );
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'pdd-svg-excl-'));
+  const emptyFile = join(tmpRoot, 'empty.svg');
+  const emptyDir = join(tmpRoot, 'dir');
+  writeFileSync(emptyFile, Buffer.alloc(0));
+  mkdirSync(emptyDir);
+
+  const relativeUnderRoot = p => {
+    if (typeof p !== 'string') return null;
+    const abs = resolve(p);
+    for (const prefix of rootPrefixes) {
+      if (abs.startsWith(prefix)) {
+        return abs.slice(prefix.length).replaceAll('\\', '/');
+      }
+    }
+    return null;
+  };
+  const mapStatPath = p => {
+    const rel = relativeUnderRoot(p);
+    if (!rel) return p;
+    if (isExcludedPromptSvgPath(rel)) return emptyFile;
+    if (virtualDirs.has(rel)) return emptyDir;
+    return p;
+  };
+  const mapReadPath = p => {
+    const rel = relativeUnderRoot(p);
+    if (rel && isExcludedPromptSvgPath(rel)) return emptyFile;
+    return p;
+  };
+
+  fs.lstatSync = function (p, opts) {
+    const mapped = mapStatPath(p);
+    return arguments.length > 1 ? origLstat.call(this, mapped, opts) : origLstat.call(this, mapped);
+  };
+  fs.statSync = function (p, opts) {
+    const mapped = mapStatPath(p);
+    return arguments.length > 1 ? origStat.call(this, mapped, opts) : origStat.call(this, mapped);
+  };
+  fs.openSync = function (p, flags, mode) {
+    const mapped = isReadOnlyOpenFlags(flags) ? mapReadPath(p) : p;
+    if (arguments.length === 1) return origOpen.call(this, mapped);
+    if (arguments.length === 2) return origOpen.call(this, mapped, flags);
+    return origOpen.call(this, mapped, flags, mode);
+  };
+  fs.readFileSync = function (p, opts) {
+    const mapped = mapReadPath(p);
+    return arguments.length > 1 ? origReadFile.call(this, mapped, opts) : origReadFile.call(this, mapped);
+  };
+  if (extraGitPaths.size > 0) {
+    const sortedExtra = [...extraGitPaths].sort();
+    childProcess.spawnSync = function (cmd, args, opts) {
+      const res = origSpawnSync.apply(this, arguments);
+      if (
+        cmd === 'git'
+        && Array.isArray(args)
+        && args[0] === 'ls-files'
+        && args.includes('-z')
+        && res?.status === 0
+        && res.stdout != null
+      ) {
+        const cwdAbs = resolve(opts?.cwd ?? process.cwd());
+        let cwdReal = cwdAbs;
+        try { cwdReal = realpathSync(cwdAbs); } catch { /* keep */ }
+        if (rootSet.has(cwdAbs) || rootSet.has(cwdReal)) {
+          const rawText = Buffer.isBuffer(res.stdout) ? res.stdout.toString('utf8') : String(res.stdout);
+          const existing = new Set(rawText.split('\0').filter(Boolean));
+          const toAdd = sortedExtra.filter(rel => !existing.has(rel));
+          if (toAdd.length > 0) {
+            const suffix = (rawText.length > 0 && !rawText.endsWith('\0') ? '\0' : '') + toAdd.join('\0') + '\0';
+            res.stdout = Buffer.isBuffer(res.stdout)
+              ? Buffer.concat([res.stdout, Buffer.from(suffix, 'utf8')])
+              : rawText + suffix;
+          }
+        }
+      }
+      return res;
+    };
+  }
+  syncBuiltinESMExports();
+  try {
+    return fn();
+  } finally {
+    fs.lstatSync = origLstat;
+    fs.statSync = origStat;
+    fs.openSync = origOpen;
+    fs.readFileSync = origReadFile;
+    childProcess.spawnSync = origSpawnSync;
+    syncBuiltinESMExports();
+    try { rmSync(tmpRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
 }
 
 function tarOctal(header, offset, length, value) {
@@ -852,14 +1134,17 @@ export function buildHostPorts({
     ...(liveLocal ? { liveLocal: createLiveLocalHost(env) } : {}),
   };
   if (typeof runtimeMod?.captureSource === 'function') {
-    // Wrap captureSource (without isDefaultCapture) so every runtime-client path
-    // (check, --files, --affected, try, mcp, saved-evidence) strips derived
-    // *.prompt.svg and *.arch.svg visual cards from the upload manifest and tar.
+    // Wrap captureSource (without isDefaultCapture, because runtime-door.mjs directCapture
+    // and runtime-check-plan.mjs bypass ports.captureSource when isDefaultCapture === true)
+    // so every runtime-client path (check, --files, --affected, try, try-doors, mcp,
+    // saved-evidence) pre-excludes and post-strips *.prompt.svg and *.arch.svg visual cards.
     const captureSource = (root, options = {}, callPorts) => {
       const effectivePorts = callPorts && typeof callPorts === 'object'
         ? { ...basePorts, ...callPorts, captureSource: undefined, capture: undefined }
         : basePorts;
-      return stripExcludedPromptSvgsFromCapture(runtimeMod.captureSource(root, options, effectivePorts));
+      return stripExcludedPromptSvgsFromCapture(
+        withExcludedPromptSvgOverlay(root, () => runtimeMod.captureSource(root, options, effectivePorts)),
+      );
     };
     return { ...basePorts, captureSource, capture: captureSource };
   }
@@ -1043,7 +1328,7 @@ async function main() {
   const env = process.env;
 
   if (command === 'refresh-managed') {
-    const spec = process.argv[3] || '@promptdriven/runtime-client@latest';
+    const spec = resolveRefreshSpec({ env, spec: process.argv[3] || null });
     const result = refreshManagedRuntimeClient({ env, spec });
     if (env.PDD_REFRESH_PRINT_JSON === '1') {
       process.stdout.write(JSON.stringify(result) + '\n');

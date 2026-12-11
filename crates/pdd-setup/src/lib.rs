@@ -7,8 +7,8 @@ pub mod skills;
 pub mod uninstall;
 
 use doctor::{
-    has_gh_hosts_config, is_supported_node_version, probe_node_version_on_path,
-    MIN_NODE_VERSION_STR,
+    has_gh_hosts_config, is_supported_node_version, probe_git_on_path, probe_node_version_on_path,
+    GitProbeStatus, MIN_NODE_VERSION_STR,
 };
 use install::path_diag::{format_host_install_warnings, path_diagnostic, DiagnoseHostOptions};
 use mcp::{setup_agent_mcp, SetupMcpOptions};
@@ -223,6 +223,47 @@ impl<R, WOut> Default for SetupHooks<'_, R, WOut> {
     }
 }
 
+/// Result of Step 2's PDD Cloud access check during `pdd setup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudAccessStatus {
+    /// Approved and ready to use hosted commands.
+    Approved,
+    /// Access request is pending review (or user just joined the waitlist).
+    Pending,
+    /// Access request was rejected; user needs to resubmit with `pdd request-access`.
+    Rejected,
+    /// PDD Cloud could not be reached (offline / network error).
+    Offline,
+    /// Interactive prompt was skipped or non-interactive mode did not verify Cloud access.
+    Skipped,
+}
+
+struct TeeWriter<'a, W: Write> {
+    inner: &'a mut W,
+    captured: Vec<u8>,
+}
+
+impl<'a, W: Write> TeeWriter<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            captured: Vec::new(),
+        }
+    }
+}
+
+impl<W: Write> Write for TeeWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.captured.extend_from_slice(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub fn run_setup<R, WOut, WErr>(
     opts: &RunSetupOptions<'_>,
     stdin: R,
@@ -234,12 +275,29 @@ where
     WOut: Write,
     WErr: Write,
 {
-    run_setup_with_hooks(opts, SetupHooks::default(), stdin, stdout, stderr)
+    run_setup_with_cloud_status(opts, SetupHooks::default(), None, stdin, stdout, stderr)
 }
 
 pub fn run_setup_with_hooks<R, WOut, WErr>(
     opts: &RunSetupOptions<'_>,
+    hooks: SetupHooks<'_, R, WOut>,
+    stdin: R,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> i32
+where
+    R: BufRead,
+    WOut: Write,
+    WErr: Write,
+{
+    run_setup_with_cloud_status(opts, hooks, None, stdin, stdout, stderr)
+}
+
+#[allow(clippy::type_complexity)]
+pub fn run_setup_with_cloud_status<R, WOut, WErr>(
+    opts: &RunSetupOptions<'_>,
     mut hooks: SetupHooks<'_, R, WOut>,
+    mut check_cloud_access_status: Option<&mut dyn FnMut(&mut R, &mut WOut) -> CloudAccessStatus>,
     mut stdin: R,
     stdout: &mut WOut,
     stderr: &mut WErr,
@@ -268,24 +326,42 @@ where
         .unwrap_or_else(|| BUNDLED_VERSION.to_string());
 
     let mut code = 0;
+    let mut gh_installed = false;
     let mut gh_connected = false;
     let mut node_supported = false;
     let mut missing_prereqs: Vec<&'static str> = Vec::new();
+    let mut cloud_action: Option<&'static str> = None;
+    let mut mcp_skipped = false;
     let mut prestage_failed = false;
+    let mut no_agent_cli = false;
 
     if !opts.update {
         // ── Step 1/6 — Prerequisites (git, Node >= 22.16.0, gh) ─────────────
         let _ = writeln!(stdout, "Step 1/6 — Prerequisites");
 
-        if executable_on_path("git", opts.env) {
-            let _ = writeln!(stdout, "  ✓ git found");
-        } else {
-            missing_prereqs.push("git");
-            let _ = writeln!(
-                stdout,
-                "  ⚠ git is not installed — install it: {}",
-                os_install_hint("git")
-            );
+        match probe_git_on_path(opts.cwd, opts.env) {
+            GitProbeStatus::Working { version: Some(ver) } => {
+                let _ = writeln!(stdout, "  ✓ git {ver} found");
+            }
+            GitProbeStatus::Working { version: None } => {
+                let _ = writeln!(stdout, "  ✓ git found");
+            }
+            GitProbeStatus::Broken => {
+                missing_prereqs.push("git");
+                let _ = writeln!(
+                    stdout,
+                    "  ⚠ git is on PATH but `git --version` failed (e.g. incomplete Xcode Command Line Tools) — install it: {}",
+                    os_install_hint("git")
+                );
+            }
+            GitProbeStatus::Missing => {
+                missing_prereqs.push("git");
+                let _ = writeln!(
+                    stdout,
+                    "  ⚠ git is not installed — install it: {}",
+                    os_install_hint("git")
+                );
+            }
         }
 
         let node_ver = probe_node_version_on_path(opts.cwd, opts.env);
@@ -312,7 +388,8 @@ where
             }
         }
 
-        let (gh_installed, connected) = check_pdd_account_non_blocking(opts.env, &home_str);
+        let (installed, connected) = check_pdd_account_non_blocking(opts.env, &home_str);
+        gh_installed = installed;
         gh_connected = connected;
         if gh_connected {
             let _ = writeln!(
@@ -390,6 +467,14 @@ where
                 stdout,
                 "  • Run `gh auth login`, then `pdd request-access` to join the waitlist."
             );
+        } else if let Some(ref mut hook) = check_cloud_access_status {
+            cloud_action = match hook(&mut stdin, stdout) {
+                CloudAccessStatus::Approved => None,
+                CloudAccessStatus::Pending => Some("PDD Cloud access (pending review)"),
+                CloudAccessStatus::Rejected => Some("PDD Cloud access (not approved)"),
+                CloudAccessStatus::Offline => Some("PDD Cloud access (offline)"),
+                CloudAccessStatus::Skipped => Some("PDD Cloud access"),
+            };
         } else if let Some(ref mut hook) = hooks.check_cloud_access {
             hook(&mut stdin, stdout);
         } else {
@@ -584,9 +669,16 @@ where
         yes: opts.yes,
         update_only: opts.update,
     };
-    if setup_agent_mcp(&mcp_opts, &mut stdin, &mut *stdout, &mut *stderr) != 0 {
+    let mut mcp_tee = TeeWriter::new(&mut *stdout);
+    if setup_agent_mcp(&mcp_opts, &mut stdin, &mut mcp_tee, &mut *stderr) != 0 {
         code = 1;
     }
+    if !opts.update
+        && String::from_utf8_lossy(&mcp_tee.captured).contains("PDD MCP registration skipped")
+    {
+        mcp_skipped = true;
+    }
+    drop(mcp_tee);
     if !opts.update {
         if let Some(ref mut hook) = hooks.stage_runtime_client {
             if !hook(node_supported, stdout) {
@@ -605,6 +697,7 @@ where
             }
         }
         if detected_agents.is_empty() {
+            no_agent_cli = true;
             let _ = writeln!(
                 stdout,
                 "  • No coding agent CLI detected yet (claude, codex, agy). Install one to use /pdd or $pdd:"
@@ -675,8 +768,24 @@ where
 
     if !opts.update {
         let mut action_items = missing_prereqs.clone();
+        if !gh_connected {
+            if !gh_installed {
+                action_items.push("GitHub CLI (gh)");
+            } else {
+                action_items.push("GitHub CLI (gh) sign-in");
+            }
+        }
+        if let Some(reason) = cloud_action {
+            action_items.push(reason);
+        }
+        if mcp_skipped {
+            action_items.push("MCP registration");
+        }
         if prestage_failed {
             action_items.push("@promptdriven/runtime-client pre-staging");
+        }
+        if no_agent_cli {
+            action_items.push("coding agent CLI");
         }
         let needs_action = !action_items.is_empty();
         if code == 0 && !needs_action {

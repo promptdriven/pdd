@@ -409,7 +409,8 @@ pub(crate) fn render_help_with_docs_and_options(
                 return template.to_string();
             }
         }
-        let rows: Vec<&HelpForm> = if prefix.len() == 1 && prefix[0] == "." {
+        let rows: Vec<&HelpForm> = if prefix.len() == 1 && (prefix[0] == "." || prefix[0] == "run")
+        {
             let mut v: Vec<&HelpForm> = Vec::new();
             for id in ["run", "try"] {
                 if let Some(r) = routes.iter().find(|r| r.id == id) {

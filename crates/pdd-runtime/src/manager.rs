@@ -6,7 +6,7 @@
 //! 1. `PDD_RUNTIME_CLIENT_PATH` explicit override (fail-closed if set and invalid).
 //! 2. Higher SemVer between `~/.pdd/runtime-client/current` (managed) and the
 //!    bundled `@promptdriven/runtime-client` shipped alongside `@promptdriven/pdd`.
-//! 3. First-run atomic install of `@promptdriven/runtime-client@latest` into
+//! 3. First-run atomic install of `@promptdriven/runtime-client@>=2.2.0 <3.0.0` into
 //!    `~/.pdd/runtime-client/` when neither managed nor bundled copy exists.
 //!
 //! Update triggers:
@@ -29,9 +29,11 @@ use uuid::Uuid;
 
 pub const RUNTIME_CLIENT_PACKAGE_NAME: &str = "@promptdriven/runtime-client";
 pub const RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE: u64 = 3;
+pub const RUNTIME_CLIENT_MIN_VERSION: &str = "2.2.0";
 pub const RUNTIME_CLIENT_LATEST_SPEC: &str = "@promptdriven/runtime-client@>=2.2.0 <3.0.0";
 pub const RUNTIME_CLIENT_PATH_ENV: &str = "PDD_RUNTIME_CLIENT_PATH";
 pub const RUNTIME_CLIENT_HOME_ENV: &str = "PDD_RUNTIME_CLIENT_HOME";
+pub const RUNTIME_CLIENT_HINT_VERSION_ENV: &str = "PDD_RUNTIME_CLIENT_HINT_VERSION";
 pub const RUNTIME_CLIENT_NO_INSTALL_ENV: &str = "PDD_RUNTIME_CLIENT_NO_INSTALL";
 pub const RUNTIME_CLIENT_NO_BG_REFRESH_ENV: &str = "PDD_RUNTIME_CLIENT_NO_BG_REFRESH";
 pub const RESOLVED_RUNTIME_CLIENT_DIR_ENV: &str = "PDD_RESOLVED_RUNTIME_CLIENT_DIR";
@@ -161,6 +163,27 @@ pub fn compare_semver(a: &str, b: &str) -> Ordering {
 
 pub fn is_within_semver_ceiling(version: &str) -> bool {
     parse_semver(version).is_some_and(|v| v.major < RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE)
+}
+
+pub fn resolve_refresh_spec(env: &BTreeMap<String, String>, spec_override: Option<&str>) -> String {
+    if let Some(explicit) = spec_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return explicit.to_string();
+    }
+    if let Some(hint) = env
+        .get(RUNTIME_CLIENT_HINT_VERSION_ENV)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(parsed) = parse_semver(hint) {
+            if parsed.major < RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE
+                && compare_semver(&parsed.raw, RUNTIME_CLIENT_MIN_VERSION) != Ordering::Less
+            {
+                return format!("{RUNTIME_CLIENT_PACKAGE_NAME}@{}", parsed.raw);
+            }
+        }
+    }
+    RUNTIME_CLIENT_LATEST_SPEC.to_string()
 }
 
 pub fn is_higher_semver(candidate: &str, active: &str) -> bool {
@@ -610,7 +633,7 @@ pub fn refresh_managed_runtime_client(
     let staging = base_dir.join(format!(".staging-{}-{nonce}", std::process::id()));
     let current = base_dir.join("current");
     let previous = base_dir.join(format!(".prev-{}-{nonce}", std::process::id()));
-    let spec = spec_override.unwrap_or(RUNTIME_CLIENT_LATEST_SPEC);
+    let spec = resolve_refresh_spec(env, spec_override);
 
     if let Err(err) = fs::create_dir_all(&staging) {
         return RefreshOutcome::Failed {
@@ -631,7 +654,7 @@ pub fn refresh_managed_runtime_client(
                     "--prefix",
                 ])
                 .arg(&staging)
-                .arg(spec)
+                .arg(&spec)
                 .env_clear()
                 .envs(env)
                 .stdin(Stdio::null())
@@ -779,7 +802,7 @@ pub fn maybe_spawn_background_refresh(
         .arg("refresh-managed")
         .env_clear()
         .envs(env)
-        .env("PDD_RUNTIME_CLIENT_HINT_VERSION", hint_version)
+        .env(RUNTIME_CLIENT_HINT_VERSION_ENV, hint_version)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

@@ -7,12 +7,16 @@ use crate::redaction::{redact_outbound, register_env_secrets, FAIL_CLOSED_REDACT
 use crate::runner::build_child_env;
 use crate::workflow::{is_valid_branch_ref, WorkflowConfig};
 use chrono::DateTime;
+use pdd_core::ownership::is_test_owned_path;
 use pdd_core::verify_paths::{
-    detect_host_capabilities, evaluate_perf_budget, extract_perf_metric, load_verify_config,
+    check_command_covers_test_file, detect_host_capabilities, evaluate_perf_budget,
+    extract_perf_metric, is_substantive_test_check_command, load_verify_config,
     match_external_checks, match_perf_checks, VerifyLoadStatus,
 };
 use pdd_infra::glob_regex::compile_glob_matcher;
-use pdd_infra::test_paths::is_test_scenario_json_path;
+use pdd_infra::test_paths::{
+    is_colocated_test_path, is_test_scenario_json_path, is_test_target_file,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -953,12 +957,23 @@ pub fn run_verify_gate(opts: &RunVerifyGateOptions<'_>) -> VerifyReceipt {
                 trusted_base_ref.clone(),
                 "--trust-base".to_string(),
             ];
+            // Never activate `--focused` on legacy `verify.paths`, deleted files, no-op/non-test
+            // recipes, or target-filtered checks (such as `cargo test --lib`) that skip changed
+            // integration tests. Only explicit `verify.checks[]` whose substantive test commands
+            // cover every changed file and changed test file may narrow `pdd prove`.
             let checks_match_diff = base_vc.as_ref().is_some_and(|vc| {
-                !vc.checks().is_empty()
+                *vc.load_status() == VerifyLoadStatus::Ok
+                    && vc.has_explicit_checks()
                     && !changed_files.is_empty()
-                    && changed_files
-                        .iter()
-                        .all(|f| vc.checks().iter().any(|c| c.matches_file(f)))
+                    && changed_files.iter().all(|f| {
+                        opts.worktree_path.join(f).exists()
+                            && vc.explicit_checks().any(|c| {
+                                c.matches_file(f)
+                                    && is_substantive_test_check_command(c.run())
+                                    && (!is_test_file_for_focus(f)
+                                        || check_command_covers_test_file(c.run(), f))
+                            })
+                    })
             });
             if checks_match_diff {
                 prove_args.push("--focused".to_string());
@@ -977,7 +992,7 @@ pub fn run_verify_gate(opts: &RunVerifyGateOptions<'_>) -> VerifyReceipt {
 
     let effective_verify = if !opts.config.verify_command.trim().is_empty() {
         Some(opts.config.verify_command.clone())
-    } else if (ran_prove && has_trusted_verify) || opts.run_pdd_prove == Some(true) {
+    } else if ran_prove && has_trusted_verify {
         None
     } else {
         detect_repo_test_command(opts.worktree_path)
@@ -1421,6 +1436,21 @@ fn symlink_dir_best_effort(src: &Path, dst: &Path) -> bool {
 #[cfg(not(any(unix, windows)))]
 fn symlink_dir_best_effort(_src: &Path, _dst: &Path) -> bool {
     false
+}
+
+fn is_test_file_for_focus(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if [
+        ".json", ".jsonl", ".md", ".mdx", ".txt", ".yml", ".yaml", ".toml", ".ini", ".cfg",
+        ".snap", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".csv", ".tsv", ".xml",
+        ".html", ".css", ".lock", ".sql",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+    {
+        return false;
+    }
+    is_test_target_file(path) || is_colocated_test_path(path) || is_test_owned_path(path)
 }
 
 fn is_nm_touched_path(rel: &str) -> bool {

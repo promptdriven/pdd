@@ -3,6 +3,7 @@ use crate::parser::OptionValue;
 use pdd_accounts::cloud::client::{cloud_accounts_request, CloudRequestOptions};
 use pdd_accounts::core::types::CloudAccountsError;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
+use pdd_setup::CloudAccessStatus;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
@@ -191,7 +192,12 @@ pub(super) fn run(options: &BTreeMap<String, OptionValue>, opts: &RunCliOptions<
         show(&snapshot);
         return i32::from(snapshot["status"] != "approved");
     }
-    if status_only || snapshot["status"] != "not_requested" {
+    if status_only
+        || !matches!(
+            snapshot["status"].as_str(),
+            Some("not_requested" | "rejected")
+        )
+    {
         show(&snapshot);
         return 0;
     }
@@ -273,20 +279,26 @@ fn offer_io<R: BufRead, W: Write>(
     yes: bool,
     stdin: &mut R,
     stdout: &mut W,
-) -> Result<(), CloudAccountsError> {
+) -> Result<CloudAccessStatus, CloudAccountsError> {
     if !interactive || yes {
         let _ = writeln!(
             stdout,
             "  • Check or join the PDD Cloud waitlist anytime with `pdd request-access`."
         );
-        return Ok(());
+        return Ok(CloudAccessStatus::Skipped);
     }
     let snapshot = send(opts, "GET", None, Duration::from_secs(15))?;
     if let Some(lines) = setup_status_lines(&snapshot) {
         for text in lines {
             let _ = writeln!(stdout, "{text}");
         }
-        return Ok(());
+        let status = match snapshot["status"].as_str() {
+            Some("approved") => CloudAccessStatus::Approved,
+            Some("pending") => CloudAccessStatus::Pending,
+            Some("rejected") => CloudAccessStatus::Rejected,
+            _ => CloudAccessStatus::Skipped,
+        };
+        return Ok(status);
     }
     let version = content(&snapshot, "current_terms_version");
     let login = content(&snapshot, "github_login");
@@ -305,7 +317,7 @@ fn offer_io<R: BufRead, W: Write>(
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "" | "y" | "yes"));
     if !consented {
         let _ = writeln!(stdout, "{SKIPPED}");
-        return Ok(());
+        return Ok(CloudAccessStatus::Skipped);
     }
     let body = json!({
         "accept_terms": true,
@@ -315,33 +327,39 @@ fn offer_io<R: BufRead, W: Write>(
     let result = send(opts, "POST", Some(&body), Duration::from_secs(65))?;
     if result["status"] == "approved" {
         let _ = writeln!(stdout, "  ✓ PDD Cloud access ready.");
+        Ok(CloudAccessStatus::Approved)
     } else {
         for text in JOINED {
             let _ = writeln!(stdout, "{text}");
         }
+        Ok(CloudAccessStatus::Pending)
     }
-    Ok(())
 }
 
 /// Called by `pdd setup` Step 2 when GitHub auth is detected.
-/// Strictly advisory: never fails or blocks setup.
+/// Strictly advisory: never fails or blocks setup; returns `CloudAccessStatus`
+/// so Step 6 accurately reports `Needs action` when Cloud access isn't approved.
 pub(super) fn offer_from_setup_io<R: BufRead, W: Write>(
     opts: &RunCliOptions<'_>,
     interactive: bool,
     yes: bool,
     stdin: &mut R,
     stdout: &mut W,
-) {
-    if let Err(error) = offer_io(opts, interactive, yes, stdin, stdout) {
-        let msg = match (error.status(), error.code()) {
-            (401, _) | (_, "missing_auth_token") => {
-                "  • Run `gh auth login`, then `pdd request-access` to join the waitlist."
-            }
-            _ => {
-                "  • Could not reach PDD Cloud. Join the waitlist later with `pdd request-access`."
-            }
-        };
-        let _ = writeln!(stdout, "{msg}");
+) -> CloudAccessStatus {
+    match offer_io(opts, interactive, yes, stdin, stdout) {
+        Ok(status) => status,
+        Err(error) => {
+            let msg = match (error.status(), error.code()) {
+                (401, _) | (_, "missing_auth_token") => {
+                    "  • Run `gh auth login`, then `pdd request-access` to join the waitlist."
+                }
+                _ => {
+                    "  • Could not reach PDD Cloud. Join the waitlist later with `pdd request-access`."
+                }
+            };
+            let _ = writeln!(stdout, "{msg}");
+            CloudAccessStatus::Offline
+        }
     }
 }
 
@@ -397,5 +415,62 @@ mod tests {
         ] {
             assert_eq!(run(&options, &opts), 2);
         }
+    }
+
+    #[test]
+    fn rejected_waitlist_status_allows_resubmission_via_post() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let methods_srv = Arc::clone(&methods);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let method = req.split_whitespace().next().unwrap_or("").to_string();
+                let is_post = method == "POST";
+                methods_srv.lock().unwrap().push(method);
+                let body = if is_post {
+                    r#"{"status":"pending","current_terms_version":"2026-01","github_login":"alice"}"#
+                } else {
+                    r#"{"status":"rejected","rejection_reason":"Add project detail","current_terms_version":"2026-01","github_login":"alice"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut env = BTreeMap::new();
+        env.insert("PDD_ACCOUNTS_URL".to_owned(), format!("http://{addr}"));
+        env.insert("GH_TOKEN".to_owned(), "gho_test_resubmit".to_owned());
+        let opts = RunCliOptions {
+            cwd: std::path::Path::new("."),
+            env: &env,
+            package_root: None,
+            current_bin: None,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stderr_is_tty: false,
+        };
+        let options = BTreeMap::from([
+            ("--accept-terms".to_owned(), OptionValue::Flag),
+            (
+                "--use-case".to_owned(),
+                OptionValue::Text("personal".to_owned()),
+            ),
+        ]);
+        assert_eq!(run(&options, &opts), 0);
+        handle.join().unwrap();
+        assert_eq!(*methods.lock().unwrap(), vec!["GET", "POST"]);
     }
 }

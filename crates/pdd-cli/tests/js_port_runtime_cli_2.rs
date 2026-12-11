@@ -1067,7 +1067,6 @@ fn pd_direct_run_argv_grid_keeps_program_args_and_pdd_options_apart() {
     };
     // (argv, operands, option keys). Empty operands with "help" key means focused direct help.
     let ok: &[(&[&str], &[&str], &[&str])] = &[
-        (&["app-map.json"], &["app-map.json"], &[]),
         (
             &["prompts/calc.prompt.md", "add", "--a", "1"],
             &["prompts/calc.prompt.md", "add", "--a", "1"],
@@ -1171,7 +1170,6 @@ fn pd_direct_run_argv_grid_keeps_program_args_and_pdd_options_apart() {
         &["help", "."],
         &["--product", "--help"],
         &["--stop", "todo", "--help"],
-        &["app-map.json", "--help"],
     ] {
         let a: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         let p = parse_argv(&a, rt).unwrap();
@@ -1184,7 +1182,10 @@ fn pd_direct_run_argv_grid_keeps_program_args_and_pdd_options_apart() {
     for argv in [
         &["--foo.prompt.md"][..],
         &[".prompt.md"],
+        &["app-map.json"],
+        &["app-map.json", "--help"],
         &["app-map.json", "foo", "bar"],
+        &["run", "app-map.json"],
         &[".", "extra"],
         &["--fresh=1"],
         &["--serve", "70000"],

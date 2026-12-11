@@ -1,15 +1,153 @@
 use crate::rules::scope::is_fixture_dir;
 use crate::rules::RawFinding;
 use crate::story::is_lintable_story_path;
+use pdd_core::discovery::markdown_refs::markdown_context_paths;
 use pdd_core::discovery::preflight::extract_prose_operations;
+use pdd_core::scenario::simulation::validate_scenario_simulation_with_context;
 use pdd_core::scenario::{
     compile_scenario, needs_scenario_compile, validate_scenario_integer_relations,
-    validate_scenario_simulation_with_files, SHORT_SCENARIO_SCHEMA, V1_SCENARIO_SCHEMA,
+    SHORT_SCENARIO_SCHEMA, V1_SCENARIO_SCHEMA,
 };
 use pdd_infra::path::posix_basename;
 use pdd_infra::test_paths::is_candidate_scenario_json_path;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+fn push_entry_seed(seeds: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    let norm = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    if norm.ends_with(".prompt.md") {
+        seeds.push(norm.to_string());
+    }
+}
+
+fn push_adapter_target_seed(seeds: &mut Vec<String>, raw: &str) {
+    if raw.ends_with(".prompt.md") && !raw.starts_with("./") {
+        seeds.push(raw.to_string());
+    }
+}
+
+fn collect_scenario_seed_prompts(doc: &Value) -> Vec<String> {
+    let mut seeds = Vec::new();
+    if let Some(ep) = doc.get("entry_path").and_then(Value::as_str) {
+        push_entry_seed(&mut seeds, ep);
+    }
+    if let Some(eps) = doc.get("entry_paths") {
+        if let Some(s) = eps.as_str() {
+            push_entry_seed(&mut seeds, s);
+        } else if let Some(arr) = eps.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_entry_seed(&mut seeds, s);
+                }
+            }
+        }
+    }
+    if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
+        for step in steps {
+            if let Some(ep) = step.get("entry_path").and_then(Value::as_str) {
+                push_entry_seed(&mut seeds, ep);
+            }
+            if let Some(ovs) = step.get("simulation_overrides").and_then(Value::as_array) {
+                for ov in ovs {
+                    if let Some(target) = ov
+                        .get("binding")
+                        .and_then(|b| b.get("target"))
+                        .and_then(Value::as_str)
+                    {
+                        push_adapter_target_seed(&mut seeds, target);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(sim) = doc.get("simulation").and_then(Value::as_object) {
+        for binding in sim.values() {
+            if let Some(target) = binding.get("target").and_then(Value::as_str) {
+                push_adapter_target_seed(&mut seeds, target);
+            }
+        }
+    }
+    seeds
+}
+
+fn collect_declared_dependencies<F>(
+    doc: &Value,
+    visible_set: &HashSet<String>,
+    read_file: &mut F,
+) -> BTreeSet<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut declared = BTreeSet::new();
+    let mut visited_prompts = HashSet::new();
+    let mut queue = VecDeque::new();
+    for seed in collect_scenario_seed_prompts(doc) {
+        if visible_set.contains(&seed) && visited_prompts.insert(seed.clone()) {
+            queue.push_back(seed);
+        }
+    }
+    while let Some(prompt_path) = queue.pop_front() {
+        let Some(text) = read_file(&prompt_path) else {
+            continue;
+        };
+        for dep in markdown_context_paths(&text, &prompt_path, visible_set) {
+            declared.insert(dep.clone());
+            if dep.ends_with(".prompt.md") && visited_prompts.insert(dep.clone()) {
+                queue.push_back(dep);
+            }
+        }
+    }
+    declared
+}
+
+fn push_simulation_findings<F>(
+    doc: &Value,
+    rel_path: &str,
+    visible_set: &HashSet<String>,
+    read_file: &mut F,
+    findings: &mut Vec<RawFinding>,
+) where
+    F: FnMut(&str) -> Option<String>,
+{
+    let declared_deps = if visible_set.is_empty() {
+        None
+    } else {
+        Some(collect_declared_dependencies(doc, visible_set, read_file))
+    };
+    for r in validate_scenario_simulation_with_context(
+        doc,
+        |p| {
+            if visible_set.is_empty() || visible_set.contains(p) {
+                read_file(p)
+            } else {
+                None
+            }
+        },
+        extract_prose_operations,
+        declared_deps.as_ref(),
+    ) {
+        let loc = if r.section().is_empty() {
+            String::new()
+        } else {
+            format!("({}) ", r.section())
+        };
+        let fix = (!r.hint().is_empty()).then(|| r.hint().to_string());
+        findings.push(
+            RawFinding::new(
+                rel_path,
+                1,
+                10,
+                r.code(),
+                "scenario",
+                "error",
+                format!("{loc}{}", r.message()),
+                fix,
+            )
+            .with_rerun("pdd lint"),
+        );
+    }
+}
 
 pub fn collect_scenario_compile_findings<F>(
     scenario_paths: &[String],
@@ -22,7 +160,7 @@ where
     if scenario_paths.is_empty() {
         return Vec::new();
     }
-    let scoped_set: HashSet<&str> = scoped_files.iter().map(String::as_str).collect();
+    let visible_set: HashSet<String> = scoped_files.iter().cloned().collect();
     let mut story_by_stem: HashMap<String, String> = HashMap::new();
     for rel in scoped_files {
         if !is_lintable_story_path(rel) {
@@ -86,7 +224,7 @@ where
                         format!("{pfx}user_stories/{s}.md"),
                     ]
                 })
-                .find(|cand| scoped_set.contains(cand.as_str()))
+                .find(|cand| visible_set.contains(cand.as_str()))
         });
         let paired_story = sibling_story_owned.as_deref().or_else(|| {
             story_by_stem
@@ -153,37 +291,7 @@ where
                     .with_rerun("pdd lint"),
                 );
             }
-            for r in validate_scenario_simulation_with_files(
-                &doc,
-                |p| {
-                    if scoped_set.is_empty() || scoped_set.contains(p) {
-                        read_file(p)
-                    } else {
-                        None
-                    }
-                },
-                extract_prose_operations,
-            ) {
-                let loc = if r.section().is_empty() {
-                    String::new()
-                } else {
-                    format!("({}) ", r.section())
-                };
-                let fix = (!r.hint().is_empty()).then(|| r.hint().to_string());
-                findings.push(
-                    RawFinding::new(
-                        rel_path,
-                        1,
-                        10,
-                        r.code(),
-                        "scenario",
-                        "error",
-                        format!("{loc}{}", r.message()),
-                        fix,
-                    )
-                    .with_rerun("pdd lint"),
-                );
-            }
+            push_simulation_findings(&doc, rel_path, &visible_set, &mut read_file, &mut findings);
             continue;
         }
 
@@ -195,7 +303,7 @@ where
             .map(|s| s.strip_prefix("./").unwrap_or(s));
         let target_story = explicit_story.or(paired_story);
         let story_source = target_story.and_then(|sp| {
-            if scoped_set.is_empty() || scoped_set.contains(sp) {
+            if visible_set.is_empty() || visible_set.contains(sp) {
                 read_file(sp)
             } else {
                 None
@@ -270,37 +378,13 @@ where
                     rel_path, 1, 11, code, "scenario", "warn", msg, None,
                 ));
             }
-            for r in validate_scenario_simulation_with_files(
+            push_simulation_findings(
                 compiled.doc(),
-                |p| {
-                    if scoped_set.is_empty() || scoped_set.contains(p) {
-                        read_file(p)
-                    } else {
-                        None
-                    }
-                },
-                extract_prose_operations,
-            ) {
-                let loc = if r.section().is_empty() {
-                    String::new()
-                } else {
-                    format!("({}) ", r.section())
-                };
-                let fix = (!r.hint().is_empty()).then(|| r.hint().to_string());
-                findings.push(
-                    RawFinding::new(
-                        rel_path,
-                        1,
-                        10,
-                        r.code(),
-                        "scenario",
-                        "error",
-                        format!("{loc}{}", r.message()),
-                        fix,
-                    )
-                    .with_rerun("pdd lint"),
-                );
-            }
+                rel_path,
+                &visible_set,
+                &mut read_file,
+                &mut findings,
+            );
         }
     }
 

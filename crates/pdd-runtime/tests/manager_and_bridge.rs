@@ -2,15 +2,18 @@
 //! atomic auto-updater (server-hint + explicit `pdd update`, zero periodic polling),
 //! thin Rust->Node bridge, and retained compiled code test helpers.
 
-use pdd_runtime::bridge::{locate_runtime_runner, RUNTIME_RUNNER_PATH_ENV};
+use pdd_runtime::bridge::{
+    locate_runtime_runner, run_try_ext, TryOptionsExt, RUNTIME_RUNNER_PATH_ENV,
+};
 use pdd_runtime::compiled_test::exact_json::{parse_exact_json, stringify_exact_json};
 use pdd_runtime::jit::{resolve_bridge, BridgeLocation, BRIDGE_PATH_ENV};
 use pdd_runtime::manager::{
-    compare_semver, is_higher_semver, is_within_semver_ceiling, maybe_spawn_background_refresh,
-    parse_semver, refresh_managed_runtime_client, resolve_runtime_client, RefreshOutcome,
-    ResolveOptions, RuntimeClientError, RuntimeClientSource, RUNTIME_CLIENT_HOME_ENV,
-    RUNTIME_CLIENT_LATEST_SPEC, RUNTIME_CLIENT_NO_BG_REFRESH_ENV, RUNTIME_CLIENT_NO_INSTALL_ENV,
-    RUNTIME_CLIENT_PATH_ENV,
+    compare_semver, find_managed_runtime_client, is_higher_semver, is_within_semver_ceiling,
+    maybe_spawn_background_refresh, parse_semver, refresh_managed_runtime_client,
+    resolve_refresh_spec, resolve_runtime_client, RefreshOutcome, ResolveOptions,
+    RuntimeClientError, RuntimeClientSource, RUNTIME_CLIENT_HINT_VERSION_ENV,
+    RUNTIME_CLIENT_HOME_ENV, RUNTIME_CLIENT_LATEST_SPEC, RUNTIME_CLIENT_NO_BG_REFRESH_ENV,
+    RUNTIME_CLIENT_NO_INSTALL_ENV, RUNTIME_CLIENT_PATH_ENV,
 };
 use pdd_runtime::runners::{
     embedded_runners_digest, materialize_embedded_runners, RUNNER_BRIDGE, RUNNER_CACHE,
@@ -567,4 +570,164 @@ export async function savedStoryEvidence() {
         evidence.warnings
     );
     assert_eq!(evidence.stories.len(), 1500);
+}
+
+#[test]
+fn refresh_spec_pins_semver_ceiling_and_validates_hint() {
+    let mut env = BTreeMap::new();
+    assert!(!RUNTIME_CLIENT_LATEST_SPEC.contains("@latest"));
+    assert_eq!(resolve_refresh_spec(&env, None), RUNTIME_CLIENT_LATEST_SPEC);
+
+    env.insert(
+        RUNTIME_CLIENT_HINT_VERSION_ENV.to_string(),
+        "2.6.2".to_string(),
+    );
+    assert_eq!(
+        resolve_refresh_spec(&env, None),
+        "@promptdriven/runtime-client@2.6.2"
+    );
+
+    for bad in [
+        "3.0.0",
+        "3.2.0-rc.1",
+        "2.1.9",
+        "1.0.0",
+        "latest",
+        "2.5.0; rm -rf /",
+    ] {
+        env.insert(RUNTIME_CLIENT_HINT_VERSION_ENV.to_string(), bad.to_string());
+        assert_eq!(
+            resolve_refresh_spec(&env, None),
+            RUNTIME_CLIENT_LATEST_SPEC,
+            "bad hint {bad} must fall back to pinned SemVer range"
+        );
+    }
+
+    assert_eq!(
+        resolve_refresh_spec(&env, Some("@promptdriven/runtime-client@2.4.0")),
+        "@promptdriven/runtime-client@2.4.0"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refresh_passes_pinned_spec_honors_valid_hint_and_rejects_major_3_downloads() {
+    let tmp = tempdir().unwrap();
+    let managed_home = tmp.path().join("managed");
+    let fake_bin = tmp.path().join("bin");
+    let spec_log = tmp.path().join("specs.txt");
+    fs::create_dir_all(&fake_bin).unwrap();
+
+    let fake_npm = fake_bin.join("fake-npm");
+    write_executable(
+        &fake_npm,
+        &format!(
+            r#"#!/bin/sh
+prefix=""
+last=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    prefix="$2"
+    shift 2
+  else
+    last="$1"
+    shift
+  fi
+done
+printf '%s\n' "$last" >> '{}'
+dest="$prefix/node_modules/@promptdriven/runtime-client"
+mkdir -p "$dest/src/runtime"
+ver="${{FAKE_NPM_VERSION:-2.4.0}}"
+printf '{{"name":"@promptdriven/runtime-client","version":"%s","type":"module"}}\n' "$ver" > "$dest/package.json"
+printf 'export * from "./runtime/index.mjs";\n' > "$dest/src/index.mjs"
+printf 'export const ok = true;\n' > "$dest/src/runtime/index.mjs"
+exit 0
+"#,
+            spec_log.display()
+        ),
+    );
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        RUNTIME_CLIENT_HOME_ENV.to_string(),
+        managed_home.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PDD_NPM_BIN".to_string(),
+        fake_npm.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PATH".to_string(),
+        format!("{}:/usr/bin:/bin", fake_bin.display()),
+    );
+    env.insert("FAKE_NPM_VERSION".to_string(), "2.4.0".to_string());
+
+    let out = refresh_managed_runtime_client(&env, None, None, None);
+    assert!(matches!(out, RefreshOutcome::Updated { ref version, .. } if version == "2.4.0"));
+
+    // Valid <3.0.0 hint is forwarded as exact pin.
+    env.insert(
+        RUNTIME_CLIENT_HINT_VERSION_ENV.to_string(),
+        "2.6.0".to_string(),
+    );
+    env.insert("FAKE_NPM_VERSION".to_string(), "2.6.0".to_string());
+    let out = refresh_managed_runtime_client(&env, None, None, None);
+    assert!(matches!(out, RefreshOutcome::Updated { ref version, .. } if version == "2.6.0"));
+
+    // 3.0.0 hint falls back to pinned <3.0.0 range AND a downloaded 3.0.0 package is refused without clobbering 2.6.0.
+    env.insert(
+        RUNTIME_CLIENT_HINT_VERSION_ENV.to_string(),
+        "3.0.0".to_string(),
+    );
+    env.insert("FAKE_NPM_VERSION".to_string(), "3.0.0".to_string());
+    let out = refresh_managed_runtime_client(&env, None, None, None);
+    match out {
+        RefreshOutcome::Failed { reason, active } => {
+            assert!(reason.contains("<3.0.0"), "{reason}");
+            assert_eq!(active.unwrap().version, "2.6.0");
+        }
+        other => panic!("expected Failed for 3.0.0 download, got {other:?}"),
+    }
+
+    let specs: Vec<String> = fs::read_to_string(&spec_log)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        specs,
+        vec![
+            RUNTIME_CLIENT_LATEST_SPEC.to_string(),
+            "@promptdriven/runtime-client@2.6.0".to_string(),
+            RUNTIME_CLIENT_LATEST_SPEC.to_string(),
+        ]
+    );
+
+    // Even if a 3.0.0 directory is manually placed in current/, find_managed_runtime_client ignores it.
+    let current_pkg = managed_home
+        .join("current")
+        .join("node_modules")
+        .join("@promptdriven")
+        .join("runtime-client");
+    write_fake_runtime_client(&current_pkg, "3.0.0");
+    assert!(find_managed_runtime_client(&env).is_none());
+}
+
+#[test]
+fn run_try_ext_rejects_retired_app_map_operands_before_spawning_bridge() {
+    let tmp = tempdir().unwrap();
+    let env = BTreeMap::new();
+    let ext = TryOptionsExt::default();
+    assert_eq!(
+        run_try_ext(tmp.path(), &["app-map.json".to_string()], &ext, &env),
+        2
+    );
+    assert_eq!(
+        run_try_ext(tmp.path(), &["app/app-map.json".to_string()], &ext, &env),
+        2
+    );
+    assert_eq!(
+        run_try_ext(tmp.path(), &["./APP-MAP.JSON".to_string()], &ext, &env),
+        2
+    );
 }

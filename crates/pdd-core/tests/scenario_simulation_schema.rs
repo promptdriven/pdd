@@ -1,8 +1,10 @@
+use pdd_core::scenario::simulation::validate_scenario_simulation_with_context;
 use pdd_core::scenario::{
     compile_scenario, compile_scenario_text, needs_scenario_compile, validate_scenario_simulation,
-    STATE_FIELDS, V1_SCENARIO_SCHEMA,
+    validate_scenario_simulation_with_files, STATE_FIELDS, V1_SCENARIO_SCHEMA,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 fn assert_exact_state_fields(binding: &Value, expected_action: &str) {
     let obj = binding.as_object().expect("binding must be an object");
@@ -637,5 +639,548 @@ fn check_tuples_support_html_count_json_path_and_two_way_integer_relation_parity
     assert_eq!(
         bad_res.refusal().map(|r| r.code()),
         Some("invalid-predicate")
+    );
+}
+
+fn valid_sqlite3_b64() -> String {
+    // 102 bytes (divisible by 3 -> clean unpadded base64) starting with the 16-byte SQLite 3 header.
+    let mut raw = Vec::with_capacity(102);
+    raw.extend_from_slice(b"SQLite format 3\0");
+    raw.resize(102, 0u8);
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((raw.len() / 3) * 4);
+    let (chunks, _) = raw.as_chunks::<3>();
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    out
+}
+
+fn base_adapter(
+    target: &str,
+    operation: &str,
+    request_template: Value,
+    request_mapping: Value,
+    response_template: Value,
+    response_mapping: Value,
+) -> Value {
+    json!({
+        "action": "fake.prompt",
+        "target": target,
+        "operation": operation,
+        "max_calls": 5,
+        "request_template": request_template,
+        "request_mapping": request_mapping,
+        "response_template": response_template,
+        "response_mapping": response_mapping
+    })
+}
+
+fn single_sim_doc(world: Value, op: &str, binding: Value) -> Value {
+    json!({
+        "schema_version": V1_SCENARIO_SCHEMA,
+        "initial_world": world,
+        "simulation": { op: binding },
+        "steps": [{
+            "step_id": "s1",
+            "entry_path": "prompts/app.prompt.md",
+            "operation": "run",
+            "input": {},
+            "checks": []
+        }]
+    })
+}
+
+#[test]
+fn adapter_target_and_zero_op_prompt_validation_rejects_false_greens() {
+    // 1. Non-.prompt.md target and leading "./" target fail even without file resolution.
+    let bad_ext = single_sim_doc(
+        json!({}),
+        "svc.call",
+        base_adapter(
+            "README.md",
+            "fetch",
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+        ),
+    );
+    let errs = validate_scenario_simulation(&bad_ext);
+    assert!(
+        errs.iter()
+            .any(|e| e.section() == "simulation.svc.call.target"
+                && e.code() == "invalid-simulation-binding"),
+        "expected non-.prompt.md refusal: {errs:?}"
+    );
+
+    let dot_slash = single_sim_doc(
+        json!({}),
+        "svc.call",
+        base_adapter(
+            "./prompts/peer.prompt.md",
+            "fetch",
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+        ),
+    );
+    let errs = validate_scenario_simulation(&dot_slash);
+    assert!(
+        errs.iter()
+            .any(|e| e.section() == "simulation.svc.call.target"
+                && e.code() == "invalid-simulation-binding"),
+        "expected ./ target refusal: {errs:?}"
+    );
+
+    // 2. 0-op prompt MUST fail (must not bypass when declared_ops is empty).
+    let zero_op_doc = single_sim_doc(
+        json!({}),
+        "svc.call",
+        base_adapter(
+            "prompts/empty.prompt.md",
+            "bogus_op",
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+        ),
+    );
+    let errs = validate_scenario_simulation_with_files(
+        &zero_op_doc,
+        |p| (p == "prompts/empty.prompt.md").then(|| "# Empty\n\nJust notes.\n".to_string()),
+        |_src| BTreeSet::new(),
+    );
+    assert!(
+        errs.iter().any(|e| {
+            e.section() == "simulation.svc.call.operation"
+                && e.code() == "invalid-simulation-binding"
+                && e.message().contains("declares no operations")
+        }),
+        "expected 0-op prompt refusal: {errs:?}"
+    );
+
+    // 3. Valid target + declared operation passes cleanly.
+    let good_doc = single_sim_doc(
+        json!({}),
+        "svc.call",
+        base_adapter(
+            "prompts/peer.prompt.md",
+            "fetch",
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+        ),
+    );
+    let errs = validate_scenario_simulation_with_files(
+        &good_doc,
+        |p| (p == "prompts/peer.prompt.md").then(|| "# Peer\n".to_string()),
+        |_src| BTreeSet::from(["fetch".to_string()]),
+    );
+    assert!(errs.is_empty(), "expected valid adapter to pass: {errs:?}");
+}
+
+#[test]
+fn sql_ddl_seed_files_dependencies_and_snapshots_enforce_strict_validation() {
+    let sql_binding = json!({
+        "action": "sql.execute",
+        "world_pointer": "/db",
+        "statement_argument_pointer": "/sql",
+        "parameters_argument_pointer": null,
+        "result_mode": "rows",
+        "result_template": {"rows": null},
+        "result_value_pointer": "/rows"
+    });
+
+    // 1. Multi-statement injection and truncated DDL rejected in inline schema.
+    for bad_ddl in [
+        "CREATE TABLE items (id TEXT); DROP TABLE items",
+        "CREATE TABLE a (id TEXT); CREATE TABLE b (id TEXT)",
+        "CREATE TABLE",
+        "CREATE TABLE items",
+        "CREATE TABLE items ()",
+        "CREATE INDEX",
+        "CREATE INDEX idx",
+        "CREATE INDEX idx ON items",
+        "CREATE INDEX idx ON items ()",
+        "CREATE UNIQUE INDEX idx ON items",
+        "CREATE TABLE items AS SELECT 1",
+        "DROP TABLE items",
+        "INSERT INTO items VALUES ('a')",
+    ] {
+        let doc = single_sim_doc(
+            json!({"db": {"schema": [bad_ddl], "rows": {"items": []}}}),
+            "db.query",
+            sql_binding.clone(),
+        );
+        let errs = validate_scenario_simulation(&doc);
+        assert!(
+            !errs.is_empty(),
+            "expected bad DDL to be rejected: {bad_ddl:?}"
+        );
+    }
+
+    // 2. Valid inline DDL (including ';' inside string literal, STRICT, partial index) passes.
+    let valid_ddl_doc = single_sim_doc(
+        json!({
+            "db": {
+                "schema": [
+                    "-- header\nCREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, note TEXT DEFAULT 'a;b') STRICT;",
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_items_id ON items (id) WHERE id IS NOT NULL;"
+                ],
+                "rows": {"items": [{"id": "1", "note": "ok"}]}
+            }
+        }),
+        "db.query",
+        sql_binding.clone(),
+    );
+    assert!(
+        validate_scenario_simulation(&valid_ddl_doc).is_empty(),
+        "valid inline DDL should pass"
+    );
+
+    // 3. schema_paths: empty, comment-only, garbage, and non-DDL .sql files rejected.
+    for (label, content) in [
+        ("empty", ""),
+        ("comments_only", "-- just a comment\n/* nothing here */\n"),
+        ("garbage", "not valid sql at all"),
+        ("non_ddl", "INSERT INTO items VALUES ('x');\n"),
+        (
+            "mixed_drop",
+            "CREATE TABLE items (id TEXT);\nDROP TABLE items;\n",
+        ),
+        ("truncated", "CREATE TABLE items;\n"),
+    ] {
+        let doc = single_sim_doc(
+            json!({"db": {"schema_paths": ["db/schema.sql"], "rows": {"items": []}}}),
+            "db.query",
+            sql_binding.clone(),
+        );
+        let deps = BTreeSet::from(["db/schema.sql".to_string()]);
+        let errs = validate_scenario_simulation_with_context(
+            &doc,
+            |p| (p == "db/schema.sql").then(|| content.to_string()),
+            |_| BTreeSet::new(),
+            Some(&deps),
+        );
+        assert!(
+            !errs.is_empty(),
+            "expected .sql file ({label}) to be rejected"
+        );
+    }
+
+    // 4. schema_paths missing from declared ## Dependencies rejected; declared valid .sql passes.
+    let path_doc = single_sim_doc(
+        json!({"db": {"schema_paths": ["db/schema.sql"], "rows": {"items": []}}}),
+        "db.query",
+        sql_binding.clone(),
+    );
+    let empty_deps = BTreeSet::new();
+    let undeclared_errs = validate_scenario_simulation_with_context(
+        &path_doc,
+        |p| (p == "db/schema.sql").then(|| "CREATE TABLE items (id TEXT);\n".to_string()),
+        |_| BTreeSet::new(),
+        Some(&empty_deps),
+    );
+    assert!(
+        undeclared_errs
+            .iter()
+            .any(|e| e.message().contains("## Dependencies")),
+        "expected undeclared ## Dependencies error: {undeclared_errs:?}"
+    );
+
+    let declared_deps = BTreeSet::from(["db/schema.sql".to_string()]);
+    let declared_errs = validate_scenario_simulation_with_context(
+        &path_doc,
+        |p| {
+            (p == "db/schema.sql").then(|| {
+                "CREATE TABLE items (id TEXT PRIMARY KEY);\nCREATE INDEX idx_id ON items (id);\n"
+                    .to_string()
+            })
+        },
+        |_| BTreeSet::new(),
+        Some(&declared_deps),
+    );
+    assert!(
+        declared_errs.is_empty(),
+        "expected valid declared .sql file to pass: {declared_errs:?}"
+    );
+
+    // 5. Snapshots: arbitrary strings and invalid projections rejected; valid SQLite 3 b64 passes.
+    for bad_snap in [
+        json!("arbitrary-string-snapshot"),
+        json!(""),
+        json!("SGVsbG8gd29ybGQ="),
+        json!({"snapshot": "not-sqlite-b64", "rows": {}}),
+        json!({"snapshot": null, "rows": {"items": [{"id": "1"}]}}),
+        json!({"snapshot": null, "rows": {"bad table": "nope"}}),
+    ] {
+        let doc = single_sim_doc(json!({"db": bad_snap}), "db.query", sql_binding.clone());
+        let errs = validate_scenario_simulation(&doc);
+        assert!(
+            !errs.is_empty(),
+            "expected bad snapshot to be rejected: {bad_snap}"
+        );
+    }
+
+    let valid_b64 = valid_sqlite3_b64();
+    for ok_snap in [
+        json!(null),
+        json!({"snapshot": null, "rows": {}}),
+        json!(valid_b64),
+        json!({"snapshot": valid_b64, "rows": {"items": [{"id": "1"}]}}),
+    ] {
+        let doc = single_sim_doc(json!({"db": ok_snap}), "db.query", sql_binding.clone());
+        let errs = validate_scenario_simulation(&doc);
+        assert!(
+            errs.is_empty(),
+            "expected valid snapshot to pass ({ok_snap}): {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn adapter_object_entries_json_decode_and_template_caps_are_enforced() {
+    // 1. object.entries: duplicate keys, >128 keys, and >512-byte key rejected.
+    let dup_keys = single_sim_doc(
+        json!({}),
+        "svc.call",
+        base_adapter(
+            "prompts/peer.prompt.md",
+            "run",
+            json!({"entries": null}),
+            json!([{"from": "/obj", "to": "/entries", "transform": "object.entries", "keys": ["a", "a"]}]),
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+        ),
+    );
+    assert!(
+        validate_scenario_simulation(&dup_keys)
+            .iter()
+            .any(|e| e.message().contains("duplicate key")),
+        "duplicate object.entries keys must fail"
+    );
+
+    let too_many_keys: Vec<String> = (0..129).map(|i| format!("k{i}")).collect();
+    let over_128 = single_sim_doc(
+        json!({}),
+        "svc.call",
+        base_adapter(
+            "prompts/peer.prompt.md",
+            "run",
+            json!({"entries": null}),
+            json!([{"from": "/obj", "to": "/entries", "transform": "object.entries", "keys": too_many_keys}]),
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+        ),
+    );
+    assert!(
+        validate_scenario_simulation(&over_128)
+            .iter()
+            .any(|e| e.message().contains("at most 128")),
+        ">128 object.entries keys must fail"
+    );
+
+    let over_512 = single_sim_doc(
+        json!({}),
+        "svc.call",
+        base_adapter(
+            "prompts/peer.prompt.md",
+            "run",
+            json!({"entries": null}),
+            json!([{"from": "/obj", "to": "/entries", "transform": "object.entries", "keys": ["x".repeat(513)]}]),
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+        ),
+    );
+    assert!(
+        validate_scenario_simulation(&over_512)
+            .iter()
+            .any(|e| e.message().contains("512")),
+        ">512-byte object.entries key must fail"
+    );
+
+    let max_valid_keys: Vec<String> = (0..128)
+        .map(|i| {
+            if i == 0 {
+                "k".repeat(512)
+            } else {
+                format!("k{i}")
+            }
+        })
+        .collect();
+    let ok_entries = single_sim_doc(
+        json!({}),
+        "svc.call",
+        base_adapter(
+            "prompts/peer.prompt.md",
+            "run",
+            json!({"entries": null}),
+            json!([{"from": "/obj", "to": "/entries", "transform": "object.entries", "keys": max_valid_keys}]),
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+        ),
+    );
+    assert!(
+        validate_scenario_simulation(&ok_entries).is_empty(),
+        "boundary 128 unique keys up to 512 bytes must pass"
+    );
+
+    // 2. json.decode: invalid decoded_schema and unresolved select rejected; valid passes.
+    for (label, schema, select) in [
+        ("empty_schema", json!({}), ""),
+        ("missing_type", json!({"foo": "bar"}), ""),
+        ("unknown_type", json!({"type": "nonsense"}), ""),
+        ("forbidden_ref", json!({"$ref": "#/defs/a"}), ""),
+        ("array_no_items", json!({"type": "array"}), "/0"),
+        (
+            "undeclared_required",
+            json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["missing"]}),
+            "/id",
+        ),
+        (
+            "select_missing_prop",
+            json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+            "/missing",
+        ),
+        (
+            "select_into_scalar",
+            json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+            "/id/nested",
+        ),
+        (
+            "select_bad_array_idx",
+            json!({"type": "object", "properties": {"items": {"type": "array", "items": {"type": "string"}}}}),
+            "/items/not_an_index",
+        ),
+    ] {
+        let doc = single_sim_doc(
+            json!({}),
+            "svc.call",
+            base_adapter(
+                "prompts/peer.prompt.md",
+                "run",
+                json!({"out": null}),
+                json!([{
+                    "from": "/body",
+                    "to": "/out",
+                    "transform": "json.decode",
+                    "decoded_schema": schema,
+                    "select": select
+                }]),
+                json!(null),
+                json!([{"from": "", "to": ""}]),
+            ),
+        );
+        let errs = validate_scenario_simulation(&doc);
+        assert!(
+            !errs.is_empty(),
+            "expected json.decode case {label} to fail"
+        );
+    }
+
+    let ok_decode = single_sim_doc(
+        json!({}),
+        "svc.call",
+        base_adapter(
+            "prompts/peer.prompt.md",
+            "run",
+            json!({"name": null}),
+            json!([{
+                "from": "/body",
+                "to": "/name",
+                "transform": "json.decode",
+                "decoded_schema": {
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {"name": {"type": "string"}},
+                                "required": ["name"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "required": ["items"],
+                    "additionalProperties": false
+                },
+                "select": "/items/0/name"
+            }]),
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+        ),
+    );
+    assert!(
+        validate_scenario_simulation(&ok_decode).is_empty(),
+        "valid json.decode with matching select must pass"
+    );
+
+    // 3. Adapter template > 1 MiB cap on request_template and response_template + non-finite float.
+    let huge_payload = "a".repeat(1024 * 1024 + 64);
+    let huge_req = single_sim_doc(
+        json!({}),
+        "svc.call",
+        base_adapter(
+            "prompts/peer.prompt.md",
+            "run",
+            json!({"x": null, "pad": huge_payload}),
+            json!([{"from": "", "to": "/x"}]),
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+        ),
+    );
+    assert!(
+        validate_scenario_simulation(&huge_req).iter().any(|e| {
+            e.section() == "simulation.svc.call.request_template" && e.message().contains("1 MiB")
+        }),
+        "oversized adapter request_template must fail"
+    );
+
+    let huge_resp = single_sim_doc(
+        json!({}),
+        "svc.call",
+        base_adapter(
+            "prompts/peer.prompt.md",
+            "run",
+            json!(null),
+            json!([{"from": "", "to": ""}]),
+            json!({"y": null, "pad": huge_payload}),
+            json!([{"from": "", "to": "/y"}]),
+        ),
+    );
+    assert!(
+        validate_scenario_simulation(&huge_resp).iter().any(|e| {
+            e.section() == "simulation.svc.call.response_template" && e.message().contains("1 MiB")
+        }),
+        "oversized adapter response_template must fail"
+    );
+
+    let nonfinite_raw = r#"{
+        "entry_path": "prompts/app.prompt.md",
+        "simulation": {
+            "svc.call": {
+                "action": "fake.prompt",
+                "target": "prompts/peer.prompt.md",
+                "operation": "run",
+                "max_calls": 5,
+                "request_template": {"n": 1e400},
+                "request_mapping": [{"from": "", "to": "/n"}],
+                "response_template": null,
+                "response_mapping": [{"from": "", "to": ""}]
+            }
+        },
+        "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]
+    }"#;
+    assert!(
+        compile_scenario_text(nonfinite_raw, "tests/nf.json", None, None).is_err(),
+        "non-finite float in adapter request_template must be rejected"
     );
 }
