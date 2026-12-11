@@ -46,6 +46,24 @@
         ],
         "needs": ["node", "npm"],
         "run": "npm run test:tooling"
+      },
+      {
+        "id": "prompt-cards-and-lint",
+        "name": "Prompt SVG cards and offline PDD lint",
+        "when": [
+          "prompts/**",
+          "examples/**",
+          "contracts/**",
+          "product/**",
+          "user_stories/**",
+          "test/runtime/**",
+          "crates/pdd-draw/**",
+          "crates/pdd-lint/**",
+          "scripts/check-prompt-cards.mjs",
+          "pdd.json"
+        ],
+        "needs": ["cargo", "node"],
+        "run": "node scripts/check-prompt-cards.mjs"
       }
     ]
   }

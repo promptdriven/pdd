@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Layer 2: Cloud API HTTP client, auth/quota error classifiers, local accounts state store,
 //! and Codex app-server rate-limit reader.
 

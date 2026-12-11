@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prompt-draw.prompt.md
+
 //! Pure-Rust V5.2 deterministic `<stem>.prompt.svg` card renderer.
 //!
 //! Zero LLM calls, zero external binaries, byte-for-byte deterministic output.

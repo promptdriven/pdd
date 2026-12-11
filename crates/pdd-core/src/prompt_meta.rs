@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 use pdd_infra::glob_regex::sha256_hex;
 use pdd_infra::path::{is_canonical_repo_path, join_posix, posix_dirname};
 use regex::Regex;

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/scenario-compile.prompt.md
+
 use crate::scenario::checks::{is_numeric_or_labeled_id_exact, ScenarioRefusal};
 use crate::scenario::exact_json::{
     parse_scenario_exact_json as parse_exact_json,

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/screen-design-check.prompt.md
+
 //! Hosted `.ui.svg` appearance allowlist parity (#3901).
 //! Enforces the hosted standalone SVG element, attribute, inline style, and CSS
 //! function allowlists offline before runtime admission.

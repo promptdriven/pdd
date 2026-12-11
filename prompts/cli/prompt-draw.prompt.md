@@ -1,0 +1,114 @@
+# Deterministic prompt card renderer
+
+Reads each prompt's collapsed inputs, outputs, and dependencies block offline and draws a matching SVG card with zero AI calls and zero external tools.
+
+Reviewers grasp module boundaries much faster from a diagram than from raw Markdown. Identical bytes on every machine keep Git diffs quiet, and strict layout checks stop broken cards from reaching disk.
+
+**In short**
+- Starts when a person or check runs `pdd draw` or `pdd draw --check` on prompt files or folders.
+- Limits: cards are `920` px wide, text contrast is at least `4.5` in both light and dark themes, and zero AI, network, or browser calls occur.
+- When it says no: missing paths, output collisions, broken `<details>` blocks, or layout problems fail closed without writing to disk; `--check` exits `1` on stale, missing, orphan, or failed cards.
+
+![Inputs, outputs and dependencies of cli/prompt-draw](prompt-draw.prompt.svg)
+
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `load_prompt` | `{ path: text }` | `{ outcome: "loaded" \| "skip", model?, reason? }` | `not_prompt_file`, `unclosed_details`, `duplicate_details`, `io_error` | `fs.read` |
+| `render_model` | `{ model, theme: "auto" \| "light" \| "dark" }` | [PromptCardSvg](../../contracts/lint-and-prove.md#promptcardsvg) | `layout_problem` | — |
+| `draw_paths_in` | `{ cwd, paths: text[], check: bool, theme, out_dir? }` | `{ ok, cards, skipped, written, unchanged, fresh, stale, missing, orphan, failed }` | `path_not_found`, `output_collision`, `io_error` | `fs.walk`, `fs.read`, `fs.write` |
+| `collect_prompts_in` | `{ cwd, paths: text[] }` | `{ prompts: text[], skipped }` | `path_not_found` | `fs.walk` |
+
+## External ports
+
+- `fs.walk`
+- `fs.read`
+- `fs.write`
+
+## Dependencies
+
+- [PromptCardSvg](../../contracts/lint-and-prove.md#promptcardsvg)
+- [PromptSpine](../../contracts/lint-and-prove.md#promptspine)
+
+</details>
+
+## Drawing a prompt card with Ben
+
+Ben updates the interface table in `prompts/cli/orders.prompt.md` and runs `pdd draw prompts/cli/orders.prompt.md`. The renderer reads the single collapsed `Inputs, outputs & dependencies` block and the nearest `contracts/world.md` writer table. It lays out the 920px three-column diagram in `auto` theme, checks every box and contrast ratio, and writes `prompts/cli/orders.prompt.svg`. Next Ben runs `pdd draw --check prompts/cli/orders.prompt.md`. It compares the rendered bytes with disk without writing anything, reports `fresh`, and exits `0`.
+
+## Discovery, loading, and layout rules
+
+### `collect_prompts_in`
+
+Finds every `.prompt.md` file across explicit paths and walked folders while skipping hidden, fixture, and build trees.
+
+Folder walks skip symlinks, dot-prefixed folders (such as `.git` and `.pdd`), `fixtures`, `node_modules`, and `target`. Explicit files that do not end in `.prompt.md` or live inside skipped folders go into `skipped` instead of failing the run. **An explicit path that does not exist stops the run right away.**
+
+For example: passing `prompts/` skips `prompts/fixtures/demo.prompt.md`, while passing `prompts/missing.prompt.md` says no with `path_not_found`.
+
+It says no when:
+
+- an explicit path does not exist → `path_not_found`
+
+### `load_prompt`
+
+Reads one `.prompt.md` file and the nearest `contracts/world.md` writer table into a card model, or skips prompts that have no drawable block.
+
+It reads only the single collapsed `<details>` block titled `Inputs, outputs & dependencies`, ignoring code fences and other collapsed blocks. Prompts without that block, without an interface table carrying inputs or outputs, or with `prompt_svg: false` in frontmatter return `outcome: "skip"`.
+
+- Reads the first interface table inside the block, merges adjacent identical inputs or outputs into one flow node, and omits empty cells (`—`, `-`, `none`, `n/a`).
+- Reads external ports, port bindings, shared state, peer prompt links, and contract links only from inside that block.
+- Tags each shared state key against `contracts/world.md` as `r/w`, `reads`, `stores`, or `not in world.md`.
+
+**An unclosed or repeated `Inputs, outputs & dependencies` block always fails so broken prompts never generate silent partial diagrams.**
+
+For example: a prompt with two `<summary>Inputs, outputs &amp; dependencies</summary>` blocks says no with `duplicate_details`.
+
+It says no when:
+
+- the path does not end with `.prompt.md` → `not_prompt_file`
+- the `Inputs, outputs & dependencies` block has no matching `</details>` → `unclosed_details`
+- more than one `Inputs, outputs & dependencies` block appears outside fences → `duplicate_details`
+- the file cannot be read → `io_error`
+
+### `render_model`
+
+Draws the 920px three-column flow diagram and dependency bands as deterministic SVG and checks its layout before returning.
+
+The same model and theme always produce the exact same SVG bytes on every operating system. Themes can be `auto` (light with dark-mode media overrides), `light`, or `dark`. Inputs sit on the left, operations in the middle, outputs on the right, and dependency bands sit below. Long names wrap at soft breaks (`/ _ - . , ? &`) and are never cut off.
+
+- Contract links already drawn as input or output nodes do not repeat in the bottom `CONTRACTS` band, and peer prompts shown inline on a row do not repeat in `PROMPTS`.
+- Layout checks require WCAG text contrast of at least `4.5` in both light and dark themes, keep every box and label inside its bounds, confirm every label appears in full, and reject summary shortcuts (`+N more`, `CALLERS`, `CALLED BY`, `ERRORS`, `N internal`).
+- Returns card metrics (`entries`, `inputs`, `outputs`, `merged`, `inline`, `crossings`, `deps`, `height`, `bytes`) alongside any `problems` list.
+
+**A card with any layout or contrast problem fails with `layout_problem` so broken diagrams never reach disk.**
+
+For example: if a label overflows its box width, `render_model` returns `layout_problem` with the offending item in `problems`.
+
+It says no when:
+
+- layout validation reports any geometry, overflow, contrast, missing-label, or forbidden-placeholder problem → `layout_problem`
+
+### `draw_paths_in`
+
+Renders or checks `<stem>.prompt.svg` cards across explicit files and walked folders, stopping before writing if two cards collide or an orphan SVG exists.
+
+With `out_dir`, cards keep their relative folder paths and collisions are checked before writing any file. In walked folders or `out_dir`, any `<stem>.prompt.svg` whose prompt was deleted or skipped counts as `orphan` and sets `ok` to `false`.
+
+- Write mode saves only cards whose bytes changed (`written` vs `unchanged`) and never overwrites disk when `render_model` reports a problem.
+- Check mode writes nothing and labels each card `fresh`, `stale`, `missing`, `orphan`, or `failed`.
+- The CLI `pdd draw` defaults to `prompts/`, supports `--check`, `--theme`, `--out-dir`, and `--json` (`pdd.draw.v1`), and exits `0` when clean, `1` on stale, missing, orphan, or failed cards, or `2` on bad flags or missing paths.
+
+**Check mode writes nothing to disk, and doing write mode twice writes zero files the second time.**
+
+For example: running `pdd draw --check prompts/` when `prompts/cli/old.prompt.svg` has no matching `old.prompt.md` reports `orphan: 1`, `ok: false`, and exit `1`.
+
+It says no when:
+
+- an explicit path does not exist → `path_not_found`
+- two prompts map to the same output SVG path under `--out-dir` → `output_collision`
+- reading a prompt or writing an SVG fails → `io_error`

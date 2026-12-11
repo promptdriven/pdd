@@ -1,18 +1,55 @@
 # Referenced contract cap
 
-Check the Runtime hybrid frame budget per prompt before a test request is sent. Offline lint and test preflight report the same Runtime refusal for this check.
+Enforces the 65,536-byte per-prompt referenced contract budget offline during lint and test preflight so oversized contract closures fail before any model call.
 
-## Domain decisions
+Unbounded contract links bloat every Prompt Interpreter turn, slow down tests, and hide which records a module actually relies on. Measuring referenced bytes offline stops oversized contracts locally before any network request or model call begins.
 
-- Use an inclusive limit of 65,536 bytes of UTF-8 content per checkable prompt. Native-only prompts bypass this check. Read only visible, workspace-allowed, safe regular files. Missing or unreadable references contribute zero bytes to this check.
-- Discover direct references in runtime-client 2.1.0 order. Read Markdown links, `$contract` references, explicit `contracts/…md#anchor` aliases, bare contract paths, and then filename/stem and PascalCase heading mentions from the sorted root `contracts/` index. Resolve local links relative to the current file first, then use a visible repository-root spelling. JSON targets must be under `contracts/`. Only explicit Markdown links can bring in an inline policy prompt. An executable prompt has its own frame check.
-- Count cleaned Markdown and trimmed JSON. A whole-file link wins over selectors. Otherwise, use recognized selected sections with their table-of-contents note. A partial match counts the matched excerpt with its note. An entirely unmatched set counts the whole file. A PascalCase heading mention without a whole-file reference or explicit selector only narrows a file when the whole file would exceed the remaining budget.
-- Count each referenced file once and continue after a file exceeds the remaining bytes. Discover transitive links from accepted content only, in breadth-first order, and preserve same-file anchors. When a nested anchored link adds content to an already accepted section-scoped file, include the delta and visit the added section only when it fits. Preserve the reference client's behavior when that expansion does not fit.
+**In short**
+- Starts when offline lint or test preflight checks the referenced contract closure of a checkable prompt.
+- Limits: at most `65,536` UTF-8 bytes (`64 KiB`, inclusive) per checkable prompt; `kind: native-only` prompts bypass this check.
+- When it says no: it returns a `referenced-contract-cap-exceeded` finding reporting total bytes, omitted paths, and guidance to link `#section` anchors or split oversized contracts.
 
-## Public contract
+![Inputs, outputs and dependencies of cli/referenced-contract-cap](referenced-contract-cap.prompt.svg)
 
-- `ContractCapCache::problem(root: &Path, visible: &HashSet<String>, workspace: &WorkspacePolicy, prompt: &PromptRead) -> Option<PreflightProblem>` reuses safe reads and verdicts for a single preflight. Return `None` when everything fits. Otherwise return a `referenced-contract-cap-exceeded` problem for the prompt path in `referenced contracts`, with a byte total, omitted paths and guidance to link sections or split oversized contracts. Refuse before any model call.
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `check_contract_cap` | `{ root: text, visible: text[], workspace, prompt }` | [LintFinding](../../contracts/lint-and-prove.md#lintfinding) | `referenced-contract-cap-exceeded` | `contract-markdown-sections.accounted_excerpt`, `fs.read` |
+
+## External ports
+
+- `fs.read`
 
 ## Dependencies
 
-- [Markdown contract sections](contract-markdown-sections.prompt.md) defines shared section selection and the table-of-contents accounting.
+- [Markdown contract sections](contract-markdown-sections.prompt.md)
+- [PromptSpine](../../contracts/lint-and-prove.md#promptspine)
+- [LintFinding](../../contracts/lint-and-prove.md#lintfinding)
+
+</details>
+
+## Checking a prompt's contract footprint with Elena
+
+Elena adds `#order` and `#orderrequest` links to `prompts/server/orders.prompt.md` and runs `pdd lint`. The cap checker reads only Git-visible, workspace-allowed regular files referenced from that prompt. Because both links target specific sections, it asks `contract-markdown-sections.accounted_excerpt` for the accounted excerpt of `contracts/orders.md` instead of charging the entire file. The total comes to `4,120` UTF-8 bytes, well within `65,536`, so the check passes cleanly.
+
+## Discovery order and transitive byte accounting
+
+**Each checkable prompt may pull in at most `65,536` UTF-8 bytes of referenced contract content, counted once per file across breadth-first transitive links.**
+
+- Scope and safe reads: bypass `kind: native-only` prompts. Read only Git-visible, workspace-allowed, safe regular files; missing or unreadable targets add `0` bytes.
+- Deterministic discovery order: discover direct references in fixed order — Markdown links, `$contract` pointers, explicit `contracts/...md#anchor` aliases, bare contract paths, and finally filename, stem, and PascalCase heading mentions matched against the sorted root `contracts/` index. Resolve relative links from the current file first, then from the repository root. Restrict JSON targets to `contracts/`; only explicit Markdown links pull in inline policy prompts.
+- Section accounting and breadth-first closure: count cleaned Markdown and trimmed JSON bytes. A whole-file link always overrides section anchors for that same file; otherwise charge `accounted_excerpt` (including its unloaded-heading table of contents), falling back to the whole file when zero selectors match. Narrow a PascalCase heading mention to that section only when the full file would exceed the remaining budget. Count each referenced file once, keep checking after one file overflows so all omitted paths are reported, and follow transitive links in breadth-first order only from accepted content (adding delta bytes when a nested anchored link brings in a new section of an already section-scoped file).
+
+For example: if a checkable prompt links a `40,000`-byte contract whole-file plus a `30,000`-byte contract whole-file, total bytes reach `70,000` (over `65,536`), so the checker records the second file as omitted and returns `referenced-contract-cap-exceeded`.
+
+### `check_contract_cap`
+
+**Computes one prompt's referenced contract byte footprint using cached safe reads and returns `None` within `65,536` bytes or a `referenced-contract-cap-exceeded` finding when over budget.**
+
+It says no when:
+
+- total accounted UTF-8 bytes of referenced contract content exceed `65,536` → `referenced-contract-cap-exceeded` (reporting total bytes, omitted paths, and advice to link `#section` anchors or split oversized contracts)

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/scenario-compile.prompt.md
+
 use super::{
     exceeds_json_byte_cap, first_nonfinite_float, format_field_list, pointer_tokens,
     require_pointer, validate_template_value, FileReader, OpExtractor, ADAPTER_FIELDS,

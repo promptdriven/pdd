@@ -6,44 +6,58 @@
 pdd doctor
 ```
 
-It checks Node.js, your `pdd` install, competing `pdd` binaries, the `/pdd` skill, MCP configs, and `gh` sign-in — and prints the exact fix for each problem. It changes nothing.
+`pdd doctor` checks your `pdd` binary, Node.js (>= 22.16.0), competing `pdd` installs, login-shell PATH splits, legacy shell blocks, `/pdd` and `/autopilot` skills, MCP configs, and `gh` sign-in — and prints the exact fix for each problem without changing any files.
 
 Still stuck? Find your message in the tables below.
 
-## Install and PATH
+## Install, Node.js, and PATH
 
 | You see | Do this |
 |---|---|
-| `command not found: pdd` | Install `pdd`: `npm install -g @promptdriven/pdd && pdd setup`, then open a new terminal. |
-| `pdd` says the native package `@promptdriven/pdd-<platform>` is missing | npm skipped the package that holds the `pdd` program. Run the reinstall command that `pdd` prints, for example `npm install -g @promptdriven/pdd@latest --include=optional`. |
-| `pdd --version` prints `pdd, version 0.0.` and a number | The old Python `pdd` (0.0.x) comes first on your `PATH`. See [Two pdd commands on one machine](#two-pdd-commands-on-one-machine). |
+| `command not found: pdd` | Install `pdd`: `npm install -g @promptdriven/pdd && pdd setup` (requires Node.js >= 22.16.0) or `uv tool install pdd-cli && pdd setup`, then open a new terminal. |
+| `pdd` says `@promptdriven/pdd-<platform>` is missing | npm skipped the platform package holding the native Rust binary. Run the reinstall command `pdd` prints, for example `npm install -g @promptdriven/pdd@latest --include=optional`. |
+| `pdd --version` prints `pdd, version 0.0.` and a number | The old Python `pdd` (0.0.x) comes first on your `PATH`, shadowing the current Rust `pdd-cli` package. See [Two pdd commands on one machine](#two-pdd-commands-on-one-machine). |
+| Node.js version warning or Client JIT / hosted interpreter error | Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) and native Rust Cloud & network commands (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) run without Node. Hosted `pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp` (via `@promptdriven/runtime-client`), Client JIT (`pdd test --jit`), and npm installs require **Node.js >= 22.16.0**. Upgrade Node with Volta, nvm, or fnm. |
 | `npm error code EEXIST` on `bin/pdd` | The unrelated unscoped npm package `pdd` owns `bin/pdd`. Run `npm uninstall -g pdd && npm install -g @promptdriven/pdd`. Do not use `--force`. |
 | `npm error code EACCES` | Your global npm folder is owned by root. Use a Node version manager (Volta, nvm, or fnm). Do not use `sudo`. |
-| `npm outdated -g` shows `pdd` with an unknown version | That is the unrelated unscoped package. Ignore it and do not run `npm update -g`. Update with `pdd update`. |
+| `npm outdated -g` shows `pdd` with an unknown version | That is the unrelated unscoped package. Update with `pdd update`. |
 
-## The agent does not know `/pdd`
+## Prompt cards (`pdd draw`) and offline lint
 
 | You see | Do this |
 |---|---|
-| Agent does not recognize `/pdd` | Run `pdd setup`, then start a brand-new chat so your agent loads the skill. |
-| `/pdd` does nothing in Codex | In Codex, type `$pdd`. |
-| Agent uses an outdated PDD skill | Run `pdd update` (or `pdd setup`) and start a new chat. `pdd --version` warns when the skill is older than `pdd`. |
-| `pdd` says an agent is not installed or signed in | Install and sign in to the agent (`claude`, `codex login`, or `agy`), or pass `--agent NAME`. |
+| `pdd draw --check` exits `1` (missing or stale `.prompt.svg`) | Run `pdd draw` to regenerate `<stem>.prompt.svg` cards from each prompt's `<details>` table, then re-run `pdd draw --check`. |
+| `pdd draw` skips a prompt | Prompts without a `Takes`/`Returns` table under `<details><summary>Inputs, outputs &amp; dependencies</summary>` are skipped cleanly. Add an `## Interface` table if the prompt should emit a card. |
+| `pdd lint` reports `referenced-contract-cap-exceeded` | Every contract link counts toward the 64 KiB cap, and links without a `#section` anchor load the whole file. Link specific `#section` anchors (such as `../../contracts/orders.md#order`) or split oversized contracts by topic. |
+| `pdd lint` reports `svg-unsafe-content` or `svg-invalid-viewbox` | Keep `.ui.svg` drawings within the safe SVG allowlist (no `<script>`, `<foreignObject>`, `<filter>`, or `feDropShadow`) and set explicit unitless numeric `width` and `height` matching `viewBox`. |
+
+## Coding agents (`/pdd`, `/autopilot`, and Cloud wrappers)
+
+| You see | Do this |
+|---|---|
+| Agent does not recognize `/pdd` or `/autopilot` | Run `pdd setup`, then start a brand-new chat so **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** loads the updated skills. |
+| `/pdd` or `/autopilot` does nothing in Codex | In Codex, invoke `$pdd` or `$autopilot`. |
+| Antigravity (`agy`) is missing skills or MCP registration | Confirm `agy` is on `PATH` (or `~/.gemini/config/mcp_config.json` exists) and run `pdd setup`. `pdd setup` installs skills into `~/.gemini/skills/` and `~/.gemini/config/skills/` and registers `mcpServers.pdd` in `~/.gemini/config/mcp_config.json`. |
+| Agent uses an outdated PDD skill | Run `pdd update` (or `pdd setup`) and start a new chat. `pdd doctor` highlights stale or retired skill folders. |
+| `/autopilot` does not use Herdr Mission-Control | Install Herdr with `pdd install herdr` (pass `--dry-run` to preview) and confirm `herdr` is on `PATH` (or `~/.local/bin/herdr`). Run `pdd autopilot` to verify `Herdr Mission-Control` is detected. |
+| `pdd` says an agent is not installed or signed in | Install and sign in to your agent (`codex login`, `claude`, `gemini`, or `agy`), or pass `--agent NAME`. |
+| Cloud seat error with `pdd codex`, `pdd claude`, or `pdd agy` | Run `pdd accounts status` to inspect lease health, cooling windows, or `reauth_required` seats, then re-authenticate or switch seats with `pdd accounts add` / `pdd accounts use`. |
+| `pdd doctor` flags a legacy shell auto-switch block | Run `pdd accounts auto off` to remove `# >>> pdd accounts auto >>>` blocks cleanly from `~/.zshrc`, `~/.bashrc`, and `~/.config/fish/config.fish`. |
 
 ## Live preview and `pdd test`
 
-Live previews and `pdd test` run on the PDD Prompt Interpreter and need your GitHub sign-in plus an approved account. Everything else in PDD works locally with no account.
+Live runs (`pdd run`), `pdd test`, `pdd lint --remote`, and `pdd mcp` run on the **Prompt Interpreter** (via `@promptdriven/runtime-client` and Node.js >= 22.16.0) and require GitHub sign-in plus an approved PDD Cloud account. Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) work locally with zero network calls and no account.
 
 | `pdd` prints | Do this |
 |---|---|
 | A message about GitHub sign-in | Run `gh auth login` and confirm with `gh auth status`. |
-| `Your GitHub account does not have PDD interpreter access yet.` | Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account `gh` uses. Approved accounts connect within 1 minute. |
-| `Your GitHub login NAME is not on the PDD interpreter invite list yet.` | Ask the PDD team on [Discord](https://discord.gg/Yp4RTh8bG7) to add your GitHub login. |
-| `PDD Cloud could not confirm your access. Try again in a minute.` | Temporary hiccup — run the same command again in a minute. |
+| `Your GitHub account does not have PDD interpreter access yet.` | Apply for PDD Cloud access with `pdd request-access`, check approval status with `pdd request-access --status`, or sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account `gh` uses. Approved accounts connect within 1 minute. |
+| `Your GitHub login NAME is not on the PDD interpreter invite list yet.` | Apply for PDD Cloud access with `pdd request-access` (check status with `pdd request-access --status`) or ask the PDD team on [Discord](https://discord.gg/Yp4RTh8bG7). |
+| `PDD Cloud could not confirm your access. Try again in a minute.` | Temporary hiccup — re-run the same command in a minute. |
 | `Please update pdd` | Run `pdd update`. |
-| `No tests found` | Read the lines printed below it — usually a Story is missing `tests/<slug>.json`, or a prompt filename does not end in `.prompt.md`. Ask your agent to fix the files. |
+| `No tests found` | Read the lines printed below it — usually a Story is missing `tests/<slug>.json`, or a prompt filename does not end in `.prompt.md`. |
 | Exit code `3` (still running / interrupted) | Run `pdd test --read` once to resume waiting. Do not resend the same check. |
-| Exit code `4` (refused) | A file rule or schema check stopped upload before spending AI calls. Run `pdd lint` or `pdd test --files` and fix the file named in the error. |
+| Exit code `4` (refused) | A file rule or validation check stopped upload before spending AI calls. Run `pdd lint` or `pdd test --files` and fix the file named in the error. |
 
 See [Exit codes](cli.md#exit-codes) for all `pdd test`, `pdd prove`, and `pdd doctor` exit codes.
 
@@ -57,17 +71,18 @@ See [Exit codes](cli.md#exit-codes) for all `pdd test`, `pdd prove`, and `pdd do
 
 ## Two pdd commands on one machine
 
-The old Python `pdd` (0.0.x) and this `pdd` both install a `pdd` command. Only the first one on your `PATH` runs. Check what your shell sees:
+The old Python `pdd` (`0.0.x`) and the current Rust `pdd-cli` package (`@promptdriven/pdd` on npm, `pdd-cli` 0.1+/0.2+ on PyPI) both install a `pdd` binary. Only the first one on your `PATH` runs. Check what your shell resolves:
 
 ```sh
 which -a pdd
+pdd doctor
 "$(npm prefix -g)/bin/pdd" --version
 ```
 
 Pick one fix:
 
 - **Keep both:** Call this tool by its full path (`"$(npm prefix -g)/bin/pdd"`).
-- **Remove the old 0.0.x tool:** Run the uninstall command for whichever tool installed it, then clear your shell cache (`hash -r` in bash, `rehash` in zsh):
+- **Remove the old 0.0.x Python install:** Run the uninstall command for whichever Python tool installed the `0.0.x` release, then clear your shell lookup cache (`hash -r` in bash, `rehash` in zsh):
 
 ```sh
 uv tool uninstall pdd-cli
@@ -77,10 +92,12 @@ hash -r
 which -a pdd
 ```
 
-<details>
-<summary>The old pdd comes back after <code>conda activate</code></summary>
+Then install the current release (`npm install -g @promptdriven/pdd && pdd setup` or `uv tool install pdd-cli && pdd setup`).
 
-Activating an environment can put its bin directory ahead of npm on your `PATH`. Activate the environment first, then put npm's global bin first and clear the shell cache:
+<details>
+<summary>The old 0.0.x pdd comes back after <code>conda activate</code></summary>
+
+Activating an environment can place its bin directory ahead of npm on your `PATH`. Activate the environment first, then put npm's global bin first and clear the shell cache:
 
 ```sh
 conda activate pdd
@@ -88,7 +105,7 @@ export PATH="$(npm prefix -g)/bin:$PATH"
 hash -r
 ```
 
-Autopilot calls the installed `pdd` directly, so `PATH` order affects only commands you type by hand.
+Run `which -a pdd` after activating an environment to confirm the current Rust `pdd` comes first.
 
 </details>
 
@@ -97,7 +114,7 @@ Autopilot calls the installed `pdd` directly, so `PATH` order affects only comma
 
 | You see | Do this |
 |---|---|
-| `npx skills update -g` prints `No global skills tracked in lock file` | `pdd setup` installed the skill directly. Update with `pdd setup` or `pdd update`, or run `npx skills add promptdriven/pdd -g -a codex -a claude-code -y` once if you prefer `npx skills`. |
+| `npx skills update -g` prints `No global skills tracked in lock file` | `pdd setup` installed the skills directly. Update with `pdd setup` or `pdd update`, or run `npx skills add promptdriven/pdd -g -a codex -a claude-code -y` once if you prefer `npx skills`. |
 | `npx skills add ... -g` prints `Failed to install` for some agents | Some listed agents do not support global skills; Codex and Claude Code still succeed. Limit to those two with `-a codex -a claude-code`. |
 
 </details>

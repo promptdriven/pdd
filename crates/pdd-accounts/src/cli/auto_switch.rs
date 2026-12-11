@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
 //! Shell auto-switch cleanup and status inspection for `pdd accounts auto off|status`.
 //! PDD never writes shell wrappers or emits `unalias` / `functions -e` for stock commands.
 

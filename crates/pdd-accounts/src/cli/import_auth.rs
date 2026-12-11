@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
 //! Local Codex/Claude credential reading, ANSI-wrapped token unwrapping, provider detection,
 //! symlink guards, and refresh_token scrubbing matching `src/accounts/import-auth.mjs`.
 

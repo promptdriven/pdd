@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/svg-layout.prompt.md
+
 pub mod screen_compare;
 pub mod screen_snapshot_js;
 mod svg_appearance;

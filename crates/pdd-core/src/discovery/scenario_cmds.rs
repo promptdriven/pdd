@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/test-selection.prompt.md
+
 use crate::discovery::{discover_project, select_tests, DiscoveredProject, MatchedTest};
 use crate::ownership::normalize_candidate_rel;
 use crate::scenario::criteria::{

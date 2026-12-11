@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-cli.prompt.md
+
 pub mod catalog;
 pub mod completion;
 pub mod dispatch;

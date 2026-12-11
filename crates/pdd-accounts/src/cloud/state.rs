@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Local `accounts-state.json` persistence, managed/user path resolution,
 //! scrypt Claude token fingerprinting, and Codex auth bundle sanitization.
 

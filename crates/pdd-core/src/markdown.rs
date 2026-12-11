@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 use pdd_infra::path::{join_posix, normalize_posix_path};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};

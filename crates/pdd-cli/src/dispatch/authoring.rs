@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-cli.prompt.md
+
 //! Dispatch handlers for core authoring, lint, prove, test, and direct prompt execution commands.
 
 use super::ai_lint::dispatch_adaptive_ai_lint;

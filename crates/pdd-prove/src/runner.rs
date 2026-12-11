@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prove.prompt.md
+
 //! Clean, predictable `pdd prove` verification runner (`pdd.prove.v2`).
 //!
 //! - Tracked-only `git diff` by default (`--include-untracked` opt-in; `--require-clean` aborts

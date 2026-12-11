@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 pub mod ai_lint;
 pub mod rules;
 pub mod runner;

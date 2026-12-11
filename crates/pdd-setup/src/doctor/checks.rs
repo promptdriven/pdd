@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/doctor.prompt.md
+
 use crate::install::kind::norm_path;
 use crate::install::path_diag::{
     clean_diag_text, resolve_canonical_pdd_target, safe_quote_shell_path, shorten_home_path,

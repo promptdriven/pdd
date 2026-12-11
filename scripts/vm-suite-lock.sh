@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Prompt: prompts/cli/test-suite-queue.prompt.md
 # Shared full-suite lock: one suite at a time on this machine, waiting callers queue on the lock.
 # Usage: cd <clone> && SUITE='<command>' <pdd checkout>/scripts/vm-suite-lock.sh > <log> 2>&1
 # PDD_VM_SUITE_LOCK is the lock file that the jobs on the VM share. It must be an absolute path

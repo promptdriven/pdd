@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/command-catalog.prompt.md
+
 //! Static help text and retired commands synced 1:1 with `src/command-catalog.mjs`.
 
 use super::{HelpGroup, RemovedCommand};

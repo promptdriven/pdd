@@ -1,65 +1,88 @@
 # Shared secret redaction
 
-Own `src/secret-redaction.mjs`. Export `redactSecrets(value, secrets = [])`,
-returning a diagnostic string. The validation threat model covers what the child
-can print: every nonempty secret-named value in its own environment and every
-credential pdd passes to it in arguments, handed-over files or agent-definition
-environment overrides. Register those overrides when loading agent definitions,
-before they can reach a child. Credentials held only in other processes, such as
-an alert bot token that the validation child cannot read, are outside this
-completeness guarantee. Collect values from environment
-names containing TOKEN, SECRET, PASSWORD, PASSWD, CREDENTIAL, AUTHORIZATION or
-COOKIE, names ending in _KEY, and API key names (including GH_TOKEN,
-GITHUB_TOKEN and OPENAI_API_KEY). Include explicit caller secrets and gh and
-agent credentials read by pdd. Remember these credentials only in memory;
-never save the value inventory or include it in child command arguments.
-Export `rememberSecrets(...values)` to register read credentials and
-`knownSecretValues(env = process.env, secrets = [])` to obtain the deduplicated
-inventory, including process environment values and explicit invocation values.
-Replace exact values with `[redacted]` before pattern matching or truncation.
-For both scalar and stream text, scan original input from left to right. At each
-position choose the longest known matching value, consume it in full and resume
-after it. Registration order must not expose the tail of a longer match. Do not
-rescan replacement text. Preserve unmatched text, including the unmatched tail
-of a value that starts inside an already consumed match.
+Keeps an in-memory inventory of known credentials, scrubs exact matches and common token formats out of diagnostic text and chunked streams, and removes unsafe control bytes before output leaves `pdd`.
 
-Export `redactingValues(emit, secrets)` with write(text) and end() methods.
-It redacts exact values on each independent string stream, using a bounded
-overlap window derived from the longest known value. Transport chunks and line
-breaks do not end that window. A value containing line breaks is matched as
-supplied, without normalization. Scan before discarding oversized lines. Do not
-emit an undecided prefix of a known value. At EOF redact complete matches and
-release safe remaining text. Call emit(text, original) with strings: text is
-safe output and original is the consumed input for internal byte accounting.
-Original can contain a secret; never store or forward it. A caller can use
-lossless byte strings when it encodes secret values the same way. Preserve
-ordinary text and recover after a match.
+Command errors, subprocess logs, and HTTP traces often echo headers, URLs, or environment secrets. Without one shared redactor across scalar text and streamed chunks, a token split across a packet boundary or embedded in a URL could leak into terminal output or logs.
 
-Pattern redaction is a best-effort extra layer for unknown values, not a
-complete guarantee. Reuse the agent guide's string sanitizer: remove URL
-user/password and secret query values; redact PEM private keys (including
-unterminated blocks), GitHub `gh[pousr]_` and `github_pat_` tokens, OpenAI `sk-`
-tokens, PDD Cloud `pddg_` gateway grants, `rt_` OAuth refresh tokens, three-segment
-`eyJ` JWTs, Basic/Bearer credentials, and case-insensitive colon/equal pairs for
-key, token, password, secret, api_key, authorization, cookie and credential.
-Also cover Google `AIza` API keys and `ya29.` access tokens. Pairs accept quoted
-or unquoted values. Redact an entire Authorization header value, including
-other schemes and any `Authorization: Bearer` or `Authorization: Basic` value.
-For standalone `Bearer` or `Basic` phrases outside an `Authorization` header,
-preserve plain English auth prose words (`token`, `tokens`, `auth`,
-`authentication`, `authorization`, `header`, `headers`, `credential`,
-`credentials`, `scheme`, `prefix`, `format`, `mode`, `access`, `flow`,
-optionally followed by trailing sentence punctuation) so messages such as
-`Invalid or expired bearer token.` or `basic auth` remain readable, while
-redacting all non-prose values and actual credentials. Basic/Bearer whitespace
-includes line breaks; bounded stream
-recognition must retain a pending scheme across whitespace and omitted lines,
-then suppress its credential through the next whitespace or EOF. Remove control
-bytes except tab, CR and LF. Unknown encodings, unrecognized formats and
-arbitrary positional values may evade patterns. Exact matching does not cover
-transformed, encoded or altered copies of a known value. Callers must pass
-newly learned values before emitting output that can contain them.
+**In short**
+- Starts when `pdd` loads credentials into memory, formats a diagnostic string, or streams child process output.
+- Limits: `0` secrets saved to disk or passed in child `argv`, overlap window sized to the longest known secret, 3-segment JWT tokens, and only `3` control bytes kept (tab, CR, LF).
+- When it fails: raw secrets are never written to disk or printed; matched values become `[redacted]` and undecided chunk prefixes wait until the next chunk or `end`.
+
+![Inputs, outputs and dependencies of cli/secret-redaction](secret-redaction.prompt.svg)
+
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `rememberSecrets` | `{ values: text[] }` | `{ remembered: int }` | — | — |
+| `knownSecretValues` | `{ env?, secrets?: text[] }` | `{ values: text[] }` | — | — |
+| `redactSecrets` | `{ value: text, secrets?: text[] }` | `{ text: text }` | — | — |
+| `createStreamRedactor` | `{ secrets?: text[] }` | `{ write, end }` | — | — |
 
 ## Dependencies
 
-- Native JavaScript strings, regular expressions and URL parsing.
+- [CliConfig](../../contracts/cli.md#cliconfig)
+
+</details>
+
+## One redaction pass from start to finish
+
+Noor launches `pdd test` with `GH_TOKEN=ghp_alpha123456789` in her shell. At startup the redactor gathers `GH_TOKEN` into memory alongside any secrets read from her agent config. Midway through the run, a child process prints `Authorization: Bearer ghp_alpha123456789` split across two 20-byte chunks. The stream redactor holds back the partial prefix until the second chunk arrives, replaces the token with `[redacted]`, and emits clean text with zero raw bytes exposed. **Known secrets live only in memory and are never saved to disk or passed on a child command line.**
+
+## Managing the secret inventory
+
+### `rememberSecrets`
+
+Adds non-empty secret values to the in-memory inventory and returns `{ remembered }` with the count now held.
+
+**Blank entries are skipped, and registering the same secret twice changes nothing.**
+
+Secrets registered here come from credentials read by `pdd`, including agent config overrides, and apply to every later redaction call in the process.
+
+For example: passing `["tok-a", "", "tok-a", "tok-b"]` stores `"tok-a"` and `"tok-b"` once each and ignores the empty string.
+
+### `knownSecretValues`
+
+Returns the combined list of non-empty secret values from the in-memory inventory, matching `env` variables, and any explicit `secrets` passed by the caller.
+
+**Any environment variable whose name signals a credential is gathered automatically without hardcoding every provider.**
+
+An environment variable is included when its value is non-empty and its name contains `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `AUTHORIZATION`, or `COOKIE`, ends in `_KEY`, or holds an API key (such as `GH_TOKEN`, `GITHUB_TOKEN`, or `OPENAI_API_KEY`).
+
+For example: `MY_API_KEY=secret-9` and `GITHUB_TOKEN=ghp_123` are returned, while `HOME=/home/noor` and `EMPTY_TOKEN=` are ignored.
+
+## Scrubbing strings and streams
+
+### `redactSecrets`
+
+Scrubs one diagnostic string against all known secrets, credential patterns, and unsafe control bytes, returning `{ text }`.
+
+**Exact longest-match scrubbing runs left to right before pattern matching or truncation, and `[redacted]` is never rescanned.**
+
+First, at every character position, the scanner picks the longest known secret that matches there, replaces it with `[redacted]`, and resumes right after the match so unmatched tails stay intact regardless of registration order.
+
+Second, a best-effort pattern layer scrubs common credential shapes:
+
+- URL userinfo (`https://user:pass@host`) and secret query parameters.
+- PEM private keys, including unterminated blocks.
+- GitHub (`gh[pousr]_`, `github_pat_`), OpenAI (`sk-`), Google (`AIza`, `ya29.`), PDD Cloud (`pddg_`), OAuth refresh (`rt_`), and 3-segment `eyJ` JWT tokens.
+- `Authorization` header values, and quoted or unquoted `key`, `token`, `password`, `secret`, `api_key`, `authorization`, `cookie`, and `credential` assignments.
+- Standalone `Bearer` or `Basic` credentials (even across line breaks), while keeping plain-English auth prose words readable (`token`, `tokens`, `auth`, `authentication`, `authorization`, `header`, `credential`, `scheme`, `prefix`, `format`, `mode`, `access`, `flow`) so messages like `Invalid or expired bearer token.` stay clear.
+
+Finally, it removes unsafe control bytes while keeping tab, CR, and LF.
+
+For example: with known secrets `["abc", "abcdef"]`, input `"abcdef_tail"` becomes `"[redacted]_tail"`, not `"[redacted]def_tail"`; and `"Invalid or expired bearer token."` passes through unchanged.
+
+### `createStreamRedactor`
+
+Creates a stateful chunked stream redactor with `write` and `end` methods using the same exact-match, pattern, and control-byte rules across chunk cuts and line breaks.
+
+**The stream redactor never emits an undecided prefix of a known secret across a chunk boundary.**
+
+It keeps a bounded overlap window sized to the longest known secret so even a multi-line secret split across packets matches verbatim. Each `write` returns `(safe_text, raw_consumed)` so callers can enforce byte budgets without storing or forwarding raw secrets. Calling `end` flushes any remaining matches and safe trailing text.
+
+For example: with a 12-byte secret `pddg_9876543` split into `"ok pddg_"` and `"9876543 done"`, the first `write` emits only `"ok "` and holds `"pddg_"`, and the second `write` plus `end` emit `"[redacted] done"`.

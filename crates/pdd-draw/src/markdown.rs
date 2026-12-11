@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prompt-draw.prompt.md
+
 //! Markdown parsing helpers matching `render_prompt_svg_v52.py` §1.
 
 use regex::Regex;

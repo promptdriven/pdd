@@ -1,36 +1,112 @@
 # Own-agent adapters
 
-Own `src/shared/agent-process.mjs` and `src/accounts/step-runner.mjs`: PDD's local agent CLI discovery, shared credential-status interpretation, direct subprocess runner (`agents.list` and `agents.run`), headless `agentCommand` / `resolveCodexMultiAgent` / `jobEnvironment` helpers, and step launcher (`resolveAgentStepLaunch` / `runStepAgentProcess`). Prompt Interpreter chat turns (`askAgent`, response parsing, fill validation, and temporary read-only overlays) live in `@promptdriven/runtime-client` behind [Runtime seam](runtime-seam.prompt.md).
+Discovers installed local coding agents, interprets their sign-in status, and runs bounded agent subprocesses with tiered model flags and optional PDD Cloud seat leases.
 
-Export asynchronous `discoverAgents({cwd,env,run,definitions,workspace})`, pure `parseAgentAuthStatus({agent,result})`, `runAgentProcess(command,args,{cwd,env,input='',signal,timeoutMs=120000,maxBytes=131072})`, pure `resolveAgentStepLaunch({agent,definition,step,model,reasoningEffort,tiering,env})`, and asynchronous `runStepAgentProcess({agent,definition,step,args,model,reasoningEffort,tiering,cwd,env,input,signal,timeoutMs,maxBytes,run,now})`. `run(command,args,{cwd,env,input,signal,timeoutMs,maxBytes})` is a direct subprocess port without a shell returning `{code,stdout,stderr}`, with `runAgentProcess` as its default implementation; cancellation sends `SIGTERM` to the process group (falling back to the child) followed by `SIGKILL` after 500 ms, and enforces `timeoutMs` (`timeout`) and `maxBytes` (`output limit`).
+Launching a local agent through a shell, leaking host tokens, or letting a hung run linger can corrupt a repository or stall automation. Read-only discovery, strict time and output caps, and isolated child environments keep every agent step safe and predictable.
 
-Discovery uses supplied private `definitions`, or loads them through [`loadAgentDefinitions`](agent-config.prompt.md) (defaults: Codex, Claude, Gemini, and Antigravity (`agy`) in that order). Return only metadata `{id,name,state,detail?}`, never `kind`, `command`, `env`, or raw auth output. States are `ready`, `available`, `signed_out`, `quota`, `not_installed`, and `error`. Check installation with `--help` and authentication with cheap status commands (10 s timeout, 128 KiB help cap, 16 KiB auth cap); never spend a model call or modify `process.env`. For custom definitions, `kind` selects the adapter (`codex`, `claude`, `gemini`, `agy`) and `command` runs with a fresh child-only merge `{...env, ...overrides}`.
+**In short**
+- Starts when PDD checks which local agents are ready, or launches one agent step.
+- Limits: discovery stops at 10 seconds, 128 KiB of help output, and 16 KiB of auth output; process runs default to 120 seconds and 128 KiB with a 500 ms kill grace window.
+- When it fails: it returns `timeout`, `output_limit`, `executable_missing`, or `quota_exhausted`, cleans up any temporary seat overlay, and keeps partial output.
 
-## Bounded workspace discovery
+![Inputs, outputs and dependencies of cli/agent-adapters](agent-adapters.prompt.svg)
 
-When `workspace` or [`workspace.policy({root: cwd})`](runtime-seam.prompt.md) has `configured: true`, return `{id, name, state: 'error', detail: 'Bounded agent connection is unavailable: packet-only context cannot be established.'}` for each supplied or default agent without starting any subprocess.
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-## Shared credential-status interpretation
+## Interface
 
-Export pure module function `parseAgentAuthStatus({agent,result})`, returning `ready`, `signed_out` or `unavailable`. Both discovery and workflow readiness use this owner; neither keeps its own auth parser. Ready means credentials configured, not that a token is unexpired or a provider request would succeed. Never run a model request to prove readiness.
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `discover_agents` | `{ cwd, env, definitions?, workspace? }` | `{ agents: [{ id, name, state, detail? }] }` | — | `agent-config.load_agent_definitions`, `workspace.policy`, `process.spawn` |
+| `parse_agent_auth_status` | `{ agent: text, result: { code: int, stdout: text, stderr: text } }` | `{ status: "ready" \| "signed_out" \| "unavailable" }` | — | — |
+| `run_agent_process` | `{ command: text, args: text[], cwd, env, input?, timeout_ms?, max_bytes? }` | `{ code: int, stdout: text, stderr: text }` | `timeout`, `output_limit`, `executable_missing` | `process.spawn`, `secret-redaction.redactSecrets` |
+| `resolve_agent_step_launch` | `{ agent, definition?, step?, model?, reasoning_effort?, tiering?, env }` | `{ agent, command, tier, model?, reasoning_effort, args: text[], tiering_enabled: bool }` | — | — |
+| `run_step_agent_process` | `{ agent, definition?, step?, args?, model?, reasoning_effort?, tiering?, cwd, env, lease_env?, allow_credits? }` | `{ code: int, stdout, stderr, launch, telemetry }` | `quota_exhausted`, `timeout`, `output_limit` | `process.spawn`, `login-pool.lease_cloud_account`, `login-pool.prepare_cloud_step_execution` |
 
-Require an integer process exit code and string stdout/stderr. Codex reads both streams after removing ANSI controls: exit 0 with a `Logged in` or `API key configured` marker is ready. The latter may be followed by masked key text and `Authentication is checked when you send a request.`; never expose any of that output. `Not logged in`, `Not signed in`, or a login/sign-in-required marker on exit 0 or 1 is signed_out. A negative marker by itself is signed_out, not contradictory; both an independent affirmative marker and a negative marker together are unavailable; negative markers on exit 2 or above, nonzero success text, unrelated output and malformed results are unavailable. Claude requires strict JSON stdout with Boolean loggedIn: true on exit 0 for ready, or Boolean false on exit 0 or 1 for signed_out. Strings, missing fields, banner-prefixed JSON, malformed data and nonzero success payloads are unavailable. Unknown agent kinds are unavailable.
+## External ports
 
-Discovery checks `--help` read-only capability flags first (`--sandbox` for Codex; `--safe-mode`, `--tools`, and `--permission-prompts` for Claude, reporting `The agent help command failed.` on nonzero exit or `Update this agent to a version with the required read-only controls.` when a flag is absent), runs `codex login status` or `claude auth status --json`, and maps `ready`/`signed_out` unchanged and `unavailable` to `error`. For Antigravity (`agy`), discovery checks `--help` exit `0` and runs `agy models` interpreted via `agyStatus` (`ready`/`signed_out`, mapping `unavailable` to `error`). Gemini inspects `--help` for `--approval-mode`, `--admin-policy`, `--extensions`, `--allowed-mcp-server-names`, and `--output-format` (reporting `Gemini Try read-only capability discovery failed (--help).` on nonzero exit or `Gemini Try read-only mode requires <flag>; update Gemini CLI.` when a flag is absent) and otherwise returns `state: 'available'`, `detail: 'Installed; sign-in is checked when you send a message.'`, never falsely `ready`.
-
-The native process port classifies `ENOENT` conservatively with Boolean `error.executableMissing`. It is true only when `cwd` is an existing directory and `command` has no installed candidate on the exact effective search path. A missing `cwd`, a present executable with a missing shebang interpreter, a broken symlink, or an unreadable/uncertain lookup makes it false. Inspect only `cwd` and candidate installation metadata, never agent credential files, without invoking help, login, or a model, changing `PATH`, or exposing paths. Both discovery and workflow readiness report `not_installed` / missing only when `error.code === 'ENOENT' && error.executableMissing === true`.
-
-## Step launch tiering and telemetry
-
-`resolveAgentStepLaunch({agent,definition,step,model,reasoningEffort,tiering,env})` resolves `kind` (`definition?.kind ?? agent`), `command` (`definition?.command ?? kind`), and opt-in worker versus reviewer configurable provider/tier defaults (zero hardcoded model IDs: model resolves from explicit `model`, `tiering.models[agent][tier]`, `tiering[tier].model`, `PDD_<PROVIDER>_<TIER>_MODEL`, or `PDD_<TIER>_MODEL`, defaulting to `null` so the CLI's own configured model is used; reasoning effort resolves from explicit `reasoningEffort`, `tiering.efforts[agent][tier]`, `tiering[tier].reasoningEffort`, `PDD_<PROVIDER>_<TIER>_EFFORT`, or `PDD_<TIER>_EFFORT`, defaulting to `"medium"` for worker and `"high"` for reviewer), returning `{agent,command,tier,model,reasoningEffort,args,tieringEnabled}` synchronously without mutating `process.env` or exposing private credentials. When `tiering` is absent or disabled, existing CLI flags are preserved (`args` carries only `["--model", model]` when `model` is explicitly passed).
-
-`runStepAgentProcess({agent,definition,step,args=[],model,reasoningEffort,tiering,cwd,env,leaseEnv=null,input='',signal,timeoutMs=120000,maxBytes=131072,run=runAgentProcess,now=Date.now,allowCredits=false,accountsPorts})` merges `{...env, ...definition?.env}` for the child only (and when `leaseEnv` is provided, uses `leaseEnv` exclusively for Node-side PDD Cloud account state/lease/usage calls while passing only the strictly scrubbed `childEnv` to the spawned child process), normalizes `phase` directly from `step` (trimmed lowercase string or `'other'`), respects explicit `--model` or `-m` flags already present in caller `args` unless `tiering?.overrideExplicitModel === true`, places Codex `--model` and `-c model_reasoning_effort=...` flags immediately after leading Codex subcommands (`exec`, `exec resume`, `resume`, `review`, `fork`) so positional session IDs and prompt markers remain intact, measures wall-clock duration (`startedAt`, `endedAt`, `durationMs`), and returns `{...result, launch, telemetry: {phase, step, startedAt, endedAt, durationMs, tokens: null}}` with the full `launch` object `{agent,command,tier,model,reasoningEffort,args,tieringEnabled}`. When [Cloud accounts](login-pool.prompt.md) is active for `launch.agent` (`isCloudAccountsActive({env: leaseEnv ?? childEnv, provider: launch.agent})`) and the caller has not already applied a Cloud step lease, `runStepAgentProcess` lazily imports `login-pool.mjs` to lease the active account per step (`0` switches while `< 100%`, skipping any `reauth_required` account and any account flagged `credits: true`, `allowReset: true` or `allow_reset: true` unless `allowCredits === true`, with default `15_000` ms lease timeout), rotates past step `gateway_grant_revoked` / `401` / `token_revoked` / `invalid_grant` / `reauth_required` / `oauth_not_allowed_for_organization` failures onto the next healthy account (without marking local `reauth_required` on borrower gateway-grant revocations or on borrowed-account generic `401` responses lacking an explicit upstream reauth code), falls back to local `run` (healing `accounts-state.json`, calling `restoreLocalCodexGatewayConfig` with `removeAuthFile: !nextActive.codex` when pruning an active `managed_codex_gateway` Codex account, and calling `restoreLocalClaudeGatewayConfig` when pruning an active Claude account) if an initial `all_cooling` reply with `wake_at == null` comes from zero enrolled accounts for `launch.agent` (otherwise throwing `Waiting on AI quota until <wake_at>` when `wake_at` is set or `All <provider> Cloud accounts are paused or cooling.` when `wake_at` is null), runs Codex inside a disposable `0700` `<codex-runtime>/pdd-cx-<random>` overlay wiped in `finally` (and on exit/signal; owner stripped passes write `0600` `auth.json`, `pddg_lse_*` gateway grants write `0600` native `auth.json` without `PDD_CODEX_GATEWAY_GRANT` in the child environment, and legacy non-`pddg_lse_*` gateway grants omit `auth.json` and pass `PDD_CODEX_GATEWAY_GRANT` via child environment) or runs Claude with a disposable `0600` `<tmpdir>/pdd-cl-<random>/settings.json` overlay (merging any caller-supplied `--settings` file or JSON object) injected via `stepExec.extraArgs` (`--settings <path>`, placed before `--` when present) alongside `CLAUDE_CODE_OAUTH_TOKEN` (plus `ANTHROPIC_BASE_URL` for `gateway_grant`) wiped in `finally` (and on exit/signal), retries once on the same account on a brief burst `429` (`< 100%`, resetting burst state and recording the prior account if `/lease` switched accounts), and reports `100%` quota exhaustion to `/v1/accounts/{id}/usage-report` (skipping local `readCodexUsageWindows` probes when `lease.delivery_mode === 'gateway_grant'`) before leasing the next ready account (`soonest weekly_reset_at`). When `run` rejects (including `timeout`, `cancelled`, or `output limit`), `runAgentProcess` preserves partial `error.stdout` alongside `error.stderr`, and `runStepAgentProcess` attaches `error.launch` and `error.telemetry` (`endedAt`, `durationMs`, and `tokens: null`) before rethrowing.
+- `workspace.policy`
+- `process.spawn`
 
 ## Dependencies
 
-- [Runtime seam](runtime-seam.prompt.md#public-contract): required generation/runtime context for bounded-workspace discovery refusal (`workspace.policy`).
-- [Local agent configuration](agent-config.prompt.md): required generation context for `loadAgentDefinitions`.
+- [Named local agents](agent-config.prompt.md)
+- [Cloud accounts and login pool](login-pool.prompt.md)
+- [Shared secret redaction](secret-redaction.prompt.md)
+- [AgentWrapperConfig](../../contracts/accounts.md#agentwrapperconfig)
+- [RuntimeBinding](../../contracts/cli.md#runtimebinding)
 
-## Caller navigation
+</details>
 
-[PDD to Runtime seam](runtime-seam.prompt.md) binds `discoverAgents` and `runAgentProcess` as the host agent ports for `@promptdriven/runtime-client` (`askAgent` and agent chat).
+## One agent step with Dev
+
+Dev opens a review step in `~/work/shop`. PDD probes the local agents without spending a model call and finds `codex` in state `ready`. Next it resolves the reviewer launch with reasoning effort `high` and places Codex flags after the leading `exec` subcommand. It leases a disposable PDD Cloud seat using `lease_env`, scrubs tokens out of `child_env`, and runs the agent with a 120-second limit. When the process finishes, PDD cleans up the disposable seat overlay and returns the redacted output along with step timing and token telemetry.
+
+## Finding agents and checking sign-in status
+
+### `discover_agents`
+
+Checks which local agents are installed and signed in, returning `{ id, name, state, detail? }` entries in definition order (`codex`, `claude`, `gemini`, `agy`, then custom entries).
+
+**Discovery never spends a model call, never changes host environment variables, and never returns commands, env maps, or raw auth output.**
+
+When `workspace.policy` reports `configured: true`, every agent returns `state: "error"` with `Bounded agent connection is unavailable: packet-only context cannot be established.` and zero subprocesses run. Otherwise it loads definitions, probes read-only `--help` flags (`--sandbox` for Codex; `--safe-mode`, `--tools`, `--permission-prompts` for Claude; `--approval-mode`, `--admin-policy`, `--extensions`, `--allowed-mcp-server-names`, `--output-format` for Gemini), and runs cheap auth checks (`codex login status`, `claude auth status --json`, `agy models`; Gemini stays `available` without claiming `ready`). Each probe is capped at 10 seconds, 128 KiB for help, and 16 KiB for auth.
+
+For example: `cwd` does not exist when probing `codex`, so spawn fails with `ENOENT`; because `cwd` is missing rather than the binary, the adapter reports an error instead of mislabeling `codex` as `not_installed`.
+
+### `parse_agent_auth_status`
+
+Turns raw exit code, `stdout`, and `stderr` from a cheap auth probe into `ready`, `signed_out`, or `unavailable`.
+
+**Every part of PDD uses this one parser so sign-in answers never disagree across commands.**
+
+- Codex: strips ANSI escape codes; exit `0` with `Logged in` or `API key configured` maps to `ready`; exit `0` or `1` with `Not logged in` or `Not signed in` maps to `signed_out`; contradictory pairs map to `unavailable`.
+- Claude: requires strict JSON on `stdout` with a boolean `loggedIn` field (`true` → `ready`, `false` → `signed_out`).
+- Any unknown agent, non-JSON Claude reply, or unrecognized output maps to `unavailable`.
+
+For example: `codex login status` exits `0` with both `Logged in` and `Not logged in` in its output; because the lines contradict each other, the parser returns `unavailable`.
+
+## Running bounded agent subprocesses
+
+### `run_agent_process`
+
+Starts one local executable directly without a shell, enforces time and byte limits, and returns redacted output.
+
+**A timed-out or canceled run terminates its entire process group so stray child processes never linger.**
+
+Defaults are 120 seconds for `timeout_ms` and 128 KiB for `max_bytes`. On timeout or cancellation, PDD sends `SIGTERM` to the process group and follows with `SIGKILL` after 500 ms, keeping any partial `stdout` and `stderr` captured before the stop. A spawn `ENOENT` maps to `executable_missing` only when `cwd` is an existing directory and no candidate executable exists on `PATH` (never for a missing `cwd`, broken symlink, or bad shebang).
+
+For example: a process prints 5 KiB and then hangs past `timeout_ms: 5000`; PDD kills the process group, waits at most 500 ms before `SIGKILL`, returns `timeout`, and keeps the redacted 5 KiB.
+
+It says no when:
+
+- wall-clock runtime exceeds `timeout_ms` → `timeout`
+- captured output exceeds `max_bytes` → `output_limit`
+- `cwd` exists and the executable is absent from `PATH` → `executable_missing`
+
+### `resolve_agent_step_launch`
+
+Resolves the agent command, tier, optional model, reasoning effort, and launch arguments for one step.
+
+**No model ID is ever hardcoded in the adapter.**
+
+Model and effort come from explicit arguments first, then tiering config, then `PDD_<PROVIDER>_<TIER>_MODEL` and `PDD_<PROVIDER>_<TIER>_EFFORT`. When no effort is supplied, worker steps default to `medium` and reviewer steps default to `high`.
+
+For example: Dev starts a `reviewer` step on `codex` with no model override and `PDD_CODEX_REVIEWER_MODEL` unset; `model` stays empty and `reasoning_effort` becomes `high`.
+
+### `run_step_agent_process`
+
+Runs one tiered agent step with optional PDD Cloud seat leasing, strict child environment scrubbing, guaranteed overlay cleanup, and structured telemetry.
+
+**Even when the subprocess fails or times out, the disposable Cloud overlay is removed and both `launch` and `telemetry` are returned.**
+
+Existing `--model` or `-m` flags in `args` stay intact. For Codex, resolved flags are inserted after any leading `exec`, `resume`, `review`, or `fork` subcommand. `lease_env` stays separate for PDD Cloud requests while `child_env` is scrubbed before spawning the agent. When Cloud Accounts are active for the resolved agent, PDD acquires a disposable step overlay, skipping `reauth_required` and credit- or reset-guarded seats unless `allow_credits` is true. On a brief burst `429`, it retries once; on 100% exhaustion, it reports the cooldown before rotating. Telemetry records `{ phase, step, started_at, ended_at, duration_ms, tokens }`.
+
+For example: a Codex step gets a single `429` burst error, retries once on the same seat, and succeeds; if all Cloud seats report 100% exhausted instead, it says no with `quota_exhausted`.
+
+It says no when:
+
+- every eligible Cloud seat is exhausted and rotation cannot grant a lease → `quota_exhausted`
+- the agent process runs past `timeout_ms` → `timeout`
+- the agent output exceeds `max_bytes` → `output_limit`

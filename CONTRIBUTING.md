@@ -4,15 +4,30 @@ Thank you for helping. Small changes are welcome: a typo fix, a clearer sentence
 
 Not sure where to start? Ask on [Discord](https://discord.gg/Yp4RTh8bG7) or open an [issue](https://github.com/promptdriven/pdd/issues).
 
-## Set up in 2 minutes
+## Prerequisites and setup
 
-You need **Node.js 22.16** or newer and Git. The only runtime dependency is `@promptdriven/runtime-client`.
+PDD is a 10-crate Rust workspace (`crates/pdd-*`) paired with a thin Node.js npm launcher (`bin/`), the Client JIT and runtime runner host (`runtime-jit/`), and two bundled skills (`skills/pdd/` and `skills/autopilot/`).
+
+You need:
+
+- **Rust** pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`1.100.0`, with `clippy` and `rustfmt`)
+- **Node.js >= 22.16.0** (for `@promptdriven/runtime-client`, `runtime-jit/`, and tooling tests)
+- **Git**
+
+Clone, install JS dependencies, and build the Rust CLI:
 
 ```sh
 git clone --depth 1 https://github.com/promptdriven/pdd.git
 cd pdd
 npm ci --ignore-scripts
-node bin/pdd.mjs --help
+cargo build --locked -p pdd-cli
+./target/debug/pdd --help
+```
+
+To invoke the npm launcher against your locally built binary:
+
+```sh
+PDD_NATIVE_BIN="$PWD/target/debug/pdd" node bin/pdd.mjs --help
 ```
 
 *Need full Git history? Run `git fetch --unshallow`.*
@@ -20,29 +35,34 @@ node bin/pdd.mjs --help
 ## Make a change
 
 1. **Create a topic branch** off `main`.
-2. **Change the prompt first.** Check ownership with `pdd owner <path>`. Update the prompt before changing code. Before writing or editing a prompt or Story, read the full [Prompting guide](skills/pdd/references/prompting.md) (and [Story guide](skills/pdd/references/stories.md) for Stories). Do not create a second set of prompt rules.
-3. **Change non-product files directly.** Docs, tests, and config have no owning prompt.
-4. **Add a test** when behavior changes. Take expected values from the prompt and Story — never copy what the code prints.
-5. **Run the checks.**
+2. **Change the prompt first.** Check ownership with `pdd owner <path>`. Update the owning `.prompt.md` before changing product code. Before writing or editing a prompt or Story, read the full [Prompting guide](skills/pdd/references/prompting.md) (and [Story guide](skills/pdd/references/stories.md) for Stories). Do not create a second set of prompt rules.
+3. **Refresh prompt cards.** Whenever you change a prompt's `Inputs, outputs & dependencies` table, run `./target/debug/pdd draw` and verify with `./target/debug/pdd draw --check`.
+4. **Change non-product files directly.** Docs, tests, CI workflows, and lockfiles have no owning prompt.
+5. **Add a test** when behavior changes. Take expected values from the prompt and Story — never copy what the code prints. Use Rust tests for CLI behavior and Node tests for launcher and tooling behavior.
+6. **Run the checks.**
 
 ## Run tests and checks
 
-Run one focused test file:
+Run one focused Rust test target:
 
 ```sh
 cargo test --locked -p pdd-cli --test cli_dispatch
 ```
 
-Run the full suite, architecture check, and CLI docs check:
+Run the full workspace test suite, Node tooling tests, formatting, clippy, prompt checks, and docs check:
 
 ```sh
+cargo test --locked --workspace
+npm run test:tooling
 npm test
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test -p pdd-cli --test docs
+cargo test --locked -p pdd-cli --test docs
+./target/debug/pdd draw --check
+./target/debug/pdd lint
 ```
 
-`npm test` is 100% offline — it needs no account, no live service, and no AI calls.
+`npm test` runs `cargo test --locked --workspace && npm run test:tooling`. It is 100% offline — it needs no account, no live service, and no AI calls.
 
 ## Open a pull request
 
@@ -50,16 +70,16 @@ Open your PR against `main` and include:
 
 - Why you made the change and which behavior changes.
 - Exact test commands you ran and their real results.
-- Anything not proved yet.
+- Anything not proved yet (`Not proved:`).
 - `Closes #N` for each issue the PR finishes (use `Refs #N` if more work remains).
 
-Keep changes small, and keep prompts, tests, and code in the same PR. Never commit credentials, private logs, or reports. A merge requires review and a green `npm test`.
+Keep changes small, and keep prompts, `.prompt.svg` cards, tests, and code in the same PR. Never commit credentials, private logs, or reports. A merge requires review and a green `npm test`.
 
 ## Changing docs
 
-- Docs describe `pdd` as it works today — history and change notes go in GitHub release notes (`cargo test -p pdd-cli --test docs` enforces this).
-- Command tables in `docs/cli.md` are generated. After editing `crates/pdd-cli/src/catalog/routes.rs`, run `PDD_WRITE_CLI_DOCS=1 cargo test -p pdd-cli --test docs`.
-- When adding a new page under `docs/`, also add it to `docs/index.md` and to `"files"` in `package.json`.
+- Docs describe `pdd` as it works today — history and change notes go in GitHub release notes (`cargo test --locked -p pdd-cli --test docs` enforces this).
+- Command tables in `docs/cli.md` are generated from `crates/pdd-cli/src/catalog/routes.rs`. After editing the catalog, run `PDD_WRITE_CLI_DOCS=1 cargo test --locked -p pdd-cli --test docs`.
+- When adding or removing a page under `docs/`, update `docs/index.md` and `"files"` in `package.json`.
 
 ## License
 
@@ -74,23 +94,23 @@ Show what changed after feedback, including any unresolved point. A proposed con
 
 Prepare a PR with the reason for the change, the behavior affected, actual test commands/results, and remaining limits. Publish or merge only through the authorized repository workflow. Review and a green public full suite are required before publication of public source. Keep operational reports, private logs, and credentials outside the tree.
 
-Explain the useful outcome in a Story and author expected cases from that contract rather than copying the implementation's answer. Choose a [workflow or recipe](docs/workflows.md) when helpful.
+Explain the useful outcome in a Story and author expected cases from that contract rather than copying the implementation's answer. Choose a [workflow](docs/workflows.md) when helpful.
 
 </details>
 
 <details>
 <summary><b>Package checks</b></summary>
 
-Keep skill files concise and run `npm run test:tooling` to verify the skill structure and frontmatter. The test suite is the authoritative source for current skill structure and packaging rules.
+Keep skill files concise and run `npm run test:tooling` to verify skill structure, frontmatter, and embedded bundles in `crates/pdd-setup/src/skills/bundled.rs`. The test suite is the authoritative source for current skill structure and packaging rules.
 
-Documentation and packaging changes must preserve a complete skill bundle so canonical guides, skill entrypoints, references, recipes, and example links resolve from a clean extracted package. To inspect a package without installing globally:
+Documentation and packaging changes must preserve a complete skill bundle so canonical guides, skill entrypoints, references, and example links resolve from a clean extracted package. To inspect a package without installing globally:
 
 ```sh
 mkdir -p /tmp/pdd-pack-check
 npm pack --ignore-scripts --pack-destination /tmp/pdd-pack-check
 ```
 
-Use a fresh temporary directory if that destination already contains prior artifacts. Extract the returned archive into another clean directory, run its local CLI, and inspect its files. Do not publish to npm or change a global `pdd` to test packaging.
+Use a fresh temporary directory if that destination already contains prior artifacts. Extract the returned archive into another clean directory, inspect its files, and test the launcher against your built binary with `PDD_NATIVE_BIN`. Do not publish to npm or change a global `pdd` to test packaging.
 
 </details>
 
@@ -102,19 +122,12 @@ Keep the package self-contained, with no hosted services, private dependencies, 
 </details>
 
 <details>
-<summary><b>Test homes</b></summary>
+<summary><b>Tooling test isolation</b></summary>
 
-Tests that use default home paths load `test/helpers/test-home.mjs` before production modules, either in the entrypoint or through a shared fixture. It gives each test process a private temporary HOME and clears inherited state and agent config directory overrides. Explicit fixture homes still select their own default state paths. It also clears inherited `PDD_SUITE_QUEUE`, `PDD_VM_SUITE_LOCK`, and `SUITE` before test code runs so tests can set their own fixture queue selectors. The assigned `PDD_CHECK_CPUS` hint stays available. Import the helper first when adding a test without a shared fixture. The owning process removes its temporary home on exit. OS account-home lookup requires an injected `userInfo` fake; an un-injected lookup fails the process with `PDD_TEST_ACCOUNT_HOME`, even if the caller catches the error.
+Node tooling tests in `test/*.test.mjs` isolate user state by importing `test/helpers/test-home.mjs` before modules under test. It allocates a temporary `HOME`, strips inherited state and agent config overrides, and blocks accidental OS account-home lookups (`PDD_TEST_ACCOUNT_HOME`) unless an injected fake is provided. Run a focused tooling test with:
 
-Run a focused file with `node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test test/<file>.test.mjs`.
-
-</details>
-
-<details>
-<summary><b>Subprocess tests with large output</b></summary>
-
-The offline native-launch and subprocess transport tests exercise responses larger than 64 KiB, including nonzero exits. Simulated child programs set `process.exitCode` and let buffered stdout/stderr drain before exit. The parent reads complete replies before parsing JSON; keep the full arguments, full-access flags, and exit-status assertions. These tests make no model calls.
+```sh
+node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test test/<file>.test.mjs
+```
 
 </details>
-
-For repository structural maintenance, see `docs/refactor-runbook.md` in the source repository.

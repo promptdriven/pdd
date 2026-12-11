@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-codex.prompt.md
+
 //! Read-only scan of the seats that live `pdd-codex`, `pdd-claude`, and `pdd-agy`
 //! sessions on this machine use now. It sits above `session` and `claude` so
 //! neither depends on the other through it.

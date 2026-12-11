@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/runtime-seam.prompt.md
+
 //! Thin Prompt Runtime delegation bridge to managed `@promptdriven/runtime-client`,
 //! plus the Client JIT bridge (`jit`) and local compiled code test runner (`compiled_test`).
 

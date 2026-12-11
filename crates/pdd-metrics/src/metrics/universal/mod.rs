@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/metrics-command.prompt.md
+
 //! Universal `pdd metrics` model, formatter, and command runner.
 //! Supports `--tz`, `--day-start`, `--days`, `--weeks`, `--by`, `--window`,
 //! `--since`, `--until`, `--repo`, `--scope`, `--details`, `--markdown`,

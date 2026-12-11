@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! PDD Cloud Accounts HTTP client, token/endpoint resolution, and machine identity.
 
 use super::classify::normalize_usage_percent_int;

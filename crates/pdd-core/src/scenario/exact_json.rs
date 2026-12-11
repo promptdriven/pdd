@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/scenario-compile.prompt.md
+
 //! Shared exact-JSON engine for scenario compilation (`pdd-core`) and compiled code tests (`pdd-runtime`).
 //!
 //! Provides:

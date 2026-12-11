@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/completion.prompt.md
+
 //! Shell tab-completion generator for bash and zsh.
 
 use crate::catalog::{public_command_routes, OperandType};

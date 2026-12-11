@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/scenario-compile.prompt.md
+
 use super::adapter::validate_adapter_binding_offline;
 use super::sql::validate_sql_binding_offline;
 use super::{

@@ -1,31 +1,95 @@
 # Compiled Story checks
 
-Own `src/compiled-test.mjs`. Export async `runCompiledTest({root, words, json, verbose, ports}, {stdout, stderr, spawn})`, async `executeCodeTestReport({root, words, implementationRoot, dry, ports}, {spawn})`, synchronous `codeTestReport({root, words, implementationRoot, dry, ports}, {spawn})`, `runCliStep`, and `writeLocalReport`. `root` is the invocation working directory, `words` selects Stories, `json` selects JSON output, `verbose` prints ungrouped step skip lines and full 40-char commit SHAs in text mode, and `ports` is `'sim'` (default) or `'real'` (opt-in real-port mode). `stdout` and `stderr` are writable streams; `spawn` is an injected synchronous process runner, defaulting to Node's `spawnSync`. Outside a Git repository, print `formatGitRequiredError('pdd test --target code')` and exit `2`. Exit code is `0` when every selected Story passes (even in a 0-commit repo, emitting a calm warning to `stderr` when `commit` is null in text mode), `5` when no selected Story could run on code (all steps `not run`), `1` for any failed check or partial not-run Story, and `2` when selection is empty or contains unknown or untested Stories. No AI or interpreter call is made.
+Runs Story and companion scenario JSON cases locally against declared CLI, HTTP, and MCP code targets with zero AI or Prompt Interpreter calls.
 
-## Domain decisions
+Developers need fast offline proof that real compiled code satisfies the same Story cases that passed in Prompt Space. Marking unrunnable steps honestly as `not run` keeps skipped assertions from masquerading as passes.
 
-- **Authored companion scenarios.** Validate the [Story coverage contract](story-lint.prompt.md#scenario-coverage) through shared local preflight. Use the selected suite's coverage for a Story-wide code test and the declared scope for a single explicit companion. Grade every authored step check and retain the existing sibling handling for unscoped selections.
+**In short**
+- Starts when a person runs `pdd test --target code`, or when parity and blind-build runners ask for local code results.
+- Limits: zero AI calls, zero Prompt Interpreter calls, never follows symlinks outside the repository, and defaults to `--ports sim`.
+- When it fails: exits `1` on failed checks or partial `not run` Stories, `2` outside Git or on bad selections, and `5` when zero selected Stories could run on code.
 
-- **Discovery and preflight admission.** Discover scenarios using the project workspace and Git-visible source rules. Batch local preflight admission into one `preflight({ root, found, selected, allowMissingInterfaces: true })` pass covering selected scenarios (and same-Story siblings needed for targeted slice reconciliation) and memoize per-candidate sibling criterion checks by scenario path so multi-scenario Stories scale linearly (`O(K)`) rather than quadratically (`O(K^2)`). Apply ordinary local preflight admission to each scenario, including Story identity, partial scenarios, prompt status and prose hash, schema validity, actual criterion texts and coverage, and input schemas; a malformed, incomplete, stale, or inaccessible scenario is `not run`. Reconcile sibling scenario criterion coverage via [Test ergonomics](test-ergonomics.prompt.md) `classifyTargetedScenarioCriteria` when targeting split scenarios. Admit missing interfaces for plain-Markdown prompts (`allowMissingInterfaces: true`). Native-only interfaces stay `not run` with their declared reason. Resolve path selections from `root` before applying selection at the Git root; directory selections include untested Stories beneath that directory once as `not run`; explicitly named untested Stories exit `2`. Never follow source or output symlinks outside the workspace.
-- **Unified language-agnostic bindings (`cli`, `http`, `mcp`, `door`).** Resolve bindings via [Code target binding resolver](code-binding.prompt.md): root `pdd.json` `code.targets` (canonical), `code.entries` (alias), `code.commands` (CLI shorthand alias for plain-Markdown prompts), and embedded `entry.implementation` (preserving embedded interface authority over `code.commands` and rejecting kind mismatches against `cli` convention interfaces). All commands execute with `shell: false`. Recognized `kind: "door"` bindings report honest `not run` (`Door target execution requires a scenario kernel door runtime.`) until a door kernel runtime is attached.
-- **Transports and step execution.** Execute `cli`, `http` (managed server with `{port}` / `PORT` + `ready` probe and guaranteed shutdown in `finally`, or pre-running `url`), and `mcp` (stdio JSON-RPC 2.0 `initialize` + `tools/call`) via [Language-agnostic code transports](code-transports.prompt.md). Resolve nested `$step_result` references in `step.input` from prior completed non-error step results within the same scenario. Manage `http` and `mcp` server sessions once per `(binding, cwd)` per scenario and always close them in `finally`.
-- **Check grading and exact `BigInt`.** Grade all 16 official check operators (`equals`, `not_equals`, `one_of`, `all_in`, `contains`, `not_contains`, `equals_ignore_case`, `exists`, `count`, `at_least`, `at_most`, `lt`, `lte`, `gt`, `gte`, `integer_relation`), `json_path`, and `ref_target`/`ref_path` via [Local code check evaluator](code-checks.prompt.md) with exact `BigInt` preservation and real measured `actual` values. For plain-Markdown steps without an explicit `http` or `mcp` binding, validate CLI input shape and CLI result pointers (`/stdout`, `/stderr`, `/exit_code`, or `""`) before reporting a missing `pdd.json` command. `expected_error` steps remain `not run` on `cli` targets and are graded against structured `error` responses on `http` and `mcp` targets. HTML DOM checks and unknown operators stay fail-closed `not run`.
-- **Port modes (`--ports sim` vs `--ports real`).** Effective port mode is CLI `ports` if given, else `binding.ports`, else `'sim'`.
-  - In `sim` mode (default), fail-closed honestly (`not run`) on non-empty or malformed `initial_world`, `simulation`, `simulation_overrides`, declared interface `resources`/`calls`, or `world`/`calls` checks.
-  - In `real` mode (`--ports real`, opt-in), allow `cli`, `http`, and `mcp` targets to execute directly against real databases or services and grade `result`, `error`, and `input` checks normally, while reporting every `world` or `calls` check as honest `status: "not run"` with an explicit reason when no world snapshot bridge or calls observer is present (never faking a pass). A step with any failed check is `failed`; otherwise a step with any `not run` check is `not run` (retaining its full `checks` list so passed and `not run` checks are both visible); otherwise `passed`.
-- **Report format and persistence.** The JSON report and `.pdd/code-test/latest.json` have `target: "code"`, `commit` (full 40-char SHA or `null`), `dirty`, `ai_calls: 0`, optional `ports` (`"real"` when real-port mode is active), and `stories` in selection order. Each Story has `story`, `status` (`passed`, `failed`, or `not run`), and `steps`. Each step has `step_id`, `scenario` (omitted for untested Stories), `status`, optional `reason`, and optional `checks`. Serialize with `stringifyScenarioJson` to preserve exact `BigInt` values. In plain-text output, display a 7-char commit ref (`commit.slice(0, 7)` or `no commits`; full 40-char SHA with `verbose`), group repeated identical step skip reasons per Story unless `verbose` is `true`, and print a 1-line hint (`Hint: --target code is for stateless CLI prompts; use pdd prove or pdd test for UI/stateful Stories.`) whenever any step was skipped as `not run`. Guard `.pdd`, `.pdd/.gitignore`, `.pdd/code-test`, and `.pdd/code-test/latest.json` against symlinks and seed `.pdd/.gitignore` with `*\n` when absent.
+![Inputs, outputs and dependencies of cli/compiled-test](compiled-test.prompt.svg)
 
-## Reuse by target-both and blind-build
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-- `executeCodeTestReport({root, words, implementationRoot, dry, ports}, {spawn})` (async) returns `{exit, report, runs, error, root, groups, found, selected}` in memory without printing or writing `.pdd/code-test/latest.json`, preserving exact `BigInt` values in `report`. `runs` lists runnable `cli` and `http` steps as `{story, scenario, step_id, entry_path, operation, kind, binding, words, input, input_schema}`.
-- `codeTestReport({root, words, implementationRoot, dry, ports}, {spawn})` remains synchronous for dry selection and CLI-only callers, returning the same result shape.
-- `runCliStep` is re-exported from [Language-agnostic code transports](code-transports.prompt.md). `writeLocalReport(root, parts, text, stderr)` checks symlinks and writes `.pdd/PARTS...`.
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `execute_code_test_report` | `{ root: text, words: text[], implementation_root?, dry: bool, ports: "sim" \| "real" }` | `{ exit: int, report, runs, error? }` | `git_required`, `selection_error` | `story-lint.validate_story_coverage`, `scenario-compile.compileScenario`, `test-ergonomics.classifyTargetedScenarioCriteria`, `code-binding.resolve_code_binding`, `code-checks.evaluate_code_check`, `code-transports.run_cli_step`, `code-transports.create_http_session`, `code-transports.create_mcp_session` |
+| `run_compiled_test` | `{ root: text, words: text[], json: bool, verbose: bool, ports: "sim" \| "real" }` | `{ exit_code: int }` | `git_required`, `selection_error` | `execute_code_test_report`, `fs.write` |
+
+## External ports
+
+- `fs.write`
+- `git.root`
 
 ## Dependencies
 
-- [Runtime seam](runtime-seam.prompt.md#public-contract) supplies Story selection, source boundaries, scenario shape, entry parsing, schema checks, exact integer JSON parsing/serialization, and workspace access rules.
-- [Short scenario compiler](scenario-compile.prompt.md) compiles Short JSON and omitted-`criteria` scenarios to `program-scenario.v1`.
-- [Test ergonomics](test-ergonomics.prompt.md) supplies `classifyTargetedScenarioCriteria`.
-- [Code target binding resolver](code-binding.prompt.md) resolves unified `pdd.json` and interface bindings.
-- [Local code check evaluator](code-checks.prompt.md) grades checks and resolves `$step_result` references.
-- [Language-agnostic code transports](code-transports.prompt.md) executes `cli`, `http`, and `mcp` steps.
+- [Story structural lint](story-lint.prompt.md)
+- [Short scenario compiler](scenario-compile.prompt.md)
+- [Test ergonomics decision core](test-ergonomics.prompt.md)
+- [Code target binding resolver](code-binding.prompt.md)
+- [Local code check evaluator](code-checks.prompt.md)
+- [Language-agnostic code transports](code-transports.prompt.md)
+- [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
+- [RuntimeBinding](../../contracts/cli.md#runtimebinding)
+
+</details>
+
+## One local code test from start to end
+
+Dev runs `pdd test --target code place-order` in his Git repository. The runner batches preflight checks across the selected scenario, compiles Short JSON, and resolves the HTTP code binding for the local Go server. It starts one loopback server for the scenario, passes step 1's created `order_id` into step 2 through `$step_result`, and grades every check with exact integer precision. After closing the server, it saves `.pdd/code-test/latest.json`, prints the passing summary, and exits `0`.
+
+## Selection, port modes, and exit codes
+
+All runs require a Git repository and never follow symlinks outside the repository root. **Every step that cannot honestly execute against code is marked `not run`, never silently counted as a pass.**
+
+The exit code follows the first matching outcome from top to bottom:
+
+| # | Outcome | Exit code |
+|---|---|---|
+| 1 | Outside a Git repository, or explicit selection is empty, unknown, or untested | `2` |
+| 2 | Zero selected Stories could execute on code | `5` |
+| 3 | Any check fails, or a Story has partial `not run` steps | `1` |
+| 4 | Every selected Story passes (even on a 0-commit repo, noting null commit on `stderr`) | `0` |
+
+Port mode controls which scenarios can run locally:
+
+- Default `sim` mode marks steps with non-empty `initial_world`, `simulation`, `simulation_overrides`, declared external calls, or `world`/`calls` checks honestly as `not run`.
+- Opt-in `real` mode runs `cli`, `http`, and `mcp` steps against real external services, grading `result`, `error`, and `input` checks normally while marking unbridged `world` or `calls` checks honestly as `not run` (retaining both passed and `not run` rows).
+
+For example: Maya runs `pdd test --target code` in default `sim` mode on a Story whose only scenario simulates an external payment port. Zero Stories execute on code, so every step is marked `not run` and the command exits `5`.
+
+## Running and saving reports
+
+### `execute_code_test_report`
+
+Runs selected scenarios in memory and returns `{ exit, report, runs, error? }` without printing or writing files, so `target-both` and `blind-build` can compare exact-integer results. **Preflight runs in one batched pass across selected scenarios, and every HTTP or MCP server started for a scenario is always closed when that scenario finishes.**
+
+- Compiles Short JSON through `compileScenario`, checks Story coverage through `validate_story_coverage`, and reconciles targeted single-scenario slices through `classifyTargetedScenarioCriteria`. `kind: native-only` targets and malformed or stale scenarios stay honestly `not run`.
+- Resolves `cli`, `http`, `mcp`, and `door` bindings through `resolve_code_binding` (`shell: false`). A `door` binding stays honestly `not run` until a door kernel runtime is attached.
+- Resolves nested `$step_result` references from earlier passing steps and reuses one HTTP or MCP session per `(binding, cwd)` inside each scenario.
+- Populates `runs` with every runnable `cli` and `http` step.
+
+It says no when:
+
+- `root` is not inside a Git repository → `git_required` (exit `2` with an actionable hint)
+- an explicit selection matches no known or tested Story → `selection_error` (exit `2`)
+
+For example: `place-order` has 3 HTTP steps sharing the same server binding. Step 2 reads `$step_result` from step 1 on the same running server, and the server shuts down cleanly after step 3.
+
+### `run_compiled_test`
+
+Calls `execute_code_test_report`, saves `.pdd/code-test/latest.json`, prints either plain text or JSON, and returns `{ exit_code }`. **Saved reports preserve exact arbitrary-precision integers, refuse symlinks, and make zero AI or Prompt Interpreter calls.**
+
+Before writing `.pdd/code-test/latest.json`, it ensures `.pdd/.gitignore` contains `*\n` and verifies that neither `.pdd` nor the report path is a symlink. The saved JSON includes `target: "code"`, `commit`, `dirty`, `ai_calls: 0`, optional `ports`, and `stories`. Text output groups identical step skip reasons together unless `verbose` is `true`.
+
+It says no when:
+
+- `root` is outside Git → `git_required`
+- an explicit selection is empty, unknown, or untested → `selection_error`
+
+For example: 4 steps in a Story are skipped for the same reason (`initial_world` set in `sim` mode). With `verbose: false`, text output collapses them into one grouped skip note; with `verbose: true`, each step prints on its own line.

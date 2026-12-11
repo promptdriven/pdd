@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/public-boundary.prompt.md
+
 //! Public CLI command catalog, help text, retired command guidance, and help renderer.
 
 mod help_data;

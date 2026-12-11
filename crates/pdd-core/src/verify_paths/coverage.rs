@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prove.prompt.md
+
 //! Shared test-command coverage analyzer for `verify.checks[]` / `verify.paths[]`.
 //!
 //! Used by `pdd-prove` so a `when` glob match on a no-op

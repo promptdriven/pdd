@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Claude gateway settings overlay, local cleanup, step environment, and active overlay
 //! cleanup registry matching `src/accounts/claude-config.mjs`.
 

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/github-calls.prompt.md
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;

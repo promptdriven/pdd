@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prove.prompt.md
+
 use crate::markdown::{clean, csv, parse_section_table_rows, SHARED_SURFACE_COLS};
 use crate::ownership::is_test_owned_path;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};

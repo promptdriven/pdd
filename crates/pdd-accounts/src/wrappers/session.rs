@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-codex.prompt.md
+
 //! Shared runtime-session engine for `pdd-codex` and `pdd-claude`:
 //! ancestor-safe private dirs, unified leading arg parsing, PID sweeping,
 //! guarded lease heartbeat thread, signal-forwarding inherited process spawning,

@@ -1,36 +1,84 @@
 # Story structural lint
 
-Own `src/story-lint.mjs`. Run deterministic structural checks on authored Story files offline using the single shared criteria parser (`extractStoryCriteria` from `src/shared/story-criteria.mjs`, shared with `src/scenario-compile.mjs`) so `pdd lint` and `pdd test` never disagree. Semantic review for role specificity, vague criteria, criterion count, length, or leaked implementation details belongs in AI lint (`pdd lint --ai`), never offline prose regexes. Never call GitHub, Herdr, the PDD interpreter or a model, and never write a file.
+Checks Story Markdown files offline for valid path scope and acceptance criteria, and verifies that companion scenario files cover every numbered Story criterion.
 
-## Scope
+If a Story has no acceptance criteria or if companion scenarios skip a criterion, tests can turn green without checking what the person asked for. Running these structural checks offline catches gaps right away while leaving subjective prose review to `pdd lint --ai`.
 
-`isLintableStoryPath(path)` returns `true` when `path` is a canonical repository-relative `.md` path (at most 1,000 characters, `/` separators, no empty, `.`, `..`, `.git` or control-character segments) inside a `user_stories` or `pdd/stories` folder at any depth, except `PLAN.md` and `README.md` (any letter case).
+**In short**
+- Starts when offline `pdd lint` or `pdd test --target code` checks Story files and their paired scenarios.
+- Limits: Story paths at most `1000` characters, finding `excerpt` capped at `140` characters, zero I/O, and zero AI calls.
+- When it says no: paired Stories with zero criteria fail with `story-missing-criteria`, bad scopes say no with `invalid-criteria-scope`, and missing Story coverage fails with `unchecked-criteria`.
 
-## Problems
+![Inputs, outputs and dependencies of cli/story-lint](story-lint.prompt.svg)
 
-When `criteriaHygiene` is enabled (`true` by default in `lintStory`), strip Markdown fenced code blocks and HTML comments (preserving line numbers) and extract criteria via `extractStoryCriteria` from `src/shared/story-criteria.mjs` (accepting `##`/`###` acceptance headings with optional trailing `:`, numbered lists, or bulleted lists under an acceptance heading).
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-When zero criteria are extracted:
-1. If `hasPairedScenario` is `true` (default when omitted in direct `lintStory()` calls for backwards compatibility; passed explicitly by `lintRepoProject` based on whether any scenario JSON targets the Story): emit `story-missing-criteria` (`severity: 'error'`).
-2. If `hasPairedScenario` is `false` (no scenario JSON targets the Story, such as `user_stories/NOTES.md` or an early draft Story): emit `story-no-criteria` (`severity: 'warn'`), so non-scenario Story notes never hard-fail offline lint.
+## Interface
 
-Report at the acceptance heading line when present, otherwise the first non-empty line (or line 1). Each problem is `{path, line, code, severity, message, fix, excerpt}`, where `excerpt` is the trimmed offending line cut to at most 140 characters.
-
-## Public contract
-
-- `isLintableStoryPath(path)`: return `true` when `path` is a lintable Story path as above.
-- `lintStory(text, {path = 'user_stories/story.md', criteriaHygiene = true, hasPairedScenario = true} = {})`: pure. Return `{ok, path, problems}`, with `ok` equal to `!problems.some(p => p.severity === 'error')` when `hasPairedScenario` is `false`, or `problems.length === 0` when `hasPairedScenario` is `true` (keeping `ok: problems.length === 0` for direct `lintStory` calls with default `hasPairedScenario: true`).
-- `lintStories(entries = [], {criteriaHygiene = false, hasPairedScenario = true} = {})`: pure. Accept `{path, text, hasPairedScenario?}` rows, skip rows where `!isLintableStoryPath(path)`, lint the rest with `{path: entry.path, criteriaHygiene, hasPairedScenario: entry.hasPairedScenario ?? hasPairedScenario}` in order, and return `{ok, problems}`.
-- `formatStoryLint(result)`: pure. Return `''` when `!result` or `result.ok` or `!result.problems?.length`. Otherwise return plain text starting with `Story quality check failed:`, listing each `  PATH:LINE [CODE] MESSAGE` and `    > EXCERPT`, and ending with one rewrite instruction.
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `is_lintable_story_path` | `{ path: text }` | `{ lintable: bool }` | — | — |
+| `lint_story` | `{ text: text, path?, criteria_hygiene: bool, has_paired_scenario: bool }` | `{ ok: bool, path: text, problems: LintFinding[] }` | — | `scenario-compile.extractStoryCriteria` |
+| `validate_story_coverage` | `{ story_path: text, criteria, scenarios }` | `{ ok: bool, uncovered: text[], problems: LintFinding[] }` | `unchecked-criteria`, `invalid-criteria-scope` | `scenario-compile.compileScenario` |
 
 ## Dependencies
 
-- [Short scenario compiler](scenario-compile.prompt.md): shared `src/shared/story-criteria.mjs` (`extractStoryCriteria`, `normalizeLineEndings`).
+- [Short scenario compiler](scenario-compile.prompt.md)
+- [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
+- [LintFinding](../../contracts/lint-and-prove.md#lintfinding)
 
-## Scenario coverage
+</details>
 
-- Local preflight binds scenario criterion IDs to the numbered criteria of the named Story using the resolved criterion texts. Coverage combines the same Story criteria across files even when local IDs differ.
-- A present `criteria_scope` is a nonempty array of nonblank strings. Positional strings follow the scenario compiler's binding rules. Refuse duplicates after binding, IDs that do not name a resolved Story criterion, and any scoped ID without an exact step check in that file. Additional exact checks can contribute coverage.
-- A present `check_exemptions` is an array of objects with a unique `criterion_id` naming a resolved Story criterion and a nonblank string `reason`. A valid exemption accounts for that criterion in Story coverage. Every file still needs an exact step check, and a scoped ID always needs its own exact check.
-- Only scenarios that pass local preflight contribute coverage. For a Story-wide check, report `unchecked-criteria` with the Story path and each uncovered numbered criterion. For an explicitly selected authored companion, validate the selected file's declarations and checks locally.
-- [Story guide](../../skills/pdd/references/stories.md): authoring rules.
+## One Story lint from start to finish
+
+Kai splits `user_stories/ledger.md` (with `2` numbered acceptance criteria) across two companion scenarios: `tests/ledger.a.json` checks criterion `1` and `tests/ledger.b.json` checks criterion `2`. Offline lint confirms `user_stories/ledger.md` is a lintable Story path, parses both criteria cleanly using the shared criteria parser, and merges coverage across the two companion scenarios by criterion text. Every criterion is covered by an exact step check, so both `lint_story` and `validate_story_coverage` return `ok: true` with zero problems. **All checks stay pure and offline with zero disk, GitHub, Prompt Interpreter, or AI calls.**
+
+## Checking which files count as Stories
+
+### `is_lintable_story_path`
+
+Decides whether a path is a lintable Story file and returns `{ lintable }`.
+
+**Only canonical repo-relative `.md` files inside `user_stories/` or `pdd/stories/` (excluding `PLAN.md` and `README.md`) are linted as Stories.**
+
+A lintable path must be at most `1000` characters long, use `/` separators, and have no empty, `.`, `..`, `.git`, or control-character segments. Exclusions for `PLAN.md` and `README.md` are case-insensitive.
+
+For example: `user_stories/checkout/refunds.md` returns `lintable: true`, while `user_stories/README.md`, `docs/notes.md`, and `../user_stories/a.md` return `lintable: false`.
+
+## Structural checks on one Story
+
+### `lint_story`
+
+Validates one Story's structure offline and returns `{ ok, path, problems }` using [LintFinding](../../contracts/lint-and-prove.md#lintfinding) entries.
+
+**Missing criteria break offline lint only when a scenario targets the Story; early drafts without a scenario get a non-blocking warning.**
+
+The linter strips Markdown code fences and HTML comments while preserving original line numbers, then reads criteria via `extractStoryCriteria`. When zero criteria exist:
+
+- `has_paired_scenario` is `true` → emits `story-missing-criteria` with severity `error` (`ok: false`).
+- `has_paired_scenario` is `false` → emits `story-no-criteria` with severity `warn` (`ok: true`) so planning notes and drafts never break lint.
+
+The finding points to the acceptance heading line when present, or the first non-empty line otherwise, capping `excerpt` at `140` characters. Subjective review (vagueness, scope, or implementation leaks) belongs in `pdd lint --ai`, not offline regex checks.
+
+For example: `user_stories/draft.md` with no acceptance heading and `has_paired_scenario: false` emits one `story-no-criteria` warning and keeps `ok: true`, while setting `has_paired_scenario: true` turns it into a `story-missing-criteria` error with `ok: false`.
+
+## Checking companion scenario coverage
+
+### `validate_story_coverage`
+
+Compiles each companion scenario for a Story and verifies that all numbered Story acceptance criteria are checked across the suite, returning `{ ok, uncovered, problems }`.
+
+**Companion scenarios merge their coverage by resolved criterion text even when two files use different local criterion IDs, and only scenarios that pass local compilation contribute coverage.**
+
+The validator checks per-file `criteria_scope` and `check_exemptions` rules:
+
+- `criteria_scope`, when declared, must be a non-empty array with no duplicate IDs after binding, no unknown IDs, and an exact step check in that file for every scoped ID.
+- `check_exemptions`, when declared, must hold unique `criterion_id` values with a non-blank `reason`; every scenario still requires at least one exact step check, and any ID listed in `criteria_scope` always requires an exact step check.
+
+It says no when:
+
+- `criteria_scope` is empty, duplicates a bound ID, names an unknown ID, or omits an exact step check for a scoped ID → `invalid-criteria-scope`
+- one or more numbered Story criteria remain uncovered across all valid companion scenarios → `unchecked-criteria` (listing the uncovered criteria in `uncovered`)
+
+For example: `user_stories/ledger.md` has criteria `1` and `2`, `tests/ledger.a.json` scopes `["1"]` and checks `1`, and `tests/ledger.b.json` fails local compilation. Because failed scenarios cannot contribute coverage, criterion `2` stays uncovered and `validate_story_coverage` reports `unchecked-criteria` with `uncovered: ["2"]`.

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/interpreter-version.prompt.md
+
 //! Dispatch handlers for setup, init, doctor, update, version, contracts,
 //! issue graph, jobs, and stdio MCP.
 

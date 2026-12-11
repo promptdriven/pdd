@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/scenario-compile.prompt.md
+
 use super::{
     is_valid_rfc6901_pointer, ADAPTER_FIELDS, BLOB_FIELDS, SQL_RESULT_MODES, STATE_FIELDS,
     UNUSED_PORT_POINTERS,

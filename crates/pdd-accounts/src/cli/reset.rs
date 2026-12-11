@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
 //! Safe `pdd accounts reset` implementation matching `src/accounts/cli-dispatch.mjs` (#3791 / #3784).
 
 use super::format::format_account_quota_summary;

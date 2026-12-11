@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-cli.prompt.md
+
 //! Top-level CLI dispatcher wiring argument parsing, direct-target resolution,
 //! PATH diagnostics, all subcommands across M1–M6, and post-command skill sync / release notice.
 

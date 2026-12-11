@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
 //! Interactive provider login, temp private dir management, local lease materialization,
 //! upload conflict/retry resolution, and single/loop enrollment orchestration
 //! matching `src/accounts/enroll-{login,upload,iteration}.mjs`.

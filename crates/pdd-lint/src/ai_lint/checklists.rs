@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/ai-lint.prompt.md
+
 use crate::rules::scope::{is_contract_doc_path, is_custom_rule_test_file};
 use crate::story::is_lintable_story_path;
 use pdd_core::graph::product::ArchBoundary;

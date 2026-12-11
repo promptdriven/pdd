@@ -1,33 +1,75 @@
 # PDD npm launcher
 
-Own `bin/launcher.mjs` and the four npm executables `bin/pdd.mjs`, `bin/pdd-codex.mjs`, `bin/pdd-claude.mjs` and `bin/pdd-agy.mjs`. Keep the bin names. The npm package runs only the native Rust program. It has no JavaScript CLI and no fallback to one.
+Finds the platform-native Rust binary for `pdd`, `pdd-codex`, `pdd-claude`, or `pdd-agy` from environment overrides or optional npm platform packages and runs it with clean launcher metadata and signal forwarding.
 
-## Find the native program
+Silently falling back to a stale script, leaking parent launcher variables, or delivering Ctrl+C twice breaks interactive sessions and hides broken installs. Native-only resolution with exact channel reinstall steps keeps every npm install honest and predictable.
 
-`findNative(command, { env, platform, arch, root })` returns `{ path }`, `{ missing: <package> }` or `{ unsupported: '<os>-<cpu>' }`. Check in this order:
+**In short**
+- Starts when a person invokes the npm-installed `pdd`, `pdd-codex`, `pdd-claude`, or `pdd-agy` executable.
+- Limits: prebuilt packages cover 5 targets (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`); only Node built-ins are used, with zero JavaScript CLI fallback.
+- When it fails: it writes a reinstall or build command to `stderr`, leaves `stdout` empty, and exits with `1` (or `128 + signal_number` if a signal ends the child).
 
-1. `PDD_NATIVE_BIN`, only for `pdd`.
-2. `PDD_NATIVE_BIN_DIR/<command>` (`.exe` on Windows).
-3. `@promptdriven/pdd-<os>-<cpu>/bin/<command>`, resolved from the package root the way Node resolves a dependency (nested, hoisted, pnpm and Volta layouts).
+![Inputs, outputs and dependencies of cli/bin-entry](bin-entry.prompt.svg)
 
-An explicit override is used as given, so a wrong value fails with its own path. The five prebuilt targets are `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64` and `win32-x64`. Overrides work on every platform, so a person on another platform can use a pdd they built with cargo.
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-## When there is no program
+## Interface
 
-Write a message to stderr, nothing to stdout, and exit 1.
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `findNative` | `{ command: text, env, platform, arch, root }` | `{ path?: text, missing?: text, unsupported?: text }` | — | `fs.stat` |
+| `launchNative` | [CliInvocation](../../contracts/cli.md#cliinvocation) | [CliOutput](../../contracts/cli.md#clioutput) | `missing_package`, `unsupported_platform`, `spawn_failed` | `process.spawn` |
 
-- Missing package: name the missing package, say that npm leaves it out when optional packages are skipped, and give one reinstall command for the install channel. Volta (package root under `tools/image/packages/`): `volta install @promptdriven/pdd@latest`. pnpm (`.pnpm` or `pnpm/global` in the root): `pnpm add -g @promptdriven/pdd@latest`. Otherwise: `npm install -g @promptdriven/pdd@latest --include=optional`.
-- Unsupported platform: name the platform and the prebuilt targets, and show how to build from source with `cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts` and use it through `PDD_NATIVE_BIN_DIR`.
-- The program fails to start: name the path and the error, and give the reinstall command.
+## External ports
 
-## Run it
-
-Spawn the program with the same arguments and inherited stdio. Pass the environment plus `PDD_LAUNCHER=npm-native`, `PDD_PACKAGE_ROOT` (the npm package root) and `PDD_NODE_EXEC_PATH` (the running Node). Always set them to this launcher's values, because values inherited from a parent pdd can name another install. `bin/pdd-agy.mjs`, and `bin/pdd.mjs` when the first argument is `agy`, also pass `PDD_AGY_LAUNCHER_PID` (this process id) so the agy session cleans up if the launcher dies. Other launches drop an inherited `PDD_AGY_LAUNCHER_PID`, so no child watches a parent's launcher.
-
-Forward `SIGTERM` to the child. Forward `SIGINT` only when stdin and stdout are not a terminal: on a terminal Ctrl+C already reaches the child, so the launcher ignores it and the child gets one `SIGINT`. Set `process.exitCode` to the child's exit code, or `128 + signal number` when a signal ended it.
-
-The launcher reads no `PDD_USE_JS`, `PDD_SHADOW_RUST` or `PDD_REQUIRE_RUST`, imports nothing from `src/`, and needs only Node built-ins that `engines.node` covers. It installs no skills: only `pdd setup` does that.
+- `fs.stat`
+- `process.spawn`
 
 ## Dependencies
 
-Read the entire [Prompting guide](../../skills/pdd/references/prompting.md) before authoring prompts or Stories. Follow [public alpha boundary](public-boundary.prompt.md) for scope and the shared local command contract.
+- [CliInvocation](../../contracts/cli.md#cliinvocation)
+- [CliOutput](../../contracts/cli.md#clioutput)
+- [InstallState](../../contracts/setup.md#installstate)
+
+</details>
+
+## One launch with Jordan
+
+Jordan installs `@promptdriven/pdd` globally on a macOS Apple Silicon laptop and runs `pdd status`. The launcher checks for overrides, finds none, and locates `@promptdriven/pdd-darwin-arm64/bin/pdd` inside the npm install tree. It overwrites `PDD_LAUNCHER=npm-native`, `PDD_PACKAGE_ROOT`, and `PDD_NODE_EXEC_PATH`, removes any inherited `PDD_AGY_LAUNCHER_PID`, and spawns the native binary with inherited stdio. When `pdd status` finishes, the launcher exits with `0` without touching skills or running any JavaScript CLI code.
+
+## Finding and running the native binary
+
+### `findNative`
+
+Resolves the native Rust binary path for one of the four executable names (`pdd`, `pdd-codex`, `pdd-claude`, `pdd-agy`), or reports a `missing` package or `unsupported` platform without spawning any subprocess.
+
+**Overrides always take precedence over optional platform packages so source-built Cargo binaries work on any platform.**
+
+Read these three locations from top to bottom:
+
+| # | Source | Rule |
+|---|---|---|
+| 1 | `PDD_NATIVE_BIN` | Applies only when `command` is `pdd`, and is returned verbatim so a broken override fails naming its own path |
+| 2 | `PDD_NATIVE_BIN_DIR/<command>` | Appends `.exe` on Windows; applies to all four commands |
+| 3 | `@promptdriven/pdd-<os>-<cpu>/bin/<command>` | Resolved from `root` across nested, hoisted, pnpm, and Volta layouts for `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, and `win32-x64` |
+
+The launcher uses only Node built-in modules covered by `engines.node`, never falls back to a JavaScript CLI, never reads legacy fallback flags, and never installs skills (only `pdd setup` installs skills).
+
+For example: `PDD_NATIVE_BIN` is set to `/tmp/custom-pdd` while Jordan runs `pdd-codex`; rule 1 applies only to `pdd`, so `findNative` skips `PDD_NATIVE_BIN` and checks `PDD_NATIVE_BIN_DIR` and the platform package instead.
+
+### `launchNative`
+
+Spawns the resolved native binary with inherited stdio, normalized launcher environment variables, and POSIX signal forwarding, returning the child's exit status.
+
+**Launcher metadata is always overwritten with this install's own values, and `PDD_AGY_LAUNCHER_PID` is set only for Antigravity launches.**
+
+Before spawning, the launcher always overwrites `PDD_LAUNCHER=npm-native`, `PDD_PACKAGE_ROOT`, and `PDD_NODE_EXEC_PATH` so inherited parent values cannot misidentify the active install. It sets `PDD_AGY_LAUNCHER_PID` exclusively for `pdd-agy` and `pdd agy ...`, and strips any inherited `PDD_AGY_LAUNCHER_PID` for all other launches. It forwards `SIGTERM` to the child, forwards `SIGINT` only when non-TTY so interactive Ctrl+C reaches the child once, and exits with the child's exit code or `128 + signal_number`.
+
+On any launcher failure, it writes clear remediation to `stderr`, leaves `stdout` empty, and exits `1`:
+
+- the platform optional package is missing → `missing_package` (names the missing package and shows the channel reinstall command: `volta install @promptdriven/pdd@latest`, `pnpm add -g @promptdriven/pdd@latest`, or `npm install -g @promptdriven/pdd@latest --include=optional`)
+- `<os>-<cpu>` is not one of the 5 prebuilt targets and no override is set → `unsupported_platform` (names `<os>-<cpu>`, lists the 5 prebuilt targets, and shows `cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts` with `PDD_NATIVE_BIN_DIR`)
+- spawning the resolved binary fails → `spawn_failed` (reports the path, error, and reinstall command)
+
+For example: Jordan runs `pdd` on `freebsd-x64` without `PDD_NATIVE_BIN_DIR`; `stdout` stays empty, `stderr` names `freebsd-x64` with the `cargo install` command, and the process exits `1`.

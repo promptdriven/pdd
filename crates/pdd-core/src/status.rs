@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/status.prompt.md
+
 use crate::discovery::discover_project;
 use crate::ownership::changed_map::{
     evaluate_changed_map, format_evaluated_changed_map_text, ChangedMapEvalRequest, DriftedItem,

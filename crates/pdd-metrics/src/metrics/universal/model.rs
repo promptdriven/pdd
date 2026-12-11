@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/metrics-model.prompt.md
+
 //! Pure multi-window metrics calculation, historical issue Pool, PR cohort,
 //! regression detection (git revert + investigate + reopened closing issue),
 //! and local ledger run outcomes (`pdd.metrics.v1`).

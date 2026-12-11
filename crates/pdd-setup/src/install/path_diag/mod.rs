@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/path-diagnostic.prompt.md
+
 mod discovery;
 mod python_meta;
 

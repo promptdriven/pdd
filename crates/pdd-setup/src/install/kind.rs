@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/install-kind.prompt.md
+
 use pdd_infra::fs_safe::{current_uid, read_json_object_quiet};
 use pdd_infra::subprocess::{is_executable_file, lookup_path_env};
 use regex::Regex;

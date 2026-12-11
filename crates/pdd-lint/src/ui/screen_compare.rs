@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/screen-compare.prompt.md
+
 //! Pure-Rust SVG reference validation, part/order comparison, look comparison,
 //! report formatting, and headless Chrome CDP `--remote-debugging-pipe` runner
 //! implementing the complete `0.1.54` Screen Door Readiness Protocol

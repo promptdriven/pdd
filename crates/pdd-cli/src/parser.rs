@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/argument-parser.prompt.md
+
 //! CLI argument parser matching `prompts/cli/argument-parser.prompt.md`.
 
 use crate::catalog::{

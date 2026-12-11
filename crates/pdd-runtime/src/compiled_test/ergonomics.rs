@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/test-ergonomics.prompt.md
+
 //! Scenario criteria classification and authored-suite preflight helpers for `--target code`.
 
 use pdd_core::discovery::preflight::{has_authored_coverage, PreflightCache, StoryCoverage};

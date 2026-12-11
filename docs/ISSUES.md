@@ -1,95 +1,98 @@
 # Report a problem with pdd
 
-Use this guide to report a problem with pdd itself: the `pdd` command, the PDD skills, the PDD interpreter (`pdd test`, remote `pdd lint`, direct `pdd <PROMPT.md|STORY|.>` runs and the Try tools in `pdd mcp`) or these docs. The guide is for people and for their coding agents. Most issues come from agents, so each step is an instruction that an agent can follow.
+Use this guide to report a problem with `pdd` itself: the Rust `pdd` CLI, `pdd draw`, `pdd lint`, `pdd prove`, the `/pdd` and `/autopilot` skills, `pdd install herdr`, `pdd metrics`, `pdd accounts`, the Prompt Interpreter (`pdd test`, `pdd run`, `pdd lint --remote`, and the Prompt Interpreter MCP tools in `pdd mcp`), or these docs. Most issues are filed by coding agents alongside their users, so each step is written as an instruction an agent can follow.
 
-For a bug in your own project, use the `pdd` skill (`/pdd` or `$pdd`). For access to the interpreter, see [Access](../README.md#access).
+For a bug in your own project, use `/pdd` (`$pdd` in Codex). For Prompt Interpreter access, see [Access](../README.md#access).
 
 **Agent:** do the steps in order. Get each fact from a command or from the person. Never invent a fact. When you do not know a fact, ask the person.
 
-## 1. Check the pdd version
+## 1. Check the pdd version and host health
 
 ```sh
 pdd --version
+pdd -VV
+pdd doctor
 ```
 
-| It prints | What to do |
+| `pdd --version` prints | What to do |
 |---|---|
-| `0.1.` and a number, for example `0.1.10` | Go to step 2. |
-| `pdd, version 0.0.` and a number, for example `pdd, version 0.0.310` | This is the Python pdd (0.0.x). It is retired. Do not file an issue. Tell the person to install pdd with the steps in [Install](../README.md#install). |
-| `command not found` | pdd is not installed. Tell the person to install pdd with the steps in [Install](../README.md#install). |
+| `0.2.` (or `0.1.`) and a number | Go to step 2. |
+| `pdd, version 0.0.` and a number | This is the retired Python `pdd` (0.0.x). Do not file an issue here. Install the current Rust `pdd` package from [Install](../README.md#install). |
+| `command not found` | `pdd` is not installed. Follow [Install](../README.md#install). |
 
-If the person installed pdd 0.1.10 or newer and `pdd --version` prints `pdd, version 0.0.` and a number, the Python pdd comes first on the PATH. See [USAGE §3](USAGE.md#3-if-you-have-the-old-python-pdd).
+If `pdd` is installed and `pdd --version` still prints `pdd, version 0.0.x`, the old Python binary comes first on your `PATH`. See [Two pdd commands on one machine](TROUBLESHOOTING.md#two-pdd-commands-on-one-machine) (also linked from [USAGE.md](USAGE.md#3-if-you-have-the-old-python-pdd)).
 
-If the version is older than the version in [Install](../README.md#install), update pdd first with the steps in Install. Then run the failing command again. Report the problem only if it stays.
+If your version is older than the latest release, run `pdd update` first and re-run the failing command. Report the problem only if it persists.
 
 ## 2. Look for the problem first
 
-1. Read the tables in [Troubleshooting](TROUBLESHOOTING.md), and the known limits in [USAGE §12](USAGE.md#12-known-limits) and [Prompting guide](../skills/pdd/references/prompting.md). If a table tells what to do, do it.
-2. Search the open issues with 2 or 3 words from the error message or the command:
+1. Check [Troubleshooting](TROUBLESHOOTING.md), [Known limits](USAGE.md#12-known-limits), and the [Prompting guide](../skills/pdd/references/prompting.md). If a fix is listed there, apply it first.
+2. Search open issues with 2 or 3 words from the error message or command:
 
    ```sh
    gh issue list -R promptdriven/pdd --state open --search "serve 404"
    ```
 
-3. If an open issue has the same problem, add a comment to it. Do not open a second issue. A comment is public too, so do steps 3, 4 and 7 for it: collect only the facts that the issue does not have, remove secrets and private data, and show the comment to the person. Post it only when the person says yes. Write the comment to a file outside the repo:
+3. If an open issue describes the same problem, add a comment instead of opening a duplicate. Follow steps 3, 4, and 7 for comments too (collect only missing facts, scrub secrets, and get the person's confirmation before posting):
 
    ```sh
    gh issue comment 123 -R promptdriven/pdd --body-file /tmp/pdd-comment.md
    ```
 
-4. If you are not sure that it is the same problem, open a new issue. Write "Maybe the same problem as #123" in the body.
+4. If unsure whether it is the same problem, open a new issue and write `"Maybe the same problem as #123"` in the body.
 
 ## 3. Collect the facts
 
 Run these commands:
 
 ```sh
-pdd --version
-node -v
-uname -sr    # the OS. On macOS, also run: sw_vers -productVersion
+pdd -VV
+pdd doctor
+node -v      # needed for npm launcher, hosted interpreter calls, and Client JIT (requires >= 22.16.0)
+uname -sr    # on macOS, also run: sw_vers -productVersion
 ```
 
 Then collect:
 
-- **The goal.** What the person tried to do, in one sentence.
+- **The goal.** What the person set out to do, in one sentence.
 - **The command.** The exact command that failed.
-- **The output.** The full output, copied as text. Do not retype it. Add the exit code: run `echo $?` directly after the command.
-- **The link or ID.** The report link that `pdd test` printed (`https://…/r/…`), or a request ID that pdd printed. For an Autopilot run, the issue number and the output of `pdd autopilot --json`, `pdd metrics --window 24h`, and `git --version`.
+- **The output.** The full output, copied verbatim as text, plus the exit code (`echo $?` immediately after the command).
+- **The link or ID.** The report link printed by `pdd test` (`https://…/r/…`), or a request ID printed by `pdd`. For an Autopilot or metrics issue, include the issue number and the output of `pdd autopilot --json`, `pdd metrics --window 24h --json`, and `git --version`.
 - **The expected result.** What the person expected to see.
-- **The smallest example.** The smallest repo or set of files that shows the problem. For example: one prompt, one Story with 2 criteria and its test file. `pdd test --files` lists the files that a check sends.
-- **The agent.** The name and version of the agent that ran pdd. Write "none" when the person typed the command.
+- **The smallest example.** The smallest repo or file set that reproduces the issue (for example, one plain-English `.prompt.md`, one Story with 2 criteria, and its scenario JSON). `pdd test --files` lists the exact files a check uploads.
+- **The agent.** The agent name and version (Claude Code, Codex, Antigravity, Gemini CLI), or `"none"` when run directly in a terminal.
 
-A report link shows the steps, the checks and the answers of the check, and anyone with the link can open it. Add it only when the person agrees. Never add a Prompt Interpreter link (`…/s/…`). Anyone with a Prompt Interpreter link can use it and spend its AI calls.
+A report link shows the steps, checks, and answers of a check, and anyone with the link can open it — include it only when the person agrees. **Never paste a Prompt Interpreter session link (`…/s/…`)** — anyone with that link can use the session and spend its AI calls.
 
 ## 4. Remove secrets and private data
 
-An issue or a comment stays public. Read all the text before you post it. Remove:
+An issue or comment is public. Inspect every line before posting and remove:
 
-- tokens, passwords, keys and the output of `gh auth token`;
-- Prompt Interpreter links and private chat links;
-- links to private repos, and private code;
-- personal data: names, email addresses and paths that contain a user name. Write `~/my-app`, not `/Users/ana/my-app`.
+- tokens, passwords, API keys, and any output of `gh auth token`;
+- Prompt Interpreter session links (`…/s/…`) and private chat links;
+- links to private repos and private source code;
+- personal data: names, emails, and home paths containing a username (write `~/my-app`, not `/Users/ana/my-app`).
 
 ## 5. Write the title
 
-Start the title with `[alpha]`. Then write what fails for the person, in the person's words.
+Write what fails for the person in plain words:
 
-- Say what the person did and what they saw.
+- Say what the person ran and what they observed.
 - Do not put a guessed cause in the title.
-- Do not put a fix in the title.
+- Do not put a proposed fix in the title.
 
 ## 6. Write the body
 
-Write one problem in each issue. When you find two problems, file two issues and link them.
+Report one problem per issue. If you found two problems, file two issues and cross-link them.
 
-Use these headings. The [issue form](https://github.com/promptdriven/pdd/issues/new?template=bug.yml) has the same fields.
+Use these headings (matching the [issue form](https://github.com/promptdriven/pdd/issues/new?template=bug.yml)):
 
 ~~~markdown
 ### pdd version
-The output of pdd --version.
+Output of `pdd -VV` (and relevant lines from `pdd doctor`).
 
 ### What you did
-What the person tried to do, in one sentence. Then the exact command:
+What the person set out to do in one sentence, followed by the exact command:
 ```sh
 the command
 ```
@@ -104,56 +107,54 @@ Exit code: N
 What the person expected to see.
 
 ### Runtime link or run id
-The report link, the request ID or the workflow status. Write "none" if there is none.
+Report link, request ID, or `pdd autopilot --json` / `pdd metrics` output. Write "none" if none.
 
 ### Smallest example
-The smallest repo or file shape that shows the problem.
+Smallest repo or file shape that reproduces the problem.
 
 ### OS
 The OS and its version.
 
 ### Node version
-The output of node -v.
+Output of `node -v` (or "not installed" if reporting an offline Rust CLI issue).
 
 ### Agent
 The agent and its version, or "none".
 
 ### Suspected cause
-Only when you have a guess. Say why you think so.
+Only when you have a hypothesis. State why you suspect it.
 ~~~
 
-Keep facts and guesses apart:
+Keep facts and hypotheses separate:
 
-- Under "What happened", write only what the person or the agent saw.
-- Put a guess under "Suspected cause", with the reason for it. Never write a guess as a fact.
-- A cause that you found in the code of pdd is still a suspected cause. Name the file and the line.
+- Under **What happened**, record only observed output and behavior.
+- Put hypotheses under **Suspected cause** with supporting evidence. Even a finding in `crates/` is still a suspected cause — name the file and line.
 
 ## 7. File the issue
 
-Show the person the title and the body. File the issue only when the person says yes. The issue is public, and it shows the GitHub account of the person. Do the same for a comment on an existing issue (step 2).
-
-Write the body to a file outside the repo. Then run:
+Show the person the title and body and file only after they confirm. Write the body to a file outside the repo, then run:
 
 ```sh
-gh issue create -R promptdriven/pdd --title "[alpha] <the title>" --body-file /tmp/pdd-issue.md
+gh issue create -R promptdriven/pdd --title "<the title>" --body-file /tmp/pdd-issue.md
 ```
 
-Give the person the issue link that `gh` prints. A person without `gh` can use the [issue form](https://github.com/promptdriven/pdd/issues/new?template=bug.yml).
+Share the issue URL `gh` prints. Without `gh`, use the [issue form](https://github.com/promptdriven/pdd/issues/new?template=bug.yml).
 
 ## A good example
 
-This example is not a real problem. It shows the shape of a good issue.
+This example illustrates a clear report (not a live issue).
 
-Title: `[alpha] pdd --serve answers 404 for a route that my prompt declares`
+Title: `pdd run --serve answers 404 for a GET route declared in my prompt`
 
 ~~~markdown
 ### pdd version
-0.1.10
+pdd 0.2.0
+PDD interpreter: a1b2c3d4
 
 ### What you did
-I tried my HTTP API by hand, with the route that my prompt declares.
+I ran my HTTP API prompt locally and requested the route declared in its Interface table.
 ```sh
-pdd my-story --serve 8091
+pdd run my-story --serve 8091
 curl -i http://127.0.0.1:8091/api/items
 ```
 
@@ -161,42 +162,42 @@ curl -i http://127.0.0.1:8091/api/items
 ```
 HTTP/1.1 404 Not Found
 ```
-Exit code of curl: 0. The prompt entry has the input schema title `HTTP GET /api/items`. `pdd test my-story` passes.
+Exit code of curl: 0. The prompt declares `GET /api/items` under `## Interface` in `<details>`, and `pdd test my-story` passes.
 
 ### What you expected
-The answer of the prompt for GET /api/items, the same as in the check.
+HTTP 200 with the JSON items list returned for `GET /api/items`, matching `pdd test my-story`.
 
 ### Runtime link or run id
-None.
+none
 
 ### Smallest example
-A new repo with one prompt that has one entry, `HTTP GET /api/items`, one Story with 1 criterion and its test file.
+A repo with one plain-English prompt declaring a single route `GET /api/items` inside `<details>`, one Story with 1 criterion, and `tests/my-story.json`.
 
 ### OS
 macOS 15.3
 
 ### Node version
-v22.20.0
+v22.16.0
 
 ### Agent
-None. I typed the commands in a terminal.
+none (typed directly in terminal)
 
 ### Suspected cause
-Maybe pdd does not serve the routes of a prompt with only one entry. I did not test a prompt with two entries.
+Single-route prompts may not match the HTTP route matcher in `crates/pdd-runtime` or `@promptdriven/runtime-client`; I have not tested a two-route prompt.
 ~~~
 
 ## A bad example
 
-Title: `pdd test broken, retry bug in runtime-client.mjs`
+Title: `pdd test broken, retry bug in runtime bridge`
 
 ```
-pdd does not work. The retry code in runtime-client is wrong. Also running prompts directly with pdd is slow,
+pdd does not work. The retry code is wrong. Also running prompts is slow,
 and the README has a typo. My token is ghp_… if you need it.
 ```
 
 What is wrong:
 
-- The title gives a guess as a fact. It does not say what the person saw.
-- The body has no version, no command, no output and no expected result.
-- The issue has three problems.
-- The body has a token. Never paste a token. If a token is in an issue, revoke the token at once.
+- The title asserts a guessed cause instead of observed behavior.
+- The body omits the version, command, exact output, exit code, and expected result.
+- It mixes three unrelated problems into one issue.
+- It leaks a token. Never paste a token — if one is ever posted, revoke it immediately.

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-cli.prompt.md
+
 //! Dispatch handlers for `pdd autopilot` (skill-first guide) and `pdd metrics ...`.
 
 use crate::dispatch::RunCliOptions;

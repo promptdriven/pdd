@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Isolated per-step Codex/Claude overlays and `prepare_cloud_step_execution`
 //! matching `src/accounts/step-overlay.mjs`.
 

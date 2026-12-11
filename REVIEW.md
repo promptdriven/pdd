@@ -9,7 +9,7 @@ The blind auditor loads this file from `base_sha`, never from the pull request u
 - **No weakening.** No test, assertion, lint rule, or check is deleted, skipped, or loosened to make the change pass. Expected values come from the prompt or Story, never from what the code prints.
 - **Real proof.** Changed CLI behavior is exercised through the built `pdd` binary, not only through unit stubs.
 - **Safety rules.** No credentials copied, no new network call outside the documented runtime address, and no write to the user's repository from `pdd setup`.
-- **Mirrors stay in sync.** A PR that changes `skills/<name>/**` makes the same byte change in `crates/pdd-setup/assets/skills/<name>/**`, and every `SKILL.md` `pdd-skills:` value equals `package.json` `version`.
+- **Skills stay in sync.** Skills live solely in `skills/<name>/**` and are embedded directly into `crates/pdd-setup/src/skills/bundled.rs` via `include_str!`; every `SKILL.md` `pdd-skills:` value equals `package.json` `version`.
 
 ## P1 — should hold
 

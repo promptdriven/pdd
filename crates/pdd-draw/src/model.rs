@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prompt-draw.prompt.md
+
 //! Prompt + `contracts/world.md` -> V5.2 diagram model, matching `render_prompt_svg_v52.py` §2.
 
 use crate::markdown::{

@@ -19,4 +19,4 @@ As a developer running offline `pdd lint` on Story scenarios, I want non-blockin
 
 ## Verification boundary
 
-The prompt scenario verifies the pure scenario-hygiene evaluation rules over supplied scenario objects and limits. Native tests separately verify `pdd.json` config parsing, merge-base trust, `pdd lint` / `pdd lint --local` CLI exit codes, and scoped `--diff` runs.
+The prompt scenario verifies the pure scenario-hygiene evaluation rules over supplied scenario objects and limits. Native tests in `crates/pdd-lint` separately verify `pdd.json` config parsing, merge-base trust, `pdd lint` CLI exit codes, and scoped `--diff` runs.

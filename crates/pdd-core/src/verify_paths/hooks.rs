@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prove.prompt.md
+
 //! Base-trusted `verify.external` and `verify.perf` config, matching, and budget evaluation (#3812).
 
 use super::{VerifyConfig, FORBIDDEN_METRIC_SEGS, MAX_VERIFY_PATHS};

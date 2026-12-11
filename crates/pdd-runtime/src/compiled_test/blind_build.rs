@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/blind-build.prompt.md
+
 //! Pure-Rust port of `src/core/blind-build.mjs` (`#3626`):
 //! Builds CLI or HTTP code from prompts alone with fresh agents in isolated temp folders
 //! outside the repository, evaluates Story cases against each build, and with `--builds 2`

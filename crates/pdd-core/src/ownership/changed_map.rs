@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/changed-map.prompt.md
+
 use super::is_blocked_secret_path;
 pub use crate::ownership::git_diff::{extract_diff_summary, ChangedSymbol, DiffStats, DiffSummary};
 use crate::ownership::git_diff::{

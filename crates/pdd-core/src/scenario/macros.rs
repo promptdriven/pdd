@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/scenario-compile.prompt.md
+
 use crate::scenario::checks::{
     apply_pointer_set_in_place, collect_patch_null_warnings, merge_patch_in_place,
     PatchNullWarning, ScenarioRefusal,

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-codex.prompt.md
+
 //! Non-interactive `pdd codex exec` / `pdd-codex exec` failure classification,
 //! immediate stale-lease eviction, cloud depletion reporting, bounded failover
 //! rotation, stdin replay, and structured `pdd-codex: [<code>]` stderr errors.

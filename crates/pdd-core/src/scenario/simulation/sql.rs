@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/scenario-compile.prompt.md
+
 use super::{
     format_field_list, lookup_world_value, require_pointer, validate_result_slot,
     validate_template_value, world_has_unresolved_seed, FileReader, SQL_DYNAMIC_FIELDS,

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/release-notice.prompt.md
+
 use chrono::DateTime;
 use pdd_infra::fs_safe::{read_json_object_quiet, resolve_pdd_state_base, write_atomic_private};
 use pdd_infra::subprocess::run_direct_command;

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/skills-install.prompt.md
+
 //! Single source of truth for PDD user and project agent skill roots.
 //!
 //! Every consumer across setup, auto-sync, discovery, retired-skill cleanup,

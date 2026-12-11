@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/ai-lint.prompt.md
+
 pub mod checklists;
 pub mod verify;
 pub use verify::resolve_ai_lint_cache_dir;

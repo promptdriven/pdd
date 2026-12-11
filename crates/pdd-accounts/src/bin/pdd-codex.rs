@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-codex.prompt.md
+
 //! Native `pdd-codex` launcher binary.
 
 use pdd_accounts::wrappers::codex::run_pdd_codex_cli;

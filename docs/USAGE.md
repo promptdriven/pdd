@@ -2,22 +2,24 @@
 
 You talk to your coding agent. Your agent runs PDD. This page shows the full path, from install to pull request, in five steps.
 
-**Have 2 minutes?** Do step 1 and step 3. You get a first result without an account.
+**Have 2 minutes?** Do step 1 and step 3. You get a first result offline without an account.
 
 | Step | You do | You get |
 |---|---|---|
 | [1. Install](#1-install) | Paste one line into your agent | The `pdd` command and the `/pdd` and `/autopilot` skills |
-| [2. Sign in](#2-sign-in-for-live-previews-optional) (optional) | Sign in with GitHub | Live previews |
-| [3. Ask](#3-ask-your-agent) | Type `/pdd` and what you want | Prompts, Stories, and tests |
-| [4. Try](#4-try-it-before-code-exists) | Click through the preview | The right behavior, before code exists |
-| [5. Ship](#5-review-and-ship) | Tell the agent to continue | Tested code and one pull request |
+| [2. Sign in](#2-sign-in-for-live-previews-optional) (optional) | Authenticate with GitHub | Live runs and hosted `pdd test` on the Prompt Interpreter |
+| [3. Ask](#3-ask-your-agent) | Type `/pdd` and what you want | Prompts, `.prompt.svg` cards, `.ui.svg` mockups, Stories, and tests |
+| [4. Run](#4-run-it-before-code-exists) | Run the live preview | The right behavior, before code exists |
+| [5. Ship](#5-review-and-ship) | Tell the agent to continue | Tested code, `pdd prove` verification, and one pull request |
 
 <a id="1-before-you-start"></a>
 <a id="2-install"></a>
 
 ## 1. Install
 
-Do this one time on each machine. Paste this line into **Claude Code** or **Codex**:
+**Prerequisite:** Install [Node.js](https://nodejs.org) **>= 22.16.0** before installing via npm or running hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`) and Client JIT (`pdd test --jit`). PDD is tested on macOS and Linux.
+
+Do this one time on each machine. Paste this line into **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity**:
 
 ```text
 Install and set up pdd-cli
@@ -25,7 +27,7 @@ Install and set up pdd-cli
 
 Or run one of these in your terminal:
 
-With npm:
+With npm (requires Node.js >= 22.16.0):
 
 ```sh
 npm install -g @promptdriven/pdd && pdd setup
@@ -37,11 +39,11 @@ With uv (Python):
 uv tool install pdd-cli && pdd setup
 ```
 
-`pdd setup [--yes] [--skip-repo] [--skills-dir PATH]` installs the `/pdd` and `/autopilot` skills for your coding agents, checks prerequisites (`git`, `Node >= 22.16.0`, `gh`) and PDD Cloud waitlist access, pre-stages `@promptdriven/runtime-client`, and offers to connect live preview tools and accounts. `--yes` confirms only MCP registration. `--skills-dir PATH` selects a custom skill folder.
+`pdd setup [--yes] [--skip-repo] [--skills-dir PATH]` checks prerequisites (`git`, `Node >= 22.16.0`, `gh`), checks PDD Cloud access, installs the `/pdd` and `/autopilot` skills globally for Codex, Claude Code, Gemini CLI, and Antigravity, pre-stages `@promptdriven/runtime-client`, and offers to register Prompt Interpreter MCP tools. `--yes` confirms only MCP registration. `--skills-dir PATH` selects a custom skill folder.
 
-With stdin and stdout on a terminal inside a Git worktree and `CI` unset or empty, setup lists the instruction files it would create or update and asks `Apply repository setup? [Y/n]`. Press Enter to apply or type `n` to skip. Use `--skip-repo` to omit the offer. For scripts and CI, run `pdd init` explicitly if you want the instructions.
+With stdin and stdout on a terminal inside a Git worktree and `CI` unset or empty, setup lists the repository files it would create or update (`AGENTS.md`, `CLAUDE.md`, `.gitattributes`) and asks `Apply repository setup? [Y/n]`. Press Enter to apply or type `n` to skip. Use `--skip-repo` to omit the offer. For scripts and CI, run `pdd init` explicitly.
 
-You need Git and one signed-in coding agent. Hosted `pdd test`, live runs, and `pdd mcp` also require [Node.js](https://nodejs.org) 22.16.0 or newer. PDD is tested on macOS and Linux.
+`pdd` ships as a compiled native Rust binary. **Offline commands** (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) run locally with zero network, zero AI, and zero Node calls. Native Rust **Cloud & network commands** (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) also run natively without Node. Installing via npm or running hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`) and Client JIT requires [Node.js](https://nodejs.org) **>= 22.16.0**.
 
 Check that everything is healthy:
 
@@ -54,12 +56,17 @@ pdd doctor
 
 ## 2. Sign in for live previews (optional)
 
-Local PDD (`pdd lint`, `pdd status`, `pdd prove`, and authoring with `/pdd`) works offline with no account.
+Offline commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`, and authoring with `/pdd`) work locally with zero network calls and no account.
 
-You need an account only for live previews and hosted prompt tests (`pdd test`), which run on the PDD Prompt Interpreter:
+You need PDD Cloud access for live runs (`pdd run`), hosted prompt tests (`pdd test`), `pdd lint --remote`, and `pdd mcp` on the **Prompt Interpreter**:
 
 1. Run `gh auth login` (install the [GitHub CLI](https://cli.github.com) first if needed).
-2. Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account.
+2. Apply for PDD Cloud access with `pdd request-access`, and check your approval status with `pdd request-access --status` (or sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account):
+
+```sh
+pdd request-access          # apply for PDD Cloud access
+pdd request-access --status # check approval status
+```
 
 Approved accounts connect within 1 minute.
 
@@ -69,7 +76,7 @@ Approved accounts connect within 1 minute.
 
 ## 3. Ask your agent
 
-Start a new chat in any repository (so your agent loads the skill). Type `/pdd`, then say what you want in plain words:
+Start a new chat in any repository so your agent loads the skill. Type `/pdd` in **Claude Code**, **Gemini CLI**, or **Antigravity** (`$pdd` in **Codex**), then say what you want in plain words:
 
 ```text
 /pdd Build a Tic-Tac-Toe game with turn tracking, win highlighting, and a New Game button
@@ -83,62 +90,60 @@ More examples you can ask for the same way:
 /pdd Fix the typo in the footer
 ```
 
-In Codex, type `$pdd` instead of `/pdd`. In any agent, you can also ask for the `pdd` skill by name.
-
-The skill picks the right path for your request:
+The skill picks the right mode for your request:
 
 | You ask for | Your agent does this |
 |---|---|
-| A feature | Writes the prompt, Story, and tests first, then shows them to you. |
-| A bug fix | Writes a failing test first, then fixes the prompt and code. |
-| A small change to docs or config | Makes the change directly. |
-| A whole product | Creates a multi-part plan, then builds one part at a time. |
+| A feature | Authors the prompt, `.prompt.svg` card, `.ui.svg` mockup (for UI), Story, and tests first, then shows them to you. |
+| A bug fix | Reproduces with a failing-first test, then fixes the owning prompt and code. |
+| A small change to docs or config | Makes the change directly (`0` owned/product files touched). |
+| A whole product | Plans `product/map.md`, `product/plan.md`, `product/architecture.md`, and `contracts/`, then builds one part at a time. |
 
 Your agent asks a question only when a product decision is yours. See the [Prompting guide](PROMPTING.md) for real examples and tips.
 
 <a id="7-check-prompts-on-the-pdd-interpreter"></a>
 <a id="7-check-prompts-on-the-pdd-runtime"></a>
 
-## 4. Try it before code exists
+## 4. Run it before code exists
 
-Before writing code, your agent stops and shows a short summary of the Story and its test cases, plus a command to open a live preview:
+Before writing code, your agent runs `pdd draw`, `pdd lint`, and `pdd test`, then pauses with a short summary of the Story and its test cases plus a command to open a live preview on the **Prompt Interpreter**:
 
-Open the whole project:
+Run the whole project:
 
 ```sh
-pdd .
+pdd run .
 ```
 
-Or open one prompt directly:
+Or run one prompt or Story directly (shorthand `pdd prompts/game.prompt.md` and `pdd .` also work):
 
 ```sh
-pdd prompts/game.prompt.md
+pdd run prompts/game.prompt.md
 ```
 
 What opens depends on what your prompt builds:
 
-| Prompt type | What `pdd` opens |
+| Prompt type | What `pdd run` opens |
 |---|---|
-| **UI screen** | A clickable browser preview |
+| **UI screen** | A clickable browser preview rendered from prose and `views/*.ui.svg` |
 | **CLI tool** | A terminal shell where you can run your real commands |
 | **HTTP API** | A local server on `http://127.0.0.1:8080` (`curl` works) |
-| **Typed logic** | A browser form to test inputs and outputs |
+| **Typed logic** | A browser form (or direct CLI invocation) to run inputs and inspect outputs |
 
-Click through the preview. If something feels wrong, tell your agent in plain words. Your agent updates the prompt, and you try again — fixing wrong ideas in prompts before any code exists.
+Click through or invoke the preview. If something feels wrong, tell your agent in plain words. Your agent updates the prompt, refreshes `.prompt.svg` with `pdd draw`, and runs again — fixing wrong ideas in prompts before any code exists.
 
 Good to know:
 
-- The live preview runs on the **PDD Prompt Interpreter**. Each link expires after 24 hours.
+- Live previews run on the **Prompt Interpreter**. Each session link expires after 24 hours.
 - **Keep preview links private.** Anyone with a link can use the session and spend its AI calls.
-- `pdd test` checks every Story against your prompts. Your agent runs it for you.
-- **No account yet?** You still get the plain-English summary in chat, and all local checks still run.
+- `pdd test` checks every Story against your prompts (with `Node.js >= 22.16.0`, `pdd test --jit` runs validated compiled operations locally and falls back to the interpreter for the rest).
+- **No account yet?** You still get the plain-English summary, `.prompt.svg` cards, `.ui.svg` mockups, and all offline `pdd lint` checks.
 
 ## 5. Review and ship
 
 When the behavior feels right, tell your agent to continue. Your agent then:
 
-1. Builds the code from your prompts.
-2. Runs your repo's tests and `pdd prove` to verify the code matches the prompts.
+1. Builds the code from your prompts and keeps `// Prompt:` ownership headers current.
+2. Runs native tests and `pdd prove` to verify the code matches the prompts on the real user path.
 3. Opens one pull request when you ask.
 
 You stay in control:
@@ -151,24 +156,49 @@ You stay in control:
 
 | File | What it is |
 |---|---|
-| `prompts/*.prompt.md` | The source of truth. Each prompt says what one module must do. |
-| `user_stories/*.md` | Stories. Each Story says what a user does and sees. |
-| `tests/*.json` | Concrete test cases that check each Story. |
-| Your code | Built from the prompts, with a `// Prompt:` line at the top of each owned file. |
+| `prompts/*.prompt.md` | The source of truth. Each prompt states what one module must do and why. |
+| `prompts/*.prompt.svg` | Deterministic visual cards rendered offline by `pdd draw` from each prompt's I/O table. |
+| `prompts/.../views/*.ui.svg` | Realistic SVG mockups for UI screen prompts. |
+| `user_stories/*.md` | Stories. Each Story states one cohesive user loop and 1–6 observable criteria. |
+| `tests/*.json` | Concrete test scenarios that check each Story. |
+| Your code | Built from the prompts, with a `// Prompt:` line in the first 4 KiB of each owned file. |
 
-To change behavior later, change the prompt first. Your agent updates both when you ask with `/pdd`.
+To change behavior later, update the prompt first. Your agent updates prompts, cards, tests, and code together when you ask with `/pdd`.
 
 ## Commands you can run yourself
 
 Your agent runs these for you, and you can also run them directly:
 
+### Offline commands
+
+Zero network, zero AI, native compiled Rust:
+
 | Command | What it does |
 |---|---|
-| `pdd doctor` | Checks your install and prints the fix for each problem. |
-| `pdd status` | Shows prompts, Stories, and tests in this repo (offline). |
-| `pdd .` | Opens a live preview of the whole project. |
-| `pdd test` | Checks your Stories against your prompts on the interpreter. |
-| `pdd prove` | Runs offline lint, repo tests, and real-path checks on your code. |
+| `pdd lint` | Runs fast offline structural, SVG, and scenario checks (`--ai` adds advisory AI review). |
+| `pdd draw` | Renders `<stem>.prompt.svg` cards offline (`--check` verifies freshness). |
+| `pdd status` | Shows prompts, Stories, tests, ownership, and `verify.paths` offline. |
+| `pdd owner` | Shows which prompt owns each code file from `// Prompt:` headers or `pdd-bindings.json`. |
+| `pdd doctor` | Checks Node.js >= 22.16.0, installs, skills, MCP configs, and local `gh` sign-in. |
+| `pdd prove` | Runs offline diff lint, merge-base trusted real-path checks, and repo tests on your code. |
+| `pdd init` | Adds the four-line Prompt Space block to `AGENTS.md`/`CLAUDE.md` and `.prompt.svg` rules to `.gitattributes`. |
+| `pdd autopilot` | Prints a quick offline Autopilot setup and runner guide. |
+| `pdd help` | Shows CLI help (`pdd help all` lists every command). |
+
+### Cloud & network commands
+
+| Command | What it does |
+|---|---|
+| `pdd setup` | Checks prerequisites and PDD Cloud access, installs skills, pre-stages `@promptdriven/runtime-client`, and registers MCP tools. |
+| `pdd update` | Updates `pdd` through npm, Volta, uv tool, or pipx and refreshes skills. |
+| `pdd request-access` | Applies for PDD Cloud access (`--status` checks approval status). |
+| `pdd run .` | Opens a live preview of the project on the Prompt Interpreter. |
+| `pdd test` | Checks Stories against prompts on the Prompt Interpreter. |
+| `pdd lint --remote` | Runs hosted cross-prompt lint diagnostics on the Prompt Interpreter. |
+| `pdd mcp` | Serves the repository's Prompt Interpreter run tools over stdio MCP. |
+| `pdd accounts` | Manages PDD Cloud account pools (`pdd codex`, `pdd claude`, and `pdd agy` launch wrapped sessions). |
+| `pdd install herdr` | Installs optional Herdr Mission-Control for Autopilot. |
+| `pdd metrics` | Measures GitHub issue pool, PR throughput, merge conversion, and regressions. |
 
 See the [CLI reference](cli.md) for every command and flag.
 
@@ -177,44 +207,45 @@ See the [CLI reference](cli.md) for every command and flag.
 
 ## Optional extras
 
-- **Mark a repo as a PDD repo for teammates:** Run `pdd init` from the Git worktree. It adds or refreshes a four-line Prompt Space first block in `AGENTS.md` and in `CLAUDE.md` when Claude Code is detected or the file exists. It also reports the detected language and test command.
+- **Mark a repo as a PDD repo for teammates:** Run `pdd init` from the Git worktree. It adds or refreshes the four-line Prompt Space first block in `AGENTS.md` (and `CLAUDE.md` when Claude Code is detected or exists), adds `*.prompt.svg linguist-generated=true` to `.gitattributes`, and reports the detected language and test command.
+- **Cloud account pools (`pdd accounts`):** Enroll, share, and lease Codex, Claude, and Antigravity seats via PDD Cloud while keeping personal logins untouched. Launch wrapped sessions directly with `pdd codex`, `pdd claude`, and `pdd agy` (also `pdd-codex`, `pdd-claude`, `pdd-agy`). See [Cloud accounts](cli-internals.md#cloud-accounts).
 - **Tab completion:** Add `source <(pdd completion zsh)` to `~/.zshrc` (after `compinit`), or `source <(pdd completion bash)` to `~/.bashrc`.
-- **Project rules (`pdd.json`):** Customize lint rules and real-path checks. See [Project lint and verification rules](cli-internals.md#project-lint-and-verification-rules).
-- **Multiple agent accounts:** Configure named accounts in `~/.config/pdd/agents.json`. See [Many accounts](cli-internals.md#many-accounts).
+- **Project rules (`pdd.json`):** Customize lint rules and real-path verification recipes. See [Project lint and verification rules](cli-internals.md#project-lint-and-verification-rules).
+- **Multiple agent launchers:** Configure named launchers in `~/.config/pdd/agents.json`. See [Many accounts](cli-internals.md#many-accounts).
 
 <a id="23-start-autopilot-on-your-repository"></a>
 <a id="clean-up-after-a-run"></a>
 
 ## Autopilot
 
-Autopilot works on your GitHub issues without a chat. It opens one verified, reviewed pull request for each issue and waits for you to merge. See the [Autopilot guide](AUTOPILOT.md).
+Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent, defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`). It opens one verified, reviewed pull request per issue in an isolated Git worktree and waits for you to merge by default (`observe` mode). Run `pdd autopilot` for a quick offline guide and `pdd metrics` for your PR scorecard. See the [Autopilot guide](AUTOPILOT.md).
 
 <a id="update-and-uninstall"></a>
 
 ## Update and uninstall
 
-Update an npm install and its skill:
+Update an npm, Volta, uv tool, or pipx install and refresh skills:
 
 ```sh
 pdd update
 ```
 
-Update a uv install and its skill:
+Start a new agent chat after updating so your agent loads the refreshed `/pdd` and `/autopilot` skills.
+
+To remove PDD skills, MCP registrations, managed runtime-client cache, and PDD state cleanly without touching personal `~/.claude` or `~/.codex` data:
 
 ```sh
-uv tool upgrade pdd-cli && pdd setup
+pdd uninstall
 ```
 
-Start a new agent chat after updating so your agent loads the updated skill.
-
-To uninstall, run `npm uninstall -g @promptdriven/pdd` or `uv tool uninstall pdd-cli`. To also remove skill folders and local state, see [Uninstall](cli-internals.md#uninstall).
+Then uninstall the package (`npm uninstall -g @promptdriven/pdd` or `uv tool uninstall pdd-cli`). Pass `--dry-run` first to preview every path `pdd uninstall` would touch. See [Uninstall](cli-internals.md#uninstall).
 
 <a id="12-known-limits"></a>
 
 ## Known limits
 
 - PDD is tested on macOS and Linux.
-- Live previews and `pdd test` require an approved account. All other parts of PDD work locally without an account.
+- Hosted `pdd test`, `pdd run`, `pdd lint --remote`, and `pdd mcp` require Node.js >= 22.16.0 and an approved PDD Cloud account. Native Rust Cloud & network commands (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) use network, GitHub, or PDD Cloud without requiring Node. Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) work locally with zero network calls and without Node.
 - Without `--agent NAME`, PDD picks the first ready agent automatically.
 - Read the test results and `pdd prove` output before merging a pull request.
 
@@ -224,11 +255,11 @@ To uninstall, run `npm uninstall -g @promptdriven/pdd` or `uv tool uninstall pdd
 
 ## Troubleshooting
 
-Run `pdd doctor` first. Then see [Troubleshooting](TROUBLESHOOTING.md), or follow [Report a problem](ISSUES.md) to file an issue.
+Run `pdd doctor` first. Then see [Troubleshooting](TROUBLESHOOTING.md) (including [Two pdd commands on one machine](TROUBLESHOOTING.md#two-pdd-commands-on-one-machine) if an older Python `0.0.x` install is on your `PATH`), or follow [Report a problem](ISSUES.md) to file an issue.
 
 ## Where to go next
 
-- [Prompting guide](PROMPTING.md) — Real examples of prompts, Stories, and tests, and how to review them.
-- [CLI reference](cli.md) — 7-command cheat sheet and every `pdd` command.
-- [Autopilot](AUTOPILOT.md) — Let PDD work on your GitHub issues automatically.
+- [Prompting guide](PROMPTING.md) — Plain-English prompts, `.prompt.svg` cards, Stories, and reviews.
+- [CLI reference](cli.md) — Everyday cheat sheet and every `pdd` command.
+- [Autopilot](AUTOPILOT.md) — Work through GitHub issues with `/autopilot`, optional `pdd install herdr`, and `pdd metrics`.
 - [Build a whole product](build-a-whole-product.md) — Plan and build a product with several parts.

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prove.prompt.md
+
 //! Isolated base-vs-head bug-contrast verification (`pdd prove --base REF --test CMD --expect TEXT`).
 //!
 //! Supports `--exact-base` / `--no-overlay` (fixing `#3941` false `base-passes` when overlaying

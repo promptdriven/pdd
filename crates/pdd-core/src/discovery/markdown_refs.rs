@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/test-selection.prompt.md
+
 use crate::ownership::is_blocked_secret_path;
 use crate::prompt_meta::{interface_blocks, strip_prompt_metadata_preserving_lines};
 use pdd_infra::path::{is_canonical_repo_path, join_posix, posix_basename, posix_dirname};

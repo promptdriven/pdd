@@ -1,176 +1,172 @@
 {
-  "schema_version": "prompt-runtime.program-scenario.v1",
-  "story_path": "user_stories/new-command-names.md",
-  "criteria": [
-    {"id": "AC1", "text": "`pdd --help` lists `pdd <PROMPT.md|STORY|.>`, `pdd test`, `pdd lint`, and `pdd update`, never says \"pdd check\", \"pdd try\", \"pdd sim\", \"pdd simulate\", or \"Simulator\", prints nothing to stderr, and exits with code 0. `pdd update --help` names `pdd update` and the cargo command for running main."},
-    {"id": "AC2", "text": "`pdd test --help` lists the everyday `pdd test` forms (`pdd test`, `--target code`, `--files`, `--read`, and `--screen`) and points to `pdd test --help --all`, prints nothing to stderr, and exits with code 0."},
-    {"id": "AC3", "text": "`pdd lint --help` lists the `pdd lint` forms including `pdd lint --ai`, prints nothing to stderr, and exits with code 0."},
-    {"id": "AC4", "text": "`pdd check`, `pdd check --lint`, `pdd try`, `pdd simulate`, `pdd sim` (with any options, help flags, or after `pdd help`) each print nothing to stdout, print one refusal line to stderr naming the removed command and replacement, and exit with code 2 without side effects."},
-    {"id": "AC5", "text": "`pdd test --bogus` prints a usage error to stderr with no \"Unknown command\" and no \"was removed\", prints nothing to stdout, and exits with code 2."},
-    {"id": "AC6", "text": "`pdd prompts/app.prompt.md`, `pdd .`, `pdd --product`, and `pdd --stop` parse directly to the Prompt Interpreter without a subcommand, while typos like `pdd statis` exit with code 2 and `Unknown command \"statis\"`."}
-  ],
-  "initial_world": {},
-  "simulation": {},
-  "context": [],
+  "entry_path": "prompts/cli/pdd-cli.prompt.md",
+  "initial_world": { "unused": [] },
+  "simulation": {
+    "package.readVersion": "port.write(/unused)",
+    "skills.findSkills": "port.write(/unused)",
+    "diagnostics.pathDiagnostic": "port.write(/unused)",
+    "setup.setupSkills": "port.write(/unused)",
+    "setup.setupProject": "port.write(/unused)",
+    "setup.setupAgentMcp": "port.write(/unused)",
+    "dispatch.prove": "port.write(/unused)",
+    "dispatch.startRun": "port.write(/unused)",
+    "dispatch.requestUptake": "port.write(/unused)",
+    "agents.checkWorkflowAgents": "port.write(/unused)",
+    "origin.resolve": "port.write(/unused)",
+    "credentials.readToken": "port.write(/unused)",
+    "metadata.get": "port.write(/unused)"
+  },
   "steps": [
     {
-      "step_id": "root-help-shows-direct-run-and-new-names",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["--help"]},
-      "checks": [
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd <PROMPT.md|STORY|.>"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd lint"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd update"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "pdd check"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "pdd try"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "pdd sim"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "pdd simulate"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "Simulator"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "root-help-lists-canonical-commands",
+      "op": "runPdd",
+      "input": { "argv": ["--help"] },
+      "checks": {
+        "1": [
+          ["result", "/stdout", "contains", "pdd run <PROMPT.md|STORY|.>"],
+          ["result", "/stdout", "contains", "pdd test"],
+          ["result", "/stdout", "contains", "pdd lint"],
+          ["result", "/stdout", "contains", "pdd draw"],
+          ["result", "/stdout", "contains", "pdd prove"],
+          ["result", "/stdout", "contains", "pdd update"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "update-help-shows-cargo-hint",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["update", "--help"]},
-      "checks": [
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd update"},
-        {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "update-help-shows-cargo-hint",
+      "op": "runPdd",
+      "input": { "argv": ["update", "--help"] },
+      "checks": {
+        "1": [
+          ["result", "/stdout", "contains", "pdd update"],
+          ["result", "/stdout", "contains", "cargo install --locked --git https://github.com/promptdriven/pdd"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "upgrade-shows-update-help",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["upgrade", "--help"]},
-      "checks": [
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd update"},
-        {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "upgrade-shows-update-help",
+      "op": "runPdd",
+      "input": { "argv": ["upgrade", "--help"] },
+      "checks": {
+        "1": [
+          ["result", "/stdout", "contains", "pdd update"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "test-help-keeps-check-options",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["test", "--help"]},
-      "checks": [
-        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test [STORY...]"},
-        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test --target code"},
-        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test --read"},
-        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test --files"},
-        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test --screen"},
-        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test --help --all"},
-        {"criterion_id": "AC2", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC2", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "test-help-lists-everyday-modes",
+      "op": "runPdd",
+      "input": { "argv": ["test", "--help"] },
+      "checks": {
+        "2": [
+          ["result", "/stdout", "contains", "pdd test [STORY...]"],
+          ["result", "/stdout", "contains", "pdd test --target code"],
+          ["result", "/stdout", "contains", "pdd test --files"],
+          ["result", "/stdout", "contains", "pdd test --read"],
+          ["result", "/stdout", "contains", "pdd test --screen"],
+          ["result", "/stdout", "contains", "Prompt Interpreter"],
+          ["result", "/stdout", "contains", "pdd test --help --all"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "lint-help-shows-lint-forms",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["lint", "--help"]},
-      "checks": [
-        {"criterion_id": "AC3", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd lint --ai"},
-        {"criterion_id": "AC3", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC3", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
+      "id": "lint-help-shows-lint-modes",
+      "op": "runPdd",
+      "input": { "argv": ["lint", "--help"] },
+      "checks": {
+        "3": [
+          ["result", "/stdout", "contains", "pdd lint [TARGET...]"],
+          ["result", "/stdout", "contains", "pdd lint --ai"],
+          ["result", "/stdout", "contains", "pdd lint --graph"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "check-help-is-removed",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["check", "--help"]},
-      "checks": [
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "equals", "value": ""},
-        {"criterion_id": "AC4", "target": "result", "path": "/stderr", "op": "equals", "value": "pdd check was removed. Use pdd test.\n"},
-        {"criterion_id": "AC4", "target": "result", "path": "/exit_code", "op": "equals", "value": 2}
-      ]
+      "id": "draw-help-shows-usage",
+      "op": "runPdd",
+      "input": { "argv": ["draw", "--help"] },
+      "checks": {
+        "4": [
+          ["result", "/stdout", "contains", "Usage: pdd draw"],
+          ["result", "/stdout", "contains", "--check"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "check-lint-is-removed",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["check", "--lint", "--help"]},
-      "checks": [
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "equals", "value": ""},
-        {"criterion_id": "AC4", "target": "result", "path": "/stderr", "op": "equals", "value": "pdd check --lint was removed. Use pdd lint.\n"},
-        {"criterion_id": "AC4", "target": "result", "path": "/exit_code", "op": "equals", "value": 2}
-      ]
+      "id": "prove-help-shows-usage",
+      "op": "runPdd",
+      "input": { "argv": ["prove", "--help"] },
+      "checks": {
+        "4": [
+          ["result", "/stdout", "contains", "Usage: pdd prove"],
+          ["result", "/stdout", "contains", "--base REF"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "simulate-help-is-removed",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["simulate", "--help"]},
-      "checks": [
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "equals", "value": ""},
-        {"criterion_id": "AC4", "target": "result", "path": "/stderr", "op": "equals", "value": "pdd simulate was removed. Run pdd <PROMPT.md|STORY> instead.\n"},
-        {"criterion_id": "AC4", "target": "result", "path": "/exit_code", "op": "equals", "value": 2}
-      ]
+      "id": "test-unknown-option",
+      "op": "runPdd",
+      "input": { "argv": ["test", "--bogus"] },
+      "checks": {
+        "5": [
+          ["result", "/stderr", "contains", "--bogus"],
+          ["result", "/stderr", "not_contains", "Unknown command"],
+          ["result", "/stdout", "=", ""],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
     },
     {
-      "step_id": "sim-help-is-removed",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["sim", "--help"]},
-      "checks": [
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "equals", "value": ""},
-        {"criterion_id": "AC4", "target": "result", "path": "/stderr", "op": "equals", "value": "pdd sim was removed. Run pdd <PROMPT.md|STORY> instead.\n"},
-        {"criterion_id": "AC4", "target": "result", "path": "/exit_code", "op": "equals", "value": 2}
-      ]
+      "id": "run-help",
+      "op": "runPdd",
+      "input": { "argv": ["run", "--help"] },
+      "checks": {
+        "6": [
+          ["result", "/stdout", "contains", "pdd run [options] <PROMPT.md|STORY|.> [args...]"],
+          ["result", "/stdout", "contains", "Prompt Interpreter"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "try-help-is-removed",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["try", "--help"]},
-      "checks": [
-        {"criterion_id": "AC4", "target": "result", "path": "/stdout", "op": "equals", "value": ""},
-        {"criterion_id": "AC4", "target": "result", "path": "/stderr", "op": "equals", "value": "pdd try was removed. Run pdd <PROMPT.md|STORY> instead.\n"},
-        {"criterion_id": "AC4", "target": "result", "path": "/exit_code", "op": "equals", "value": 2}
-      ]
+      "id": "direct-dot-help",
+      "op": "runPdd",
+      "input": { "argv": [".", "--help"] },
+      "checks": {
+        "6": [
+          ["result", "/stdout", "contains", "pdd run [options] <PROMPT.md|STORY|.> [args...]"],
+          ["result", "/stdout", "contains", "Prompt Interpreter"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
     },
     {
-      "step_id": "test-unknown-option",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["test", "--bogus"]},
-      "checks": [
-        {"criterion_id": "AC5", "target": "result", "path": "/stderr", "op": "not_equals", "value": ""},
-        {"criterion_id": "AC5", "target": "result", "path": "/stderr", "op": "not_contains", "value": "Unknown command"},
-        {"criterion_id": "AC5", "target": "result", "path": "/stderr", "op": "not_contains", "value": "was removed"},
-        {"criterion_id": "AC5", "target": "result", "path": "/stdout", "op": "equals", "value": ""},
-        {"criterion_id": "AC5", "target": "result", "path": "/exit_code", "op": "equals", "value": 2}
-      ]
-    },
-    {
-      "step_id": "direct-help",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": [".", "--help"]},
-      "checks": [
-        {"criterion_id": "AC6", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd [options] <PROMPT.md|STORY|.> [args...]"},
-        {"criterion_id": "AC6", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd . --help --all"},
-        {"criterion_id": "AC6", "target": "result", "path": "/stdout", "op": "not_contains", "value": "pdd sim"},
-        {"criterion_id": "AC6", "target": "result", "path": "/stdout", "op": "not_contains", "value": "Simulator"},
-        {"criterion_id": "AC6", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
-        {"criterion_id": "AC6", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
-      ]
-    },
-    {
-      "step_id": "direct-help-and-typo-refusal",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
-      "operation": "runPdd",
-      "input": {"argv": ["statis"]},
-      "checks": [
-        {"criterion_id": "AC6", "target": "result", "path": "/stdout", "op": "equals", "value": ""},
-        {"criterion_id": "AC6", "target": "result", "path": "/stderr", "op": "equals", "value": "Unknown command \"statis\". Run pdd --help to see the commands.\n"},
-        {"criterion_id": "AC6", "target": "result", "path": "/exit_code", "op": "equals", "value": 2}
-      ]
+      "id": "typo-refusal",
+      "op": "runPdd",
+      "input": { "argv": ["statis"] },
+      "checks": {
+        "6": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "=", "Unknown command \"statis\". Run pdd --help to see the commands.\n"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
     }
   ]
 }

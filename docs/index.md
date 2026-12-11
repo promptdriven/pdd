@@ -5,33 +5,37 @@ New to PDD? Read the [README](../README.md), then the [Usage guide](USAGE.md).
 ## Start here
 
 - [Usage guide](USAGE.md): from install to pull request in five steps.
-- [Prompting guide](PROMPTING.md): how to ask, and what a prompt and a Story look like.
-- [Troubleshooting](TROUBLESHOOTING.md): fixes for common problems.
+- [Prompting guide](PROMPTING.md): plain-English prompts, `.prompt.svg` cards, `.ui.svg` mockups, Stories, and reviews.
+- [Troubleshooting](TROUBLESHOOTING.md): run `pdd doctor`, then find your fix.
 
 ## Do more
 
-- [CLI reference](cli.md): the cheat sheet and every command.
-- [Autopilot](AUTOPILOT.md): let PDD work on your GitHub issues.
-- [Build a whole product](build-a-whole-product.md): plan a product with several parts.
-- [Workflows in depth](workflows.md): the four modes of `/pdd`, and Autopilot.
-- [Report a problem](ISSUES.md): how you or your agent files a clear issue about pdd.
+- [CLI reference](cli.md): the everyday cheat sheet and every `pdd` command.
+- [Autopilot](AUTOPILOT.md): turn GitHub issues into verified PRs with `/autopilot`, optional Herdr Mission-Control (`pdd install herdr`), and `pdd metrics`.
+- [Build a whole product](build-a-whole-product.md): multi-part maps, plans, topic contracts, and cross-part journeys.
+- [Workflows in depth](workflows.md): the four modes of `/pdd`, `pdd prove`, and Autopilot.
+- [Report a problem](ISSUES.md): how you or your agent files a clear issue about `pdd`.
+
+## Product docs and contracts for this repository
+
+- [Product architecture](../product/architecture.md): system diagram, Rust crates, runtime host, journeys, and design rules.
+- [Product map](../product/map.md): parts, Stories, and journeys of PDD itself.
+- [Product plan](../product/plan.md): part boundaries, runs, and prompt ownership.
+- [Contracts index](../contracts/world.md): shared state ownership and topic contracts (`cli`, `accounts`, `setup`, `lint-and-prove`).
 
 ## For agents
 
-Your agent reads these files. They are the full rules.
+Your coding agent reads these canonical guides. They are the full rules.
 
-- [The `/pdd` skill](../skills/pdd/SKILL.md): the steps for `product`, `bug`, `feature` and `small-change`.
-- [Prompting guide for agents](../skills/pdd/references/prompting.md): module ownership, `// Prompt:` headers, ports/CLI, and approvals.
-- [Story guide](../skills/pdd/references/stories.md): Stories, test files, simulation bindings, and checks.
-- [Product roadmaps](../skills/pdd/references/product.md): maps, plans, contracts, and `product/architecture.md`.
-- [UI and screens](../skills/pdd/references/ui-and-screens.md): screens, `.ui.svg` drawings, and live previews.
-- [Verification](../skills/pdd/references/verification.md): real-path tests, property checks, and `pdd prove`.
+- [The `/pdd` skill](../skills/pdd/SKILL.md): step-by-step workflow for `product`, `bug`, `feature`, and `small-change`.
+- [Prompting guide for agents](../skills/pdd/references/prompting.md): module ownership, `// Prompt:` headers, `<details>` spine, ports/CLI, `kind: native-only`, and approvals.
+- [Story guide](../skills/pdd/references/stories.md): Stories, compact scenario JSON, simulation bindings, and `--live-local`.
+- [Product roadmaps](../skills/pdd/references/product.md): maps, plans, topic contracts, and `product/architecture.md`.
+- [UI and screens](../skills/pdd/references/ui-and-screens.md): screens in prose, `.ui.svg` mockups, timers, keys, and live runs.
+- [Verification](../skills/pdd/references/verification.md): real-path tests, property checks, Deliberate-Break Probe, and `pdd prove`.
 - [Review](../skills/pdd/references/review.md): reader checks, `pdd lint --ai`, premise challenge, and blind review.
+- [The `/autopilot` skill](../skills/autopilot/SKILL.md): autonomous GitHub issue-to-PR workflow and playbooks.
 
 ## Advanced reference
 
-- [CLI details](cli-internals.md): exact limits, file formats, caches, waits and recovery steps.
-- [Interpreter boundaries](runtime-boundaries.md): what the interpreter can and cannot run.
-- [Interpreter capacity and retries](lint-capacity.md): wait queues, slot limits and retries.
-- [Runtime bindings](runtime-bindings.md) and [Runtime interface admission](runtime-interface-admission.md): how resources bind.
-- [Prompt re-entry verification](prompt-reentry-verification.md): checks after an edit to a prompt.
+- [CLI details](cli-internals.md): Rust workspace architecture, `@promptdriven/runtime-client` seam, limits, file formats, caches, waits, and recovery steps.

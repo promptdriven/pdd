@@ -31,18 +31,11 @@
     "docs/cli.md",
     "docs/cli-internals.md",
     "docs/workflows.md",
-    "docs/runtime-boundaries.md",
     "docs/build-a-whole-product.md",
     "docs/ISSUES.md",
-    "docs/lint-capacity.md",
-    "docs/runtime-bindings.md",
-    "docs/runtime-interface-admission.md",
-    "docs/prompt-reentry-verification.md",
     "skills/",
     "examples/",
-    "runtime-jit/",
-    "test/runtime/fake-*.json",
-    "user_stories/fake-*.md"
+    "runtime-jit/"
   ],
   "scripts": {
     "test": "cargo test --locked --workspace && npm run test:tooling",

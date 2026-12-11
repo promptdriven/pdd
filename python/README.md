@@ -6,52 +6,42 @@
 
 <p align="center">
   <strong>Run your prompts before code exists.</strong><br>
-  <code>pdd-cli</code> runs inside Claude Code, Codex, and Antigravity — program and verify behavior in plain English prompts before generating code.
+  <code>pdd-cli</code> works inside Codex, Claude Code, Gemini CLI, and Antigravity — write plain-English prompts and Stories, verify behavior live on the Prompt Interpreter, and ship code proved against them.
 </p>
 
 <p align="center">
   <a href="https://pypi.org/project/pdd-cli/"><img src="https://img.shields.io/pypi/v/pdd-cli?style=flat-square&label=pypi&labelColor=0A0A23&color=0891B2" alt="PyPI version"></a>
   <a href="https://www.npmjs.com/package/@promptdriven/pdd"><img src="https://img.shields.io/npm/v/%40promptdriven%2Fpdd?style=flat-square&label=npm&labelColor=0A0A23&color=0891B2" alt="npm version"></a>
-  <a href="https://github.com/promptdriven/pdd/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/promptdriven/pdd/ci.yml?branch=main&style=flat-square&label=ci&labelColor=0A0A23" alt="CI status"></a>
+  <a href="https://github.com/promptdriven/pdd/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/promptdriven/pdd/ci.yml?branch=main&style=flat-square&label=ci&labelColor=0A0A23&color=0891B2" alt="CI status"></a>
   <a href="https://github.com/promptdriven/pdd/blob/main/LICENSE"><img src="https://img.shields.io/github/license/promptdriven/pdd?style=flat-square&label=license&labelColor=0A0A23&color=0891B2" alt="MIT license"></a>
   <a href="https://discord.gg/Yp4RTh8bG7"><img src="https://img.shields.io/badge/discord-join-5865F2?style=flat-square&logo=discord&logoColor=white&labelColor=0A0A23" alt="Discord"></a>
 </p>
 
 ## Why Prompt-Driven Development
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-why-light.gif" alt="Animated timeline: ship 4 times faster with about 80 percent less AI spend" width="890">
-</p>
-
-<p align="center"><sub>Model of one task with five prompt mistakes. Not a benchmark — your numbers will differ.</sub></p>
-
-- **Catch mistakes before coding:** Preview your app, CLI, or API directly from your prompts.
+- **Catch mistakes before coding:** Preview your app, CLI, or API directly from plain-English prompts and `.ui.svg` drawings before generating code.
 - **Skip hours of rework:** Fix wrong ideas in prompts instead of looping through full code-and-review rounds.
-- **Prove the real code:** Prompts stay the source of truth, and automated checks verify your code matches the prompts.
+- **Prove the real code:** Prompts stay the source of truth, `pdd draw` renders scannable `<stem>.prompt.svg` cards, and `pdd prove` checks real code against your base branch.
 
 ## How it works
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-steps-light.png" alt="Step 1: ask your agent. Step 2: try a working preview before coding. Step 3: ship verified code." width="890">
-</p>
-
-- **Runs inside your coding agent:** Keep working in Claude Code or Codex — no new harness or CLI workflow to memorize.
-- **Test behavior before writing code:** Click through the live preview and adjust your prompts until it feels right.
-- **Ship verified code:** Once your prompts feel right, your agent builds the code, verifies it against your prompts, and can open a PR when you're ready.
+- **Runs inside your coding agent:** Keep working in Codex, Claude Code, Gemini CLI, or Antigravity with `/pdd` (`$pdd` in Codex) and `/autopilot` (`$autopilot` in Codex).
+- **Test behavior before writing code:** Run live previews on the Prompt Interpreter (`pdd run`, `pdd test`) and adjust prompts until every Story passes.
+- **Ship verified code:** Once your prompts feel right, build the code, verify it with `pdd lint`, `pdd draw --check`, and `pdd prove`, and open a PR when ready.
 
 ## Quick start
 
-1. **Paste this into Claude Code or Codex:**
+1. **Install the native wheel and run setup:**
 
-   ```text
-   Install and set up pdd-cli
+   ```sh
+   uv tool install pdd-cli && pdd setup
    ```
 
-   <sub>Or run in your terminal: <code>uv tool install pdd-cli &amp;&amp; pdd setup</code> (or <code>pip install pdd-cli &amp;&amp; pdd setup</code>). Wheels for macOS, Linux (x64, arm64) and Windows x64.</sub>
+   <sub>Or with pip: <code>pip install pdd-cli &amp;&amp; pdd setup</code>. Prebuilt native wheels ship for macOS, Linux (x64, arm64), and Windows x64.</sub>
 
-2. **Sign in for live previews (optional):** Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account as `gh auth login`. Approved accounts connect within 1 minute. Local PDD needs no account.
+2. **Sign in for live previews (optional):** Run `gh auth login`, then run `pdd request-access` to apply for PDD Cloud access (check status anytime with `pdd request-access --status`). Offline PDD commands need no account.
 
-3. **Open a new chat in any repo and run:**
+3. **Open a new chat in Codex, Claude Code, Gemini CLI, or Antigravity and run:**
 
    ```text
    /pdd Build a Tic-Tac-Toe game with turn tracking, win highlighting, and a New Game button
@@ -59,17 +49,20 @@
 
    <sub>In Codex, type <code>$pdd</code> instead of <code>/pdd</code>.</sub>
 
-The wheel needs no Node.js. Opt-in Client JIT (`pdd jit ...`, `pdd test --jit`) needs Node.js 22+ and the Client JIT host from the npm package (`runtime-jit/`): install `@promptdriven/pdd` from npm, or set `PDD_JIT_BRIDGE_PATH` to its `runtime-jit/bridge.mjs`.
+## Runtime requirements
+
+- **Offline commands** (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) run natively from the compiled Rust binary in the wheel with **no Node.js required**.
+- **Hosted Prompt Interpreter & Client JIT commands** (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`, `pdd jit ...`, `pdd test --jit`) require **Node.js >= 22.16.0** (`pdd setup` pre-stages `@promptdriven/runtime-client`). Client JIT also uses the local host from the npm package (`runtime-jit/`), or `PDD_JIT_BRIDGE_PATH` pointing to its `runtime-jit/bridge.mjs`.
 
 ## Docs
 
 - [**Usage guide**](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md) — From install to pull request in five steps.
-- [**Prompting guide**](https://github.com/promptdriven/pdd/blob/main/docs/PROMPTING.md) — Real examples of prompts and Stories, and how to review them.
-- [**CLI reference**](https://github.com/promptdriven/pdd/blob/main/docs/cli.md) — A 7-command cheat sheet, then every command.
-- [**Autopilot**](https://github.com/promptdriven/pdd/blob/main/docs/AUTOPILOT.md) — Let PDD work on your GitHub issues automatically.
+- [**Prompting guide**](https://github.com/promptdriven/pdd/blob/main/docs/PROMPTING.md) — Real examples of prompts, `.prompt.svg` cards, and Stories.
+- [**CLI reference**](https://github.com/promptdriven/pdd/blob/main/docs/cli.md) — Everyday commands and complete reference.
+- [**Autopilot**](https://github.com/promptdriven/pdd/blob/main/docs/AUTOPILOT.md) — Skills-only `/autopilot` with native subagents, optional `pdd install herdr`, and `pdd metrics`.
 - [**Troubleshooting**](https://github.com/promptdriven/pdd/blob/main/docs/TROUBLESHOOTING.md) — Run `pdd doctor`, then find your fix.
-- [**Contributing**](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md) — Set up in 2 minutes, run the tests, and open a pull request.
+- [**Contributing**](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md) — Build, test, and open a pull request.
 
 [GitHub](https://github.com/promptdriven/pdd) · [Discord](https://discord.gg/Yp4RTh8bG7) · [Releases](https://github.com/promptdriven/pdd/releases) · [promptdriven.ai](https://promptdriven.ai) · [MIT license](https://github.com/promptdriven/pdd/blob/main/LICENSE)
 
-<sub>Have <code>pdd-cli</code> 0.0.x? Version 0.1 is a different tool with other commands. Stay on 0.0.x with <code>pip install "pdd-cli&lt;0.1"</code>.</sub>
+<sub>Need the legacy Python <code>0.0.x</code> CLI? Pin it with <code>pip install "pdd-cli&lt;0.1"</code>.</sub>

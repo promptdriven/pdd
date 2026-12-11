@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prove.prompt.md
+
 use crate::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use crate::git::git_root;
 use serde::Serialize;

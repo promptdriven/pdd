@@ -1,75 +1,83 @@
 # Local argument parser
 
-Own `src/argument-parser.mjs`; export `CommandInputError` (exitCode 2) and `parseArgv(argv, { resolveTarget } = {})`. Use only `PUBLIC_COMMAND_ROUTES` and `REMOVED_COMMANDS` from the [Command catalog](command-catalog.prompt.md) to resolve exact prefixes, direct Prompt Interpreter invocations, and declared operand/flag types with zero filesystem I/O inside this module. Return a fresh immutable local plan `{commandId, local, operands, options}` (or help plan). Do not emit service-adapter arguments or dispositions, private validators, or an execution-service enum.
+Turns raw `pdd` command-line arguments into a validated execution or help plan against the command catalog with zero filesystem, Git, or network I/O.
 
-Empty argv, root `--help`/`-h`/`-help`/`help`, `pdd help --help` (`-h`/`-help`), `pdd help all` / `pdd --help --all` (setting `all: true` and `showAll: true`), a [help topic](#help-topics), known exact command/group help (with optional `--all`, e.g., `pdd test --help --all`, `pdd test --all --help`, `pdd help test --all`, `pdd lint --help --all`, `pdd . --help --all`, setting `all: true` and `showAll: true` to reveal full and hidden forms), bare `pdd product` (returning focused product help `helpPrefix: ['product']`), and direct interpreter help (`pdd . --help`, `pdd help .`, or valid leading direct interpreter options followed by a help flag) succeed; `-help` is accepted wherever `--help` is. `pdd all` remains an unknown command (exit 2). A first word that is no known command, no removed command, no direct prompt/`.` target, no matched local Story/prompt stem from optional `resolveTarget`, and no option refuses with exactly `Unknown command "WORD". Run pdd --help to see the commands.`, with control characters in `WORD` shown as spaces. Trailing help flags use the same unknown-command diagnostic and exit code 2. The catalog's ordinary version route accepts no unrelated arguments; `version.detailed` (`-VV`) accepts optional `--verbose` and `--json`. `completion` requires exactly `bash` or `zsh`. Tool routes return the entire tail as operands with empty options, including all help/version flags, empty strings, and every `--`. `pdd help TOOL` is still PDD catalog help. The separate `accounts.codex` passthrough route keeps its own focused help handling and strips at most one initial `--`. Direct prompt file execution keeps its existing passthrough rules. Unknown/duplicate options, NUL/nonstrings, missing/extra operands, and excluded commands refuse clearly without printing raw invalid input. Never mutate the caller's array. A help flag cannot hide invalid trailing arguments.
+Loose argument parsing lets typos run the wrong command, lets a trailing `--help` hide broken options, or prints unsafe terminal control characters. Strict pure parsing rejects invalid or retired commands before any side effect can happen.
 
-## Authoring
+**In short**
+- Starts whenever a person or script invokes `pdd` with any argument array.
+- Limits: zero filesystem, Git, or network I/O; never changes `argv`; every invalid or retired command exits `2`.
+- When it says no: it returns `command_input_error` (exit `2`) with a clean guidance line and never echoes raw unsafe bytes.
 
-Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before authoring prompts or Stories. Follow the [public boundary](public-boundary.prompt.md) for scope and shared local command policy.
+![Inputs, outputs and dependencies of cli/argument-parser](argument-parser.prompt.svg)
 
-## Removed names
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-Check for removed commands first, before any other rule, also right after `help`:
+## Interface
 
-1. Route-owned removed words ([Names](command-catalog.prompt.md#names)): `check` is a known first word, so it never gets `Unknown command` and never runs. Every input whose command word is `check` (`pdd check …`, `pdd help check`) throws `CommandInputError` (exit 2) with one line:
-
-| Input | Line |
-|---|---|
-| `check`, and `--lint` is one of the words after it | `pdd check --lint was removed. Use pdd lint.` |
-| `check`, any other words | `pdd check was removed. Use pdd test.` |
-
-2. Standalone retired commands (`REMOVED_COMMANDS` in the catalog): every input whose command prefix is `simulate`, `sim`, `try`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product contracts`, or `files` (with any subcommand, operands, flags, invalid options, or after `help`) throws `CommandInputError` (exit 2) with one line and zero side effects:
-
-| Input | Line |
-|---|---|
-| `simulate`, any words | `pdd simulate was removed. Run pdd <PROMPT.md|STORY> instead.` |
-| `sim`, any words | `pdd sim was removed. Run pdd <PROMPT.md|STORY> instead.` |
-| `try`, any words | `pdd try was removed. Run pdd <PROMPT.md|STORY> instead.` |
-| `workflow`, any words | Actionable pointer to `/pdd` (or `$pdd`), `pdd prove`, and `pdd autopilot`. |
-| `approve`, any words | Actionable pointer to review and approve prompt changes directly in chat or GitHub PR review. |
-| `graph` or `autopilot graph`, any words | Actionable pointer to `pdd autopilot cluster` or GitHub native issue dependencies. |
-| `contracts` or `product contracts`, any words | Actionable pointer to link `contracts/*.md` under `## Dependencies` and run `pdd lint`. |
-| `files`, any words | `pdd files was removed. Run pdd status --files instead.` |
-
-## Help topics
-
-A help topic is a word after `help` that the catalog's `help` route lists as a topic (`prompting`). `pdd help prompting`, exactly these two words, returns the help plan with an empty `helpPrefix` and `topic: 'prompting'`. Any other word after the topic, also a help flag, is unsupported input (exit 2). A topic is no command: `pdd prompting` gets `Unknown command`, and `pdd prompting --help` refuses with exit 2.
-
-## Quiet names
-
-A quiet alias (`-V` for `--version`, `upgrade` for `update`) parses like the prefix of its route: same operands, options, validation, help, and plan, with nothing added. No plan has a `notice`.
-
-## Direct prompt and Story execution
-
-After removed commands, help, and all explicit subcommands (`prefix.length > 0`), `parseArgv` recognizes direct Prompt Interpreter invocations (route `id: 'try'`, `local: 'runtime-try'`) in this exact order:
-
-1. **Direct prompt file target (`*.prompt.md` with non-blank stem and not starting with `-`), with optional Python-style prefix options:**
-   - Leading options before the `.prompt.md` target belong strictly to `pdd` (validated against the `try` route's options; unknown/duplicate/invalid values refuse with exit 2). Flag-like tokens starting with `-` (such as `--foo.prompt.md` or `-x.prompt.md`) and blank stems (`"   .prompt.md"`) are never treated as file targets.
-   - After the `.prompt.md` target:
-     - If the first trailing token is `--`, consume that one `--` delimiter and pass all remaining tokens verbatim after the file operand.
-     - Else if every trailing token parses cleanly as trailing PDD interactive options (`--agent`, `--tab`, `--new`, `--fresh`, `--live-local`, `--command-manifest`, `--allow-live-writes`, `--page`, `--cli`, `--shell`, `--serve`, `--allow-origins`, `--trust-proxy`, `--serve-token`, `--serve-header`, `--max-calls`, `--maintenance-timeout`, `--fail-fast`, `--no-open`, `--stop`, `--app-map`, `--no-wait`, with zero extra positional tokens, valid values, and no duplicates with prefix options), merge them into `options` with `operands: [file]`.
-     - Otherwise pass every trailing token verbatim after `file` in `operands` (including `--help`, `--flag`, empty strings, and positional arguments).
-2. **Direct `app-map.json` target (not starting with `-`):** `pdd [OPTIONS] <path/app-map.json> [OPTIONS]` parses strictly against the `try` route (1 operand + valid `try` options; trailing `--help`/`-h`/`-help` returns focused help `helpPrefix: ['.']`; extra positional arguments refuse with exit 2).
-3. **Whole-project `.` target:** `pdd . [OPTIONS]` (or `pdd [OPTIONS] . [OPTIONS]`) normalizes to `operands: []` with validated `try` options; trailing `--help`/`-h`/`-help` returns focused direct-execution help (`helpPrefix: ['.']`).
-4. **Leading direct interpreter options without a file target:** `pdd --product ...`, `pdd --stop [TARGET]`, `pdd --save-last [STORY]`, `pdd --page [TARGET]`, `pdd --cli [--shell] [TARGET]`, `pdd --serve [PORT] [TARGET]`, `pdd --fresh [TARGET]`, etc. validate prefix options strictly against the `try` route. Unknown leading flags (such as `--no-such-flag` or `--skill`) refuse with exit 2. When `--stop`, `--save-last`, or `--product` is already present in prefix options, parse remaining arguments strictly against `parseDirectTail` (max 1 operand, never rewriting a bare Story/stem name to a `.prompt.md` file or swallowing `--help` as a program arg). Otherwise, when a bare operand follows valid prefix options and `resolveTarget(word)` returns `{ kind: 'prompt', operand }`, parse as a direct prompt file target with those prefix options so `pdd --fresh todo add "Buy milk"` passes program args cleanly. A trailing help flag after valid direct interpreter options (with no `.prompt.md`/resolved-prompt target before it) returns `helpPrefix: ['.']`.
-5. **Bare target resolution via pure injected `resolveTarget(word)`:** When `argv[0]` is a bare word not matched above and `typeof resolveTarget === 'function'`, call `resolveTarget(argv[0])`. If it returns `{ kind: 'prompt', operand }`, parse as a direct prompt file target using `operand`; if it returns `{ kind: 'story', operand }`, parse `[operand, ...argv.slice(1)]` strictly against the `try` route (1 operand + valid `try` options, or focused help on trailing help flag). Otherwise refuse with `Unknown command "WORD". Run pdd --help to see the commands.`
-
-## Argument validation
-
-Routes accept exactly their catalogued operands and options:
-- `text`: any one nonblank value, preserving exact bytes including leading/trailing spaces and option-like strings such as `--help`. When the catalog marks an option `repeat: true`, repeated occurrences accumulate into a frozen array of strings in invocation order; all non-repeating options still refuse duplicates with exit 2.
-- `text-list`: one or more nonblank words up to the next `-` token or end of argv.
-- `integer`: decimal digits with no sign and no leading zero (`0` only when `min` is `0`), within `min..max`.
-- `optional-integer`: consumes the next token when decimal digits within `min..max`, else stores the catalog default string.
-- `optional-text`: consumes the next token when present and not starting with `-` (nonblank), else stores Boolean `true`.
-- `uuid`: standard 8-4-4-4-12 hex UUID.
-- `uuid-or-batch`: standard 8-4-4-4-12 hex UUID or local batch ID (`YYYYMMDD-HHMMSS-xxxx`).
-- `value`: exact match against `option.choices`.
-- `issue` operand: positive number, `owner/repo#number`, or GitHub issue URL.
-- Routes whose last operand is repeated `text` accept `--` to end options.
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `parseArgv` | [CliInvocation](../../contracts/cli.md#cliinvocation) | `{ commandId, local, operands: text[], options, helpPrefix?, topic?, all?, showAll? }` | `command_input_error` | `command-catalog.find_route`, `command-catalog.removed_command_message` |
 
 ## Dependencies
 
-- [Command catalog](command-catalog.prompt.md): required authoring/generation/runtime/verification/testing context for `PUBLIC_COMMAND_ROUTES`, `REMOVED_COMMANDS`, exact prefixes, operand/option declarations, and local dispositions.
-- [Runtime seam](runtime-seam.prompt.md): owns downstream combination checks for `test`, `lint`, and direct Prompt Interpreter execution; parsing never imports it.
+- [Local command catalog](command-catalog.prompt.md)
+- [CliCommandSpec](../../contracts/cli.md#clicommandspec)
+- [CliInvocation](../../contracts/cli.md#cliinvocation)
+
+</details>
+
+## One command parse with Sam
+
+Sam runs `pdd prompts/orders.prompt.md --fresh -- --verbose`. The parser checks retired commands first, finds none, and matches the direct `.prompt.md` file target. It validates `--fresh` as a direct-run option, consumes the `--` delimiter, and keeps `--verbose` verbatim as a program operand. It returns a frozen execution plan without mutating `argv` or reading a single file from disk.
+
+## Precedence, help, and special routes
+
+**Retired commands are refused first, and a trailing help flag never hides invalid flags or an unknown command.**
+
+Read these routes from top to bottom. The first match decides the result:
+
+| # | Input shape | Result |
+|---|---|---|
+| 1 | Non-string entry or NUL byte anywhere in `argv` | Refused with `command_input_error` (exit `2`) |
+| 2 | Retired command word at index `0` or right after `help` | Refused with the single-line pointer from `removed_command_message` (exit `2`) |
+| 3 | Empty `argv`, `--help`, `-h`, `-help`, `help`, `help --help`, `help all`, `--help --all`, known `<cmd> --help [--all]`, `help <cmd> [--all]`, or exact `help prompting` | Help plan (`all: true` and `showAll: true` when `all`/`--all` is given; `topic: "prompting"` for exact `help prompting`) |
+| 4 | `--version`, `-V`, `-VV`, `completion`, or tool passthrough (`codex`, `claude`, `agy`, `accounts codex`) | Special route rules below |
+| 5 | Explicit subcommand from the command catalog | Validated catalog execution plan |
+| 6 | Direct Prompt Interpreter target (`*.prompt.md`, `.`, leading direct-run options, or optional `resolveTarget(word)`) | Direct execution plan |
+| 7 | Anything else | Refused with `Unknown command "<sanitized>". Run pdd --help to see the commands.` (exit `2`) |
+
+Retired command refusals always take priority so removed words never run and never print help. `check` with `--lint` anywhere after refuses with `pdd check --lint was removed. Use pdd lint.`; any other `check` refuses with `pdd check was removed. Use pdd test.`; `files` refuses with `pdd files was removed. Run pdd status --files instead.`; `simulate`, `sim`, and other removed catalog words (such as `workflow`, `approve`, `graph`, `contracts`, `product`, or enabling legacy `accounts auto`) return their single-line catalog pointer to current commands (`/pdd`, `/autopilot`, `pdd <PROMPT.md|STORY>`, `pdd status`, `pdd lint`, `pdd prove`, `pdd-codex`, or `pdd-claude`).
+
+For example: Sam runs `pdd help check --lint`; rule 2 fires before rule 3, so it refuses with `pdd check --lint was removed. Use pdd lint.` instead of printing help.
+
+Special route rules:
+
+- Help topics: any extra token after `pdd help prompting` exits `2`, and bare `pdd prompting` refuses with `Unknown command "prompting". Run pdd --help to see the commands.` Known command or group help accepts `--all` in either order (for example `pdd test --help --all`, `pdd help test --all`, and `pdd . --help --all`).
+- Version and completion: `--version` and quiet `-V` reject any extra flag or operand (`Unsupported command or options in pdd. Run pdd --help for local authoring tools.`). Detailed `-VV` accepts only optional `--verbose` and `--json`. `completion` accepts only `bash` or `zsh`.
+- Tool passthrough: `codex`, `claude`, and `agy` keep their entire trailing argument list verbatim (including `--`, help or version flags, and empty strings), while `pdd help <tool>` still shows catalog help. `accounts codex` strips at most one leading `--`.
+- Direct Prompt Interpreter targets match in order: (1) a `*.prompt.md` file with a non-blank stem not starting with `-` (leading PDD options validated; after the file, one `--` passes remaining tokens verbatim, else valid trailing interactive options merge when zero extra positionals appear, else trailing tokens stay verbatim as operands); (2) whole-project `.` normalized to empty `operands` (`pdd . --help` returns focused direct-run help); (3) leading valid direct-run options (`--fresh`, `--cli`, `--shell`, `--page`, `--serve`, `--stop`, `--save-last`, `--live-local`) with an optional target operand; (4) an optional pure `resolveTarget(word)` callback returning `{ kind: "prompt" | "story", operand }`.
+
+## Validating options and building the plan
+
+### `parseArgv`
+
+Parses `argv` against the catalog and returns a frozen `{ commandId, local, operands, options }` plan (plus `helpPrefix`, `topic`, `all`, and `showAll` on help plans), or fails with `command_input_error` (exit `2`).
+
+**Every option value is checked against its exact catalog type, and control characters in unknown commands are replaced with spaces before printing.**
+
+Catalog option types:
+
+- `text`: non-blank, preserving exact bytes; collects into an array when `repeat: true`.
+- `text-list`: list of non-blank text values.
+- `integer`: whole number with no sign and no leading zero inside `min..max`; `optional-integer` and `optional-text` allow omission.
+- `uuid`: standard UUID; `uuid-or-batch` accepts a UUID or `YYYYMMDD-HHMMSS-xxxx`.
+- `value`: must match one of the option's exact `choices`.
+- `issue`: positive integer, `owner/repo#N`, or a GitHub issue URL.
+
+For example: Sam passes `--max-calls 010` where `max-calls` is an `integer` option; because `010` has a leading zero, `parseArgv` says no with `command_input_error` and exit `2`.
+
+It says no when:
+
+- `argv` contains a non-string entry, a NUL byte, a retired command, an unknown command, an unknown option, a duplicate non-repeating option, a bad typed value, or missing or extra operands → `command_input_error`
