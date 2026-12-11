@@ -206,6 +206,32 @@ struct InternalRecord {
     volta_home: Option<String>,
 }
 
+/// When `pdd` was launched via the npm native launcher (`PDD_LAUNCHER=npm-native`)
+/// from a platform package (`.../node_modules/@promptdriven/pdd-<os>-<cpu>/bin/pdd`),
+/// returns `<package_root>/bin/pdd.mjs` so `pdd setup` and `pdd doctor` agree on
+/// the user-facing npm entrypoint rather than the internal platform binary.
+/// A `pdd` started some other way can inherit `PDD_LAUNCHER` from an npm-launched
+/// parent, so this also requires that `current_bin` sits inside a platform package.
+pub(crate) fn resolve_npm_launcher_entry(
+    current_bin: Option<&Path>,
+    package_root: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    if env.get("PDD_LAUNCHER").map(String::as_str) != Some("npm-native") {
+        return None;
+    }
+    let in_platform_package = current_bin.is_some_and(|bin| {
+        let real = safe_realpath(bin).unwrap_or_else(|| bin.to_path_buf());
+        norm_path(&real.to_string_lossy()).contains("/node_modules/@promptdriven/pdd-")
+    });
+    if !in_platform_package {
+        return None;
+    }
+    package_root
+        .map(|r| r.join("bin/pdd.mjs"))
+        .filter(|entry| entry.is_file())
+}
+
 pub fn diagnose_host_installs(opts: &DiagnoseHostOptions<'_>) -> HostInstallDiagnosis {
     let home = resolve_safe_home(opts.home, opts.env);
     let timeout = clamp_timeout(opts.probe_timeout_ms);
@@ -220,19 +246,7 @@ pub fn diagnose_host_installs(opts: &DiagnoseHostOptions<'_>) -> HostInstallDiag
     let spawn_fn: ProbeSpawnFn<'_> = opts.spawn_override.unwrap_or(&default_spawn);
 
     let default_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pdd"));
-    // Started by the npm launcher, the install the person runs is the package's bin/pdd.mjs,
-    // not the platform binary inside node_modules/@promptdriven/pdd-<os>-<cpu>/bin/.
-    // A pdd started some other way can inherit PDD_LAUNCHER from an npm-launched parent, so
-    // also require that the running binary sits in a platform package.
-    let in_platform_package = opts.current_bin.is_some_and(|bin| {
-        let real = safe_realpath(bin).unwrap_or_else(|| bin.to_path_buf());
-        norm_path(&real.to_string_lossy()).contains("/node_modules/@promptdriven/pdd-")
-    });
-    let npm_entry = (in_platform_package
-        && opts.env.get("PDD_LAUNCHER").map(String::as_str) == Some("npm-native"))
-    .then(|| opts.package_root.map(|r| r.join("bin/pdd.mjs")))
-    .flatten()
-    .filter(|entry| entry.is_file());
+    let npm_entry = resolve_npm_launcher_entry(opts.current_bin, opts.package_root, opts.env);
     let current_bin = npm_entry
         .or_else(|| opts.current_bin.map(Path::to_path_buf))
         .or_else(|| opts.package_root.map(|r| r.join("bin/pdd.mjs")))

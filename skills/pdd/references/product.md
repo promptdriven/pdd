@@ -38,7 +38,7 @@ Start with `# <Product name>: plan` (optional `Through: prompt-pr|code` before t
 | `## Runs` | `Run`, `Part`, `Slice`, `Stories`, `Needs`, `Shared surfaces` *(optional)* |
 | `## Prompts` | List each part's checkable `.prompt.md` files and `kind: native-only` boundary specs, plus how parts start and wire together |
 
-- Name cross-part boundary operations in `What crosses` using dotted `<part>/<prompt>.<op>` or `<prompt>.<op>` tokens so `pdd lint` catches unwired operations.
+- Describe what crosses each boundary in plain words (such as orders, status updates, or auth tokens) and link the shared topic contract in `Contract` so `pdd lint` checks cross-part boundaries and contract symmetry.
 - Write each `## Boundaries` row in the direction the connection opens (clients behind NAT dial the server; the server cannot dial them). Put message shapes for every cross-part socket, HTTP stream, or SSE channel in one shared topic contract that both parts link.
 - Split code generation along part and build boundaries. A single-part run writes code only inside its own part's build module. Journey runs with `Part: all` wire parts together through their contracts.
 - Planned-run issues carry `<!-- pdd-product: run=RUN -->` on its own line (case-sensitive).
@@ -61,7 +61,7 @@ Writer: server. One customer's order and its status.
 | status | text | yes | `Ordered`, `Ready` or `Refused`. |
 ```
 
-Link related entities in `Rules` using `#entity` anchors such as `#orderrequest` within the topic or a relative file-and-section link across topics. Readers of these tables accept unknown columns and empty `Rules` cells. The table is the one source for each topic entity. Repos with existing `$contract` references can keep their H3 sections with one fenced JSON schema per section.
+Link related entities in `Rules` using `#entity` anchors such as `#orderrequest` within the topic or a relative file-and-section link across topics. Readers of these tables accept unknown columns and empty `Rules` cells. The table is the one source for each topic entity.
 
 Keep `contracts/world.md` as an index. Under `## Who writes what`, use the table below with exactly one writer per key. Under `## Contract files`, list the topic files and link their records and messages by section. Put realistic starting data for runs and tests in `contracts/seed-world.json` (every top-level key matches a `Key` row in `contracts/world.md` `## Who writes what`). Stories can load it with `{"$seed": "contracts/seed-world.json", "set": {...}}`.
 
@@ -81,6 +81,6 @@ Describe the product's architecture in concise, diagram-first Markdown (most pro
 - **Journeys:** one `### J<n> — <name>` heading per `product/map.md` journey, with a short Mermaid `sequenceDiagram` or `flowchart` and up to 3 one-line bullets tracing user actions across parts to visible results (do not copy Story lists).
 - **Design rules:** crisp one-line bullets stating boundaries and cross-part invariants (prompts own the detailed rules; `product/architecture.md` holds the one-line summary).
 
-For a brand-new multi-part repo with no `README.md`, write a concise root `README.md` (~30–50 lines): `# <Product>` + one-sentence pitch; one horizontal row of 2–4 hero `.ui.svg` screens via `<p><img src="..." width="180" alt="..."></p>` (or `width="360"` for 2 desktop screens, or a 5–10 line CLI/API example for non-UI products); `## What it does` (3–5 user bullets); `## How it is built` (parts table + links to `product/architecture.md`, `product/map.md`, `product/plan.md`, `contracts/world.md` — never copy diagrams here); and `## Work on it with PDD` (exact runnable commands). Multi-screen UI products may keep a short `product/design.md` (see [ui-and-screens.md](ui-and-screens.md)); prompts and contracts never link `README.md` or `product/*.md` (0 bytes added to the 64 KiB cap).
+For a brand-new multi-part repo with no `README.md`, write a concise root `README.md` (~30–50 lines): `# <Product>` + one-sentence pitch; one horizontal row of 2–4 hero `.ui.svg` screens via `<p><img src="..." width="180" alt="..."></p>` (or `width="360"` for 2 desktop screens, or a 5–10 line CLI/API example for non-UI products); `## What it does` (3–5 user bullets); `## How it is built` (parts table + links to `product/architecture.md`, `product/map.md`, `product/plan.md`, `contracts/world.md` — never copy diagrams here); and `## Work on it with PDD` (exact runnable commands). Multi-screen UI products (2+ screens) keep a short `product/design.md` (see [ui-and-screens.md](ui-and-screens.md)); prompts and contracts never link `README.md` or `product/*.md` (0 bytes added to the 64 KiB cap).
 
 PDD never overwrites `product/architecture.md`. Use `pdd lint --ai product/architecture.md` for advisory semantic review.

@@ -10,7 +10,9 @@ use doctor::{
     has_gh_hosts_config, is_supported_node_version, probe_git_on_path, probe_node_version_on_path,
     GitProbeStatus, MIN_NODE_VERSION_STR,
 };
-use install::path_diag::{format_host_install_warnings, path_diagnostic, DiagnoseHostOptions};
+use install::path_diag::{
+    format_host_install_warnings, path_diagnostic, resolve_npm_launcher_entry, DiagnoseHostOptions,
+};
 use mcp::{setup_agent_mcp, SetupMcpOptions};
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::path::display_path;
@@ -23,6 +25,31 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+fn resolve_mcp_command_and_args(
+    current_bin: Option<&Path>,
+    package_root: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> (String, Vec<String>) {
+    let exe_fallback = std::env::current_exe().ok();
+    let effective_bin = current_bin.or(exe_fallback.as_deref());
+    if let Some(pdd_mjs) = resolve_npm_launcher_entry(effective_bin, package_root, env) {
+        let node_cmd = env
+            .get("PDD_NODE_EXEC_PATH")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && Path::new(s).is_absolute() && Path::new(s).is_file())
+            .map(str::to_string)
+            .unwrap_or_else(|| "node".to_string());
+        return (
+            node_cmd,
+            vec![pdd_mjs.to_string_lossy().into_owned(), "mcp".to_string()],
+        );
+    }
+    let pdd_exe = effective_bin
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pdd".to_string());
+    (pdd_exe, vec!["mcp".to_string()])
+}
 
 fn check_pdd_account_non_blocking(env: &BTreeMap<String, String>, home: &str) -> (bool, bool) {
     if env.get("GH_TOKEN").is_some_and(|s| !s.trim().is_empty())
@@ -652,19 +679,12 @@ where
     if !opts.update {
         let _ = writeln!(stdout, "\nStep 4/6 — MCP tools & runtime client");
     }
-    let pdd_exe = opts
-        .current_bin
-        .map(|p| p.to_string_lossy().into_owned())
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| "pdd".to_string());
+    let (pdd_command, pdd_args) =
+        resolve_mcp_command_and_args(opts.current_bin, opts.package_root, opts.env);
     let mcp_opts = SetupMcpOptions {
         env: opts.env,
-        pdd_command: pdd_exe,
-        pdd_args: vec!["mcp".to_string()],
+        pdd_command,
+        pdd_args,
         interactive: opts.interactive,
         yes: opts.yes,
         update_only: opts.update,
