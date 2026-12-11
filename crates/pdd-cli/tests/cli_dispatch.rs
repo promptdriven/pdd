@@ -1217,6 +1217,42 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     assert_eq!(bad_live_try.status.code(), Some(2));
 }
 
+/// Assert that stdout's `{label}: <path>` line names the same existing file as `expected`.
+///
+/// The CLI prints OS paths that may mix `\` and `/` on Windows, so compare
+/// canonicalized paths instead of raw strings.
+fn assert_stdout_names_existing_path(stdout: &str, label: &str, expected: &Path) {
+    let expected = fs::canonicalize(expected)
+        .unwrap_or_else(|err| panic!("expected {label} path is missing: {expected:?}: {err}"));
+    let printed = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{label}: ")))
+        .unwrap_or_else(|| panic!("missing `{label}:` line in stdout: {stdout}"));
+    let printed = std::path::PathBuf::from(printed.trim());
+    let actual = fs::canonicalize(&printed).unwrap_or_else(|err| {
+        panic!("printed {label} path does not name an existing file: {printed:?}: {err}")
+    });
+    assert_eq!(
+        actual, expected,
+        "unexpected {label} path in stdout: {stdout}"
+    );
+}
+
+/// Whether `text` contains `path` spelled with either separator style.
+///
+/// Windows accepts both `\` and `/`, so normalize only there; Unix text is
+/// compared exactly as printed.
+fn text_contains_path(text: &str, path: &Path) -> bool {
+    let normalize = |s: &str| {
+        if cfg!(windows) {
+            s.replace('\\', "/")
+        } else {
+            s.to_string()
+        }
+    };
+    normalize(text).contains(&normalize(&path.to_string_lossy()))
+}
+
 #[test]
 fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
     let sandbox = tempdir().unwrap();
@@ -1271,11 +1307,11 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            !stdout.contains(&work_str),
+            !text_contains_path(&stdout, &work_dir),
             "standalone help must never print cwd path ({work_str}): {stdout}"
         );
         assert!(
-            !stdout.contains(&cwd_fake_skill.to_string_lossy().into_owned()),
+            !text_contains_path(&stdout, &cwd_fake_skill),
             "must never print nonexistent cwd skill path: {stdout}"
         );
         assert!(
@@ -1319,17 +1355,11 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
         assert_eq!(out.status.code(), Some(0));
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            !stdout.contains(&work_str),
+            !text_contains_path(&stdout, &work_dir),
             "help must never use cwd path: {stdout}"
         );
-        assert!(
-            stdout.contains(&format!("Skill: {}", installed_skill.display())),
-            "expected installed skill path in stdout: {stdout}"
-        );
-        assert!(
-            stdout.contains(&format!("Prompting guide: {}", installed_guide.display())),
-            "expected installed guide path in stdout: {stdout}"
-        );
+        assert_stdout_names_existing_path(&stdout, "Skill", &installed_skill);
+        assert_stdout_names_existing_path(&stdout, "Prompting guide", &installed_guide);
     }
 
     // 3. `resolve_help_doc_paths` also discovers `~/.claude/skills/pdd` when `~/.agents` is absent.
@@ -1657,7 +1687,7 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
     )
     .unwrap();
 
-    // Install a canary `gh` ahead of `/usr/bin:/bin`: `git` works, while any `gh` call fails & logs!
+    // Install a canary `gh` ahead of the ambient PATH: `git` works, while any `gh` call fails & logs!
     let gh_log = tmp.path().join("gh-called.log");
     #[cfg(unix)]
     {
@@ -1676,8 +1706,22 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
         fs::set_permissions(&gh_spy, perms).unwrap();
     }
 
-    let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
-    let spy_path = format!("{}:{sys_path}", empty_bin.display());
+    // `env_clear()` below removes the environment; only the ambient PATH is reused,
+    // never the full environment. The gh canary directory stays first so a real gh
+    // can never execute, and join_paths keeps the platform separator (`;` on Windows).
+    let mut child_path_dirs = vec![empty_bin.clone()];
+    if let Some(path) = std::env::var_os("PATH") {
+        child_path_dirs.extend(std::env::split_paths(&path));
+    } else {
+        // Unix tools (git, sh) conventionally live in the system dirs; Windows
+        // needs no POSIX fallback when PATH is unset.
+        #[cfg(unix)]
+        child_path_dirs.extend([
+            std::path::PathBuf::from("/usr/bin"),
+            std::path::PathBuf::from("/bin"),
+        ]);
+    }
+    let child_path = std::env::join_paths(&child_path_dirs).expect("child PATH entries are valid");
     for (args, needle) in [
         (
             &["test", "--reconcile", batch_id, "--json"][..],
@@ -1704,7 +1748,7 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
             .env("PDD_STATE_DIR", &state)
             .env("PDD_RUNTIME_URL", "http://127.0.0.1:9")
             .env("PDD_NO_UPDATE_CHECK", "1")
-            .env("PATH", &spy_path)
+            .env("PATH", &child_path)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
