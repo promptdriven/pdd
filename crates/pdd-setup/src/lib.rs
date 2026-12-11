@@ -922,6 +922,11 @@ where
                 stdout,
                 "Done! Run `pdd doctor` anytime to verify your setup."
             );
+        } else if code == 0 {
+            let _ = writeln!(
+                stdout,
+                "Done! Fix the items above, then run `pdd doctor` to verify your setup."
+            );
         } else {
             let _ = writeln!(
                 stdout,
