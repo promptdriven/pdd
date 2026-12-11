@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use rustls::pki_types::pem::PemObject;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -317,7 +315,7 @@ fn oauth2_and_www_passthrough_preserves_third_party_traffic_and_isolates_gateway
     let fixture = write_fake_agy(
         tmp.path(),
         "agy-passthrough-fixture",
-        r#"exec "$AGY_TEST_EXE" --exact oauth2_and_www_passthrough_child --nocapture"#,
+        r#"exec "$AGY_TEST_EXE" --exact agy_proxy_oauth_passthrough_4113::oauth2_and_www_passthrough_child --nocapture"#,
     );
 
     let output = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))

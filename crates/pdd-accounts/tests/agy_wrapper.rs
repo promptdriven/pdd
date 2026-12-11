@@ -1647,3 +1647,6 @@ fn labelless_legacy_lease_forces_refresh_and_http_200_low_credit_invalidates_sha
 
 #[path = "support/agy_real_home_and_gc.rs"]
 mod agy_real_home_and_gc;
+
+#[path = "support/agy_proxy_oauth_passthrough_4113.rs"]
+mod agy_proxy_oauth_passthrough_4113;
