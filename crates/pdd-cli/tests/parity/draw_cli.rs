@@ -202,14 +202,14 @@ fn init_adds_prompt_svg_gitattributes_rule_idempotently() {
     assert!(
         first
             .stdout
-            .contains("*.prompt.svg linguist-generated=true"),
+            .contains("*.prompt.svg linguist-generated=true eol=lf"),
         "{}",
         first.stdout
     );
     let ga = fs::read_to_string(root.join(".gitattributes")).unwrap();
     assert_eq!(
         ga,
-        "* text=auto\r\n*.prompt.svg linguist-generated=true\r\n"
+        "* text=auto\r\n*.prompt.svg linguist-generated=true eol=lf\r\n"
     );
 
     // Second run is a no-op and does not duplicate the line.
@@ -222,4 +222,15 @@ fn init_adds_prompt_svg_gitattributes_rule_idempotently() {
     );
     let ga2 = fs::read_to_string(root.join(".gitattributes")).unwrap();
     assert_eq!(ga2, ga);
+
+    // Existing legacy rule without eol=lf is also recognized without duplicating.
+    fs::write(
+        root.join(".gitattributes"),
+        "* text=auto\n*.prompt.svg linguist-generated=true\n",
+    )
+    .unwrap();
+    let third = pdd(root, home.path(), &["init"]);
+    assert_eq!(third.code, 0, "{}{}", third.stdout, third.stderr);
+    let ga3 = fs::read_to_string(root.join(".gitattributes")).unwrap();
+    assert_eq!(ga3, "* text=auto\n*.prompt.svg linguist-generated=true\n");
 }

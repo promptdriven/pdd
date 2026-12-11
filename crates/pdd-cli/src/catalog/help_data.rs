@@ -168,7 +168,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "\n",
             "Add or refresh the four-line Prompt Space first block in AGENTS.md (and\n",
             "CLAUDE.md when Claude Code is detected or CLAUDE.md exists), ensure\n",
-            ".gitattributes marks *.prompt.svg as linguist-generated=true, and report\n",
+            ".gitattributes marks *.prompt.svg as linguist-generated=true eol=lf, and report\n",
             "the detected language and test command. Never edits root .gitignore.\n",
             "\n",
             "Examples:\n",

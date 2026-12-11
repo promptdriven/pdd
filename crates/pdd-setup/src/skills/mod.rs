@@ -16,7 +16,9 @@ pub use roots::{
 use bundled::{
     digest_dir, load_bundled_skills, read_package_version, write_skill_payload, BundledSkill,
 };
-use pdd_infra::fs_safe::{resolve_pdd_state_base, write_atomic_private};
+use pdd_infra::fs_safe::{
+    remove_symlink_cross_platform, resolve_pdd_state_base, write_atomic_private,
+};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -51,6 +53,7 @@ pub struct AgentSkillSetupResult {
     pub plugin_managed: bool,
     pub stale: Option<String>,
     pub stale_skills: Vec<StaleSkillEntry>,
+    pub collisions: Vec<PathBuf>,
     pub installed: Vec<PathBuf>,
     pub updated: Vec<PathBuf>,
     pub removed: Vec<PathBuf>,
@@ -478,6 +481,16 @@ pub(crate) fn has_skill(folder: &Path, name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn is_pdd_skill_copy(dest: &Path, digest: &str) -> bool {
+    has_marker_file(dest).unwrap_or(false)
+        || skill_frontmatter_version(dest).is_some()
+        || digest_dir(dest).is_ok_and(|d| d == digest)
+}
+
+fn is_unmarked_skill_collision(dest: &Path, digest: &str) -> bool {
+    fs::symlink_metadata(dest).is_ok() && !is_pdd_skill_copy(dest, digest)
+}
+
 fn env_get_case_insensitive<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
     env.get(key)
         .or_else(|| {
@@ -667,7 +680,11 @@ fn find_in(
 ) -> (Option<PathBuf>, Option<String>, Vec<StaleSkillEntry>) {
     let found = read
         .iter()
-        .find(|folder| skills.iter().all(|s| has_skill(folder, &s.name)))
+        .find(|folder| {
+            skills.iter().all(|s| {
+                has_skill(folder, &s.name) && is_pdd_skill_copy(&folder.join(&s.name), &s.digest)
+            })
+        })
         .cloned();
     let stale_skills: Vec<StaleSkillEntry> = match &found {
         Some(folder) => skills
@@ -700,7 +717,8 @@ fn remove_owned_retired_skills(root: &Path, ctx: &RetiredCtx) -> Result<Vec<Path
         let dest = root.join(name);
         match retired_entry_kind(&dest, ctx)? {
             Some(RetiredKind::Symlink) => {
-                fs::remove_file(&dest).map_err(|e| format!("unlink {}: {e}", dest.display()))?;
+                remove_symlink_cross_platform(&dest)
+                    .map_err(|e| format!("unlink {}: {e}", dest.display()))?;
                 removed.push(dest);
             }
             Some(RetiredKind::Dir) => {
@@ -759,6 +777,7 @@ fn setup_agent(
             plugin_managed: true,
             stale: None,
             stale_skills: Vec::new(),
+            collisions: Vec::new(),
             installed: Vec::new(),
             updated: Vec::new(),
             removed: Vec::new(),
@@ -778,6 +797,7 @@ fn setup_agent(
         plugin_managed: false,
         stale: None,
         stale_skills: Vec::new(),
+        collisions: Vec::new(),
         installed: Vec::new(),
         updated: Vec::new(),
         removed: Vec::new(),
@@ -796,10 +816,11 @@ fn setup_agent(
         res.stale_skills = stale_skills;
         if res.found.is_none() {
             for skill in skills {
-                if copy_state(&root.join(&skill.name), version, &skill.digest)?
-                    == CopyState::Missing
-                {
+                let dest = root.join(&skill.name);
+                if copy_state(&dest, version, &skill.digest)? == CopyState::Missing {
                     res.installed.push(copy_skill(skill, &root, version)?);
+                } else if is_unmarked_skill_collision(&dest, &skill.digest) {
+                    res.collisions.push(dest);
                 }
             }
         }
@@ -1333,22 +1354,23 @@ pub fn find_skills(
             .skills
             .iter()
             .filter_map(|s| {
-                if !has_skill(&folder, &s.name) {
+                let dest = folder.join(&s.name);
+                if !has_skill(&folder, &s.name) || !is_pdd_skill_copy(&dest, &s.digest) {
                     return None;
                 }
-                found_state(&folder.join(&s.name), &bundle.version, &s.digest).map(
-                    |(state, ver)| StaleSkillEntry {
-                        name: s.name.clone(),
-                        state,
-                        version: ver,
-                    },
-                )
+                found_state(&dest, &bundle.version, &s.digest).map(|(state, ver)| StaleSkillEntry {
+                    name: s.name.clone(),
+                    state,
+                    version: ver,
+                })
             })
             .collect();
         let retired_skills = find_retired_in(&folder, &ctx_for(Some(eff_scope)));
         let has_older = stale_skills.iter().any(|s| s.state == "older");
         if has_older || !retired_skills.is_empty() {
-            let has_any = bundle.skills.iter().any(|s| has_skill(&folder, &s.name));
+            let has_any = bundle.skills.iter().any(|s| {
+                has_skill(&folder, &s.name) && is_pdd_skill_copy(&folder.join(&s.name), &s.digest)
+            });
             let stale = if stale_skills.is_empty() {
                 None
             } else if stale_skills.iter().all(|s| s.state == "older") {

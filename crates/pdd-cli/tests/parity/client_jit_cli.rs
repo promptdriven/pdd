@@ -273,7 +273,7 @@ fn path_with(_sb: &Sandbox, first: &Path) -> String {
 #[test]
 fn ordinary_commands_never_start_node() {
     let sb = sandbox();
-    install_fake_node(&sb, "v22.14.0");
+    install_fake_node(&sb, "v22.16.0");
     let env = base_env(&sb, &path_with(&sb, &sb.fake_bin));
     for args in [
         &["--version"][..],
@@ -305,7 +305,7 @@ fn ordinary_commands_never_start_node() {
 #[test]
 fn usage_errors_exit_2_without_node() {
     let sb = sandbox();
-    install_fake_node(&sb, "v22.14.0");
+    install_fake_node(&sb, "v22.16.0");
     let env = base_env(&sb, &path_with(&sb, &sb.fake_bin));
     for args in [
         &["jit", "invalidate"][..],
@@ -345,6 +345,15 @@ fn old_or_missing_node_exits_2_with_one_line() {
     let calls = fs::read_to_string(&sb.marker).unwrap();
     assert!(calls.lines().all(|l| l == "--version"), "{calls}");
 
+    // Node 22.15.0 (below 22.16.0 floor) also exits 2 cleanly.
+    install_fake_node(&sb, "v22.15.0");
+    let out_22_15 = run_pdd(&["test", "--jit"], &sb.repo, &env);
+    assert_eq!(out_22_15.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out_22_15.stderr),
+        format!("{NODE_REQUIRED_MESSAGE}\n")
+    );
+
     // No node anywhere on PATH.
     let empty = sb.root.join("empty-bin");
     fs::create_dir_all(&empty).unwrap();
@@ -361,7 +370,7 @@ fn old_or_missing_node_exits_2_with_one_line() {
 #[test]
 fn missing_bridge_override_exits_2() {
     let sb = sandbox();
-    install_fake_node(&sb, "v22.14.0");
+    install_fake_node(&sb, "v22.16.0");
     let mut env = base_env(&sb, &path_with(&sb, &sb.fake_bin));
     env.insert(
         "PDD_JIT_BRIDGE_PATH".to_string(),
@@ -379,7 +388,7 @@ fn missing_bridge_override_exits_2() {
 #[test]
 fn fake_node_bridge_receives_argv_env_and_returns_exit_code() {
     let sb = sandbox();
-    install_fake_node(&sb, "v22.14.0");
+    install_fake_node(&sb, "v22.16.0");
     let bridge = sb.root.join("stub-bridge.mjs");
     fs::write(&bridge, "").unwrap();
     let mut env = base_env(&sb, &path_with(&sb, &sb.fake_bin));
@@ -590,7 +599,7 @@ fn jit_test_run(
 #[test]
 fn hosted_check_gets_runtime_url_and_token_offline_gets_neither() {
     let sb = sandbox();
-    install_fake_node(&sb, "v22.14.0");
+    install_fake_node(&sb, "v22.16.0");
     let repo = sb.repo.display().to_string();
 
     // Hosted: an explicit PDD_RUNTIME_TOKEN and the runtime URL reach the bridge.

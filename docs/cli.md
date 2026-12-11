@@ -37,7 +37,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | Command | What it does |
 |---|---|
 | `pdd setup [--yes] [--skills-dir PATH] [--skip-repo]` | Install or refresh PDD skills and offer MCP registration. In an interactive Git worktree outside CI, preview repository instruction edits and offer to apply them with a default-yes prompt. --skip-repo skips the offer. --yes applies only to MCP registration. |
-| `pdd init` | Add or refresh the four-line Prompt Space first block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists), add *.prompt.svg linguist-generated=true to .gitattributes, and report detected language and test command; never edits root .gitignore. |
+| `pdd init` | Add or refresh the four-line Prompt Space first block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists), add *.prompt.svg linguist-generated=true eol=lf to .gitattributes, and report detected language and test command; never edits root .gitignore. |
 | `pdd status [PATH...] [--json]` | Show a compact offline overview of prompts, Stories, tests, file ownership and pdd.json verify paths. No network or AI calls. |
 | `pdd status --files [--all] [--json]` | List discovered prompts, Stories, tests and orphans offline (groups folders with >20 items unless --all or --json is set; zero preflight or AI calls). |
 | `pdd status --changed [PATH...] [--from RANGE] [--branch] [--all] [--check] [--json]` | Inspect changed code files against their owning prompts and changed symbols using local Git and working files only (read-only, zero AI calls). --from, --branch, or --check implies --changed; --check fails with exit 1 on broken ownership links or stale legacy hashes. |
@@ -210,7 +210,7 @@ Most people do not need these commands. Open a group to see its table.
 <details>
 <summary><b>Cloud accounts:</b> <code>pdd accounts</code>, <code>pdd codex</code>, <code>pdd claude</code>, <code>pdd agy</code></summary>
 
-`pdd accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud. Your own `~/.codex/auth.json`, `~/.claude`, and Antigravity settings stay untouched. PDD never spends a usage-reset credit.
+`pdd accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud. Your own `~/.codex/auth.json`, `~/.claude`, and Antigravity settings stay untouched. PDD never spends a usage-reset credit automatically (only on explicit human `pdd accounts reset LABEL --yes`).
 
 <!-- BEGIN GENERATED: cli-commands:accounts -->
 | Command | What it does |

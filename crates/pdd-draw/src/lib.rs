@@ -660,7 +660,7 @@ pub fn draw_paths_in(
                     CardStatus::Failed
                 } else if opts.check {
                     match fs::read_to_string(&out_svg) {
-                        Ok(disk) if disk == r.svg => {
+                        Ok(disk) if normalize_lf(&disk) == r.svg => {
                             fresh += 1;
                             CardStatus::Fresh
                         }
@@ -784,4 +784,69 @@ pub fn draw_paths_in(
         orphan,
         failed,
     })
+}
+
+fn normalize_lf(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\r') {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+#[cfg(test)]
+mod crlf_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn draw_check_treats_crlf_svg_as_fresh_while_draw_writes_lf() {
+        let tmp = tempdir().unwrap();
+        let prompt_dir = tmp.path().join("prompts");
+        fs::create_dir_all(&prompt_dir).unwrap();
+        let prompt = prompt_dir.join("greet.prompt.md");
+        fs::write(
+            &prompt,
+            concat!(
+                "# Greet\n\n",
+                "Greets a person by name.\n\n",
+                "![Inputs, outputs and dependencies of greet](greet.prompt.svg)\n\n",
+                "<details>\n",
+                "<summary>Inputs, outputs &amp; dependencies</summary>\n\n",
+                "## Operations\n\n",
+                "| Operation | Takes | Returns | Calls |\n",
+                "|---|---|---|---|\n",
+                "| `greet` | `name` | `greeting` | — |\n\n",
+                "</details>\n",
+            ),
+        )
+        .unwrap();
+
+        let write_opts = DrawOptions {
+            check: false,
+            ..DrawOptions::default()
+        };
+        let wrote =
+            draw_paths_in(tmp.path(), std::slice::from_ref(&prompt_dir), &write_opts).unwrap();
+        assert!(wrote.ok && wrote.written == 1, "{wrote:?}");
+
+        let svg_path = prompt_dir.join("greet.prompt.svg");
+        let lf_svg = fs::read_to_string(&svg_path).unwrap();
+        assert!(!lf_svg.contains("\r\n"), "written SVG must use LF");
+
+        // Convert to Windows CRLF on disk and verify --check treats it as fresh.
+        let crlf_svg = lf_svg.replace('\n', "\r\n");
+        assert!(crlf_svg.contains("\r\n"));
+        fs::write(&svg_path, &crlf_svg).unwrap();
+
+        let check_opts = DrawOptions {
+            check: true,
+            ..DrawOptions::default()
+        };
+        let checked = draw_paths_in(tmp.path(), &[prompt_dir], &check_opts).unwrap();
+        assert!(
+            checked.ok && checked.fresh == 1 && checked.stale == 0,
+            "CRLF SVG should be fresh under --check: {checked:?}"
+        );
+    }
 }

@@ -822,13 +822,7 @@ fn match_tests_with_ctx(
             continue;
         }
         let raw_base = posix_basename(&path);
-        let base = raw_base
-            .strip_suffix(".json")
-            .or_else(|| {
-                (raw_base.len() >= 5
-                    && raw_base[raw_base.len() - 5..].eq_ignore_ascii_case(".json"))
-                .then(|| &raw_base[..raw_base.len() - 5])
-            })
+        let base = pdd_infra::path::strip_suffix_ascii_ci(raw_base, ".json")
             .unwrap_or(raw_base)
             .to_string();
         let owners = owner_names(&base, &names);

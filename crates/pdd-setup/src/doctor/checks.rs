@@ -132,6 +132,13 @@ fn inspect_skill_entry(
         }
     }
     let fm_ver = skill_frontmatter_version(dir);
+    if fm_ver.is_none() {
+        return SkillInspectResult {
+            state: "collision".to_string(),
+            version: None,
+            marked: false,
+        };
+    }
     let cmp = fm_ver
         .as_deref()
         .and_then(|v| compare_semver(v, bundled_version));
@@ -494,35 +501,54 @@ pub(super) fn check_skills_health(
                 Some("differs".to_string())
             };
             let stale_rem = if !stale_details.is_empty() {
+                let all_collisions = stale_details.iter().all(|(_, s, _, _)| s == "collision");
                 let has_missing = stale_details.iter().any(|(_, s, _, _)| s == "missing");
-                let r = if stale_details.iter().all(|(_, _, _, m)| !*m) {
-                    "npx skills add promptdriven/pdd -g"
+                let non_collision_unmarked = stale_details
+                    .iter()
+                    .filter(|(_, s, _, _)| s != "collision")
+                    .all(|(_, _, _, m)| !*m);
+                let r_opt = if all_collisions {
+                    None
+                } else if non_collision_unmarked {
+                    Some("npx skills add promptdriven/pdd -g")
                 } else if has_missing {
-                    "pdd setup --yes"
+                    Some("pdd setup --yes")
                 } else {
-                    "pdd setup"
+                    Some("pdd setup")
                 };
-                add_rem(r);
+                if let Some(r) = r_opt {
+                    add_rem(r);
+                }
                 let desc = stale_details
                     .iter()
-                    .map(|(n, s, v, _)| match v {
-                        Some(ver) => format!("{n} {s} ({})", clean_diag_text(ver)),
-                        None => format!("{n} {s}"),
+                    .map(|(n, s, v, _)| {
+                        if s == "collision" {
+                            format!("{n} name collision (non-PDD skill, left untouched)")
+                        } else {
+                            match v {
+                                Some(ver) => format!("{n} {s} ({})", clean_diag_text(ver)),
+                                None => format!("{n} {s}"),
+                            }
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
                 findings.push(DoctorFinding {
                     check: "skills".to_string(),
                     severity: "warn".to_string(),
-                    code: "skills-stale".to_string(),
+                    code: if all_collisions {
+                        "skills-collision".to_string()
+                    } else {
+                        "skills-stale".to_string()
+                    },
                     message: format!(
                         "{}: {desc}",
                         clean_diag_text(&shorten_home_path(&root_str, Some(home)))
                     ),
                     path: Some(root_str.clone()),
-                    remediation: Some(r.to_string()),
+                    remediation: r_opt.map(String::from),
                 });
-                Some(r.to_string())
+                r_opt.map(String::from)
             } else {
                 None
             };

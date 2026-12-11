@@ -85,7 +85,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[],
-        forms: &[HelpForm { form: "pdd init", description: "Add or refresh the four-line Prompt Space first block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists), add *.prompt.svg linguist-generated=true to .gitattributes, and report detected language and test command; never edits root .gitignore." }],
+        forms: &[HelpForm { form: "pdd init", description: "Add or refresh the four-line Prompt Space first block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists), add *.prompt.svg linguist-generated=true eol=lf to .gitattributes, and report detected language and test command; never edits root .gitignore." }],
         hidden_forms: &[],
     },
     RouteSpec {

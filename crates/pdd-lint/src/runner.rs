@@ -73,7 +73,7 @@ struct LintMetrics<'a> {
 }
 
 fn is_legacy_prompt_path(path: &str) -> bool {
-    path.len() > 7 && path[path.len() - 7..].eq_ignore_ascii_case(".prompt")
+    path.len() > 7 && pdd_infra::path::ends_with_ascii_ci(path, ".prompt")
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {

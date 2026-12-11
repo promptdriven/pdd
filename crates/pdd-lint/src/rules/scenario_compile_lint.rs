@@ -15,10 +15,13 @@ use pdd_core::scenario::{
 };
 use pdd_infra::path::{
     is_canonical_repo_path, join_posix, normalize_posix_path, posix_basename, posix_dirname,
+    strip_suffix_ascii_ci,
 };
 use pdd_infra::test_paths::is_candidate_scenario_json_path;
+use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 fn push_entry_seed(seeds: &mut Vec<String>, raw: &str) {
     let trimmed = raw.trim();
@@ -230,7 +233,7 @@ where
         candidates.push(rel_norm);
     }
     for cand in candidates {
-        let present = if visible_set.is_empty() {
+        let present = if visible_set.is_empty() || is_fixture_dir(&cand) {
             read_file(&cand).is_some()
         } else {
             visible_set.contains(&cand) && read_file(&cand).is_some()
@@ -343,6 +346,108 @@ fn push_file_seed_findings<F>(
             )
             .with_rerun("pdd lint"),
         );
+    }
+}
+
+fn validate_single_element_html_selector(raw: &str) -> Result<(), String> {
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static ID_RE: OnceLock<Regex> = OnceLock::new();
+    static CLS_RE: OnceLock<Regex> = OnceLock::new();
+    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
+
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return Err(
+            "HTML selector must be a tag string (such as \"button\" or \"button#start\")."
+                .to_string(),
+        );
+    }
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"^([a-zA-Z][a-zA-Z0-9-]*)").expect("valid"));
+    let Some(tag_cap) = tag_re.captures(rest) else {
+        let example = if raw.starts_with('#') {
+            format!("button{raw}")
+        } else if raw.starts_with('.') {
+            format!("div{raw}")
+        } else {
+            "button#id".to_string()
+        };
+        return Err(format!(
+            "HTML selector \"{raw}\" needs a tag name, such as \"{example}\"."
+        ));
+    };
+    rest = &rest[tag_cap[0].len()..];
+
+    let id_re = ID_RE.get_or_init(|| Regex::new(r"^#([A-Za-z0-9_:-]+)").expect("valid"));
+    let cls_re = CLS_RE.get_or_init(|| Regex::new(r"^\.([A-Za-z0-9_:-]+)").expect("valid"));
+    let attr_re = ATTR_RE.get_or_init(|| {
+        Regex::new(r#"^\[([a-zA-Z_:][a-zA-Z0-9_.:-]*)=("([^"]*)"|'([^']*)'|([^\]]*))\]"#)
+            .expect("valid")
+    });
+
+    while !rest.is_empty() {
+        if rest.starts_with('#') {
+            let Some(cap) = id_re.captures(rest) else {
+                return Err(format!("Invalid #id in HTML selector \"{raw}\"."));
+            };
+            rest = &rest[cap[0].len()..];
+            continue;
+        }
+        if rest.starts_with('.') {
+            let Some(cap) = cls_re.captures(rest) else {
+                return Err(format!("Invalid .class in HTML selector \"{raw}\"."));
+            };
+            rest = &rest[cap[0].len()..];
+            continue;
+        }
+        if rest.starts_with('[') {
+            let Some(cap) = attr_re.captures(rest) else {
+                return Err(format!("Invalid [attr=value] in HTML selector \"{raw}\"."));
+            };
+            rest = &rest[cap[0].len()..];
+            continue;
+        }
+        return Err(format!(
+            "Unsupported HTML selector syntax \"{rest}\" in \"{raw}\". Selectors match one element only (tag, tag#id, tag.class, or tag[attr=val] — no CSS combinators like >, spaces, or :not())."
+        ));
+    }
+    Ok(())
+}
+
+fn push_html_selector_findings(doc: &Value, rel_path: &str, findings: &mut Vec<RawFinding>) {
+    let Some(steps) = doc.get("steps").and_then(Value::as_array) else {
+        return;
+    };
+    for (step_idx, step) in steps.iter().enumerate() {
+        let Some(checks) = step.get("checks").and_then(Value::as_array) else {
+            continue;
+        };
+        for (chk_idx, chk) in checks.iter().enumerate() {
+            let Some(selector) = chk
+                .get("html")
+                .and_then(|h| h.get("selector"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if let Err(msg) = validate_single_element_html_selector(selector) {
+                let loc = format!("(steps[{step_idx}].checks[{chk_idx}]) ");
+                findings.push(
+                    RawFinding::new(
+                        rel_path,
+                        1,
+                        10,
+                        "compact-scenario-compile",
+                        "scenario",
+                        "error",
+                        format!("{loc}compact scenario compile failed [invalid-check]: {msg}"),
+                        Some(format!(
+                            "Use a single-element tag-prefixed selector (such as \"button\", \"span#score\", or \"div.card\") in {rel_path}."
+                        )),
+                    )
+                    .with_rerun("pdd lint"),
+                );
+            }
+        }
     }
 }
 
@@ -540,11 +645,7 @@ where
             continue;
         }
         let base = posix_basename(rel);
-        let stem = if base.len() >= 3 && base[base.len() - 3..].eq_ignore_ascii_case(".md") {
-            &base[..base.len() - 3]
-        } else {
-            base
-        };
+        let stem = strip_suffix_ascii_ci(base, ".md").unwrap_or(base);
         story_by_stem
             .entry(stem.to_string())
             .or_insert_with(|| rel.clone());
@@ -717,6 +818,7 @@ where
             );
             push_file_seed_findings(&doc, rel_path, &visible_set, &mut read_file, &mut findings);
             push_simulation_findings(&doc, rel_path, &visible_set, &mut read_file, &mut findings);
+            push_html_selector_findings(&doc, rel_path, &mut findings);
             continue;
         }
 
@@ -827,6 +929,7 @@ where
                 &mut read_file,
                 &mut findings,
             );
+            push_html_selector_findings(compiled.doc(), rel_path, &mut findings);
         }
     }
 
@@ -889,6 +992,126 @@ mod tests {
         assert!(
             !findings.iter().any(|f| f.code == "pdd-no-story"),
             "unexpected pdd-no-story when story_path is set: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn html_count_validates_single_element_tag_prefix_selectors() {
+        let story_md = "# Board\n\n## Acceptance criteria\n\n1. Shows cards.\n";
+        let ok_json = r#"{
+            "entry_path": "prompts/board.prompt.md",
+            "steps": [{
+                "id": "open",
+                "op": "render",
+                "input": {"state": {}},
+                "checks": {
+                    "1": [
+                        ["html_count", "button", "=", 2],
+                        ["html_count", "div.card", ">=", 1],
+                        ["html_count", "span#score", "=", 1],
+                        ["html_count", "div[data-cell=a1]", "=", 1]
+                    ]
+                }
+            }]
+        }"#;
+        let ok_findings = collect_scenario_compile_findings(
+            &["tests/board.json".to_string()],
+            &[
+                "tests/board.json".to_string(),
+                "user_stories/board.md".to_string(),
+            ],
+            |p| match p {
+                "tests/board.json" => Some(ok_json.to_string()),
+                "user_stories/board.md" => Some(story_md.to_string()),
+                _ => None,
+            },
+        );
+        assert!(ok_findings.is_empty(), "{ok_findings:?}");
+
+        for bad_sel in [".card", "#score", "ul > li", "div#board .cell"] {
+            let bad_json = format!(
+                r#"{{
+                    "entry_path": "prompts/board.prompt.md",
+                    "steps": [{{
+                        "id": "open",
+                        "op": "render",
+                        "input": {{"state": {{}}}},
+                        "checks": {{ "1": [["html_count", "{bad_sel}", "=", 2]] }}
+                    }}]
+                }}"#
+            );
+            let bad_findings = collect_scenario_compile_findings(
+                &["tests/board.json".to_string()],
+                &[
+                    "tests/board.json".to_string(),
+                    "user_stories/board.md".to_string(),
+                ],
+                |p| match p {
+                    "tests/board.json" => Some(bad_json.clone()),
+                    "user_stories/board.md" => Some(story_md.to_string()),
+                    _ => None,
+                },
+            );
+            assert!(
+                bad_findings
+                    .iter()
+                    .any(|f| f.code == "compact-scenario-compile"
+                        && f.detail.contains("invalid-check")),
+                "selector {bad_sel:?} must be rejected: {bad_findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn seed_path_under_fixtures_is_accepted_when_file_exists_on_disk() {
+        let story_md = "# Flow\n\n## Acceptance criteria\n\n1. Runs cleanly.\n";
+        let short_json = r#"{
+            "entry_path": "prompts/app.prompt.md",
+            "initial_world": {"$seed": "fixtures/seed-world.json"},
+            "steps": [{
+                "id": "s1",
+                "op": "run",
+                "input": {},
+                "checks": {"1": [["result", "/ok", "=", true]]}
+            }]
+        }"#;
+        // Notice `fixtures/seed-world.json` is intentionally NOT in scoped_files (visible_set),
+        // mirroring real repo scans where fixture dirs are excluded from lint scope.
+        let findings = collect_scenario_compile_findings(
+            &["tests/flow.json".to_string()],
+            &[
+                "tests/flow.json".to_string(),
+                "user_stories/flow.md".to_string(),
+                "docs/设计.md".to_string(),
+            ],
+            |p| match p {
+                "tests/flow.json" => Some(short_json.to_string()),
+                "user_stories/flow.md" => Some(story_md.to_string()),
+                "fixtures/seed-world.json" => Some("{\"kv\":{}}".to_string()),
+                _ => None,
+            },
+        );
+        assert!(
+            findings.is_empty(),
+            "existing fixtures/$seed must not trigger contract-missing: {findings:?}"
+        );
+
+        // Missing fixture seed still triggers contract-missing.
+        let missing = collect_scenario_compile_findings(
+            &["tests/flow.json".to_string()],
+            &[
+                "tests/flow.json".to_string(),
+                "user_stories/flow.md".to_string(),
+            ],
+            |p| match p {
+                "tests/flow.json" => Some(short_json.to_string()),
+                "user_stories/flow.md" => Some(story_md.to_string()),
+                _ => None,
+            },
+        );
+        assert!(
+            missing.iter().any(|f| f.code == "contract-missing"),
+            "missing fixtures/$seed must report contract-missing: {missing:?}"
         );
     }
 }

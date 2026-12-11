@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const MIN_NODE_MAJOR: u64 = 22;
+pub const MIN_NODE_MINOR: u64 = 16;
 pub const NODE_EXEC_PATH_ENV: &str = "PDD_NODE_EXEC_PATH";
 pub const NODE_REQUIRED_MESSAGE: &str =
     "Client JIT requires Node.js >= 22.16.0 (offline Rust commands such as lint, draw, status, and prove run without Node).";
@@ -146,7 +147,9 @@ pub fn parse_node_version(text: &str) -> Option<(u64, u64, u64)> {
 }
 
 pub fn node_version_supported(text: &str) -> bool {
-    parse_node_version(text).is_some_and(|(major, _, _)| major >= MIN_NODE_MAJOR)
+    parse_node_version(text).is_some_and(|(major, minor, _)| {
+        major > MIN_NODE_MAJOR || (major == MIN_NODE_MAJOR && minor >= MIN_NODE_MINOR)
+    })
 }
 
 fn node_exec_path_candidate(env: &BTreeMap<String, String>) -> Option<PathBuf> {
@@ -599,9 +602,14 @@ mod tests {
 
     #[test]
     fn node_versions() {
-        assert_eq!(parse_node_version("v22.14.0\n"), Some((22, 14, 0)));
+        assert_eq!(parse_node_version("v22.16.0\n"), Some((22, 16, 0)));
         assert_eq!(parse_node_version("22.0.0"), Some((22, 0, 0)));
-        assert!(node_version_supported("v22.14.0"));
+        assert!(!node_version_supported("v22.0.0"));
+        assert!(!node_version_supported("v22.14.0"));
+        assert!(!node_version_supported("v22.15.9"));
+        assert!(node_version_supported("v22.16.0"));
+        assert!(node_version_supported("v22.18.1"));
+        assert!(node_version_supported("v23.0.0"));
         assert!(node_version_supported("v24.1.3"));
         assert!(!node_version_supported("v18.0.0"));
         assert!(!node_version_supported("v21.99.99"));
@@ -642,24 +650,36 @@ mod tests {
     #[test]
     fn node_check_reads_version_from_path() {
         let old = tempdir().unwrap();
-        fake_node(old.path(), "v18.0.0");
+        fake_node(old.path(), "v22.15.0");
         let new = tempdir().unwrap();
-        fake_node(new.path(), "v22.14.0");
+        fake_node(new.path(), "v22.16.0");
         let mut env = BTreeMap::new();
         env.insert("PATH".to_string(), old.path().display().to_string());
         assert_eq!(
             check_node(&env),
             NodeCheck::TooOld {
-                version: "v18.0.0".to_string()
+                version: "v22.15.0".to_string()
             }
         );
+        // Older Node 22.0-22.15 returns exit 2 cleanly so agents fall back to `pdd test`.
+        let cwd = tempdir().unwrap();
+        let exit = run_jit(
+            &req(JitCommand::Test, false),
+            &JitRunOptions {
+                cwd: cwd.path(),
+                env: &env,
+                package_root: None,
+                current_exe: None,
+            },
+        );
+        assert_eq!(exit, 2);
         // Relative PATH entries are skipped; the first absolute match wins.
         let joined =
             std::env::join_paths(["relative/bin".as_ref(), new.path(), old.path()]).unwrap();
         env.insert("PATH".to_string(), joined.to_string_lossy().into_owned());
         match check_node(&env) {
             NodeCheck::Supported { path, version } => {
-                assert_eq!(version, "v22.14.0");
+                assert_eq!(version, "v22.16.0");
                 assert_eq!(path, new.path().join("node"));
             }
             other => panic!("unexpected {other:?}"),

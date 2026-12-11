@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 const START: &str = "<!-- pdd:start -->";
 const END: &str = "<!-- pdd:end -->";
 
-pub const GITATTRIBUTES_PROMPT_SVG_RULE: &str = "*.prompt.svg linguist-generated=true";
+pub const GITATTRIBUTES_PROMPT_SVG_RULE: &str = "*.prompt.svg linguist-generated=true eol=lf";
 
 pub const PDD_BLOCK: &str = concat!(
     "<!-- pdd:start -->\n",
