@@ -1,7 +1,7 @@
 use crate::mcp::is_stale_pdd_entry;
 use crate::skills::{
-    is_inside_any_root, is_inside_git_checkout, pdd_managed, user_agent_skill_roots,
-    PDD_SKILL_NAMES, RETIRED_SKILL_NAMES,
+    canonical_user_skill_roots, is_inside_any_root, is_inside_git_checkout, parse_abs_env_path,
+    pdd_managed, PDD_SKILL_NAMES, RETIRED_SKILL_NAMES,
 };
 use pdd_infra::fs_safe::{
     resolve_pdd_state_base, write_atomic_preserving_symlink_and_mode, write_atomic_private,
@@ -314,19 +314,13 @@ fn remove_dir_no_follow_symlinks(path: &Path) -> io::Result<()> {
 pub fn plan_uninstall(env: &BTreeMap<String, String>) -> UninstallPlan {
     let home = resolve_home(env);
     let home_opt = (!home.as_os_str().is_empty()).then_some(home.as_path());
-    let claude_env = env
-        .get("CLAUDE_CONFIG_DIR")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    let codex_env = env
-        .get("CODEX_HOME")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
+    let claude_env = parse_abs_env_path(env, "CLAUDE_CONFIG_DIR");
+    let codex_env = parse_abs_env_path(env, "CODEX_HOME");
 
     let mut plan = UninstallPlan::default();
 
     // 1. PDD-managed skills (active + retired) across user agent skill roots.
-    let roots = user_agent_skill_roots(&home, claude_env.as_deref(), codex_env.as_deref());
+    let roots = canonical_user_skill_roots(&home, claude_env.as_deref(), codex_env.as_deref());
     let mut seen_skill_paths = HashSet::new();
     for root in &roots {
         for &name in PDD_SKILL_NAMES.iter().chain(RETIRED_SKILL_NAMES.iter()) {

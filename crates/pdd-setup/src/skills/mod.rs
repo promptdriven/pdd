@@ -1,6 +1,15 @@
 pub(crate) mod bundled;
+pub mod roots;
 
 pub use bundled::{BUNDLED_VERSION, PDD_SKILL_NAMES, RETIRED_SKILL_NAMES};
+pub(crate) use roots::{
+    canonical_path, canonical_user_skill_roots, default_primary_skill_root,
+    is_project_skill_folder, project_skill_roots,
+};
+pub use roots::{
+    has_antigravity_install, parse_abs_env_path, resolve_claude_base, user_skill_root_paths,
+    user_skill_roots, InstallPolicy, ProjectSkillRoot, SkillAgent, UserSkillRoot,
+};
 
 use bundled::{
     digest_dir, load_bundled_skills, read_package_version, write_skill_payload, BundledSkill,
@@ -14,7 +23,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const MARKER: &str = ".pdd-skill.json";
+pub(crate) const SKILL_MARKER: &str = ".pdd-skill.json";
+const MAX_PLUGIN_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StaleSkillEntry {
@@ -159,10 +169,6 @@ pub(crate) fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-fn canonical_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
 fn has_git_dir(dir: &Path) -> bool {
     dir.join(".git").exists()
 }
@@ -219,15 +225,15 @@ pub(crate) fn skill_frontmatter_version(dir: &Path) -> Option<String> {
 }
 
 fn has_marker_file(dir: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(dir.join(MARKER)) {
+    match fs::symlink_metadata(dir.join(SKILL_MARKER)) {
         Ok(m) => Ok(m.file_type().is_file()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("lstat {}: {e}", dir.join(MARKER).display())),
+        Err(e) => Err(format!("lstat {}: {e}", dir.join(SKILL_MARKER).display())),
     }
 }
 
 fn marker_version(dir: &Path) -> Option<String> {
-    let marker = dir.join(MARKER);
+    let marker = dir.join(SKILL_MARKER);
     if !fs::symlink_metadata(&marker).ok()?.file_type().is_file() {
         return None;
     }
@@ -265,7 +271,7 @@ fn copy_state(dest: &Path, version: &str, sum: &str) -> Result<CopyState, String
     }
     if has_marker_file(dest)? {
         let frontmatter_ver = skill_frontmatter_version(dest);
-        let Ok(raw) = fs::read_to_string(dest.join(MARKER)) else {
+        let Ok(raw) = fs::read_to_string(dest.join(SKILL_MARKER)) else {
             if frontmatter_ver
                 .as_deref()
                 .is_some_and(|fv| compare_versions(fv, version) == std::cmp::Ordering::Greater)
@@ -387,7 +393,7 @@ fn copy_skill(skill: &BundledSkill, parent: &Path, version: &str) -> Result<Path
             "version": version,
             "digest": skill.digest,
         });
-        fs::write(staging.join(MARKER), format!("{marker_json}\n"))
+        fs::write(staging.join(SKILL_MARKER), format!("{marker_json}\n"))
             .map_err(|e| format!("write marker: {e}"))?;
         if fs::symlink_metadata(&dest).is_ok() {
             fs::rename(&dest, &backup).map_err(|e| format!("backup {}: {e}", dest.display()))?;
@@ -412,7 +418,7 @@ fn copy_skill(skill: &BundledSkill, parent: &Path, version: &str) -> Result<Path
 }
 
 fn found_state(dir: &Path, version: &str, sum: &str) -> Option<(String, Option<String>)> {
-    match fs::read_to_string(dir.join(MARKER)) {
+    match fs::read_to_string(dir.join(SKILL_MARKER)) {
         Ok(text) => {
             let frontmatter_ver = skill_frontmatter_version(dir);
             let Ok(marker) = serde_json::from_str::<Value>(&text) else {
@@ -463,46 +469,10 @@ fn found_state(dir: &Path, version: &str, sum: &str) -> Option<(String, Option<S
     }
 }
 
-fn has_skill(folder: &Path, name: &str) -> bool {
+pub(crate) fn has_skill(folder: &Path, name: &str) -> bool {
     fs::metadata(folder.join(name).join("SKILL.md"))
         .map(|m| m.is_file())
         .unwrap_or(false)
-}
-
-pub(crate) fn resolve_claude_base(home: &Path, claude_config_dir: Option<&Path>) -> PathBuf {
-    match claude_config_dir {
-        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
-        _ => home.join(".claude"),
-    }
-}
-
-pub(crate) fn user_agent_skill_roots(
-    home: &Path,
-    claude_config_dir: Option<&Path>,
-    codex_home: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if !home.as_os_str().is_empty() {
-        roots.push(home.join(".agents/skills"));
-        roots.push(home.join(".codex/skills"));
-        roots.push(home.join(".gemini/config/skills"));
-        roots.push(home.join(".gemini/skills"));
-    }
-    if let Some(ch) = codex_home.filter(|p| p.is_absolute()) {
-        roots.push(ch.join("skills"));
-    }
-    if !home.as_os_str().is_empty() || claude_config_dir.is_some_and(Path::is_absolute) {
-        roots.push(resolve_claude_base(home, claude_config_dir).join("skills"));
-    }
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for r in roots {
-        let c = canonical_path(&r);
-        if seen.insert(c.clone()) {
-            out.push(c);
-        }
-    }
-    out
 }
 
 pub(crate) fn executable_on_path(name: &str, env: &BTreeMap<String, String>) -> bool {
@@ -520,25 +490,19 @@ pub(crate) fn executable_on_path(name: &str, env: &BTreeMap<String, String>) -> 
     false
 }
 
-fn has_antigravity_install(home: &Path, env: &BTreeMap<String, String>) -> bool {
-    if home.as_os_str().is_empty() {
-        return false;
-    }
-    home.join(".gemini/antigravity-cli").exists()
-        || home.join(".gemini/config/mcp_config.json").exists()
-        || executable_on_path("agy", env)
-}
-
 pub fn has_claude_plugin_install(home: &Path, claude_config_dir: Option<&Path>) -> Option<PathBuf> {
     static KEY_RE: OnceLock<Regex> = OnceLock::new();
-    if home.as_os_str().is_empty() && !claude_config_dir.is_some_and(Path::is_absolute) {
+    let claude_base = resolve_claude_base(home, claude_config_dir)?;
+    let plugins_file = claude_base.join("plugins").join("installed_plugins.json");
+    let meta = fs::metadata(&plugins_file).ok()?;
+    if !meta.is_file() || meta.len() > MAX_PLUGIN_CONFIG_BYTES {
         return None;
     }
-    let plugins_file = resolve_claude_base(home, claude_config_dir)
-        .join("plugins")
-        .join("installed_plugins.json");
     let raw = fs::read_to_string(&plugins_file).ok()?;
     let parsed: Value = serde_json::from_str(&raw).ok()?;
+    if !parsed.is_object() && !parsed.is_array() {
+        return None;
+    }
     let key_re = KEY_RE
         .get_or_init(|| Regex::new(r"(?i)^(?:pdd(?:@|$)|promptdriven/pdd(?:@|$))").expect("regex"));
     let entries = parsed
@@ -749,17 +713,6 @@ fn setup_agent(
     res
 }
 
-fn secondary_codex_roots(home: &Path, codex_home: Option<&Path>) -> Vec<PathBuf> {
-    if home.as_os_str().is_empty() {
-        return Vec::new();
-    }
-    let mut roots = vec![home.join(".codex/skills")];
-    if let Some(ch) = codex_home.filter(|p| p.is_absolute()) {
-        roots.push(ch.join("skills"));
-    }
-    roots
-}
-
 fn has_owned_skill(root: &Path, ctx: &RetiredCtx) -> bool {
     if !fs::metadata(root).map(|m| m.is_dir()).unwrap_or(false) {
         return false;
@@ -796,7 +749,7 @@ fn has_owned_retired_skill(root: &Path, ctx: &RetiredCtx) -> bool {
 pub fn setup_skills(opts: &SetupSkillsOptions<'_>) -> Result<Vec<AgentSkillSetupResult>, String> {
     let bundle = load_bundled_skills(opts.package_root)?;
     let ctx = RetiredCtx {
-        known_agent_roots: user_agent_skill_roots(
+        known_agent_roots: canonical_user_skill_roots(
             opts.home,
             opts.claude_config_dir,
             opts.codex_home,
@@ -822,61 +775,45 @@ pub fn setup_skills(opts: &SetupSkillsOptions<'_>) -> Result<Vec<AgentSkillSetup
         )]);
     }
 
-    let codex_root = opts.home.join(".agents/skills");
-    let claude_root = resolve_claude_base(opts.home, opts.claude_config_dir).join("skills");
     let plugin_managed = has_claude_plugin_install(opts.home, opts.claude_config_dir);
-    let agy_root = opts.home.join(".gemini/config/skills");
+    let agy_detected = has_antigravity_install(opts.home, opts.env);
+    let mut seen = HashSet::new();
+    let mut results = Vec::new();
 
-    let mut results = vec![
-        setup_agent(
-            "Codex",
-            codex_root.clone(),
-            &[codex_root],
-            None,
-            &bundle.skills,
-            &bundle.version,
-            &ctx,
-        ),
-        setup_agent(
-            "Claude",
-            claude_root.clone(),
-            &[claude_root],
-            plugin_managed,
-            &bundle.skills,
-            &bundle.version,
-            &ctx,
-        ),
-    ];
-
-    if has_antigravity_install(opts.home, opts.env) || has_owned_skill(&agy_root, &ctx) {
+    for entry in user_skill_roots(opts.home, opts.claude_config_dir, opts.codex_home) {
+        let should_target = match entry.install_policy {
+            InstallPolicy::Always => true,
+            InstallPolicy::IfAgentDetectedOrOwned => {
+                let detected = match entry.agent {
+                    SkillAgent::Antigravity => agy_detected,
+                    SkillAgent::Codex | SkillAgent::Claude => false,
+                };
+                detected || has_owned_skill(&entry.path, &ctx)
+            }
+            InstallPolicy::IfOwnedOnly => has_owned_skill(&entry.path, &ctx),
+        };
+        if !should_target {
+            continue;
+        }
+        let inserted = seen.insert(canonical_path(&entry.path));
+        if entry.install_policy != InstallPolicy::Always && !inserted {
+            continue;
+        }
+        let plugin = if entry.agent == SkillAgent::Claude {
+            plugin_managed.clone()
+        } else {
+            None
+        };
+        let root = entry.path;
         results.push(setup_agent(
-            "Antigravity",
-            agy_root.clone(),
-            &[agy_root],
-            None,
+            entry.agent.setup_label(),
+            root.clone(),
+            &[root],
+            plugin,
             &bundle.skills,
             &bundle.version,
             &ctx,
         ));
-    }
-
-    let mut seen: HashSet<PathBuf> = results.iter().map(|r| canonical_path(&r.root)).collect();
-    for root in secondary_codex_roots(opts.home, opts.codex_home) {
-        let key = canonical_path(&root);
-        if !seen.insert(key) {
-            continue;
-        }
-        if has_owned_skill(&root, &ctx) {
-            results.push(setup_agent(
-                "Codex",
-                root.clone(),
-                &[root],
-                None,
-                &bundle.skills,
-                &bundle.version,
-                &ctx,
-            ));
-        }
     }
 
     Ok(results)
@@ -945,26 +882,22 @@ pub fn complete_legacy_update_skill_handoff(opts: &SyncSkillsOptions<'_>) -> boo
         return false;
     }
     let version = read_package_version(opts.package_root);
-    let claude_root = resolve_claude_base(opts.home, opts.claude_config_dir).join("skills");
     let claude_plugin = has_claude_plugin_install(opts.home, opts.claude_config_dir).is_some();
 
-    let mut candidates = vec![opts.home.join(".agents/skills")];
-    candidates.extend(secondary_codex_roots(opts.home, opts.codex_home));
-    if !claude_plugin {
-        candidates.push(claude_root);
-    }
-    candidates.push(opts.home.join(".gemini/config/skills"));
-
-    let needs_handoff = candidates.iter().any(|root| {
-        let legacy = root.join("pdd-autopilot");
-        let replacement = root.join("autopilot");
-        !has_skill(root, "autopilot")
-            && !replacement.exists()
-            && pdd_managed(&legacy).unwrap_or(false)
-            && marker_version(&legacy)
-                .as_deref()
-                .is_some_and(|v| compare_versions(v, &version) == std::cmp::Ordering::Equal)
-    });
+    let needs_handoff = user_skill_roots(opts.home, opts.claude_config_dir, opts.codex_home)
+        .into_iter()
+        .filter(|entry| !(entry.agent == SkillAgent::Claude && claude_plugin))
+        .any(|entry| {
+            let root = &entry.path;
+            let legacy = root.join("pdd-autopilot");
+            let replacement = root.join("autopilot");
+            !has_skill(root, "autopilot")
+                && !replacement.exists()
+                && pdd_managed(&legacy).unwrap_or(false)
+                && marker_version(&legacy)
+                    .as_deref()
+                    .is_some_and(|v| compare_versions(v, &version) == std::cmp::Ordering::Equal)
+        });
     if !needs_handoff {
         return false;
     }
@@ -1008,7 +941,7 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
     }
 
     let ctx = RetiredCtx {
-        known_agent_roots: user_agent_skill_roots(
+        known_agent_roots: canonical_user_skill_roots(
             opts.home,
             opts.claude_config_dir,
             opts.codex_home,
@@ -1016,37 +949,24 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
         project_roots: None,
         home: Some(opts.home.to_path_buf()),
     };
-    let claude_root = resolve_claude_base(opts.home, opts.claude_config_dir).join("skills");
     let claude_plugin = has_claude_plugin_install(opts.home, opts.claude_config_dir).is_some();
-
-    let mut candidates = vec![opts.home.join(".agents/skills")];
-    candidates.extend(secondary_codex_roots(opts.home, opts.codex_home));
-    if !claude_plugin {
-        candidates.push(claude_root.clone());
-    }
-    candidates.push(opts.home.join(".gemini/config/skills"));
 
     let mut seen = HashSet::new();
     let mut inspected_roots = Vec::new();
     let mut owned_roots = Vec::new();
-    for root in candidates {
-        let key = canonical_path(&root);
+    let mut retired_only_roots = Vec::new();
+    for entry in user_skill_roots(opts.home, opts.claude_config_dir, opts.codex_home) {
+        let key = canonical_path(&entry.path);
         if !seen.insert(key) {
             continue;
         }
-        inspected_roots.push(root.clone());
-        if has_owned_skill(&root, &ctx) {
-            owned_roots.push(root);
-        }
-    }
-    let mut retired_only_roots = Vec::new();
-    if claude_plugin {
-        let key = canonical_path(&claude_root);
-        if seen.insert(key) {
-            inspected_roots.push(claude_root.clone());
-            if has_owned_retired_skill(&claude_root, &ctx) {
-                retired_only_roots.push(claude_root);
+        inspected_roots.push(entry.path.clone());
+        if entry.agent == SkillAgent::Claude && claude_plugin {
+            if has_owned_retired_skill(&entry.path, &ctx) {
+                retired_only_roots.push(entry.path);
             }
+        } else if has_owned_skill(&entry.path, &ctx) {
+            owned_roots.push(entry.path);
         }
     }
 
@@ -1133,21 +1053,14 @@ pub fn find_skills(
     codex_home: Option<&Path>,
 ) -> Result<Vec<SkillDiscoveryRow>, String> {
     let bundle = load_bundled_skills(package_root)?;
-    let claude_root = resolve_claude_base(home, claude_config_dir).join("skills");
-    let user_roots = user_agent_skill_roots(home, claude_config_dir, codex_home);
+    let all_user_roots = user_skill_roots(home, claude_config_dir, codex_home);
+    let user_roots = canonical_user_skill_roots(home, claude_config_dir, codex_home);
     let user_root_set: HashSet<PathBuf> = user_roots.iter().cloned().collect();
-    let same_as_home = !home.as_os_str().is_empty() && canonical_path(cwd) == canonical_path(home);
-    let raw_project_list: Vec<PathBuf> = if same_as_home {
-        Vec::new()
-    } else {
-        [".agents/skills", ".codex/skills", ".claude/skills"]
-            .into_iter()
-            .map(|rel| cwd.join(rel))
-            .filter(|folder| !user_root_set.contains(&canonical_path(folder)))
-            .collect()
-    };
-    let project_roots: HashSet<PathBuf> =
-        raw_project_list.iter().map(|p| canonical_path(p)).collect();
+    let all_project_roots = project_skill_roots(cwd, home, &user_root_set);
+    let project_roots: HashSet<PathBuf> = all_project_roots
+        .iter()
+        .map(|r| canonical_path(&r.path))
+        .collect();
 
     let ctx_for = |scope: Option<&str>| -> RetiredCtx {
         if scope == Some("project") {
@@ -1179,26 +1092,23 @@ pub fn find_skills(
         }
     };
 
-    let mut codex_read = Vec::new();
-    if !same_as_home {
-        codex_read.push(cwd.join(".agents/skills"));
-    }
-    codex_read.push(home.join(".agents/skills"));
-
-    let mut claude_read = Vec::new();
-    if !same_as_home {
-        claude_read.push(cwd.join(".claude/skills"));
-    }
-    claude_read.push(claude_root.clone());
-
-    let agy_read = vec![home.join(".gemini/config/skills")];
-
     let mut results = Vec::new();
-    for (agent, read) in [
-        ("Codex", codex_read),
-        ("Claude", claude_read),
-        ("Antigravity", agy_read),
+    for agent in [
+        SkillAgent::Codex,
+        SkillAgent::Claude,
+        SkillAgent::Antigravity,
     ] {
+        let mut read: Vec<PathBuf> = all_project_roots
+            .iter()
+            .filter(|r| r.agent == agent && r.primary_read)
+            .map(|r| r.path.clone())
+            .collect();
+        read.extend(
+            all_user_roots
+                .iter()
+                .filter(|r| r.agent == agent && r.primary_read)
+                .map(|r| r.path.clone()),
+        );
         let (found, stale, stale_skills) = find_in(&read, &bundle.skills, &bundle.version);
         let scope = scope_of(found.as_deref());
         let retired_skills = found
@@ -1206,7 +1116,7 @@ pub fn find_skills(
             .map(|f| find_retired_in(f, &ctx_for(scope.as_deref())))
             .unwrap_or_default();
         results.push(SkillDiscoveryRow {
-            agent: agent.to_string(),
+            agent: agent.setup_label().to_string(),
             scope,
             root: found.clone(),
             found,
@@ -1223,20 +1133,12 @@ pub fn find_skills(
         .collect();
 
     let mut extra_candidates: Vec<(PathBuf, &str, &str)> = Vec::new();
-    if !same_as_home {
-        extra_candidates.push((cwd.join(".agents/skills"), "Codex", "project"));
-        extra_candidates.push((cwd.join(".codex/skills"), "Codex", "project"));
+    for entry in &all_project_roots {
+        extra_candidates.push((entry.path.clone(), entry.agent.setup_label(), "project"));
     }
-    extra_candidates.push((home.join(".agents/skills"), "Codex", "user"));
-    if let Some(ch) = codex_home.filter(|p| p.is_absolute()) {
-        extra_candidates.push((ch.join("skills"), "Codex", "user"));
+    for entry in &all_user_roots {
+        extra_candidates.push((entry.path.clone(), entry.agent.setup_label(), "user"));
     }
-    extra_candidates.push((home.join(".codex/skills"), "Codex", "user"));
-    if !same_as_home {
-        extra_candidates.push((cwd.join(".claude/skills"), "Claude", "project"));
-    }
-    extra_candidates.push((claude_root, "Claude", "user"));
-    extra_candidates.push((home.join(".gemini/config/skills"), "Antigravity", "user"));
 
     for (folder, agent, scope) in extra_candidates {
         let key = canonical_path(&folder);

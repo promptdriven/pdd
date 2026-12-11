@@ -451,6 +451,7 @@ fn setup_options_and_mcp_config_problems_set_the_exit_code() {
         pdd(&sb.project, &env, &["setup", "--yes"]).status.code(),
         Some(0)
     );
+    assert!(sb.home.join(".gemini/skills/pdd/SKILL.md").is_file());
     assert!(sb.home.join(".gemini/config/skills/pdd/SKILL.md").is_file());
     assert!(sb.home.join(".gemini/config/mcp_config.json").is_file());
     let custom = sb.root.join("my-skills");
