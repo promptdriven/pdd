@@ -895,10 +895,6 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
     let sb = sandbox();
     fs::create_dir_all(sb.home.join(".codex")).unwrap();
     write(&sb.home.join(".codex/config.toml"), "model = \"o3\"\n");
-    write(
-        &sb.home.join(".zshrc"),
-        "export PATH=\"$HOME/bin:$PATH\"\n\n# >>> pdd accounts auto >>>\ncodex() { pdd-codex \"$@\"; }\n# <<< pdd accounts auto <<<\n",
-    );
     write(&sb.home.join(".local/state/pdd/lease.json"), "{}\n");
     write(
         &sb.home.join(".pdd/runtime-client/current/marker"),
@@ -948,7 +944,12 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
     ));
     assert_eq!(code, Some(2), "{err}");
 
-    // 3. uninstall --dry-run previews without modifying anything.
+    // 3. uninstall --dry-run previews without modifying anything (seed legacy shell block after setup
+    //    so this assertion stays independent of setup's own auto-switch cleanup).
+    write(
+        &sb.home.join(".zshrc"),
+        "export PATH=\"$HOME/bin:$PATH\"\n\n# >>> pdd accounts auto >>>\ncodex() { pdd-codex \"$@\"; }\n# <<< pdd accounts auto <<<\n",
+    );
     let (code, out, err) = text(&pdd(&sb.project, &env, &["uninstall", "--dry-run"]));
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("Dry run: no files were changed"), "{out}");
