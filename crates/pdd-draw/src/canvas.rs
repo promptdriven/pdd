@@ -2,6 +2,7 @@
 //! matching `render_prompt_svg_v52.py` §4.
 
 use crate::metrics::{stw, tw, StyledRun, MONO, SANS};
+use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -225,32 +226,44 @@ pub fn crossings(flows: &[Vec<(f64, f64)>]) -> usize {
 }
 
 #[derive(Debug, Clone)]
-pub struct TextRec {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-    pub lim: (f64, f64),
-    pub text: String,
+struct TextRec {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    lim: (f64, f64),
+    text: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct BoxRec {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-    pub label: String,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    label: String,
+}
+
+impl BoxRec {
+    pub fn new(x: f64, y: f64, w: f64, h: f64, label: impl Into<String>) -> Self {
+        Self {
+            x,
+            y,
+            w,
+            h,
+            label: label.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
-pub struct PillRec {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-    pub label: String,
-    pub parent: BoxRec,
+struct PillRec {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    label: String,
+    parent: BoxRec,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,20 +285,20 @@ fn norm_bits(v: f64) -> u64 {
 }
 
 pub struct Canvas {
-    pub shapes: Vec<String>,
+    shapes: Vec<String>,
     groups: Vec<(GroupKey, Vec<(String, TextRec)>)>,
-    pub rects: Vec<(f64, f64, f64, f64)>,
-    pub blocks: Vec<BoxRec>,
-    pub problems: Vec<String>,
-    pub used: BTreeSet<(char, String)>,
-    pub theme: Theme,
-    pub texts: Vec<TextRec>,
-    pub strokes: BTreeMap<String, Vec<String>>,
-    pub heads: BTreeMap<String, BTreeSet<String>>,
-    pub dots: Vec<(f64, f64, String)>,
-    pub arrows: Vec<(Vec<(f64, f64)>, String)>,
-    pub pills: Vec<PillRec>,
-    pub flows: Vec<Vec<(f64, f64)>>,
+    rects: Vec<(f64, f64, f64, f64)>,
+    blocks: Vec<BoxRec>,
+    problems: Vec<String>,
+    used: BTreeSet<(char, String)>,
+    theme: Theme,
+    texts: Vec<TextRec>,
+    strokes: BTreeMap<String, Vec<String>>,
+    heads: BTreeMap<String, BTreeSet<String>>,
+    dots: Vec<(f64, f64, String)>,
+    arrows: Vec<(Vec<(f64, f64)>, String)>,
+    pills: Vec<PillRec>,
+    flows: Vec<Vec<(f64, f64)>>,
 }
 
 impl Canvas {
@@ -743,6 +756,130 @@ impl Canvas {
             ),
             Theme::Light => format!("<style>{}</style>", rules(false, false)),
             Theme::Dark => format!("<style>{}</style>", rules(true, false)),
+        }
+    }
+
+    pub fn record_problem(&mut self, msg: impl Into<String>) {
+        self.problems.push(msg.into());
+    }
+
+    pub fn flow_crossings(&self) -> usize {
+        crossings(&self.flows)
+    }
+
+    pub fn validate_geometry(&self, h: i64, expected: &[String], problems: &mut Vec<String>) {
+        problems.extend(self.problems.iter().cloned());
+
+        let hf = h as f64;
+        for &(x, y, w, bh) in &self.rects {
+            if x < 0.0 || y < 0.0 || x + w > W || y + bh > hf {
+                problems.push(format!("rect outside canvas: ({x}, {y}, {w}, {bh})"));
+            }
+        }
+
+        static FORBIDDEN: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+        let forbidden = FORBIDDEN.get_or_init(|| {
+            vec![
+                (
+                    Regex::new(r"\+\s*\d+\s+more\b").unwrap(),
+                    "a `+N more` string",
+                ),
+                (Regex::new(r"^CALLERS?$").unwrap(), "a CALLERS label"),
+                (Regex::new(r"^CALLED BY$").unwrap(), "a CALLED BY label"),
+                (Regex::new(r"^ERRORS$").unwrap(), "an ERRORS wall"),
+                (Regex::new(r"\d+ internal\b").unwrap(), "an internal count"),
+            ]
+        });
+
+        for t in &self.texts {
+            let (lo, hi) = t.lim;
+            if t.x < lo - 0.5 || t.x + t.w > hi + 0.5 {
+                problems.push(format!(
+                    "text outside its box ({:.1}..{:.1} not in {}..{}): {:?}",
+                    t.x,
+                    t.x + t.w,
+                    fmt_num(lo),
+                    fmt_num(hi),
+                    t.text
+                ));
+            }
+            if t.y < 0.0 || t.y + t.h > hf {
+                problems.push(format!("text outside canvas: {:?}", t.text));
+            }
+            for (pat, what) in forbidden {
+                if pat.is_match(&t.text) {
+                    problems.push(format!("forbidden: {what} in {:?}", t.text));
+                }
+            }
+        }
+
+        fn hit(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+            a.0 < b.0 + b.2 - 0.5
+                && b.0 < a.0 + a.2 - 0.5
+                && a.1 < b.1 + b.3 - 0.5
+                && b.1 < a.1 + a.3 - 0.5
+        }
+
+        for i in 0..self.texts.len() {
+            for j in (i + 1)..self.texts.len() {
+                let a = &self.texts[i];
+                let b = &self.texts[j];
+                if hit((a.x, a.y, a.w, a.h), (b.x, b.y, b.w, b.h)) {
+                    problems.push(format!("text overlap: {:?} / {:?}", a.text, b.text));
+                }
+            }
+        }
+        for i in 0..self.blocks.len() {
+            for j in (i + 1)..self.blocks.len() {
+                let a = &self.blocks[i];
+                let b = &self.blocks[j];
+                if hit((a.x, a.y, a.w, a.h), (b.x, b.y, b.w, b.h)) {
+                    problems.push(format!("box overlap: {:?} / {:?}", a.label, b.label));
+                }
+            }
+        }
+        for (pts, label) in &self.arrows {
+            for b in &self.blocks {
+                if pts.iter().any(|&(px, py)| {
+                    px > b.x + 2.0 && px < b.x + b.w - 2.0 && py > b.y + 2.0 && py < b.y + b.h - 2.0
+                }) {
+                    problems.push(format!("arrow {label:?} goes through box {:?}", b.label));
+                }
+            }
+        }
+        for pill in &self.pills {
+            let p = &pill.parent;
+            if pill.x < p.x - 0.5
+                || pill.y < p.y - 0.5
+                || pill.x + pill.w > p.x + p.w + 0.5
+                || pill.y + pill.h > p.y + p.h + 0.5
+            {
+                problems.push(format!(
+                    "pill {:?} leaves its box {:?}",
+                    pill.label, p.label
+                ));
+            }
+        }
+        let k = crossings(&self.flows);
+        if k > 0 {
+            problems.push(format!("{k} arrow crossings"));
+        }
+
+        static WS_RE: OnceLock<Regex> = OnceLock::new();
+        let ws = WS_RE.get_or_init(|| Regex::new(r"\s+").unwrap());
+        let joined = self
+            .texts
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\0");
+        let packed = ws.replace_all(&joined, "").into_owned();
+        let glued = packed.replace('\0', "");
+        for s in expected {
+            let key = ws.replace_all(s, "");
+            if !packed.contains(key.as_ref()) && !glued.contains(key.as_ref()) {
+                problems.push(format!("hidden or cut: {s:?}"));
+            }
         }
     }
 }

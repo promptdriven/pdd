@@ -1,11 +1,9 @@
 //! V5.2 horizontal layout engine and SVG self-validator matching `render_prompt_svg_v52.py` §5.
 
-use crate::canvas::{crossings, esc, fmt_num, BoxRec, Canvas, Theme, CW, PAD, W, X0, X1};
+use crate::canvas::{esc, BoxRec, Canvas, Theme, CW, PAD, W, X0, X1};
 use crate::metrics::{caps_w, flow_tokens, stw, tw, wrap, StyledRun, TextStyle};
 use crate::model::{expected_strings, plural, CellKind, Entry, FlowGroup, PillItem, PromptModel};
-use regex::Regex;
 use serde::Serialize;
-use std::sync::OnceLock;
 
 const BAR: f64 = 36.0;
 const BAR_LINE: f64 = 17.0;
@@ -370,13 +368,7 @@ fn draw_node(cv: &mut Canvas, x: f64, w: f64, g: &FlowGroup, fill: &str, label: 
         w,
         h,
         full_label,
-        BoxRec {
-            x: X0,
-            y: 0.0,
-            w: CW,
-            h: 1e9,
-            label: "card".to_string(),
-        },
+        BoxRec::new(X0, 0.0, CW, 1e9, "card"),
     );
     if g.kind == CellKind::Contract && g.lines.len() == 1 {
         let pill = PillItem {
@@ -580,18 +572,11 @@ fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64,
         }
     }
     if !fitted {
-        cv.problems
-            .push("the input and output nodes do not fit beside the rows".to_string());
+        cv.record_problem("the input and output nodes do not fit beside the rows");
     }
     let mh = bottom - y;
 
-    let box_rec = BoxRec {
-        x: mx,
-        y,
-        w: mw,
-        h: mh,
-        label: "MODULE".to_string(),
-    };
+    let box_rec = BoxRec::new(mx, y, mw, mh, "MODULE");
     cv.block(mx, y, mw, mh, "MODULE");
     cv.rect(
         mx + 1.0,
@@ -899,13 +884,7 @@ fn plan_box(
 fn draw_box(cv: &mut Canvas, x: f64, y: f64, p: &BoxPlan, h: f64, name: &str) {
     let w = p.w;
     let add = (h - p.h) / (p.secs.len() as f64);
-    let box_rec = BoxRec {
-        x,
-        y,
-        w,
-        h,
-        label: name.to_string(),
-    };
+    let box_rec = BoxRec::new(x, y, w, h, name);
     cv.block(x, y, w, h, name);
     cv.rect(x, y, w, h, 10.0, Some("surface"), Some("line2"), None);
     let mut sy = y;
@@ -1104,7 +1083,9 @@ const ALLOWED_TAGS: &[&str] = &[
 ];
 
 fn validate(svg: &str, cv: &Canvas, h: i64, m: &PromptModel) -> Vec<String> {
-    let mut problems = cv.problems.clone();
+    let mut problems = Vec::new();
+    let expected = expected_strings(m);
+    cv.validate_geometry(h, &expected, &mut problems);
     problems.extend(m.notes.iter().cloned());
 
     match roxmltree::Document::parse(svg) {
@@ -1131,100 +1112,6 @@ fn validate(svg: &str, cv: &Canvas, h: i64, m: &PromptModel) -> Vec<String> {
         }
     }
 
-    let hf = h as f64;
-    for &(x, y, w, bh) in &cv.rects {
-        if x < 0.0 || y < 0.0 || x + w > W || y + bh > hf {
-            problems.push(format!("rect outside canvas: ({x}, {y}, {w}, {bh})"));
-        }
-    }
-
-    static FORBIDDEN: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
-    let forbidden = FORBIDDEN.get_or_init(|| {
-        vec![
-            (
-                Regex::new(r"\+\s*\d+\s+more\b").unwrap(),
-                "a `+N more` string",
-            ),
-            (Regex::new(r"^CALLERS?$").unwrap(), "a CALLERS label"),
-            (Regex::new(r"^CALLED BY$").unwrap(), "a CALLED BY label"),
-            (Regex::new(r"^ERRORS$").unwrap(), "an ERRORS wall"),
-            (Regex::new(r"\d+ internal\b").unwrap(), "an internal count"),
-        ]
-    });
-
-    for t in &cv.texts {
-        let (lo, hi) = t.lim;
-        if t.x < lo - 0.5 || t.x + t.w > hi + 0.5 {
-            problems.push(format!(
-                "text outside its box ({:.1}..{:.1} not in {}..{}): {:?}",
-                t.x,
-                t.x + t.w,
-                fmt_num(lo),
-                fmt_num(hi),
-                t.text
-            ));
-        }
-        if t.y < 0.0 || t.y + t.h > hf {
-            problems.push(format!("text outside canvas: {:?}", t.text));
-        }
-        for (pat, what) in forbidden {
-            if pat.is_match(&t.text) {
-                problems.push(format!("forbidden: {what} in {:?}", t.text));
-            }
-        }
-    }
-
-    fn hit(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
-        a.0 < b.0 + b.2 - 0.5
-            && b.0 < a.0 + a.2 - 0.5
-            && a.1 < b.1 + b.3 - 0.5
-            && b.1 < a.1 + a.3 - 0.5
-    }
-
-    for i in 0..cv.texts.len() {
-        for j in (i + 1)..cv.texts.len() {
-            let a = &cv.texts[i];
-            let b = &cv.texts[j];
-            if hit((a.x, a.y, a.w, a.h), (b.x, b.y, b.w, b.h)) {
-                problems.push(format!("text overlap: {:?} / {:?}", a.text, b.text));
-            }
-        }
-    }
-    for i in 0..cv.blocks.len() {
-        for j in (i + 1)..cv.blocks.len() {
-            let a = &cv.blocks[i];
-            let b = &cv.blocks[j];
-            if hit((a.x, a.y, a.w, a.h), (b.x, b.y, b.w, b.h)) {
-                problems.push(format!("box overlap: {:?} / {:?}", a.label, b.label));
-            }
-        }
-    }
-    for (pts, label) in &cv.arrows {
-        for b in &cv.blocks {
-            if pts.iter().any(|&(px, py)| {
-                px > b.x + 2.0 && px < b.x + b.w - 2.0 && py > b.y + 2.0 && py < b.y + b.h - 2.0
-            }) {
-                problems.push(format!("arrow {label:?} goes through box {:?}", b.label));
-            }
-        }
-    }
-    for pill in &cv.pills {
-        let p = &pill.parent;
-        if pill.x < p.x - 0.5
-            || pill.y < p.y - 0.5
-            || pill.x + pill.w > p.x + p.w + 0.5
-            || pill.y + pill.h > p.y + p.h + 0.5
-        {
-            problems.push(format!(
-                "pill {:?} leaves its box {:?}",
-                pill.label, p.label
-            ));
-        }
-    }
-    let k = crossings(&cv.flows);
-    if k > 0 {
-        problems.push(format!("{k} arrow crossings"));
-    }
     for c in &m.contracts {
         if c.keys.first().is_some_and(|k| m.drawn_keys.contains(k)) {
             problems.push(format!("contract {:?} is drawn twice", c.name));
@@ -1233,23 +1120,6 @@ fn validate(svg: &str, cv: &Canvas, h: i64, m: &PromptModel) -> Vec<String> {
     for it in &m.prompts {
         if m.inline.contains(&it.name) {
             problems.push(format!("prompt {:?} is on a row and in PROMPTS", it.name));
-        }
-    }
-
-    static WS_RE: OnceLock<Regex> = OnceLock::new();
-    let ws = WS_RE.get_or_init(|| Regex::new(r"\s+").unwrap());
-    let joined = cv
-        .texts
-        .iter()
-        .map(|t| t.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\0");
-    let packed = ws.replace_all(&joined, "").into_owned();
-    let glued = packed.replace('\0', "");
-    for s in expected_strings(m) {
-        let key = ws.replace_all(&s, "");
-        if !packed.contains(key.as_ref()) && !glued.contains(key.as_ref()) {
-            problems.push(format!("hidden or cut: {s:?}"));
         }
     }
     problems
@@ -1295,7 +1165,7 @@ pub fn render_model(m: &mut PromptModel, theme: Theme) -> RenderOutput {
         .chain(m.out_groups.iter())
         .filter(|g| g.rows.len() > 1)
         .count();
-    let cross = crossings(&cv.flows);
+    let cross = cv.flow_crossings();
     let bytes = svg.len();
     RenderOutput {
         id: m.id.clone(),
