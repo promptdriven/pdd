@@ -471,6 +471,206 @@ fn multi_file_prompt_avoids_false_positives_when_sibling_code_is_updated_with_pr
 }
 
 #[test]
+fn topo_order_handles_backdated_commit_timestamps_and_merge_edits() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+
+    write_file(
+        root,
+        "prompts/calc.prompt.md",
+        "# Calculator\n\nAdds two integers.\n\n## Dependencies\n\nNone.\n",
+    );
+    write_file(
+        root,
+        "src/calc.js",
+        "// Prompt: prompts/calc.prompt.md\nexport function add(a, b) { return a + b; }\n",
+    );
+    git(root, &["add", "."]);
+    // Parent commit A has timestamp 2026-12-10T12:00:00Z.
+    let out_a = Command::new("git")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "parent commit A",
+        ])
+        .current_dir(root)
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .env("GIT_AUTHOR_DATE", "2026-12-10T12:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-12-10T12:00:00Z")
+        .output()
+        .expect("commit A");
+    assert!(out_a.status.success());
+    let sha_a = git(root, &["rev-parse", "--short=7", "HEAD"]);
+
+    // Child commit B modifies prompt ONLY, with a backdated timestamp 1 day EARLIER than A!
+    write_file(
+        root,
+        "prompts/calc.prompt.md",
+        "# Calculator\n\nAdds and subtracts two integers.\n\n## Dependencies\n\nNone.\n",
+    );
+    git(root, &["add", "prompts/calc.prompt.md"]);
+    let out_b = Command::new("git")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "backdated child commit B",
+        ])
+        .current_dir(root)
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .env("GIT_AUTHOR_DATE", "2026-12-09T12:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-12-09T12:00:00Z")
+        .output()
+        .expect("commit B");
+    assert!(out_b.status.success());
+    let sha_b = git(root, &["rev-parse", "--short=7", "HEAD"]);
+
+    // --topo-order must treat child commit B as newer than parent commit A despite clock skew!
+    let (rc_status, out_status, _) = run_pdd_bin(root, &["status", "--stale", "--json"]);
+    assert_eq!(rc_status, 0);
+    let doc: Value = serde_json::from_str(&out_status).expect("valid status json");
+    let stale = doc["stale"].as_array().expect("stale array");
+    assert_eq!(stale.len(), 1, "doc={doc}");
+    assert_eq!(stale[0]["direction"], "prompt-newer-than-code");
+    assert_eq!(stale[0]["prompt_commit"], sha_b);
+    assert_eq!(stale[0]["code_commit"], sha_a);
+
+    let (rc_lint, out_lint, _) = run_pdd_bin(root, &["lint", "--json"]);
+    assert_eq!(rc_lint, 0);
+    let lint_doc: Value = serde_json::from_str(&out_lint).expect("valid lint json");
+    let stale_findings: Vec<&Value> = lint_doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "prompt-code-stale")
+        .collect();
+    assert_eq!(stale_findings.len(), 1, "lint_doc={lint_doc}");
+    assert!(stale_findings[0]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("prompt-newer-than-code"));
+
+    // Now create a merge commit that modifies src/calc.js ONLY inside the merge itself (conflict resolution / merge-only edit).
+    git(root, &["checkout", "-q", "-b", "side"]);
+    write_file(root, "README.md", "side branch note\n");
+    git(root, &["add", "README.md"]);
+    git(root, &["commit", "-q", "-m", "side branch readme"]);
+    git(root, &["checkout", "-q", "main"]);
+    git(root, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    write_file(
+        root,
+        "src/calc.js",
+        "// Prompt: prompts/calc.prompt.md\nexport function add(a, b) { return a + b; }\nexport function sub(a, b) { return a - b; }\n",
+    );
+    git(root, &["add", "src/calc.js"]);
+    git(
+        root,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "merge side with merge-only edit to calc.js",
+        ],
+    );
+    let sha_merge = git(root, &["rev-parse", "--short=7", "HEAD"]);
+
+    // Because `-c` reports merge-only edits, src/calc.js is now newer than prompts/calc.prompt.md!
+    let (rc_merge, out_merge, _) = run_pdd_bin(root, &["status", "--stale", "--json"]);
+    assert_eq!(rc_merge, 0);
+    let merge_doc: Value = serde_json::from_str(&out_merge).expect("valid status json");
+    let merge_stale = merge_doc["stale"].as_array().unwrap();
+    assert_eq!(merge_stale.len(), 1, "merge_doc={merge_doc}");
+    assert_eq!(merge_stale[0]["direction"], "code-newer-than-prompt");
+    assert_eq!(merge_stale[0]["code_commit"], sha_merge);
+    assert_eq!(merge_stale[0]["prompt_commit"], sha_b);
+}
+
+#[test]
+fn uncommitted_bindings_or_header_edits_never_spoil_committed_lint_staleness() {
+    let (dir, _bindings_v1) = setup_bound_repo();
+    let root = dir.path();
+
+    // Commit an unbound file first, then commit a prompt-only edit to prompts/calc.prompt.md
+    // so HEAD has:
+    //   - (prompts/calc.prompt.md, src/calc.js) -> committed stale (prompt-newer-than-code)
+    //   - src/unbound.js -> NOT bound in HEAD, committed earlier than prompts/calc.prompt.md
+    write_file(root, "src/unbound.js", "export const x = 1;\n");
+    git(root, &["add", "src/unbound.js"]);
+    git(root, &["commit", "-q", "-m", "add unbound.js"]);
+
+    write_file(
+        root,
+        "prompts/calc.prompt.md",
+        "# Calculator\n\nAdds and subtracts two integers.\n\n## Dependencies\n\nNone.\n",
+    );
+    git(root, &["add", "prompts/calc.prompt.md"]);
+    git(root, &["commit", "-q", "-m", "prompt-only edit to calc"]);
+
+    // Baseline committed-history lint sees ONLY src/calc.js stale (1 finding).
+    let (rc0, out0, _) = run_pdd_bin(root, &["lint", "--json"]);
+    assert_eq!(rc0, 0);
+    let doc0: Value = serde_json::from_str(&out0).expect("json");
+    let stale0: Vec<&Value> = doc0["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "prompt-code-stale")
+        .collect();
+    assert_eq!(stale0.len(), 1, "doc0={doc0}");
+    assert_eq!(stale0[0]["path"], "src/calc.js");
+
+    // 1. Uncommitted working-tree edit to `pdd-bindings.json` binding `src/unbound.js` to
+    //    `prompts/calc.prompt.md` must NOT spuriously add a committed-history warning in `pdd lint`.
+    write_file(
+        root,
+        "pdd-bindings.json",
+        r#"{
+  "schema_version": "pdd.bindings.v1",
+  "modules": [
+    { "module": "src/config.js", "prompt": "prompts/config.prompt.md" },
+    { "module": "src/unbound.js", "prompt": "prompts/calc.prompt.md" }
+  ]
+}
+"#,
+    );
+    // 2. Uncommitted working-tree edit removing `// Prompt:` header from `src/calc.js` must NOT
+    //    spuriously suppress the committed-history warning for `src/calc.js` in `pdd lint`.
+    write_file(
+        root,
+        "src/calc.js",
+        "export function add(a, b) { return a + b; }\n",
+    );
+
+    let (rc1, out1, _) = run_pdd_bin(root, &["lint", "--json"]);
+    assert_eq!(rc1, 0);
+    let doc1: Value = serde_json::from_str(&out1).expect("json");
+    let stale1: Vec<&Value> = doc1["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "prompt-code-stale")
+        .collect();
+    assert_eq!(
+        stale1.len(),
+        1,
+        "uncommitted bindings/header edits must not add or suppress committed-history lint warnings: {doc1}"
+    );
+    assert_eq!(stale1[0]["path"], "src/calc.js");
+}
+
+#[test]
 fn stale_flag_rejects_conflicting_status_modes() {
     let (dir, _) = setup_bound_repo();
     let root = dir.path();

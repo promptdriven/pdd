@@ -7,7 +7,8 @@
 
 use crate::graph::facts::{extract_bound_modules, is_fixture_dir};
 use crate::ownership::{
-    header_entries, is_test_owned_path, is_test_prompt_path, HEAD_LIMIT, PROMPT_BINDINGS_LIMIT,
+    header_entries, header_entries_bytes, is_test_owned_path, is_test_prompt_path, HEAD_LIMIT,
+    PROMPT_BINDINGS_LIMIT,
 };
 use pdd_infra::fs_safe::{read_safe_head_utf8, read_safe_utf8};
 use pdd_infra::git::split_null_tokens;
@@ -15,7 +16,7 @@ use pdd_infra::path::{is_canonical_repo_path, is_secret_path};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -60,12 +61,14 @@ pub struct StaleReport {
 fn git_safe_command(root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.args([
+        "--no-optional-locks",
         "-c",
         "core.hooksPath=/dev/null",
         "-c",
         "core.quotePath=false",
     ])
     .current_dir(root)
+    .env("GIT_OPTIONAL_LOCKS", "0")
     .env("LC_ALL", "C")
     .env("LANGUAGE", "C")
     .stdin(Stdio::null());
@@ -176,6 +179,9 @@ fn collect_last_commit_order(
     let mut cmd = git_safe_command(root);
     cmd.args([
         "log",
+        "--topo-order",
+        "--full-history",
+        "-c",
         "--no-renames",
         &format!("--format={COMMIT_MARKER}%H"),
         "--name-only",
@@ -215,9 +221,12 @@ fn collect_last_commit_order(
             continue;
         }
         if let Some(sha) = trimmed.strip_prefix(COMMIT_MARKER) {
-            commit_idx = Some(commit_idx.map_or(0, |n| n + 1));
-            current_sha.clear();
-            current_sha.push_str(sha.trim());
+            let clean_sha = sha.trim();
+            if clean_sha != current_sha {
+                commit_idx = Some(commit_idx.map_or(0, |n| n + 1));
+                current_sha.clear();
+                current_sha.push_str(clean_sha);
+            }
             continue;
         }
         if let Some(idx) = commit_idx {
@@ -479,6 +488,179 @@ pub fn discover_bound_pairs(root: &Path, visible_files: &[String]) -> Vec<(Strin
             if valid_prompts.contains(prompt) {
                 pairs.insert((prompt.to_string(), code_path.clone()));
             }
+        }
+    }
+
+    pairs.into_iter().collect()
+}
+
+fn read_committed_blob_utf8_bounded(root: &Path, path: &str, max_bytes: usize) -> Option<String> {
+    let spec = format!("HEAD:{path}");
+    let out = git_safe_command(root)
+        .args(["show", &spec])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+fn discover_committed_header_candidates(root: &Path, head_set: &HashSet<&str>) -> Vec<String> {
+    let Ok(out) = git_safe_command(root)
+        .args([
+            "grep",
+            "-I",
+            "-l",
+            "-z",
+            "-e",
+            "Prompt: ",
+            "-e",
+            "Generated from ",
+            "HEAD",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !matches!(out.status.code(), Some(0) | Some(1)) {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut candidates = BTreeSet::new();
+    for raw in split_null_tokens(&stdout) {
+        let rel = raw.strip_prefix("HEAD:").unwrap_or(&raw);
+        if head_set.contains(rel) && is_eligible_bound_code_file(rel) {
+            candidates.insert(rel.to_string());
+        }
+    }
+    candidates.into_iter().collect()
+}
+
+/// Discover all explicit `(prompt, code)` pairs from committed `HEAD` trees only
+/// (`HEAD:pdd-bindings.json` and committed top-of-file `Prompt:` / `Generated from` headers).
+///
+/// Uncommitted working-tree edits to `pdd-bindings.json`, headers, prompts, or code files
+/// cannot spuriously add or suppress pairs returned by this function.
+pub fn discover_committed_bound_pairs(root: &Path) -> Vec<(String, String)> {
+    if !has_git_head(root) {
+        return Vec::new();
+    }
+
+    let Ok(tree_out) = git_safe_command(root)
+        .args(["ls-tree", "-r", "-z", "--name-only", "HEAD"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !tree_out.status.success() {
+        return Vec::new();
+    }
+    let tree_stdout = String::from_utf8_lossy(&tree_out.stdout);
+    let head_files: Vec<String> = split_null_tokens(&tree_stdout);
+    let head_set: HashSet<&str> = head_files.iter().map(String::as_str).collect();
+    let valid_prompts: HashSet<&str> = head_files
+        .iter()
+        .filter(|p| is_valid_prompt_file(p))
+        .map(String::as_str)
+        .collect();
+    if valid_prompts.is_empty() {
+        return Vec::new();
+    }
+
+    let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+
+    if head_set.contains("pdd-bindings.json") {
+        if let Some(raw) =
+            read_committed_blob_utf8_bounded(root, "pdd-bindings.json", PROMPT_BINDINGS_LIMIT)
+        {
+            for entry in extract_bound_modules(Some(&raw)) {
+                let code = entry.module();
+                let prompt = entry.prompt();
+                if head_set.contains(code)
+                    && valid_prompts.contains(prompt)
+                    && !is_test_owned_path(code)
+                    && !code.ends_with(".prompt.md")
+                    && !is_fixture_dir(code)
+                    && !is_example_dir(code)
+                {
+                    pairs.insert((prompt.to_string(), code.to_string()));
+                }
+            }
+        }
+    }
+
+    let candidates = discover_committed_header_candidates(root, &head_set);
+    if !candidates.is_empty() {
+        if let Ok(mut child) = git_safe_command(root)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let stdin_opt = child.stdin.take();
+            let stdout_opt = child.stdout.take();
+            if let (Some(mut stdin), Some(stdout)) = (stdin_opt, stdout_opt) {
+                std::thread::scope(|s| {
+                    let cand_ref = &candidates;
+                    s.spawn(move || {
+                        for path in cand_ref {
+                            if writeln!(stdin, "HEAD:{path}").is_err() {
+                                break;
+                            }
+                        }
+                        drop(stdin);
+                    });
+
+                    let mut reader = BufReader::new(stdout);
+                    let mut header = String::new();
+                    let mut head_buf = vec![0u8; HEAD_LIMIT];
+
+                    for code_path in &candidates {
+                        header.clear();
+                        match reader.read_line(&mut header) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let trimmed = header.trim_end_matches(['\r', '\n']);
+                        if trimmed.ends_with(" missing") {
+                            continue;
+                        }
+                        let mut parts = trimmed.split_whitespace();
+                        let _oid = parts.next();
+                        let obj_type = parts.next();
+                        let size_opt = parts.next().and_then(|v| v.parse::<usize>().ok());
+                        let Some(size) = size_opt else {
+                            break;
+                        };
+                        let take_len = size.min(HEAD_LIMIT);
+                        if reader.read_exact(&mut head_buf[..take_len]).is_err() {
+                            break;
+                        }
+                        let remainder = (size - take_len) as u64 + 1; // remaining body + trailing '\n'
+                        if io::copy(&mut reader.by_ref().take(remainder), &mut io::sink()).is_err()
+                        {
+                            break;
+                        }
+                        if obj_type == Some("blob") {
+                            for entry in header_entries_bytes(&head_buf[..take_len]) {
+                                let prompt = entry.prompt();
+                                if valid_prompts.contains(prompt) {
+                                    pairs.insert((prompt.to_string(), code_path.clone()));
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            let _ = child.wait();
         }
     }
 
