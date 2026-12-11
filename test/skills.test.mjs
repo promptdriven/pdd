@@ -76,9 +76,9 @@ test('SKILLS2: skills/pdd (7 files) and skills/autopilot (6 files) stay bounded 
   assert.equal(allPddFiles.length, 7, `skills/pdd must contain exactly 7 files (got ${allPddFiles.length})`);
   for (const file of allPddFiles) {
     const text = readFileSync(file, 'utf8');
-    assert.doesNotMatch(text, /\bpdd (?:check|try|session)\b/, `dead command in ${file}`);
-    assert.doesNotMatch(text, /pdd lint\s+--local\b/, `deprecated --local flag in ${file}`);
-    assert.doesNotMatch(text, /\.schema\.json\b/, `removed .schema.json reference in ${file}`);
+    assert.doesNotMatch(text, /\bpdd (?:check|try|session|product|workflow)\b/i, `dead/retired command in ${file}`);
+    assert.doesNotMatch(text, /--local\b/, `deprecated --local flag in ${file}`);
+    assert.doesNotMatch(text, /\.schema\.json\b|\bapp\.json\b|\bapp-map\b|\bpdd-interface\b|\bRuntime interface\b/i, `retired format mention in ${file}`);
     assert.doesNotMatch(text, /\bPDD Simulator\b/, `retired PDD Simulator term in ${file}`);
   }
 
@@ -95,6 +95,8 @@ test('SKILLS2: skills/pdd (7 files) and skills/autopilot (6 files) stay bounded 
     assert.doesNotMatch(text, /\bReset Credits\b|\b0 RC\b/, `internal RC leak in autopilot/${rel}`);
     assert.doesNotMatch(text, /\bPRD\.md\b|\bPRD Impact\b/, `stale PRD.md contradiction in autopilot/${rel}`);
     assert.doesNotMatch(text, /\bPDD Simulator\b/, `retired PDD Simulator term in autopilot/${rel}`);
+    assert.doesNotMatch(text, /\bpdd (?:check|try|session|product|workflow)\b|--local\b/i, `dead/retired command in autopilot/${rel}`);
+    assert.doesNotMatch(text, /\.schema\.json\b|\bapp\.json\b|\bapp-map\b|\bpdd-interface\b|\bRuntime interface\b/i, `retired format mention in autopilot/${rel}`);
   }
 });
 

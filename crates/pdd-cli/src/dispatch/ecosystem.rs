@@ -23,7 +23,7 @@ use pdd_setup::release::{
     check_release_notice, run_detailed_version_with_options, DetailedVersionPorts,
     ReleaseNoticeOptions,
 };
-use pdd_setup::skills::find_skills;
+use pdd_setup::skills::{complete_legacy_update_skill_handoff, find_skills, SyncSkillsOptions};
 use pdd_setup::uninstall::{run_uninstall, UninstallOptions};
 use pdd_setup::{
     format_retired_line, format_stale_line, run_setup_with_hooks, RunSetupOptions, SetupHooks,
@@ -86,6 +86,22 @@ pub(crate) fn dispatch_version(detailed: bool, plan: &ParsedPlan, opts: &RunCliO
         .get("CODEX_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let state_root = opts
+        .env
+        .get("PDD_STATE_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if !home.as_os_str().is_empty() {
+        let _ = complete_legacy_update_skill_handoff(&SyncSkillsOptions {
+            package_root: opts.package_root,
+            home: &home,
+            claude_config_dir: claude_config_dir.as_deref(),
+            codex_home: codex_home.as_deref(),
+            state_root: state_root.as_deref(),
+            env: opts.env,
+            force: false,
+        });
+    }
     if let Ok(rows) = find_skills(
         opts.package_root,
         opts.cwd,

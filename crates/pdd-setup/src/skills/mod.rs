@@ -891,6 +891,36 @@ fn read_sync_state_version(sync_file: &Path) -> Option<String> {
         .map(String::from)
 }
 
+fn sync_state_matches_current(sync_file: &Path, version: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(sync_file) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(synced) = v
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    match compare_versions(synced, version) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => v
+            .get("skills")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.len() == PDD_SKILL_NAMES.len()
+                    && arr
+                        .iter()
+                        .zip(PDD_SKILL_NAMES.iter())
+                        .all(|(val, expected)| val.as_str() == Some(*expected))
+            }),
+    }
+}
+
 fn write_sync_state(sync_file: &Path, version: &str) {
     if read_sync_state_version(sync_file)
         .as_deref()
@@ -898,8 +928,57 @@ fn write_sync_state(sync_file: &Path, version: &str) {
     {
         return;
     }
-    let payload = format!("{}\n", serde_json::json!({ "version": version }));
+    let payload = format!(
+        "{}\n",
+        serde_json::json!({ "version": version, "skills": PDD_SKILL_NAMES })
+    );
     let _ = write_atomic_private(sync_file, payload.as_bytes(), 0o700, 0o600);
+}
+
+/// Completes a pre-rename (`0.1.68` and earlier) `pdd update` skill handoff where the older
+/// updater ran its in-process sync against the newly installed package, stamping retired
+/// `pdd-autopilot` with `current_version` without installing `autopilot`.
+/// Returns `true` only when that exact handoff fingerprint is detected and repaired; stays
+/// strictly read-only for all other states (stale/older skills, unrelated retired skills, etc.).
+pub fn complete_legacy_update_skill_handoff(opts: &SyncSkillsOptions<'_>) -> bool {
+    if opts.home.as_os_str().is_empty() {
+        return false;
+    }
+    let version = read_package_version(opts.package_root);
+    let claude_root = resolve_claude_base(opts.home, opts.claude_config_dir).join("skills");
+    let claude_plugin = has_claude_plugin_install(opts.home, opts.claude_config_dir).is_some();
+
+    let mut candidates = vec![opts.home.join(".agents/skills")];
+    candidates.extend(secondary_codex_roots(opts.home, opts.codex_home));
+    if !claude_plugin {
+        candidates.push(claude_root);
+    }
+    candidates.push(opts.home.join(".gemini/config/skills"));
+
+    let needs_handoff = candidates.iter().any(|root| {
+        let legacy = root.join("pdd-autopilot");
+        let replacement = root.join("autopilot");
+        !has_skill(root, "autopilot")
+            && !replacement.exists()
+            && pdd_managed(&legacy).unwrap_or(false)
+            && marker_version(&legacy)
+                .as_deref()
+                .is_some_and(|v| compare_versions(v, &version) == std::cmp::Ordering::Equal)
+    });
+    if !needs_handoff {
+        return false;
+    }
+    let force_opts = SyncSkillsOptions {
+        package_root: opts.package_root,
+        home: opts.home,
+        claude_config_dir: opts.claude_config_dir,
+        codex_home: opts.codex_home,
+        state_root: opts.state_root,
+        env: opts.env,
+        force: true,
+    };
+    let outcome = sync_owned_user_skills(&force_opts);
+    !outcome.updated.is_empty() && outcome.errors.is_empty()
 }
 
 pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome {
@@ -921,11 +1000,7 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
         }
     };
     let sync_file = resolved_state_root.join("skills-sync.json");
-    if !opts.force
-        && read_sync_state_version(&sync_file)
-            .as_deref()
-            .is_some_and(|synced| compare_versions(synced, &version) != std::cmp::Ordering::Less)
-    {
+    if !opts.force && sync_state_matches_current(&sync_file, &version) {
         return SyncSkillsOutcome {
             updated: Vec::new(),
             errors: Vec::new(),
