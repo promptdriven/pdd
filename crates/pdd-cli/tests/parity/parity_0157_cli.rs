@@ -534,7 +534,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
     assert_eq!(uj["rows"][0]["state"], "passed");
 
     // Single-UUID `--read <UUID>` must NEVER leak batch uncited_clauses
-    let uuid_read = Command::new(pdd)
+    let single_read = Command::new(pdd)
         .args(["test", "--read", req_uuid, "--json"])
         .current_dir(repo.path())
         .env("HOME", home.path())
@@ -544,11 +544,11 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .env("PATH", &full_path)
         .output()
         .unwrap();
-    assert_eq!(uuid_read.status.code(), Some(0));
-    let uuid_j: Value = serde_json::from_slice(&uuid_read.stdout).unwrap();
+    assert_eq!(single_read.status.code(), Some(0));
+    let single_doc: Value = serde_json::from_slice(&single_read.stdout).unwrap();
     assert!(
-        uuid_j.get("uncited_clauses").is_none(),
-        "single-UUID --read must never attach batch uncited_clauses: {uuid_j}"
+        single_doc.get("uncited_clauses").is_none(),
+        "single-request --read must never attach batch uncited_clauses"
     );
 
     // ---- #3764: invalid direct option Fix: line + admitted-interface-unavailable Fix: line ----
