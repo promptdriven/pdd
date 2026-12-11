@@ -877,6 +877,7 @@ dependencies = [
  "pdd-accounts",
  "pdd-autopilot",
  "pdd-core",
+ "pdd-draw",
  "pdd-infra",
  "pdd-lint",
  "pdd-metrics",
@@ -884,6 +885,7 @@ dependencies = [
  "pdd-runtime",
  "pdd-setup",
  "regex",
+ "roxmltree",
  "serde",
  "serde_json",
  "tempfile",
@@ -900,6 +902,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "pdd-draw"
+version = "0.1.68"
+dependencies = [
+ "regex",
+ "roxmltree",
+ "serde",
  "tempfile",
 ]
 

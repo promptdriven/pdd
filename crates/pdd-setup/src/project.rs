@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 const START: &str = "<!-- pdd:start -->";
 const END: &str = "<!-- pdd:end -->";
 
+pub const GITATTRIBUTES_PROMPT_SVG_RULE: &str = "*.prompt.svg linguist-generated=true";
+
 pub const PDD_BLOCK: &str = concat!(
     "<!-- pdd:start -->\n",
     "In ordinary coding-agent chats, start new features and behavior changes in Prompt Space. Author or update the owning English `.prompt.md` and Story cases. Run `pdd lint` and the applicable prompt checks or preview, show the results, and wait for the user's approval before writing implementation code. If checks fail or are unavailable, stop and report what is blocked unless the user explicitly opts out.\n",
@@ -40,6 +42,7 @@ pub struct InitProjectOutcome {
     pub files: Vec<PathBuf>,
     pub updated_files: Vec<PathBuf>,
     pub changed: bool,
+    pub gitattributes_changed: bool,
     pub language: Option<String>,
     pub test_command: Option<String>,
 }
@@ -497,6 +500,68 @@ pub fn setup_project(cwd: &Path) -> Result<SetupProjectOutcome, String> {
     setup_project_with_env(cwd, &env)
 }
 
+fn plan_gitattributes_content(old: &[u8]) -> Vec<u8> {
+    let has_rule = old
+        .split(|&b| b == b'\n')
+        .map(|raw| raw.strip_suffix(b"\r").unwrap_or(raw))
+        .any(|line| {
+            let Ok(text) = std::str::from_utf8(line) else {
+                return false;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return false;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let pattern = parts.next();
+            pattern == Some("*.prompt.svg")
+                && parts
+                    .any(|attr| attr == "linguist-generated=true" || attr == "linguist-generated")
+        });
+    if has_rule {
+        return old.to_vec();
+    }
+    let complete_crlf = old.ends_with(b"\r");
+    let eol = if complete_crlf || old.windows(2).any(|pair| pair == b"\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut text = Vec::with_capacity(old.len() + GITATTRIBUTES_PROMPT_SVG_RULE.len() + 4);
+    text.extend_from_slice(old);
+    if !old.is_empty() {
+        if complete_crlf {
+            text.push(b'\n');
+        } else if !old.ends_with(b"\n") {
+            text.extend_from_slice(eol.as_bytes());
+        }
+    }
+    text.extend_from_slice(GITATTRIBUTES_PROMPT_SVG_RULE.as_bytes());
+    text.extend_from_slice(eol.as_bytes());
+    text
+}
+
+fn plan_gitattributes(root: &Path) -> Result<InstructionTarget, String> {
+    let canonical_root =
+        fs::canonicalize(root).map_err(|err| format!("{}: {err}", root.display()))?;
+    let file = canonical_root.join(".gitattributes");
+    let entry = entry_metadata(&file)?;
+    let (path, metadata) = resolve_target(&file, &canonical_root, entry.as_ref())?;
+    let old = if metadata.is_some() {
+        fs::read(&path).map_err(|err| target_error(&path, &format!("cannot read target: {err}")))?
+    } else {
+        Vec::new()
+    };
+    let content = plan_gitattributes_content(&old);
+    let state = metadata.as_ref().map(FileSnapshot::from_metadata);
+    Ok(InstructionTarget {
+        path,
+        state,
+        old,
+        content,
+    })
+}
+
 pub fn init_project_with_env(
     cwd: &Path,
     env: &BTreeMap<String, String>,
@@ -504,7 +569,14 @@ pub fn init_project_with_env(
     let repo_root = git_root(cwd);
     let in_git = repo_root.is_some();
     let root = repo_root.unwrap_or_else(|| cwd.to_path_buf());
-    let setup = setup_project_with_env(&root, env)?;
+    let plan = plan_project(&root, env)?;
+    let gitattributes = plan_gitattributes(&root)?;
+    let setup = plan.write()?;
+    let gitattributes_changed = gitattributes.old != gitattributes.content;
+    if gitattributes_changed {
+        let mode = gitattributes.state.map_or(0o644, |state| state.mode);
+        write_atomic_regular(&gitattributes.path, &gitattributes.content, mode)?;
+    }
     let stack = detect_project_stack(&root);
     Ok(InitProjectOutcome {
         root,
@@ -512,7 +584,8 @@ pub fn init_project_with_env(
         file: setup.file,
         files: setup.files,
         updated_files: setup.updated_files,
-        changed: setup.changed,
+        changed: setup.changed || gitattributes_changed,
+        gitattributes_changed,
         language: stack.language,
         test_command: stack.test_command,
     })

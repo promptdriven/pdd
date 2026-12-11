@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/pdd-infra",
     "crates/pdd-core",
+    "crates/pdd-draw",
     "crates/pdd-lint",
     "crates/pdd-setup",
     "crates/pdd-prove",

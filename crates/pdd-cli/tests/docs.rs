@@ -24,7 +24,7 @@ fn route_group(route: &RouteSpec) -> &'static str {
     let id = route.id;
     match id {
         "setup" | "init" | "status" | "owner" | "update" | "doctor" => "setup",
-        "check" | "lint" | "prove" | "try" => "interpreter",
+        "check" | "lint" | "draw" | "prove" | "try" => "interpreter",
         "autopilot" | "metrics" => "autopilot",
         "mcp" => "mcp",
         _ if id.starts_with("autopilot.") => "autopilot",

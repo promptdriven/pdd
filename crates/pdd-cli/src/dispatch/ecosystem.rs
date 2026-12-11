@@ -234,7 +234,7 @@ pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
                 .map(|f| format_init_rel(f, &res.root, &home))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let msg = if res.changed {
+            let msg = if !res.updated_files.is_empty() {
                 format!("Wrote the PDD block in {shown}.\n")
             } else {
                 let verb = if target_list.len() == 1 {
@@ -242,9 +242,18 @@ pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
                 } else {
                     "have"
                 };
-                format!("{shown} already {verb} this PDD block. No change.\n")
+                if res.gitattributes_changed {
+                    format!("{shown} already {verb} this PDD block.\n")
+                } else {
+                    format!("{shown} already {verb} this PDD block. No change.\n")
+                }
             };
             let _ = write_stdout_epipe_safe(&msg);
+            if res.gitattributes_changed {
+                let _ = write_stdout_epipe_safe(
+                    "Added *.prompt.svg linguist-generated=true to .gitattributes.\n",
+                );
+            }
             if !res.in_git {
                 let _ = write_stdout_epipe_safe(
                     "Note: this folder is not a Git repository. Run `git init` before using other pdd commands.\n",
