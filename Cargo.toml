@@ -28,6 +28,9 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 regex = "1.13.2"
 roxmltree = "0.20.0"
 sha2 = "0.10.9"
+ring = "0.17"
+rsa = { version = "0.9", features = ["sha2"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 hex = "0.4.3"
 tempfile = "3.27.0"
 libc = "0.2.191"

@@ -10,6 +10,9 @@ use super::share::{
     merge_share_payloads, SharePayload,
 };
 use crate::cloud::client::{cloud_accounts_request, encode_path_segment, CloudRequestOptions};
+use crate::cloud::upload_crypto::{
+    encrypt_upload_bundle_with_public_key_pem, fetch_upload_public_key,
+};
 use crate::core::types::CloudAccountsError;
 use crate::wrappers::agy::invalidate_shared_agy_lease_if_agy;
 use regex::Regex;
@@ -181,15 +184,34 @@ pub(super) fn upload_account_with_conflict_and_retry(
         }
     }
 
+    let upload_pub_key = fetch_upload_public_key(p.cwd, p.env);
     let mut setup_approval = false;
     let mut setup_offered = false;
     for _attempt in 0..12 {
-        let mut body = json!({
-            "label": candidate_label,
-            "provider": p.provider,
-            "plan": p.plan,
-            "bundle": p.bundle,
-        });
+        let mut body = if let Some(ref pub_info) = upload_pub_key {
+            let encrypted_bundle = encrypt_upload_bundle_with_public_key_pem(
+                p.bundle,
+                &pub_info.public_key_pem,
+                &pub_info.key_id,
+                Some(&pub_info.key_fingerprint_sha256),
+                p.provider,
+                pub_info.owner_github_id,
+            )
+            .map_err(|msg| CloudAccountsError::new(msg, "upload_encryption_failed"))?;
+            json!({
+                "label": candidate_label,
+                "provider": p.provider,
+                "plan": p.plan,
+                "encrypted_bundle": encrypted_bundle,
+            })
+        } else {
+            json!({
+                "label": candidate_label,
+                "provider": p.provider,
+                "plan": p.plan,
+                "bundle": p.bundle,
+            })
+        };
         if let Some(enabled) = p.interpreter_enabled {
             body["interpreter_enabled"] = json!(enabled);
         }

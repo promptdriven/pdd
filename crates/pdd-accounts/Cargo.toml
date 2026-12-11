@@ -37,6 +37,9 @@ regex.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 serde.workspace = true
 serde_json.workspace = true
+rand_core.workspace = true
+ring.workspace = true
+rsa.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 toml.workspace = true
