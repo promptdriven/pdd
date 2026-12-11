@@ -370,6 +370,50 @@ impl RestoreClaudeOutcome {
     }
 }
 
+/// Returns `true` when PDD's managed Claude gateway settings file or PDD-managed
+/// gateway keys inside `~/.claude/settings.json` are present and need restore.
+pub fn has_local_claude_gateway_config(env: &BTreeMap<String, String>) -> bool {
+    let managed_path = managed_claude_settings_path(env);
+    if fs::symlink_metadata(&managed_path).is_ok() {
+        return true;
+    }
+    let settings_path = local_claude_paths(env).settings_path().to_path_buf();
+    let Some(settings) = read_json_object_quiet(&settings_path) else {
+        return false;
+    };
+    let Some(settings_env) = settings.get("env").and_then(Value::as_object) else {
+        return false;
+    };
+    if settings_env
+        .get("ANTHROPIC_BASE_URL")
+        .and_then(Value::as_str)
+        .is_some_and(|u| is_managed_claude_gateway_url(u.trim()))
+    {
+        return true;
+    }
+    if let Some(tok_str) = settings_env
+        .get("CLAUDE_CODE_OAUTH_TOKEN")
+        .and_then(Value::as_str)
+    {
+        let tok = tok_str.trim();
+        if tok.starts_with("pddg_") {
+            return true;
+        }
+        if !tok.is_empty() {
+            let saved = read_cloud_accounts_state(env);
+            let hash_set: BTreeSet<String> = saved
+                .managed_claude_token_hashes()
+                .iter()
+                .cloned()
+                .collect();
+            if !hash_set.is_empty() && hash_set.contains(&claude_token_fingerprint(tok)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn restore_local_claude_gateway_config(
     env: &BTreeMap<String, String>,
     managed_token_hashes: Option<&[String]>,

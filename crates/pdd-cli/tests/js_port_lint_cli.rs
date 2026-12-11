@@ -192,10 +192,11 @@ fn price_repo() -> Sandbox {
 }
 
 fn scenario(story: &str, entry: &str, op: &str, text: &str) -> Value {
+    let cid = pdd_core::scenario::criterion_content_id(text, story);
     json!({
         "schema_version": "prompt-runtime.program-scenario.v1",
         "story_path": story,
-        "criteria": [{"id": "AC1", "text": text}],
+        "criteria": [{"id": cid, "text": text}],
         "initial_world": {},
         "simulation": {},
         "steps": [{
@@ -203,7 +204,7 @@ fn scenario(story: &str, entry: &str, op: &str, text: &str) -> Value {
             "entry_path": entry,
             "operation": op,
             "input": {},
-            "checks": [{"criterion_id": "AC1", "target": "result", "path": "/ok", "op": "equals", "value": true}]
+            "checks": [{"criterion_id": cid, "target": "result", "path": "/ok", "op": "equals", "value": true}]
         }]
     })
 }

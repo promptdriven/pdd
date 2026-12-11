@@ -126,8 +126,11 @@ pub struct UninstallPlan {
     pub skills: Vec<UninstallSkillTarget>,
     pub mcp: Vec<UninstallMcpTarget>,
     pub runtime_client_dir: Option<PathBuf>,
+    pub runtime_client_entries: Vec<PathBuf>,
     pub runtime_dir: Option<PathBuf>,
+    pub runtime_entries: Vec<PathBuf>,
     pub state_dir: Option<PathBuf>,
+    pub state_entries: Vec<PathBuf>,
     pub shell_blocks: Vec<PathBuf>,
     pub skipped_warnings: Vec<String>,
 }
@@ -137,8 +140,11 @@ impl UninstallPlan {
         self.skills.is_empty()
             && self.mcp.is_empty()
             && self.runtime_client_dir.is_none()
+            && self.runtime_client_entries.is_empty()
             && self.runtime_dir.is_none()
+            && self.runtime_entries.is_empty()
             && self.state_dir.is_none()
+            && self.state_entries.is_empty()
             && self.shell_blocks.is_empty()
     }
 }
@@ -194,10 +200,95 @@ fn pdd_state_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum DirVerifyResult {
+enum PruneTargetKind {
+    File,
+    EmptyDir,
+    RuntimeClientPkgDir,
+    PddExclusiveDir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PruneTarget {
+    path: PathBuf,
+    kind: PruneTargetKind,
+    /// Ancestor directories strictly inside the managed root (deepest first)
+    /// to remove via `fs::remove_dir` ONLY if empty after pruning verified entries.
+    empty_ancestors: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManagedDirScan {
     Absent,
-    Verified,
     Skipped(&'static str),
+    Clean { targets: Vec<PruneTarget> },
+    Partial { targets: Vec<PruneTarget> },
+}
+
+#[derive(Default)]
+struct PruneOutcome {
+    removed_dir: bool,
+    removed_entries: usize,
+    errors: Vec<String>,
+}
+
+const PDD_EXCLUSIVE_SUBDIRS: &[&str] = &[
+    "claude-runtime",
+    "agy-runtime",
+    "agy-enrollment",
+    "codex-runtime",
+    "codex-home",
+    "claude-home",
+    "agy-home",
+    "client-jit",
+    "ai-lint-cache",
+];
+
+const PDD_STATE_FILES: &[&str] = &[
+    "accounts-state.json",
+    "skills-sync.json",
+    CUSTOM_SKILLS_DIRS_FILE,
+    "release-check.json",
+    "lease.json",
+    "request-access.json",
+    "claude-gateway-backup.json",
+    "mcp-cache.json",
+    ".pdd-state",
+    ".pdd-owned",
+    "refresh.lock",
+    "pdd-auto-switch-cleanup.version",
+];
+
+const KNOWN_RUNNER_FILES: &[&str] = &[
+    ".complete",
+    "bridge.mjs",
+    "cache.mjs",
+    "module-host.mjs",
+    "operations.mjs",
+    "runtime-runner.mjs",
+    "sim-ast-vm.py",
+    "try-doors.mjs",
+];
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn is_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn sorted_dir_entries(dir: &Path) -> Option<Vec<(String, PathBuf)>> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut items: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(items)
 }
 
 fn is_unsafe_delete_root(dir: &Path, home: &Path) -> bool {
@@ -221,128 +312,372 @@ fn is_unsafe_delete_root(dir: &Path, home: &Path) -> bool {
     is_inside_git_checkout(&canon, home_opt)
 }
 
+fn read_small_json_object(path: &Path) -> Option<serde_json::Map<String, Value>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 2 * 1024 * 1024
+    {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<Value>(&raw).ok()? {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
 fn is_runtime_client_package_dir(pkg_dir: &Path) -> bool {
-    let pkg_json = pkg_dir.join("package.json");
-    let Ok(meta) = fs::symlink_metadata(&pkg_json) else {
-        return false;
-    };
-    if !meta.file_type().is_file() {
+    if !is_non_symlink_dir(pkg_dir) {
         return false;
     }
-    let Ok(raw) = fs::read_to_string(&pkg_json) else {
-        return false;
-    };
-    serde_json::from_str::<Value>(&raw)
-        .ok()
-        .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+    read_small_json_object(&pkg_dir.join("package.json"))
+        .and_then(|map| map.get("name").and_then(Value::as_str).map(str::to_string))
         .is_some_and(|name| name == "@promptdriven/runtime-client")
 }
 
-fn dir_contains_runtime_client_pkg(dir: &Path) -> bool {
-    is_runtime_client_package_dir(&dir.join("node_modules/@promptdriven/runtime-client"))
-        || is_runtime_client_package_dir(dir)
-}
-
-fn dir_contains_materialized_pdd_runners(runners_dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(runners_dir) else {
+fn is_runtime_client_prefix_package_json(path: &Path) -> bool {
+    let Some(map) = read_small_json_object(path) else {
         return false;
     };
-    entries.flatten().any(|entry| {
-        let p = entry.path();
-        p.join(".complete").is_file()
-            && p.join("runtime-runner.mjs").is_file()
-            && p.join("try-doors.mjs").is_file()
-    })
+    if map.contains_key("scripts") || map.contains_key("bin") || map.contains_key("main") {
+        return false;
+    }
+    let Some(deps) = map.get("dependencies").and_then(Value::as_object) else {
+        return false;
+    };
+    deps.len() == 1 && deps.contains_key("@promptdriven/runtime-client")
 }
 
-/// Verify a runtime-client directory carries unambiguous PDD ownership markers and contains
-/// no foreign/unrelated entries before allowing recursive deletion (applies to both default
-/// `~/.pdd/runtime-client` and explicit `PDD_RUNTIME_CLIENT_HOME` overrides).
-fn verify_runtime_client_dir(dir: &Path, home: &Path) -> DirVerifyResult {
+fn non_empty_non_symlink_entries(
+    dir: &Path,
+    saw_foreign: &mut bool,
+) -> Option<Vec<(String, PathBuf)>> {
+    let entries = is_non_symlink_dir(dir)
+        .then(|| sorted_dir_entries(dir))
+        .flatten()
+        .filter(|items| !items.is_empty());
+    if entries.is_none() {
+        *saw_foreign = true;
+    }
+    entries
+}
+
+fn push_target(
+    targets: &mut Vec<PruneTarget>,
+    path: PathBuf,
+    kind: PruneTargetKind,
+    empty_ancestors: Vec<PathBuf>,
+) {
+    targets.push(PruneTarget {
+        path,
+        kind,
+        empty_ancestors,
+    });
+}
+
+fn scan_runtime_client_node_modules(
+    nm_dir: &Path,
+    parent_ancestors: &[PathBuf],
+    targets: &mut Vec<PruneTarget>,
+    saw_pdd_marker: &mut bool,
+    saw_foreign: &mut bool,
+) -> (bool, bool) {
+    let Some(entries) = non_empty_non_symlink_entries(nm_dir, saw_foreign) else {
+        return (false, true);
+    };
+    let mut nm_ancestors = vec![nm_dir.to_path_buf()];
+    nm_ancestors.extend_from_slice(parent_ancestors);
+
+    let (mut found_pkg, mut nm_has_foreign, mut nm_lock) = (false, false, None);
+    for (name, path) in entries {
+        if name == "@promptdriven" {
+            let Some(scope_entries) = non_empty_non_symlink_entries(&path, saw_foreign) else {
+                nm_has_foreign = true;
+                continue;
+            };
+            for (pkg_name, pkg_path) in scope_entries {
+                if pkg_name == "runtime-client" && is_runtime_client_package_dir(&pkg_path) {
+                    found_pkg = true;
+                    *saw_pdd_marker = true;
+                    let mut ancestors = vec![path.clone()];
+                    ancestors.extend(nm_ancestors.iter().cloned());
+                    push_target(
+                        targets,
+                        pkg_path,
+                        PruneTargetKind::RuntimeClientPkgDir,
+                        ancestors,
+                    );
+                } else {
+                    nm_has_foreign = true;
+                    *saw_foreign = true;
+                }
+            }
+        } else if name == ".package-lock.json" && is_non_symlink_file(&path) {
+            nm_lock = Some(path);
+        } else {
+            nm_has_foreign = true;
+            *saw_foreign = true;
+        }
+    }
+    if let Some(lock_path) = nm_lock {
+        if found_pkg && !nm_has_foreign {
+            push_target(targets, lock_path, PruneTargetKind::File, nm_ancestors);
+        } else {
+            nm_has_foreign = true;
+            *saw_foreign = true;
+        }
+    }
+    (found_pkg, nm_has_foreign)
+}
+
+fn scan_runtime_client_slot(
+    slot_dir: &Path,
+    is_prev: bool,
+    is_staging: bool,
+    parent_ancestors: &[PathBuf],
+    targets: &mut Vec<PruneTarget>,
+    saw_pdd_marker: &mut bool,
+    saw_foreign: &mut bool,
+) {
+    if !is_non_symlink_dir(slot_dir) {
+        *saw_foreign = true;
+        return;
+    }
+    if is_runtime_client_package_dir(slot_dir) {
+        *saw_pdd_marker = true;
+        push_target(
+            targets,
+            slot_dir.to_path_buf(),
+            PruneTargetKind::RuntimeClientPkgDir,
+            parent_ancestors.to_vec(),
+        );
+        return;
+    }
+    let Some(entries) = sorted_dir_entries(slot_dir) else {
+        *saw_foreign = true;
+        return;
+    };
+    if entries.is_empty() {
+        if is_prev || is_staging {
+            *saw_pdd_marker |= is_prev;
+            push_target(
+                targets,
+                slot_dir.to_path_buf(),
+                PruneTargetKind::EmptyDir,
+                parent_ancestors.to_vec(),
+            );
+        } else {
+            *saw_foreign = true;
+        }
+        return;
+    }
+
+    let mut slot_ancestors = vec![slot_dir.to_path_buf()];
+    slot_ancestors.extend_from_slice(parent_ancestors);
+    let (mut slot_has_pkg, mut slot_nm_has_foreign) = (false, false);
+    let (mut deferred_pkg_json, mut deferred_pkg_lock) = (None, None);
+
+    for (name, path) in entries {
+        if name == "node_modules" {
+            let (has_pkg, has_foreign) = scan_runtime_client_node_modules(
+                &path,
+                &slot_ancestors,
+                targets,
+                saw_pdd_marker,
+                saw_foreign,
+            );
+            slot_has_pkg |= has_pkg;
+            slot_nm_has_foreign |= has_foreign;
+        } else if name == "package.json" && is_non_symlink_file(&path) {
+            deferred_pkg_json = Some(path);
+        } else if name == "package-lock.json" && is_non_symlink_file(&path) {
+            deferred_pkg_lock = Some(path);
+        } else {
+            *saw_foreign = true;
+        }
+    }
+    if let Some(pkg_json) = deferred_pkg_json {
+        if slot_has_pkg && !slot_nm_has_foreign && is_runtime_client_prefix_package_json(&pkg_json)
+        {
+            push_target(
+                targets,
+                pkg_json,
+                PruneTargetKind::File,
+                slot_ancestors.clone(),
+            );
+        } else {
+            *saw_foreign = true;
+        }
+    }
+    if let Some(pkg_lock) = deferred_pkg_lock {
+        if slot_has_pkg && !slot_nm_has_foreign {
+            push_target(targets, pkg_lock, PruneTargetKind::File, slot_ancestors);
+        } else {
+            *saw_foreign = true;
+        }
+    }
+}
+
+fn scan_runtime_client_runners(
+    runners_dir: &Path,
+    targets: &mut Vec<PruneTarget>,
+    saw_pdd_marker: &mut bool,
+    saw_foreign: &mut bool,
+) {
+    let Some(entries) = non_empty_non_symlink_entries(runners_dir, saw_foreign) else {
+        return;
+    };
+    for (_name, digest_dir) in entries {
+        if !is_non_symlink_dir(&digest_dir)
+            || !is_non_symlink_file(&digest_dir.join(".complete"))
+            || !is_non_symlink_file(&digest_dir.join("runtime-runner.mjs"))
+            || !is_non_symlink_file(&digest_dir.join("try-doors.mjs"))
+        {
+            *saw_foreign = true;
+            continue;
+        }
+        *saw_pdd_marker = true;
+        let Some(files) = sorted_dir_entries(&digest_dir) else {
+            *saw_foreign = true;
+            continue;
+        };
+        for (fname, fpath) in files {
+            if KNOWN_RUNNER_FILES.contains(&fname.as_str()) && is_non_symlink_file(&fpath) {
+                push_target(
+                    targets,
+                    fpath,
+                    PruneTargetKind::File,
+                    vec![digest_dir.clone(), runners_dir.to_path_buf()],
+                );
+            } else {
+                *saw_foreign = true;
+            }
+        }
+    }
+}
+
+/// Surgically scan a runtime-client directory for verified PDD-owned entries.
+/// Unknown sibling or descendant entries (including foreign packages in `node_modules/`)
+/// are NEVER scheduled for deletion; parent directories are only removed when empty.
+fn scan_runtime_client_dir(dir: &Path, home: &Path) -> ManagedDirScan {
     match fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return DirVerifyResult::Absent,
-        Err(_) => return DirVerifyResult::Skipped("cannot inspect directory"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ManagedDirScan::Absent,
+        Err(_) => return ManagedDirScan::Skipped("cannot inspect directory"),
         Ok(_) => {}
     }
     if is_unsafe_delete_root(dir, home) {
-        return DirVerifyResult::Skipped("unsafe root, symlink, or inside a Git checkout");
+        return ManagedDirScan::Skipped("unsafe root, symlink, or inside a Git checkout");
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return DirVerifyResult::Skipped("directory is unreadable");
+    let Some(entries) = sorted_dir_entries(dir) else {
+        return ManagedDirScan::Skipped("directory is unreadable");
     };
-    let mut saw_pdd_marker = false;
-    let mut saw_foreign = false;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let path = entry.path();
 
-        if matches!(name.as_ref(), ".pdd-owned" | "refresh.lock") || name.starts_with(".prev-") {
-            saw_pdd_marker = true;
-            continue;
-        }
-        if name == "current" {
-            if dir_contains_runtime_client_pkg(&path) {
-                saw_pdd_marker = true;
+    let (mut targets, mut saw_pdd_marker, mut saw_foreign) = (Vec::new(), false, false);
+    let (mut root_nm_has_pkg, mut root_nm_has_foreign) = (false, false);
+    let (mut deferred_pkg_json, mut deferred_pkg_lock) = (None, None);
+
+    for (name, path) in entries {
+        if matches!(
+            name.as_str(),
+            ".pdd-owned" | "refresh.lock" | ".install.lock"
+        ) {
+            if is_non_symlink_file(&path) {
+                saw_pdd_marker |= matches!(name.as_str(), ".pdd-owned" | "refresh.lock");
+                push_target(&mut targets, path, PruneTargetKind::File, Vec::new());
+            } else {
+                saw_foreign = true;
             }
-            continue;
-        }
-        if name == "versions" {
-            if let Ok(sub) = fs::read_dir(&path) {
-                if sub
-                    .flatten()
-                    .any(|child| dir_contains_runtime_client_pkg(&child.path()))
-                {
-                    saw_pdd_marker = true;
+        } else if name.starts_with(".prev-")
+            || name.starts_with(".staging-")
+            || name.starts_with("staging-")
+        {
+            let is_prev = name.starts_with(".prev-");
+            scan_runtime_client_slot(
+                &path,
+                is_prev,
+                !is_prev,
+                &[],
+                &mut targets,
+                &mut saw_pdd_marker,
+                &mut saw_foreign,
+            );
+        } else if name == "current" {
+            scan_runtime_client_slot(
+                &path,
+                false,
+                false,
+                &[],
+                &mut targets,
+                &mut saw_pdd_marker,
+                &mut saw_foreign,
+            );
+        } else if name == "versions" {
+            if let Some(ver_entries) = non_empty_non_symlink_entries(&path, &mut saw_foreign) {
+                let ver_ancestors = [path.clone()];
+                for (_vname, vpath) in ver_entries {
+                    scan_runtime_client_slot(
+                        &vpath,
+                        false,
+                        false,
+                        &ver_ancestors,
+                        &mut targets,
+                        &mut saw_pdd_marker,
+                        &mut saw_foreign,
+                    );
                 }
             }
-            continue;
-        }
-        if name == "runners" {
-            if dir_contains_materialized_pdd_runners(&path) {
-                saw_pdd_marker = true;
-            }
-            continue;
-        }
-        if name == "node_modules" {
-            if is_runtime_client_package_dir(&path.join("@promptdriven/runtime-client")) {
-                saw_pdd_marker = true;
-            }
-            continue;
-        }
-        if name == "package.json" {
-            if is_runtime_client_package_dir(dir) {
-                saw_pdd_marker = true;
-            }
-            continue;
-        }
-        let is_allowed_aux = matches!(name.as_ref(), ".install.lock" | "package-lock.json")
-            || name.starts_with(".staging-")
-            || name.starts_with("staging-");
-        if !is_allowed_aux {
+        } else if name == "runners" {
+            scan_runtime_client_runners(&path, &mut targets, &mut saw_pdd_marker, &mut saw_foreign);
+        } else if name == "node_modules" {
+            let (has_pkg, has_foreign) = scan_runtime_client_node_modules(
+                &path,
+                &[],
+                &mut targets,
+                &mut saw_pdd_marker,
+                &mut saw_foreign,
+            );
+            root_nm_has_pkg |= has_pkg;
+            root_nm_has_foreign |= has_foreign;
+        } else if name == "package.json" && is_non_symlink_file(&path) {
+            deferred_pkg_json = Some(path);
+        } else if name == "package-lock.json" && is_non_symlink_file(&path) {
+            deferred_pkg_lock = Some(path);
+        } else {
             saw_foreign = true;
         }
     }
-    if saw_foreign {
-        return DirVerifyResult::Skipped("contains unrelated files");
+
+    let root_is_pkg = is_runtime_client_package_dir(dir);
+    saw_pdd_marker |= root_is_pkg;
+    if let Some(pkg_json) = deferred_pkg_json {
+        if root_is_pkg
+            || (root_nm_has_pkg
+                && !root_nm_has_foreign
+                && is_runtime_client_prefix_package_json(&pkg_json))
+        {
+            push_target(&mut targets, pkg_json, PruneTargetKind::File, Vec::new());
+        } else {
+            saw_foreign = true;
+        }
     }
-    if !saw_pdd_marker {
-        return DirVerifyResult::Skipped("missing PDD runtime-client ownership markers");
+    if let Some(pkg_lock) = deferred_pkg_lock {
+        if root_is_pkg || (root_nm_has_pkg && !root_nm_has_foreign) {
+            push_target(&mut targets, pkg_lock, PruneTargetKind::File, Vec::new());
+        } else {
+            saw_foreign = true;
+        }
     }
-    DirVerifyResult::Verified
+
+    if !saw_pdd_marker || targets.is_empty() {
+        ManagedDirScan::Skipped("missing PDD runtime-client ownership markers")
+    } else if saw_foreign {
+        ManagedDirScan::Partial { targets }
+    } else {
+        ManagedDirScan::Clean { targets }
+    }
 }
 
 fn has_pdd_state_json_keys(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.file_type().is_file() || meta.len() > 2 * 1024 * 1024 {
-        return false;
-    }
-    let Ok(raw) = fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+    let Some(map) = read_small_json_object(path) else {
         return false;
     };
     const PDD_STATE_KEYS: &[&str] = &[
@@ -357,146 +692,413 @@ fn has_pdd_state_json_keys(path: &Path) -> bool {
     PDD_STATE_KEYS.iter().any(|k| map.contains_key(*k))
 }
 
-fn has_pdd_runtime_repos_marker(repos_dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(repos_dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        if let Ok(raw) = fs::read_to_string(&p) {
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
-                if map.contains_key("last_batch_id")
-                    || map.contains_key("lastBatchId")
-                    || map.contains_key("repoRoot")
-                    || map.contains_key("runtimeUrl")
-                {
+fn is_lower_hex_len(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_pdd_state_filename(name: &str) -> bool {
+    if PDD_STATE_FILES.contains(&name) {
+        return true;
+    }
+    let has_aux_ext = name.ends_with(".tmp") || name.ends_with(".lock") || name.ends_with(".bak");
+    if has_aux_ext {
+        for base in PDD_STATE_FILES {
+            if let Some(rest) = name.strip_prefix(base) {
+                if rest.starts_with('.') {
                     return true;
                 }
             }
         }
     }
-    false
-}
-
-fn has_pdd_runtime_batches_marker(batches_dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(batches_dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let summary = entry.path().join("summary.json");
-        if let Ok(raw) = fs::read_to_string(&summary) {
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
-                if map.contains_key("batch_id")
-                    || map.contains_key("stories")
-                    || map.contains_key("rows")
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Verify a PDD state/runtime directory carries unambiguous PDD ownership markers and contains
-/// no foreign/unrelated files before allowing recursive deletion (applies to both default/XDG
-/// dirs and explicit `PDD_STATE_DIR` overrides).
-fn verify_pdd_state_dir(dir: &Path, home: &Path, allow_runtime_layout: bool) -> DirVerifyResult {
-    match fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return DirVerifyResult::Absent,
-        Err(_) => return DirVerifyResult::Skipped("cannot inspect directory"),
-        Ok(_) => {}
-    }
-    if is_unsafe_delete_root(dir, home) {
-        return DirVerifyResult::Skipped("unsafe root, symlink, or inside a Git checkout");
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return DirVerifyResult::Skipped("directory is unreadable");
-    };
-    const PDD_MARKERS: &[&str] = &[
-        "accounts-state.json",
-        "skills-sync.json",
-        CUSTOM_SKILLS_DIRS_FILE,
-        "release-check.json",
-        "claude-runtime",
-        "agy-runtime",
-        "agy-enrollment",
-        "codex-runtime",
-        "codex-home",
-        "claude-home",
-        "agy-home",
-        "client-jit",
-        "lease.json",
-        "ai-lint-cache",
-        "request-access.json",
-        "claude-gateway-backup.json",
-        "mcp-cache.json",
-        ".pdd-state",
-        ".pdd-owned",
-        "refresh.lock",
-    ];
-    const ALLOWED_AUX_ENTRIES: &[&str] = &[
-        "accounts",
-        "gateway",
-        "runs",
-        "batches",
-        "repos",
-        "jobs",
-        "jit",
-        "autopilot",
-        "cache",
-        "try",
-        "state.json",
-    ];
-    let mut saw_pdd_marker = false;
-    let mut saw_foreign = false;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let path = entry.path();
-        let is_unambiguous_marker = PDD_MARKERS.contains(&name.as_ref())
-            || name.starts_with("pdd-")
+    let is_json_or_aux = name.ends_with(".json") || has_aux_ext;
+    is_json_or_aux
+        && (name.starts_with("pdd-")
             || name.starts_with("claude-gateway")
             || name.starts_with("skills-sync.")
             || name.starts_with("release-check.")
             || name.starts_with("accounts-state.")
-            || name.starts_with("custom-skills-dirs.");
-        if is_unambiguous_marker {
-            saw_pdd_marker = true;
+            || name.starts_with("custom-skills-dirs."))
+}
+
+fn is_pdd_lint_cache_file(name: &str, path: &Path) -> bool {
+    if !is_non_symlink_file(path) {
+        return false;
+    }
+    if let Some(stem) = name.strip_suffix(".json") {
+        if !is_lower_hex_len(stem, 64) {
+            return false;
+        }
+        return read_small_json_object(path).is_some_and(|map| {
+            map.get("cache_schema")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("pdd."))
+                && map.get("cache_key").and_then(Value::as_str) == Some(stem)
+        });
+    }
+    if name.ends_with(".tmp") {
+        if let Some((stem, rest)) = name.split_once(".json.") {
+            return is_lower_hex_len(stem, 64) && !rest.is_empty();
+        }
+    }
+    false
+}
+
+fn is_pdd_repo_state_file(name: &str, path: &Path) -> bool {
+    if !is_non_symlink_file(path) {
+        return false;
+    }
+    if !(name.ends_with(".json") || (name.contains(".json.") && name.ends_with(".tmp"))) {
+        return false;
+    }
+    read_small_json_object(path).is_some_and(|map| {
+        map.contains_key("last_batch_id")
+            || map.contains_key("lastBatchId")
+            || map.contains_key("repoRoot")
+            || map.contains_key("runtimeUrl")
+    })
+}
+
+fn is_pdd_batch_marker_file(path: &Path) -> bool {
+    read_small_json_object(path).is_some_and(|map| {
+        map.contains_key("batch_id")
+            || map.contains_key("batch")
+            || map.contains_key("stories")
+            || map.contains_key("rows")
+    })
+}
+
+fn is_pdd_batch_entry_file(name: &str, path: &Path) -> bool {
+    if !is_non_symlink_file(path) {
+        return false;
+    }
+    if matches!(name, "summary.json" | "batch.json") {
+        return is_pdd_batch_marker_file(path);
+    }
+    if name.ends_with(".json") {
+        return read_small_json_object(path).is_some_and(|map| {
+            map.contains_key("batch_id")
+                || map.contains_key("batch")
+                || map.contains_key("story")
+                || map.contains_key("stories")
+                || map.contains_key("rows")
+                || map.contains_key("steps")
+                || map.contains_key("checks")
+                || map.contains_key("test")
+        });
+    }
+    if name.ends_with(".tmp") || name.ends_with(".lock") {
+        return name.starts_with("summary.json.")
+            || name.starts_with("batch.json.")
+            || name.starts_with("results.json.");
+    }
+    false
+}
+
+fn is_pdd_autopilot_ledger_file(name: &str, path: &Path) -> bool {
+    if !is_non_symlink_file(path) {
+        return false;
+    }
+    let Some(stem) = name.strip_suffix(".jsonl") else {
+        return false;
+    };
+    if !is_lower_hex_len(stem, 20) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.len() > 8 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let mut saw_event = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if name == "state.json" {
-            if has_pdd_state_json_keys(&path) {
-                saw_pdd_marker = true;
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
+            return false;
+        };
+        if map.get("event").and_then(Value::as_str).is_some() {
+            saw_event = true;
+        }
+    }
+    saw_event
+}
+
+fn scan_named_leaf_subdir<F>(
+    container: &Path,
+    expected_subdir: &str,
+    targets: &mut Vec<PruneTarget>,
+    saw_foreign: &mut bool,
+    mut check_file: F,
+) where
+    F: FnMut(&str, &Path) -> bool,
+{
+    let Some(entries) = non_empty_non_symlink_entries(container, saw_foreign) else {
+        return;
+    };
+    for (name, path) in entries {
+        if name != expected_subdir {
+            *saw_foreign = true;
+            continue;
+        }
+        let Some(files) = non_empty_non_symlink_entries(&path, saw_foreign) else {
+            continue;
+        };
+        for (fname, fpath) in files {
+            if check_file(&fname, &fpath) {
+                push_target(
+                    targets,
+                    fpath,
+                    PruneTargetKind::File,
+                    vec![path.clone(), container.to_path_buf()],
+                );
+            } else {
+                *saw_foreign = true;
             }
+        }
+    }
+}
+
+fn scan_state_repos_dir(
+    repos_dir: &Path,
+    allow_runtime_layout: bool,
+    targets: &mut Vec<PruneTarget>,
+    saw_pdd_marker: &mut bool,
+    saw_foreign: &mut bool,
+) {
+    let Some(entries) = non_empty_non_symlink_entries(repos_dir, saw_foreign) else {
+        return;
+    };
+    for (name, path) in entries {
+        if is_pdd_repo_state_file(&name, &path) {
+            *saw_pdd_marker |= allow_runtime_layout;
+            push_target(
+                targets,
+                path,
+                PruneTargetKind::File,
+                vec![repos_dir.to_path_buf()],
+            );
+        } else {
+            *saw_foreign = true;
+        }
+    }
+}
+
+fn scan_state_batches_dir(
+    batches_dir: &Path,
+    allow_runtime_layout: bool,
+    targets: &mut Vec<PruneTarget>,
+    saw_pdd_marker: &mut bool,
+    saw_foreign: &mut bool,
+) {
+    let Some(entries) = non_empty_non_symlink_entries(batches_dir, saw_foreign) else {
+        return;
+    };
+    for (_name, batch_dir) in entries {
+        if !is_non_symlink_dir(&batch_dir)
+            || !(is_pdd_batch_marker_file(&batch_dir.join("summary.json"))
+                || is_pdd_batch_marker_file(&batch_dir.join("batch.json")))
+        {
+            *saw_foreign = true;
             continue;
         }
-        if allow_runtime_layout && name == "repos" {
-            if has_pdd_runtime_repos_marker(&path) {
-                saw_pdd_marker = true;
+        *saw_pdd_marker |= allow_runtime_layout;
+        let Some(files) = sorted_dir_entries(&batch_dir) else {
+            *saw_foreign = true;
+            continue;
+        };
+        for (fname, fpath) in files {
+            if is_pdd_batch_entry_file(&fname, &fpath) {
+                push_target(
+                    targets,
+                    fpath,
+                    PruneTargetKind::File,
+                    vec![batch_dir.clone(), batches_dir.to_path_buf()],
+                );
+            } else {
+                *saw_foreign = true;
             }
-            continue;
         }
-        if allow_runtime_layout && name == "batches" {
-            if has_pdd_runtime_batches_marker(&path) {
+    }
+}
+
+/// Surgically scan a PDD state/runtime directory for verified PDD-owned entries.
+/// NEVER schedules blind recursive deletion of generic directories (such as `cache/`,
+/// `repos/`, `batches/`, `autopilot/`, or `PDD_STATE_DIR` itself); unknown sibling or
+/// descendant files/folders are always preserved.
+fn scan_pdd_state_dir(dir: &Path, home: &Path, allow_runtime_layout: bool) -> ManagedDirScan {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ManagedDirScan::Absent,
+        Err(_) => return ManagedDirScan::Skipped("cannot inspect directory"),
+        Ok(_) => {}
+    }
+    if is_unsafe_delete_root(dir, home) {
+        return ManagedDirScan::Skipped("unsafe root, symlink, or inside a Git checkout");
+    }
+    let Some(entries) = sorted_dir_entries(dir) else {
+        return ManagedDirScan::Skipped("directory is unreadable");
+    };
+
+    let (mut targets, mut saw_pdd_marker, mut saw_foreign) = (Vec::new(), false, false);
+    for (name, path) in entries {
+        if is_pdd_state_filename(&name) {
+            if is_non_symlink_file(&path) {
                 saw_pdd_marker = true;
+                push_target(&mut targets, path, PruneTargetKind::File, Vec::new());
+            } else {
+                saw_foreign = true;
             }
-            continue;
-        }
-        if !ALLOWED_AUX_ENTRIES.contains(&name.as_ref()) {
+        } else if PDD_EXCLUSIVE_SUBDIRS.contains(&name.as_str()) {
+            if is_non_symlink_dir(&path) {
+                saw_pdd_marker = true;
+                push_target(
+                    &mut targets,
+                    path,
+                    PruneTargetKind::PddExclusiveDir,
+                    Vec::new(),
+                );
+            } else {
+                saw_foreign = true;
+            }
+        } else if name == "state.json" {
+            if is_non_symlink_file(&path) && has_pdd_state_json_keys(&path) {
+                saw_pdd_marker = true;
+                push_target(&mut targets, path, PruneTargetKind::File, Vec::new());
+            } else {
+                saw_foreign = true;
+            }
+        } else if name == "cache" {
+            scan_named_leaf_subdir(&path, "lint", &mut targets, &mut saw_foreign, |f, p| {
+                let ok = is_pdd_lint_cache_file(f, p);
+                if ok && f.ends_with(".json") {
+                    saw_pdd_marker = true;
+                }
+                ok
+            });
+        } else if name == "repos" {
+            scan_state_repos_dir(
+                &path,
+                allow_runtime_layout,
+                &mut targets,
+                &mut saw_pdd_marker,
+                &mut saw_foreign,
+            );
+        } else if name == "batches" {
+            scan_state_batches_dir(
+                &path,
+                allow_runtime_layout,
+                &mut targets,
+                &mut saw_pdd_marker,
+                &mut saw_foreign,
+            );
+        } else if name == "autopilot" {
+            scan_named_leaf_subdir(
+                &path,
+                "ledger",
+                &mut targets,
+                &mut saw_foreign,
+                is_pdd_autopilot_ledger_file,
+            );
+        } else {
             saw_foreign = true;
         }
     }
-    if saw_foreign {
-        return DirVerifyResult::Skipped("contains unrelated files");
+
+    if !saw_pdd_marker || targets.is_empty() {
+        ManagedDirScan::Skipped("missing PDD state ownership markers")
+    } else if saw_foreign {
+        ManagedDirScan::Partial { targets }
+    } else {
+        ManagedDirScan::Clean { targets }
     }
-    if !saw_pdd_marker {
-        return DirVerifyResult::Skipped("missing PDD state ownership markers");
+}
+
+/// Delete ONLY verified PDD entries from a freshly re-scanned managed directory,
+/// re-verifying ownership right before deleting each target and removing parent
+/// directories via `fs::remove_dir` ONLY if they are completely empty.
+fn execute_managed_dir_prune(
+    root: &Path,
+    fresh_scan: ManagedDirScan,
+    show_path: &dyn Fn(&Path) -> String,
+) -> PruneOutcome {
+    let mut outcome = PruneOutcome::default();
+    let targets = match fresh_scan {
+        ManagedDirScan::Clean { targets } | ManagedDirScan::Partial { targets } => targets,
+        ManagedDirScan::Absent | ManagedDirScan::Skipped(_) => return outcome,
+    };
+
+    let mut ancestor_candidates: Vec<PathBuf> = Vec::new();
+    for target in targets {
+        let res = match target.kind {
+            PruneTargetKind::File => {
+                if !is_non_symlink_file(&target.path) {
+                    continue;
+                }
+                fs::remove_file(&target.path)
+            }
+            PruneTargetKind::EmptyDir => {
+                if !is_non_symlink_dir(&target.path) {
+                    continue;
+                }
+                fs::remove_dir(&target.path)
+            }
+            PruneTargetKind::RuntimeClientPkgDir => {
+                if !is_runtime_client_package_dir(&target.path) {
+                    continue;
+                }
+                remove_dir_no_follow_symlinks(&target.path)
+            }
+            PruneTargetKind::PddExclusiveDir => {
+                let valid_name = target
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| PDD_EXCLUSIVE_SUBDIRS.contains(&n));
+                if !valid_name || !is_non_symlink_dir(&target.path) {
+                    continue;
+                }
+                remove_dir_no_follow_symlinks(&target.path)
+            }
+        };
+        match res {
+            Ok(()) => {
+                outcome.removed_entries += 1;
+                ancestor_candidates.extend(target.empty_ancestors);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                outcome
+                    .errors
+                    .push(format!("could not remove {}: {e}", show_path(&target.path)));
+            }
+        }
     }
-    DirVerifyResult::Verified
+
+    // Prune touched ancestor dirs deepest-first ONLY when empty.
+    ancestor_candidates.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    ancestor_candidates.dedup();
+    for ancestor in ancestor_candidates {
+        if ancestor != root && ancestor.starts_with(root) && is_non_symlink_dir(&ancestor) {
+            let _ = fs::remove_dir(&ancestor);
+        }
+    }
+
+    // Remove the managed root itself ONLY if it is now completely empty.
+    if is_non_symlink_dir(root) && fs::remove_dir(root).is_ok() {
+        outcome.removed_dir = true;
+    }
+
+    outcome
 }
 
 fn has_complete_auto_switch_block(text: &str) -> bool {
@@ -803,47 +1405,69 @@ pub fn plan_uninstall_with_skills_dirs(
         }
     }
 
-    // 3. Managed @promptdriven/runtime-client cache (verified PDD ownership before deletion).
+    // 3. Managed @promptdriven/runtime-client cache (surgical PDD-only verification).
     if let Some(rc_dir) = managed_runtime_client_dir(env, &home) {
-        match verify_runtime_client_dir(&rc_dir, &home) {
-            DirVerifyResult::Verified => plan.runtime_client_dir = Some(rc_dir),
-            DirVerifyResult::Skipped(reason) => plan.skipped_warnings.push(format!(
+        match scan_runtime_client_dir(&rc_dir, &home) {
+            ManagedDirScan::Clean { .. } => plan.runtime_client_dir = Some(rc_dir),
+            ManagedDirScan::Partial { targets } => {
+                plan.runtime_client_entries = targets.into_iter().map(|t| t.path).collect();
+                plan.skipped_warnings.push(format!(
+                    "preserving unrelated files in runtime client cache {} (only verified PDD entries will be removed)",
+                    show_path(&rc_dir)
+                ));
+            }
+            ManagedDirScan::Skipped(reason) => plan.skipped_warnings.push(format!(
                 "skipping runtime client cache {} ({reason})",
                 show_path(&rc_dir)
             )),
-            DirVerifyResult::Absent => {}
+            ManagedDirScan::Absent => {}
         }
     }
 
-    // 4. PDD state folder (~/.local/state/pdd, $XDG_STATE_HOME/pdd, or $PDD_STATE_DIR — verified).
+    // 4. PDD state folder (~/.local/state/pdd, $XDG_STATE_HOME/pdd, or $PDD_STATE_DIR — surgical).
     let mut planned_state_canon: Option<PathBuf> = None;
     if let Some(state_dir) = pdd_state_dir(env) {
-        match verify_pdd_state_dir(&state_dir, &home, false) {
-            DirVerifyResult::Verified => {
+        match scan_pdd_state_dir(&state_dir, &home, false) {
+            ManagedDirScan::Clean { .. } => {
                 planned_state_canon = Some(canonical_path(&state_dir));
                 plan.state_dir = Some(state_dir);
             }
-            DirVerifyResult::Skipped(reason) => plan.skipped_warnings.push(format!(
+            ManagedDirScan::Partial { targets } => {
+                planned_state_canon = Some(canonical_path(&state_dir));
+                plan.state_entries = targets.into_iter().map(|t| t.path).collect();
+                plan.skipped_warnings.push(format!(
+                    "preserving unrelated files in PDD state folder {} (only verified PDD entries will be removed)",
+                    show_path(&state_dir)
+                ));
+            }
+            ManagedDirScan::Skipped(reason) => plan.skipped_warnings.push(format!(
                 "skipping PDD state folder {} ({reason})",
                 show_path(&state_dir)
             )),
-            DirVerifyResult::Absent => {}
+            ManagedDirScan::Absent => {}
         }
     }
 
-    // 5. PDD runtime state folder (~/.pdd/runtime — verified PDD ownership before deletion).
+    // 5. PDD runtime state folder (~/.pdd/runtime — surgical PDD-only verification).
     if let Some(rt_dir) = pdd_runtime_dir(&home) {
         let same_as_state = planned_state_canon
             .as_ref()
             .is_some_and(|st| *st == canonical_path(&rt_dir));
         if !same_as_state {
-            match verify_pdd_state_dir(&rt_dir, &home, true) {
-                DirVerifyResult::Verified => plan.runtime_dir = Some(rt_dir),
-                DirVerifyResult::Skipped(reason) => plan.skipped_warnings.push(format!(
+            match scan_pdd_state_dir(&rt_dir, &home, true) {
+                ManagedDirScan::Clean { .. } => plan.runtime_dir = Some(rt_dir),
+                ManagedDirScan::Partial { targets } => {
+                    plan.runtime_entries = targets.into_iter().map(|t| t.path).collect();
+                    plan.skipped_warnings.push(format!(
+                        "preserving unrelated files in PDD runtime folder {} (only verified PDD entries will be removed)",
+                        show_path(&rt_dir)
+                    ));
+                }
+                ManagedDirScan::Skipped(reason) => plan.skipped_warnings.push(format!(
                     "skipping PDD runtime folder {} ({reason})",
                     show_path(&rt_dir)
                 )),
-                DirVerifyResult::Absent => {}
+                ManagedDirScan::Absent => {}
             }
         }
     }
@@ -870,6 +1494,29 @@ pub fn plan_uninstall_with_skills_dirs(
     }
 
     plan
+}
+
+fn collect_skill_roots(
+    env: &BTreeMap<String, String>,
+    extra_skills_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let home = resolve_home(env);
+    let claude_env = parse_abs_env_path(env, "CLAUDE_CONFIG_DIR");
+    let codex_env = parse_abs_env_path(env, "CODEX_HOME");
+    let mut roots = canonical_user_skill_roots(&home, claude_env.as_deref(), codex_env.as_deref());
+    let mut seen_roots: HashSet<PathBuf> = roots.iter().map(|r| canonical_path(r)).collect();
+    for custom in recorded_custom_skills_dirs(env)
+        .into_iter()
+        .chain(extra_skills_dirs.iter().cloned())
+    {
+        if custom.as_os_str().is_empty() {
+            continue;
+        }
+        if seen_roots.insert(canonical_path(&custom)) {
+            roots.push(custom);
+        }
+    }
+    roots
 }
 
 pub fn run_uninstall<R, WOut, WErr>(
@@ -902,6 +1549,7 @@ where
 {
     let home = resolve_home(opts.env);
     let home_str = home.to_string_lossy().into_owned();
+    let home_opt = (!home.as_os_str().is_empty()).then_some(home.as_path());
     let show_path = |p: &Path| {
         display_path(
             &p.to_string_lossy(),
@@ -914,25 +1562,8 @@ where
         let _ = writeln!(stderr, "pdd uninstall: warning: {warning}");
     }
 
-    if plan.is_empty() {
-        if !opts.dry_run {
-            if let Some(restore) = restore_claude_gateway.as_mut() {
-                if !opts.yes && !opts.interactive {
-                    let _ = writeln!(
-                        stderr,
-                        "pdd uninstall: non-interactive uninstall requires --yes (or pass --dry-run to preview). No files were changed."
-                    );
-                    return 2;
-                }
-                if let Err(e) = restore() {
-                    let _ = writeln!(
-                        stderr,
-                        "pdd uninstall: could not restore Claude gateway config: {e}"
-                    );
-                    return 1;
-                }
-            }
-        }
+    let has_claude_restore = restore_claude_gateway.is_some();
+    if plan.is_empty() && !has_claude_restore {
         let _ = writeln!(
             stdout,
             "Nothing left to remove — PDD is already clean on this machine."
@@ -956,19 +1587,38 @@ where
     }
     if let Some(ref rc) = plan.runtime_client_dir {
         let _ = writeln!(stdout, "  • Runtime client cache: {}", show_path(rc));
+    } else {
+        for entry in &plan.runtime_client_entries {
+            let _ = writeln!(
+                stdout,
+                "  • Runtime client cache entry: {}",
+                show_path(entry)
+            );
+        }
     }
     if let Some(ref rt) = plan.runtime_dir {
         let _ = writeln!(stdout, "  • Runtime state folder: {}", show_path(rt));
+    } else {
+        for entry in &plan.runtime_entries {
+            let _ = writeln!(stdout, "  • Runtime state entry: {}", show_path(entry));
+        }
     }
     if let Some(ref st) = plan.state_dir {
         let _ = writeln!(stdout, "  • PDD state folder: {}", show_path(st));
+    } else {
+        for entry in &plan.state_entries {
+            let _ = writeln!(stdout, "  • PDD state entry: {}", show_path(entry));
+        }
     }
     for profile in &plan.shell_blocks {
         let _ = writeln!(stdout, "  • Legacy shell block: {}", show_path(profile));
     }
+    if has_claude_restore {
+        let _ = writeln!(stdout, "  • Claude gateway config restore");
+    }
     let _ = writeln!(
         stdout,
-        "\nYour own agent data (~/.claude, ~/.codex, sessions, history, settings, logins) will NOT be touched."
+        "\nNote: PDD's own `agy-runtime/session-*` wrapper homes inside PDD state are removed as part of PDD state.\nYour native ~/.claude and ~/.codex histories, sessions, settings, and logins will NOT be touched."
     );
 
     if opts.dry_run {
@@ -1003,16 +1653,24 @@ where
     let mut had_error = false;
     let mut removed_skills = 0usize;
     let mut removed_mcp = 0usize;
-    let mut removed_rc = false;
-    let mut removed_rt = false;
-    let mut removed_state = false;
+    let mut removed_rc_dir = false;
+    let mut removed_rc_entries = 0usize;
+    let mut removed_rt_dir = false;
+    let mut removed_rt_entries = 0usize;
+    let mut removed_state_dir = false;
+    let mut removed_state_entries = 0usize;
+    let mut restored_claude = false;
     let mut removed_shells = 0usize;
 
+    let skill_roots = collect_skill_roots(opts.env, extra_skills_dirs);
     for skill in &plan.skills {
-        let res = if skill.is_symlink {
-            fs::remove_file(&skill.path)
+        let Some(verified) = should_remove_skill_entry(&skill.path, &skill_roots, home_opt) else {
+            continue;
+        };
+        let res = if verified.is_symlink {
+            fs::remove_file(&verified.path)
         } else {
-            remove_dir_no_follow_symlinks(&skill.path)
+            remove_dir_no_follow_symlinks(&verified.path)
         };
         match res {
             Ok(()) => removed_skills += 1,
@@ -1020,7 +1678,7 @@ where
                 let _ = writeln!(
                     stderr,
                     "pdd uninstall: could not remove skill {}: {e}",
-                    show_path(&skill.path)
+                    show_path(&verified.path)
                 );
                 had_error = true;
             }
@@ -1038,43 +1696,45 @@ where
         }
     }
 
-    if let Some(ref rc) = plan.runtime_client_dir {
-        match remove_dir_no_follow_symlinks(rc) {
-            Ok(()) => {
-                removed_rc = true;
-                if let Some(parent) = rc.parent() {
+    if plan.runtime_client_dir.is_some() || !plan.runtime_client_entries.is_empty() {
+        if let Some(rc_dir) = plan
+            .runtime_client_dir
+            .clone()
+            .or_else(|| managed_runtime_client_dir(opts.env, &home))
+        {
+            let fresh = scan_runtime_client_dir(&rc_dir, &home);
+            let outcome = execute_managed_dir_prune(&rc_dir, fresh, &show_path);
+            removed_rc_dir = outcome.removed_dir;
+            removed_rc_entries = outcome.removed_entries;
+            if outcome.removed_dir {
+                if let Some(parent) = rc_dir.parent() {
                     if parent.file_name().is_some_and(|n| n == ".pdd") {
                         let _ = fs::remove_dir(parent);
                     }
                 }
             }
-            Err(e) => {
-                let _ = writeln!(
-                    stderr,
-                    "pdd uninstall: could not remove runtime client cache {}: {e}",
-                    show_path(rc)
-                );
+            for e in outcome.errors {
+                let _ = writeln!(stderr, "pdd uninstall: {e}");
                 had_error = true;
             }
         }
     }
 
-    if let Some(ref rt) = plan.runtime_dir {
-        match remove_dir_no_follow_symlinks(rt) {
-            Ok(()) => {
-                removed_rt = true;
-                if let Some(parent) = rt.parent() {
+    if plan.runtime_dir.is_some() || !plan.runtime_entries.is_empty() {
+        if let Some(rt_dir) = plan.runtime_dir.clone().or_else(|| pdd_runtime_dir(&home)) {
+            let fresh = scan_pdd_state_dir(&rt_dir, &home, true);
+            let outcome = execute_managed_dir_prune(&rt_dir, fresh, &show_path);
+            removed_rt_dir = outcome.removed_dir;
+            removed_rt_entries = outcome.removed_entries;
+            if outcome.removed_dir {
+                if let Some(parent) = rt_dir.parent() {
                     if parent.file_name().is_some_and(|n| n == ".pdd") {
                         let _ = fs::remove_dir(parent);
                     }
                 }
             }
-            Err(e) => {
-                let _ = writeln!(
-                    stderr,
-                    "pdd uninstall: could not remove runtime state folder {}: {e}",
-                    show_path(rt)
-                );
+            for e in outcome.errors {
+                let _ = writeln!(stderr, "pdd uninstall: {e}");
                 had_error = true;
             }
         }
@@ -1084,32 +1744,34 @@ where
     // remain readable; preserve state_dir if restore fails so the user can retry cleanly.
     let mut claude_restore_failed = false;
     if let Some(restore) = restore_claude_gateway.as_mut() {
-        if let Err(e) = restore() {
-            let _ = writeln!(
-                stderr,
-                "pdd uninstall: could not restore Claude gateway config: {e}"
-            );
-            claude_restore_failed = true;
-            had_error = true;
+        match restore() {
+            Ok(()) => restored_claude = true,
+            Err(e) => {
+                let _ = writeln!(
+                    stderr,
+                    "pdd uninstall: could not restore Claude gateway config: {e}"
+                );
+                claude_restore_failed = true;
+                had_error = true;
+            }
         }
     }
 
-    if let Some(ref st) = plan.state_dir {
-        if claude_restore_failed {
-            let _ = writeln!(
-                stderr,
-                "pdd uninstall: preserving PDD state folder {} so Claude gateway restore can be retried.",
-                show_path(st)
-            );
-        } else {
-            match remove_dir_no_follow_symlinks(st) {
-                Ok(()) => removed_state = true,
-                Err(e) => {
-                    let _ = writeln!(
-                        stderr,
-                        "pdd uninstall: could not remove PDD state folder {}: {e}",
-                        show_path(st)
-                    );
+    if plan.state_dir.is_some() || !plan.state_entries.is_empty() {
+        if let Some(st_dir) = plan.state_dir.clone().or_else(|| pdd_state_dir(opts.env)) {
+            if claude_restore_failed {
+                let _ = writeln!(
+                    stderr,
+                    "pdd uninstall: preserving PDD state folder {} so Claude gateway restore can be retried.",
+                    show_path(&st_dir)
+                );
+            } else {
+                let fresh = scan_pdd_state_dir(&st_dir, &home, false);
+                let outcome = execute_managed_dir_prune(&st_dir, fresh, &show_path);
+                removed_state_dir = outcome.removed_dir;
+                removed_state_entries = outcome.removed_entries;
+                for e in outcome.errors {
+                    let _ = writeln!(stderr, "pdd uninstall: {e}");
                     had_error = true;
                 }
             }
@@ -1163,14 +1825,33 @@ where
             if removed_mcp == 1 { "y" } else { "ies" }
         ));
     }
-    if removed_rc {
+    if removed_rc_dir {
         summary.push("runtime client cache".to_string());
+    } else if removed_rc_entries > 0 {
+        summary.push(format!(
+            "{removed_rc_entries} runtime client cache entr{}",
+            if removed_rc_entries == 1 { "y" } else { "ies" }
+        ));
     }
-    if removed_rt {
+    if removed_rt_dir {
         summary.push("runtime state folder".to_string());
+    } else if removed_rt_entries > 0 {
+        summary.push(format!(
+            "{removed_rt_entries} runtime state entr{}",
+            if removed_rt_entries == 1 { "y" } else { "ies" }
+        ));
     }
-    if removed_state {
+    if removed_state_dir {
         summary.push("PDD state folder".to_string());
+    } else if removed_state_entries > 0 {
+        summary.push(format!(
+            "{removed_state_entries} PDD state entr{}",
+            if removed_state_entries == 1 {
+                "y"
+            } else {
+                "ies"
+            }
+        ));
     }
     if removed_shells > 0 {
         summary.push(format!(
@@ -1181,6 +1862,9 @@ where
     let _ = writeln!(stdout);
     if !summary.is_empty() {
         let _ = writeln!(stdout, "Removed: {}.", summary.join(", "));
+    }
+    if restored_claude {
+        let _ = writeln!(stdout, "Restored: Claude gateway config.");
     }
     print_uninstall_closing_notes(stdout);
     if had_error {

@@ -4,9 +4,8 @@ use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_metrics::metrics::universal::run_universal_metrics;
+use pdd_setup::install::tool::find_herdr_binary;
 use serde_json::json;
-use std::collections::BTreeMap;
-use std::path::Path;
 
 pub(crate) fn dispatch_metrics(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let mut args = Vec::new();
@@ -39,40 +38,9 @@ pub(crate) fn dispatch_metrics(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
     out.exit_code
 }
 
-fn find_herdr_on_path(env: &BTreeMap<String, String>) -> bool {
-    let path_var = env
-        .get("PATH")
-        .cloned()
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_default();
-    for dir in std::env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join("herdr");
-        if is_executable_file(&candidate) {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
-}
-
 pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let as_json = plan.options.get("--json").is_some_and(OptionValue::is_flag);
-    let herdr_detected = find_herdr_on_path(opts.env);
+    let herdr_detected = find_herdr_binary(opts.env).is_some();
 
     if as_json {
         let payload = json!({
@@ -98,7 +66,7 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
     }
 
     let herdr_status = if herdr_detected {
-        "detected on PATH (Mission-Control auto-enabled)"
+        "detected (Mission-Control auto-enabled)"
     } else {
         "not installed (optional upgrade: pdd install herdr)"
     };

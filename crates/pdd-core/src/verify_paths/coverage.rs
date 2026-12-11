@@ -1,6 +1,6 @@
 //! Shared test-command coverage analyzer for `verify.checks[]` / `verify.paths[]`.
 //!
-//! Used by both `pdd-prove` and `pdd-autopilot` so a `when` glob match on a no-op
+//! Used by `pdd-prove` so a `when` glob match on a no-op
 //! (`true`, `echo`), lint/check-only (`cargo clippy`, `cargo check`, `cargo fmt`), or
 //! target-filtered command (`cargo test --lib`, `cargo test --doc`, `cargo test --no-run`,
 //! mismatched `--test <target>`) cannot falsely count as verifying changed test files.

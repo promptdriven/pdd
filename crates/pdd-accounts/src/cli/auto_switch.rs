@@ -203,9 +203,31 @@ pub fn shell_profile_entries(
 /// Runs fail-open, preserves dotfiles symlinks and file permissions, and never creates or touches
 /// profiles that lack a marked block.
 pub fn cleanup_installed_auto_switch_blocks(env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+    cleanup_installed_auto_switch_blocks_avoiding_dir(env, None)
+}
+
+/// Like [`cleanup_installed_auto_switch_blocks`], but skips any symlinked profile whose resolved
+/// target lies inside `avoid_dir` (so `pdd setup` never mutates files inside a user's workspace).
+pub fn cleanup_installed_auto_switch_blocks_avoiding_dir(
+    env: &BTreeMap<String, String>,
+    avoid_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let canonical_avoid = avoid_dir.and_then(|d| fs::canonicalize(d).ok());
     let entries = shell_profile_entries(env, true);
     let mut removed = Vec::new();
     for entry in entries {
+        if let Some(ref avoid_root) = canonical_avoid {
+            let is_symlink = fs::symlink_metadata(&entry.path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_symlink {
+                if let Ok(real_target) = fs::canonicalize(&entry.path) {
+                    if real_target.starts_with(avoid_root) {
+                        continue;
+                    }
+                }
+            }
+        }
         let Ok(existing) = fs::read_to_string(&entry.path) else {
             continue;
         };

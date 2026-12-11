@@ -235,7 +235,7 @@ Autopilot ships as the `/autopilot` skill under `skills/autopilot/`: `SKILL.md`,
 | Key in `WORKFLOW.md` | Meaning | Default |
 |---|---|---|
 | `mode` | Default merge mode: `observe` (open PR and hold for human merge) or `auto` (merge or enqueue after all gates pass) | `observe` |
-| `code_space` | How far PDD repos go past prompts in one PR: `auto`, `on_demand`, or `always` | `auto` |
+| `code_space` | How far PDD repos go past prompts in one PR: `on_demand`, `auto`, or `always` | `on_demand` |
 | `allow_same_family_in_observe` | Allow a separate clean-context read-only review from the same provider family in `observe` mode (never permitted in `auto` mode) | `false` |
 | `base` | Trusted base branch name (`origin/<base>`) | `main` |
 | `label` | Priority label for issue selection | `pdd:autopilot` |

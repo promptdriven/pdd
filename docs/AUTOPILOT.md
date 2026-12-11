@@ -77,7 +77,7 @@ Autopilot works without any config file. To customize settings for a repository,
 | Setting | What it controls | Default |
 |---|---|---|
 | `mode` | `observe` (human merges) or `auto` | `observe` |
-| `code_space` | How far PDD repos go past prompts in one PR: `auto`, `on_demand`, or `always` | `auto` |
+| `code_space` | How far PDD repos go past prompts in one PR: `on_demand`, `auto`, or `always` | `on_demand` |
 | `max_concurrent` | Parallel worker cap: `auto` (up to 16, bounded by disjoint file lanes and host RAM/CPU/disk headroom) or integer `1–16` | `auto` |
 | `base` | Target branch for pull requests | `main` |
 | `label` | Priority GitHub label | `pdd:autopilot` |
@@ -90,9 +90,9 @@ Autopilot works without any config file. To customize settings for a repository,
 
 | Value | What happens |
 |---|---|
-| `auto` *(default)* | Pure code bugs go straight to code. Settled bugs and features change prompts and Stories first, prove them with `pdd lint` and `pdd test`, then implement code in the same PR. New product surfaces or breaking contracts stop after the prompt change for a person. |
-| `on_demand` | Opens a Prompt-Space-only PR (`Refs #<N>`) with a live Prompt Interpreter preview and pauses until a person approves Code Space. |
-| `always` | Completes Prompt Space → Code Space in one PR unless blocked by a real product or security fork. |
+| `on_demand` *(default)* | Pure code bugs and plain repos go straight to code. Features and prompt changes open a Prompt-Space-only PR (`Refs #<N>`) with a live Prompt Interpreter preview and pause until a person approves Code Space. |
+| `auto` | Opt-in via trusted `WORKFLOW.md`: settled bugs and features change prompts and Stories first, prove them with `pdd lint` and `pdd test`, then implement code in the same PR. New product surfaces or breaking contracts still stop after the prompt change for a person. |
+| `always` | Opt-in via trusted `WORKFLOW.md`: completes Prompt Space → Code Space in one PR unless blocked by a real product or security fork. |
 
 ## Measure outcomes (`pdd metrics`)
 

@@ -402,6 +402,7 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         focused_command,
         include_untracked: has_flag(&plan.options, "--include-untracked"),
         trust_base: has_flag(&plan.options, "--trust-base"),
+        trust_worktree: has_flag(&plan.options, "--trust-worktree"),
         require_clean: has_flag(&plan.options, "--require-clean"),
         verbose: has_flag(&plan.options, "--verbose"),
         exact_base: has_flag(&plan.options, "--exact-base"),

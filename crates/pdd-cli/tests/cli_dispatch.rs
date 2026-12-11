@@ -1161,6 +1161,32 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     assert_eq!(without_herdr_json["herdr_detected"], false);
     assert_eq!(without_herdr_json["active_runner"], "subagents");
 
+    // 2b. P1-3 regression: `pdd autopilot --json` also detects `~/.local/bin/herdr` when PATH is empty.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let local_home = tempdir().unwrap();
+        let local_bin = local_home.path().join(".local/bin");
+        fs::create_dir_all(&local_bin).unwrap();
+        let local_herdr = local_bin.join("herdr");
+        fs::write(&local_herdr, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&local_herdr, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let with_local_herdr = Command::new(pdd_bin)
+            .args(["autopilot", "--json"])
+            .current_dir(tmp.path())
+            .env("HOME", local_home.path())
+            .env("PDD_STATE_DIR", state.path())
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .env("PATH", empty_bin.path())
+            .output()
+            .unwrap();
+        assert_eq!(with_local_herdr.status.code(), Some(0));
+        let local_json: Value = serde_json::from_slice(&with_local_herdr.stdout).unwrap();
+        assert_eq!(local_json["herdr_detected"], true);
+        assert_eq!(local_json["active_runner"], "herdr");
+    }
+
     // 3. `pdd <STORY|PROMPT|.> --no-open` forwards `no_open: true` cleanly in both leading & trailing positions.
     for argv in [
         vec!["calc".to_string(), "--no-open".to_string()],

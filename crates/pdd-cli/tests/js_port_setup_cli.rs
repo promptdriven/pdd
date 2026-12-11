@@ -903,8 +903,6 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
         "{\"name\":\"@promptdriven/runtime-client\",\"version\":\"2.4.0\"}\n",
     );
     write(&sb.home.join(".claude/history.jsonl"), "{\"keep\":true}\n");
-    let zshrc_with_legacy = "export PATH=\"$HOME/bin:$PATH\"\n\n# >>> pdd accounts auto >>>\ncodex() { pdd-codex \"$@\"; }\n# <<< pdd accounts auto <<<\n";
-    write(&sb.home.join(".zshrc"), zshrc_with_legacy);
 
     let env = sb.env(&[("PDD_RUNTIME_CLIENT_NO_INSTALL", "1")]);
 
@@ -939,11 +937,14 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
     assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
     assert!(sb.home.join(".agents/skills/autopilot/SKILL.md").is_file());
     assert!(read(&sb.home.join(".codex/config.toml")).contains("[mcp_servers.pdd]"));
-    // Setup is in SKIP_AUTO_SWITCH_CLEANUP_ROUTES so ~/.zshrc is untouched before request-access / uninstall.
-    assert_eq!(read(&sb.home.join(".zshrc")), zshrc_with_legacy);
+
+    // Seed a legacy auto-switch shell block after setup so we can prove non-allowlisted commands
+    // (`request-access`, `uninstall --dry-run`) NEVER silently rewrite `~/.zshrc`.
+    let zshrc_with_legacy = "export PATH=\"$HOME/bin:$PATH\"\n\n# >>> pdd accounts auto >>>\ncodex() { pdd-codex \"$@\"; }\n# <<< pdd accounts auto <<<\n";
+    write(&sb.home.join(".zshrc"), zshrc_with_legacy);
 
     // 2. request-access rejects conflicting or non-interactive missing-consent args cleanly (exit 2)
-    //    WITHOUT silently mutating ~/.zshrc via pre-dispatch auto-switch cleanup.
+    //    WITHOUT silently mutating ~/.zshrc.
     let (code, _, err) = text(&pdd(&sb.project, &env, &["request-access"]));
     assert_eq!(code, Some(2), "{err}");
     assert_eq!(read(&sb.home.join(".zshrc")), zshrc_with_legacy);
@@ -987,7 +988,10 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
         "{\"keep\":true}\n"
     );
 
-    // 6. Second uninstall run reports nothing left to remove.
+    // 6. Second uninstall run on an already-clean machine exits 0 cleanly even WITHOUT --yes!
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["uninstall"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Nothing left to remove"), "{out}");
     let (code, out, err) = text(&pdd(&sb.project, &env, &["uninstall", "--yes"]));
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("Nothing left to remove"), "{out}");

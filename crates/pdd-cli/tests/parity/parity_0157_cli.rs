@@ -699,7 +699,7 @@ fn matrix85_reconcile_lint_ai_and_direct_try_parity_regressions() {
     .unwrap();
     fs::write(
         repo.path().join("tests/calc.json"),
-        r#"{"story_path":"user_stories/calc.md","entry_path":"prompts/calc.prompt.md","criteria":[{"id":"AC1","text":"Adds two numbers."}],"steps":[{"id":"s1","operation":"add","input":{"a":2,"b":3},"checks":[["AC1","result","/sum","equals",5]]}]}"#,
+        r#"{"story_path":"user_stories/calc.md","entry_path":"prompts/calc.prompt.md","steps":[{"id":"s1","operation":"add","input":{"a":2,"b":3},"checks":[["AC1","result","/sum","equals",5]]}]}"#,
     )
     .unwrap();
     let fake_bin = tempdir().unwrap();

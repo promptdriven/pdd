@@ -1,6 +1,6 @@
 ---
 mode: observe            # observe: a person merges. auto: Autopilot lands after a clean cross-family review swarm.
-code_space: auto         # auto (default) | on_demand | always
+code_space: on_demand    # on_demand (default: pause in Prompt Space for human approval on feature/prompt changes) | auto | always
 allow_same_family_in_observe: false
 base: main
 label: pdd:autopilot

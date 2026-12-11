@@ -672,3 +672,237 @@ fn offline_lint_accepts_valid_sql_schema_path_in_transitive_prompt_dependencies(
     );
     assert_eq!(doc["problems"], json!([]), "{doc}");
 }
+
+#[test]
+fn offline_lint_flags_legacy_unbound_criteria_in_compiled_v1_and_allows_bound_and_compact() {
+    use pdd_core::scenario::criterion_content_id;
+
+    let story_path = "user_stories/orders.md";
+    let ac1_text = "Placing an order returns status \"Ordered\".";
+    let ac2_text = "Marking an order ready returns status \"Ready\".";
+    let story_md = format!(
+        "# Orders\n\nAs a barista, I want orders tracked, so that the kitchen cooks them.\n\n## Acceptance criteria\n\n1. {ac1_text}\n2. {ac2_text}\n"
+    );
+    let prompt_md = "# Orders\n\n## Operations\n\n- `place`: places an order.\n- `ready`: marks an order ready.\n";
+    let ac1_bound = criterion_content_id(ac1_text, story_path);
+    let ac2_bound = criterion_content_id(ac2_text, story_path);
+
+    // (a) Full compiled v1 scenario with legacy "AC1"/"AC2" fails offline lint with `story-criterion-mismatch`.
+    let legacy_dir = tempdir().unwrap();
+    write(legacy_dir.path(), "prompts/orders.prompt.md", prompt_md);
+    write(legacy_dir.path(), story_path, &story_md);
+    let legacy_v1 = json!({
+        "schema_version": "prompt-runtime.program-scenario.v1",
+        "story_path": story_path,
+        "criteria": [
+            {"id": "AC1", "text": ac1_text},
+            {"id": "AC2", "text": ac2_text}
+        ],
+        "initial_world": {},
+        "steps": [
+            {
+                "step_id": "place",
+                "entry_path": "prompts/orders.prompt.md",
+                "operation": "place",
+                "input": {},
+                "checks": [{"criterion_id": "AC1", "target": "result", "path": "/status", "op": "equals", "value": "Ordered"}]
+            },
+            {
+                "step_id": "ready",
+                "entry_path": "prompts/orders.prompt.md",
+                "operation": "ready",
+                "input": {},
+                "checks": [{"criterion_id": "AC2", "target": "result", "path": "/status", "op": "equals", "value": "Ready"}]
+            }
+        ]
+    });
+    write(
+        legacy_dir.path(),
+        "tests/orders.json",
+        &serde_json::to_string_pretty(&legacy_v1).unwrap(),
+    );
+    let (legacy_code, legacy_doc) = lint_json(legacy_dir.path());
+    assert_eq!(
+        legacy_code, 1,
+        "expected exit 1 on legacy AC1/AC2: {legacy_doc}"
+    );
+    assert!(
+        legacy_doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "story-criterion-mismatch" && f["severity"] == "error"),
+        "expected story-criterion-mismatch error on legacy AC1/AC2: {legacy_doc}"
+    );
+
+    // (a2) Full compiled v1 scenario with bound criteria but unbound step check ("1" / "AC1" / `criterion`) fails with `story-criterion-mismatch`.
+    let bad_step_dir = tempdir().unwrap();
+    write(bad_step_dir.path(), "prompts/orders.prompt.md", prompt_md);
+    write(bad_step_dir.path(), story_path, &story_md);
+    let bad_step_v1 = json!({
+        "schema_version": "prompt-runtime.program-scenario.v1",
+        "story_path": story_path,
+        "criteria": [
+            {"id": ac1_bound, "text": ac1_text},
+            {"id": ac2_bound, "text": ac2_text}
+        ],
+        "initial_world": {},
+        "steps": [
+            {
+                "step_id": "place",
+                "entry_path": "prompts/orders.prompt.md",
+                "operation": "place",
+                "input": {},
+                "checks": [{"criterion_id": "1", "target": "result", "path": "/status", "op": "equals", "value": "Ordered"}]
+            },
+            {
+                "step_id": "ready",
+                "entry_path": "prompts/orders.prompt.md",
+                "operation": "ready",
+                "input": {},
+                "checks": [{"criterion": "AC2", "target": "result", "path": "/status", "op": "equals", "value": "Ready"}]
+            }
+        ]
+    });
+    write(
+        bad_step_dir.path(),
+        "tests/orders.json",
+        &serde_json::to_string_pretty(&bad_step_v1).unwrap(),
+    );
+    let (bad_step_code, bad_step_doc) = lint_json(bad_step_dir.path());
+    assert_eq!(
+        bad_step_code, 1,
+        "expected exit 1 on unbound step check criterion ID: {bad_step_doc}"
+    );
+    assert!(
+        bad_step_doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "story-criterion-mismatch" && f["severity"] == "error"),
+        "expected story-criterion-mismatch on unbound step check: {bad_step_doc}"
+    );
+
+    // (a3) Full compiled v1 scenario with stale `ac-sha256-*` hash fails with `story-criterion-mismatch`.
+    let stale_dir = tempdir().unwrap();
+    write(stale_dir.path(), "prompts/orders.prompt.md", prompt_md);
+    write(stale_dir.path(), story_path, &story_md);
+    let stale_id = "ac-sha256-000000000000000000000000000000000000000000000000";
+    let stale_v1 = json!({
+        "schema_version": "prompt-runtime.program-scenario.v1",
+        "story_path": story_path,
+        "criteria": [
+            {"id": stale_id, "text": ac1_text},
+            {"id": ac2_bound, "text": ac2_text}
+        ],
+        "initial_world": {},
+        "steps": [
+            {
+                "step_id": "place",
+                "entry_path": "prompts/orders.prompt.md",
+                "operation": "place",
+                "input": {},
+                "checks": [{"criterion_id": stale_id, "target": "result", "path": "/status", "op": "equals", "value": "Ordered"}]
+            },
+            {
+                "step_id": "ready",
+                "entry_path": "prompts/orders.prompt.md",
+                "operation": "ready",
+                "input": {},
+                "checks": [{"criterion_id": ac2_bound, "target": "result", "path": "/status", "op": "equals", "value": "Ready"}]
+            }
+        ]
+    });
+    write(
+        stale_dir.path(),
+        "tests/orders.json",
+        &serde_json::to_string_pretty(&stale_v1).unwrap(),
+    );
+    let (stale_code, stale_doc) = lint_json(stale_dir.path());
+    assert_eq!(
+        stale_code, 1,
+        "expected exit 1 on stale ac-sha256-*: {stale_doc}"
+    );
+    assert!(
+        stale_doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "story-criterion-mismatch" && f["severity"] == "error"),
+        "expected story-criterion-mismatch on stale ac-sha256-*: {stale_doc}"
+    );
+
+    // (b) Full compiled v1 scenario with exact matching `ac-sha256-*` content IDs passes with 0 errors.
+    let bound_dir = tempdir().unwrap();
+    write(bound_dir.path(), "prompts/orders.prompt.md", prompt_md);
+    write(bound_dir.path(), story_path, &story_md);
+    let bound_v1 = json!({
+        "schema_version": "prompt-runtime.program-scenario.v1",
+        "story_path": story_path,
+        "criteria": [
+            {"id": ac1_bound, "text": ac1_text},
+            {"id": ac2_bound, "text": ac2_text}
+        ],
+        "initial_world": {},
+        "steps": [
+            {
+                "step_id": "place",
+                "entry_path": "prompts/orders.prompt.md",
+                "operation": "place",
+                "input": {},
+                "checks": [{"criterion_id": ac1_bound, "target": "result", "path": "/status", "op": "equals", "value": "Ordered"}]
+            },
+            {
+                "step_id": "ready",
+                "entry_path": "prompts/orders.prompt.md",
+                "operation": "ready",
+                "input": {},
+                "checks": [{"criterion_id": ac2_bound, "target": "result", "path": "/status", "op": "equals", "value": "Ready"}]
+            }
+        ]
+    });
+    write(
+        bound_dir.path(),
+        "tests/orders.json",
+        &serde_json::to_string_pretty(&bound_v1).unwrap(),
+    );
+    let (bound_code, bound_doc) = lint_json(bound_dir.path());
+    assert_eq!(
+        bound_code, 0,
+        "exact ac-sha256-* v1 scenario must pass: {bound_doc}"
+    );
+    assert_eq!(bound_doc["problems"], json!([]), "{bound_doc}");
+
+    // (c) Compact Short-JSON scenario with `"checks": {"1": [...]}` and `["AC2", ...]` passes with 0 errors.
+    let compact_dir = tempdir().unwrap();
+    write(compact_dir.path(), "prompts/orders.prompt.md", prompt_md);
+    write(compact_dir.path(), story_path, &story_md);
+    let compact_short = json!({
+        "entry_path": "prompts/orders.prompt.md",
+        "steps": [
+            {
+                "id": "place",
+                "op": "place",
+                "input": {},
+                "checks": {"1": [["result", "/status", "=", "Ordered"]]}
+            },
+            {
+                "id": "ready",
+                "op": "ready",
+                "input": {},
+                "checks": [["AC2", "result", "/status", "=", "Ready"]]
+            }
+        ]
+    });
+    write(
+        compact_dir.path(),
+        "tests/orders.json",
+        &serde_json::to_string_pretty(&compact_short).unwrap(),
+    );
+    let (compact_code, compact_doc) = lint_json(compact_dir.path());
+    assert_eq!(
+        compact_code, 0,
+        "compact Short-JSON scenario must remain 100% valid: {compact_doc}"
+    );
+    assert_eq!(compact_doc["problems"], json!([]), "{compact_doc}");
+}

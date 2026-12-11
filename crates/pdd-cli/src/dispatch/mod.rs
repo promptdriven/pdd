@@ -64,16 +64,12 @@ const NON_SCENARIO_TEST_DIRS: &[&str] = &[
     "golden",
     "cassettes",
 ];
-const SKIP_AUTO_SWITCH_CLEANUP_ROUTES: &[&str] = &[
-    "help",
-    "completion",
-    "doctor",
-    "install",
-    "mcp",
-    "setup",
-    "uninstall",
-    "request-access",
-];
+/// Strict allowlist of CLI entrypoints permitted to run one-time legacy shell
+/// auto-switch block cleanup. Read-only, `--json`, `lint`, `status`, `doctor`,
+/// `uninstall`, `request-access`, `install`, and `--version` commands NEVER rewrite
+/// shell rc files.
+const AUTO_SWITCH_CLEANUP_ROUTES: &[&str] = &["setup", "accounts", "tool"];
+const AUTO_SWITCH_CLEANUP_MARKER_FILE: &str = "pdd-auto-switch-cleanup.version";
 
 const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "help",
@@ -402,12 +398,15 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     };
 
-    let quiet_cleanup_notice = (plan.local == "runtime-try"
-        && (plan
-            .options
-            .get("--quiet")
-            .is_some_and(OptionValue::is_flag)
-            || plan.options.get("-q").is_some_and(OptionValue::is_flag)))
+    let is_json = plan.options.get("--json").is_some_and(OptionValue::is_flag)
+        || argv.iter().any(|a| a == "--json");
+    let quiet_cleanup_notice = is_json
+        || (plan.local == "runtime-try"
+            && (plan
+                .options
+                .get("--quiet")
+                .is_some_and(OptionValue::is_flag)
+                || plan.options.get("-q").is_some_and(OptionValue::is_flag)))
         || (plan.local == "accounts"
             && (plan
                 .options
@@ -418,16 +417,44 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
                     .get("--print-codex-home")
                     .is_some_and(OptionValue::is_flag)
                 || opts.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1")));
-    if !SKIP_AUTO_SWITCH_CLEANUP_ROUTES.contains(&plan.local.as_str())
+    let allow_auto_switch_cleanup = !is_json
+        && AUTO_SWITCH_CLEANUP_ROUTES.contains(&plan.local.as_str())
         && plan.command_id != "accounts.auto"
-    {
-        let removed =
-            pdd_accounts::cli::auto_switch::cleanup_installed_auto_switch_blocks(opts.env);
-        if !quiet_cleanup_notice {
-            if let Some(notice) =
-                pdd_accounts::cli::auto_switch::format_auto_switch_cleanup_notice(&removed)
-            {
-                write_stderr_safe(&format!("{notice}\n"));
+        && !(plan.local == "setup"
+            && plan
+                .options
+                .get("--update")
+                .is_some_and(OptionValue::is_flag));
+    if allow_auto_switch_cleanup {
+        let ver = current_version(opts.package_root);
+        let marker_path = pdd_infra::fs_safe::resolve_pdd_state_base(opts.env)
+            .join(AUTO_SWITCH_CLEANUP_MARKER_FILE);
+        let already_cleaned_for_version = fs::read_to_string(&marker_path)
+            .map(|s| s.trim() == ver)
+            .unwrap_or(false);
+        if !already_cleaned_for_version {
+            let avoid_workspace = (plan.local == "setup").then(|| {
+                find_local_project_root(opts.cwd).unwrap_or_else(|| opts.cwd.to_path_buf())
+            });
+            let removed =
+                pdd_accounts::cli::auto_switch::cleanup_installed_auto_switch_blocks_avoiding_dir(
+                    opts.env,
+                    avoid_workspace.as_deref(),
+                );
+            if !removed.is_empty() || marker_path.parent().is_some_and(|p| p.is_dir()) {
+                let _ = pdd_infra::fs_safe::write_atomic_private(
+                    &marker_path,
+                    format!("{ver}\n").as_bytes(),
+                    0o700,
+                    0o600,
+                );
+            }
+            if !quiet_cleanup_notice {
+                if let Some(notice) =
+                    pdd_accounts::cli::auto_switch::format_auto_switch_cleanup_notice(&removed)
+                {
+                    write_stderr_safe(&format!("{notice}\n"));
+                }
             }
         }
     }
