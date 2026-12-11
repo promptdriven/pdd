@@ -34,6 +34,7 @@ pub struct PromptFrontmatter {
     pub has_frontmatter: bool,
     pub kind: Option<String>,
     pub reason: Option<String>,
+    pub prompt_svg: Option<bool>,
     pub error: Option<&'static str>,
 }
 
@@ -61,8 +62,8 @@ fn unquote_frontmatter_scalar(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// Parse optional leading YAML frontmatter (`kind: native-only`, `reason: ...`),
-/// matching `@promptdriven/runtime-client` `parsePromptFrontmatter`.
+/// Parse optional leading YAML frontmatter (`kind: native-only`, `reason: ...`, `prompt_svg: false`),
+/// matching `@promptdriven/runtime-client` `parsePromptFrontmatter` and `pdd draw`.
 pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
     let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
     if !stripped.starts_with("---") {
@@ -70,6 +71,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
             has_frontmatter: false,
             kind: None,
             reason: None,
+            prompt_svg: None,
             error: None,
         };
     }
@@ -80,6 +82,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
             has_frontmatter: false,
             kind: None,
             reason: None,
+            prompt_svg: None,
             error: None,
         };
     };
@@ -91,6 +94,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
             has_frontmatter: true,
             kind: None,
             reason: None,
+            prompt_svg: None,
             error: Some("interface-kind-invalid"),
         };
     };
@@ -101,6 +105,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
 
     let mut kind: Option<String> = None;
     let mut reason: Option<String> = None;
+    let mut prompt_svg: Option<bool> = None;
     for raw_line in body.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
@@ -112,6 +117,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
                 has_frontmatter: true,
                 kind,
                 reason,
+                prompt_svg,
                 error: Some("interface-kind-invalid"),
             };
         };
@@ -120,21 +126,47 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
         match key {
             "kind" if kind.is_none() => kind = Some(val),
             "reason" if reason.is_none() => reason = Some(val),
+            "prompt_svg" if prompt_svg.is_none() => {
+                if val.eq_ignore_ascii_case("true") {
+                    prompt_svg = Some(true);
+                } else if val.eq_ignore_ascii_case("false") {
+                    prompt_svg = Some(false);
+                } else {
+                    return PromptFrontmatter {
+                        has_frontmatter: true,
+                        kind,
+                        reason,
+                        prompt_svg,
+                        error: Some("interface-kind-invalid"),
+                    };
+                }
+            }
             _ => {
                 return PromptFrontmatter {
                     has_frontmatter: true,
                     kind,
                     reason,
+                    prompt_svg,
                     error: Some("interface-kind-invalid"),
                 };
             }
         }
+    }
+    if kind.is_none() && reason.is_none() && prompt_svg.is_some() {
+        return PromptFrontmatter {
+            has_frontmatter: true,
+            kind: None,
+            reason: None,
+            prompt_svg,
+            error: None,
+        };
     }
     if kind.as_deref() != Some("native-only") {
         return PromptFrontmatter {
             has_frontmatter: true,
             kind,
             reason,
+            prompt_svg,
             error: Some("interface-kind-invalid"),
         };
     }
@@ -148,6 +180,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
             has_frontmatter: true,
             kind,
             reason,
+            prompt_svg,
             error: Some("native-reason-missing"),
         };
     }
@@ -155,6 +188,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
         has_frontmatter: true,
         kind,
         reason: clean_reason,
+        prompt_svg,
         error: None,
     }
 }

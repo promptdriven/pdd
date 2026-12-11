@@ -1807,3 +1807,88 @@ fn verify_formal_command_executes_and_never_silently_skips() {
             .unwrap_or("")
             .contains("[formal-runner-unavailable]")));
 }
+
+#[test]
+fn prove_resolves_cli_tool_needs_on_path_and_bug_contrast_cleans_linked_dep_dir_symlinks() {
+    // 1. `verify.paths[].needs` listing a CLI tool on PATH (e.g. `cargo` / mock tool) resolves cleanly.
+    let tool_dir = TempDir::new().unwrap();
+    let mock_cargo = tool_dir.path().join("mock-cargo-tool");
+    fs::write(&mock_cargo, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let repo = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"verify":{"test":"true","paths":[{"id":"rust-check","when":["src/**"],"needs":["mock-cargo-tool"],"run":"true"}]}}"#,
+        ),
+        ("src/lib.rs", "pub fn a() -> i32 { 1 }\n"),
+    ]);
+    git(repo.path(), &["checkout", "-q", "-b", "feat"]);
+    write_file(repo.path(), "src/lib.rs", "pub fn a() -> i32 { 2 }\n");
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "edit lib"]);
+
+    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    let prev_path = env.get("PATH").cloned().unwrap_or_default();
+    let joined = std::env::join_paths(
+        std::iter::once(tool_dir.path().to_path_buf()).chain(std::env::split_paths(&prev_path)),
+    )
+    .unwrap();
+    env.insert("PATH".into(), joined.to_string_lossy().into_owned());
+
+    let req = ProveRequest {
+        cwd: repo.path(),
+        base: Some("main"),
+        test: None,
+        expect: None,
+        overlay: None,
+        setup: None,
+        timeout_minutes: 2,
+        json: true,
+        env: &env,
+    };
+    let out = run_prove_with_options(&req, &ProveOptions::default());
+    assert_eq!(out.exit_code, EXIT_PROVED, "receipt={:?}", out.receipt);
+
+    // 2. Non-exact-base bug contrast links untracked `node_modules` dir symlink and cleans up cleanly.
+    let contrast_repo = make_repo(&[
+        (
+            "test.sh",
+            "#!/bin/sh\nif [ ! -d node_modules ]; then echo NO_DEPS >&2; exit 2; fi\ngrep -q FIXED app.txt || { echo BUG_MARKER >&2; exit 1; }\n",
+        ),
+        ("app.txt", "BROKEN\n"),
+    ]);
+    git(contrast_repo.path(), &["checkout", "-q", "-b", "fix"]);
+    write_file(contrast_repo.path(), "app.txt", "FIXED\n");
+    git(contrast_repo.path(), &["add", "-A"]);
+    git(contrast_repo.path(), &["commit", "-q", "-m", "fix app"]);
+    write_file(
+        contrast_repo.path(),
+        "node_modules/pkg/index.js",
+        "module.exports = 1;\n",
+    );
+
+    let contrast_req = ProveRequest {
+        cwd: contrast_repo.path(),
+        base: Some("main"),
+        test: Some("sh test.sh"),
+        expect: Some("BUG_MARKER"),
+        overlay: None,
+        setup: None,
+        timeout_minutes: 2,
+        json: true,
+        env: &env,
+    };
+    let contrast_out = run_prove_with_options(&contrast_req, &ProveOptions::default());
+    assert_eq!(
+        contrast_out.exit_code, EXIT_PROVED,
+        "contrast receipt={:?}",
+        contrast_out.receipt
+    );
+    let rec = contrast_out.receipt.unwrap();
+    assert_eq!(rec["linkedDependencyDirs"], json!(["node_modules"]));
+}

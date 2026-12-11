@@ -16,8 +16,12 @@ pub use model::{
 
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SVG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const SKIP_DIRS: &[&str] = &["fixtures", "node_modules", "target"];
 
@@ -334,22 +338,222 @@ pub fn draw_paths(paths: &[PathBuf], opts: &DrawOptions) -> Result<DrawReport, D
     draw_paths_in(&cwd, paths, opts)
 }
 
+fn check_no_symlink_segment(path: &Path, must_be_dir: bool) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlink SVG output path: {}",
+                    path.display()
+                ));
+            }
+            if must_be_dir {
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "refusing non-directory parent for SVG output: {}",
+                        path.display()
+                    ));
+                }
+            } else if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing non-regular SVG output path: {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot inspect SVG path {}: {e}", path.display())),
+    }
+}
+
+fn check_relative_segments(base: &Path, rel: &Path, leaf_is_dir: bool) -> Result<(), String> {
+    let mut cur = base.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        let is_last = idx + 1 == comps.len();
+        check_no_symlink_segment(&cur, !is_last || leaf_is_dir)?;
+    }
+    Ok(())
+}
+
+fn validate_svg_output_path(
+    out_svg: &Path,
+    out_dir: Option<&Path>,
+    rel_base: Option<&Path>,
+    norm_cwd: &Path,
+) -> Result<(), String> {
+    if let Some(dir) = out_dir {
+        if let Ok(rel_dir) = dir.strip_prefix(norm_cwd) {
+            check_relative_segments(norm_cwd, rel_dir, true)?;
+        } else {
+            check_no_symlink_segment(dir, true)?;
+        }
+        if let Ok(rel) = out_svg.strip_prefix(dir) {
+            return check_relative_segments(dir, rel, false);
+        }
+    } else if let Ok(rel) = out_svg.strip_prefix(norm_cwd) {
+        return check_relative_segments(norm_cwd, rel, false);
+    } else if let Some(base) = rel_base {
+        check_no_symlink_segment(base, true)?;
+        if let Ok(rel) = out_svg.strip_prefix(base) {
+            return check_relative_segments(base, rel, false);
+        }
+    }
+    if let Some(parent) = out_svg.parent() {
+        check_no_symlink_segment(parent, true)?;
+    }
+    check_no_symlink_segment(out_svg, false)
+}
+
+fn create_dirs_no_symlink(base: &Path, rel_parent: &Path) -> Result<(), String> {
+    let mut cur = base.to_path_buf();
+    for comp in rel_parent.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing symlink SVG output directory: {}",
+                        cur.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "refusing non-directory parent for SVG output: {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)
+                    .map_err(|err| format!("{}: cannot create output dir: {err}", cur.display()))?;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect SVG output dir {}: {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_safe_parent_dirs(
+    out_svg: &Path,
+    out_dir: Option<&Path>,
+    rel_base: Option<&Path>,
+    norm_cwd: &Path,
+) -> Result<(), String> {
+    let Some(parent) = out_svg.parent() else {
+        return Ok(());
+    };
+    if let Some(dir) = out_dir {
+        if let Ok(rel_parent) = parent.strip_prefix(norm_cwd) {
+            return create_dirs_no_symlink(norm_cwd, rel_parent);
+        }
+        check_no_symlink_segment(dir, true)?;
+        if fs::symlink_metadata(dir).is_err() {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("{}: cannot create output dir: {e}", dir.display()))?;
+        }
+        check_no_symlink_segment(dir, true)?;
+        if let Ok(rel_parent) = parent.strip_prefix(dir) {
+            return create_dirs_no_symlink(dir, rel_parent);
+        }
+    } else if let Ok(rel_parent) = parent.strip_prefix(norm_cwd) {
+        return create_dirs_no_symlink(norm_cwd, rel_parent);
+    } else if let Some(base) = rel_base {
+        if let Ok(rel_parent) = parent.strip_prefix(base) {
+            return create_dirs_no_symlink(base, rel_parent);
+        }
+    }
+    check_no_symlink_segment(parent, true)?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("{}: cannot create output dir: {e}", parent.display()))?;
+    check_no_symlink_segment(parent, true)
+}
+
+fn write_svg_safely(
+    out_svg: &Path,
+    out_dir: Option<&Path>,
+    rel_base: Option<&Path>,
+    norm_cwd: &Path,
+    content: &str,
+) -> Result<(), String> {
+    validate_svg_output_path(out_svg, out_dir, rel_base, norm_cwd)?;
+    ensure_safe_parent_dirs(out_svg, out_dir, rel_base, norm_cwd)?;
+
+    let parent = out_svg.parent().unwrap_or_else(|| Path::new("."));
+    let stem = out_svg
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "card.prompt.svg".to_string());
+    let pid = std::process::id();
+
+    let (tmp_path, mut file) = (0..16)
+        .find_map(|_| {
+            let seq = TMP_SVG_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{stem}.{pid}.{seq}.tmp"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => Some(Ok((candidate, f))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(format!(
+                    "{}: cannot create temporary SVG file: {e}",
+                    out_svg.display()
+                ))),
+            }
+        })
+        .unwrap_or_else(|| {
+            Err(format!(
+                "{}: could not allocate unique temporary SVG file",
+                out_svg.display()
+            ))
+        })?;
+
+    let result = (|| -> Result<(), String> {
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("{}: cannot write SVG: {e}", out_svg.display()))?;
+        file.flush()
+            .map_err(|e| format!("{}: cannot flush SVG: {e}", out_svg.display()))?;
+        drop(file);
+        // Re-verify immediately before atomic replace so a symlink target is never followed.
+        validate_svg_output_path(out_svg, out_dir, rel_base, norm_cwd)?;
+        fs::rename(&tmp_path, out_svg)
+            .map_err(|e| format!("{}: cannot replace SVG: {e}", out_svg.display()))?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
 pub fn draw_paths_in(
     cwd: &Path,
     paths: &[PathBuf],
     opts: &DrawOptions,
 ) -> Result<DrawReport, DrawError> {
-    let collected = collect_detailed(cwd, paths)?;
+    let norm_cwd = normalize_lexical(cwd);
+    let collected = collect_detailed(&norm_cwd, paths)?;
     let norm_out_dir = opts.out_dir.as_ref().map(|d| {
         normalize_lexical(&if d.is_absolute() {
             d.clone()
         } else {
-            cwd.join(d)
+            norm_cwd.join(d)
         })
     });
 
     // Plan all prompt -> SVG mappings up front and fail closed on any collision before writing.
-    let mut planned: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(collected.prompts.len());
+    let mut planned: Vec<(PathBuf, PathBuf, Option<PathBuf>)> =
+        Vec::with_capacity(collected.prompts.len());
     let mut out_owners: HashMap<PathBuf, PathBuf> = HashMap::new();
     for item in collected.prompts {
         let out_svg = svg_path_for_relative(
@@ -367,7 +571,7 @@ pub fn draw_paths_in(
                 ),
             });
         }
-        planned.push((item.path, out_svg));
+        planned.push((item.path, out_svg, item.rel_base));
     }
 
     let mut skipped = collected.skipped;
@@ -382,7 +586,7 @@ pub fn draw_paths_in(
     let mut orphan = 0usize;
     let mut failed = 0usize;
 
-    for (prompt_path, out_svg) in planned {
+    for (prompt_path, out_svg, rel_base) in planned {
         match load_prompt(&prompt_path) {
             Ok(LoadOutcome::Skip(reason)) => {
                 if out_svg.is_file() {
@@ -439,8 +643,18 @@ pub fn draw_paths_in(
             Ok(LoadOutcome::Loaded(mut model)) => {
                 active_svgs.insert(out_svg.clone());
                 let r = render_model(&mut model, opts.theme);
-                let status = if !r.problems.is_empty() {
+                let mut problems = r.problems;
+                let status = if !problems.is_empty() {
                     failed += 1;
+                    CardStatus::Failed
+                } else if let Err(msg) = validate_svg_output_path(
+                    &out_svg,
+                    norm_out_dir.as_deref(),
+                    rel_base.as_deref(),
+                    &norm_cwd,
+                ) {
+                    failed += 1;
+                    problems.push(msg);
                     CardStatus::Failed
                 } else if opts.check {
                     match fs::read_to_string(&out_svg) {
@@ -458,24 +672,8 @@ pub fn draw_paths_in(
                         }
                         Err(e) => {
                             failed += 1;
-                            cards.push(CardReport {
-                                prompt_path,
-                                svg_path: out_svg,
-                                id: r.id,
-                                status: CardStatus::Failed,
-                                entries: r.entries,
-                                word: r.word,
-                                inputs: r.inputs,
-                                outputs: r.outputs,
-                                merged: r.merged,
-                                inline: r.inline,
-                                crossings: r.crossings,
-                                deps: r.deps,
-                                height: r.height,
-                                bytes: r.bytes,
-                                problems: vec![format!("cannot read SVG: {e}")],
-                            });
-                            continue;
+                            problems.push(format!("cannot read SVG: {e}"));
+                            CardStatus::Failed
                         }
                     }
                 } else {
@@ -486,19 +684,23 @@ pub fn draw_paths_in(
                         unchanged += 1;
                         CardStatus::Unchanged
                     } else {
-                        if let Some(parent) = out_svg.parent() {
-                            fs::create_dir_all(parent).map_err(|e| DrawError {
-                                message: format!(
-                                    "{}: cannot create output dir: {e}",
-                                    parent.display()
-                                ),
-                            })?;
+                        match write_svg_safely(
+                            &out_svg,
+                            norm_out_dir.as_deref(),
+                            rel_base.as_deref(),
+                            &norm_cwd,
+                            &r.svg,
+                        ) {
+                            Ok(()) => {
+                                written += 1;
+                                CardStatus::Written
+                            }
+                            Err(msg) => {
+                                failed += 1;
+                                problems.push(msg);
+                                CardStatus::Failed
+                            }
                         }
-                        fs::write(&out_svg, &r.svg).map_err(|e| DrawError {
-                            message: format!("{}: cannot write SVG: {e}", out_svg.display()),
-                        })?;
-                        written += 1;
-                        CardStatus::Written
                     }
                 };
                 cards.push(CardReport {
@@ -516,7 +718,7 @@ pub fn draw_paths_in(
                     deps: r.deps,
                     height: r.height,
                     bytes: r.bytes,
-                    problems: r.problems,
+                    problems,
                 });
             }
         }

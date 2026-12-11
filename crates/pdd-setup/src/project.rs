@@ -3,6 +3,7 @@
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::fs_safe::{open_options_mode, set_unix_mode};
 use pdd_infra::git::git_root;
+use pdd_infra::subprocess::lookup_env_ci;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -227,8 +228,8 @@ fn write_atomic_regular(file: &Path, content: &[u8], mode: u32) -> Result<(), St
 }
 
 fn detect_claude_code(env: &BTreeMap<String, String>) -> bool {
-    let home = env
-        .get("HOME")
+    let home = lookup_env_ci(env, "HOME")
+        .or_else(|| lookup_env_ci(env, "USERPROFILE"))
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::home_dir)

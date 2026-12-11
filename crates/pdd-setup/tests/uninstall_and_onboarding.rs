@@ -1439,3 +1439,96 @@ fn p0_3_clean_machine_exits_0_without_yes_and_claude_restore_previews_and_gates_
     );
     assert!(partial_state.join("cache/user-notes.txt").is_file());
 }
+
+#[cfg(unix)]
+#[test]
+fn p1_1_uninstall_preserves_non_executable_modes_on_mcp_config_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let codex_file = home.join(".codex/config.toml");
+    let claude_file = home.join(".claude.json");
+    fs::create_dir_all(codex_file.parent().unwrap()).unwrap();
+
+    fs::write(
+        &codex_file,
+        concat!(
+            "model = \"o3\"\n\n",
+            "[mcp_servers.other]\n",
+            "command = \"other-mcp\"\n",
+            "args = []\n\n",
+            "[mcp_servers.pdd]\n",
+            "command = \"/usr/local/bin/pdd\"\n",
+            "args = [\"mcp\"]\n",
+            "default_tools_approval_mode = \"approve\"\n",
+            "tool_timeout_sec = 600\n\n",
+            "[mcp_servers.pdd.env]\n",
+            "PDD_CUSTOM = \"1\"\n",
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&codex_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    fs::write(
+        &claude_file,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "theme": "dark",
+            "mcpServers": {
+                "other": { "command": "other-mcp", "args": [] },
+                "pdd": { "type": "stdio", "command": "/usr/local/bin/pdd", "args": ["mcp"] }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&claude_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert("PATH".to_string(), String::new());
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_uninstall(
+        &UninstallOptions {
+            env: &env,
+            yes: true,
+            dry_run: false,
+            interactive: false,
+        },
+        None,
+        Cursor::new(Vec::<u8>::new()),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+
+    let codex_mode = fs::metadata(&codex_file).unwrap().permissions().mode() & 0o777;
+    let claude_mode = fs::metadata(&claude_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        codex_mode & 0o111,
+        0,
+        "codex config must remain non-executable, got {codex_mode:#o}"
+    );
+    assert_eq!(
+        claude_mode & 0o111,
+        0,
+        "claude config must remain non-executable, got {claude_mode:#o}"
+    );
+    assert_eq!(codex_mode, 0o600, "codex config must preserve 0o600");
+    assert_eq!(claude_mode, 0o644, "claude config must preserve 0o644");
+
+    let codex_after = fs::read_to_string(&codex_file).unwrap();
+    assert!(!codex_after.contains("[mcp_servers.pdd]"), "{codex_after}");
+    assert!(
+        !codex_after.contains("[mcp_servers.pdd.env]"),
+        "{codex_after}"
+    );
+    assert!(codex_after.contains("[mcp_servers.other]"), "{codex_after}");
+
+    let claude_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&claude_file).unwrap()).unwrap();
+    assert!(claude_after["mcpServers"].get("pdd").is_none());
+    assert_eq!(claude_after["mcpServers"]["other"]["command"], "other-mcp");
+}

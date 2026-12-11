@@ -996,3 +996,75 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("Nothing left to remove"), "{out}");
 }
+
+#[test]
+fn p0_3_derive_package_root_resolves_platform_package_and_handoff_runs_on_common_commands() {
+    // 1. Both hoisted and nested @promptdriven/pdd-<platform>/bin/pdd resolve to @promptdriven/pdd
+    //    even when PDD_PACKAGE_ROOT is absent (un-updated 0.1.68 MCP configs).
+    for hoisted in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let main_pkg = root.join("lib/node_modules/@promptdriven/pdd");
+        let plat_pkg = if hoisted {
+            root.join("lib/node_modules/@promptdriven/pdd-linux-arm64")
+        } else {
+            main_pkg.join("node_modules/@promptdriven/pdd-linux-arm64")
+        };
+        write(
+            &main_pkg.join("package.json"),
+            r#"{"name":"@promptdriven/pdd","version":"0.2.0"}"#,
+        );
+        write(
+            &plat_pkg.join("package.json"),
+            r#"{"name":"@promptdriven/pdd-linux-arm64","version":"0.2.0"}"#,
+        );
+        let plat_bin = plat_pkg.join("bin/pdd");
+        make_exec(&plat_bin, "#!/bin/sh\nexit 0\n");
+
+        let empty_env = BTreeMap::new();
+        let derived = pdd_cli::derive_package_root(&empty_env, Some(&plat_bin));
+        assert_eq!(
+            derived.as_deref(),
+            Some(main_pkg.as_path()),
+            "hoisted={hoisted}"
+        );
+    }
+
+    // 2. When a legacy 0.1.68 -> current handoff fingerprint exists (pdd-autopilot stamped
+    //    with current VERSION and autopilot missing), `pdd doctor` stays strictly read-only,
+    //    while common commands like `pdd autopilot` immediately complete the handoff.
+    let sb = sandbox();
+    let agents_skills = sb.home.join(".agents/skills");
+    write(
+        &agents_skills.join("pdd-autopilot/SKILL.md"),
+        &format!("---\nname: pdd-autopilot\nmetadata:\n  pdd-skills: {VERSION}\n---\nLegacy.\n"),
+    );
+    write(
+        &agents_skills.join("pdd-autopilot/.pdd-skill.json"),
+        &json!({"package": "pdd", "version": VERSION, "digest": "legacy"}).to_string(),
+    );
+    let env = sb.env(&[]);
+
+    // `pdd doctor` must stay strictly read-only and NOT mutate skills on disk.
+    let _doc = pdd(&sb.project, &env, &["doctor", "--json"]);
+    assert!(
+        agents_skills.join("pdd-autopilot").is_dir(),
+        "doctor must stay strictly read-only"
+    );
+    assert!(
+        !agents_skills.join("autopilot").exists(),
+        "doctor must not create autopilot skill"
+    );
+
+    // Running a common post-update command (`pdd autopilot`) completes the handoff cleanly.
+    let (code, _, err) = text(&pdd(&sb.project, &env, &["autopilot", "--json"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        agents_skills.join("autopilot/SKILL.md").is_file(),
+        "handoff must install /autopilot"
+    );
+    assert!(
+        !agents_skills.join("pdd-autopilot").exists(),
+        "handoff must remove retired pdd-autopilot"
+    );
+}

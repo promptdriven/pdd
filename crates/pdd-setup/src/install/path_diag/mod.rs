@@ -10,8 +10,8 @@ use super::kind::norm_path;
 use crate::skills::BUNDLED_VERSION;
 use discovery::{
     clamp_timeout, classify_binary_install, collect_candidate_paths, find_unscoped_npm_pdd,
-    maybe_map_manager_shim_to_current, path_list, remediation_for_install, safe_realpath,
-    ClassifiedBinary,
+    maybe_map_manager_shim_to_current, path_list, pdd_bin_names, remediation_for_install,
+    safe_realpath, ClassifiedBinary,
 };
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::subprocess::{run_direct_command, ExecResult};
@@ -228,7 +228,7 @@ pub(crate) fn resolve_npm_launcher_entry(
         return None;
     }
     package_root
-        .map(|r| r.join("bin/pdd.mjs"))
+        .map(|r| r.join("bin").join("pdd.mjs"))
         .filter(|entry| entry.is_file())
 }
 
@@ -249,7 +249,7 @@ pub fn diagnose_host_installs(opts: &DiagnoseHostOptions<'_>) -> HostInstallDiag
     let npm_entry = resolve_npm_launcher_entry(opts.current_bin, opts.package_root, opts.env);
     let current_bin = npm_entry
         .or_else(|| opts.current_bin.map(Path::to_path_buf))
-        .or_else(|| opts.package_root.map(|r| r.join("bin/pdd.mjs")))
+        .or_else(|| opts.package_root.map(|r| r.join("bin").join("pdd.mjs")))
         .unwrap_or_else(|| default_exe.clone());
     let package_root = opts
         .package_root
@@ -601,7 +601,7 @@ pub fn diagnose_host_installs(opts: &DiagnoseHostOptions<'_>) -> HostInstallDiag
         .collect();
     let (raw_foreign, raw_legacy) = find_unscoped_npm_pdd(opts.cwd, opts.env, &path_only_paths);
     let legacy_bin_key = raw_legacy.as_deref().map(|l| {
-        let b = Path::new(l).join("bin/pdd.mjs");
+        let b = Path::new(l).join("bin").join("pdd.mjs");
         norm_path(&safe_realpath(&b).unwrap_or(b).to_string_lossy())
     });
     let legacy_in_dups = legacy_bin_key
@@ -753,7 +753,7 @@ pub fn path_diagnostic(
         else {
             return Vec::new();
         };
-        let js_bin = root.join("bin/pdd.mjs");
+        let js_bin = root.join("bin").join("pdd.mjs");
         let bin = if is_executable_file(&js_bin) {
             js_bin
         } else {
@@ -777,9 +777,11 @@ pub fn path_diagnostic(
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
     for dir in path_list(env, cwd) {
-        let p = dir.join("pdd");
-        if is_executable_file(&p) && seen.insert(p.clone()) {
-            paths.push(p);
+        for name in pdd_bin_names() {
+            let p = dir.join(name);
+            if is_executable_file(&p) && seen.insert(p.clone()) {
+                paths.push(p);
+            }
         }
     }
     let current = safe_realpath(&running);
@@ -819,7 +821,7 @@ pub fn path_diagnostic(
         if mode == "setup" {
             return true;
         }
-        let b = Path::new(l).join("bin/pdd.mjs");
+        let b = Path::new(l).join("bin").join("pdd.mjs");
         let k = safe_realpath(&b)
             .map(|p| norm_path(&p.to_string_lossy()))
             .unwrap_or_default();

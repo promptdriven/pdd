@@ -287,7 +287,9 @@ fn validate_step_plan(
 
     if ports_mode != "real" {
         if let Some(ov) = step.get("simulation_overrides") {
-            if !ov.as_object().is_some_and(|m| m.is_empty()) {
+            let is_empty = ov.as_object().is_some_and(|m| m.is_empty())
+                || ov.as_array().is_some_and(|a| a.is_empty());
+            if !is_empty {
                 return Err(unrun_step(
                     step_id,
                     "Step simulation overrides are not supported.",
@@ -1485,4 +1487,120 @@ pub fn run_compiled_test_with_verbose(
     }
 
     exec.exit
+}
+
+#[cfg(test)]
+mod simulation_override_tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_simulation_overrides_array_and_object_are_accepted_while_nonempty_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::create_dir_all(root.join("user_stories")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+
+        let cli_bin = root.join("bin/echo-ok");
+        fs::write(&cli_bin, "#!/bin/sh\nprintf 'ok'\n").unwrap();
+        fs::set_permissions(&cli_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            root.join("pdd.json"),
+            serde_json::json!({
+                "code": {
+                    "commands": {
+                        "prompts/echo.prompt.md": cli_bin.to_string_lossy()
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("prompts/echo.prompt.md"),
+            "# Echo\n\nPrints ok to stdout.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("user_stories/echo.md"),
+            "# Echo\n\n## Acceptance criteria\n\n1. Prints ok.\n",
+        )
+        .unwrap();
+
+        let write_scenario = |overrides: Value| {
+            let scenario = serde_json::json!({
+                "schema_version": "prompt-runtime.program-scenario.v1",
+                "story_path": "user_stories/echo.md",
+                "criteria": [{ "id": "AC1", "text": "Prints ok." }],
+                "initial_world": {},
+                "steps": [{
+                    "step_id": "s1",
+                    "entry_path": "prompts/echo.prompt.md",
+                    "operation": "main",
+                    "input": { "argv": [] },
+                    "simulation_overrides": overrides,
+                    "checks": [{
+                        "criterion_id": "AC1",
+                        "target": "result",
+                        "path": "/stdout",
+                        "op": "equals",
+                        "value": "ok"
+                    }]
+                }]
+            });
+            fs::write(
+                root.join("tests/echo.json"),
+                serde_json::to_string_pretty(&scenario).unwrap(),
+            )
+            .unwrap();
+        };
+
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+
+        // Empty array `[]` must be accepted and pass.
+        write_scenario(serde_json::json!([]));
+        let res_arr = execute_code_test_report(root, &[], &CodeTestOptions::default(), &env);
+        assert_eq!(
+            res_arr.exit, 0,
+            "empty [] overrides failed: {:?}",
+            res_arr.report
+        );
+
+        // Empty object `{}` remains accepted and passes.
+        write_scenario(serde_json::json!({}));
+        let res_obj = execute_code_test_report(root, &[], &CodeTestOptions::default(), &env);
+        assert_eq!(
+            res_obj.exit, 0,
+            "empty {{}} overrides failed: {:?}",
+            res_obj.report
+        );
+
+        // Non-empty array is still refused cleanly.
+        write_scenario(serde_json::json!([{
+            "operation": "clock.now",
+            "criterion_id": "AC1",
+            "returns": { "now": 1 }
+        }]));
+        let res_nonempty = execute_code_test_report(root, &[], &CodeTestOptions::default(), &env);
+        assert_ne!(res_nonempty.exit, 0);
+        let report_text = stringify_exact_json(res_nonempty.report.as_ref().unwrap());
+        assert!(
+            report_text.contains("Step simulation overrides are not supported."),
+            "unexpected report: {report_text}"
+        );
+    }
 }

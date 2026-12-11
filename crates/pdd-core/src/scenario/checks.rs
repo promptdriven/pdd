@@ -1366,6 +1366,9 @@ where
         } else {
             ExactJson::Bool(true)
         };
+        if norm.op == "integer_relation" {
+            validate_integer_relation_exact(&val, &format!("{section}[3]"), step)?;
+        }
         let html_path = validate_html_path(tuple.get(4), "html_text", section, step)?;
         let mut html = ExactObj::new();
         html.insert("selector".into(), selector);
@@ -1375,6 +1378,9 @@ where
         obj.insert("target".into(), ExactJson::Str("result".into()));
         obj.insert("path".into(), ExactJson::Str(html_path.into()));
         obj.insert("op".into(), ExactJson::Str(norm.op));
+        if let Some(m) = norm.measure {
+            obj.insert("measure".into(), ExactJson::Str(m));
+        }
         obj.insert("value".into(), val);
         obj.insert("html".into(), ExactJson::Object(html));
         return Ok(vec![ExactJson::Object(obj)]);
@@ -1405,6 +1411,9 @@ where
         } else {
             ExactJson::Bool(true)
         };
+        if norm.op == "integer_relation" {
+            validate_integer_relation_exact(&val, &format!("{section}[4]"), step)?;
+        }
         let html_path = validate_html_path(tuple.get(5), "html_attr", section, step)?;
         let mut html = ExactObj::new();
         html.insert("selector".into(), selector);
@@ -1415,6 +1424,9 @@ where
         obj.insert("target".into(), ExactJson::Str("result".into()));
         obj.insert("path".into(), ExactJson::Str(html_path.into()));
         obj.insert("op".into(), ExactJson::Str(norm.op));
+        if let Some(m) = norm.measure {
+            obj.insert("measure".into(), ExactJson::Str(m));
+        }
         obj.insert("value".into(), val);
         obj.insert("html".into(), ExactJson::Object(html));
         return Ok(vec![ExactJson::Object(obj)]);

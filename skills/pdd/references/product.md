@@ -25,7 +25,7 @@ Start with `# <Product name>: map`, `Sentence: "<the person's sentence>"`, and `
 
 - State whether each part faces a person or runs headless (only user-facing parts get screens, `## Screens` rows, and `.ui.svg` mockups following [ui-and-screens.md](ui-and-screens.md); backend servers, APIs, CLIs, and daemons stay screenless). Put clickable relative Markdown links for each existing view in `Drawing` (such as `[ready](../prompts/<part>/views/ready__board.ui.svg)`, or `-` / planned filename before views exist).
 - Write Stories in plain customer words (`As a <person>, I want <goal>, so that <reason>`). Never write component-actor Stories (`"I want the router to..."`) or duplicate plumbing Stories (`1` user goal = `1` Story).
-- Store cross-part journey Stories under `user_stories/journeys/J1-<slug>.md` with paired `tests/J1.json` (chaining participating parts via per-step `"entry_path"` and shared `initial_world` via `$seed`), verified with `pdd test --journeys J1`.
+- Store cross-part journey Stories under `user_stories/journeys/J1-<slug>.md` with paired same-stem `tests/J1-<slug>.json` (chaining participating parts via per-step `"entry_path"` and shared `initial_world` via `$seed`), verified with `pdd test --journeys J1-<slug>`.
 - Leave unanswered questions blank with a clear recommendation and concrete example; never invent the person's answer.
 
 ## 3. `product/plan.md`
@@ -42,7 +42,7 @@ Start with `# <Product name>: plan` (optional `Through: prompt-pr|code` before t
 - Write each `## Boundaries` row in the direction the connection opens (clients behind NAT dial the server; the server cannot dial them). Put message shapes for every cross-part socket, HTTP stream, or SSE channel in one shared topic contract that both parts link.
 - Split code generation along part and build boundaries. A single-part run writes code only inside its own part's build module. Journey runs with `Part: all` wire parts together through their contracts.
 - Planned-run issues carry `<!-- pdd-product: run=RUN -->` on its own line (case-sensitive).
-- **Completion target (`Through:`):** Default is one implementation PR (`Through: code`). Set `Through: prompt-pr` (or pass `--through prompt-pr`) only when staging prompt-only PRs ahead of implementation PRs.
+- **Completion target (`Through:`):** Default is one implementation PR (`Through: code`). Set `Through: prompt-pr` in `product/plan.md` when staging prompt-only PRs ahead of implementation PRs.
 - **Whole-product integration:** Specify shared persistence/migration ownership, real auth/CSRF/clock perimeters, real client-to-server wiring and startup commands in `product/plan.md` and `kind: native-only` specs (following [prompting.md §3](prompting.md#3-dependency-declarations-and-kind-native-only)), plus at least one unmocked cross-part journey recipe in `pdd.json` `verify.paths`.
 
 ## 4. Topic contracts

@@ -342,7 +342,7 @@ pub fn prompt_refusal(prompt: &PromptRead, section: &str) -> Option<PreflightPro
             let msg = if fm_err == "native-reason-missing" {
                 format!("{path} /reason must state in plain words why the effect cannot be faked.")
             } else {
-                format!("{path} frontmatter must declare only kind: native-only and reason.")
+                format!("{path} frontmatter must declare only kind: native-only and reason (or prompt_svg: true|false).")
             };
             return Some(PreflightProblem::new(path, fm_err, section, msg));
         }

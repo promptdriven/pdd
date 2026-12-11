@@ -6,6 +6,7 @@
 use crate::ui::screen_snapshot_js::{
     build_capture_page_expr, build_prepare_reference_expr, build_reference_snapshot_expr,
 };
+use crate::ui::svg_xml::is_safe_data_image;
 use regex::Regex;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
@@ -331,8 +332,6 @@ const UNSAFE_SVG_ELEMENTS: &[&str] = &[
     "iframe",
     "object",
     "embed",
-    "image",
-    "use",
     "animate",
     "animatemotion",
     "animatetransform",
@@ -643,12 +642,26 @@ pub fn validate_svg_drawing(source: &str) -> Result<ScreenViewport, ScreenCompar
         for attr in node.attributes() {
             let attr_name = attr.name();
             let attr_low = attr_name.to_ascii_lowercase();
-            if attr_low.starts_with("on")
-                || (matches!(attr_low.as_str(), "href" | "src") && !attr.value().starts_with('#'))
-            {
+            if attr_low.starts_with("on") {
                 return Err(ScreenCompareError::usage(
                     "Executable or external SVG resources are not allowed.",
                 ));
+            }
+            if matches!(attr_low.as_str(), "href" | "src") {
+                let val = attr.value();
+                let allowed = if attr_low == "href" && name_low == "image" {
+                    is_safe_data_image(val)
+                } else if attr_low == "href" {
+                    val.strip_prefix('#')
+                        .is_some_and(|id| !id.is_empty() && !id.chars().any(char::is_whitespace))
+                } else {
+                    false
+                };
+                if !allowed {
+                    return Err(ScreenCompareError::usage(
+                        "Executable or external SVG resources are not allowed.",
+                    ));
+                }
             }
             css_parts.push(attr.value());
         }

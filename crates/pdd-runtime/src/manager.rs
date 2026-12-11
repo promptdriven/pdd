@@ -17,6 +17,7 @@
 //!
 //! Strictly zero blind periodic/24h/hourly npm polling. Offline failures fail open.
 
+use pdd_infra::subprocess::lookup_path_env;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -557,7 +558,7 @@ fn find_npm(env: &BTreeMap<String, String>) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let path_var = env.get("PATH")?;
+    let path_var = lookup_path_env(env)?;
     let names: &[&str] = if cfg!(windows) {
         &["npm.cmd", "npm.exe", "npm"]
     } else {

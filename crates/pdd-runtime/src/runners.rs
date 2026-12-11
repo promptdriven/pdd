@@ -252,12 +252,8 @@ pub(crate) fn collect_compiled_scenarios_for_root(root: &Path) -> Map<String, Va
         let Ok(raw_doc) = serde_json::from_str::<Value>(&raw_text) else {
             continue;
         };
-        // Only compile Short JSON (not already-canonical v1 scenarios) so authored
-        // v1 scenarios preserve their exact criterion IDs (e.g. AC1/AC2).
-        if raw_doc.get("schema_version").and_then(Value::as_str)
-            == Some("prompt-runtime.program-scenario.v1")
-            || !needs_scenario_compile(&raw_doc)
-        {
+        // Skip scenarios that are already canonical v1 with no shorthands or macros.
+        if !needs_scenario_compile(&raw_doc) {
             continue;
         }
         let story_source = test.story_path().and_then(|sp| {
@@ -284,4 +280,194 @@ pub(crate) fn collect_compiled_scenarios_for_root(root: &Path) -> Map<String, Va
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    #[test]
+    fn collects_compiled_v1_scenarios_with_shorthands_and_skips_pure_v1() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::create_dir_all(root.join("user_stories")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+
+        fs::write(
+            root.join("prompts/app.prompt.md"),
+            "# App\n\nReads a key from kv and returns ok.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("user_stories/shorthand.md"),
+            "# Shorthand story\n\n## Acceptance criteria\n\n1. Reads the value and returns ok.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("user_stories/pure.md"),
+            "# Pure story\n\n## Acceptance criteria\n\n1. Returns ok.\n",
+        )
+        .unwrap();
+
+        let v1_with_shorthand = json!({
+            "schema_version": "prompt-runtime.program-scenario.v1",
+            "story_path": "user_stories/shorthand.md",
+            "seeds": { "seed_key": "alpha" },
+            "criteria": [
+                { "id": "AC1", "text": "Reads the value and returns ok." }
+            ],
+            "initial_world": { "kv": { "alpha": "hello" } },
+            "simulation": {
+                "kv.get": "kv.get(/kv, key=/k)"
+            },
+            "steps": [
+                {
+                    "step_id": "s1",
+                    "entry_path": "prompts/app.prompt.md",
+                    "operation": "run",
+                    "input": { "k": { "$seed": "seed_key" } },
+                    "checks": {
+                        "AC1": [["result", "/ok", "=", true]]
+                    }
+                }
+            ]
+        });
+        fs::write(
+            root.join("tests/shorthand.json"),
+            serde_json::to_string_pretty(&v1_with_shorthand).unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("user_stories/sim_only.md"),
+            "# Sim-only story\n\n## Acceptance criteria\n\n1. Uses kv shorthand in v1.\n",
+        )
+        .unwrap();
+        let v1_sim_shorthand_only = json!({
+            "schema_version": "prompt-runtime.program-scenario.v1",
+            "story_path": "user_stories/sim_only.md",
+            "criteria": [
+                { "id": "AC1", "text": "Uses kv shorthand in v1." }
+            ],
+            "initial_world": { "kv": { "alpha": "hello" } },
+            "simulation": {
+                "kv.get": "kv.get(/kv, key=/k)"
+            },
+            "steps": [
+                {
+                    "step_id": "s1",
+                    "entry_path": "prompts/app.prompt.md",
+                    "operation": "run",
+                    "input": { "k": "alpha" },
+                    "checks": [
+                        {
+                            "criterion_id": "AC1",
+                            "target": "result",
+                            "path": "/ok",
+                            "op": "equals",
+                            "value": true
+                        }
+                    ]
+                }
+            ]
+        });
+        fs::write(
+            root.join("tests/sim_only.json"),
+            serde_json::to_string_pretty(&v1_sim_shorthand_only).unwrap(),
+        )
+        .unwrap();
+
+        let pure_v1 = json!({
+            "schema_version": "prompt-runtime.program-scenario.v1",
+            "story_path": "user_stories/pure.md",
+            "criteria": [
+                { "id": "AC1", "text": "Returns ok." }
+            ],
+            "initial_world": {},
+            "steps": [
+                {
+                    "step_id": "s1",
+                    "entry_path": "prompts/app.prompt.md",
+                    "operation": "run",
+                    "input": {},
+                    "checks": [
+                        {
+                            "criterion_id": "AC1",
+                            "target": "result",
+                            "path": "/ok",
+                            "op": "equals",
+                            "value": true
+                        }
+                    ]
+                }
+            ]
+        });
+        fs::write(
+            root.join("tests/pure.json"),
+            serde_json::to_string_pretty(&pure_v1).unwrap(),
+        )
+        .unwrap();
+
+        let real_root = fs::canonicalize(root).unwrap();
+        let compiled_map = collect_compiled_scenarios_for_root(root);
+
+        let shorthand_key = real_root
+            .join("tests/shorthand.json")
+            .to_string_lossy()
+            .into_owned();
+        let sim_only_key = real_root
+            .join("tests/sim_only.json")
+            .to_string_lossy()
+            .into_owned();
+        let pure_key = real_root
+            .join("tests/pure.json")
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(
+            !compiled_map.contains_key(&pure_key),
+            "pure canonical v1 scenario must not be recompiled: {compiled_map:?}"
+        );
+        let compiled_str = compiled_map
+            .get(&shorthand_key)
+            .and_then(Value::as_str)
+            .expect("v1 scenario containing shorthands must be compiled into overlay");
+        let compiled_doc: Value = serde_json::from_str(compiled_str).unwrap();
+        assert_eq!(
+            compiled_doc["simulation"]["kv.get"]["action"],
+            Value::String("key-value.get".to_string())
+        );
+        assert_eq!(
+            compiled_doc["steps"][0]["input"]["k"],
+            Value::String("alpha".to_string())
+        );
+        assert_eq!(
+            compiled_doc["steps"][0]["checks"][0]["op"],
+            Value::String("equals".to_string())
+        );
+        assert_eq!(
+            compiled_doc["steps"][0]["checks"][0]["path"],
+            Value::String("/ok".to_string())
+        );
+
+        let sim_only_str = compiled_map
+            .get(&sim_only_key)
+            .and_then(Value::as_str)
+            .expect("v1 scenario with only simulation shorthand must be compiled into overlay");
+        let sim_only_doc: Value = serde_json::from_str(sim_only_str).unwrap();
+        assert_eq!(
+            sim_only_doc["simulation"]["kv.get"]["action"],
+            Value::String("key-value.get".to_string())
+        );
+    }
 }

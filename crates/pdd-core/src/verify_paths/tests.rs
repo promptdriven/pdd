@@ -360,3 +360,97 @@ fn untiered_verify_path_defaults_to_simulated_never_real_host() {
     assert!(summary.real_host().runs().is_empty());
     assert_eq!(summary.adversarial().status(), "Not proved");
 }
+
+#[test]
+fn detect_host_capabilities_probes_bare_cli_tools_on_path_case_insensitively() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+
+    let make_bin = |name: &str, executable: bool| {
+        let p = bin.join(name);
+        fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let _ = executable;
+    };
+    make_bin("cargo", true);
+    make_bin("node", true);
+    make_bin("mock-tool", true);
+    make_bin("nonexec-tool", false);
+
+    let bin_str = bin.to_string_lossy().into_owned();
+    let needs: Vec<String> = vec![
+        "cargo",
+        "node",
+        "mock-tool",
+        "no-such-cli-tool-xyz",
+        "unknown:cap",
+        "../bin/sh",
+        "..\\bin\\sh",
+        ".",
+        "..",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    for path_key in ["PATH", "Path"] {
+        let mut env_map = HashMap::new();
+        env_map.insert(path_key.to_string(), bin_str.clone());
+        let caps = detect_host_capabilities(&needs, Some(&env_map));
+        assert_eq!(caps.checked().get("cargo"), Some(&true), "key={path_key}");
+        assert_eq!(caps.checked().get("node"), Some(&true), "key={path_key}");
+        assert_eq!(
+            caps.checked().get("mock-tool"),
+            Some(&true),
+            "key={path_key}"
+        );
+        assert_eq!(
+            caps.checked().get("no-such-cli-tool-xyz"),
+            Some(&false),
+            "key={path_key}"
+        );
+        assert_eq!(
+            caps.checked().get("unknown:cap"),
+            Some(&false),
+            "key={path_key}"
+        );
+        assert_eq!(
+            caps.checked().get("../bin/sh"),
+            Some(&false),
+            "key={path_key}"
+        );
+        assert_eq!(
+            caps.checked().get("..\\bin\\sh"),
+            Some(&false),
+            "key={path_key}"
+        );
+        assert_eq!(caps.checked().get("."), Some(&false), "key={path_key}");
+        assert_eq!(caps.checked().get(".."), Some(&false), "key={path_key}");
+    }
+
+    #[cfg(unix)]
+    {
+        let mut env_map = HashMap::new();
+        env_map.insert("PATH".to_string(), bin_str.clone());
+        let caps = detect_host_capabilities(&["nonexec-tool".to_string()], Some(&env_map));
+        assert_eq!(caps.checked().get("nonexec-tool"), Some(&false));
+    }
+
+    // Isolated empty env without PATH returns false (does not leak host PATH).
+    let empty_env = HashMap::new();
+    let isolated = detect_host_capabilities(&["cargo".to_string()], Some(&empty_env));
+    assert_eq!(isolated.checked().get("cargo"), Some(&false));
+
+    // Explicit PDD_CAPABILITIES negation still overrides PATH discovery.
+    let mut negated_env = HashMap::new();
+    negated_env.insert("PATH".to_string(), bin_str);
+    negated_env.insert("PDD_CAPABILITIES".to_string(), "!cargo".to_string());
+    let negated = detect_host_capabilities(&["cargo".to_string()], Some(&negated_env));
+    assert_eq!(negated.checked().get("cargo"), Some(&false));
+}

@@ -727,3 +727,217 @@ fn skips_hidden_fixture_and_build_folders_cleanly() {
     assert_eq!(collected.prompts.len(), 1);
     assert_eq!(collected.prompts[0], good);
 }
+
+#[cfg(unix)]
+#[test]
+fn draw_refuses_symlinked_prompt_svg_and_leaves_external_target_untouched() {
+    use std::os::unix::fs::symlink;
+
+    let repo = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let prompts_dir = repo.path().join("prompts");
+    fs::create_dir_all(&prompts_dir).unwrap();
+
+    let prompt_md = "# Demo\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Operations\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `go` | `x` | `y` |\n\n</details>\n";
+    fs::write(prompts_dir.join("foo.prompt.md"), prompt_md).unwrap();
+
+    let external_target = outside.path().join("protected.txt");
+    let sentinel = "DO NOT OVERWRITE EXTERNAL FILE\n";
+    fs::write(&external_target, sentinel).unwrap();
+
+    let symlink_svg = prompts_dir.join("foo.prompt.svg");
+    symlink(&external_target, &symlink_svg).unwrap();
+
+    // Write mode refuses the symlink and leaves the external target untouched.
+    let report = draw_paths_in(
+        repo.path(),
+        &[PathBuf::from("prompts")],
+        &DrawOptions::default(),
+    )
+    .unwrap();
+    assert!(!report.ok, "symlinked SVG write must fail: {report:?}");
+    assert_eq!(report.written, 0);
+    assert_eq!(report.unchanged, 0);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.cards.len(), 1);
+    assert_eq!(report.cards[0].status, CardStatus::Failed);
+    assert!(
+        report.cards[0]
+            .problems
+            .iter()
+            .any(|p| p.to_ascii_lowercase().contains("symlink")),
+        "expected symlink refusal error, got {:?}",
+        report.cards[0].problems
+    );
+    assert_eq!(
+        fs::read_to_string(&external_target).unwrap(),
+        sentinel,
+        "external symlink target must remain untouched"
+    );
+    assert!(
+        fs::symlink_metadata(&symlink_svg)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink entry itself must not be replaced"
+    );
+
+    // Check mode also refuses symlinked SVG outputs.
+    let check_report = draw_paths_in(
+        repo.path(),
+        &[PathBuf::from("prompts")],
+        &DrawOptions {
+            check: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!check_report.ok);
+    assert_eq!(check_report.failed, 1);
+    assert_eq!(check_report.cards[0].status, CardStatus::Failed);
+    assert!(check_report.cards[0]
+        .problems
+        .iter()
+        .any(|p| p.to_ascii_lowercase().contains("symlink")));
+
+    // Dangling symlink pointing outside the repo must not create the external target.
+    fs::remove_file(&symlink_svg).unwrap();
+    let external_missing = outside.path().join("must-not-be-created.svg");
+    symlink(&external_missing, &symlink_svg).unwrap();
+    let dangling_report = draw_paths_in(
+        repo.path(),
+        &[PathBuf::from("prompts")],
+        &DrawOptions::default(),
+    )
+    .unwrap();
+    assert!(!dangling_report.ok);
+    assert_eq!(dangling_report.failed, 1);
+    assert_eq!(dangling_report.written, 0);
+    assert_eq!(dangling_report.cards[0].status, CardStatus::Failed);
+    assert!(dangling_report.cards[0]
+        .problems
+        .iter()
+        .any(|p| p.to_ascii_lowercase().contains("symlink")));
+    assert!(
+        !external_missing.exists(),
+        "dangling symlink target must never be created"
+    );
+
+    // Symlinked parent directory inside --out-dir is also refused without touching outside dir.
+    fs::remove_file(&symlink_svg).unwrap();
+    let out_dir = repo.path().join("cards-out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let sub_prompt_dir = prompts_dir.join("sub");
+    fs::create_dir_all(&sub_prompt_dir).unwrap();
+    fs::write(sub_prompt_dir.join("bar.prompt.md"), prompt_md).unwrap();
+    symlink(outside.path(), out_dir.join("sub")).unwrap();
+
+    let out_dir_report = draw_paths_in(
+        repo.path(),
+        &[PathBuf::from("prompts/sub/bar.prompt.md")],
+        &DrawOptions {
+            check: false,
+            theme: Theme::Auto,
+            out_dir: Some(out_dir.clone()),
+        },
+    )
+    .unwrap();
+    // Prompt is under `prompts/sub`, so out_dir path is `cards-out/prompts/sub/bar.prompt.svg`;
+    // also test passing `prompts` directory so rel_base is `prompts` and out_svg hits `cards-out/sub/bar.prompt.svg`.
+    assert!(out_dir_report.ok);
+    let out_dir_walk = draw_paths_in(
+        repo.path(),
+        &[PathBuf::from("prompts")],
+        &DrawOptions {
+            check: false,
+            theme: Theme::Auto,
+            out_dir: Some(out_dir),
+        },
+    )
+    .unwrap();
+    assert!(!out_dir_walk.ok);
+    assert!(out_dir_walk.cards.iter().any(|c| {
+        c.status == CardStatus::Failed
+            && c.problems
+                .iter()
+                .any(|p| p.to_ascii_lowercase().contains("symlink"))
+    }));
+    assert!(
+        !outside.path().join("bar.prompt.svg").exists(),
+        "symlinked parent directory under --out-dir must never be written through"
+    );
+
+    // Symlinked ancestor directory inside the repo output root itself refuses write and leaves external dir untouched.
+    let outside_nested = outside.path().join("nested");
+    fs::create_dir_all(&outside_nested).unwrap();
+    fs::write(outside_nested.join("baz.prompt.md"), prompt_md).unwrap();
+    let linked_ancestor = prompts_dir.join("linked_ancestor");
+    symlink(outside.path(), &linked_ancestor).unwrap();
+    let ancestor_report = draw_paths_in(
+        repo.path(),
+        &[PathBuf::from(
+            "prompts/linked_ancestor/nested/baz.prompt.md",
+        )],
+        &DrawOptions::default(),
+    )
+    .unwrap();
+    assert!(!ancestor_report.ok);
+    assert_eq!(ancestor_report.written, 0);
+    assert_eq!(ancestor_report.failed, 1);
+    assert_eq!(ancestor_report.cards[0].status, CardStatus::Failed);
+    assert!(ancestor_report.cards[0]
+        .problems
+        .iter()
+        .any(|p| p.to_ascii_lowercase().contains("symlink")));
+    assert!(
+        !outside_nested.join("baz.prompt.svg").exists(),
+        "symlinked ancestor directory inside repo root must never be written through"
+    );
+    fs::remove_file(&linked_ancestor).unwrap();
+
+    // Valid stale regular `.prompt.svg` card updates cleanly and atomically with default file permissions.
+    let regular_svg = prompts_dir.join("foo.prompt.svg");
+    fs::write(&regular_svg, "<svg>stale</svg>\n").unwrap();
+    let baseline_file = prompts_dir.join(".perm-baseline");
+    fs::write(&baseline_file, "x").unwrap();
+    let expected_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(&baseline_file).unwrap().permissions().mode() & 0o777
+    };
+    fs::remove_file(&baseline_file).unwrap();
+
+    let update_report = draw_paths_in(
+        repo.path(),
+        &[PathBuf::from("prompts/foo.prompt.md")],
+        &DrawOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        update_report.ok,
+        "stale regular card update failed: {update_report:?}"
+    );
+    assert_eq!(update_report.written, 1);
+    assert_eq!(update_report.failed, 0);
+    assert_eq!(update_report.cards[0].status, CardStatus::Written);
+    let updated_svg = fs::read_to_string(&regular_svg).unwrap();
+    assert_valid_xml_svg(&updated_svg);
+    assert!(updated_svg.contains("go"));
+    let actual_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(&regular_svg).unwrap().permissions().mode() & 0o777
+    };
+    assert_eq!(
+        actual_mode, expected_mode,
+        "atomically updated SVG must keep standard default umask permissions (not 0600)"
+    );
+    // No leftover temp files in prompts_dir.
+    let leftover_tmps: Vec<_> = fs::read_dir(&prompts_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "leftover tmp files: {leftover_tmps:?}"
+    );
+}

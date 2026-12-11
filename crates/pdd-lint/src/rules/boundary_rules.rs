@@ -8,6 +8,7 @@ use crate::rules::RawFinding;
 use pdd_core::graph::derive_arch_graph;
 use pdd_core::graph::product::{parse_world_writers, MAP_PATH, PLAN_PATH, WORLD_PATH};
 use pdd_core::markdown::{find_section_lines, is_separator_row, table_cells, SHARED_SURFACE_COLS};
+use pdd_core::scenario::{compile_scenario, needs_scenario_compile};
 use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::redact::format_teaching_detail;
 use regex::Regex;
@@ -17,7 +18,13 @@ use std::sync::OnceLock;
 
 /// Scenario binding actions that save data at their `world_pointer`. `port.write` is left out:
 /// it records calls to a faked part or outside service, not saved world data.
-const WORLD_WRITE_ACTIONS: &[&str] = &["key-value.put", "collection.merge", "blob.write"];
+const WORLD_WRITE_ACTIONS: &[&str] = &[
+    "key-value.put",
+    "collection.merge",
+    "blob.write",
+    "world.write",
+    "sql.execute",
+];
 
 /// A boundary finding and the prompts it is about, for `--diff` and target filtering.
 pub struct BoundaryFinding {
@@ -371,6 +378,50 @@ fn seeded_roots(
     roots
 }
 
+fn compile_simulation_doc(
+    doc: &Value,
+    path: &str,
+    read: &mut dyn FnMut(&str) -> Option<String>,
+) -> Value {
+    if !needs_scenario_compile(doc) {
+        return doc.clone();
+    }
+    let story_path = doc
+        .get("story_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(|s| s.strip_prefix("./").unwrap_or(s))
+        .filter(|s| !s.is_empty());
+    let story_source = story_path.and_then(&mut *read);
+    let compiled = compile_scenario(doc, path, story_path, story_source.as_deref());
+    if compiled.refusal().is_none() {
+        return compiled.doc().clone();
+    }
+    if let Some(sim) = doc.get("simulation") {
+        let mut stub = serde_json::Map::new();
+        stub.insert(
+            "entry_path".to_string(),
+            Value::String("prompts/_stub.prompt.md".to_string()),
+        );
+        if let Some(iw) = doc.get("initial_world") {
+            stub.insert("initial_world".to_string(), iw.clone());
+        }
+        if let Some(seeds) = doc.get("seeds") {
+            stub.insert("seeds".to_string(), seeds.clone());
+        }
+        stub.insert("simulation".to_string(), sim.clone());
+        stub.insert(
+            "steps".to_string(),
+            serde_json::json!([{"id": "s1", "op": "main", "input": {}}]),
+        );
+        let stub_compiled = compile_scenario(&Value::Object(stub), path, None, None);
+        if stub_compiled.refusal().is_none() {
+            return stub_compiled.doc().clone();
+        }
+    }
+    doc.clone()
+}
+
 /// `world-key-undeclared`: a scenario `simulation` binding saves data under a world root key that
 /// neither the `contracts/world.md` writer table nor the scenario's starting world declares.
 /// `scenarios` holds `(path, text)` pairs; `read` returns a repo file's text (for `$seed`).
@@ -393,9 +444,10 @@ pub fn collect_world_key_findings(
     }
     let mut out = Vec::new();
     for (path, raw) in scenarios {
-        let Some(doc) = serde_json::from_str::<Value>(raw).ok() else {
+        let Some(raw_doc) = serde_json::from_str::<Value>(raw).ok() else {
             continue;
         };
+        let doc = compile_simulation_doc(&raw_doc, path, read);
         let Some(sim) = doc.get("simulation").and_then(Value::as_object) else {
             continue;
         };

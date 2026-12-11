@@ -5,8 +5,8 @@ use crate::skills::{
     PDD_SKILL_NAMES, RETIRED_SKILL_NAMES,
 };
 use pdd_infra::fs_safe::{
-    open_options_mode, open_options_nofollow, resolve_pdd_state_base, set_unix_mode,
-    write_atomic_private,
+    open_options_mode, open_options_nofollow, remove_symlink_cross_platform,
+    resolve_pdd_state_base, set_unix_mode, write_atomic_private,
 };
 use pdd_infra::path::display_path;
 use pdd_infra::toml_util::parse_toml_to_json;
@@ -1270,7 +1270,7 @@ fn remove_pdd_mcp_entry(target: &UninstallMcpTarget) -> Result<bool, String> {
                 )
             })?;
         }
-        write_atomic_private(&target.file, next.as_bytes(), mode, 0o700)
+        write_atomic_private(&target.file, next.as_bytes(), 0o700, mode)
             .map_err(|e| format!("write {}: {e}", target.file.display()))?;
         Ok(true)
     } else {
@@ -1296,7 +1296,7 @@ fn remove_pdd_mcp_entry(target: &UninstallMcpTarget) -> Result<bool, String> {
             "{}\n",
             serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| "{}".to_string())
         );
-        write_atomic_private(&target.file, next.as_bytes(), mode, 0o700)
+        write_atomic_private(&target.file, next.as_bytes(), 0o700, mode)
             .map_err(|e| format!("write {}: {e}", target.file.display()))?;
         Ok(true)
     }
@@ -1310,14 +1310,19 @@ fn remove_dir_no_follow_symlinks(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    if meta.file_type().is_symlink() {
+        return remove_symlink_cross_platform(path);
+    }
+    if !meta.file_type().is_dir() {
         return fs::remove_file(path);
     }
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let child = entry.path();
         let child_meta = fs::symlink_metadata(&child)?;
-        if child_meta.file_type().is_symlink() || !child_meta.file_type().is_dir() {
+        if child_meta.file_type().is_symlink() {
+            remove_symlink_cross_platform(&child)?;
+        } else if !child_meta.file_type().is_dir() {
             fs::remove_file(&child)?;
         } else {
             remove_dir_no_follow_symlinks(&child)?;
@@ -1668,7 +1673,7 @@ where
             continue;
         };
         let res = if verified.is_symlink {
-            fs::remove_file(&verified.path)
+            remove_symlink_cross_platform(&verified.path)
         } else {
             remove_dir_no_follow_symlinks(&verified.path)
         };

@@ -12,6 +12,7 @@ use crate::types::{
 };
 use pdd_core::cli_version::{check_repo_cli_version, current_cli_version};
 use pdd_core::ownership::is_test_owned_path;
+use pdd_infra::fs_safe::remove_symlink_cross_platform;
 use pdd_infra::git::{git_exec, merge_base, resolve_commit, resolve_default_base_ref};
 use pdd_infra::glob_regex::compile_glob_matcher;
 use pdd_infra::path::is_canonical_repo_path;
@@ -496,7 +497,7 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
         setup_error = cause_text(&err, &[]);
     }
     for link_path in &linked_dep_links {
-        let _ = fs::remove_file(link_path);
+        let _ = remove_symlink_cross_platform(link_path);
     }
     for wt in &created_worktrees {
         let s = wt.to_string_lossy();

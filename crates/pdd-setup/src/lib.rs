@@ -16,7 +16,7 @@ use install::path_diag::{
 use mcp::{setup_agent_mcp, SetupMcpOptions};
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::path::display_path;
-use pdd_infra::subprocess::run_direct_command;
+use pdd_infra::subprocess::{lookup_env_ci, run_direct_command};
 use skills::{
     canonical_path, executable_on_path, find_skills, is_project_skill_folder, parse_abs_env_path,
     setup_skills, RetiredSkillEntry, SetupSkillsOptions, StaleSkillEntry, BUNDLED_VERSION,
@@ -25,6 +25,42 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+fn normalize_mcp_node_exec_path(raw: &str, is_file: impl Fn(&Path) -> bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() || !is_file(path) {
+        return None;
+    }
+    let norm = trimmed.replace('\\', "/");
+    if norm.contains("fnm_multishells") {
+        return None;
+    }
+    for (cellar_prefix, stable_bin) in [
+        ("/opt/homebrew/Cellar/node/", "/opt/homebrew/bin/node"),
+        ("/usr/local/Cellar/node/", "/usr/local/bin/node"),
+    ] {
+        if norm.starts_with(cellar_prefix) && is_file(Path::new(stable_bin)) {
+            return Some(stable_bin.to_string());
+        }
+    }
+    if let Some(idx) = norm.find("/.volta/tools/image/node/") {
+        let volta_root = Path::new(&trimmed[..idx + "/.volta".len()]);
+        let shim_name = if trimmed.to_ascii_lowercase().ends_with(".exe") {
+            "node.exe"
+        } else {
+            "node"
+        };
+        let stable = volta_root.join("bin").join(shim_name);
+        if is_file(&stable) {
+            return Some(stable.to_string_lossy().into_owned());
+        }
+    }
+    Some(trimmed.to_string())
+}
 
 fn resolve_mcp_command_and_args(
     current_bin: Option<&Path>,
@@ -36,9 +72,7 @@ fn resolve_mcp_command_and_args(
     if let Some(pdd_mjs) = resolve_npm_launcher_entry(effective_bin, package_root, env) {
         let node_cmd = env
             .get("PDD_NODE_EXEC_PATH")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && Path::new(s).is_absolute() && Path::new(s).is_file())
-            .map(str::to_string)
+            .and_then(|s| normalize_mcp_node_exec_path(s, |p| p.is_file()))
             .unwrap_or_else(|| "node".to_string());
         return (
             node_cmd,
@@ -334,9 +368,8 @@ where
     WOut: Write,
     WErr: Write,
 {
-    let setup_home = opts
-        .env
-        .get("HOME")
+    let setup_home = lookup_env_ci(opts.env, "HOME")
+        .or_else(|| lookup_env_ci(opts.env, "USERPROFILE"))
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::home_dir)
@@ -874,4 +907,116 @@ where
         }
     }
     code
+}
+
+#[cfg(test)]
+mod mcp_node_path_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn normalizes_homebrew_volta_and_ephemeral_fnm_node_paths() {
+        let existing: HashSet<&str> = [
+            "/opt/homebrew/Cellar/node/22.16.0/bin/node",
+            "/opt/homebrew/bin/node",
+            "/usr/local/Cellar/node/22.16.0/bin/node",
+            "/usr/local/bin/node",
+            "/Users/dev/.volta/tools/image/node/22.16.0/bin/node",
+            "/Users/dev/.volta/bin/node",
+            "/var/folders/xx/fnm_multishells/12345_1700000000/bin/node",
+            "/usr/bin/node",
+        ]
+        .into_iter()
+        .collect();
+        let has = |p: &Path| existing.contains(p.to_str().unwrap_or(""));
+
+        // 1. Apple Silicon Homebrew Cellar -> /opt/homebrew/bin/node
+        assert_eq!(
+            normalize_mcp_node_exec_path("/opt/homebrew/Cellar/node/22.16.0/bin/node", has)
+                .as_deref(),
+            Some("/opt/homebrew/bin/node")
+        );
+        // 2. Intel Homebrew Cellar -> /usr/local/bin/node
+        assert_eq!(
+            normalize_mcp_node_exec_path("/usr/local/Cellar/node/22.16.0/bin/node", has).as_deref(),
+            Some("/usr/local/bin/node")
+        );
+        // 3. Volta version-pinned image -> <prefix>/.volta/bin/node
+        assert_eq!(
+            normalize_mcp_node_exec_path(
+                "/Users/dev/.volta/tools/image/node/22.16.0/bin/node",
+                has
+            )
+            .as_deref(),
+            Some("/Users/dev/.volta/bin/node")
+        );
+        // 4. Ephemeral fnm_multishells temp path -> None (falls back to "node")
+        assert_eq!(
+            normalize_mcp_node_exec_path(
+                "/var/folders/xx/fnm_multishells/12345_1700000000/bin/node",
+                has
+            ),
+            None
+        );
+
+        // If stable shim/symlink does not exist, preserve working absolute binary path.
+        let only_cellar = |p: &Path| p == Path::new("/opt/homebrew/Cellar/node/22.16.0/bin/node");
+        assert_eq!(
+            normalize_mcp_node_exec_path("/opt/homebrew/Cellar/node/22.16.0/bin/node", only_cellar)
+                .as_deref(),
+            Some("/opt/homebrew/Cellar/node/22.16.0/bin/node")
+        );
+
+        // Normal stable absolute path is kept unchanged.
+        assert_eq!(
+            normalize_mcp_node_exec_path("/usr/bin/node", has).as_deref(),
+            Some("/usr/bin/node")
+        );
+    }
+
+    #[test]
+    fn resolve_mcp_command_and_args_normalizes_real_volta_and_skips_fnm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_root = tmp.path().join("node_modules/@promptdriven/pdd");
+        let platform_bin = tmp
+            .path()
+            .join("node_modules/@promptdriven/pdd-linux-x64/bin/pdd");
+        std::fs::create_dir_all(pkg_root.join("bin")).unwrap();
+        std::fs::create_dir_all(platform_bin.parent().unwrap()).unwrap();
+        let pdd_mjs = pkg_root.join("bin/pdd.mjs");
+        std::fs::write(&pdd_mjs, "#!/usr/bin/env node\n").unwrap();
+        std::fs::write(&platform_bin, b"\x7fELF").unwrap();
+
+        let volta_image_node = tmp
+            .path()
+            .join("home/.volta/tools/image/node/22.16.0/bin/node");
+        let volta_shim_node = tmp.path().join("home/.volta/bin/node");
+        std::fs::create_dir_all(volta_image_node.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(volta_shim_node.parent().unwrap()).unwrap();
+        std::fs::write(&volta_image_node, "").unwrap();
+        std::fs::write(&volta_shim_node, "").unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("PDD_LAUNCHER".to_string(), "npm-native".to_string());
+        env.insert(
+            "PDD_NODE_EXEC_PATH".to_string(),
+            volta_image_node.to_string_lossy().into_owned(),
+        );
+        let (cmd, args) = resolve_mcp_command_and_args(Some(&platform_bin), Some(&pkg_root), &env);
+        assert_eq!(cmd, volta_shim_node.to_string_lossy());
+        assert_eq!(
+            args,
+            vec![pdd_mjs.to_string_lossy().into_owned(), "mcp".to_string()]
+        );
+
+        let fnm_node = tmp.path().join("fnm_multishells/999_1/bin/node");
+        std::fs::create_dir_all(fnm_node.parent().unwrap()).unwrap();
+        std::fs::write(&fnm_node, "").unwrap();
+        env.insert(
+            "PDD_NODE_EXEC_PATH".to_string(),
+            fnm_node.to_string_lossy().into_owned(),
+        );
+        let (cmd2, _) = resolve_mcp_command_and_args(Some(&platform_bin), Some(&pkg_root), &env);
+        assert_eq!(cmd2, "node");
+    }
 }

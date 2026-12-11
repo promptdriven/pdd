@@ -82,6 +82,7 @@ fn is_shorthand_candidate(raw: &str) -> bool {
     trimmed == "clock.now"
         || trimmed.contains('(')
         || trimmed.starts_with("kv.")
+        || trimmed.starts_with("key-value.")
         || trimmed.starts_with("world.")
         || trimmed.starts_with("collection.")
         || trimmed.starts_with("blob.")
@@ -620,6 +621,8 @@ pub(crate) fn expand_simulation_shorthand_exact(
         name,
         "kv.get"
             | "kv.put"
+            | "key-value.get"
+            | "key-value.put"
             | "world.read"
             | "world.write"
             | "collection.get"
@@ -636,7 +639,7 @@ pub(crate) fn expand_simulation_shorthand_exact(
             "invalid-simulation-binding",
             section,
             format!(
-                "Unknown simulation shorthand \"{name}\". Supported shorthands: kv.get, kv.put, world.read, world.write, collection.get, collection.get-or-null, collection.merge, blob.read, blob.write, blob.stat, sql.rows, sql.exec, clock.now, port.write, fake.prompt, http.prompt, port.prompt."
+                "Unknown simulation shorthand \"{name}\". Supported shorthands: kv.get, kv.put, key-value.get, key-value.put, world.read, world.write, collection.get, collection.get-or-null, collection.merge, blob.read, blob.write, blob.stat, sql.rows, sql.exec, clock.now, port.write, fake.prompt, http.prompt, port.prompt."
             ),
             None,
             step,
@@ -715,6 +718,8 @@ pub(crate) fn expand_simulation_shorthand_exact(
                             name,
                             "kv.get"
                                 | "kv.put"
+                                | "key-value.get"
+                                | "key-value.put"
                                 | "collection.get"
                                 | "collection.get-or-null"
                                 | "collection.merge"
@@ -761,7 +766,10 @@ pub(crate) fn expand_simulation_shorthand_exact(
                         )?);
                     }
                     "value" => {
-                        if !matches!(name, "kv.put" | "world.write" | "collection.merge") {
+                        if !matches!(
+                            name,
+                            "kv.put" | "key-value.put" | "world.write" | "collection.merge"
+                        ) {
                             return Err(ScenarioRefusal::new(
                                 "invalid-simulation-binding",
                                 section,
@@ -839,12 +847,21 @@ pub(crate) fn expand_simulation_shorthand_exact(
                             )?);
                         }
                     }
-                    "mode" => {
+                    "mode" | "result_mode" => {
                         if !matches!(name, "sql.rows" | "sql.exec") {
                             return Err(ScenarioRefusal::new(
                                 "invalid-simulation-binding",
                                 section,
-                                format!("{name} does not accept \"mode=\" argument."),
+                                format!("{name} does not accept \"{k}=\" argument."),
+                                None,
+                                step,
+                            ));
+                        }
+                        if mode_arg.is_some() {
+                            return Err(ScenarioRefusal::new(
+                                "invalid-simulation-binding",
+                                section,
+                                format!("Duplicate \"{k}=\" argument in \"{trimmed}\"."),
                                 None,
                                 step,
                             ));
@@ -906,12 +923,12 @@ pub(crate) fn expand_simulation_shorthand_exact(
     }
 
     match name {
-        "kv.get" => {
+        "kv.get" | "key-value.get" => {
             let key = key_ptr.ok_or_else(|| {
                 ScenarioRefusal::new(
                     "invalid-simulation-binding",
                     section,
-                    "kv.get shorthand requires key=/pointer (e.g. \"kv.get(key=/key)\" or \"kv.get(/path, key=/key)\").",
+                    format!("{name} shorthand requires key=/pointer (e.g. \"{name}(key=/key)\" or \"{name}(/path, key=/key)\")."),
                     None,
                     step,
                 )
@@ -928,12 +945,12 @@ pub(crate) fn expand_simulation_shorthand_exact(
                 rptr,
             ))
         }
-        "kv.put" => {
+        "kv.put" | "key-value.put" => {
             let key = key_ptr.ok_or_else(|| {
                 ScenarioRefusal::new(
                     "invalid-simulation-binding",
                     section,
-                    "kv.put shorthand requires key=/pointer and value=/pointer (e.g. \"kv.put(key=/key, value=/value)\").",
+                    format!("{name} shorthand requires key=/pointer and value=/pointer (e.g. \"{name}(key=/key, value=/value)\")."),
                     None,
                     step,
                 )
@@ -942,7 +959,7 @@ pub(crate) fn expand_simulation_shorthand_exact(
                 ScenarioRefusal::new(
                     "invalid-simulation-binding",
                     section,
-                    "kv.put shorthand requires value=/pointer (e.g. \"kv.put(key=/key, value=/value)\").",
+                    format!("{name} shorthand requires value=/pointer (e.g. \"{name}(key=/key, value=/value)\")."),
                     None,
                     step,
                 )

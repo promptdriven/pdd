@@ -1,20 +1,21 @@
 use super::kind::{
-    canonical_dir, classify_install_kind_with_owner_uid, detect_native_pdd_binary,
-    format_npm_install_command, format_npm_uninstall_command, has_legacy_unscoped_pdd,
-    is_native_binary, is_native_binary_magic, npm_command_for_install, quote_shell_arg,
-    resolve_installed_bin_entry, resolve_installed_root, scrub_volta_env, InstallClassification,
-    PathOwnerUidFn, PythonUpgrade,
+    canonical_dir, classify_install_kind_with_owner_uid, classify_non_self_updatable_native_bin,
+    detect_native_pdd_binary, format_npm_install_command, format_npm_uninstall_command,
+    has_legacy_unscoped_pdd, is_native_binary, is_native_binary_magic, npm_command_for_install,
+    quote_shell_arg, resolve_installed_bin_entry, resolve_installed_root, scrub_volta_env,
+    InstallClassification, PathOwnerUidFn, PythonUpgrade,
 };
+use super::native_release::download_and_replace_native_binary;
+pub use super::native_release::{find_native_release_asset, NativeReleaseAsset};
 use super::path_diag::{format_host_install_warnings, DiagnoseHostOptions, ProbeSpawnFn};
 use crate::release::{is_newer_release, parse_release_version, pick_latest_release};
 use crate::skills::{
     find_skills, parse_abs_env_path, sync_owned_user_skills, SyncSkillsOptions, BUNDLED_VERSION,
 };
-use pdd_infra::fs_safe::{read_json_object_quiet, resolve_pdd_state_base, write_atomic_private};
-use pdd_infra::subprocess::{run_direct_command, ExecResult};
+use pdd_infra::fs_safe::{read_json_object_quiet, resolve_pdd_state_base};
+use pdd_infra::subprocess::{lookup_env_ci, run_direct_command, ExecResult};
 use regex::Regex;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -25,6 +26,8 @@ use std::time::Duration;
 fn skip_label(kind: &str) -> &'static str {
     match kind {
         "git-checkout" => "a Git checkout",
+        "homebrew" => "a Homebrew installation",
+        "cargo" => "a Cargo installation",
         "pypi" => "a Python (PyPI) installation",
         "pnpm" => "a pnpm-managed installation",
         "npx" => "an ephemeral npx cache",
@@ -119,100 +122,6 @@ pub struct UpdateTarget {
     pub sha: Option<String>,
     pub npm_spec: Option<String>,
     pub spec: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeReleaseAsset {
-    pub name: String,
-    pub url: String,
-    pub sha256: Option<String>,
-    pub is_direct_binary: bool,
-}
-
-fn is_trusted_release_download_url(url: &str) -> bool {
-    url.starts_with("https://github.com/promptdriven/pdd/")
-        || url.starts_with("https://objects.githubusercontent.com/")
-        || url.starts_with("https://release-assets.githubusercontent.com/")
-}
-
-fn parse_sha256_digest(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let hex_part = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
-    if hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(hex_part.to_ascii_lowercase())
-    } else {
-        None
-    }
-}
-
-pub fn find_native_release_asset(
-    release: &Value,
-    os: &str,
-    arch: &str,
-) -> Option<NativeReleaseAsset> {
-    let assets = release.get("assets")?.as_array()?;
-    let os_tokens: &[&str] = match os {
-        "macos" | "darwin" => &["macos", "darwin", "apple"],
-        "linux" => &["linux"],
-        "windows" => &["windows", "win32", "win64"],
-        _ => return None,
-    };
-    let arch_tokens: &[&str] = match arch {
-        "aarch64" | "arm64" => &["aarch64", "arm64"],
-        "x86_64" | "amd64" => &["x86_64", "amd64", "x64"],
-        _ => return None,
-    };
-
-    let mut fallback_archive: Option<NativeReleaseAsset> = None;
-    for asset in assets {
-        let Some(name) = asset.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        if !lower.starts_with("pdd")
-            || lower.starts_with("pdd-codex")
-            || lower.starts_with("pdd-claude")
-            || lower.ends_with(".sha256")
-            || lower.ends_with(".sig")
-            || lower.ends_with(".asc")
-            || lower.ends_with(".txt")
-            || lower.ends_with(".json")
-        {
-            continue;
-        }
-        if !os_tokens.iter().any(|t| lower.contains(t))
-            || !arch_tokens.iter().any(|t| lower.contains(t))
-        {
-            continue;
-        }
-        let Some(url) = asset.get("browser_download_url").and_then(Value::as_str) else {
-            continue;
-        };
-        if !is_trusted_release_download_url(url) {
-            continue;
-        }
-        let sha256 = asset
-            .get("digest")
-            .and_then(Value::as_str)
-            .and_then(parse_sha256_digest);
-        let is_direct_binary = !(lower.ends_with(".tar.gz")
-            || lower.ends_with(".tgz")
-            || lower.ends_with(".zip")
-            || lower.ends_with(".tar.xz"));
-        let candidate = NativeReleaseAsset {
-            name: name.to_string(),
-            url: url.to_string(),
-            sha256,
-            is_direct_binary,
-        };
-        if candidate.is_direct_binary && candidate.sha256.is_some() {
-            return Some(candidate);
-        }
-        if fallback_archive.is_none() {
-            fallback_archive = Some(candidate);
-        }
-    }
-    fallback_archive
 }
 
 fn find_picked_release_object(payload: &Value, tag: &str) -> Value {
@@ -645,6 +554,9 @@ fn resolve_update_install(
                 return (install, None);
             }
         }
+        if let Some(refused) = classify_non_self_updatable_native_bin(&native_bin, &real_bin) {
+            return (refused, None);
+        }
         let real_root =
             fs::canonicalize(opts.package_root).unwrap_or_else(|_| opts.package_root.to_path_buf());
         let prefix = native_bin
@@ -680,6 +592,12 @@ fn resolve_update_install(
     } else {
         None
     };
+    if let Some(ref bin) = detected_bin {
+        let real_bin = fs::canonicalize(bin).unwrap_or_else(|_| bin.clone());
+        if let Some(refused) = classify_non_self_updatable_native_bin(bin, &real_bin) {
+            return (refused, None);
+        }
+    }
     (install, detected_bin)
 }
 
@@ -803,49 +721,137 @@ fn sync_user_skills_in_process(
     }
 }
 
-fn download_and_replace_native_binary(
-    asset: &NativeReleaseAsset,
-    target_bin: &Path,
-) -> Result<(), String> {
-    const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
-    let Some(expected_sha256) = asset.sha256.as_deref() else {
-        return Err("release asset has no SHA-256 digest".to_string());
-    };
-    if !is_trusted_release_download_url(&asset.url) {
-        return Err("refusing untrusted release asset URL".to_string());
-    }
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client
-        .get(&asset.url)
-        .header("Accept", "application/octet-stream")
-        .header("User-Agent", "pdd-cli")
-        .send()
-        .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    let mut bytes = Vec::new();
-    resp.take(MAX_BINARY_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BINARY_BYTES {
-        return Err("release asset exceeded size limit".to_string());
-    }
-    if bytes.len() < 4 || !is_native_binary_magic(&[bytes[0], bytes[1], bytes[2], bytes[3]]) {
-        return Err("downloaded release asset is not a valid native executable".to_string());
-    }
-    let actual_sha256 = hex::encode(Sha256::digest(&bytes));
-    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
-        return Err(format!(
-            "SHA-256 mismatch (expected {expected_sha256}, got {actual_sha256})"
-        ));
-    }
+struct DelegatedSetupOutcome {
+    used: bool,
+    lines: Vec<String>,
+    updated_skills: Vec<String>,
+    skipped_skills: Vec<SkippedSkillItem>,
+    failed_skills: Vec<FailedSkillItem>,
+    updated_mcp: Vec<String>,
+    stderr: String,
+}
 
-    let real_bin = fs::canonicalize(target_bin).unwrap_or_else(|_| target_bin.to_path_buf());
-    write_atomic_private(&real_bin, &bytes, 0o755, 0o755)
+fn run_delegated_setup_update(
+    spawn_fn: ProbeSpawnFn<'_>,
+    delegate_bin: &Path,
+    child_env: &BTreeMap<String, String>,
+    cwd: &Path,
+    fallback_folder: &Path,
+    recovery: &str,
+) -> DelegatedSetupOutcome {
+    let cmd = delegate_bin.to_string_lossy().into_owned();
+    let run_setup = |flag: &str| {
+        let args = ["setup".to_string(), flag.to_string()];
+        spawn_fn(&cmd, &args, cwd, child_env, 60000)
+    };
+    let mut flag = "--update";
+    let mut setup_res = run_setup(flag);
+    if setup_res.exit_code() == Some(2) && setup_res.stderr().contains(flag) {
+        // PDD 0.1.60 and earlier used this flag for the same setup operation.
+        flag = "--upgrade";
+        setup_res = run_setup(flag);
+    }
+    let setup_code = setup_res.exit_code().unwrap_or(1);
+    if setup_code == 2 && setup_res.stderr().contains(flag) {
+        return DelegatedSetupOutcome {
+            used: false,
+            lines: Vec::new(),
+            updated_skills: Vec::new(),
+            skipped_skills: Vec::new(),
+            failed_skills: Vec::new(),
+            updated_mcp: Vec::new(),
+            stderr: String::new(),
+        };
+    }
+    let parsed = parse_setup_update_output(setup_res.stdout());
+    let delegated_err = setup_res.stderr().trim().to_string();
+    let mut failed_skills = Vec::new();
+    if setup_code != 0 || setup_res.spawn_error().is_some() || setup_res.signal().is_some() {
+        let sig_note = setup_res
+            .signal()
+            .map(|s| format!("killed by {s}"))
+            .unwrap_or_default();
+        let detail = [
+            delegated_err.as_str(),
+            setup_res.spawn_error().unwrap_or(""),
+            sig_note.as_str(),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .map(|s| s.lines().next().unwrap_or(s).to_string())
+        .unwrap_or_else(|| format!("pdd setup --update exited {setup_code}"));
+        failed_skills.push(FailedSkillItem {
+            folder: fallback_folder.to_string_lossy().into_owned(),
+            reason: detail,
+            recovery: recovery.to_string(),
+        });
+    }
+    DelegatedSetupOutcome {
+        used: true,
+        lines: parsed.lines,
+        updated_skills: parsed.updated_skills,
+        skipped_skills: parsed.skipped_skills,
+        failed_skills,
+        updated_mcp: parsed.updated_mcp,
+        stderr: delegated_err,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_skill_sync_report(
+    used_delegated_setup: bool,
+    delegated_lines: &[String],
+    delegated_err: &str,
+    to_version: &str,
+    updated_skills: &[String],
+    skipped_skills: &[SkippedSkillItem],
+    failed_skills: &[FailedSkillItem],
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) {
+    if used_delegated_setup {
+        for out_line in delegated_lines {
+            let _ = writeln!(stdout, "{out_line}");
+        }
+        if !delegated_err.is_empty() {
+            for err_line in delegated_err.lines().filter(|l| !l.is_empty()) {
+                let _ = writeln!(stderr, "{err_line}");
+            }
+            return;
+        }
+    } else {
+        if !updated_skills.is_empty() {
+            let _ = writeln!(
+                stdout,
+                "Updated PDD skills to {to_version} in: {}.",
+                updated_skills.join(", ")
+            );
+        }
+        for item in skipped_skills {
+            let label = if item.stale == "differs" {
+                "customized"
+            } else {
+                "unmarked"
+            };
+            let detail = if item.details.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", item.details)
+            };
+            let _ = writeln!(
+                stdout,
+                "Skipped {label} PDD skills in {}{detail} (preserved without overwriting). To update unmarked skills, run: {}",
+                item.folder, item.recovery
+            );
+        }
+    }
+    for item in failed_skills {
+        let _ = writeln!(
+            stderr,
+            "Failed to update PDD skills in {} ({}). To recover, run: {}",
+            item.folder, item.reason, item.recovery
+        );
+    }
 }
 
 /// Read-only release check (`pdd update --check`) that works cleanly for both native Rust
@@ -1082,22 +1088,72 @@ fn run_native_binary_update<WOut: Write, WErr: Write>(
         .unwrap_or_else(|| resolve_pdd_state_base(opts.env));
     clear_release_check_cache(opts, &state_root);
 
-    let skill_pkg_root = real_pkg_root
-        .join("skills/pdd/SKILL.md")
-        .is_file()
-        .then_some(real_pkg_root);
+    let mut used_delegated_setup = false;
     let mut updated_skills = Vec::new();
     let mut skipped_skills = Vec::new();
     let mut failed_skills = Vec::new();
-    sync_user_skills_in_process(
-        skill_pkg_root,
-        opts,
-        resolved_home,
-        &state_root,
-        &mut updated_skills,
-        &mut skipped_skills,
-        &mut failed_skills,
-    );
+    let mut delegated_lines = Vec::new();
+    let mut delegated_err = String::new();
+
+    if cli_updated {
+        if !opts.skip_delegated_setup {
+            if let Some(ref bin_path) = native_bin {
+                let spawn_fn: ProbeSpawnFn<'_> = opts.spawn_override.unwrap_or(&default_spawn);
+                let mut child_env = opts.env.clone();
+                if !resolved_home.as_os_str().is_empty() {
+                    child_env.insert(
+                        "HOME".to_string(),
+                        resolved_home.to_string_lossy().into_owned(),
+                    );
+                }
+                if opts.state_home.is_some()
+                    && !child_env.contains_key("PDD_STATE_DIR")
+                    && !state_root.as_os_str().is_empty()
+                {
+                    child_env.insert(
+                        "PDD_STATE_DIR".to_string(),
+                        state_root.to_string_lossy().into_owned(),
+                    );
+                }
+                child_env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+                let fallback_folder = if !resolved_home.as_os_str().is_empty() {
+                    resolved_home
+                } else {
+                    real_pkg_root
+                };
+                let delegated = run_delegated_setup_update(
+                    spawn_fn,
+                    bin_path,
+                    &child_env,
+                    opts.cwd,
+                    fallback_folder,
+                    "pdd setup --update",
+                );
+                if delegated.used {
+                    used_delegated_setup = true;
+                    delegated_lines = delegated.lines;
+                    updated_skills = delegated.updated_skills;
+                    skipped_skills = delegated.skipped_skills;
+                    failed_skills = delegated.failed_skills;
+                    delegated_err = delegated.stderr;
+                }
+            }
+        }
+    } else {
+        let skill_pkg_root = real_pkg_root
+            .join("skills/pdd/SKILL.md")
+            .is_file()
+            .then_some(real_pkg_root);
+        sync_user_skills_in_process(
+            skill_pkg_root,
+            opts,
+            resolved_home,
+            &state_root,
+            &mut updated_skills,
+            &mut skipped_skills,
+            &mut failed_skills,
+        );
+    }
 
     if cli_updated {
         let _ = writeln!(
@@ -1114,37 +1170,17 @@ fn run_native_binary_update<WOut: Write, WErr: Write>(
         let _ = writeln!(stdout, "pdd {to_version} is already up to date.");
     }
 
-    if !updated_skills.is_empty() {
-        let _ = writeln!(
-            stdout,
-            "Updated PDD skills to {to_version} in: {}.",
-            updated_skills.join(", ")
-        );
-    }
-    for item in &skipped_skills {
-        let label = if item.stale == "differs" {
-            "customized"
-        } else {
-            "unmarked"
-        };
-        let detail = if item.details.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", item.details)
-        };
-        let _ = writeln!(
-            stdout,
-            "Skipped {label} PDD skills in {}{detail} (preserved without overwriting). To update unmarked skills, run: {}",
-            item.folder, item.recovery
-        );
-    }
-    for item in &failed_skills {
-        let _ = writeln!(
-            stderr,
-            "Failed to update PDD skills in {} ({}). To recover, run: {}",
-            item.folder, item.reason, item.recovery
-        );
-    }
+    write_skill_sync_report(
+        used_delegated_setup,
+        &delegated_lines,
+        &delegated_err,
+        &to_version,
+        &updated_skills,
+        &skipped_skills,
+        &failed_skills,
+        stdout,
+        stderr,
+    );
 
     if !opts.skip_host_warnings {
         let has_pkg_json = real_pkg_root.join("package.json").is_file();
@@ -1215,8 +1251,8 @@ fn refuse_update(
         .home
         .map(Path::to_path_buf)
         .or_else(|| {
-            opts.env
-                .get("HOME")
+            lookup_env_ci(opts.env, "HOME")
+                .or_else(|| lookup_env_ci(opts.env, "USERPROFILE"))
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
         })
@@ -1409,8 +1445,8 @@ pub fn run_cli_update_with_owner_uid<WOut: Write, WErr: Write>(
         .home
         .map(Path::to_path_buf)
         .or_else(|| {
-            opts.env
-                .get("HOME")
+            lookup_env_ci(opts.env, "HOME")
+                .or_else(|| lookup_env_ci(opts.env, "USERPROFILE"))
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
         })
@@ -1722,56 +1758,27 @@ pub fn run_cli_update_with_owner_uid<WOut: Write, WErr: Write>(
             }
             child_env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
 
-            let cmd = delegate_bin.to_string_lossy().into_owned();
-            let run_setup = |flag: &str| {
-                let args = ["setup".to_string(), flag.to_string()];
-                spawn_fn(&cmd, &args, opts.cwd, &child_env, 60000)
+            let fallback_folder = if !resolved_home.as_os_str().is_empty() {
+                resolved_home.as_path()
+            } else {
+                target_pkg_root.as_path()
             };
-            let mut flag = "--update";
-            let mut setup_res = run_setup(flag);
-            if setup_res.exit_code() == Some(2) && setup_res.stderr().contains(flag) {
-                // PDD 0.1.60 and earlier used this flag for the same setup operation.
-                flag = "--upgrade";
-                setup_res = run_setup(flag);
-            }
-            let setup_code = setup_res.exit_code().unwrap_or(1);
-            let unknown_flag = setup_code == 2 && setup_res.stderr().contains(flag);
-            if !unknown_flag {
+            let delegated = run_delegated_setup_update(
+                spawn_fn,
+                &delegate_bin,
+                &child_env,
+                opts.cwd,
+                fallback_folder,
+                "pdd setup",
+            );
+            if delegated.used {
                 used_delegated_setup = true;
-                let parsed = parse_setup_update_output(setup_res.stdout());
-                delegated_lines = parsed.lines;
-                updated_skills = parsed.updated_skills;
-                skipped_skills = parsed.skipped_skills;
-                updated_mcp = parsed.updated_mcp;
-                delegated_err = setup_res.stderr().trim().to_string();
-                if setup_code != 0
-                    || setup_res.spawn_error().is_some()
-                    || setup_res.signal().is_some()
-                {
-                    let sig_note = setup_res
-                        .signal()
-                        .map(|s| format!("killed by {s}"))
-                        .unwrap_or_default();
-                    let detail = [
-                        delegated_err.as_str(),
-                        setup_res.spawn_error().unwrap_or(""),
-                        sig_note.as_str(),
-                    ]
-                    .into_iter()
-                    .find(|s| !s.is_empty())
-                    .map(|s| s.lines().next().unwrap_or(s).to_string())
-                    .unwrap_or_else(|| format!("pdd setup --update exited {setup_code}"));
-                    let folder = if !resolved_home.as_os_str().is_empty() {
-                        resolved_home.to_string_lossy().into_owned()
-                    } else {
-                        target_pkg_root.to_string_lossy().into_owned()
-                    };
-                    failed_skills.push(FailedSkillItem {
-                        folder,
-                        reason: detail,
-                        recovery: "pdd setup".to_string(),
-                    });
-                }
+                delegated_lines = delegated.lines;
+                updated_skills = delegated.updated_skills;
+                skipped_skills = delegated.skipped_skills;
+                failed_skills = delegated.failed_skills;
+                updated_mcp = delegated.updated_mcp;
+                delegated_err = delegated.stderr;
             }
         }
     }
@@ -1819,56 +1826,17 @@ pub fn run_cli_update_with_owner_uid<WOut: Write, WErr: Write>(
         let _ = writeln!(stdout, "pdd {to_version} is already up to date.");
     }
 
-    if used_delegated_setup {
-        for out_line in &delegated_lines {
-            let _ = writeln!(stdout, "{out_line}");
-        }
-        if !delegated_err.is_empty() {
-            for err_line in delegated_err.lines().filter(|l| !l.is_empty()) {
-                let _ = writeln!(stderr, "{err_line}");
-            }
-        } else {
-            for item in &failed_skills {
-                let _ = writeln!(
-                    stderr,
-                    "Failed to update PDD skills in {} ({}). To recover, run: {}",
-                    item.folder, item.reason, item.recovery
-                );
-            }
-        }
-    } else {
-        if !updated_skills.is_empty() {
-            let _ = writeln!(
-                stdout,
-                "Updated PDD skills to {to_version} in: {}.",
-                updated_skills.join(", ")
-            );
-        }
-        for item in &skipped_skills {
-            let label = if item.stale == "differs" {
-                "customized"
-            } else {
-                "unmarked"
-            };
-            let detail = if item.details.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", item.details)
-            };
-            let _ = writeln!(
-                stdout,
-                "Skipped {label} PDD skills in {}{detail} (preserved without overwriting). To update unmarked skills, run: {}",
-                item.folder, item.recovery
-            );
-        }
-        for item in &failed_skills {
-            let _ = writeln!(
-                stderr,
-                "Failed to update PDD skills in {} ({}). To recover, run: {}",
-                item.folder, item.reason, item.recovery
-            );
-        }
-    }
+    write_skill_sync_report(
+        used_delegated_setup,
+        &delegated_lines,
+        &delegated_err,
+        &to_version,
+        &updated_skills,
+        &skipped_skills,
+        &failed_skills,
+        stdout,
+        stderr,
+    );
 
     if !opts.skip_host_warnings {
         let diag_opts = DiagnoseHostOptions {
@@ -1942,5 +1910,33 @@ mod tests {
             assert_eq!(npm_native_installed(&package), Some(true));
             fs::remove_dir_all(native).unwrap();
         }
+    }
+
+    #[test]
+    fn delegated_setup_update_spawns_new_native_binary_and_parses_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake_new_bin = temp.path().join("bin/pdd");
+        fs::create_dir_all(fake_new_bin.parent().unwrap()).unwrap();
+        fs::write(
+            &fake_new_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"setup\" ] && [ \"$2\" = \"--update\" ]; then\n  echo \"Updated 2 PDD skills in ~/.agents/skills: pdd, autopilot\"\n  echo \"Updated PDD MCP tools for Codex in ~/.codex/config.toml.\"\n  exit 0\nfi\nexit 9\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_new_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut child_env = BTreeMap::new();
+        child_env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+        let outcome = run_delegated_setup_update(
+            &default_spawn,
+            &fake_new_bin,
+            &child_env,
+            temp.path(),
+            temp.path(),
+            "pdd setup --update",
+        );
+        assert!(outcome.used);
+        assert!(outcome.failed_skills.is_empty());
+        assert_eq!(outcome.updated_skills, vec!["~/.agents/skills"]);
+        assert_eq!(outcome.updated_mcp.len(), 1);
     }
 }
