@@ -5,3 +5,5 @@ pub mod classify;
 pub mod client;
 pub mod codex_limits;
 pub mod state;
+
+pub mod upload_crypto;
