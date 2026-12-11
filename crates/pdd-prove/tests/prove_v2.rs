@@ -263,7 +263,7 @@ fn verify_test_paths_skips_repo_test_when_no_touched_files_match() {
 }
 
 #[test]
-fn focused_bare_skips_repo_test_and_focused_cmd_runs_cleanly_without_shell_guards() {
+fn focused_requires_evidence_for_changed_tests_and_allows_explicit_focused_cmd() {
     let repo = make_repo(&[
         (
             "pdd.json",
@@ -282,7 +282,8 @@ fn focused_bare_skips_repo_test_and_focused_cmd_runs_cleanly_without_shell_guard
     git(repo.path(), &["add", "-A"]);
     git(repo.path(), &["commit", "-q", "-m", "update app and test"]);
 
-    // Bare `--focused` skips repo-wide `verify.test` and runs matched checks cleanly.
+    // 1. Bare `--focused` MUST fail closed (exit 3) when a changed test file is skipped
+    //    and no executed check covers it (even if `src-check` passed).
     let out_bare = prove(
         repo.path(),
         ProveOptions {
@@ -290,15 +291,23 @@ fn focused_bare_skips_repo_test_and_focused_cmd_runs_cleanly_without_shell_guard
             ..Default::default()
         },
     );
-    assert_eq!(out_bare.exit_code, EXIT_PROVED);
+    assert_eq!(out_bare.exit_code, EXIT_NOT_PROVED);
     let rec_bare = out_bare.receipt.unwrap();
     assert!(rec_bare["test"].is_null());
     assert_eq!(
-        rec_bare["testSkippedReason"],
-        json!("--focused skipped repo-wide verify.test")
+        rec_bare["unverifiedChangedTests"],
+        json!(["tests/test_app.py"])
     );
+    assert!(rec_bare["notProvedReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("[unverified-changed-tests]")));
 
-    // `--focused <cmd>` runs arbitrary shell command cleanly without lexing/tokenizer guards.
+    // 2. Explicit `--focused <cmd>` runs the developer's command cleanly without shell lexing.
     let out_cmd = prove(
         repo.path(),
         ProveOptions {
@@ -311,6 +320,119 @@ fn focused_bare_skips_repo_test_and_focused_cmd_runs_cleanly_without_shell_guard
     let rec_cmd = out_cmd.receipt.unwrap();
     assert_eq!(rec_cmd["test"]["focused"], json!(true));
     assert_eq!(rec_cmd["test"]["ok"], json!(true));
+
+    // 3. Under `--trust-base`, custom `--focused <cmd>` overrides are rejected fail-closed.
+    let out_tb_cmd = prove(
+        repo.path(),
+        ProveOptions {
+            focused: true,
+            focused_command: Some("true".to_string()),
+            trust_base: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(out_tb_cmd.exit_code, EXIT_NOT_PROVED);
+    assert!(out_tb_cmd.receipt.unwrap()["notProvedReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("[trust-base-focused-command]")));
+
+    // 4. When a passing check explicitly covers `tests/test_app.py`, bare `--focused` proves.
+    write_file(
+        repo.path(),
+        "pdd.json",
+        r#"{"verify":{"test":"exit 99","checks":[{"id":"src-and-tests","when":["src/**","tests/**"],"run":"true"}]}}"#,
+    );
+    let out_covered = prove(
+        repo.path(),
+        ProveOptions {
+            focused: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(out_covered.exit_code, EXIT_PROVED);
+
+    // 5. Bare `--focused` with zero matched checks on changed code fails closed.
+    write_file(
+        repo.path(),
+        "pdd.json",
+        r#"{"verify":{"test":"true","checks":[{"id":"ui-only","when":["ui/**"],"run":"true"}]}}"#,
+    );
+    let out_none = prove(
+        repo.path(),
+        ProveOptions {
+            focused: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(out_none.exit_code, EXIT_NOT_PROVED);
+}
+
+#[test]
+fn prove_runs_same_offline_lint_gate_including_story_coverage_unchecked_criteria() {
+    let repo = make_repo(&[
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ("prompts/calc.prompt.md", "# Calc\n\nAdds two numbers.\n"),
+    ]);
+    git(repo.path(), &["checkout", "-q", "-b", "feat"]);
+    write_file(
+        repo.path(),
+        "user_stories/calc.md",
+        "# Calc\n\nAs a user, I want to add numbers.\n\n## Acceptance criteria\n\n1. Adding 2 and 3 returns 5.\n2. Adding negative numbers returns their sum.\n",
+    );
+    write_file(
+        repo.path(),
+        "tests/calc.json",
+        r#"{
+  "story_path": "user_stories/calc.md",
+  "entry_path": "prompts/calc.prompt.md",
+  "steps": [
+    {
+      "id": "s1",
+      "op": "add",
+      "input": { "a": 2, "b": 3 },
+      "checks": {
+        "1": [["result", "/sum", "=", 5]]
+      }
+    }
+  ]
+}
+"#,
+    );
+    git(repo.path(), &["add", "-A"]);
+    git(
+        repo.path(),
+        &["commit", "-q", "-m", "add story with uncovered criterion"],
+    );
+
+    // Run `pdd lint --diff main --json` directly and verify `pdd prove` reports identical errors.
+    let mut lint_out = String::new();
+    let mut lint_err = String::new();
+    let mut lint_req = pdd_lint::runner::LocalLintRequest::new(repo.path(), &[]);
+    lint_req.diff = Some(Some("main"));
+    lint_req.json = true;
+    let lint_rc =
+        pdd_lint::runner::run_local_lint_full_buffered(&lint_req, &mut lint_out, &mut lint_err);
+    assert_eq!(lint_rc, 1, "out={lint_out}\nerr={lint_err}");
+    let lint_doc: serde_json::Value = serde_json::from_str(&lint_out).unwrap();
+    let plain_lint_errors = lint_doc["problems"].as_array().unwrap();
+    assert!(plain_lint_errors
+        .iter()
+        .any(|e| e.as_str().unwrap_or("").contains("[unchecked-criteria]")));
+
+    let out = prove(repo.path(), ProveOptions::default());
+    assert_eq!(out.exit_code, EXIT_FAILED, "receipt={:?}", out.receipt);
+    let rec = out.receipt.unwrap();
+    assert_eq!(rec["lint"]["ok"], json!(false));
+    assert_eq!(
+        rec["lint"]["errors"].as_array().unwrap(),
+        plain_lint_errors,
+        "pdd prove must emit the exact same offline lint errors as pdd lint --diff"
+    );
 }
 
 #[test]
@@ -398,16 +520,19 @@ fn trust_base_mode_checks_verify_config_and_trust_files_while_default_runs_local
 }
 
 #[test]
-fn require_clean_fails_closed_on_dirty_tree_and_passes_on_clean_commit() {
-    let repo = make_repo(&[
-        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+fn require_clean_aborts_before_running_recipes_and_passes_on_clean_commit() {
+    let marker_repo = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"verify":{"test":"touch ran_test.txt","checks":[{"id":"src","when":["src/**"],"run":"touch ran_check.txt"}]}}"#,
+        ),
         ("src/app.txt", "v1\n"),
     ]);
-    git(repo.path(), &["checkout", "-q", "-b", "feat"]);
-    write_file(repo.path(), "src/app.txt", "v2\n");
+    git(marker_repo.path(), &["checkout", "-q", "-b", "feat"]);
+    write_file(marker_repo.path(), "src/app.txt", "v2\n");
 
     let out_dirty = prove(
-        repo.path(),
+        marker_repo.path(),
         ProveOptions {
             require_clean: true,
             ..Default::default()
@@ -417,11 +542,21 @@ fn require_clean_fails_closed_on_dirty_tree_and_passes_on_clean_commit() {
     let rec = out_dirty.receipt.unwrap();
     assert_eq!(rec["dirty"], json!(true));
     assert_eq!(rec["proofScope"], json!("working-tree"));
+    assert!(rec["test"].is_null());
+    assert_eq!(rec["checks"], json!([]));
+    assert!(
+        !marker_repo.path().join("ran_test.txt").exists(),
+        "--require-clean must abort before running verify.test"
+    );
+    assert!(
+        !marker_repo.path().join("ran_check.txt").exists(),
+        "--require-clean must abort before running verify.checks"
+    );
 
-    git(repo.path(), &["add", "-A"]);
-    git(repo.path(), &["commit", "-q", "-m", "commit"]);
+    git(marker_repo.path(), &["add", "-A"]);
+    git(marker_repo.path(), &["commit", "-q", "-m", "commit"]);
     let out_clean = prove(
-        repo.path(),
+        marker_repo.path(),
         ProveOptions {
             require_clean: true,
             ..Default::default()
@@ -431,6 +566,8 @@ fn require_clean_fails_closed_on_dirty_tree_and_passes_on_clean_commit() {
     let rec_c = out_clean.receipt.unwrap();
     assert_eq!(rec_c["dirty"], json!(false));
     assert_eq!(rec_c["proofScope"], json!("commit"));
+    assert!(marker_repo.path().join("ran_test.txt").exists());
+    assert!(marker_repo.path().join("ran_check.txt").exists());
 }
 
 #[test]
@@ -518,8 +655,88 @@ fn bug_contrast_exact_base_fixes_3941_false_base_passes() {
     let rec = out_exact.receipt.unwrap();
     assert_eq!(rec["schema_version"], json!("pdd.prove.v2"));
     assert_eq!(rec["exactBase"], json!(true));
+    assert_eq!(rec["noOverlay"], json!(true));
     assert_eq!(rec["overlayPaths"], json!([]));
     assert_eq!(rec["reason"], json!("proved"));
+
+    // `--no-overlay` also skips test overlays against merge-base.
+    let out_no_ov = run_prove_with_options(
+        &req,
+        &ProveOptions {
+            no_overlay: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(out_no_ov.exit_code, EXIT_PROVED);
+    let rec_no_ov = out_no_ov.receipt.unwrap();
+    assert_eq!(rec_no_ov["exactBase"], json!(false));
+    assert_eq!(rec_no_ov["noOverlay"], json!(true));
+    assert_eq!(rec_no_ov["overlayPaths"], json!([]));
+}
+
+#[test]
+fn bug_contrast_exact_base_uses_exact_commit_and_isolates_caller_node_modules() {
+    let repo = make_repo(&[
+        ("src/app.sh", "echo old\n"),
+        (
+            "tests/check.sh",
+            "#!/bin/sh\nif [ -d node_modules ]; then echo LINKED_CALLER_DEPS; exit 0; fi\necho MISSING_DEPS_OR_BUG >&2\nexit 1\n",
+        ),
+    ]);
+    git(repo.path(), &["checkout", "-q", "-b", "fix"]);
+    write_file(repo.path(), "src/app.sh", "echo fixed\n");
+    write_file(repo.path(), "tests/check.sh", "#!/bin/sh\nexit 0\n");
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "fix"]);
+
+    // Advance `main` with a commit AFTER the branch point so exact `main` != merge-base!
+    git(repo.path(), &["checkout", "-q", "main"]);
+    write_file(repo.path(), "src/main_extra.txt", "advanced\n");
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "advance main"]);
+    let exact_main_sha = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "main"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    git(repo.path(), &["checkout", "-q", "fix"]);
+
+    // Create an untracked caller `node_modules` dir: `--exact-base` must NOT symlink it into base.
+    write_file(
+        repo.path(),
+        "node_modules/pkg/index.js",
+        "module.exports = 1;\n",
+    );
+
+    let env = host_env();
+    let req = ProveRequest {
+        cwd: repo.path(),
+        base: Some("main"),
+        test: Some("sh tests/check.sh"),
+        expect: Some("MISSING_DEPS_OR_BUG"),
+        overlay: None,
+        setup: None,
+        timeout_minutes: 2,
+        json: true,
+        env: &env,
+    };
+    let out = run_prove_with_options(
+        &req,
+        &ProveOptions {
+            exact_base: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(out.exit_code, EXIT_PROVED, "receipt={:?}", out.receipt);
+    let rec = out.receipt.unwrap();
+    assert_eq!(rec["baseSha"], json!(exact_main_sha));
+    assert_eq!(rec["exactBase"], json!(true));
 }
 
 #[test]

@@ -21,7 +21,7 @@ use pdd_lint::ai_lint::{
     MAX_AI_LINT_FINDINGS,
 };
 use pdd_lint::rules::diff_spotlight::run_diff_spotlight_with_options;
-use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
+use pdd_lint::runner::{run_local_lint_full_buffered, LocalLintRequest};
 use pdd_setup::mcp::{load_agent_definitions, AgentDefinition};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -625,7 +625,7 @@ pub(super) fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<
         raw_diff_opt.or_else(|| plan.options.contains_key("--base").then_some(None));
     let mut off_out = String::new();
     let mut off_err = String::new();
-    let offline_rc = run_local_lint_buffered(
+    let offline_rc = run_local_lint_full_buffered(
         &LocalLintRequest {
             cwd: opts.cwd,
             words: &plan.operands,

@@ -11,7 +11,8 @@ use std::io::Read;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Child;
-use std::sync::{mpsc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -127,7 +128,10 @@ fn spawn_shell(
     }
 }
 
-fn read_bounded_stream<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<String> {
+fn read_bounded_stream<R: Read + Send + 'static>(
+    mut reader: R,
+    eof_flag: Arc<AtomicBool>,
+) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = Vec::new();
@@ -144,24 +148,59 @@ fn read_bounded_stream<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receive
                 }
             }
         }
+        eof_flag.store(true, Ordering::Release);
         let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
     });
     rx
 }
 
-fn terminate_process_group(child: &mut Child) -> Option<std::process::ExitStatus> {
-    let pid = child.id();
-    signal_process_group(pid, false);
-    let grace = Instant::now() + Duration::from_millis(KILL_GRACE_MS);
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => return Some(st),
-            Ok(None) if Instant::now() < grace => thread::sleep(Duration::from_millis(15)),
-            _ => break,
+fn pipes_closed(out_eof: &AtomicBool, err_eof: &AtomicBool) -> bool {
+    out_eof.load(Ordering::Acquire) && err_eof.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn kill_windows_process_tree(pid: u32) {
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Tear down the entire process group / tree on timeout.
+///
+/// On Unix, sends `SIGTERM` to `-pgid`, waits up to `KILL_GRACE_MS` for all pipes to close
+/// WITHOUT reaping the leader first (pinning `pgid` against PID reuse), then sends `SIGKILL`
+/// to `-pgid` to guarantee even silent `SIGTERM`-ignoring grandchildren are terminated before
+/// reaping the leader. On Windows, invokes `taskkill /F /T /PID <pid>` before `child.kill()`.
+fn terminate_process_group(
+    child: &mut Child,
+    pgid: u32,
+    out_eof: &AtomicBool,
+    err_eof: &AtomicBool,
+) -> Option<std::process::ExitStatus> {
+    #[cfg(unix)]
+    {
+        signal_process_group(pgid, false);
+        let grace = Instant::now() + Duration::from_millis(KILL_GRACE_MS);
+        while Instant::now() < grace {
+            if pipes_closed(out_eof, err_eof) {
+                // Brief pause so cleanly-exiting descendants finish teardown, then SIGKILL
+                // any silent surviving member while the unreaped leader still pins `pgid`.
+                thread::sleep(Duration::from_millis(25));
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
         }
+        signal_process_group(pgid, true);
+        let _ = child.kill();
     }
-    signal_process_group(pid, true);
-    let _ = child.kill();
+    #[cfg(windows)]
+    {
+        let _ = (out_eof, err_eof);
+        kill_windows_process_tree(pgid);
+        let _ = child.kill();
+    }
     let final_deadline = Instant::now() + Duration::from_millis(1_000);
     loop {
         match child.try_wait() {
@@ -169,6 +208,33 @@ fn terminate_process_group(child: &mut Child) -> Option<std::process::ExitStatus
             Ok(None) if Instant::now() < final_deadline => thread::sleep(Duration::from_millis(15)),
             _ => return None,
         }
+    }
+}
+
+/// If the leader shell exited normally while an orphaned grandchild still holds stdout/stderr
+/// open in the same process group, clean up the process group after a brief drain window.
+fn cleanup_lingering_group(pgid: u32, out_eof: &AtomicBool, err_eof: &AtomicBool) {
+    let drain_deadline = Instant::now() + Duration::from_millis(150);
+    while !pipes_closed(out_eof, err_eof) && Instant::now() < drain_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if pipes_closed(out_eof, err_eof) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        signal_process_group(pgid, false);
+        let grace = Instant::now() + Duration::from_millis(250);
+        while !pipes_closed(out_eof, err_eof) && Instant::now() < grace {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !pipes_closed(out_eof, err_eof) {
+            signal_process_group(pgid, true);
+        }
+    }
+    #[cfg(windows)]
+    {
+        kill_windows_process_tree(pgid);
     }
 }
 
@@ -317,8 +383,23 @@ pub fn exec_shell(
         }
     };
 
-    let out_rx = child.stdout.take().map(read_bounded_stream);
-    let err_rx = child.stderr.take().map(read_bounded_stream);
+    let pgid = child.id();
+    let out_eof = Arc::new(AtomicBool::new(false));
+    let err_eof = Arc::new(AtomicBool::new(false));
+    let out_rx = child
+        .stdout
+        .take()
+        .map(|r| read_bounded_stream(r, Arc::clone(&out_eof)));
+    if out_rx.is_none() {
+        out_eof.store(true, Ordering::Release);
+    }
+    let err_rx = child
+        .stderr
+        .take()
+        .map(|r| read_bounded_stream(r, Arc::clone(&err_eof)));
+    if err_rx.is_none() {
+        err_eof.store(true, Ordering::Release);
+    }
     let deadline = started + Duration::from_millis(cfg.timeout_ms);
 
     let mut timed_out = false;
@@ -328,7 +409,7 @@ pub fn exec_shell(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    break terminate_process_group(&mut child);
+                    break terminate_process_group(&mut child, pgid, &out_eof, &err_eof);
                 }
                 let rem = deadline.saturating_duration_since(Instant::now());
                 thread::sleep(rem.min(Duration::from_millis(15)));
@@ -336,6 +417,10 @@ pub fn exec_shell(
             Err(_) => break None,
         }
     };
+
+    if !timed_out {
+        cleanup_lingering_group(pgid, &out_eof, &err_eof);
+    }
 
     let recv_timeout = Duration::from_millis(if timed_out { 500 } else { 2_000 });
     let raw_stdout = out_rx
@@ -461,6 +546,29 @@ mod tests {
             res.duration_ms
         );
         assert!(!marker.exists(), "background descendant should be killed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_sigterm_ignoring_silent_grandchild_even_when_shell_exits_on_sigterm() {
+        let dir = TempDir::new().unwrap();
+        let env = base_env();
+        let cfg = ExecConfig::with_timeout_ms(200, false);
+        let marker = dir.path().join("silent_grandchild_survived.txt");
+
+        // Grandchild ignores SIGTERM AND closes stdout/stderr so pipes close when shell dies
+        // on SIGTERM. `terminate_process_group` must still SIGKILL `-pgid` before reaping.
+        let cmd = format!(
+            "(trap '' TERM; sleep 1; echo survived > '{}') >/dev/null 2>&1 & sleep 10",
+            marker.display()
+        );
+        let res = exec_shell(&cmd, dir.path(), &env, &cfg);
+        assert!(res.timed_out);
+        thread::sleep(Duration::from_millis(1_200));
+        assert!(
+            !marker.exists(),
+            "SIGTERM-ignoring silent grandchild must be killed by SIGKILL to -pgid"
+        );
     }
 
     #[test]

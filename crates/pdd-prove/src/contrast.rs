@@ -269,8 +269,9 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
         None
     };
 
+    let skip_overlay = opts.exact_base || opts.no_overlay;
     let overlay_opt = req.overlay.filter(|s| !s.trim().is_empty());
-    if opts.exact_base && overlay_opt.is_some() {
+    if skip_overlay && overlay_opt.is_some() {
         write_stderr_safe(
             "pdd prove --exact-base / --no-overlay cannot be combined with --overlay.\n",
         );
@@ -314,9 +315,13 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
         .or_else(|| resolve_default_base_ref(root))
         .unwrap_or_else(|| "HEAD~1".to_string());
     let resolved_base_commit = resolve_commit(root, &requested_base);
-    let base_sha = match (head_sha.as_deref(), resolved_base_commit.as_deref()) {
-        (Some(h), Some(b)) => merge_base(root, h, b),
-        _ => None,
+    let base_sha = if opts.exact_base {
+        resolved_base_commit
+    } else {
+        match (head_sha.as_deref(), resolved_base_commit.as_deref()) {
+            (Some(h), Some(b)) => merge_base(root, h, b),
+            _ => None,
+        }
     };
 
     let (Some(base_sha), Some(head_sha)) = (base_sha, head_sha) else {
@@ -330,6 +335,7 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
             "baseSha": Value::Null,
             "headSha": Value::Null,
             "exactBase": opts.exact_base,
+            "noOverlay": skip_overlay,
             "expectMatch": match_mode.as_str(),
             "overlayPaths": [],
             "test": test,
@@ -389,7 +395,7 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
                 || overlay_matcher.as_ref().is_some_and(|m| m.matches(f))
         };
 
-        let overlay_paths: Vec<String> = if opts.exact_base {
+        let overlay_paths: Vec<String> = if skip_overlay {
             Vec::new()
         } else {
             let mut set = BTreeSet::new();
@@ -471,11 +477,15 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
                 ));
             }
         } else {
-            let (links, dirs) = symlink_local_dependency_dirs(
-                root,
-                &[base_worktree.as_path(), head_worktree.as_path()],
-                &tracked_from_base,
-            );
+            // Under `--exact-base`, never symlink caller's local dependency directories into
+            // the base worktree so base cannot inherit mutated caller dependencies.
+            let target_wts: Vec<&Path> = if opts.exact_base {
+                vec![head_worktree.as_path()]
+            } else {
+                vec![base_worktree.as_path(), head_worktree.as_path()]
+            };
+            let (links, dirs) =
+                symlink_local_dependency_dirs(root, &target_wts, &tracked_from_base);
             linked_dep_links = links;
             linked_dep_dirs = dirs;
         }
@@ -615,6 +625,7 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
     rec.insert("baseSha".into(), json!(base_sha));
     rec.insert("headSha".into(), json!(head_sha));
     rec.insert("exactBase".into(), json!(opts.exact_base));
+    rec.insert("noOverlay".into(), json!(skip_overlay));
     rec.insert("expectMatch".into(), json!(match_mode.as_str()));
     rec.insert("overlayPaths".into(), json!(copied_paths));
     if !linked_dep_dirs.is_empty() {

@@ -46,8 +46,10 @@ pub struct ProveOptions {
     pub require_clean: bool,
     /// Show proof-tier summary and dirty file preview in human output.
     pub verbose: bool,
-    /// Bug-contrast only: run base worktree verbatim without overlaying changed tests.
+    /// Bug-contrast only: run exact `--base` commit without overlays or caller dep symlinks.
     pub exact_base: bool,
+    /// Bug-contrast only: skip test overlays while still comparing against merge-base.
+    pub no_overlay: bool,
     /// Bug-contrast only: `substring` (default), `regex`, or `exit-nonzero`.
     pub expect_match: Option<String>,
     /// Hard wall-clock per-step limit in whole minutes (`1..=120`).

@@ -404,8 +404,8 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         trust_base: has_flag(&plan.options, "--trust-base"),
         require_clean: has_flag(&plan.options, "--require-clean"),
         verbose: has_flag(&plan.options, "--verbose"),
-        exact_base: has_flag(&plan.options, "--exact-base")
-            || has_flag(&plan.options, "--no-overlay"),
+        exact_base: has_flag(&plan.options, "--exact-base"),
+        no_overlay: has_flag(&plan.options, "--no-overlay"),
         expect_match: opt_str(&plan.options, "--expect-match").map(String::from),
         explicit_timeout_minutes,
         timeout_ms_override: None,

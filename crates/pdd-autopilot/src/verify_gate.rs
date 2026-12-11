@@ -951,8 +951,16 @@ pub fn run_verify_gate(opts: &RunVerifyGateOptions<'_>) -> VerifyReceipt {
                 "prove".to_string(),
                 "--base".to_string(),
                 trusted_base_ref.clone(),
+                "--trust-base".to_string(),
             ];
-            if base_vc.as_ref().is_some_and(|vc| !vc.paths().is_empty()) {
+            let checks_match_diff = base_vc.as_ref().is_some_and(|vc| {
+                !vc.checks().is_empty()
+                    && !changed_files.is_empty()
+                    && changed_files
+                        .iter()
+                        .all(|f| vc.checks().iter().any(|c| c.matches_file(f)))
+            });
+            if checks_match_diff {
                 prove_args.push("--focused".to_string());
             }
             let (prove_chk, _) = run_step(
