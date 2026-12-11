@@ -387,7 +387,7 @@ fn uninstall_protects_foreign_overrides_preserves_adjacent_exports_restores_befo
 
 #[cfg(unix)]
 #[test]
-fn setup_does_not_report_ready_or_exit_0_when_prereqs_or_prestaging_fail() {
+fn setup_never_reports_ready_when_prereqs_or_prestaging_need_action() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
     let cwd = tmp.path().join("work");
@@ -396,7 +396,7 @@ fn setup_does_not_report_ready_or_exit_0_when_prereqs_or_prestaging_fail() {
     fs::create_dir_all(&cwd).unwrap();
     fs::create_dir_all(&bin).unwrap();
 
-    // Missing git & Node: setup must NOT say Ready! and must exit 1.
+    // Missing git & Node: skills still install cleanly (exit 0) but finish prints Needs action (never Ready!).
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
     env.insert("PATH".to_string(), bin.to_string_lossy().into_owned());
@@ -421,14 +421,14 @@ fn setup_does_not_report_ready_or_exit_0_when_prereqs_or_prestaging_fail() {
         &mut err,
     );
     let text = String::from_utf8_lossy(&out);
-    assert_eq!(code, 1, "missing prereqs must exit 1:\n{text}");
+    assert_eq!(code, 0, "skills installed cleanly:\n{text}");
     assert!(!text.contains("Step 6/6 — Ready!"), "{text}");
-    assert!(text.contains("Step 6/6 — Setup incomplete"), "{text}");
+    assert!(text.contains("Needs action"), "{text}");
     assert!(text.contains("pdd draw"), "{text}");
     assert!(text.contains("pdd run <PROMPT.md|STORY|.>"), "{text}");
     assert!(text.contains("pdd accounts add --provider"), "{text}");
 
-    // Prereqs present, but runtime-client pre-staging fails -> exit 1, not Ready!
+    // Prereqs present, but runtime-client pre-staging fails -> Needs action (never Ready!), exit 0.
     write_exec(&bin.join("git"), "#!/bin/sh\nexit 0\n");
     write_exec(&bin.join("node"), "#!/bin/sh\necho v22.16.0\n");
     let mut fail_stage = |_node_ok: bool, _out: &mut Vec<u8>| -> bool { false };
@@ -455,8 +455,9 @@ fn setup_does_not_report_ready_or_exit_0_when_prereqs_or_prestaging_fail() {
         &mut err2,
     );
     let text2 = String::from_utf8_lossy(&out2);
-    assert_eq!(code2, 1, "failed pre-staging must exit 1:\n{text2}");
+    assert_eq!(code2, 0, "skills+MCP installed cleanly:\n{text2}");
     assert!(!text2.contains("Step 6/6 — Ready!"), "{text2}");
+    assert!(text2.contains("Needs action"), "{text2}");
     assert!(
         text2.contains("@promptdriven/runtime-client pre-staging"),
         "{text2}"

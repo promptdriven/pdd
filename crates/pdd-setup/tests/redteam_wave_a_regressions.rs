@@ -357,19 +357,20 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         &mut setup_out,
         &mut setup_err,
     );
-    // Without git/Node on PATH, setup still installs skills cleanly but reports Setup incomplete (exit 1).
+    // Without git/Node on PATH, setup still installs skills cleanly (exit 0) and prints Needs action (never Ready!).
     assert_eq!(
         setup_rc,
-        1,
+        0,
         "setup stdout={} stderr={}",
         String::from_utf8_lossy(&setup_out),
         String::from_utf8_lossy(&setup_err)
     );
+    let setup_stdout = String::from_utf8_lossy(&setup_out);
     assert!(
-        String::from_utf8_lossy(&setup_out).contains("Step 6/6 — Setup incomplete"),
-        "{}",
-        String::from_utf8_lossy(&setup_out)
+        !setup_stdout.contains("Step 6/6 — Ready!"),
+        "{setup_stdout}"
     );
+    assert!(setup_stdout.contains("Needs action"), "{setup_stdout}");
     assert!(home.join(".agents/skills/pdd/SKILL.md").is_file());
 
     // 1. No `node` on PATH: node_version MUST be None (JSON null), never fabricated "22.16.0",

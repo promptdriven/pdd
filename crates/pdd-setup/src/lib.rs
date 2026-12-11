@@ -673,22 +673,25 @@ where
         }
     }
 
-    if !opts.update && (!missing_prereqs.is_empty() || prestage_failed) {
-        code = 1;
-    }
-
     if !opts.update {
-        if code == 0 {
+        let mut action_items = missing_prereqs.clone();
+        if prestage_failed {
+            action_items.push("@promptdriven/runtime-client pre-staging");
+        }
+        let needs_action = !action_items.is_empty();
+        if code == 0 && !needs_action {
             let _ = writeln!(stdout, "\nStep 6/6 — Ready! Two ways to work with PDD:\n");
+        } else if code == 0 {
+            let detail = action_items.join(", ");
+            let _ = writeln!(
+                stdout,
+                "\nStep 6/6 — Setup complete — Needs action ({detail}). Two ways to work with PDD once fixed:\n"
+            );
         } else {
-            let mut blockers = missing_prereqs.clone();
-            if prestage_failed {
-                blockers.push("@promptdriven/runtime-client pre-staging");
-            }
-            let detail = if blockers.is_empty() {
+            let detail = if action_items.is_empty() {
                 "see errors above".to_string()
             } else {
-                blockers.join(", ")
+                action_items.join(", ")
             };
             let _ = writeln!(
                 stdout,
@@ -729,7 +732,7 @@ where
             stdout,
             "       • /autopilot (or $autopilot in Codex) Autonomous GitHub issue-to-PR workflow\n"
         );
-        if code == 0 {
+        if code == 0 && !needs_action {
             let _ = writeln!(
                 stdout,
                 "Done! Run `pdd doctor` anytime to verify your setup."
