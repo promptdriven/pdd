@@ -1415,9 +1415,27 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
     fs::create_dir_all(&work_dir).unwrap();
     fs::create_dir_all(&home_dir).unwrap();
 
-    // Copy the compiled binary to an isolated directory without adjacent `skills/` or `package.json`.
+    // Stage the compiled binary in an isolated directory without adjacent `skills/` or `package.json`.
+    // Prefer a hard link (never opens the destination for writing) and retry on Linux ETXTBSY
+    // if a sibling test thread forks while a fallback copy fd is closing.
     let standalone_bin = bin_dir.join("pdd");
-    fs::copy(env!("CARGO_BIN_EXE_pdd"), &standalone_bin).unwrap();
+    if fs::hard_link(env!("CARGO_BIN_EXE_pdd"), &standalone_bin).is_err() {
+        fs::copy(env!("CARGO_BIN_EXE_pdd"), &standalone_bin).unwrap();
+    }
+    let run_standalone = |cmd: &mut Command| -> std::process::Output {
+        for attempt in 0..20 {
+            match cmd.output() {
+                Ok(out) => return out,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 19 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(err) => panic!("failed to execute {}: {err}", standalone_bin.display()),
+            }
+        }
+        unreachable!()
+    };
 
     let work_str = work_dir.to_string_lossy().into_owned();
     let cwd_fake_skill = work_dir.join("skills/pdd/SKILL.md");
@@ -1425,15 +1443,14 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
     // 1. Before `pdd setup`: standalone binary with empty HOME must NEVER print `<cwd>/skills/pdd/SKILL.md`.
     {
         let argv = &["help", "prompting"][..];
-        let out = Command::new(&standalone_bin)
-            .args(argv)
+        let mut cmd = Command::new(&standalone_bin);
+        cmd.args(argv)
             .current_dir(&work_dir)
             .env_clear()
             .env("HOME", &home_dir)
             .env("PATH", "/usr/bin:/bin")
-            .env("PDD_NO_UPDATE_CHECK", "1")
-            .output()
-            .unwrap();
+            .env("PDD_NO_UPDATE_CHECK", "1");
+        let out = run_standalone(&mut cmd);
         assert_eq!(
             out.status.code(),
             Some(0),
@@ -1457,15 +1474,15 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
 
     // 2. After `pdd setup --yes` installs embedded skills into HOME/.agents/skills/pdd:
     //    `pdd help prompting` and `pdd help` print the REAL existing `~/.agents/skills/pdd/` paths.
-    let setup_out = Command::new(&standalone_bin)
+    let mut setup_cmd = Command::new(&standalone_bin);
+    setup_cmd
         .args(["setup", "--yes"])
         .current_dir(&work_dir)
         .env_clear()
         .env("HOME", &home_dir)
         .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
-        .env("PDD_NO_UPDATE_CHECK", "1")
-        .output()
-        .unwrap();
+        .env("PDD_NO_UPDATE_CHECK", "1");
+    let setup_out = run_standalone(&mut setup_cmd);
     assert_eq!(
         setup_out.status.code(),
         Some(0),
@@ -1479,15 +1496,14 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
 
     {
         let argv = &["help", "prompting"][..];
-        let out = Command::new(&standalone_bin)
-            .args(argv)
+        let mut cmd = Command::new(&standalone_bin);
+        cmd.args(argv)
             .current_dir(&work_dir)
             .env_clear()
             .env("HOME", &home_dir)
             .env("PATH", "/usr/bin:/bin")
-            .env("PDD_NO_UPDATE_CHECK", "1")
-            .output()
-            .unwrap();
+            .env("PDD_NO_UPDATE_CHECK", "1");
+        let out = run_standalone(&mut cmd);
         assert_eq!(out.status.code(), Some(0));
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
