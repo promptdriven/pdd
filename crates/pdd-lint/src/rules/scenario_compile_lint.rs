@@ -3,7 +3,7 @@ use crate::rules::RawFinding;
 use crate::story::is_lintable_story_path;
 use pdd_core::scenario::{
     compile_scenario, needs_scenario_compile, validate_scenario_integer_relations,
-    SHORT_SCENARIO_SCHEMA,
+    validate_scenario_simulation, SHORT_SCENARIO_SCHEMA, V1_SCENARIO_SCHEMA,
 };
 use pdd_infra::path::posix_basename;
 use pdd_infra::test_paths::is_candidate_scenario_json_path;
@@ -96,6 +96,7 @@ where
         let is_candidate_short = paired_story.is_some()
             || obj.get("story_path").is_some_and(Value::is_string)
             || obj.get("schema_version").and_then(Value::as_str) == Some(SHORT_SCENARIO_SCHEMA)
+            || obj.get("schema_version").and_then(Value::as_str) == Some(V1_SCENARIO_SCHEMA)
             || obj.get("entry_path").is_some_and(Value::is_string)
             || obj.get("entry_paths").is_some_and(|v| {
                 v.is_string()
@@ -151,6 +152,27 @@ where
                     .with_rerun("pdd lint"),
                 );
             }
+            for r in validate_scenario_simulation(&doc) {
+                let loc = if r.section().is_empty() {
+                    String::new()
+                } else {
+                    format!("({}) ", r.section())
+                };
+                let fix = (!r.hint().is_empty()).then(|| r.hint().to_string());
+                findings.push(
+                    RawFinding::new(
+                        rel_path,
+                        1,
+                        10,
+                        r.code(),
+                        "scenario",
+                        "error",
+                        format!("{loc}{}", r.message()),
+                        fix,
+                    )
+                    .with_rerun("pdd lint"),
+                );
+            }
             continue;
         }
 
@@ -176,6 +198,27 @@ where
             } else {
                 format!("({}) ", r.section())
             };
+            let is_sim_code = matches!(
+                r.code(),
+                "invalid-simulation-binding"
+                    | "invalid-pointer"
+                    | "impossible-result-value-pointer"
+                    | "scalar-input"
+            );
+            let finding_code = if is_sim_code {
+                r.code()
+            } else {
+                "compact-scenario-compile"
+            };
+            let detail = if is_sim_code {
+                format!("{loc}{}", r.message())
+            } else {
+                format!(
+                    "{loc}compact scenario compile failed [{}]: {}",
+                    r.code(),
+                    r.message()
+                )
+            };
             let fix = if !r.hint().is_empty() {
                 r.hint().to_string()
             } else {
@@ -188,14 +231,10 @@ where
                     rel_path,
                     1,
                     10,
-                    "compact-scenario-compile",
+                    finding_code,
                     "scenario",
                     "error",
-                    format!(
-                        "{loc}compact scenario compile failed [{}]: {}",
-                        r.code(),
-                        r.message()
-                    ),
+                    detail,
                     Some(fix),
                 )
                 .with_rerun("pdd lint"),
@@ -219,6 +258,27 @@ where
                 findings.push(RawFinding::new(
                     rel_path, 1, 11, code, "scenario", "warn", msg, None,
                 ));
+            }
+            for r in validate_scenario_simulation(compiled.doc()) {
+                let loc = if r.section().is_empty() {
+                    String::new()
+                } else {
+                    format!("({}) ", r.section())
+                };
+                let fix = (!r.hint().is_empty()).then(|| r.hint().to_string());
+                findings.push(
+                    RawFinding::new(
+                        rel_path,
+                        1,
+                        10,
+                        r.code(),
+                        "scenario",
+                        "error",
+                        format!("{loc}{}", r.message()),
+                        fix,
+                    )
+                    .with_rerun("pdd lint"),
+                );
             }
         }
     }

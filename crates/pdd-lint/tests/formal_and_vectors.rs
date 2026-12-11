@@ -71,7 +71,8 @@ fn svg_layout_reports_hosted_allowlist_refusals_and_allows_css_combinators_and_a
         prompt_paths: None,
         skip_missing_drawing: false,
     };
-    let cases: &[(&str, &str, Option<(&str, usize)>)] = &[
+    type SvgCase<'a> = (&'a str, &'a str, Option<(&'a str, usize)>);
+    let cases: &[SvgCase<'_>] = &[
         (
             "",
             "<text\n    style=\"font-variant-numeric: tabular-nums\">Score</text>",
