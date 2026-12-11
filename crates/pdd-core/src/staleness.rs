@@ -243,6 +243,19 @@ fn collect_last_commit_order(
 ///
 /// Fails open with an empty report when `root` is not a Git repository or `HEAD` is unborn.
 pub fn evaluate_git_staleness(root: &Path, pairs: &[(String, String)]) -> StaleReport {
+    evaluate_git_staleness_with_options(root, pairs, true)
+}
+
+/// Evaluate Git staleness for explicit `(prompt, code)` pairs.
+///
+/// When `include_working_tree` is `false`, only committed Git history is compared (keeping
+/// uncommitted Prompt Space edits noise-free in `pdd lint`). Fails open with an empty report
+/// when `root` is not a Git repository or `HEAD` is unborn.
+pub fn evaluate_git_staleness_with_options(
+    root: &Path,
+    pairs: &[(String, String)],
+    include_working_tree: bool,
+) -> StaleReport {
     let unique_pairs: BTreeSet<(String, String)> = pairs
         .iter()
         .filter(|(p, c)| is_canonical_repo_path(p) && is_canonical_repo_path(c))
@@ -252,7 +265,11 @@ pub fn evaluate_git_staleness(root: &Path, pairs: &[(String, String)]) -> StaleR
         return StaleReport::default();
     }
 
-    let dirty_paths = collect_dirty_paths(root);
+    let dirty_paths = if include_working_tree {
+        collect_dirty_paths(root)
+    } else {
+        HashSet::new()
+    };
 
     let mut needed_clean_paths: HashSet<String> = HashSet::new();
     for (prompt, code) in &unique_pairs {

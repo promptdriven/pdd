@@ -31,7 +31,7 @@ use pdd_core::ownership::{
     find_test_prompt_violations_with_files, header_entries, is_test_owned_path,
 };
 use pdd_core::prompt_meta::count_file_lines;
-use pdd_core::staleness::{evaluate_git_staleness, StaleDirection};
+use pdd_core::staleness::{evaluate_git_staleness_with_options, StaleDirection};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, read_safe_utf8, ReadStatus, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_exec, git_files, split_null_tokens, walk_workspace_files};
@@ -1036,7 +1036,8 @@ pub fn lint_repo_project_with_options(
             .filter(|(prompt, _)| in_scope_prompts.contains(prompt.as_str()))
             .collect();
         if !stale_candidates.is_empty() {
-            let stale_report = evaluate_git_staleness(&real_root, &stale_candidates);
+            let stale_report =
+                evaluate_git_staleness_with_options(&real_root, &stale_candidates, false);
             for pair in stale_report.stale {
                 if let Some(ref set) = report_code_set {
                     if !set.contains(&pair.code) && !target_prompt_set.contains(&pair.prompt) {

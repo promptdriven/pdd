@@ -278,11 +278,20 @@ fn uncommitted_working_tree_edits_detect_drift_and_sync() {
     let root = dir.path();
     let base_short = git(root, &["rev-parse", "--short=7", "HEAD"]);
 
-    // 1. Dirty prompt only -> prompt-newer-than-code with prompt_commit = "working-tree".
+    // 1. Dirty prompt only -> status --stale reports prompt-newer-than-code ("working-tree"),
+    //    while offline `pdd lint --json` stays clean during uncommitted Prompt Space authoring.
+    let (rc_lint_clean, out_lint_clean, _) = run_pdd_bin(root, &["lint", "--json"]);
+    assert_eq!(rc_lint_clean, 0);
     write_file(
         root,
         "prompts/calc.prompt.md",
         "# Calculator\n\nAdds two integers (draft edit).\n\n## Dependencies\n\nNone.\n",
+    );
+    let (rc_lint_dirty, out_lint_dirty, _) = run_pdd_bin(root, &["lint", "--json"]);
+    assert_eq!(rc_lint_dirty, 0);
+    assert_eq!(
+        out_lint_dirty, out_lint_clean,
+        "uncommitted prompt prose edit must keep pdd lint --json identical"
     );
     let (rc1, out1, _) = run_pdd_bin(root, &["status", "--stale", "--json"]);
     assert_eq!(rc1, 0);
