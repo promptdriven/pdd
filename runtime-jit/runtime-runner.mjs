@@ -536,7 +536,166 @@ export function installCompiledScenarioOverlay(compiledMap) {
   return cleanup;
 }
 
-export function buildHostPorts({ env = process.env, activeVersion = null, clientVersion = null, liveLocal = false } = {}) {
+// ---------------------------------------------------------------------------
+// Visual-card (.prompt.svg / .arch.svg) upload exclusion (keep *.ui.svg)
+// ---------------------------------------------------------------------------
+
+export function isExcludedPromptSvgPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
+  const pathPart = rawPath.trim().split(/[?#]/, 1)[0];
+  let decoded = pathPart;
+  try { decoded = decodeURI(pathPart); } catch { /* keep raw */ }
+  const base = decoded.replaceAll('\\', '/').split('/').at(-1)?.toLowerCase() ?? '';
+  return base.endsWith('.prompt.svg') || base.endsWith('.arch.svg');
+}
+
+function tarOctal(header, offset, length, value) {
+  header.write(`${value.toString(8).padStart(length - 1, '0')}\0`, offset, length, 'latin1');
+}
+
+function tarHeader(name, size, type) {
+  const header = Buffer.alloc(512);
+  header.write(name, 0, 100, 'utf8');
+  tarOctal(header, 100, 8, 0o600);
+  tarOctal(header, 108, 8, 0);
+  tarOctal(header, 116, 8, 0);
+  tarOctal(header, 124, 12, size);
+  tarOctal(header, 136, 12, 0);
+  header.fill(0x20, 148, 156);
+  header.write(type, 156, 1, 'latin1');
+  header.write('ustar\0', 257, 6, 'latin1');
+  header.write('00', 263, 2, 'latin1');
+  tarOctal(header, 329, 8, 0);
+  tarOctal(header, 337, 8, 0);
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'latin1');
+  return header;
+}
+
+function tarPad(size) {
+  return Buffer.alloc((512 - (size % 512)) % 512);
+}
+
+function tarPaxRecord(key, value) {
+  const body = ` ${key}=${value}\n`;
+  let length = Buffer.byteLength(body) + 1;
+  while (Buffer.byteLength(`${length}${body}`) !== length) length += 1;
+  return Buffer.from(`${length}${body}`, 'utf8');
+}
+
+// Deterministic POSIX ustar archive matching @promptdriven/runtime-client tarFiles().
+export function buildTarArchive(entries) {
+  const parts = [];
+  for (const entry of entries) {
+    const path = entry.path;
+    const bytes = Buffer.isBuffer(entry.bytes) ? entry.bytes : Buffer.from(entry.bytes ?? '');
+    let name = path;
+    if (Buffer.byteLength(path) > 100 || /[^\x20-\x7e]/.test(path)) {
+      const record = tarPaxRecord('path', path);
+      parts.push(tarHeader('PaxHeader', record.length, 'x'), record, tarPad(record.length));
+      name = path.replace(/[^\x20-\x7e]/g, '_').slice(-100);
+    }
+    parts.push(tarHeader(name, bytes.length, '0'), bytes, tarPad(bytes.length));
+  }
+  parts.push(Buffer.alloc(1024));
+  return Buffer.concat(parts);
+}
+
+function entryPathOf(entry) {
+  return typeof entry === 'string' ? entry : entry?.path ?? '';
+}
+
+function isExcludedRef(ref) {
+  if (typeof ref === 'string') return isExcludedPromptSvgPath(ref);
+  if (!ref || typeof ref !== 'object') return false;
+  return isExcludedPromptSvgPath(ref.target ?? ref.path ?? ref.to ?? ref.file ?? '');
+}
+
+export function stripExcludedPromptSvgsFromCapture(capture) {
+  if (!capture || typeof capture !== 'object') return capture;
+  const hasExcluded =
+    (Array.isArray(capture.files) && capture.files.some(entry => isExcludedPromptSvgPath(entryPathOf(entry))))
+    || (Array.isArray(capture.sources) && capture.sources.some(entry => isExcludedPromptSvgPath(entryPathOf(entry))))
+    || (Array.isArray(capture.clauses) && capture.clauses.some(item => isExcludedPromptSvgPath(item?.path)))
+    || (Array.isArray(capture.dirty_files) && capture.dirty_files.some(path => isExcludedPromptSvgPath(path)))
+    || (Array.isArray(capture.reads) && capture.reads.some(item => isExcludedPromptSvgPath(entryPathOf(item))))
+    || (Array.isArray(capture.references) && capture.references.some(isExcludedRef))
+    || (Array.isArray(capture.prunedSiblingPaths) && capture.prunedSiblingPaths.some(path => isExcludedPromptSvgPath(path)))
+    || (capture.raw_file_hashes && typeof capture.raw_file_hashes === 'object'
+      && Object.keys(capture.raw_file_hashes).some(path => isExcludedPromptSvgPath(path)))
+    || (Array.isArray(capture.stories) && capture.stories.some(story =>
+      (Array.isArray(story?.files) && story.files.some(entry => isExcludedPromptSvgPath(entryPathOf(entry))))
+      || (Array.isArray(story?.references) && story.references.some(isExcludedRef))));
+  if (!hasExcluded) return capture;
+
+  const next = { ...capture };
+  if (Array.isArray(capture.files)) {
+    next.files = capture.files.filter(entry => !isExcludedPromptSvgPath(entryPathOf(entry)));
+  }
+  if (Array.isArray(capture.sources)) {
+    next.sources = capture.sources.filter(entry => !isExcludedPromptSvgPath(entryPathOf(entry)));
+  }
+  if (Array.isArray(capture.clauses)) {
+    next.clauses = capture.clauses.filter(item => !isExcludedPromptSvgPath(item?.path));
+  }
+  if (Array.isArray(capture.dirty_files)) {
+    next.dirty_files = capture.dirty_files.filter(path => !isExcludedPromptSvgPath(path));
+    if (capture.source_dirty !== null && capture.source_dirty !== undefined) {
+      next.source_dirty = next.dirty_files.length > 0;
+    }
+  }
+  if (Array.isArray(capture.reads)) {
+    next.reads = capture.reads.filter(item => !isExcludedPromptSvgPath(entryPathOf(item)));
+  }
+  if (Array.isArray(capture.references)) {
+    next.references = capture.references.filter(ref => !isExcludedRef(ref));
+  }
+  if (Array.isArray(capture.prunedSiblingPaths)) {
+    next.prunedSiblingPaths = capture.prunedSiblingPaths.filter(path => !isExcludedPromptSvgPath(path));
+  }
+  if (capture.raw_file_hashes && typeof capture.raw_file_hashes === 'object') {
+    next.raw_file_hashes = Object.fromEntries(
+      Object.entries(capture.raw_file_hashes).filter(([path]) => !isExcludedPromptSvgPath(path)),
+    );
+  }
+  if (Array.isArray(capture.stories)) {
+    next.stories = capture.stories.map(story => {
+      if (!story || typeof story !== 'object') return story;
+      const updated = { ...story };
+      if (Array.isArray(story.files)) {
+        updated.files = story.files.filter(entry => !isExcludedPromptSvgPath(entryPathOf(entry)));
+      }
+      if (Array.isArray(story.references)) {
+        updated.references = story.references.filter(ref => !isExcludedRef(ref));
+      }
+      return updated;
+    });
+  }
+  if (typeof capture.bytes === 'number') {
+    if (Array.isArray(next.files) && next.files.every(file => typeof file?.size === 'number')) {
+      next.bytes = next.files.reduce((sum, file) => sum + file.size, 0);
+    } else if (Array.isArray(next.sources)) {
+      next.bytes = next.sources.reduce((sum, file) => sum + Buffer.byteLength(file.bytes ?? ''), 0);
+    }
+  }
+  if (Array.isArray(next.sources) && (capture.tar !== undefined || typeof capture.sha256 === 'string')) {
+    const tar = buildTarArchive(next.sources);
+    if (capture.tar !== undefined) next.tar = tar;
+    if (typeof capture.sha256 === 'string') {
+      next.sha256 = createHash('sha256').update(tar).digest('hex');
+    }
+  }
+  return next;
+}
+
+export function buildHostPorts({
+  env = process.env,
+  activeVersion = null,
+  clientVersion = null,
+  liveLocal = false,
+  runtimeMod = null,
+} = {}) {
   const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const folders = value => value.split('/').slice(0, -1);
   const storyName = value => basename(value).replace(/\.md$/, '');
@@ -663,7 +822,7 @@ export function buildHostPorts({ env = process.env, activeVersion = null, client
   const pkgVersion = clientVersion || (() => {
     try { return JSON.parse(readFileSync(join(HERE, '..', 'package.json'), 'utf8')).version ?? null; } catch { return null; }
   })();
-  return {
+  const basePorts = {
     env,
     gh: createGhPort(env),
     clientVersion: pkgVersion,
@@ -692,6 +851,19 @@ export function buildHostPorts({ env = process.env, activeVersion = null, client
     evidenceEligibility: () => ({ state: 'eligible' }),
     ...(liveLocal ? { liveLocal: createLiveLocalHost(env) } : {}),
   };
+  if (typeof runtimeMod?.captureSource === 'function') {
+    // Wrap captureSource (without isDefaultCapture) so every runtime-client path
+    // (check, --files, --affected, try, mcp, saved-evidence) strips derived
+    // *.prompt.svg and *.arch.svg visual cards from the upload manifest and tar.
+    const captureSource = (root, options = {}, callPorts) => {
+      const effectivePorts = callPorts && typeof callPorts === 'object'
+        ? { ...basePorts, ...callPorts, captureSource: undefined, capture: undefined }
+        : basePorts;
+      return stripExcludedPromptSvgsFromCapture(runtimeMod.captureSource(root, options, effectivePorts));
+    };
+    return { ...basePorts, captureSource, capture: captureSource };
+  }
+  return basePorts;
 }
 
 // ---------------------------------------------------------------------------
@@ -897,6 +1069,7 @@ async function main() {
     activeVersion: located.version,
     clientVersion: payload.client_version ?? null,
     liveLocal,
+    runtimeMod: mod,
   });
 
   if (command === 'check') {
@@ -978,11 +1151,10 @@ async function main() {
   }
 
   if (command === 'capture-source') {
-    const captured = mod.captureSource(
-      payload.root,
-      { ...(Array.isArray(payload.tests) ? { tests: payload.tests } : {}) },
-      ports,
-    );
+    const captureOpts = { ...(Array.isArray(payload.tests) ? { tests: payload.tests } : {}) };
+    const captured = typeof ports.captureSource === 'function'
+      ? ports.captureSource(payload.root, captureOpts)
+      : stripExcludedPromptSvgsFromCapture(mod.captureSource(payload.root, captureOpts, ports));
     process.stdout.write(JSON.stringify({
       sha256: captured.sha256,
       files: (captured.files ?? []).map(f => f.path ?? f),

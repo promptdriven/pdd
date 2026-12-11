@@ -1,9 +1,9 @@
 //! Prompt + `contracts/world.md` -> V5.2 diagram model, matching `render_prompt_svg_v52.py` §2.
 
 use crate::markdown::{
-    bullets, cell_codes, find_code_spans, find_links, find_main_signature, parse_front, plain,
-    sort_codes, split_sections, strip_fences, tables, uniq, CALLS_COLS, EMPTY_CELLS, ERROR_COLS,
-    EXIT_COLS, RETURNS_COLS, TAG_COLS, TAKES_COLS,
+    bullets, cell_codes, extract_authoritative_details, find_code_spans, find_links,
+    find_main_signature, parse_front, plain, sort_codes, split_sections, strip_fences, tables,
+    uniq, CALLS_COLS, EMPTY_CELLS, ERROR_COLS, EXIT_COLS, RETURNS_COLS, TAG_COLS, TAKES_COLS,
 };
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -400,9 +400,9 @@ pub fn load_prompt_str(
     let id = format!("{part}/{name}");
 
     let (front, text) = parse_front(raw);
-    let lines: Vec<&str> = text.lines().collect();
-    let (pre, secs) = split_sections(&lines, "##");
-    let title = pre
+    let all_lines: Vec<&str> = text.lines().collect();
+    let (doc_pre, _) = split_sections(&all_lines, "##");
+    let title = doc_pre
         .iter()
         .find_map(|ln| ln.strip_prefix("# ").map(plain))
         .unwrap_or_else(|| name.clone());
@@ -414,7 +414,19 @@ pub fn load_prompt_str(
         return Ok(LoadOutcome::Skip("prompt_svg: false".to_string()));
     }
 
-    // a. the ONE interface table: the first table with a Takes or Returns column.
+    let details_lines = match extract_authoritative_details(&all_lines) {
+        Ok(Some(inner)) => inner,
+        Ok(None) => {
+            return Ok(LoadOutcome::Skip(
+                "no Inputs, outputs & dependencies <details> block".to_string(),
+            ));
+        }
+        Err(message) => return Err(DrawError { message }),
+    };
+    let (pre, secs) = split_sections(&details_lines, "##");
+
+    // a. the ONE interface table: the first table inside the authoritative `<details>` block
+    //    with a Takes or Returns column.
     let mut entries: Vec<Entry> = Vec::new();
     let mut calls_raw_list: Vec<String> = Vec::new();
     let mut entry_word: Option<String> = None;
@@ -483,8 +495,8 @@ pub fn load_prompt_str(
     let errors = sort_codes(entries.iter().flat_map(|e| e.errors.iter().cloned()));
     let exits = sort_codes(entries.iter().flat_map(|e| e.exits.iter().cloned()));
 
-    // b. explicit links
-    let body_text = strip_fences(&lines).join("\n");
+    // b. explicit links (strictly inside the authoritative `<details>` block)
+    let body_text = strip_fences(&details_lines).join("\n");
     let mut seen_contracts: HashSet<ContractKey> = HashSet::new();
     let mut contracts: Vec<PillItem> = Vec::new();
     let mut prompts_raw: Vec<String> = Vec::new();

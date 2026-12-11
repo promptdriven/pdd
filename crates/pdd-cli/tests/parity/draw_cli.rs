@@ -32,7 +32,7 @@ fn pdd(cwd: &Path, home: &Path, args: &[&str]) -> Out {
 }
 
 #[test]
-fn draw_cli_renders_checks_freshness_skips_helpers_and_supports_json_and_themes() {
+fn draw_cli_renders_checks_freshness_orphans_skips_helpers_and_supports_json_and_themes() {
     let tmp = tempdir().unwrap();
     let home = tempdir().unwrap();
     let root = tmp.path();
@@ -107,6 +107,7 @@ Keeps items in memory.
     assert_eq!(payload["fresh"], 1);
     assert_eq!(payload["stale"], 0);
     assert_eq!(payload["missing"], 0);
+    assert_eq!(payload["orphan"], 0);
     assert_eq!(payload["skipped"].as_array().unwrap().len(), 1);
 
     // Mutate SVG -> --check fails with STALE.
@@ -115,7 +116,7 @@ Keeps items in memory.
     assert_eq!(stale.code, 1, "{}{}", stale.stdout, stale.stderr);
     assert!(stale.stdout.contains("STALE"), "{}", stale.stdout);
 
-    // --theme dark --out-dir custom renders dark-only CSS into custom dir.
+    // --theme dark --out-dir custom preserves relative path under out_dir.
     let out_dir = root.join("rendered-dark");
     let dark = pdd(
         root,
@@ -130,9 +131,21 @@ Keeps items in memory.
         ],
     );
     assert_eq!(dark.code, 0, "{}{}", dark.stdout, dark.stderr);
-    let dark_svg = fs::read_to_string(out_dir.join("store.prompt.svg")).unwrap();
+    let dark_svg = fs::read_to_string(out_dir.join("prompts/core/store.prompt.svg")).unwrap();
     assert!(!dark_svg.contains("@media (prefers-color-scheme:dark)"));
     assert!(dark_svg.contains("#0D1117"));
+
+    // Remove `<details>` table -> --check fails with ORPHAN.
+    fs::write(
+        root.join("prompts/core/store.prompt.md"),
+        "# Store\n\nProse only now.\n",
+    )
+    .unwrap();
+    let orphan = pdd(root, home.path(), &["draw", "--check", "--json"]);
+    assert_eq!(orphan.code, 1, "{}{}", orphan.stdout, orphan.stderr);
+    let orphan_json: Value = serde_json::from_str(&orphan.stdout).unwrap();
+    assert_eq!(orphan_json["ok"], false);
+    assert_eq!(orphan_json["orphan"], 1);
 
     // Nonexistent path exits 2.
     let bad = pdd(root, home.path(), &["draw", "does-not-exist.prompt.md"]);
@@ -147,14 +160,17 @@ Keeps items in memory.
 }
 
 #[test]
-fn draw_cli_verifies_pocket_rewrite_prompts_when_available() {
-    let pocket_prompts = Path::new("/home/ubuntu/fleet-dec9/remake-spec/pocket-rewrite/prompts");
-    if !pocket_prompts.is_dir() {
-        return;
-    }
+fn draw_cli_verifies_vendored_pocket_prompts_in_ci() {
+    let pocket_prompts =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../pdd-draw/tests/fixtures/pocket/prompts");
+    assert!(
+        pocket_prompts.is_dir(),
+        "vendored Pocket fixtures must always exist in CI: {}",
+        pocket_prompts.display()
+    );
     let home = tempdir().unwrap();
     let out = pdd(
-        pocket_prompts,
+        &pocket_prompts,
         home.path(),
         &[
             "draw",
@@ -169,6 +185,7 @@ fn draw_cli_verifies_pocket_rewrite_prompts_when_available() {
     assert_eq!(payload["fresh"], 8);
     assert_eq!(payload["stale"], 0);
     assert_eq!(payload["missing"], 0);
+    assert_eq!(payload["orphan"], 0);
     assert_eq!(payload["failed"], 0);
 }
 

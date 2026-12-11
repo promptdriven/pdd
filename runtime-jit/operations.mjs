@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { parseJson, stringifyJson } from './module-host.mjs';
+import { isExcludedPromptSvgPath } from './runtime-runner.mjs';
 
 export const VECTOR_DIRS = Object.freeze(['test/client-jit', 'tests/client-jit']);
 const SCENARIO_DIRS = ['test/runtime', 'tests/runtime', 'tests'];
@@ -54,7 +55,7 @@ export function captureRepository(root) {
   const sources = new Map();
   let total = 0;
   const add = path => {
-    if (sources.has(path)) return;
+    if (isExcludedPromptSvgPath(path) || sources.has(path)) return;
     const bytes = readSource(root, path);
     if (!bytes || (total += bytes.byteLength) > CAPTURE_BYTES) return;
     sources.set(path, bytes);
@@ -98,7 +99,7 @@ export function dependencyLinks(path, text) {
     let decoded;
     try { decoded = decodeURI(href.split('#')[0]); } catch { continue; }
     const target = posix.normalize(posix.join(posix.dirname(path), decoded));
-    if (!target || target.startsWith('..') || target.startsWith('/')) continue;
+    if (!target || target.startsWith('..') || target.startsWith('/') || isExcludedPromptSvgPath(target)) continue;
     if ([...edges.values()].some(edge => edge.path === target)) continue;
     const base = label.trim() || target;
     const name = edges.has(base) ? base + ' (' + target + ')' : base;

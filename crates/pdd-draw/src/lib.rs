@@ -15,7 +15,7 @@ pub use model::{
 };
 
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -43,6 +43,22 @@ fn dir_name_skipped(name: &str) -> bool {
     (name.starts_with('.') && name != "." && name != "..") || SKIP_DIRS.contains(&name)
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SkippedPath {
     pub path: PathBuf,
@@ -55,7 +71,18 @@ pub struct CollectResult {
     pub skipped: Vec<SkippedPath>,
 }
 
-fn walk_prompts(dir: &Path, out: &mut Vec<PathBuf>) {
+struct CollectedPrompt {
+    path: PathBuf,
+    rel_base: Option<PathBuf>,
+}
+
+struct DetailedCollect {
+    prompts: Vec<CollectedPrompt>,
+    walked_dirs: Vec<PathBuf>,
+    skipped: Vec<SkippedPath>,
+}
+
+fn walk_with_suffix(dir: &Path, suffix: &str, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -72,37 +99,44 @@ fn walk_prompts(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = entry.path();
         if ft.is_dir() {
             if !dir_name_skipped(&name) {
-                walk_prompts(&p, out);
+                walk_with_suffix(&p, suffix, out);
             }
-        } else if ft.is_file() && name.ends_with(".prompt.md") {
-            out.push(p);
+        } else if ft.is_file() && name.ends_with(suffix) {
+            out.push(normalize_lexical(&p));
         }
     }
 }
 
-pub fn collect_prompts(paths: &[PathBuf]) -> Result<CollectResult, DrawError> {
-    let cwd = std::env::current_dir().map_err(|e| DrawError {
-        message: format!("cannot resolve cwd: {e}"),
-    })?;
-    collect_prompts_in(&cwd, paths)
-}
-
-pub fn collect_prompts_in(cwd: &Path, paths: &[PathBuf]) -> Result<CollectResult, DrawError> {
-    let mut out = Vec::new();
+fn collect_detailed(cwd: &Path, paths: &[PathBuf]) -> Result<DetailedCollect, DrawError> {
+    let norm_cwd = normalize_lexical(cwd);
+    let mut prompts: Vec<CollectedPrompt> = Vec::new();
+    let mut seen_prompts: HashSet<PathBuf> = HashSet::new();
+    let mut walked_dirs: Vec<PathBuf> = Vec::new();
     let mut skipped = Vec::new();
+
     for raw in paths {
-        let abs = if raw.is_absolute() {
+        let abs = normalize_lexical(&if raw.is_absolute() {
             raw.clone()
         } else {
-            cwd.join(raw)
-        };
+            norm_cwd.join(raw)
+        });
         if !abs.exists() {
             return Err(DrawError {
                 message: format!("path not found: {}", raw.display()),
             });
         }
         if abs.is_dir() {
-            walk_prompts(&abs, &mut out);
+            walked_dirs.push(abs.clone());
+            let mut found = Vec::new();
+            walk_with_suffix(&abs, ".prompt.md", &mut found);
+            for p in found {
+                if seen_prompts.insert(p.clone()) {
+                    prompts.push(CollectedPrompt {
+                        path: p,
+                        rel_base: Some(abs.clone()),
+                    });
+                }
+            }
         } else {
             let fname = abs
                 .file_name()
@@ -111,7 +145,7 @@ pub fn collect_prompts_in(cwd: &Path, paths: &[PathBuf]) -> Result<CollectResult
             let rel_for_hidden = if raw.is_relative() {
                 Some(raw.as_path())
             } else {
-                abs.strip_prefix(cwd).ok()
+                abs.strip_prefix(&norm_cwd).ok()
             };
             if !fname.ends_with(".prompt.md") {
                 skipped.push(SkippedPath {
@@ -123,37 +157,88 @@ pub fn collect_prompts_in(cwd: &Path, paths: &[PathBuf]) -> Result<CollectResult
                     path: abs,
                     reason: "hidden, fixture or build folder".to_string(),
                 });
-            } else {
-                out.push(abs);
+            } else if seen_prompts.insert(abs.clone()) {
+                let rel_base = abs.starts_with(&norm_cwd).then(|| norm_cwd.clone());
+                prompts.push(CollectedPrompt {
+                    path: abs,
+                    rel_base,
+                });
             }
         }
     }
-    out.sort();
-    out.dedup();
-    Ok(CollectResult {
-        prompts: out,
+    prompts.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(DetailedCollect {
+        prompts,
+        walked_dirs,
         skipped,
     })
 }
 
-pub fn svg_path_for(prompt_path: &Path, out_dir: Option<&Path>) -> PathBuf {
+pub fn collect_prompts(paths: &[PathBuf]) -> Result<CollectResult, DrawError> {
+    let cwd = std::env::current_dir().map_err(|e| DrawError {
+        message: format!("cannot resolve cwd: {e}"),
+    })?;
+    collect_prompts_in(&cwd, paths)
+}
+
+pub fn collect_prompts_in(cwd: &Path, paths: &[PathBuf]) -> Result<CollectResult, DrawError> {
+    let detailed = collect_detailed(cwd, paths)?;
+    Ok(CollectResult {
+        prompts: detailed.prompts.into_iter().map(|p| p.path).collect(),
+        skipped: detailed.skipped,
+    })
+}
+
+fn svg_name_for(prompt_path: &Path) -> String {
     let fname = prompt_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let stem = fname.strip_suffix(".prompt.md").unwrap_or(&fname);
-    let svg_name = format!("{stem}.prompt.svg");
+    format!("{stem}.prompt.svg")
+}
+
+pub fn svg_path_for(prompt_path: &Path, out_dir: Option<&Path>) -> PathBuf {
+    svg_path_for_relative(prompt_path, None, out_dir)
+}
+
+/// Compute the target `<stem>.prompt.svg` path. When `out_dir` is set, preserves the
+/// relative directory hierarchy under `rel_base` (or `<part>/<stem>.prompt.svg` if external)
+/// so same-stem prompts in different folders never overwrite each other.
+pub fn svg_path_for_relative(
+    prompt_path: &Path,
+    rel_base: Option<&Path>,
+    out_dir: Option<&Path>,
+) -> PathBuf {
+    let svg_name = svg_name_for(prompt_path);
     match out_dir {
-        Some(dir) => dir.join(svg_name),
-        None => prompt_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(svg_name),
+        Some(dir) => {
+            if let Some(base) = rel_base {
+                if let Ok(rel) = prompt_path.strip_prefix(base) {
+                    let rel_svg = match rel.parent() {
+                        Some(p) if !p.as_os_str().is_empty() => p.join(&svg_name),
+                        _ => PathBuf::from(&svg_name),
+                    };
+                    return normalize_lexical(&dir.join(rel_svg));
+                }
+            }
+            if let Some(parent_name) = prompt_path.parent().and_then(|p| p.file_name()) {
+                normalize_lexical(&dir.join(parent_name).join(&svg_name))
+            } else {
+                normalize_lexical(&dir.join(&svg_name))
+            }
+        }
+        None => normalize_lexical(
+            &prompt_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(svg_name),
+        ),
     }
 }
 
 /// Render a prompt file from disk. Returns `Ok(None)` when the prompt cleanly skips SVG generation
-/// (no `Takes`/`Returns` table or `prompt_svg: false`).
+/// (no authoritative `<details>` I/O table or `prompt_svg: false`).
 pub fn render_prompt_file(path: &Path, theme: Theme) -> Result<Option<RenderOutput>, DrawError> {
     match load_prompt(path)? {
         LoadOutcome::Skip(_) => Ok(None),
@@ -182,6 +267,7 @@ pub enum CardStatus {
     Fresh,
     Stale,
     Missing,
+    Orphan,
     Failed,
 }
 
@@ -215,6 +301,7 @@ pub struct DrawReport {
     pub fresh: usize,
     pub stale: usize,
     pub missing: usize,
+    pub orphan: usize,
     pub failed: usize,
 }
 
@@ -237,8 +324,9 @@ impl Default for DrawOptions {
 
 /// Render or check all prompts under `paths`.
 ///
-/// In `--check` mode, writes nothing and verifies both SVG layout validity and on-disk freshness
-/// (missing or stale `<stem>.prompt.svg` sets `ok = false`).
+/// - Rejects `--out-dir` output path collisions before writing any file.
+/// - Detects orphan `<stem>.prompt.svg` files when a prompt's I/O table is removed or a prompt is deleted.
+/// - In `--check` mode, writes nothing and verifies layout validity, on-disk freshness, and absence of orphans.
 pub fn draw_paths(paths: &[PathBuf], opts: &DrawOptions) -> Result<DrawReport, DrawError> {
     let cwd = std::env::current_dir().map_err(|e| DrawError {
         message: format!("cannot resolve cwd: {e}"),
@@ -251,35 +339,85 @@ pub fn draw_paths_in(
     paths: &[PathBuf],
     opts: &DrawOptions,
 ) -> Result<DrawReport, DrawError> {
-    let collected = collect_prompts_in(cwd, paths)?;
+    let collected = collect_detailed(cwd, paths)?;
+    let norm_out_dir = opts.out_dir.as_ref().map(|d| {
+        normalize_lexical(&if d.is_absolute() {
+            d.clone()
+        } else {
+            cwd.join(d)
+        })
+    });
+
+    // Plan all prompt -> SVG mappings up front and fail closed on any collision before writing.
+    let mut planned: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(collected.prompts.len());
+    let mut out_owners: HashMap<PathBuf, PathBuf> = HashMap::new();
+    for item in collected.prompts {
+        let out_svg = svg_path_for_relative(
+            &item.path,
+            item.rel_base.as_deref(),
+            norm_out_dir.as_deref(),
+        );
+        if let Some(prev) = out_owners.insert(out_svg.clone(), item.path.clone()) {
+            return Err(DrawError {
+                message: format!(
+                    "output path collision: {} and {} both map to {}",
+                    prev.display(),
+                    item.path.display(),
+                    out_svg.display()
+                ),
+            });
+        }
+        planned.push((item.path, out_svg));
+    }
+
     let mut skipped = collected.skipped;
     let mut cards = Vec::new();
+    let mut active_svgs: HashSet<PathBuf> = HashSet::new();
+    let mut reported_orphans: HashSet<PathBuf> = HashSet::new();
     let mut written = 0usize;
     let mut unchanged = 0usize;
     let mut fresh = 0usize;
     let mut stale = 0usize;
     let mut missing = 0usize;
+    let mut orphan = 0usize;
     let mut failed = 0usize;
 
-    if !opts.check {
-        if let Some(ref dir) = opts.out_dir {
-            fs::create_dir_all(dir).map_err(|e| DrawError {
-                message: format!("{}: cannot create output dir: {e}", dir.display()),
-            })?;
-        }
-    }
-
-    for prompt_path in collected.prompts {
-        let out_svg = svg_path_for(&prompt_path, opts.out_dir.as_deref());
+    for (prompt_path, out_svg) in planned {
         match load_prompt(&prompt_path) {
             Ok(LoadOutcome::Skip(reason)) => {
-                skipped.push(SkippedPath {
-                    path: prompt_path,
-                    reason,
-                });
+                if out_svg.is_file() {
+                    orphan += 1;
+                    reported_orphans.insert(out_svg.clone());
+                    cards.push(CardReport {
+                        prompt_path,
+                        svg_path: out_svg.clone(),
+                        id: String::new(),
+                        status: CardStatus::Orphan,
+                        entries: 0,
+                        word: String::new(),
+                        inputs: 0,
+                        outputs: 0,
+                        merged: 0,
+                        inline: 0,
+                        crossings: 0,
+                        deps: [0; 4],
+                        height: 0,
+                        bytes: 0,
+                        problems: vec![format!(
+                            "orphan card: prompt skipped ({reason}) but {} still exists on disk",
+                            out_svg.display()
+                        )],
+                    });
+                } else {
+                    skipped.push(SkippedPath {
+                        path: prompt_path,
+                        reason,
+                    });
+                }
             }
             Err(err) => {
                 failed += 1;
+                active_svgs.insert(out_svg.clone());
                 cards.push(CardReport {
                     prompt_path,
                     svg_path: out_svg,
@@ -299,6 +437,7 @@ pub fn draw_paths_in(
                 });
             }
             Ok(LoadOutcome::Loaded(mut model)) => {
+                active_svgs.insert(out_svg.clone());
                 let r = render_model(&mut model, opts.theme);
                 let status = if !r.problems.is_empty() {
                     failed += 1;
@@ -347,6 +486,14 @@ pub fn draw_paths_in(
                         unchanged += 1;
                         CardStatus::Unchanged
                     } else {
+                        if let Some(parent) = out_svg.parent() {
+                            fs::create_dir_all(parent).map_err(|e| DrawError {
+                                message: format!(
+                                    "{}: cannot create output dir: {e}",
+                                    parent.display()
+                                ),
+                            })?;
+                        }
                         fs::write(&out_svg, &r.svg).map_err(|e| DrawError {
                             message: format!("{}: cannot write SVG: {e}", out_svg.display()),
                         })?;
@@ -375,7 +522,51 @@ pub fn draw_paths_in(
         }
     }
 
-    let ok = failed == 0 && (!opts.check || (stale == 0 && missing == 0));
+    // Detect dangling *.prompt.svg files in walked directories (or --out-dir) with no active prompt.
+    let mut existing_svgs: BTreeSet<PathBuf> = BTreeSet::new();
+    match norm_out_dir.as_deref() {
+        Some(dir) if dir.is_dir() => {
+            let mut found = Vec::new();
+            walk_with_suffix(dir, ".prompt.svg", &mut found);
+            existing_svgs.extend(found);
+        }
+        None => {
+            for dir in &collected.walked_dirs {
+                let mut found = Vec::new();
+                walk_with_suffix(dir, ".prompt.svg", &mut found);
+                existing_svgs.extend(found);
+            }
+        }
+        _ => {}
+    }
+    for svg in existing_svgs {
+        if active_svgs.contains(&svg) || reported_orphans.contains(&svg) {
+            continue;
+        }
+        orphan += 1;
+        cards.push(CardReport {
+            prompt_path: PathBuf::new(),
+            svg_path: svg.clone(),
+            id: String::new(),
+            status: CardStatus::Orphan,
+            entries: 0,
+            word: String::new(),
+            inputs: 0,
+            outputs: 0,
+            merged: 0,
+            inline: 0,
+            crossings: 0,
+            deps: [0; 4],
+            height: 0,
+            bytes: 0,
+            problems: vec![format!(
+                "orphan card: {} has no matching prompt with an I/O table",
+                svg.display()
+            )],
+        });
+    }
+
+    let ok = failed == 0 && orphan == 0 && (!opts.check || (stale == 0 && missing == 0));
     Ok(DrawReport {
         ok,
         check: opts.check,
@@ -386,6 +577,7 @@ pub fn draw_paths_in(
         fresh,
         stale,
         missing,
+        orphan,
         failed,
     })
 }

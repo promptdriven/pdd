@@ -1295,6 +1295,7 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             "fresh": report.fresh,
             "stale": report.stale,
             "missing": report.missing,
+            "orphan": report.orphan,
             "failed": report.failed,
             "cards": report.cards,
             "skipped": report.skipped,
@@ -1325,6 +1326,7 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 CardStatus::Fresh => "OK",
                 CardStatus::Stale => "STALE",
                 CardStatus::Missing => "MISSING",
+                CardStatus::Orphan => "ORPHAN",
                 CardStatus::Failed => "FAILED",
             };
             let rows_col = format!("{} {}", card.entries, card.word);
@@ -1333,7 +1335,12 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 card.deps[0], card.deps[1], card.deps[2], card.deps[3]
             );
             let id_col = if card.id.is_empty() {
-                card.prompt_path
+                let fallback = if !card.prompt_path.as_os_str().is_empty() {
+                    &card.prompt_path
+                } else {
+                    &card.svg_path
+                };
+                fallback
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default()
@@ -1370,6 +1377,12 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             let _ = write_stdout_epipe_safe(&format!(
                 "{} stale, {} missing. Run: pdd draw\n",
                 report.stale, report.missing
+            ));
+        }
+        if report.orphan > 0 {
+            let _ = write_stdout_epipe_safe(&format!(
+                "{} orphan .prompt.svg cards found (remove stale card files)\n",
+                report.orphan
             ));
         }
         if report.failed > 0 {

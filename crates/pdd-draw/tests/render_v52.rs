@@ -1,10 +1,10 @@
 use pdd_draw::{
-    collect_prompts, draw_paths, parse_world_str, render_prompt_file, render_prompt_str,
-    svg_path_for, CardStatus, DrawOptions, Theme,
+    collect_prompts, draw_paths, draw_paths_in, parse_world_str, render_prompt_file,
+    render_prompt_str, svg_path_for, CardStatus, DrawOptions, Theme,
 };
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
 fn assert_valid_xml_svg(svg: &str) {
@@ -14,24 +14,29 @@ fn assert_valid_xml_svg(svg: &str) {
     assert!(root.attribute("viewBox").is_some());
 }
 
+fn vendored_pocket_prompts() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pocket/prompts")
+}
+
 #[test]
-fn pocket_rewrite_prompts_match_v52_reference_byte_for_byte() {
-    let pocket_root = Path::new("/home/ubuntu/fleet-dec9/remake-spec/pocket-rewrite/prompts");
-    if !pocket_root.is_dir() {
-        // External local spec folder not present in CI; covered by embedded fixtures below.
-        return;
-    }
-    let collected = collect_prompts(&[pocket_root.to_path_buf()]).unwrap();
+fn vendored_pocket_prompts_match_v52_reference_byte_for_byte() {
+    let pocket_root = vendored_pocket_prompts();
+    assert!(
+        pocket_root.is_dir(),
+        "vendored Pocket fixtures must always exist in CI: {}",
+        pocket_root.display()
+    );
+    let collected = collect_prompts(std::slice::from_ref(&pocket_root)).unwrap();
     assert_eq!(
         collected.prompts.len(),
         8,
-        "expected 8 pocket-rewrite prompts"
+        "expected 8 vendored pocket prompts"
     );
 
     for prompt_path in &collected.prompts {
         let first = render_prompt_file(prompt_path, Theme::Auto)
             .unwrap()
-            .expect("every pocket-rewrite prompt must render a card");
+            .expect("every pocket prompt must render a card");
         let second = render_prompt_file(prompt_path, Theme::Auto)
             .unwrap()
             .expect("second render");
@@ -56,20 +61,23 @@ fn pocket_rewrite_prompts_match_v52_reference_byte_for_byte() {
         assert_valid_xml_svg(&first.svg);
 
         let ref_svg_path = svg_path_for(prompt_path, None);
-        if ref_svg_path.is_file() {
-            let expected = fs::read_to_string(&ref_svg_path).unwrap();
-            assert_eq!(
-                first.svg,
-                expected,
-                "byte-for-byte mismatch vs V5.2 reference for {}",
-                prompt_path.display()
-            );
-        }
+        let expected = fs::read_to_string(&ref_svg_path).unwrap_or_else(|e| {
+            panic!(
+                "missing vendored golden SVG {}: {e}",
+                ref_svg_path.display()
+            )
+        });
+        assert_eq!(
+            first.svg,
+            expected,
+            "byte-for-byte mismatch vs V5.2 reference for {}",
+            prompt_path.display()
+        );
     }
 
-    // Verify draw_paths --check passes cleanly on pocket-rewrite/prompts without writing anything.
+    // Verify draw_paths --check passes cleanly on all 8 vendored Pocket prompts with 0 orphans.
     let report = draw_paths(
-        &[pocket_root.to_path_buf()],
+        &[pocket_root],
         &DrawOptions {
             check: true,
             theme: Theme::Auto,
@@ -81,7 +89,103 @@ fn pocket_rewrite_prompts_match_v52_reference_byte_for_byte() {
     assert_eq!(report.fresh, 8);
     assert_eq!(report.stale, 0);
     assert_eq!(report.missing, 0);
+    assert_eq!(report.orphan, 0);
     assert_eq!(report.failed, 0);
+}
+
+#[test]
+fn parses_only_authoritative_details_block_and_ignores_prose_example_tables() {
+    // An example table with `Takes | Returns` appears BEFORE `<details>` AND AFTER `</details>`,
+    // plus an unrelated `<details>` block. Only the authoritative
+    // `<details><summary>Inputs, outputs &amp; dependencies</summary>` table may be rendered.
+    let md = r#"# Billing calculator
+
+Example inputs and outputs:
+
+| Example | Takes | Returns |
+|---|---|---|
+| `wrong_before` | `fake_in` | `fake_out` |
+
+<details>
+<summary>Examples</summary>
+
+| Example | Takes | Returns |
+|---|---|---|
+| `wrong_other_details` | `bad_in` | `bad_out` |
+
+</details>
+
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Operations
+
+| Operation | Takes | Returns |
+|---|---|---|
+| `compute_total` | `line_items` | `invoice_total` |
+
+</details>
+
+## More examples
+
+| Operation | Takes | Returns |
+|---|---|---|
+| `wrong_after` | `after_in` | `after_out` |
+"#;
+    let out = render_prompt_str(
+        Path::new("prompts/billing/calc.prompt.md"),
+        md,
+        &HashMap::new(),
+        Theme::Auto,
+    )
+    .unwrap()
+    .expect("authoritative details table must render");
+    assert!(out.problems.is_empty(), "problems: {:?}", out.problems);
+    assert_eq!(out.entries, 1);
+    assert!(out.svg.contains("compute_total"));
+    assert!(out.svg.contains("line_items"));
+    assert!(out.svg.contains("invoice_total"));
+    for forbidden in [
+        "wrong_before",
+        "fake_in",
+        "wrong_other_details",
+        "wrong_after",
+    ] {
+        assert!(
+            !out.svg.contains(forbidden),
+            "must never render prose table entry {forbidden:?}"
+        );
+    }
+
+    // A prompt with ONLY a prose `Takes | Returns` table outside `<details>` must cleanly skip.
+    let prose_only = r#"# Helper
+
+| Example | Takes | Returns |
+|---|---|---|
+| `example_only` | `a` | `b` |
+"#;
+    let skipped = render_prompt_str(
+        Path::new("prompts/util/helper.prompt.md"),
+        prose_only,
+        &HashMap::new(),
+        Theme::Auto,
+    )
+    .unwrap();
+    assert!(
+        skipped.is_none(),
+        "prose-only table outside details must skip"
+    );
+
+    // Unclosed authoritative `<details>` fails loudly instead of swallowing the document.
+    let unclosed = "# Broken\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Operations\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `go` | `x` | `y` |\n";
+    let err = render_prompt_str(
+        Path::new("prompts/util/broken.prompt.md"),
+        unclosed,
+        &HashMap::new(),
+        Theme::Auto,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("unclosed"), "{err}");
 }
 
 #[test]
@@ -96,7 +200,7 @@ fn silent_skip_returns_none_for_helper_without_io_table_and_opt_out() {
     .unwrap();
     assert!(res.is_none());
 
-    let opted_out = "---\nprompt_svg: false\n---\n\n# Helper\n\n## Operations\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `go` | `x` | `y` |\n";
+    let opted_out = "---\nprompt_svg: false\n---\n\n# Helper\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Operations\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `go` | `x` | `y` |\n\n</details>\n";
     let res2 = render_prompt_str(
         Path::new("prompts/util/helper.prompt.md"),
         opted_out,
@@ -109,9 +213,6 @@ fn silent_skip_returns_none_for_helper_without_io_table_and_opt_out() {
 
 #[test]
 fn adjacent_only_merge_guarantees_zero_crossings_and_omits_dash() {
-    // Non-adjacent rows share `A` (`row 1` and `row 3` take `A`, `row 2` takes `B`).
-    // Adjacent-only merge must keep them separate so arrows never cross.
-    // Row 4 has `—` in Takes and Returns -> omitted (no node, no arrow).
     let md = r#"# Scheduler
 
 <details>
@@ -142,13 +243,10 @@ fn adjacent_only_merge_guarantees_zero_crossings_and_omits_dash() {
     .expect("renders");
     assert!(out.problems.is_empty(), "problems: {:?}", out.problems);
     assert_eq!(out.crossings, 0);
-    // 3 input groups: Job (row 0), job_id (row 1), Job (row 2). Row 3 is `—` (omitted).
     assert_eq!(out.inputs, 3);
-    // 2 output groups: `ok` merged across adjacent rows 0..=1, `done` on row 2. Row 3 omitted.
     assert_eq!(out.outputs, 2);
     assert_eq!(out.merged, 1);
     assert_valid_xml_svg(&out.svg);
-    // Contract drawn on input node -> not duplicated in CONTRACTS box below.
     assert_eq!(out.deps[1], 0);
 }
 
@@ -202,17 +300,12 @@ fn fused_shared_state_inline_subprompts_port_bindings_and_themes() {
         assert!(out.problems.is_empty(), "{theme:?}: {:?}", out.problems);
         assert_eq!(out.crossings, 0);
         assert_eq!(out.inline, 2);
-        // Both prompts are drawn inline -> 0 left in PROMPTS box
         assert_eq!(out.deps[0], 0);
-        // All contracts drawn on nodes or fused in state -> 0 left in CONTRACTS box
         assert_eq!(out.deps[1], 0);
-        // 3 state pills (`orders` r/w, `audit` reads, `ghost` not in world.md)
         assert_eq!(out.deps[2], 3);
-        // 2 external ports
         assert_eq!(out.deps[3], 2);
         assert!(out.svg.contains("not in world.md"));
         assert!(out.svg.contains("EXTERNAL PORTS"));
-        // Same-part prompt `billing/validator` renders as short `validator`; cross-part stays `ledger/audit`.
         assert!(out.svg.contains(">validator<"));
         assert!(out.svg.contains(">ledger/audit<"));
         match theme {
@@ -265,19 +358,18 @@ reason: owns SQLite file I/O
     .expect("renders");
     assert!(out.problems.is_empty(), "{:?}", out.problems);
     assert!(out.svg.contains("stores"));
-    // Because the interface table IS under `## Port bindings`, no duplicate PORT BINDINGS box is drawn.
     assert!(!out.svg.contains("PORT BINDINGS"));
     assert_eq!(out.deps[3], 0);
     assert_valid_xml_svg(&out.svg);
 }
 
 #[test]
-fn two_line_bar_wrap_and_full_width_deps_fallback() {
+fn two_line_bar_wrap_and_88_port_full_width_deps_fallback() {
     let world =
         parse_world_str("| Key | Writer |\n|---|---|\n| `records` | `very-long-service-name` |\n");
     let mut ports = String::new();
-    for i in 0..18 {
-        ports.push_str(&format!("- `external_port_endpoint_{i:02}.invoke`\n"));
+    for i in 0..88 {
+        ports.push_str(&format!("- `port_{i:02}.call`\n"));
     }
     let md = format!(
         r#"# Very long module name
@@ -316,11 +408,78 @@ fn two_line_bar_wrap_and_full_width_deps_fallback() {
     .expect("renders");
     assert!(out.problems.is_empty(), "{:?}", out.problems);
     assert!(out.stacked, "expected full-width dependencies fallback");
+    assert!(
+        out.height <= 1200,
+        "full-width fallback should keep 88 ports compact, got {}px",
+        out.height
+    );
     assert_valid_xml_svg(&out.svg);
 }
 
 #[test]
-fn draw_paths_writes_then_checks_fresh_stale_and_missing() {
+fn out_dir_preserves_relative_paths_for_same_stem_prompts_and_rejects_collisions() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let p1 = root.join("prompts/phone/pairing.prompt.md");
+    let p2 = root.join("prompts/relay/pairing.prompt.md");
+    fs::create_dir_all(p1.parent().unwrap()).unwrap();
+    fs::create_dir_all(p2.parent().unwrap()).unwrap();
+    let body = |op: &str| {
+        format!(
+            "# Pairing\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Operations\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `{op}` | `code` | `ok` |\n\n</details>\n"
+        )
+    };
+    fs::write(&p1, body("phone_pair")).unwrap();
+    fs::write(&p2, body("relay_pair")).unwrap();
+
+    let out_dir = root.join("cards-out");
+    let report = draw_paths_in(
+        root,
+        &[PathBuf::from("prompts")],
+        &DrawOptions {
+            check: false,
+            theme: Theme::Auto,
+            out_dir: Some(out_dir.clone()),
+        },
+    )
+    .unwrap();
+    assert!(report.ok);
+    assert_eq!(report.written, 2);
+    let svg1 = fs::read_to_string(out_dir.join("phone/pairing.prompt.svg")).unwrap();
+    let svg2 = fs::read_to_string(out_dir.join("relay/pairing.prompt.svg")).unwrap();
+    assert!(svg1.contains("phone_pair"));
+    assert!(svg2.contains("relay_pair"));
+
+    // Two external files outside cwd sharing the same `<part>/<stem>` collide and fail closed BEFORE writing.
+    let ext_a = tempdir().unwrap();
+    let ext_b = tempdir().unwrap();
+    let fa = ext_a.path().join("shared/pairing.prompt.md");
+    let fb = ext_b.path().join("shared/pairing.prompt.md");
+    fs::create_dir_all(fa.parent().unwrap()).unwrap();
+    fs::create_dir_all(fb.parent().unwrap()).unwrap();
+    fs::write(&fa, body("op_a")).unwrap();
+    fs::write(&fb, body("op_b")).unwrap();
+
+    let collision_out = root.join("collision-out");
+    let err = draw_paths_in(
+        root,
+        &[fa, fb],
+        &DrawOptions {
+            check: false,
+            theme: Theme::Auto,
+            out_dir: Some(collision_out.clone()),
+        },
+    )
+    .unwrap_err();
+    assert!(err.message.contains("collision"), "{err}");
+    assert!(
+        !collision_out.exists(),
+        "collision must fail closed before writing any files"
+    );
+}
+
+#[test]
+fn draw_paths_detects_missing_stale_and_orphan_cards() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path().join("prompts/demo");
     fs::create_dir_all(&dir).unwrap();
@@ -330,7 +489,6 @@ fn draw_paths_writes_then_checks_fresh_stale_and_missing() {
         "# Calc\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Operations\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `add` | `{ a, b }` | `sum` |\n\n</details>\n",
     )
     .unwrap();
-    // Helper without table -> skipped cleanly
     fs::write(dir.join("notes.prompt.md"), "# Notes\n\nJust prose.\n").unwrap();
 
     // Missing in --check mode -> ok = false, missing = 1
@@ -385,6 +543,34 @@ fn draw_paths_writes_then_checks_fresh_stale_and_missing() {
     assert!(!r_stale.ok);
     assert_eq!(r_stale.stale, 1);
     assert_eq!(r_stale.cards[0].status, CardStatus::Stale);
+
+    // Remove `<details>` table from calc.prompt.md while calc.prompt.svg stays on disk -> ORPHAN!
+    fs::write(&prompt, "# Calc\n\nTable removed.\n").unwrap();
+    let r_orphan_removed_table = draw_paths(
+        &[tmp.path().to_path_buf()],
+        &DrawOptions {
+            check: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!r_orphan_removed_table.ok);
+    assert_eq!(r_orphan_removed_table.orphan, 1);
+    assert_eq!(r_orphan_removed_table.cards[0].status, CardStatus::Orphan);
+
+    // Also detect dangling .prompt.svg with no .prompt.md at all.
+    fs::remove_file(&prompt).unwrap();
+    let r_orphan_dangling = draw_paths(
+        &[tmp.path().to_path_buf()],
+        &DrawOptions {
+            check: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!r_orphan_dangling.ok);
+    assert_eq!(r_orphan_dangling.orphan, 1);
+    assert_eq!(r_orphan_dangling.cards[0].status, CardStatus::Orphan);
 }
 
 #[test]
@@ -478,6 +664,51 @@ fn ui_controls_with_tag_ids_and_screen_state() {
 }
 
 #[test]
+fn ten_domain_archetypes_and_unicode_stress_render_zero_problems_zero_crossings() {
+    let domains: &[(&str, &str)] = &[
+        (
+            "prompts/math/stats.prompt.md",
+            "## Functions\n\n| Function | Takes | Returns |\n|---|---|---|\n| `mean` | `numbers[]` | `float` |\n| `median` | `numbers[]` | `float` |",
+        ),
+        (
+            "prompts/ai/agent.prompt.md",
+            "## Tools\n\n| Tool | Takes | Returns |\n|---|---|---|\n| `search_docs` | `{ query, limit }` | `results[]` |\n| `summarize` | `doc_text` | `summary` |",
+        ),
+        (
+            "prompts/webhooks/stripe.prompt.md",
+            "## Events\n\n| Event | Takes | Returns |\n|---|---|---|\n| `invoice.paid` | `webhook_payload` | `ack` |\n| `charge.failed` | `webhook_payload` | `alert` |",
+        ),
+        (
+            "prompts/auth/oauth.prompt.md",
+            "## Routes\n\n| Route | Takes | Returns |\n|---|---|---|\n| `POST /oauth/token` | `{ grant_type, code, verifier }` | `{ access_token, refresh_token }` |\n| `POST /oauth/revoke` | `{ token }` | `204` |",
+        ),
+        (
+            "prompts/messaging/queue.prompt.md",
+            "## Jobs\n\n| Job | Takes | Returns |\n|---|---|---|\n| `deliver_email` | `message_id` | `delivered` |\n| `retry_dead_letter` | `batch_id` | `requeued_count` |",
+        ),
+        (
+            "prompts/i18n/unicode.prompt.md",
+            "## Operations\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `format_label` | `日本語テキスト — greeting` | `formatted_label` |",
+        ),
+    ];
+    for (path, section) in domains {
+        let md = format!(
+            "# Demo\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n{section}\n\n</details>\n"
+        );
+        let out = render_prompt_str(Path::new(path), &md, &HashMap::new(), Theme::Auto)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{path} must render"));
+        assert!(
+            out.problems.is_empty(),
+            "{path}: problems: {:?}",
+            out.problems
+        );
+        assert_eq!(out.crossings, 0, "{path}: crossings");
+        assert_valid_xml_svg(&out.svg);
+    }
+}
+
+#[test]
 fn skips_hidden_fixture_and_build_folders_cleanly() {
     let tmp = tempdir().unwrap();
     let hidden = tmp.path().join(".hidden/a.prompt.md");
@@ -488,7 +719,7 @@ fn skips_hidden_fixture_and_build_folders_cleanly() {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(
             p,
-            "# Demo\n\n## Operations\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `go` | `x` | `y` |\n",
+            "# Demo\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Operations\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `go` | `x` | `y` |\n\n</details>\n",
         )
         .unwrap();
     }
