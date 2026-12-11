@@ -515,7 +515,7 @@ fn parse_windows_pathext(pathext: Option<&str>) -> Vec<String> {
     exts
 }
 
-fn find_executable_in_dir(
+pub(crate) fn find_executable_in_dir(
     folder: &Path,
     name: &str,
     pathext: Option<&str>,

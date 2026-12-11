@@ -24,6 +24,7 @@ const CHOICES_13: &[&str] = &["autopilot", "all"];
 const JIT_PROVIDERS: &[&str] = &["codex", "claude", "pdd-codex", "pdd-claude"];
 const DRAW_THEMES: &[&str] = &["auto", "light", "dark"];
 const EXPECT_MATCH_MODES: &[&str] = &["substring", "regex", "exit-nonzero"];
+const INSTALL_TOOLS: &[&str] = &["herdr"];
 const DIRECT_RUN_OPTIONS: &[OptionSpec] = &[
     OptionSpec::flag("--product"),
     OptionSpec::text("--parts"),
@@ -319,6 +320,20 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::hidden_flag("--main")],
         forms: &[HelpForm { form: "pdd update [--dry-run]", description: "Update pdd through npm, Volta, uv tool, or pipx and refresh skills." }],
+        hidden_forms: &[],
+    },
+    RouteSpec {
+        id: "install",
+        prefix: &["install"],
+        local: "install",
+        quiet: &[],
+        removed: &[],
+        implies: &[],
+        passthrough: false,
+        topics: &[],
+        operands: &[OperandSpec { name: "tool", ty: OperandType::TextWithChoices(INSTALL_TOOLS), optional: true, repeat: false }],
+        options: &[OptionSpec::flag("--dry-run"), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd install <tool> [--dry-run] [--json]", description: "Install optional companion tools (supported: herdr). Checks whether the tool is already installed before running the official platform installer; pass --dry-run to preview the command without executing." }],
         hidden_forms: &[],
     },
     RouteSpec {

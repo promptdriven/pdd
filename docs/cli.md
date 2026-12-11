@@ -24,7 +24,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 
 | Group | Commands |
 |---|---|
-| [Set up your machine and repo](#set-up-your-machine-and-repo) | `pdd setup`, `pdd init`, `pdd status`, `pdd owner`, `pdd update`, `pdd doctor` |
+| [Set up your machine and repo](#set-up-your-machine-and-repo) | `pdd setup`, `pdd init`, `pdd status`, `pdd owner`, `pdd update`, `pdd install`, `pdd doctor` |
 | [Check, run and prove prompts](#check-run-and-prove-prompts) | `pdd lint`, `pdd draw`, `pdd test`, `pdd prove`, `pdd run <PROMPT.md\|STORY\|.>` |
 | [Autopilot on this machine](#autopilot-on-this-machine) | `pdd autopilot`, `pdd metrics` |
 | [Prompt Interpreter MCP tools](#prompt-interpreter-mcp-tools) | `pdd mcp` |
@@ -43,6 +43,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | `pdd status --changed [PATH...] [--from RANGE] [--branch] [--all] [--check] [--json]` | Inspect changed code files against their owning prompts and changed symbols using local Git and working files only (read-only, zero AI calls). --from, --branch, or --check implies --changed; --check fails with exit 1 on broken ownership links or stale legacy hashes. |
 | `pdd owner <file...> [--json]` | Show which prompt owns each file from top-of-file // Prompt: headers or pdd-bindings.json (also reads legacy Generated from headers); local files only. |
 | `pdd update [--dry-run]` | Update pdd through npm, Volta, uv tool, or pipx and refresh skills. |
+| `pdd install <tool> [--dry-run] [--json]` | Install optional companion tools (supported: herdr). Checks whether the tool is already installed before running the official platform installer; pass --dry-run to preview the command without executing. |
 | `pdd doctor [--json]` | Run read-only health checks for Node (>= 22.16.0), competing pdd installs, login-shell PATH splits, legacy shell blocks, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found. |
 | `pdd request-access [--accept-terms --use-case CASE \| --status \| --wait]` | Request PDD Cloud access, check waitlist status, or wait for review. |
 | `pdd uninstall [--yes] [--dry-run] [--skills-dir PATH]` | Cleanly remove PDD skills, MCP registrations, managed runtime-client cache, PDD state folder, and legacy shell blocks without touching your own ~/.claude or ~/.codex data. |
@@ -57,6 +58,8 @@ While a newer npm release is publishing, PDD uses the latest version npm has ava
 Run `pdd init` to set up repository instructions explicitly, including in scripts and CI. It works from any directory in the Git worktree and uses the current directory outside Git.
 
 `pdd status`, `pdd owner` and `pdd doctor` only read. They make no network call and no AI call.
+
+`pdd install herdr [--dry-run] [--json]` installs optional Herdr Mission-Control using its official platform installer (`curl -fsSL https://herdr.dev/install.sh | sh` on Linux/macOS, or `powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"` on Windows). It checks `PATH` (and `~/.local/bin/herdr` on Unix) first and skips re-installing when `herdr` is already present. Pass `--dry-run` to preview the command without executing it, or `--json` for structured JSON output.
 
 More detail: [Setup, skills and health checks](cli-internals.md#setup-skills-and-health-checks), [Inspect authored files](cli-internals.md#inspect-authored-files), [Find the prompt that owns a file](cli-internals.md#find-the-prompt-that-owns-a-file), [Inspect changed code files](cli-internals.md#inspect-changed-code-files-against-owning-prompts).
 

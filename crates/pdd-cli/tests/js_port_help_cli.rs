@@ -261,6 +261,7 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
         "init",
         "doctor",
         "update",
+        "install",
         "mcp",
         "jobs",
         "accounts",
@@ -367,7 +368,7 @@ fn single_dash_help_routes_and_unknown_command_names_are_clean() {
         assert_eq!(short.stdout, pdd(&sb, &[family, "--help"]).stdout);
         assert!(short.stdout.contains(&format!("pdd {family}")));
     }
-    for (word, shown) in [("install", "\"install\""), ("se\x1btup", "\"se tup\"")] {
+    for (word, shown) in [("deploy", "\"deploy\""), ("se\x1btup", "\"se tup\"")] {
         let out = pdd(&sb, &[word]);
         assert_eq!(out.code, 2, "{word:?}");
         assert_eq!(out.stdout, "");
