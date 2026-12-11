@@ -31,7 +31,7 @@ static TRAILING_SPACES: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)[ \t]+(?:\r?
 static BLANK_LINES: LazyLock<Regex> = LazyLock::new(|| re(r"\n{3,}"));
 static EXECUTABLE: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?im)^##\s+(?:public\s+)?operations?\b|^###\s+`[a-z][a-z0-9_]*`\s*$|^-\s+\*\*(?:required\s+)?input\b|^own\s+\S+",
+        r"(?im)^##\s+(?:public\s+)?(?:operations?|interface|commands?|controls?|routes?|triggers?|port\s+bindings|external\s+ports|screen\s+state|shared\s+state)\b|^###\s+`[a-z][a-z0-9_-]*`\s*$|^-\s+\*\*(?:required\s+)?input\b|^own\s+\S+|<summary\b[^>]*>\s*Inputs,\s*outputs\s*&(?:amp;)?\s*dependencies\s*</summary\s*>|^\|\s*(?:Operation|Command|Control|Route|Trigger)\s*\|",
     )
 });
 

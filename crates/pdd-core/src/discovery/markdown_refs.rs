@@ -1,7 +1,6 @@
+use crate::ownership::is_blocked_secret_path;
 use crate::prompt_meta::{interface_blocks, strip_prompt_metadata_preserving_lines};
-use pdd_infra::path::{
-    is_blocked_secret_path, is_canonical_repo_path, join_posix, posix_basename, posix_dirname,
-};
+use pdd_infra::path::{is_canonical_repo_path, join_posix, posix_basename, posix_dirname};
 use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -35,6 +34,7 @@ pub struct PromptFrontmatter {
     pub has_frontmatter: bool,
     pub kind: Option<String>,
     pub reason: Option<String>,
+    pub prompt_svg: Option<bool>,
     pub error: Option<&'static str>,
 }
 
@@ -62,8 +62,8 @@ fn unquote_frontmatter_scalar(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// Parse optional leading YAML frontmatter (`kind: native-only`, `reason: ...`),
-/// matching `@promptdriven/runtime-client` `parsePromptFrontmatter`.
+/// Parse optional leading YAML frontmatter (`kind: native-only`, `reason: ...`, `prompt_svg: false`),
+/// matching `@promptdriven/runtime-client` `parsePromptFrontmatter` and `pdd draw`.
 pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
     let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
     if !stripped.starts_with("---") {
@@ -71,6 +71,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
             has_frontmatter: false,
             kind: None,
             reason: None,
+            prompt_svg: None,
             error: None,
         };
     }
@@ -81,6 +82,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
             has_frontmatter: false,
             kind: None,
             reason: None,
+            prompt_svg: None,
             error: None,
         };
     };
@@ -92,6 +94,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
             has_frontmatter: true,
             kind: None,
             reason: None,
+            prompt_svg: None,
             error: Some("interface-kind-invalid"),
         };
     };
@@ -102,6 +105,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
 
     let mut kind: Option<String> = None;
     let mut reason: Option<String> = None;
+    let mut prompt_svg: Option<bool> = None;
     for raw_line in body.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
@@ -113,6 +117,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
                 has_frontmatter: true,
                 kind,
                 reason,
+                prompt_svg,
                 error: Some("interface-kind-invalid"),
             };
         };
@@ -121,21 +126,47 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
         match key {
             "kind" if kind.is_none() => kind = Some(val),
             "reason" if reason.is_none() => reason = Some(val),
+            "prompt_svg" if prompt_svg.is_none() => {
+                if val.eq_ignore_ascii_case("true") {
+                    prompt_svg = Some(true);
+                } else if val.eq_ignore_ascii_case("false") {
+                    prompt_svg = Some(false);
+                } else {
+                    return PromptFrontmatter {
+                        has_frontmatter: true,
+                        kind,
+                        reason,
+                        prompt_svg,
+                        error: Some("interface-kind-invalid"),
+                    };
+                }
+            }
             _ => {
                 return PromptFrontmatter {
                     has_frontmatter: true,
                     kind,
                     reason,
+                    prompt_svg,
                     error: Some("interface-kind-invalid"),
                 };
             }
         }
+    }
+    if kind.is_none() && reason.is_none() && prompt_svg.is_some() {
+        return PromptFrontmatter {
+            has_frontmatter: true,
+            kind: None,
+            reason: None,
+            prompt_svg,
+            error: None,
+        };
     }
     if kind.as_deref() != Some("native-only") {
         return PromptFrontmatter {
             has_frontmatter: true,
             kind,
             reason,
+            prompt_svg,
             error: Some("interface-kind-invalid"),
         };
     }
@@ -149,6 +180,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
             has_frontmatter: true,
             kind,
             reason,
+            prompt_svg,
             error: Some("native-reason-missing"),
         };
     }
@@ -156,6 +188,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
         has_frontmatter: true,
         kind,
         reason: clean_reason,
+        prompt_svg,
         error: None,
     }
 }
@@ -519,7 +552,8 @@ fn slice_h2_section<'a>(
     let rest_raw = &prose[m.end()..];
     let rest_masked = &masked[m.end()..];
     static NEXT_HEADING_RE: OnceLock<Regex> = OnceLock::new();
-    let next_re = NEXT_HEADING_RE.get_or_init(|| Regex::new(r"(?m)^#{1,2}[ \t]+").expect("re"));
+    let next_re = NEXT_HEADING_RE
+        .get_or_init(|| Regex::new(r"(?im)^#{1,2}[ \t]+|^ {0,3}</details\s*>").expect("re"));
     if let Some(end_m) = next_re.find(rest_masked) {
         Some((&rest_raw[..end_m.start()], &rest_masked[..end_m.start()]))
     } else {
@@ -717,6 +751,17 @@ fn is_bullet_file_path(path: &str) -> bool {
         || has_common_file_extension(path)
 }
 
+/// Returns true for generated visual card SVGs (`*.prompt.svg`, `*.arch.svg`) that are
+/// human-facing diagrams only and must never be uploaded to the Prompt Interpreter
+/// (only `*.ui.svg` appearance drawings are uploaded).
+pub fn is_excluded_prompt_svg_target(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let without_frag = trimmed.split(['#', '?']).next().unwrap_or("");
+    let decoded = percent_decode_uri(without_frag).unwrap_or_else(|| without_frag.to_string());
+    let lower = posix_basename(&decoded).to_ascii_lowercase();
+    lower.ends_with(".prompt.svg") || lower.ends_with(".arch.svg")
+}
+
 fn markdown_context_raw_parts(
     prose: &str,
     masked: &str,
@@ -733,6 +778,7 @@ fn markdown_context_raw_parts(
 
     let mut paths = markdown_links(deps_masked, defs, false);
     paths.extend(markdown_links(masked, defs, true));
+    paths.retain(|p| !is_excluded_prompt_svg_target(p));
 
     if deps_raw.contains('`') {
         static BULLET_CODE_RE: OnceLock<Regex> = OnceLock::new();
@@ -748,7 +794,7 @@ fn markdown_context_raw_parts(
                 .is_some_and(|s| s.starts_with(prefix))
             {
                 let p = &cap[1];
-                if is_bullet_file_path(p) {
+                if is_bullet_file_path(p) && !is_excluded_prompt_svg_target(p) {
                     paths.push(p.to_string());
                 }
             }
@@ -885,8 +931,11 @@ pub fn markdown_context_references_with_skips(
     };
     let mut seen = BTreeSet::new();
     for raw in markdown_context_raw(text) {
+        if is_excluded_prompt_svg_target(&raw) {
+            continue;
+        }
         if let Some(resolved) = resolve_context_path(&raw, from_path, visible_set) {
-            if allowed(&resolved) {
+            if !is_excluded_prompt_svg_target(&resolved) && allowed(&resolved) {
                 seen.insert((resolved, fragment(&raw)));
             }
         }

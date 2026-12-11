@@ -61,6 +61,7 @@ fn sandbox() -> Sandbox {
     .find(|p| Path::new(p).is_file())
     .expect("git");
     symlink(git, tools.join("git")).unwrap();
+    make_exec(&tools.join("node"), "#!/bin/sh\necho v22.16.0\n");
     Sandbox {
         _tmp: tmp,
         root,
@@ -78,6 +79,7 @@ impl Sandbox {
             ("PATH", s(&self.tools)),
             ("PDD_NO_UPDATE_CHECK", "1".to_string()),
             ("PDD_PATH_DIAG_DONE", "1".to_string()),
+            ("PDD_RUNTIME_CLIENT_NO_INSTALL", "1".to_string()),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
@@ -309,7 +311,7 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
     for root in ["~/.agents/skills", "~/.claude/skills"] {
         assert!(
             out.contains(&format!(
-                "Installed 2 PDD skills to {root}: pdd, pdd-autopilot\n"
+                "Installed 2 PDD skills to {root}: pdd, autopilot\n"
             )),
             "{out}"
         );
@@ -319,7 +321,7 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
         "{out}"
     );
     assert!(
-        out.contains("Done!") && out.contains("$pdd (Codex)"),
+        out.contains("Needs action") && out.contains("$pdd") && out.contains("/autopilot"),
         "{out}"
     );
     assert!(
@@ -352,7 +354,8 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
     make_exec(&sb.tools.join("gh"), "#!/bin/sh\nexit 1\n");
     let (_, out, _) = text(&pdd(&sb.project, &env, &["setup"]));
     assert!(
-        out.contains("not signed in") && !out.contains("not installed"),
+        out.contains("GitHub CLI (gh) is not signed in")
+            && !out.contains("GitHub CLI (gh) is not installed"),
         "{out}"
     );
     let (_, out, _) = text(&pdd(
@@ -383,7 +386,7 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
     assert_eq!(code, Some(0), "{err}");
     assert!(
         out.contains(&format!(
-            "Installed 2 PDD skills to {}: pdd, pdd-autopilot\n",
+            "Installed 2 PDD skills to {}: pdd, autopilot\n",
             config.join("skills").display()
         )),
         "{out}"
@@ -885,4 +888,183 @@ fn setup_refuses_invalid_or_changed_preview_and_keeps_machine_setup() {
     );
     assert_eq!(read(&agents), "Edited during preview\n");
     assert!(!claude.exists());
+}
+
+#[test]
+fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
+    let sb = sandbox();
+    fs::create_dir_all(sb.home.join(".codex")).unwrap();
+    write(&sb.home.join(".codex/config.toml"), "model = \"o3\"\n");
+    write(&sb.home.join(".local/state/pdd/lease.json"), "{}\n");
+    write(
+        &sb.home.join(
+            ".pdd/runtime-client/current/node_modules/@promptdriven/runtime-client/package.json",
+        ),
+        "{\"name\":\"@promptdriven/runtime-client\",\"version\":\"2.4.0\"}\n",
+    );
+    write(&sb.home.join(".claude/history.jsonl"), "{\"keep\":true}\n");
+
+    let env = sb.env(&[("PDD_RUNTIME_CLIENT_NO_INSTALL", "1")]);
+
+    // 1. 6-step setup wizard runs cleanly, reports Needs action when gh/agents are missing,
+    //    and shows BOTH ways to work (CLI + agents).
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["setup", "--yes"]));
+    assert_eq!(code, Some(0), "{err}");
+    for needle in [
+        "Step 1/6 — Prerequisites",
+        "Step 2/6 — PDD Cloud access",
+        "Step 3/6 — Agent skills (/pdd & /autopilot)",
+        "Step 4/6 — MCP tools & runtime client",
+        "Step 5/6 — AI agents & accounts",
+        "Step 6/6 — Setup complete — Needs action",
+        "Two ways to work with PDD",
+        "pdd init",
+        "pdd draw",
+        "pdd lint",
+        "pdd test",
+        "pdd run <PROMPT.md|STORY|.>",
+        "pdd accounts add --provider <claude|codex|agy>",
+        "pdd claude",
+        "pdd codex",
+        "pdd agy",
+        "/pdd",
+        "$pdd",
+        "/autopilot",
+        "$autopilot",
+    ] {
+        assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
+    }
+    assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
+    assert!(sb.home.join(".agents/skills/autopilot/SKILL.md").is_file());
+    assert!(read(&sb.home.join(".codex/config.toml")).contains("[mcp_servers.pdd]"));
+
+    // Seed a legacy auto-switch shell block after setup so we can prove non-allowlisted commands
+    // (`request-access`, `uninstall --dry-run`) NEVER silently rewrite `~/.zshrc`.
+    let zshrc_with_legacy = "export PATH=\"$HOME/bin:$PATH\"\n\n# >>> pdd accounts auto >>>\ncodex() { pdd-codex \"$@\"; }\n# <<< pdd accounts auto <<<\n";
+    write(&sb.home.join(".zshrc"), zshrc_with_legacy);
+
+    // 2. request-access rejects conflicting or non-interactive missing-consent args cleanly (exit 2)
+    //    WITHOUT silently mutating ~/.zshrc.
+    let (code, _, err) = text(&pdd(&sb.project, &env, &["request-access"]));
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(read(&sb.home.join(".zshrc")), zshrc_with_legacy);
+    let (code, _, err) = text(&pdd(
+        &sb.project,
+        &env,
+        &["request-access", "--status", "--wait"],
+    ));
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(read(&sb.home.join(".zshrc")), zshrc_with_legacy);
+
+    // 3. uninstall --dry-run previews without modifying anything (including ~/.zshrc!).
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["uninstall", "--dry-run"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Dry run: no files were changed"), "{out}");
+    assert!(out.contains("Legacy shell block:"), "{out}");
+    assert_eq!(read(&sb.home.join(".zshrc")), zshrc_with_legacy);
+    assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
+    assert!(sb.home.join(".local/state/pdd/lease.json").is_file());
+
+    // 4. uninstall without --yes fails safely in non-interactive mode (exit 2) without changing files.
+    let (code, _, err) = text(&pdd(&sb.project, &env, &["uninstall"]));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
+
+    // 5. uninstall --yes cleanly removes skills, MCP entry, runtime-client cache, state dir, and shell block.
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["uninstall", "--yes"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Removed:"), "{out}");
+    assert!(out.contains("npm uninstall -g @promptdriven/pdd"), "{out}");
+    assert!(!sb.home.join(".agents/skills/pdd").exists());
+    assert!(!sb.home.join(".claude/skills/pdd").exists());
+    assert!(!sb.home.join(".pdd/runtime-client").exists());
+    assert!(!sb.home.join(".local/state/pdd").exists());
+    assert!(!read(&sb.home.join(".codex/config.toml")).contains("[mcp_servers.pdd]"));
+    assert!(read(&sb.home.join(".codex/config.toml")).contains("model = \"o3\""));
+    assert!(!read(&sb.home.join(".zshrc")).contains("pdd accounts auto"));
+    assert!(read(&sb.home.join(".zshrc")).contains("export PATH"));
+    assert_eq!(
+        read(&sb.home.join(".claude/history.jsonl")),
+        "{\"keep\":true}\n"
+    );
+
+    // 6. Second uninstall run on an already-clean machine exits 0 cleanly even WITHOUT --yes!
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["uninstall"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Nothing left to remove"), "{out}");
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["uninstall", "--yes"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Nothing left to remove"), "{out}");
+}
+
+#[test]
+fn p0_3_derive_package_root_resolves_platform_package_and_handoff_runs_on_common_commands() {
+    // 1. Both hoisted and nested @promptdriven/pdd-<platform>/bin/pdd resolve to @promptdriven/pdd
+    //    even when PDD_PACKAGE_ROOT is absent (un-updated 0.1.68 MCP configs).
+    for hoisted in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let main_pkg = root.join("lib/node_modules/@promptdriven/pdd");
+        let plat_pkg = if hoisted {
+            root.join("lib/node_modules/@promptdriven/pdd-linux-arm64")
+        } else {
+            main_pkg.join("node_modules/@promptdriven/pdd-linux-arm64")
+        };
+        write(
+            &main_pkg.join("package.json"),
+            r#"{"name":"@promptdriven/pdd","version":"0.2.0"}"#,
+        );
+        write(
+            &plat_pkg.join("package.json"),
+            r#"{"name":"@promptdriven/pdd-linux-arm64","version":"0.2.0"}"#,
+        );
+        let plat_bin = plat_pkg.join("bin/pdd");
+        make_exec(&plat_bin, "#!/bin/sh\nexit 0\n");
+
+        let empty_env = BTreeMap::new();
+        let derived = pdd_cli::derive_package_root(&empty_env, Some(&plat_bin));
+        assert_eq!(
+            derived.as_deref(),
+            Some(main_pkg.as_path()),
+            "hoisted={hoisted}"
+        );
+    }
+
+    // 2. When a legacy 0.1.68 -> current handoff fingerprint exists (pdd-autopilot stamped
+    //    with current VERSION and autopilot missing), `pdd doctor` stays strictly read-only,
+    //    while common commands like `pdd autopilot` immediately complete the handoff.
+    let sb = sandbox();
+    let agents_skills = sb.home.join(".agents/skills");
+    write(
+        &agents_skills.join("pdd-autopilot/SKILL.md"),
+        &format!("---\nname: pdd-autopilot\nmetadata:\n  pdd-skills: {VERSION}\n---\nLegacy.\n"),
+    );
+    write(
+        &agents_skills.join("pdd-autopilot/.pdd-skill.json"),
+        &json!({"package": "pdd", "version": VERSION, "digest": "legacy"}).to_string(),
+    );
+    let env = sb.env(&[]);
+
+    // `pdd doctor` must stay strictly read-only and NOT mutate skills on disk.
+    let _doc = pdd(&sb.project, &env, &["doctor", "--json"]);
+    assert!(
+        agents_skills.join("pdd-autopilot").is_dir(),
+        "doctor must stay strictly read-only"
+    );
+    assert!(
+        !agents_skills.join("autopilot").exists(),
+        "doctor must not create autopilot skill"
+    );
+
+    // Running a common post-update command (`pdd autopilot`) completes the handoff cleanly.
+    let (code, _, err) = text(&pdd(&sb.project, &env, &["autopilot", "--json"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        agents_skills.join("autopilot/SKILL.md").is_file(),
+        "handoff must install /autopilot"
+    );
+    assert!(
+        !agents_skills.join("pdd-autopilot").exists(),
+        "handoff must remove retired pdd-autopilot"
+    );
 }

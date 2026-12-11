@@ -8,7 +8,6 @@
 
 use pdd_infra::fs_safe::short_hash;
 use pdd_metrics::core::tz::parse_timestamp_ms;
-use pdd_metrics::metrics::command::run_metrics;
 use pdd_metrics::metrics::universal::{
     bucket_day_for_ms, calculate_universal_metrics_report,
     calculate_universal_metrics_report_with_scope, classify_ledger_run,
@@ -362,8 +361,8 @@ fn universal_run_metrics_machine_json_and_20char_ledger() {
     assert_eq!(parsed["runs"]["other"], json!(1));
     assert_eq!(parsed["runs"]["prRateEligiblePct"], json!(50.0));
 
-    // 2. Calling `run_metrics` with universal flags delegates cleanly
-    let out = run_metrics(
+    // 2. Calling `run_universal_metrics` with explicit flags overrides machine config
+    let out = run_universal_metrics(
         &[
             "--repo".to_string(),
             repo.to_string(),
@@ -374,12 +373,12 @@ fn universal_run_metrics_machine_json_and_20char_ledger() {
             "--window".to_string(),
             "today".to_string(),
             "--json".to_string(),
+            "--offline".to_string(),
         ],
         dir.path(),
         Some(&state_root),
         &env,
         Some(now_ms),
-        true,
     );
     assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
     let p2: Value = serde_json::from_str(&out.stdout).unwrap();

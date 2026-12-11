@@ -1,9 +1,9 @@
 pub mod screen_compare;
-pub mod screen_design;
 pub mod screen_snapshot_js;
+mod svg_appearance;
 pub mod svg_xml;
 
-use crate::ui::svg_xml::{classify_svg_error_code, safe_read, validate_svg_xml};
+use crate::ui::svg_xml::{classify_svg_error_code, safe_read, validate_svg_xml_with_location};
 use pdd_core::discovery::markdown_refs::{appearance_path_candidates, appearance_references};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -87,9 +87,36 @@ enum DrawingCheck {
     Err {
         missing_or_case: bool,
         code: &'static str,
+        line: usize,
         part: String,
         message: String,
     },
+}
+
+impl DrawingCheck {
+    fn from_source(source: Result<String, String>) -> Self {
+        match source {
+            Ok(raw) => match validate_svg_xml_with_location(&raw) {
+                Ok(_) => Self::Ok,
+                Err((part, message, line)) => Self::Err {
+                    missing_or_case: false,
+                    code: classify_svg_error_code(part, &message),
+                    line,
+                    part: part.to_string(),
+                    message,
+                },
+            },
+            Err(message) => Self::Err {
+                missing_or_case: ["No such file", "not found", "os error 2", "ENOENT"]
+                    .iter()
+                    .any(|needle| message.contains(needle)),
+                code: "svg-invalid-xml",
+                line: 1,
+                part: "drawing".to_string(),
+                message,
+            },
+        }
+    }
 }
 
 pub fn collect_svg_layout_findings(
@@ -196,6 +223,7 @@ pub fn collect_svg_layout_findings(
                             DrawingCheck::Err {
                                 missing_or_case: true,
                                 code: "svg-invalid-xml",
+                                line: 1,
                                 part: "drawing".to_string(),
                                 message: format!(
                                     "case mismatch: linked as \"{drawing}\" but Git-visible file is \"{ci}\" (fails on case-sensitive Linux CI)"
@@ -205,54 +233,10 @@ pub fn collect_svg_layout_findings(
                             DrawingCheck::Ok
                         }
                     } else {
-                        match read_repo_file(&drawing, &policy) {
-                            Ok(raw) => match validate_svg_xml(&raw) {
-                                Ok(_) => DrawingCheck::Ok,
-                                Err((part, msg)) => DrawingCheck::Err {
-                                    missing_or_case: false,
-                                    code: classify_svg_error_code(part, &msg),
-                                    part: part.to_string(),
-                                    message: msg,
-                                },
-                            },
-                            Err(msg) => {
-                                let is_missing = msg.contains("No such file")
-                                    || msg.contains("not found")
-                                    || msg.contains("os error 2")
-                                    || msg.contains("ENOENT");
-                                DrawingCheck::Err {
-                                    missing_or_case: is_missing,
-                                    code: "svg-invalid-xml",
-                                    part: "drawing".to_string(),
-                                    message: msg,
-                                }
-                            }
-                        }
+                        DrawingCheck::from_source(read_repo_file(&drawing, &policy))
                     }
                 } else {
-                    match read_repo_file(&drawing, &policy) {
-                        Ok(raw) => match validate_svg_xml(&raw) {
-                            Ok(_) => DrawingCheck::Ok,
-                            Err((part, msg)) => DrawingCheck::Err {
-                                missing_or_case: false,
-                                code: classify_svg_error_code(part, &msg),
-                                part: part.to_string(),
-                                message: msg,
-                            },
-                        },
-                        Err(msg) => {
-                            let is_missing = msg.contains("No such file")
-                                || msg.contains("not found")
-                                || msg.contains("os error 2")
-                                || msg.contains("ENOENT");
-                            DrawingCheck::Err {
-                                missing_or_case: is_missing,
-                                code: "svg-invalid-xml",
-                                part: "drawing".to_string(),
-                                message: msg,
-                            }
-                        }
-                    }
+                    DrawingCheck::from_source(read_repo_file(&drawing, &policy))
                 };
                 check_cache.insert(drawing.clone(), res.clone());
                 res
@@ -261,6 +245,7 @@ pub fn collect_svg_layout_findings(
             if let DrawingCheck::Err {
                 missing_or_case,
                 code,
+                line,
                 part,
                 message,
             } = checked
@@ -281,12 +266,10 @@ pub fn collect_svg_layout_findings(
                 let target_line = if target_path == prompt.as_str() {
                     line_no
                 } else {
-                    1
+                    line
                 };
                 let fix = if code == "svg-unsafe-content" {
-                    format!(
-                        "Remove active scripts, event handlers, unsafe DOCTYPE/entities, or external URLs from {drawing}"
-                    )
+                    format!("Remove or replace the refused SVG feature in {drawing}")
                 } else if code == "svg-invalid-viewbox" {
                     format!(
                         "Set a valid finite positive viewBox (e.g. viewBox=\"0 0 800 600\") on the root <svg> in {drawing}"
@@ -312,24 +295,4 @@ pub fn collect_svg_layout_findings(
         st.drawings = validated_drawings.len();
     }
     findings
-}
-
-pub fn lint_svg_layouts(
-    req: &SvgLayoutRequest<'_>,
-    read_cache: Option<&HashMap<String, Option<String>>>,
-    stats_out: Option<&mut SvgLayoutStats>,
-) -> Vec<String> {
-    let findings = collect_svg_layout_findings(
-        &SvgLayoutRequest {
-            skip_missing_drawing: false,
-            ..*req
-        },
-        read_cache,
-        stats_out,
-    );
-    let mut lines: BTreeSet<String> = BTreeSet::new();
-    for f in findings {
-        lines.insert(format!("Warning: {}.", f.detail()));
-    }
-    lines.into_iter().collect()
 }

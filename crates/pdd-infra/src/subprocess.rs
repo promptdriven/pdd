@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -77,15 +77,6 @@ fn signal_name(sig: i32) -> String {
         libc::SIGALRM => "SIGALRM".to_string(),
         libc::SIGTERM => "SIGTERM".to_string(),
         other => format!("SIG{other}"),
-    }
-}
-
-pub fn signal_to_exit_code(signal: &str) -> i32 {
-    match signal {
-        "SIGINT" => 130,
-        "SIGTERM" => 143,
-        "SIGHUP" => 129,
-        _ => 1,
     }
 }
 
@@ -337,31 +328,6 @@ fn exit_status_signal_name(status: &std::process::ExitStatus) -> Option<String> 
     }
 }
 
-pub fn exit_status_is_sigint(status: &std::process::ExitStatus) -> bool {
-    #[cfg(unix)]
-    {
-        status.signal() == Some(libc::SIGINT)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = status;
-        false
-    }
-}
-
-pub fn terminate_child_pid(pid: u32) {
-    #[cfg(unix)]
-    {
-        if pid > 0 && pid <= i32::MAX as u32 {
-            unsafe {
-                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
-}
-
 pub fn install_sigpipe_ignore() {
     #[cfg(unix)]
     unsafe {
@@ -384,19 +350,110 @@ pub fn write_stderr_safe(text: &str) {
     let _ = err.flush();
 }
 
-/// Check whether an OS process owned by the current user is alive (`kill(pid, 0) == 0`).
-pub fn default_is_pid_alive(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
+/// Look up an environment variable case-insensitively (exact match first).
+pub fn lookup_env_ci<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    if let Some(val) = env.get(key) {
+        return Some(val.as_str());
     }
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Look up `PATH` (or `Path` on Windows) from an env map case-insensitively.
+pub fn lookup_path_env(env: &BTreeMap<String, String>) -> Option<&str> {
+    lookup_env_ci(env, "PATH")
+}
+
+/// Return true if `path` exists as a regular file and is executable (Unix mode bit or file on non-Unix).
+pub fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
     }
     #[cfg(not(unix))]
     {
-        true
+        std::fs::metadata(path)
+            .map(|m| m.is_file())
+            .unwrap_or(false)
     }
+}
+
+/// Candidate executable filenames for `command` on the target platform (handling Windows `PATHEXT`).
+pub fn executable_candidate_names(
+    command: &str,
+    env: &BTreeMap<String, String>,
+    is_windows: bool,
+) -> Vec<String> {
+    if !is_windows {
+        return vec![command.to_string()];
+    }
+    let mut exts: Vec<String> = Vec::new();
+    let mut push_ext = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let normalized = if trimmed.starts_with('.') {
+            trimmed.to_ascii_lowercase()
+        } else {
+            format!(".{}", trimmed.to_ascii_lowercase())
+        };
+        if !exts.contains(&normalized) {
+            exts.push(normalized);
+        }
+    };
+    if let Some(pathext) = lookup_env_ci(env, "PATHEXT") {
+        for part in pathext.split(';') {
+            push_ext(part);
+        }
+    }
+    for default_ext in [".exe", ".cmd", ".bat", ".com"] {
+        push_ext(default_ext);
+    }
+
+    let lower_cmd = command.to_ascii_lowercase();
+    let has_known_ext = exts.iter().any(|ext| lower_cmd.ends_with(ext.as_str()));
+    let mut out = Vec::new();
+    if has_known_ext {
+        out.push(command.to_string());
+    } else {
+        for ext in &exts {
+            out.push(format!("{command}{ext}"));
+        }
+        out.push(command.to_string());
+    }
+    out
+}
+
+/// Search `PATH`/`Path` in `env` for an executable `command` using `std::env::split_paths`
+/// and Windows `PATHEXT` handling.
+pub fn find_executable_on_path(command: &str, env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if Path::new(trimmed).is_absolute() || trimmed.contains('/') || trimmed.contains('\\') {
+        let p = PathBuf::from(trimmed);
+        return is_executable_file(&p).then_some(p);
+    }
+    let path_val = lookup_path_env(env)?;
+    let candidates = executable_candidate_names(trimmed, env, cfg!(windows));
+    for dir in std::env::split_paths(path_val) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in &candidates {
+            let cand = dir.join(name);
+            if is_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 /// Conservatively determine whether `ENOENT` means `command` has no installed candidate on PATH.
@@ -404,30 +461,79 @@ pub fn executable_missing(command: &str, cwd: &Path, env: &BTreeMap<String, Stri
     if !cwd.is_dir() {
         return false;
     }
-    let qualified = Path::new(command).is_absolute() || command.contains('/');
+    let qualified =
+        Path::new(command).is_absolute() || command.contains('/') || command.contains('\\');
+    let candidates = executable_candidate_names(command, env, cfg!(windows));
     if qualified {
-        let cand = cwd.join(command);
-        return match std::fs::symlink_metadata(&cand) {
-            Ok(_) => false,
-            Err(e) => e.kind() == io::ErrorKind::NotFound,
-        };
+        for name in &candidates {
+            let cand = cwd.join(name);
+            match std::fs::symlink_metadata(&cand) {
+                Ok(_) => return false,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+            }
+        }
+        return true;
     }
-    let search = env
-        .get("PATH")
-        .map(String::as_str)
-        .unwrap_or("/usr/bin:/bin");
-    for folder in search.split(':') {
-        let dir = if folder.is_empty() {
+    let default_search = if cfg!(windows) { "" } else { "/usr/bin:/bin" };
+    let search = lookup_path_env(env).unwrap_or(default_search);
+    for folder in std::env::split_paths(search) {
+        let dir = if folder.as_os_str().is_empty() {
             cwd.to_path_buf()
         } else {
-            cwd.join(folder)
+            cwd.join(&folder)
         };
-        let cand = dir.join(command);
-        match std::fs::symlink_metadata(&cand) {
-            Ok(_) => return false,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => return false,
+        for name in &candidates {
+            let cand = dir.join(name);
+            match std::fs::symlink_metadata(&cand) {
+                Ok(_) => return false,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+            }
         }
     }
     true
+}
+
+#[cfg(test)]
+mod path_probe_tests {
+    use super::*;
+
+    #[test]
+    fn lookup_path_env_is_case_insensitive_and_windows_candidates_cover_pathext() {
+        let mut env = BTreeMap::new();
+        env.insert("Path".to_string(), "/custom/bin".to_string());
+        env.insert("Pathext".to_string(), ".COM;.EXE;.CMD".to_string());
+        assert_eq!(lookup_path_env(&env), Some("/custom/bin"));
+
+        let win_names = executable_candidate_names("npm", &env, true);
+        assert_eq!(
+            win_names,
+            vec!["npm.com", "npm.exe", "npm.cmd", "npm.bat", "npm"]
+        );
+        assert_eq!(
+            executable_candidate_names("npm.cmd", &env, true),
+            vec!["npm.cmd"]
+        );
+        assert_eq!(executable_candidate_names("npm", &env, false), vec!["npm"]);
+    }
+
+    #[test]
+    fn find_executable_and_executable_missing_honor_case_insensitive_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join("sample-tool");
+        std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut env = BTreeMap::new();
+        env.insert("Path".to_string(), bin.to_string_lossy().into_owned());
+        assert_eq!(find_executable_on_path("sample-tool", &env), Some(tool));
+        assert!(!executable_missing("sample-tool", tmp.path(), &env));
+        assert!(executable_missing("no-such-pdd-tool-xyz", tmp.path(), &env));
+    }
 }

@@ -1,21 +1,31 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  RUNTIME_CLIENT_DEFAULT_SPEC,
+  buildHostPorts,
+  buildTarArchive,
   compareSemver,
   createHintAwareFetch,
   extractServerHintFromHeaders,
   extractServerHintFromJson,
   installCompiledScenarioOverlay,
+  isExcludedPromptSvgPath,
   isHigherSemver,
+  isWithinSemverCeiling,
   parseSemver,
   refreshManagedRuntimeClient,
+  resolveRefreshSpec,
   resolveRuntimeClientLocation,
+  stripExcludedPromptSvgsFromCapture,
 } from '../runtime-jit/runtime-runner.mjs';
+import { runShim } from '../runtime-jit/try-doors.mjs';
+import { captureRepository, dependencyLinks } from '../runtime-jit/operations.mjs';
 
 function makeTmp(t) {
   const dir = mkdtempSync(join(tmpdir(), 'pdd-runtime-runner-'));
@@ -387,4 +397,780 @@ test('runtime-runner drains >128 KiB piped stdout and stderr without truncation 
   });
   assert.equal(resErr.code, 5);
   assert.match(resErr.stderr, /not installed/);
+});
+
+test('isExcludedPromptSvgPath excludes .prompt.svg and .arch.svg while keeping .ui.svg', () => {
+  for (const excluded of [
+    'card.prompt.svg',
+    'prompts/relay/relay.prompt.svg',
+    'prompts/relay/RELAY.PROMPT.SVG',
+    'prompts/relay/relay.prompt.svg#view',
+    'prompts/relay/relay.prompt.svg?v=1',
+    'prompts/my%20card.prompt.svg',
+    'docs/overview.arch.svg',
+    'OVERVIEW.ARCH.SVG',
+  ]) {
+    assert.equal(isExcludedPromptSvgPath(excluded), true, `expected ${excluded} to be excluded`);
+  }
+  for (const kept of [
+    'prompts/ui/home.ui.svg',
+    'screens/checkout.UI.SVG',
+    'assets/logo.svg',
+    'prompts/relay/relay.prompt.md',
+    'tests/relay.json',
+    '',
+    null,
+  ]) {
+    assert.equal(isExcludedPromptSvgPath(kept), false, `expected ${kept} to be kept`);
+  }
+});
+
+test('stripExcludedPromptSvgsFromCapture drops .prompt.svg/.arch.svg bytes and rebuilds tar and sha256 while keeping .ui.svg', () => {
+  const promptBytes = Buffer.from('# Relay\n![Card](relay.prompt.svg)\n![UI](home.ui.svg)\n');
+  const uiBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>\n');
+  const cardBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><!-- PROMPT_CARD_SENTINEL --></svg>\n');
+  const archBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><!-- ARCH_CARD_SENTINEL --></svg>\n');
+
+  const rawSources = [
+    { path: 'docs/system.arch.svg', bytes: archBytes },
+    { path: 'prompts/home.ui.svg', bytes: uiBytes },
+    { path: 'prompts/relay.prompt.md', bytes: promptBytes },
+    { path: 'prompts/relay.prompt.svg', bytes: cardBytes },
+  ];
+  const rawTar = buildTarArchive(rawSources);
+  const rawCapture = {
+    files: rawSources.map(({ path, bytes }) => ({ path, size: bytes.length })),
+    sources: rawSources,
+    bytes: rawSources.reduce((sum, item) => sum + item.bytes.length, 0),
+    tar: rawTar,
+    sha256: createHash('sha256').update(rawTar).digest('hex'),
+    dirty_files: ['prompts/relay.prompt.svg', 'docs/system.arch.svg'],
+    source_dirty: true,
+    reads: [{ path: 'prompts/relay.prompt.svg', roles: ['reference'] }, { path: 'prompts/home.ui.svg', roles: ['reference'] }],
+    references: [
+      { from: 'prompts/relay.prompt.md', target: 'prompts/relay.prompt.svg' },
+      { from: 'prompts/relay.prompt.md', target: 'prompts/home.ui.svg' },
+    ],
+    raw_file_hashes: {
+      'docs/system.arch.svg': '111',
+      'prompts/home.ui.svg': '222',
+      'prompts/relay.prompt.md': '333',
+      'prompts/relay.prompt.svg': '444',
+    },
+    stories: [
+      {
+        story_path: 'user_stories/relay.md',
+        tests: ['tests/relay.json'],
+        files: [
+          { path: 'prompts/relay.prompt.md', sha256: 'aaa' },
+          { path: 'prompts/relay.prompt.svg', sha256: 'bbb' },
+          { path: 'prompts/home.ui.svg', sha256: 'ccc' },
+        ],
+        references: [{ target: 'prompts/relay.prompt.svg' }, { target: 'prompts/home.ui.svg' }],
+      },
+    ],
+  };
+
+  const filtered = stripExcludedPromptSvgsFromCapture(rawCapture);
+  assert.deepEqual(filtered.files.map(f => f.path), ['prompts/home.ui.svg', 'prompts/relay.prompt.md']);
+  assert.deepEqual(filtered.sources.map(f => f.path), ['prompts/home.ui.svg', 'prompts/relay.prompt.md']);
+  assert.equal(filtered.bytes, uiBytes.length + promptBytes.length);
+  assert.equal(filtered.dirty_files.length, 0);
+  assert.equal(filtered.source_dirty, false);
+  assert.deepEqual(filtered.reads.map(r => r.path), ['prompts/home.ui.svg']);
+  assert.deepEqual(filtered.references.map(r => r.target), ['prompts/home.ui.svg']);
+  assert.deepEqual(Object.keys(filtered.raw_file_hashes).sort(), ['prompts/home.ui.svg', 'prompts/relay.prompt.md']);
+  assert.deepEqual(filtered.stories[0].files.map(f => f.path), ['prompts/relay.prompt.md', 'prompts/home.ui.svg']);
+  assert.deepEqual(filtered.stories[0].references.map(r => r.target), ['prompts/home.ui.svg']);
+
+  const expectedTar = buildTarArchive([
+    { path: 'prompts/home.ui.svg', bytes: uiBytes },
+    { path: 'prompts/relay.prompt.md', bytes: promptBytes },
+  ]);
+  assert.equal(Buffer.compare(filtered.tar, expectedTar), 0);
+  assert.equal(filtered.sha256, createHash('sha256').update(expectedTar).digest('hex'));
+  assert.equal(filtered.tar.includes('PROMPT_CARD_SENTINEL'), false);
+  assert.equal(filtered.tar.includes('ARCH_CARD_SENTINEL'), false);
+  assert.equal(filtered.tar.includes('prompts/home.ui.svg'), true);
+});
+
+test('buildHostPorts wraps runtimeMod.captureSource to exclude .prompt.svg and .arch.svg', () => {
+  const uiBytes = Buffer.from('<svg/>');
+  const cardBytes = Buffer.from('<svg>card</svg>');
+  const runtimeMod = {
+    captureSource: () => ({
+      files: [
+        { path: 'prompts/a.prompt.md', size: 4 },
+        { path: 'prompts/a.prompt.svg', size: cardBytes.length },
+        { path: 'prompts/a.arch.svg', size: cardBytes.length },
+        { path: 'prompts/a.ui.svg', size: uiBytes.length },
+      ],
+      sources: [
+        { path: 'prompts/a.prompt.md', bytes: Buffer.from('# A\n') },
+        { path: 'prompts/a.prompt.svg', bytes: cardBytes },
+        { path: 'prompts/a.arch.svg', bytes: cardBytes },
+        { path: 'prompts/a.ui.svg', bytes: uiBytes },
+      ],
+      bytes: 4 + 2 * cardBytes.length + uiBytes.length,
+      tar: Buffer.alloc(1024),
+      sha256: '0'.repeat(64),
+    }),
+  };
+  const ports = buildHostPorts({ runtimeMod });
+  assert.equal(typeof ports.captureSource, 'function');
+  assert.equal(ports.capture, ports.captureSource);
+  assert.equal(Boolean(ports.captureSource.isDefaultCapture), false);
+
+  const captured = ports.captureSource('/tmp/fake', {});
+  assert.deepEqual(captured.files.map(f => f.path), ['prompts/a.prompt.md', 'prompts/a.ui.svg']);
+  assert.equal(captured.bytes, 4 + uiBytes.length);
+  assert.equal(captured.tar.includes('a.prompt.svg'), false);
+  assert.equal(captured.tar.includes('a.arch.svg'), false);
+  assert.equal(captured.tar.includes('a.ui.svg'), true);
+});
+
+test('runtime-jit operations exclude .prompt.svg and .arch.svg from dependencyLinks and captureRepository', t => {
+  const work = makeTmp(t);
+  mkdirSync(join(work, 'prompts'), { recursive: true });
+  const md = [
+    '# Sample',
+    '',
+    '## Dependencies',
+    '- [Card](sample.prompt.svg)',
+    '- [Arch](system.arch.svg)',
+    '- [Screen](screen.ui.svg)',
+    '- [Spec](spec.md)',
+    '',
+  ].join('\n');
+  writeFileSync(join(work, 'prompts', 'sample.prompt.md'), md);
+  writeFileSync(join(work, 'prompts', 'sample.prompt.svg'), '<svg>card</svg>');
+  writeFileSync(join(work, 'prompts', 'system.arch.svg'), '<svg>arch</svg>');
+  writeFileSync(join(work, 'prompts', 'screen.ui.svg'), '<svg>ui</svg>');
+  writeFileSync(join(work, 'prompts', 'spec.md'), '# Spec\n');
+
+  const links = dependencyLinks('prompts/sample.prompt.md', md).map(e => e.path);
+  assert.deepEqual(links, ['prompts/screen.ui.svg', 'prompts/spec.md']);
+
+  const captured = captureRepository(work);
+  const paths = captured.sources.map(s => s.path).sort();
+  assert.deepEqual(paths, ['prompts/sample.prompt.md', 'prompts/screen.ui.svg', 'prompts/spec.md']);
+});
+
+test('real runtime-client check --files and capture-source upload zero bytes for .prompt.svg and .arch.svg while keeping .ui.svg', async t => {
+  const realClient = resolveRuntimeClientLocation(process.env)
+    ?? (existsSync('/usr/lib/node_modules/@promptdriven/pdd/node_modules/@promptdriven/runtime-client/package.json')
+      ? { dir: '/usr/lib/node_modules/@promptdriven/pdd/node_modules/@promptdriven/runtime-client' }
+      : null);
+  if (!realClient) {
+    t.skip('No installed @promptdriven/runtime-client available in this environment');
+    return;
+  }
+
+  const repo = makeTmp(t);
+  mkdirSync(join(repo, 'prompts'), { recursive: true });
+  mkdirSync(join(repo, 'user_stories'), { recursive: true });
+  mkdirSync(join(repo, 'tests'), { recursive: true });
+
+  writeFileSync(
+    join(repo, 'prompts', 'calc.prompt.md'),
+    [
+      '# Calculator',
+      '',
+      '![Architecture card](calc.prompt.svg)',
+      '',
+      'Adds two integers. Card link: [Card](calc.prompt.svg).',
+      '',
+      'See [System overview](overview.arch.svg) and ![Screen mockup](calc.ui.svg).',
+      '',
+      '## add',
+      'Returns `a + b`.',
+      '',
+    ].join('\n'),
+  );
+  writeFileSync(
+    join(repo, 'prompts', 'calc.prompt.svg'),
+    `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${'C'.repeat(80_000)} --></svg>\n`,
+  );
+  writeFileSync(
+    join(repo, 'prompts', 'overview.arch.svg'),
+    `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${'A'.repeat(80_000)} --></svg>\n`,
+  );
+  writeFileSync(join(repo, 'prompts', 'calc.ui.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><!-- UI_BYTES --></svg>\n');
+  writeFileSync(
+    join(repo, 'user_stories', 'calc.md'),
+    '# Calculator Story\n\n## Acceptance criteria\n1. Adding 2 and 3 returns 5.\n',
+  );
+  writeFileSync(
+    join(repo, 'tests', 'calc.json'),
+    JSON.stringify({
+      schema_version: 'prompt-runtime.program-scenario.v1',
+      story_path: 'user_stories/calc.md',
+      criteria: [{ id: 'AC1', text: 'Adding 2 and 3 returns 5.' }],
+      initial_world: {},
+      steps: [
+        {
+          step_id: 'step-1',
+          entry_path: 'prompts/calc.prompt.md',
+          operation: 'add',
+          input: { a: 2, b: 3 },
+          checks: [{ criterion_id: 'AC1', target: 'result', path: '/', op: 'equals', value: 5 }],
+        },
+      ],
+    }, null, 2),
+  );
+
+  const git = args => {
+    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+  };
+  git(['init', '-q']);
+  git(['config', 'user.email', 'test@example.com']);
+  git(['config', 'user.name', 'Test User']);
+  git(['add', '.']);
+  git(['commit', '-q', '-m', 'init']);
+
+  const checkFiles = await runRunnerSubprocess('check', {
+    clientDir: realClient.dir,
+    payload: { cwd: repo, words: [], options: { '--files': true, '--json': true } },
+  });
+  assert.equal(checkFiles.code, 0, `check --files failed: ${checkFiles.stderr}`);
+  const parsed = JSON.parse(checkFiles.stdout);
+  const paths = (parsed.files ?? []).map(f => (typeof f === 'string' ? f : f.path));
+  assert.equal(paths.includes('prompts/calc.prompt.md'), true, `expected prompt in ${JSON.stringify(paths)}`);
+  assert.equal(paths.includes('prompts/calc.prompt.svg'), false, `.prompt.svg must never appear in --files: ${JSON.stringify(paths)}`);
+  assert.equal(paths.includes('prompts/overview.arch.svg'), false, `.arch.svg must never appear in --files: ${JSON.stringify(paths)}`);
+  assert.equal(paths.includes('prompts/calc.ui.svg'), true, `.ui.svg must be kept in --files: ${JSON.stringify(paths)}`);
+  if (typeof parsed.bytes === 'number') {
+    assert.ok(parsed.bytes < 20_000, `expected zero bytes for 160 KiB of excluded SVGs, got bytes=${parsed.bytes}`);
+  }
+
+  const capRes = await runRunnerSubprocess('capture-source', {
+    clientDir: realClient.dir,
+    payload: { root: repo, tests: ['tests/calc.json'] },
+  });
+  assert.equal(capRes.code, 0, `capture-source failed: ${capRes.stderr}`);
+  const capJson = JSON.parse(capRes.stdout);
+  assert.equal(capJson.files.includes('prompts/calc.prompt.svg'), false, `.prompt.svg must not appear in capture-source: ${JSON.stringify(capJson.files)}`);
+  assert.equal(capJson.files.includes('prompts/overview.arch.svg'), false, `.arch.svg must not appear in capture-source: ${JSON.stringify(capJson.files)}`);
+  assert.equal(capJson.files.includes('prompts/calc.ui.svg'), true, `.ui.svg must be kept in capture-source: ${JSON.stringify(capJson.files)}`);
+});
+
+function createRealSvgTestRepo(t, {
+  promptSvgBytes = null,
+  archSvgBytes = null,
+  archRelPath = 'prompts/overview.arch.svg',
+  archLinkHref = 'overview.arch.svg',
+  gitignore = '',
+} = {}) {
+  const repo = makeTmp(t);
+  mkdirSync(join(repo, 'prompts'), { recursive: true });
+  mkdirSync(join(repo, 'user_stories'), { recursive: true });
+  mkdirSync(join(repo, 'tests'), { recursive: true });
+  if (gitignore) writeFileSync(join(repo, '.gitignore'), gitignore);
+  writeFileSync(
+    join(repo, 'prompts', 'calc.prompt.md'),
+    [
+      '# Calculator',
+      '',
+      '![Architecture card](calc.prompt.svg)',
+      '',
+      'Adds two integers. Card link: [Card](calc.prompt.svg).',
+      '',
+      `See ![System overview](${archLinkHref}) and ![Screen mockup](calc.ui.svg).`,
+      '',
+      '<details>',
+      '<summary>Inputs, outputs &amp; dependencies</summary>',
+      '',
+      '## Dependencies',
+      `- [Card](calc.prompt.svg)`,
+      `- [Overview](${archLinkHref})`,
+      '- [Screen](calc.ui.svg)',
+      '</details>',
+      '',
+      '## add',
+      'Returns `a + b`.',
+      '',
+    ].join('\n'),
+  );
+  if (promptSvgBytes !== null) {
+    writeFileSync(join(repo, 'prompts', 'calc.prompt.svg'), promptSvgBytes);
+  }
+  if (archSvgBytes !== null) {
+    mkdirSync(dirname(join(repo, archRelPath)), { recursive: true });
+    writeFileSync(join(repo, archRelPath), archSvgBytes);
+  }
+  writeFileSync(join(repo, 'prompts', 'calc.ui.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><!-- UI_BYTES --></svg>\n');
+  writeFileSync(
+    join(repo, 'user_stories', 'calc.md'),
+    '# Calculator Story\n\n## Acceptance criteria\n1. Adding 2 and 3 returns 5.\n',
+  );
+  writeFileSync(
+    join(repo, 'tests', 'calc.json'),
+    JSON.stringify({
+      schema_version: 'prompt-runtime.program-scenario.v1',
+      story_path: 'user_stories/calc.md',
+      criteria: [{ id: 'AC1', text: 'Adding 2 and 3 returns 5.' }],
+      initial_world: {},
+      steps: [
+        {
+          step_id: 'step-1',
+          entry_path: 'prompts/calc.prompt.md',
+          operation: 'add',
+          input: { a: 2, b: 3 },
+          checks: [{ criterion_id: 'AC1', target: 'result', path: '/', op: 'equals', value: 5 }],
+        },
+      ],
+    }, null, 2),
+  );
+  const git = args => {
+    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+  };
+  git(['init', '-q']);
+  git(['config', 'user.email', 'test@example.com']);
+  git(['config', 'user.name', 'Test User']);
+  git(['add', '.']);
+  git(['commit', '-q', '-m', 'init']);
+  return repo;
+}
+
+function findRealRuntimeClient() {
+  return resolveRuntimeClientLocation(process.env)
+    ?? (existsSync('/usr/lib/node_modules/@promptdriven/pdd/node_modules/@promptdriven/runtime-client/package.json')
+      ? { dir: '/usr/lib/node_modules/@promptdriven/pdd/node_modules/@promptdriven/runtime-client', version: '2.4.0' }
+      : null);
+}
+
+test('real runtime-client pre-excludes undrawn, gitignored, and >10 MB .prompt.svg/.arch.svg without exit 4 or disk mutation', async t => {
+  const realClient = findRealRuntimeClient();
+  if (!realClient) {
+    t.skip('No installed @promptdriven/runtime-client available in this environment');
+    return;
+  }
+
+  // (a) Undrawn/missing calc.prompt.svg and missing docs/overview.arch.svg (even with missing docs/ dir).
+  const missingRepo = createRealSvgTestRepo(t, {
+    promptSvgBytes: null,
+    archSvgBytes: null,
+    archRelPath: 'docs/overview.arch.svg',
+    archLinkHref: '../docs/overview.arch.svg',
+  });
+  const missingCheck = await runRunnerSubprocess('check', {
+    clientDir: realClient.dir,
+    payload: { cwd: missingRepo, words: [], options: { '--files': true, '--json': true } },
+  });
+  assert.equal(missingCheck.code, 0, `undrawn SVG must not exit 4: stderr=${missingCheck.stderr}\nstdout=${missingCheck.stdout}`);
+  const missingParsed = JSON.parse(missingCheck.stdout);
+  const missingPaths = (missingParsed.files ?? []).map(f => (typeof f === 'string' ? f : f.path));
+  assert.equal(missingPaths.includes('prompts/calc.prompt.md'), true);
+  assert.equal(missingPaths.includes('prompts/calc.ui.svg'), true);
+  assert.equal(missingPaths.includes('prompts/calc.prompt.svg'), false);
+  assert.equal(missingPaths.includes('docs/overview.arch.svg'), false);
+  assert.equal(existsSync(join(missingRepo, 'prompts', 'calc.prompt.svg')), false, 'must not create missing SVG on disk');
+  assert.equal(existsSync(join(missingRepo, 'docs')), false, 'must not create missing ancestor dir on disk');
+
+  // (b) .gitignore'd calc.prompt.svg present on disk must also succeed cleanly.
+  const ignoredRepo = createRealSvgTestRepo(t, {
+    promptSvgBytes: `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${'I'.repeat(120_000)} --></svg>\n`,
+    archSvgBytes: `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${'G'.repeat(120_000)} --></svg>\n`,
+    gitignore: '*.prompt.svg\n*.arch.svg\n',
+  });
+  const ignoredCheck = await runRunnerSubprocess('check', {
+    clientDir: realClient.dir,
+    payload: { cwd: ignoredRepo, words: [], options: { '--files': true, '--json': true } },
+  });
+  assert.equal(ignoredCheck.code, 0, `gitignored SVG must not exit 4: stderr=${ignoredCheck.stderr}\nstdout=${ignoredCheck.stdout}`);
+  const ignoredParsed = JSON.parse(ignoredCheck.stdout);
+  const ignoredPaths = (ignoredParsed.files ?? []).map(f => (typeof f === 'string' ? f : f.path));
+  assert.equal(ignoredPaths.includes('prompts/calc.ui.svg'), true);
+  assert.equal(ignoredPaths.includes('prompts/calc.prompt.svg'), false);
+  assert.equal(ignoredPaths.includes('prompts/overview.arch.svg'), false);
+
+  // (c) Huge 5.7 MB + 5.7 MB = 11.4 MB excluded SVGs must NOT trip LIMITS.bytes (10 MB).
+  const hugePromptSvg = `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${'P'.repeat(5_700_000)} --></svg>\n`;
+  const hugeArchSvg = `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${'A'.repeat(5_700_000)} --></svg>\n`;
+  const hugeRepo = createRealSvgTestRepo(t, {
+    promptSvgBytes: hugePromptSvg,
+    archSvgBytes: hugeArchSvg,
+  });
+  const hugeCheck = await runRunnerSubprocess('check', {
+    clientDir: realClient.dir,
+    payload: { cwd: hugeRepo, words: [], options: { '--files': true, '--json': true } },
+  });
+  assert.equal(hugeCheck.code, 0, `>10 MB excluded SVGs must not trip LIMITS.bytes: stderr=${hugeCheck.stderr}\nstdout=${hugeCheck.stdout}`);
+  const hugeParsed = JSON.parse(hugeCheck.stdout);
+  const hugePaths = (hugeParsed.files ?? []).map(f => (typeof f === 'string' ? f : f.path));
+  assert.equal(hugePaths.includes('prompts/calc.prompt.md'), true);
+  assert.equal(hugePaths.includes('prompts/calc.ui.svg'), true);
+  assert.equal(hugePaths.includes('prompts/calc.prompt.svg'), false);
+  assert.equal(hugePaths.includes('prompts/overview.arch.svg'), false);
+  const totalBytes = (hugeParsed.files ?? []).reduce((sum, f) => sum + (f.size ?? 0), 0);
+  assert.ok(totalBytes < 20_000, `expected <20 KiB total closure without 11.4 MB SVGs, got ${totalBytes}`);
+  // Real files on disk must be completely untouched.
+  assert.equal(readFileSync(join(hugeRepo, 'prompts', 'calc.prompt.svg'), 'utf8').length, hugePromptSvg.length);
+  assert.equal(readFileSync(join(hugeRepo, 'prompts', 'overview.arch.svg'), 'utf8').length, hugeArchSvg.length);
+  // source_sha256 must match the ignored repo (identical prompt/story/test/ui.svg, different excluded SVGs).
+  assert.equal(hugeParsed.source_sha256, ignoredParsed.source_sha256);
+});
+
+test('try-doors runShim passes runtimeMod to buildHostPorts and computes identical source_sha256 as try', async t => {
+  // 1. Unit verification with mock runtime-client: runShim passes wrapped captureSource excluding .prompt.svg.
+  const work = makeTmp(t);
+  const fakeClient = join(work, 'fake-client');
+  mkdirSync(join(fakeClient, 'src', 'runtime'), { recursive: true });
+  writeFileSync(
+    join(fakeClient, 'package.json'),
+    JSON.stringify({ name: '@promptdriven/runtime-client', version: '2.4.0', type: 'module' }),
+  );
+  writeFileSync(join(fakeClient, 'src', 'index.mjs'), 'export * from "./runtime/index.mjs";\n');
+  writeFileSync(
+    join(fakeClient, 'src', 'runtime', 'index.mjs'),
+    `export function captureSource() {
+  return {
+    files: [
+      { path: 'prompts/calc.prompt.md', size: 8 },
+      { path: 'prompts/calc.prompt.svg', size: 12 },
+      { path: 'prompts/calc.ui.svg', size: 6 },
+    ],
+    sources: [
+      { path: 'prompts/calc.prompt.md', bytes: Buffer.from('# Calc\\n\\n') },
+      { path: 'prompts/calc.prompt.svg', bytes: Buffer.from('<svg>x</svg>') },
+      { path: 'prompts/calc.ui.svg', bytes: Buffer.from('<svg/>') },
+    ],
+    bytes: 26,
+    tar: Buffer.alloc(1024),
+    sha256: '0'.repeat(64),
+  };
+}
+export async function runShim(_descriptor, _argv, ports) {
+  const cap = ports.captureSource('/tmp/nonexistent-pdd-test-root', {});
+  return { sha256: cap.sha256, files: cap.files.map(f => f.path) };
+}
+`,
+  );
+  const shimRes = await runShim('/tmp/desc.json', [], {
+    env: { ...process.env, PDD_RUNTIME_CLIENT_PATH: fakeClient },
+  });
+  const mod = await import(new URL(`file://${join(fakeClient, 'src', 'runtime', 'index.mjs')}`).href);
+  const tryPorts = buildHostPorts({
+    env: { ...process.env, PDD_RUNTIME_CLIENT_PATH: fakeClient },
+    activeVersion: '2.4.0',
+    runtimeMod: mod,
+  });
+  const tryCap = tryPorts.captureSource('/tmp/nonexistent-pdd-test-root', {});
+  assert.deepEqual(shimRes.files, ['prompts/calc.prompt.md', 'prompts/calc.ui.svg']);
+  assert.equal(shimRes.sha256, tryCap.sha256);
+
+  // 2. Live verification against real @promptdriven/runtime-client: try and try-doors compute exact same source_sha256.
+  const realClient = findRealRuntimeClient();
+  if (!realClient) return;
+  const repo = createRealSvgTestRepo(t, {
+    promptSvgBytes: `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${'S'.repeat(60_000)} --></svg>\n`,
+    archSvgBytes: `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${'R'.repeat(60_000)} --></svg>\n`,
+  });
+  const realMod = await import(new URL(`file://${join(realClient.dir, 'src', 'runtime', 'index.mjs')}`).href);
+  const tryHost = buildHostPorts({
+    env: { ...process.env, PDD_RUNTIME_CLIENT_PATH: realClient.dir },
+    activeVersion: realClient.version,
+    runtimeMod: realMod,
+  });
+  const expectedCapture = tryHost.captureSource(repo, { tests: ['prompts/calc.prompt.md'], appMap: null });
+  assert.equal(expectedCapture.files.some(f => f.path.endsWith('.prompt.svg') || f.path.endsWith('.arch.svg')), false);
+
+  // Set up a pinned program session descriptor with try's source_sha256 and invoke real runShim.
+  // If try-doors omitted runtimeMod, runDoorCall would exit 125 with "The pinned program source changed".
+  // With runtimeMod wired, source_sha256 matches and execution proceeds past source verification to auth.
+  const stateDir = makeTmp(t);
+  const programsDir = join(stateDir, 'programs');
+  const triesDir = join(stateDir, 'tries');
+  mkdirSync(programsDir, { recursive: true });
+  mkdirSync(triesDir, { recursive: true });
+  const sessionId = '11111111-1111-4111-8111-111111111111';
+  const entry = 'prompts/calc.prompt.md';
+  const programKey = createHash('sha256').update(`${repo}\0${entry}`).digest('hex');
+  const effectiveHashes = Object.fromEntries(
+    expectedCapture.sources
+      .filter(f => f.path.endsWith('.prompt.md'))
+      .map(f => [f.path, createHash('sha256').update(f.bytes).digest('hex')]),
+  );
+  writeFileSync(
+    join(programsDir, `${programKey}.json`),
+    JSON.stringify({
+      id: sessionId,
+      entry,
+      origin: 'https://runtime.promptdriven.ai',
+      login: 'test-user',
+      app_map: null,
+      app_map_hash: null,
+      source_sha256: expectedCapture.sha256,
+      prompt_hashes: expectedCapture.raw_prompt_hashes,
+      effective_prompt_hashes: effectiveHashes,
+      world_version: 0,
+    }),
+  );
+  const descriptorPath = join(triesDir, `${sessionId}.door.json`);
+  writeFileSync(
+    descriptorPath,
+    JSON.stringify({
+      version: 1,
+      root: repo,
+      sessionId,
+      origin: 'https://runtime.promptdriven.ai',
+      login: 'test-user',
+      prompt: entry,
+      programEntry: entry,
+      operation: 'add',
+      name: 'calc',
+      inputSchema: { type: 'object', properties: { argv: { type: 'array', items: { type: 'string' } } }, required: ['argv'] },
+      promptHashes: expectedCapture.raw_prompt_hashes,
+      effectivePromptHashes: effectiveHashes,
+      promptHash: effectiveHashes[entry],
+      stateDir,
+      repoState: join(stateDir, 'repos', 'test.json'),
+    }),
+  );
+  let stderrBuf = '';
+  const exitCode = await runShim(descriptorPath, ['2', '3'], {
+    env: { ...process.env, PDD_RUNTIME_CLIENT_PATH: realClient.dir, PDD_STATE_DIR: stateDir },
+    gh: () => ({ status: 1, stdout: '', stderr: 'not logged in' }),
+    stdout: { write() {} },
+    stderr: { isTTY: false, write(chunk) { stderrBuf += String(chunk); } },
+    stdin: { isTTY: true },
+  });
+  assert.equal(exitCode, 125);
+  assert.equal(
+    stderrBuf.includes('pinned program source changed'),
+    false,
+    `try-doors must compute the same source_sha256 as try (no source mismatch): ${stderrBuf}`,
+  );
+  assert.match(stderrBuf, /gh auth login/i, `expected execution to pass source_sha256 pin check and reach auth: ${stderrBuf}`);
+});
+
+test('operations.mjs dependencyLinks handles fenced code, 4-backtick fences, inline </details>, case-insensitive heading, and contract cap', t => {
+  // 1. Links inside fenced code blocks inside ## Dependencies must NOT leak.
+  const fencedMd = [
+    '# Sample',
+    '',
+    '## Dependencies',
+    '- [Real](./real.prompt.md)',
+    '```md',
+    '- [InsideFence](./inside-fence.prompt.md)',
+    '```',
+    '- [AfterFence](./after-fence.prompt.md)',
+    '',
+  ].join('\n');
+  assert.deepEqual(
+    dependencyLinks('prompts/sample.prompt.md', fencedMd).map(e => e.path),
+    ['prompts/real.prompt.md', 'prompts/after-fence.prompt.md'],
+  );
+
+  // 2. 4-backtick fence containing inner 3-backtick fence and </details> must NOT close prematurely.
+  const fourBacktickMd = [
+    '# Sample',
+    '<details>',
+    '<summary>Inputs, outputs &amp; dependencies</summary>',
+    '',
+    '## Dependencies',
+    '- [Real](./real.prompt.md)',
+    '````md',
+    '```',
+    '</details>',
+    '- [Inside4](./inside4.prompt.md)',
+    '````',
+    '~~~~md',
+    '~~~',
+    '- [InsideTilde4](./inside-tilde4.prompt.md)',
+    '~~~~',
+    '</details>',
+    '- [AfterDetails4](./after-details4.prompt.md)',
+    '',
+  ].join('\n');
+  assert.deepEqual(
+    dependencyLinks('prompts/sample.prompt.md', fourBacktickMd).map(e => e.path),
+    ['prompts/real.prompt.md'],
+  );
+
+  // 3. Inline </details> with trailing text on the same line keeps pre-</details> link and stops cleanly.
+  const inlineDetailsMd = [
+    '<details>',
+    '<summary>Inputs, outputs &amp; dependencies</summary>',
+    '',
+    '## Dependencies',
+    '- [Before](./before.prompt.md)</details> trailing [AfterInline](./after-inline.prompt.md)',
+    '- [AfterNextLine](./after-next.prompt.md)',
+    '',
+  ].join('\n');
+  assert.deepEqual(
+    dependencyLinks('prompts/sample.prompt.md', inlineDetailsMd).map(e => e.path),
+    ['prompts/before.prompt.md'],
+  );
+
+  // 4. Case-insensitive ## dependencies heading + .prompt.svg/.arch.svg exclusion vs .ui.svg inclusion.
+  const caseInsensitiveMd = [
+    '# Lowercase deps',
+    '',
+    '## dependencies',
+    '- [Card](card.prompt.svg)',
+    '- [Arch](system.arch.svg)',
+    '- [UI](screen.ui.svg)',
+    '- [Contract](../contracts/domain.md#rule)',
+    '',
+    '## Overview',
+    '- [Ignored](../contracts/other.md)',
+    '',
+  ].join('\n');
+  assert.deepEqual(
+    dependencyLinks('prompts/sample.prompt.md', caseInsensitiveMd).map(e => e.path),
+    ['prompts/screen.ui.svg', 'contracts/domain.md'],
+  );
+
+  // 5. captureRepository enforces 64 KiB cap on non-prompt contracts while keeping smaller contracts and prompts.
+  const work = makeTmp(t);
+  mkdirSync(join(work, 'prompts'), { recursive: true });
+  mkdirSync(join(work, 'contracts'), { recursive: true });
+  writeFileSync(
+    join(work, 'prompts', 'app.prompt.md'),
+    [
+      '# App',
+      '',
+      '## dependencies',
+      '- [Small](../contracts/small.md)',
+      '- [Huge](../contracts/huge.md)',
+      '- [UI](app.ui.svg)',
+      '- [Card](app.prompt.svg)',
+      '',
+    ].join('\n'),
+  );
+  writeFileSync(join(work, 'contracts', 'small.md'), '# Small\n' + 'a'.repeat(1024));
+  writeFileSync(join(work, 'contracts', 'huge.md'), '# Huge\n' + 'b'.repeat(70 * 1024));
+  writeFileSync(join(work, 'prompts', 'app.ui.svg'), '<svg/>');
+  writeFileSync(join(work, 'prompts', 'app.prompt.svg'), '<svg>card</svg>');
+  const captured = captureRepository(work);
+  const capturedPaths = captured.sources.map(s => s.path).sort();
+  assert.deepEqual(capturedPaths, ['contracts/small.md', 'prompts/app.prompt.md', 'prompts/app.ui.svg']);
+});
+
+test('runtime-client SemVer ceiling pin and PDD_RUNTIME_CLIENT_HINT_VERSION handling in JS', async t => {
+  assert.equal(RUNTIME_CLIENT_DEFAULT_SPEC.includes('@latest'), false);
+  assert.equal(RUNTIME_CLIENT_DEFAULT_SPEC, '@promptdriven/runtime-client@>=2.2.0 <3.0.0');
+
+  assert.equal(isWithinSemverCeiling('2.4.0'), true);
+  assert.equal(isWithinSemverCeiling('2.99.9'), true);
+  assert.equal(isWithinSemverCeiling('3.0.0'), false);
+  assert.equal(isWithinSemverCeiling('3.1.0-rc.1'), false);
+  assert.equal(isWithinSemverCeiling('invalid'), false);
+
+  // resolveRefreshSpec respects valid <3.0.0 hints and rejects >=3.0.0, <2.2.0, or malformed hints.
+  assert.equal(resolveRefreshSpec({ env: {} }), RUNTIME_CLIENT_DEFAULT_SPEC);
+  assert.equal(
+    resolveRefreshSpec({ env: { PDD_RUNTIME_CLIENT_HINT_VERSION: '2.7.3' } }),
+    '@promptdriven/runtime-client@2.7.3',
+  );
+  assert.equal(
+    resolveRefreshSpec({ env: { PDD_RUNTIME_CLIENT_HINT_VERSION: 'v2.8.0-rc.1' } }),
+    '@promptdriven/runtime-client@2.8.0-rc.1',
+  );
+  for (const badHint of ['3.0.0', '3.1.0', '2.1.9', '1.9.0', 'latest', '2.5.0; rm -rf /']) {
+    assert.equal(
+      resolveRefreshSpec({ env: { PDD_RUNTIME_CLIENT_HINT_VERSION: badHint } }),
+      RUNTIME_CLIENT_DEFAULT_SPEC,
+      `expected bad hint ${badHint} to fall back to pinned SemVer range`,
+    );
+  }
+
+  // Managed client >=3.0.0 is ignored in favor of bundled client.
+  const work = makeTmp(t);
+  const managedHome = join(work, 'managed');
+  const pkgRoot = join(work, 'pkg');
+  writeFakeClient(join(pkgRoot, 'node_modules', '@promptdriven', 'runtime-client'), '2.4.0');
+  writeFakeClient(join(managedHome, 'current', 'node_modules', '@promptdriven', 'runtime-client'), '3.0.0');
+  const loc = resolveRuntimeClientLocation({ PDD_RUNTIME_CLIENT_HOME: managedHome, PDD_PACKAGE_ROOT: pkgRoot });
+  assert.equal(loc?.version, '2.4.0');
+  assert.equal(loc?.source, 'package');
+
+  // refreshManagedRuntimeClient passes pinned spec (never @latest), respects valid hint, and rejects downloaded 3.0.0.
+  const specLog = join(work, 'spec-log.txt');
+  const fakeNpm = join(work, 'fake-npm');
+  writeFileSync(
+    fakeNpm,
+    `#!/bin/sh
+prefix=""
+last=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    prefix="$2"
+    shift 2
+  else
+    last="$1"
+    shift
+  fi
+done
+printf '%s\\n' "$last" >> '${specLog}'
+dest="$prefix/node_modules/@promptdriven/runtime-client"
+mkdir -p "$dest/src/runtime"
+ver="\${FAKE_NPM_VERSION:-2.5.0}"
+printf '{"name":"@promptdriven/runtime-client","version":"%s","type":"module"}\\n' "$ver" > "$dest/package.json"
+printf 'export * from "./runtime/index.mjs";\\n' > "$dest/src/index.mjs"
+printf 'export const ok = true;\\n' > "$dest/src/runtime/index.mjs"
+exit 0
+`,
+  );
+  chmodSync(fakeNpm, 0o755);
+
+  const cleanManaged = join(work, 'managed-refresh');
+  const r1 = refreshManagedRuntimeClient({
+    env: { ...process.env, PDD_RUNTIME_CLIENT_HOME: cleanManaged, PDD_NPM_BIN: fakeNpm, FAKE_NPM_VERSION: '2.5.0' },
+  });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.version, '2.5.0');
+
+  const r2 = refreshManagedRuntimeClient({
+    env: {
+      ...process.env,
+      PDD_RUNTIME_CLIENT_HOME: cleanManaged,
+      PDD_NPM_BIN: fakeNpm,
+      PDD_RUNTIME_CLIENT_HINT_VERSION: '2.6.1',
+      FAKE_NPM_VERSION: '2.6.1',
+    },
+  });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.version, '2.6.1');
+
+  // Downloading 3.0.0 must fail closed and preserve 2.6.1 in current/.
+  const r3 = refreshManagedRuntimeClient({
+    env: {
+      ...process.env,
+      PDD_RUNTIME_CLIENT_HOME: cleanManaged,
+      PDD_NPM_BIN: fakeNpm,
+      PDD_RUNTIME_CLIENT_HINT_VERSION: '3.0.0',
+      FAKE_NPM_VERSION: '3.0.0',
+    },
+  });
+  assert.equal(r3.ok, false);
+  assert.match(r3.reason, /<3\.0\.0/);
+  assert.equal(resolveRuntimeClientLocation({ PDD_RUNTIME_CLIENT_HOME: cleanManaged })?.version, '2.6.1');
+
+  const recordedSpecs = readFileSync(specLog, 'utf8').trim().split('\n');
+  assert.deepEqual(recordedSpecs, [
+    '@promptdriven/runtime-client@>=2.2.0 <3.0.0',
+    '@promptdriven/runtime-client@2.6.1',
+    '@promptdriven/runtime-client@>=2.2.0 <3.0.0',
+  ]);
+
+  // createHintAwareFetch must NOT trigger background refresh for >=3.0.0 hints.
+  const majorMarker = join(work, 'major-called.txt');
+  const majorNpm = join(work, 'major-npm');
+  writeFileSync(majorNpm, `#!/bin/sh\necho called > '${majorMarker}'\nexit 0\n`);
+  chmodSync(majorNpm, 0o755);
+  const majorFetch = createHintAwareFetch({
+    activeVersion: '2.4.0',
+    env: { ...process.env, PDD_RUNTIME_CLIENT_HOME: cleanManaged, PDD_NPM_BIN: majorNpm },
+    baseFetch: async () => new Response(JSON.stringify({ ok: true, latest_runtime_client: '3.0.0' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'x-pdd-latest-runtime-client': '3.0.0' },
+    }),
+  });
+  await majorFetch('https://runtime.promptdriven.ai/v1/capacity');
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(existsSync(majorMarker), false, '3.0.0 hint must not spawn background refresh');
 });

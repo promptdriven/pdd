@@ -7,6 +7,7 @@ mod autopilot;
 mod ecosystem;
 mod jit;
 pub mod readonly_agent;
+mod request_access;
 
 use crate::catalog::{render_help_with_docs_and_options, render_topic_with_docs};
 use crate::completion::render_completion;
@@ -14,24 +15,27 @@ pub use crate::dispatch::authoring::{
     build_lint_remote_check_options, build_test_check_options, build_try_options,
 };
 use crate::dispatch::authoring::{
-    dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test, dispatch_try,
-    dispatch_vector_export,
+    dispatch_draw, dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test,
+    dispatch_try, dispatch_vector_export,
 };
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
 use crate::dispatch::ecosystem::{
-    current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_jobs,
-    dispatch_mcp, dispatch_product, dispatch_setup, dispatch_update, dispatch_version,
+    current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_install,
+    dispatch_jobs, dispatch_mcp, dispatch_setup, dispatch_uninstall, dispatch_update,
+    dispatch_version,
 };
 pub use crate::dispatch::jit::jit_request_for_plan;
 use crate::dispatch::jit::{dispatch_jit, refuse_offline_without_jit};
 use crate::parser::{parse_argv, OptionValue, ResolvedDirectTarget};
+use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::path::{posix_basename, rel_posix};
-use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
+use pdd_infra::subprocess::{lookup_env_ci, write_stderr_safe, write_stdout_epipe_safe};
 use pdd_setup::install::kind::python_update_command;
 use pdd_setup::install::path_diag::path_diagnostic;
 use pdd_setup::release::{check_release_notice, ReleaseNoticeOptions};
 use pdd_setup::skills::{
-    parse_abs_env_path, sync_owned_user_skills, user_skill_root_paths, SyncSkillsOptions,
+    complete_legacy_update_skill_handoff, parse_abs_env_path, sync_owned_user_skills,
+    user_skill_root_paths, SyncSkillsOptions,
 };
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -62,29 +66,125 @@ const NON_SCENARIO_TEST_DIRS: &[&str] = &[
     "golden",
     "cassettes",
 ];
-const SKIP_AUTO_SWITCH_CLEANUP_ROUTES: &[&str] = &["help", "completion", "doctor", "mcp", "setup"];
+/// Strict allowlist of CLI entrypoints permitted to run one-time legacy shell
+/// auto-switch block cleanup. Read-only, `--json`, `lint`, `status`, `doctor`,
+/// `uninstall`, `request-access`, `install`, and `--version` commands NEVER rewrite
+/// shell rc files.
+const AUTO_SWITCH_CLEANUP_ROUTES: &[&str] = &["setup", "accounts", "tool"];
+const AUTO_SWITCH_CLEANUP_MARKER_FILE: &str = "pdd-auto-switch-cleanup.version";
+
+/// Entrypoints that complete the strictly-fingerprinted 0.1.68 -> 0.2.0 legacy
+/// `pdd-autopilot` -> `autopilot` skill handoff when present. `doctor` stays
+/// strictly read-only.
+const LEGACY_UPDATE_HANDOFF_ROUTES: &[&str] = &[
+    "setup",
+    "init",
+    "lint",
+    "draw",
+    "prove",
+    "status",
+    "autopilot",
+    "runtime-check",
+    "runtime-try",
+    "mcp",
+    "version",
+    "version-detailed",
+];
+
+fn is_platform_pdd_package(dir: &Path) -> bool {
+    let manifest_name = read_json_object_quiet(&dir.join("package.json"))
+        .and_then(|obj| obj.get("name").and_then(|v| v.as_str()).map(String::from));
+    if let Some(name) = manifest_name {
+        if name.starts_with("@promptdriven/pdd-") {
+            return true;
+        }
+    }
+    let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let parent_name = dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    parent_name == "@promptdriven" && dir_name.starts_with("pdd-")
+}
+
+fn is_main_pdd_package(dir: &Path) -> bool {
+    let manifest = dir.join("package.json");
+    if !manifest.is_file() {
+        return false;
+    }
+    read_json_object_quiet(&manifest)
+        .and_then(|obj| obj.get("name").and_then(|v| v.as_str()).map(String::from))
+        .is_none_or(|name| name == "@promptdriven/pdd")
+}
+
+/// Derive the `@promptdriven/pdd` package root from `PDD_PACKAGE_ROOT` or `current_bin`.
+/// When `current_bin` lives inside a platform binary package (`@promptdriven/pdd-<platform>/bin/pdd`)
+/// and `PDD_PACKAGE_ROOT` is unset (for example an un-updated 0.1.68 MCP config invoking the
+/// platform binary directly), resolves to the sibling or enclosing `@promptdriven/pdd` package
+/// so bundled `@promptdriven/runtime-client` and skills remain discoverable.
+pub fn derive_package_root(
+    env: &BTreeMap<String, String>,
+    current_bin: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = lookup_env_ci(env, "PDD_PACKAGE_ROOT")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    let bin = current_bin?;
+    let candidates = [Some(bin.to_path_buf()), fs::canonicalize(bin).ok()];
+    for cand in candidates.into_iter().flatten() {
+        let Some(pkg_dir) = cand.parent().and_then(|p| p.parent()) else {
+            continue;
+        };
+        if !pkg_dir.join("package.json").is_file() {
+            continue;
+        }
+        if is_platform_pdd_package(pkg_dir) {
+            // 1. Hoisted layout: .../node_modules/@promptdriven/{pdd,pdd-<platform>}
+            if let Some(sibling) = pkg_dir.parent().map(|scope| scope.join("pdd")) {
+                if is_main_pdd_package(&sibling) {
+                    return Some(sibling);
+                }
+            }
+            // 2. Nested layout: .../@promptdriven/pdd/node_modules/@promptdriven/pdd-<platform>
+            if let Some(enclosing) = pkg_dir
+                .parent()
+                .and_then(|scope| scope.parent())
+                .filter(|nm| nm.file_name().and_then(|n| n.to_str()) == Some("node_modules"))
+                .and_then(|nm| nm.parent())
+            {
+                if is_main_pdd_package(enclosing) {
+                    return Some(enclosing.to_path_buf());
+                }
+            }
+        }
+        return Some(pkg_dir.to_path_buf());
+    }
+    None
+}
 
 const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "help",
     "version",
     "version-detailed",
     "completion",
-    "autopilot-start",
-    "autopilot-stop",
-    "autopilot-status",
-    "autopilot-tick",
-    "autopilot-cluster",
-    "autopilot-investigate",
-    "autopilot-eject",
+    "autopilot",
     "metrics",
     "file-owner",
     "status",
     "init",
     "lint",
+    "draw",
     "prove",
     "vector-export",
     "mcp",
     "setup",
+    "install",
+    "uninstall",
+    "request-access",
     "doctor",
     "update",
 ];
@@ -393,12 +493,15 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     };
 
-    let quiet_cleanup_notice = (plan.local == "runtime-try"
-        && (plan
-            .options
-            .get("--quiet")
-            .is_some_and(OptionValue::is_flag)
-            || plan.options.get("-q").is_some_and(OptionValue::is_flag)))
+    let is_json = plan.options.get("--json").is_some_and(OptionValue::is_flag)
+        || argv.iter().any(|a| a == "--json");
+    let quiet_cleanup_notice = is_json
+        || (plan.local == "runtime-try"
+            && (plan
+                .options
+                .get("--quiet")
+                .is_some_and(OptionValue::is_flag)
+                || plan.options.get("-q").is_some_and(OptionValue::is_flag)))
         || (plan.local == "accounts"
             && (plan
                 .options
@@ -409,17 +512,76 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
                     .get("--print-codex-home")
                     .is_some_and(OptionValue::is_flag)
                 || opts.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1")));
-    if !SKIP_AUTO_SWITCH_CLEANUP_ROUTES.contains(&plan.local.as_str())
+    let allow_auto_switch_cleanup = !is_json
+        && AUTO_SWITCH_CLEANUP_ROUTES.contains(&plan.local.as_str())
         && plan.command_id != "accounts.auto"
-    {
-        let removed =
-            pdd_accounts::cli::auto_switch::cleanup_installed_auto_switch_blocks(opts.env);
-        if !quiet_cleanup_notice {
-            if let Some(notice) =
-                pdd_accounts::cli::auto_switch::format_auto_switch_cleanup_notice(&removed)
-            {
-                write_stderr_safe(&format!("{notice}\n"));
+        && !(plan.local == "setup"
+            && plan
+                .options
+                .get("--update")
+                .is_some_and(OptionValue::is_flag));
+    if allow_auto_switch_cleanup {
+        let ver = current_version(opts.package_root);
+        let marker_path = pdd_infra::fs_safe::resolve_pdd_state_base(opts.env)
+            .join(AUTO_SWITCH_CLEANUP_MARKER_FILE);
+        let already_cleaned_for_version = fs::read_to_string(&marker_path)
+            .map(|s| s.trim() == ver)
+            .unwrap_or(false);
+        if !already_cleaned_for_version {
+            let avoid_workspace = (plan.local == "setup").then(|| {
+                find_local_project_root(opts.cwd).unwrap_or_else(|| opts.cwd.to_path_buf())
+            });
+            let removed =
+                pdd_accounts::cli::auto_switch::cleanup_installed_auto_switch_blocks_avoiding_dir(
+                    opts.env,
+                    avoid_workspace.as_deref(),
+                );
+            if !removed.is_empty() || marker_path.parent().is_some_and(|p| p.is_dir()) {
+                let _ = pdd_infra::fs_safe::write_atomic_private(
+                    &marker_path,
+                    format!("{ver}\n").as_bytes(),
+                    0o700,
+                    0o600,
+                );
             }
+            if !quiet_cleanup_notice {
+                if let Some(notice) =
+                    pdd_accounts::cli::auto_switch::format_auto_switch_cleanup_notice(&removed)
+                {
+                    write_stderr_safe(&format!("{notice}\n"));
+                }
+            }
+        }
+    }
+
+    let safe_home_for_handoff = lookup_env_ci(opts.env, "HOME")
+        .or_else(|| lookup_env_ci(opts.env, "USERPROFILE"))
+        .map(|h| !h.trim().is_empty() && Path::new(h.trim()).is_absolute())
+        .unwrap_or(true);
+    if safe_home_for_handoff && LEGACY_UPDATE_HANDOFF_ROUTES.contains(&plan.local.as_str()) {
+        let home = lookup_env_ci(opts.env, "HOME")
+            .or_else(|| lookup_env_ci(opts.env, "USERPROFILE"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .unwrap_or_default();
+        if !home.as_os_str().is_empty() {
+            let claude_dir = parse_abs_env_path(opts.env, "CLAUDE_CONFIG_DIR");
+            let codex_home = parse_abs_env_path(opts.env, "CODEX_HOME");
+            let state_root = lookup_env_ci(opts.env, "PDD_STATE_DIR")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let _ = complete_legacy_update_skill_handoff(&SyncSkillsOptions {
+                package_root: opts.package_root,
+                home: &home,
+                claude_config_dir: claude_dir.as_deref(),
+                codex_home: codex_home.as_deref(),
+                state_root: state_root.as_deref(),
+                env: opts.env,
+                force: false,
+            });
         }
     }
 
@@ -488,6 +650,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "status" => dispatch_status(&plan, opts),
         "file-owner" => dispatch_owner(&plan, opts),
         "lint" => dispatch_lint(&plan, opts),
+        "draw" => dispatch_draw(&plan, opts),
         "vector-export" => dispatch_vector_export(&plan, opts),
         "prove" => dispatch_prove(&plan, opts),
         // Only the opt-in --jit flag starts Node; --no-jit is the ordinary Check.
@@ -504,13 +667,15 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "runtime-jobs" => dispatch_jobs(opts),
         "mcp" => dispatch_mcp(opts),
         "setup" => dispatch_setup(&plan, opts),
+        "uninstall" => dispatch_uninstall(&plan, opts),
+        "request-access" => request_access::run(&plan.options, opts),
         "init" => dispatch_init(opts),
         "doctor" => dispatch_doctor(&plan, opts),
         "update" => dispatch_update(&plan, opts),
-        "product-status" | "product-next" | "product-start" => dispatch_product(&plan, opts),
+        "install" => dispatch_install(&plan, opts),
         "accounts" => dispatch_accounts(&plan, opts),
         "metrics" => dispatch_metrics(&plan, opts),
-        other if other.starts_with("autopilot") => dispatch_autopilot(&plan, opts),
+        "autopilot" => dispatch_autopilot(&plan, opts),
         _ => {
             write_stderr_safe("Unsupported command in pdd. Run pdd --help.\n");
             2
@@ -608,20 +773,18 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             | "update-sync"
             | "project-files"
             | "setup"
+            | "install"
+            | "uninstall"
+            | "request-access"
             | "doctor"
             | "init"
             | "status"
             | "lint"
+            | "draw"
             | "prove"
             | "vector-export"
             | "metrics"
-            | "autopilot-start"
-            | "autopilot-stop"
-            | "autopilot-status"
-            | "autopilot-tick"
-            | "autopilot-cluster"
-            | "autopilot-investigate"
-            | "autopilot-eject"
+            | "autopilot"
     );
     if !skip_notice
         && !quiet_direct

@@ -53,6 +53,15 @@ const EXACT_BASE_OPS: &[&str] = &[
     "integer_relation",
 ];
 
+const HTML_LAYOUT_OPS: &[&str] = &[
+    "no_overlap",
+    "max_header_viewport_ratio",
+    "no_horizontal_overflow",
+    "no_mid_word_wrap",
+    "svg_geometry",
+    "dom_transition",
+];
+
 const CALLS_OPS: &[&str] = &["count", "equals", "not_equals", "one_of"];
 const ERROR_OPS: &[&str] = &["count", "equals", "exists", "not_equals", "one_of"];
 const CHECK_TARGETS: &[&str] = &["result", "world", "calls", "error", "input"];
@@ -101,9 +110,25 @@ fn is_valid_json_pointer(path: &str) -> bool {
     true
 }
 
+fn is_html_layout_check(check: &Map<String, Value>) -> bool {
+    check.get("target").and_then(Value::as_str) == Some("result")
+        && check
+            .get("html")
+            .and_then(Value::as_object)
+            .and_then(|h| h.get("kind"))
+            .and_then(Value::as_str)
+            == Some("layout")
+}
+
+fn is_check_op_for(check: &Map<String, Value>, op: &str) -> bool {
+    is_check_op(op) || (is_html_layout_check(check) && HTML_LAYOUT_OPS.contains(&op))
+}
+
 fn exact_check(check: &Map<String, Value>) -> bool {
     let op = check.get("op").and_then(Value::as_str).unwrap_or("");
-    is_exact_op(op) || (check.contains_key("html") && op == "exists")
+    is_exact_op(op)
+        || (check.contains_key("html") && op == "exists")
+        || (is_html_layout_check(check) && HTML_LAYOUT_OPS.contains(&op))
 }
 
 fn ordinary_inexact_check(check: &Map<String, Value>) -> bool {
@@ -1080,6 +1105,19 @@ fn check_test_inner(
             ];
         }
         let step = step_val.as_object().expect("checked object");
+        if step
+            .get("input")
+            .and_then(Value::as_object)
+            .is_some_and(|o| o.contains_key("$step_result"))
+        {
+            return vec![PreflightProblem::new(
+                test_path,
+                "scalar-input",
+                format!("{section}.input"),
+                "Step \"input\" cannot be a bare \"$step\" / \"$step_result\" reference; pass an object whose field values reference \"$step\".",
+            )
+            .with_step(step_num)];
+        }
         if let Some(model_val) = step.get("model") {
             if model_val.as_str().is_none_or(|m| m.trim().is_empty()) {
                 return vec![PreflightProblem::new(
@@ -1123,22 +1161,31 @@ fn check_test_inner(
 
         let has_step_override = step
             .get("simulation_overrides")
-            .and_then(Value::as_object)
-            .is_some_and(|o| !o.is_empty());
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
         let skip_schema =
             !has_step_override && !checked_schema_entries.insert((entry_path, has_doc_sim));
         if !skip_schema {
             let mut sim_ports = HashSet::new();
-            for bag in [
-                resolved_doc.get("simulation"),
-                step.get("simulation_overrides"),
-            ] {
-                if let Some(obj) = bag.and_then(Value::as_object) {
-                    for key in obj.keys() {
-                        sim_ports.insert(key.clone());
-                        if let Some(dot) = key.find('.') {
-                            if dot > 0 {
-                                sim_ports.insert(key[..dot].to_string());
+            if let Some(obj) = resolved_doc.get("simulation").and_then(Value::as_object) {
+                for key in obj.keys() {
+                    sim_ports.insert(key.clone());
+                    if let Some(dot) = key.find('.') {
+                        if dot > 0 {
+                            sim_ports.insert(key[..dot].to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(overrides) = step.get("simulation_overrides").and_then(Value::as_array) {
+                for row in overrides {
+                    if let Some(op) = row.get("operation").and_then(Value::as_str) {
+                        if !op.is_empty() {
+                            sim_ports.insert(op.to_string());
+                            if let Some(dot) = op.find('.') {
+                                if dot > 0 {
+                                    sim_ports.insert(op[..dot].to_string());
+                                }
                             }
                         }
                     }
@@ -1284,7 +1331,7 @@ fn check_test_inner(
             let target = target.expect("checked");
             let op_val = check.get("op").expect("checked");
             let op_str = op_val.as_str();
-            if op_str.is_none_or(|o| !is_check_op(o)) {
+            if op_str.is_none_or(|o| !is_check_op_for(check, o)) {
                 let mut supported: Vec<&str> = EXACT_BASE_OPS
                     .iter()
                     .chain(RULE_OPS.iter())

@@ -96,8 +96,9 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
         .unwrap()
         .contains("# >>> pdd accounts auto >>>"));
 
-    // 4. First normal command (`pdd --version`) removes all 3 blocks and prints one line on stderr.
-    let ver1 = Command::new(pdd_bin())
+    // 3b. Read-only & --json commands (`pdd --version`, `pdd lint --graph`, `pdd accounts status --json`)
+    //     MUST NEVER rewrite shell rc files or pollute stdout JSON.
+    let ver_ro = Command::new(pdd_bin())
         .arg("--version")
         .current_dir(tmp.path())
         .env("HOME", &home)
@@ -106,8 +107,66 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
         .env("PDD_NO_UPDATE_CHECK", "1")
         .output()
         .unwrap();
-    assert_eq!(ver1.status.code(), Some(0));
-    let ver1_err = String::from_utf8_lossy(&ver1.stderr);
+    assert_eq!(ver_ro.status.code(), Some(0));
+    assert!(fs::read_to_string(home.join(".zshrc"))
+        .unwrap()
+        .contains("# >>> pdd accounts auto >>>"));
+    assert!(fs::read_to_string(fish_dir.join("config.fish"))
+        .unwrap()
+        .contains("# >>> pdd accounts auto >>>"));
+
+    let graph_out = Command::new(pdd_bin())
+        .args(["lint", "--graph", "--no-git"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PDD_STATE_DIR", &state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert_eq!(graph_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&graph_out.stderr), "");
+    let graph_json: Value = serde_json::from_slice(&graph_out.stdout)
+        .expect("pdd lint --graph stdout must remain pure JSON");
+    assert_eq!(graph_json["schema_version"], "pdd.arch-graph.v1");
+    assert!(fs::read_to_string(home.join(".zshrc"))
+        .unwrap()
+        .contains("# >>> pdd accounts auto >>>"));
+    assert!(fs::read_to_string(fish_dir.join("config.fish"))
+        .unwrap()
+        .contains("# >>> pdd accounts auto >>>"));
+
+    let st_json_before = Command::new(pdd_bin())
+        .args(["accounts", "status", "--json"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PDD_STATE_DIR", &state)
+        .env("PDD_ACCOUNTS_URL", "http://127.0.0.1:1")
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert_eq!(st_json_before.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&st_json_before.stderr), "");
+    assert!(serde_json::from_slice::<Value>(&st_json_before.stdout).is_ok());
+    assert!(fs::read_to_string(home.join(".zshrc"))
+        .unwrap()
+        .contains("# >>> pdd accounts auto >>>"));
+
+    // 4. First allowlisted non-JSON entrypoint (`pdd accounts status`) removes all 3 blocks
+    //    and prints one line on stderr, gated once per CLI version.
+    let st_human_first = Command::new(pdd_bin())
+        .args(["accounts", "status"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PDD_STATE_DIR", &state)
+        .env("PDD_ACCOUNTS_URL", "http://127.0.0.1:1")
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert_eq!(st_human_first.status.code(), Some(0));
+    let ver1_err = String::from_utf8_lossy(&st_human_first.stderr);
     let notice_lines: Vec<&str> = ver1_err
         .lines()
         .filter(|l| l.contains("Removed PDD shell auto-switch block"))
@@ -130,21 +189,23 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
         "alias claude 'echo my-fish-claude'\n"
     );
 
-    // 5. Second run prints NO cleanup notice.
-    let ver2 = Command::new(pdd_bin())
-        .arg("--version")
+    // 5. Second allowlisted run at the same CLI version prints NO cleanup notice (once-per-version gate).
+    let st_human_second = Command::new(pdd_bin())
+        .args(["accounts", "status"])
         .current_dir(tmp.path())
         .env("HOME", &home)
         .env_remove("XDG_CONFIG_HOME")
         .env("PDD_STATE_DIR", &state)
+        .env("PDD_ACCOUNTS_URL", "http://127.0.0.1:1")
         .env("PDD_NO_UPDATE_CHECK", "1")
         .output()
         .unwrap();
-    assert_eq!(ver2.status.code(), Some(0));
+    assert_eq!(st_human_second.status.code(), Some(0));
     assert!(
-        !String::from_utf8_lossy(&ver2.stderr).contains("Removed PDD shell auto-switch block"),
+        !String::from_utf8_lossy(&st_human_second.stderr)
+            .contains("Removed PDD shell auto-switch block"),
         "stderr={}",
-        String::from_utf8_lossy(&ver2.stderr)
+        String::from_utf8_lossy(&st_human_second.stderr)
     );
 
     // 6. `pdd accounts status` (human and JSON) does not report auto-switch as on.
@@ -201,15 +262,18 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
 
     // 8. Boundary: read-only directory containing a legacy block fails open without crashing `pdd`.
     let ro_home = tmp.path().join("ro-home");
+    let ro_state = tmp.path().join("ro-state");
     fs::create_dir_all(&ro_home).unwrap();
+    fs::create_dir_all(&ro_state).unwrap();
     fs::write(ro_home.join(".bashrc"), LEGACY_SH_BLOCK).unwrap();
     fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o555)).unwrap();
     let ro_out = Command::new(pdd_bin())
-        .arg("--version")
+        .args(["accounts", "status"])
         .current_dir(tmp.path())
         .env("HOME", &ro_home)
         .env_remove("XDG_CONFIG_HOME")
-        .env("PDD_STATE_DIR", &state)
+        .env("PDD_STATE_DIR", &ro_state)
+        .env("PDD_ACCOUNTS_URL", "http://127.0.0.1:1")
         .env("PDD_NO_UPDATE_CHECK", "1")
         .output()
         .unwrap();
@@ -222,18 +286,21 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
 
     // 9. Boundary: UTF-8 multi-byte character immediately preceding AUTO_BEGIN never panics.
     let utf8_home = tmp.path().join("utf8-home");
+    let utf8_state = tmp.path().join("utf8-state");
     fs::create_dir_all(&utf8_home).unwrap();
+    fs::create_dir_all(&utf8_state).unwrap();
     fs::write(
         utf8_home.join(".bashrc"),
         format!("echo \"café\"\n{LEGACY_SH_BLOCK}export KEEP_UTF8=1\n"),
     )
     .unwrap();
     let utf8_out = Command::new(pdd_bin())
-        .arg("--version")
+        .args(["accounts", "status"])
         .current_dir(tmp.path())
         .env("HOME", &utf8_home)
         .env_remove("XDG_CONFIG_HOME")
-        .env("PDD_STATE_DIR", &state)
+        .env("PDD_STATE_DIR", &utf8_state)
+        .env("PDD_ACCOUNTS_URL", "http://127.0.0.1:1")
         .env("PDD_NO_UPDATE_CHECK", "1")
         .output()
         .unwrap();
@@ -245,8 +312,10 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
 
     // 10. Safety: `pdd setup` must NEVER write into a repository through a symlinked profile.
     let setup_home = tmp.path().join("setup-home");
+    let setup_state = tmp.path().join("setup-state");
     let fake_repo = tmp.path().join("user-repo");
     fs::create_dir_all(&setup_home).unwrap();
+    fs::create_dir_all(&setup_state).unwrap();
     fs::create_dir_all(&fake_repo).unwrap();
     let repo_profile = fake_repo.join("zshrc");
     let repo_profile_before = format!("alias claude='echo repo-claude'\n\n{LEGACY_SH_BLOCK}");
@@ -257,7 +326,7 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
         .current_dir(&fake_repo)
         .env("HOME", &setup_home)
         .env_remove("XDG_CONFIG_HOME")
-        .env("PDD_STATE_DIR", &state)
+        .env("PDD_STATE_DIR", &setup_state)
         .env("PDD_NO_UPDATE_CHECK", "1")
         .output()
         .unwrap();

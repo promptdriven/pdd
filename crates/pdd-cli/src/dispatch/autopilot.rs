@@ -1,11 +1,11 @@
-//! Dispatch handlers for `pdd autopilot ...` and `pdd metrics ...` subcommands.
+//! Dispatch handlers for `pdd autopilot` (skill-first guide) and `pdd metrics ...`.
 
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
-use pdd_autopilot::{run_autopilot_command, AutopilotCommandInput, AutopilotFlag};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_metrics::metrics::universal::run_universal_metrics;
-use std::collections::BTreeMap;
+use pdd_setup::install::tool::find_herdr_binary;
+use serde_json::json;
 
 pub(crate) fn dispatch_metrics(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let mut args = Vec::new();
@@ -39,67 +39,53 @@ pub(crate) fn dispatch_metrics(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
 }
 
 pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
-    let subcommand = match plan.local.as_str() {
-        "autopilot-start" => "start",
-        "autopilot-stop" => "stop",
-        "autopilot-status" => "status",
-        "autopilot-tick" => "tick",
-        "autopilot-cluster" => "cluster",
-        "autopilot-investigate" => "investigate",
-        "autopilot-eject" => "eject",
-        _ => {
-            write_stderr_safe("Unsupported Autopilot command. Run pdd autopilot --help.\n");
-            return 2;
-        }
+    let as_json = plan.options.get("--json").is_some_and(OptionValue::is_flag);
+    let herdr_detected = find_herdr_binary(opts.env).is_some();
+
+    if as_json {
+        let payload = json!({
+            "schema_version": "pdd.autopilot-guide.v1",
+            "mode": "skill",
+            "skill": "/autopilot",
+            "codex_skill": "$autopilot",
+            "agents": ["antigravity", "claude-code", "codex", "gemini"],
+            "default_runner": "subagents",
+            "mission_control_runner": "herdr",
+            "herdr_detected": herdr_detected,
+            "active_runner": if herdr_detected { "herdr" } else { "subagents" },
+            "commands": {
+                "setup": "pdd setup",
+                "install_herdr": "pdd install herdr",
+                "metrics": "pdd metrics --window 24h"
+            },
+            "docs": "docs/AUTOPILOT.md"
+        });
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+        let _ = write_stdout_epipe_safe(&format!("{text}\n"));
+        return 0;
+    }
+
+    let herdr_status = if herdr_detected {
+        "detected (Mission-Control auto-enabled)"
+    } else {
+        "not installed (optional upgrade: pdd install herdr)"
     };
-
-    let mut flags: BTreeMap<String, AutopilotFlag> = BTreeMap::new();
-    for (k, v) in &plan.options {
-        let key = k.trim_start_matches('-').to_string();
-        match v {
-            OptionValue::Flag => {
-                flags.insert(key, AutopilotFlag::Bool(true));
-            }
-            OptionValue::Text(s) => {
-                flags.insert(key, AutopilotFlag::Text(s.clone()));
-            }
-            OptionValue::List(items) => {
-                if let Some(last) = items.last() {
-                    flags.insert(key, AutopilotFlag::Text(last.clone()));
-                }
-            }
-        }
-    }
-
-    let reply = run_autopilot_command(&AutopilotCommandInput {
-        subcommand,
-        args: &plan.operands,
-        flags: &flags,
-        cwd: opts.cwd,
-        env: opts.env,
-        state_root: None,
-        base_ref: None,
-        now_override_ms: None,
-        gh: None,
-        stage_runner: None,
-        pdd_bin: opts.current_bin,
-        available_providers: None,
-        skip_live_health: false,
-    });
-
-    if !reply.stdout.is_empty() {
-        if reply.stdout.ends_with('\n') {
-            let _ = write_stdout_epipe_safe(&reply.stdout);
-        } else {
-            let _ = write_stdout_epipe_safe(&format!("{}\n", reply.stdout));
-        }
-    }
-    if !reply.stderr.is_empty() {
-        if reply.stderr.ends_with('\n') {
-            write_stderr_safe(&reply.stderr);
-        } else {
-            write_stderr_safe(&format!("{}\n", reply.stderr));
-        }
-    }
-    reply.exit_code
+    let guide = format!(
+        "Autopilot runs as the /autopilot skill inside your coding agent.\n\
+         \n\
+         Start Autopilot in any repository:\n\
+         \x20 • Antigravity, Claude Code, Gemini:  /autopilot\n\
+         \x20 • Codex:                             $autopilot\n\
+         \n\
+         Runners:\n\
+         \x20 • Default: native subagents (zero extra setup)\n\
+         \x20 • Herdr Mission-Control: {herdr_status}\n\
+         \n\
+         Setup & live scorecard:\n\
+         \x20 • Install or refresh skills:  pdd setup\n\
+         \x20 • Optional Mission-Control:   pdd install herdr\n\
+         \x20 • Live PR metrics scorecard:  pdd metrics --window 24h\n"
+    );
+    let _ = write_stdout_epipe_safe(&guide);
+    0
 }

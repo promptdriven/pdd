@@ -6,9 +6,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Use this form for a problem with pdd 0.1.10 or newer. [docs/ISSUES.md](https://github.com/promptdriven/pdd/blob/main/docs/ISSUES.md) explains each field. Agents follow the same guide.
+        Use this form for a problem with pdd (`0.2.0` or newer). [docs/ISSUES.md](https://github.com/promptdriven/pdd/blob/main/docs/ISSUES.md) explains each field. Agents follow the same guide.
 
-        - Run `pdd --version`. It must print `0.1.` and a number. `pdd, version 0.0.` and a number is the Python pdd (0.0.x). It is retired. Do not report it here. Install pdd from the [README](https://github.com/promptdriven/pdd#install).
+        - Run `pdd --version`. It prints a semver version such as `0.2.0`. `pdd, version 0.0.` and a number is the retired legacy Python pdd (0.0.x); do not report it here — install pdd from the [README](https://github.com/promptdriven/pdd#install).
         - Search the [open issues](https://github.com/promptdriven/pdd/issues) first. If an issue has the same problem, add a comment to it.
         - In the title, write what fails for you, in your words. Do not write a guessed cause.
         - Write one problem in each issue. Never paste tokens, Prompt Interpreter links, private repo links or personal data.
@@ -16,8 +16,8 @@ body:
     id: version
     attributes:
       label: pdd version
-      description: The output of `pdd --version`. It starts with `0.1.`.
-      placeholder: "0.1.10"
+      description: The output of `pdd --version` (for example `0.2.0`).
+      placeholder: "0.2.0"
     validations:
       required: true
   - type: textarea
@@ -51,7 +51,7 @@ body:
     id: link
     attributes:
       label: Runtime link or run id
-      description: The report link that `pdd test` printed, a request ID, or for an Autopilot run the output of `pdd autopilot status --json`. Anyone with a report link can open it, so add it only when you agree. Never paste a Prompt Interpreter link. Anyone with a Prompt Interpreter link can use it.
+      description: The report link that `pdd test` printed, a request ID, or for an Autopilot run the output of `pdd autopilot --json` and `pdd metrics --window 24h`. Anyone with a report link can open it, so add it only when you agree. Never paste a Prompt Interpreter link. Anyone with a Prompt Interpreter link can use it.
     validations:
       required: false
   - type: textarea

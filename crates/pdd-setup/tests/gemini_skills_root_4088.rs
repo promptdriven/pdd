@@ -101,7 +101,7 @@ fn seed_current_roots_with_stale_gemini_skills(
     // Place stale 0.1.66 skills in ~/.gemini/skills (the directory loaded by agy).
     let gemini_skills = home.join(".gemini/skills");
     write_stale_skill(&gemini_skills, "pdd", "0.1.66");
-    write_stale_skill(&gemini_skills, "pdd-autopilot", "0.1.66");
+    write_stale_skill(&gemini_skills, "autopilot", "0.1.66");
 }
 
 #[test]
@@ -219,7 +219,7 @@ fn auto_sync_and_setup_update_refresh_gemini_skills_and_preserve_custom_and_dev_
         BUNDLED_VERSION
     );
     assert_eq!(
-        read_marker_version(&gemini_skills.join("pdd-autopilot")),
+        read_marker_version(&gemini_skills.join("autopilot")),
         BUNDLED_VERSION
     );
     assert!(
@@ -256,7 +256,7 @@ fn auto_sync_and_setup_update_refresh_gemini_skills_and_preserve_custom_and_dev_
 
     // Downgrade ~/.gemini/skills again and verify `pdd setup --update` refreshes it too.
     write_stale_skill(&gemini_skills, "pdd", "0.1.66");
-    write_stale_skill(&gemini_skills, "pdd-autopilot", "0.1.66");
+    write_stale_skill(&gemini_skills, "autopilot", "0.1.66");
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let code = run_setup(
@@ -281,7 +281,7 @@ fn auto_sync_and_setup_update_refresh_gemini_skills_and_preserve_custom_and_dev_
         BUNDLED_VERSION
     );
     assert_eq!(
-        read_marker_version(&gemini_skills.join("pdd-autopilot")),
+        read_marker_version(&gemini_skills.join("autopilot")),
         BUNDLED_VERSION
     );
     let after_update = doctor_in(&cwd, &home, &env);
@@ -344,7 +344,7 @@ fn fresh_setup_populates_both_antigravity_roots_only_when_detected_and_dedups_sy
     assert!(agy_res.iter().all(|r| r.error.is_none()));
     for rel in [".gemini/skills", ".gemini/config/skills"] {
         assert!(agy_home.join(rel).join("pdd/SKILL.md").is_file());
-        assert!(agy_home.join(rel).join("pdd-autopilot/SKILL.md").is_file());
+        assert!(agy_home.join(rel).join("autopilot/SKILL.md").is_file());
         assert_eq!(
             read_marker_version(&agy_home.join(rel).join("pdd")),
             BUNDLED_VERSION
@@ -425,7 +425,7 @@ fn find_skills_discovers_stale_skills_in_either_antigravity_root() {
     .unwrap();
     let config_b = home_b.join(".gemini/config/skills");
     write_stale_skill(&config_b, "pdd", "0.1.66");
-    write_stale_skill(&config_b, "pdd-autopilot", "0.1.66");
+    write_stale_skill(&config_b, "autopilot", "0.1.66");
 
     let rows_b = find_skills(None, &cwd_b, &home_b, None, None).unwrap();
     assert!(
@@ -436,7 +436,7 @@ fn find_skills_discovers_stale_skills_in_either_antigravity_root() {
         "find_skills must flag stale ~/.gemini/config/skills when ~/.gemini/skills is current"
     );
 
-    // Direction C: ~/.gemini/skills has ONLY stale `pdd` (missing pdd-autopilot) while config/skills is current.
+    // Direction C: ~/.gemini/skills has ONLY stale `pdd` (missing autopilot) while config/skills is current.
     let dir_c = tempdir().unwrap();
     let home_c = dir_c.path().join("home");
     let cwd_c = dir_c.path().join("repo");
@@ -454,7 +454,7 @@ fn find_skills_discovers_stale_skills_in_either_antigravity_root() {
     })
     .unwrap();
     let gemini_c: PathBuf = home_c.join(".gemini/skills");
-    fs::remove_dir_all(gemini_c.join("pdd-autopilot")).unwrap();
+    fs::remove_dir_all(gemini_c.join("autopilot")).unwrap();
     write_stale_skill(&gemini_c, "pdd", "0.1.66");
 
     let rows_c = find_skills(None, &cwd_c, &home_c, None, None).unwrap();
@@ -503,7 +503,7 @@ fn all_consumers_share_user_skill_roots_single_source_of_truth() {
     // Seed every single canonical user skill root with stale 0.1.66 skills + a retired PDD dir.
     for entry in &all_roots {
         write_stale_skill(&entry.path, "pdd", "0.1.66");
-        write_stale_skill(&entry.path, "pdd-autopilot", "0.1.66");
+        write_stale_skill(&entry.path, "autopilot", "0.1.66");
         write_stale_skill(&entry.path, "pdd-bug", "0.1.39");
     }
     // Also add a cross-root retired symlink pointing into ~/.gemini/skills to verify

@@ -8,7 +8,7 @@
 //! secret redaction, clean exit codes, and server-hinted non-blocking refresh.
 
 use crate::client::auth::CLIENT_VERSION;
-use crate::jit::{check_node, NodeCheck, NODE_REQUIRED_MESSAGE};
+use crate::jit::{check_node, NodeCheck, NODE_EXEC_PATH_ENV};
 use crate::manager::{
     resolve_runtime_client, ResolveOptions, RESOLVED_RUNTIME_CLIENT_DIR_ENV,
     RESOLVED_RUNTIME_CLIENT_SOURCE_ENV,
@@ -18,6 +18,7 @@ use crate::runners::{
 };
 use pdd_infra::git::git_root;
 use pdd_infra::redact::redact_secrets;
+use pdd_infra::subprocess::{lookup_env_ci, lookup_path_env};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -29,6 +30,8 @@ use std::thread;
 
 pub const RUNTIME_RUNNER_PATH_ENV: &str = "PDD_RUNTIME_RUNNER_PATH";
 pub const RUNTIME_RUNNER_RELATIVE_PATH: &str = "runtime-jit/runtime-runner.mjs";
+pub const RUNTIME_NODE_REQUIRED_MESSAGE: &str =
+    "Hosted Prompt Interpreter, live preview, and `pdd mcp` commands require Node.js >= 22.16.0 (offline Rust commands such as lint, draw, status, and prove run without Node).";
 const EXE_ANCESTOR_LEVELS: usize = 8;
 
 #[derive(Debug, Clone, Default)]
@@ -278,10 +281,11 @@ fn prepare_bridge(
         "PATH",
         "HOME",
         "USERPROFILE",
+        NODE_EXEC_PATH_ENV,
         "PDD_RUNTIME_CLIENT_HOME",
         "PDD_RUNTIME_CLIENT_PATH",
     ] {
-        if !lookup_env.contains_key(key) {
+        if lookup_env_ci(&lookup_env, key).is_none() {
             if let Ok(val) = std::env::var(key) {
                 if !val.trim().is_empty() {
                     lookup_env.insert(key.to_string(), val);
@@ -292,10 +296,7 @@ fn prepare_bridge(
     let node = match check_node(&lookup_env) {
         NodeCheck::Supported { path, .. } => path,
         NodeCheck::Missing | NodeCheck::TooOld { .. } => {
-            return Err((
-                5,
-                format!("Prompt Runtime commands require Node.js 22+. {NODE_REQUIRED_MESSAGE}"),
-            ));
+            return Err((5, RUNTIME_NODE_REQUIRED_MESSAGE.to_string()));
         }
     };
     let current_exe = std::env::current_exe().ok();
@@ -322,9 +323,14 @@ fn prepare_bridge(
     .map_err(|e| (5, e.message()))?;
 
     let mut child_env = env.clone();
-    if !child_env.contains_key("PATH") {
-        if let Some(sys_path) = lookup_env.get("PATH") {
-            child_env.insert("PATH".to_string(), sys_path.clone());
+    if lookup_path_env(&child_env).is_none() {
+        if let Some(sys_path) = lookup_path_env(&lookup_env) {
+            child_env.insert("PATH".to_string(), sys_path.to_string());
+        }
+    }
+    if lookup_env_ci(&child_env, NODE_EXEC_PATH_ENV).is_none() {
+        if let Some(node_exec) = lookup_env_ci(&lookup_env, NODE_EXEC_PATH_ENV) {
+            child_env.insert(NODE_EXEC_PATH_ENV.to_string(), node_exec.to_string());
         }
     }
     child_env.insert(
@@ -811,18 +817,25 @@ pub fn run_try(
     run_try_ext(cwd, words, &ext, env)
 }
 
+fn is_app_map_operand(word: &str) -> bool {
+    word.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .eq_ignore_ascii_case("app-map.json")
+}
+
 pub fn run_try_ext(
     cwd: &Path,
     words: &[String],
     ext: &TryOptionsExt,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    if ext.base.product
-        && words
-            .iter()
-            .any(|w| w.ends_with(".prompt.md") || w.ends_with("app-map.json"))
-    {
-        write_err("--product runs the product map; omit prompt files or app-map.json.\n");
+    if words.iter().any(|w| is_app_map_operand(w)) {
+        write_err("app-map.json was removed; pass a .prompt.md, Story, or . target instead.\n");
+        return 2;
+    }
+    if ext.base.product && words.iter().any(|w| w.ends_with(".prompt.md")) {
+        write_err("--product runs the product map; omit prompt files.\n");
         return 2;
     }
     let bridge = match prepare_bridge(cwd, env, true) {
@@ -1024,5 +1037,83 @@ mod payload_file_tests {
             !path.exists(),
             "temp payload file should be removed when guard drops"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_bridge_honors_node_exec_path_and_preserves_case_insensitive_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_path_dir = tmp.path().join("empty-bin");
+        let node_dir = tmp.path().join("custom-node");
+        let client_dir = tmp.path().join("runtime-client");
+        let runner = tmp.path().join("runtime-runner.mjs");
+        fs::create_dir_all(&empty_path_dir).unwrap();
+        fs::create_dir_all(&node_dir).unwrap();
+        fs::create_dir_all(client_dir.join("src/runtime")).unwrap();
+        fs::write(&runner, "// stub\n").unwrap();
+        fs::write(
+            client_dir.join("package.json"),
+            r#"{"name":"@promptdriven/runtime-client","version":"2.2.0","type":"module"}"#,
+        )
+        .unwrap();
+        fs::write(client_dir.join("src/index.mjs"), "export {};\n").unwrap();
+        fs::write(client_dir.join("src/runtime/index.mjs"), "export {};\n").unwrap();
+
+        let fake_node = node_dir.join("node");
+        fs::write(&fake_node, "#!/bin/sh\necho v22.16.0\n").unwrap();
+        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Windows-style `Path` with no Node + explicit `PDD_NODE_EXEC_PATH` succeeds and preserves `Path`.
+        let mut env = BTreeMap::new();
+        env.insert(
+            "Path".to_string(),
+            empty_path_dir.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            NODE_EXEC_PATH_ENV.to_string(),
+            fake_node.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "PDD_RUNTIME_CLIENT_PATH".to_string(),
+            client_dir.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            RUNTIME_RUNNER_PATH_ENV.to_string(),
+            runner.to_string_lossy().into_owned(),
+        );
+
+        let bridge = prepare_bridge(tmp.path(), &env, false).expect("bridge should resolve node");
+        assert_eq!(bridge.node, fake_node);
+        assert_eq!(
+            bridge.child_env.get("Path").map(String::as_str),
+            Some(empty_path_dir.to_string_lossy().as_ref())
+        );
+        assert!(
+            !bridge.child_env.contains_key("PATH"),
+            "must not shadow Windows-style Path with duplicate PATH"
+        );
+        assert_eq!(
+            bridge.child_env.get(NODE_EXEC_PATH_ENV).map(String::as_str),
+            Some(fake_node.to_string_lossy().as_ref())
+        );
+
+        // Missing Node yields exit 5 with accurate non-contradictory error wording.
+        let mut missing_env = BTreeMap::new();
+        missing_env.insert(
+            "PATH".to_string(),
+            empty_path_dir.to_string_lossy().into_owned(),
+        );
+        missing_env.insert(NODE_EXEC_PATH_ENV.to_string(), String::new());
+        let (code, msg) = match prepare_bridge(tmp.path(), &missing_env, false) {
+            Ok(_) => panic!("expected prepare_bridge to fail when Node is missing"),
+            Err(err) => err,
+        };
+        assert_eq!(code, 5);
+        assert_eq!(msg, RUNTIME_NODE_REQUIRED_MESSAGE);
+        assert!(!msg.contains("Client JIT"));
+        assert!(!msg.contains("regular pdd commands"));
+        assert!(msg.contains("22.16.0"));
     }
 }

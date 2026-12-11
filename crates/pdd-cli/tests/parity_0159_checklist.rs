@@ -15,7 +15,6 @@ mod mock_lint;
 use pdd_cli::{parse_argv, render_help};
 use pdd_core::prompt_meta::prose_sha256;
 use pdd_lint::vector_export::{export_formal_vectors, VectorExportOptions};
-use pdd_prove::formal::inspect_formal_file_binding;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
@@ -223,26 +222,20 @@ fn item1_3826_lint_non_git_fallback_gitignore_and_no_git_guards() {
 }
 
 // ---------------------------------------------------------------------------
-// Item 2 (#3827 & #3828): verify/*.sh exclusion, unwired multi-part, Python
-// multi-line imports, cross-language subprocess & declared formal_targets
+// Item 2 (#3827 & #3948): prove never false-fails on verify/*.sh, .github/**,
+// or untracked temp directories (tracked-only diff by default).
 // ---------------------------------------------------------------------------
 
 #[test]
-fn item2_3827_prove_excludes_verify_scripts_and_honors_unwired_and_excluded_parts() {
+fn item2_3827_prove_does_not_false_fail_on_verify_scripts_github_or_untracked_dirs() {
     let tmp = tempdir().unwrap();
     let repo = fs::canonicalize(tmp.path()).unwrap();
     init_git(&repo);
 
-    write_file(
-        &repo,
-        "product/plan.md",
-        "# Product Plan\n\n## Parts\n| Part | Folder |\n| --- | --- |\n| runtime | runtime |\n| web | web |\n| api | api |\n\n## Boundaries\n| From | To | Contract |\n| --- | --- | --- |\n| web | api | HTTP API |\n",
-    );
     write_file(&repo, "runtime/src/engine.sh", "#!/bin/sh\necho 42\n");
-    write_file(&repo, "web/src/app.sh", "#!/bin/sh\necho ui\n");
-    write_file(&repo, "api/src/srv.sh", "#!/bin/sh\necho api\n");
     write_file(&repo, "verify/check.sh", "#!/bin/sh\nexit 0\n");
     write_file(&repo, "verify/helper.sh", "#!/bin/sh\nexit 0\n");
+    write_file(&repo, ".github/workflows/ci.yml", "name: ci\n");
     write_file(&repo, "test/run.sh", "#!/bin/sh\nexit 0\n");
     write_file(
         &repo,
@@ -251,8 +244,7 @@ fn item2_3827_prove_excludes_verify_scripts_and_honors_unwired_and_excluded_part
   "verify": {
     "test": "sh test/run.sh",
     "paths": [
-      { "id": "runtime-unit", "name": "Runtime unit", "when": ["runtime/**"], "run": "sh verify/check.sh" },
-      { "id": "web-api-int", "name": "Web+API integration", "scope": "integration", "when": ["web/**", "api/**"], "run": "sh verify/check.sh" }
+      { "id": "runtime-unit", "name": "Runtime unit", "when": ["runtime/**"], "run": "sh verify/check.sh" }
     ]
   }
 }
@@ -260,143 +252,25 @@ fn item2_3827_prove_excludes_verify_scripts_and_honors_unwired_and_excluded_part
     );
     commit_all(&repo, "base");
 
-    // Edit unwired `runtime` + unreferenced `verify/helper.sh`: prove must succeed and exclude verify/helper.sh.
+    // Edit runtime, verify/helper.sh, .github/workflows/ci.yml, and add an untracked scratch dir.
     write_file(&repo, "runtime/src/engine.sh", "#!/bin/sh\necho 43\n");
     write_file(&repo, "verify/helper.sh", "#!/bin/sh\n# tweak\nexit 0\n");
+    write_file(&repo, ".github/workflows/ci.yml", "name: ci-v2\n");
+    write_file(&repo, ".receiver-chain-tmp/scratch.txt", "temp artifact\n");
 
     let (code, stdout, stderr) = run_pdd(&repo, &["prove", "--base", "main", "--json"], &[]);
     assert_eq!(code, 0, "expected Proved: out={stdout} err={stderr}");
     let doc: Value = serde_json::from_str(&stdout).unwrap();
-    let surfaces = doc["changedSurfaces"].as_array().unwrap();
+    assert_eq!(doc["schema_version"], json!("pdd.prove.v2"));
+    assert_eq!(doc["includeUntracked"], json!(false));
+    let touched = doc["touchedFiles"].as_array().unwrap();
     assert!(
-        !surfaces
+        !touched
             .iter()
-            .any(|s| s.as_str() == Some("verify/helper.sh")),
-        "verify/helper.sh leaked into changedSurfaces: {surfaces:?}"
+            .any(|s| s.as_str() == Some(".receiver-chain-tmp/scratch.txt")),
+        "untracked temp dir must not pollute touchedFiles by default: {touched:?}"
     );
     assert_eq!(doc["notProvedReasons"].as_array().unwrap().len(), 0);
-
-    // Wired part `web` without integration recipe fails closed (exit 3)...
-    write_file(
-        &repo,
-        "pdd.json",
-        r#"{
-  "verify": {
-    "test": "sh test/run.sh",
-    "paths": [
-      { "id": "web-unit", "name": "Web unit", "when": ["web/**"], "run": "sh verify/check.sh" }
-    ]
-  }
-}
-"#,
-    );
-    commit_all(&repo, "no-int");
-    write_file(&repo, "web/src/app.sh", "#!/bin/sh\necho ui2\n");
-    let (code_wired, stdout_wired, _) = run_pdd(&repo, &["prove", "--base", "HEAD", "--json"], &[]);
-    assert_eq!(
-        code_wired, 3,
-        "expected Not proved for wired part: {stdout_wired}"
-    );
-
-    // ...until `verify.integration_exclude_parts: ["web"]` is trusted on base.
-    write_file(
-        &repo,
-        "pdd.json",
-        r#"{
-  "verify": {
-    "test": "sh test/run.sh",
-    "integration_exclude_parts": ["web"],
-    "paths": [
-      { "id": "web-unit", "name": "Web unit", "when": ["web/**"], "run": "sh verify/check.sh" }
-    ]
-  }
-}
-"#,
-    );
-    commit_all(&repo, "exclude-web");
-    write_file(&repo, "web/src/app.sh", "#!/bin/sh\necho ui3\n");
-    let (code_excl, stdout_excl, stderr_excl) =
-        run_pdd(&repo, &["prove", "--base", "HEAD", "--json"], &[]);
-    assert_eq!(
-        code_excl, 0,
-        "expected Proved when excluded: out={stdout_excl} err={stderr_excl}"
-    );
-}
-
-#[test]
-fn item2_3828_formal_multiline_python_subprocess_and_declared_targets() {
-    let tmp = tempdir().unwrap();
-    let repo = fs::canonicalize(tmp.path()).unwrap();
-
-    write_file(&repo, "src/calc/__init__.py", "");
-    write_file(
-        &repo,
-        "src/calc/core.py",
-        "def add(a, b):\n    return a + b\n",
-    );
-    write_file(
-        &repo,
-        "tests/test_multiline_formal.py",
-        "from calc.core import (\n    add,\n)\n\ndef test_comm():\n    assert add(1, 2) == add(2, 1)\n",
-    );
-    write_file(
-        &repo,
-        "tests/test_backslash_formal.py",
-        "from calc.core import \\\n    add\ndef test_id():\n    assert add(0, 5) == 5\n",
-    );
-    write_file(
-        &repo,
-        "tests/cross_lang.formal.test.mjs",
-        "import { spawnSync } from 'node:child_process';\nspawnSync('python3', ['src/calc/core.py']);\n",
-    );
-    write_file(
-        &repo,
-        "tests/declared_only.formal.test.mjs",
-        "// bound via verify.formal_targets\nconsole.log('ok');\n",
-    );
-    write_file(
-        &repo,
-        "pdd.json",
-        r#"{ "verify": { "formal_targets": ["src/calc/core.py"] } }"#,
-    );
-
-    let all_files: Vec<String> = [
-        "src/calc/__init__.py",
-        "src/calc/core.py",
-        "tests/test_multiline_formal.py",
-        "tests/test_backslash_formal.py",
-        "tests/cross_lang.formal.test.mjs",
-        "tests/declared_only.formal.test.mjs",
-    ]
-    .iter()
-    .map(|s| (*s).to_string())
-    .collect();
-
-    for f in [
-        "tests/test_multiline_formal.py",
-        "tests/test_backslash_formal.py",
-        "tests/cross_lang.formal.test.mjs",
-    ] {
-        let b = inspect_formal_file_binding(&repo, f, &[], Some(&all_files));
-        assert!(b.code_bound, "expected code_bound for {f}: {b:?}");
-        assert!(
-            b.imported_production_modules
-                .contains(&"src/calc/core.py".to_string()),
-            "missing src/calc/core.py for {f}: {:?}",
-            b.imported_production_modules
-        );
-    }
-
-    // `verify.formal_targets` is not binding evidence: a file with no import or subprocess
-    // reference to production code stays a spec model (#3861).
-    let b_decl = inspect_formal_file_binding(
-        &repo,
-        "tests/declared_only.formal.test.mjs",
-        &[],
-        Some(&all_files),
-    );
-    assert!(!b_decl.code_bound, "{b_decl:?}");
-    assert!(b_decl.imported_production_modules.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -610,10 +484,16 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         "user_stories/invoice.md",
         "# Invoice\n\n## Acceptance criteria\n\n1. Total equals subtotal + 1.\n",
     );
+    let invoice_cid = pdd_core::scenario::criterion_content_id(
+        "Total equals subtotal + 1.",
+        "user_stories/invoice.md",
+    );
+    let nested_cid =
+        pdd_core::scenario::criterion_content_id("Works.", "runtime/user_stories/nested.md");
     let mut compiled_invoice = json!({
         "schema_version": "prompt-runtime.program-scenario.v1",
         "story_path": "user_stories/invoice.md",
-        "criteria": [{ "id": "AC1", "text": "Total equals subtotal + 1." }],
+        "criteria": [{ "id": invoice_cid, "text": "Total equals subtotal + 1." }],
         "initial_world": {},
         "steps": [{
             "step_id": "s1",
@@ -621,7 +501,7 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
             "operation": "calc",
             "input": {},
             "checks": [{
-                "criterion_id": "AC1",
+                "criterion_id": invoice_cid,
                 "target": "result",
                 "path": "",
                 "op": "integer_relation",
@@ -644,14 +524,14 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         "runtime/tests/nested.json",
         &serde_json::to_string_pretty(&json!({
             "schema_version": "prompt-runtime.program-scenario.v1",
-            "criteria": [{ "id": "AC1", "text": "Works." }],
+            "criteria": [{ "id": nested_cid, "text": "Works." }],
             "initial_world": {},
             "steps": [{
                 "step_id": "s1",
                 "entry_path": "prompts/invoice.prompt.md",
                 "operation": "calc",
                 "input": {},
-                "checks": [{ "criterion_id": "AC1", "target": "result", "path": "/ok", "op": "equals", "value": true }]
+                "checks": [{ "criterion_id": nested_cid, "target": "result", "path": "/ok", "op": "equals", "value": true }]
             }]
         }))
         .unwrap(),
@@ -724,14 +604,14 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         &serde_json::to_string_pretty(&json!({
             "schema_version": "prompt-runtime.program-scenario.v1",
             "story_path": "runtime/user_stories/nested.md",
-            "criteria": [{ "id": "AC1", "text": "Works." }],
+            "criteria": [{ "id": nested_cid, "text": "Works." }],
             "initial_world": {},
             "steps": [{
                 "step_id": "s1",
                 "entry_path": "prompts/invoice.prompt.md",
                 "operation": "calc",
                 "input": {},
-                "checks": [{ "criterion_id": "AC1", "target": "result", "path": "/ok", "op": "equals", "value": true }]
+                "checks": [{ "criterion_id": nested_cid, "target": "result", "path": "/ok", "op": "equals", "value": true }]
             }]
         }))
         .unwrap(),

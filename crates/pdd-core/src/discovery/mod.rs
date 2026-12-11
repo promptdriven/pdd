@@ -1,7 +1,6 @@
 mod contract_cap;
 pub mod contract_sections;
 pub mod markdown_refs;
-mod number_warnings;
 pub mod preflight;
 pub mod scenario_cmds;
 
@@ -481,17 +480,6 @@ impl DiscoveredProject {
         );
         let refusals = outcome.refusals;
         warnings.extend(outcome.warnings);
-        if let Some(doc_val) = state.doc.as_ref() {
-            let reviews =
-                number_warnings::load_numeric_reviews(&self.root, &self.visible_set, &mut warnings);
-            let raw_test_text = file_cache.get(test.path()).and_then(|opt| opt.as_deref());
-            warnings.extend(number_warnings::compute_number_warnings(
-                doc_val,
-                test.path(),
-                raw_test_text,
-                &reviews,
-            ));
-        }
 
         if let Some(doc_val) = state.doc.as_ref() {
             let has_source_refusal = refusals.iter().any(|r| r.section() == "source");
@@ -832,13 +820,7 @@ fn match_tests_with_ctx(
             continue;
         }
         let raw_base = posix_basename(&path);
-        let base = raw_base
-            .strip_suffix(".json")
-            .or_else(|| {
-                (raw_base.len() >= 5
-                    && raw_base[raw_base.len() - 5..].eq_ignore_ascii_case(".json"))
-                .then(|| &raw_base[..raw_base.len() - 5])
-            })
+        let base = pdd_infra::path::strip_suffix_ascii_ci(raw_base, ".json")
             .unwrap_or(raw_base)
             .to_string();
         let owners = owner_names(&base, &names);
@@ -1366,7 +1348,11 @@ pub fn read_prompt(
     let frontmatter = parse_prompt_frontmatter(&text);
     let references: Vec<String> = Vec::new();
 
-    if frontmatter.has_frontmatter {
+    let has_interface_frontmatter = frontmatter.has_frontmatter
+        && (frontmatter.error.is_some()
+            || frontmatter.kind.is_some()
+            || frontmatter.reason.is_some());
+    if has_interface_frontmatter {
         if !blocks.is_empty() {
             let refusal = PreflightProblem::new(
                 path,
@@ -1401,7 +1387,7 @@ pub fn read_prompt(
             let msg = if err_code == "native-reason-missing" {
                 format!("{path} /reason must state in plain words why the effect cannot be faked.")
             } else {
-                format!("{path} frontmatter must declare only kind: native-only and reason.")
+                format!("{path} frontmatter must declare only kind: native-only and reason (or prompt_svg: true|false).")
             };
             let refusal = PreflightProblem::new(path, err_code, "interface", msg);
             return Ok(PromptRead {

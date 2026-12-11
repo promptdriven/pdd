@@ -357,15 +357,24 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         &mut setup_out,
         &mut setup_err,
     );
+    // Without git/Node on PATH, setup still installs skills cleanly (exit 0) and prints Needs action (never Ready!).
     assert_eq!(
         setup_rc,
         0,
-        "setup stderr={}",
+        "setup stdout={} stderr={}",
+        String::from_utf8_lossy(&setup_out),
         String::from_utf8_lossy(&setup_err)
     );
+    let setup_stdout = String::from_utf8_lossy(&setup_out);
+    assert!(
+        !setup_stdout.contains("Step 6/6 — Ready!"),
+        "{setup_stdout}"
+    );
+    assert!(setup_stdout.contains("Needs action"), "{setup_stdout}");
+    assert!(home.join(".agents/skills/pdd/SKILL.md").is_file());
 
     // 1. No `node` on PATH: node_version MUST be None (JSON null), never fabricated "22.16.0",
-    //    and doctor exits 0 with 0 actionable issues!
+    //    and doctor reports a clear node-missing warning (exit 1, not silent pass).
     let report_no_node = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: Some(&pdd_bin),
@@ -381,32 +390,34 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         uid_override: None,
         spawn_override: None,
     });
-    assert_eq!(report_no_node.exit_code, 0, "{report_no_node:?}");
-    assert!(report_no_node.ok);
-    assert_eq!(report_no_node.summary.issues, 0);
+    assert_eq!(report_no_node.exit_code, 1, "{report_no_node:?}");
+    assert!(!report_no_node.ok);
+    assert_eq!(report_no_node.summary.issues, 1);
     assert_eq!(report_no_node.checks.runtime.install_kind, "native-binary");
+    assert_eq!(report_no_node.checks.runtime.status, "warn");
     assert_eq!(report_no_node.checks.runtime.node_version, None);
+    assert!(report_no_node
+        .findings
+        .iter()
+        .any(|f| f.code == "node-missing"));
     let json_val = serde_json::to_value(&report_no_node).unwrap();
     assert!(json_val["checks"]["runtime"]["node_version"].is_null());
     let text_no_node = format_doctor_report(&report_no_node, Some(&home.to_string_lossy()));
     assert!(
-        text_no_node.contains("native binary"),
-        "expected 'native binary' in output: {text_no_node}"
+        text_no_node.contains("native binary") && text_no_node.contains("22.16.0"),
+        "expected 'native binary' and 22.16.0 guidance in output: {text_no_node}"
     );
     assert!(
         !text_no_node.contains("Node v22.16.0"),
         "must not fabricate Node v22.16.0: {text_no_node}"
     );
 
-    // 2. Real `node` on PATH (mock script printing v23.4.5): probes actual version!
+    // 2. Real `node` on PATH (mock script printing v23.4.5): probes actual version and passes!
+    //    Keep PATH isolated to `bin_dir` so a global `/usr/bin/pdd` on the host does not leak in.
     let fake_node = bin_dir.join("node");
     fs::write(&fake_node, "#!/bin/sh\necho v23.4.5\n").unwrap();
     fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut env_with_node = env_no_node.clone();
-    env_with_node.insert(
-        "PATH".to_string(),
-        format!("{}:/usr/bin:/bin", bin_dir.display()),
-    );
+    let env_with_node = env_no_node.clone();
     let report_with_node = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: Some(&pdd_bin),
@@ -431,7 +442,7 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
     let text_with_node = format_doctor_report(&report_with_node, Some(&home.to_string_lossy()));
     assert!(text_with_node.contains("Node v23.4.5"));
 
-    // 3. Old `node` v18.19.0 on PATH does NOT break a healthy native Rust binary install!
+    // 3. Old `node` v18.19.0 on PATH reports clearly as node-too-old (not silent pass).
     fs::write(&fake_node, "#!/bin/sh\necho v18.19.0\n").unwrap();
     let report_old_node = collect_doctor_report(&DoctorOptions {
         package_root: None,
@@ -448,15 +459,19 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         uid_override: None,
         spawn_override: None,
     });
-    assert_eq!(report_old_node.exit_code, 0);
-    assert_eq!(report_old_node.summary.issues, 0);
+    assert_eq!(report_old_node.exit_code, 1);
+    assert_eq!(report_old_node.summary.issues, 1);
     assert_eq!(
         report_old_node.checks.runtime.node_version.as_deref(),
         Some("18.19.0")
     );
-    assert_eq!(report_old_node.checks.runtime.status, "ok");
+    assert_eq!(report_old_node.checks.runtime.status, "warn");
+    assert!(report_old_node
+        .findings
+        .iter()
+        .any(|f| f.code == "node-too-old"));
 
-    // 4. An explicit old node_version is reported, never an error: pdd needs no Node version.
+    // 4. An explicit old node_version is reported clearly as node-too-old.
     let report_explicit_old = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: Some(&pdd_bin),
@@ -472,17 +487,17 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         uid_override: None,
         spawn_override: None,
     });
-    assert_eq!(report_explicit_old.exit_code, 0);
-    assert_eq!(report_explicit_old.checks.runtime.status, "ok");
-    assert!(!report_explicit_old
+    assert_eq!(report_explicit_old.exit_code, 1);
+    assert_eq!(report_explicit_old.checks.runtime.status, "warn");
+    assert!(report_explicit_old
         .findings
         .iter()
-        .any(|f| f.check == "runtime"));
+        .any(|f| f.check == "runtime" && f.code == "node-too-old"));
 }
 
-// An npm install starts pdd with the Node it already runs. Doctor must not ask for Node 22.16.
+// Hosted pdd commands delegate through @promptdriven/runtime-client, requiring Node >= 22.16.0.
 #[test]
-fn doctor_on_npm_install_accepts_any_node_version() {
+fn doctor_on_npm_install_enforces_node_22_16_floor() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
     let cwd = tmp.path().join("work");
@@ -496,7 +511,7 @@ fn doctor_on_npm_install_accepts_any_node_version() {
     fs::create_dir_all(&bin_dir).unwrap();
     fs::write(
         pkg_root.join("package.json"),
-        r#"{"name":"@promptdriven/pdd","version":"0.1.64","bin":{"pdd":"bin/pdd.mjs"}}"#,
+        r#"{"name":"@promptdriven/pdd","version":"0.1.68","bin":{"pdd":"bin/pdd.mjs"}}"#,
     )
     .unwrap();
     fs::write(pkg_root.join("bin/pdd.mjs"), "#!/usr/bin/env node\n").unwrap();
@@ -512,7 +527,14 @@ fn doctor_on_npm_install_accepts_any_node_version() {
     env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
     env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
 
-    for node in [Some("v18.19.0"), Some("20.11.1"), Some("v24.1.0"), None] {
+    for (node, want_status) in [
+        (Some("v18.19.0"), "warn"),
+        (Some("20.11.1"), "warn"),
+        (Some("v22.15.9"), "warn"),
+        (Some("v22.16.0"), "ok"),
+        (Some("v24.1.0"), "ok"),
+        (None, "warn"),
+    ] {
         let report = collect_doctor_report(&DoctorOptions {
             package_root: Some(&pkg_root),
             current_bin: Some(&current_bin),
@@ -530,9 +552,8 @@ fn doctor_on_npm_install_accepts_any_node_version() {
         });
         let runtime = &report.checks.runtime;
         assert_ne!(runtime.install_kind, "native-binary", "{node:?}");
-        assert_eq!(runtime.status, "ok", "{node:?}: {:?}", report.findings);
-        assert!(
-            !report.findings.iter().any(|f| f.check == "runtime"),
+        assert_eq!(
+            runtime.status, want_status,
             "{node:?}: {:?}",
             report.findings
         );
@@ -1106,9 +1127,9 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
     }
 }
 
-// A PyPI wheel runs the native binary with no Node at all. Doctor must not ask for Node.
+// A PyPI wheel runs the native binary, and doctor reports missing/old Node >= 22.16.0 clearly.
 #[test]
-fn doctor_on_pypi_native_install_never_requires_node() {
+fn doctor_on_pypi_native_install_reports_missing_or_old_node() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
     let cwd = tmp.path().join("work");
@@ -1129,7 +1150,7 @@ fn doctor_on_pypi_native_install_never_requires_node() {
         pkg.to_string_lossy().into_owned(),
     );
     env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
-    for node in [None, Some("v18.19.0")] {
+    for (node, expected_code) in [(None, "node-missing"), (Some("v18.19.0"), "node-too-old")] {
         let report = collect_doctor_report(&DoctorOptions {
             package_root: Some(&pkg),
             current_bin: Some(&native),
@@ -1146,12 +1167,12 @@ fn doctor_on_pypi_native_install_never_requires_node() {
             spawn_override: None,
         });
         assert_eq!(report.checks.runtime.install_kind, "pypi", "{report:?}");
+        assert_ne!(report.checks.runtime.status, "ok", "{report:?}");
         let text = format_doctor_report(&report, Some(&home.to_string_lossy()));
         assert!(text.contains("native binary"), "{text}");
-        assert!(!text.contains("Node not found"), "{text}");
+        assert!(text.contains("22.16.0"), "{text}");
         assert!(
-            !report.findings.iter().any(|f| f.message.contains("Node")
-                || f.remediation.as_deref().is_some_and(|r| r.contains("Node"))),
+            report.findings.iter().any(|f| f.code == expected_code),
             "{node:?}: {:?}",
             report.findings
         );

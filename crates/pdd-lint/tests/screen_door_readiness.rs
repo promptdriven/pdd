@@ -3,9 +3,9 @@
 
 use pdd_lint::ui::screen_compare::{
     decode_snapshot_parts, evaluate_screen_comparison, format_screen_comparison, not_ready_message,
-    parse_not_ready_payload, run_screen_compare, ScreenCompareReport, ScreenPart, ScreenViewport,
+    parse_not_ready_payload, run_screen_compare, validate_svg_drawing, BoundingBox, LookBox,
+    ScreenCompareReport, ScreenLookSnapshot, ScreenPart, ScreenViewport,
 };
-use pdd_lint::ui::screen_design::{BoundingBox, LookBox, ScreenLookSnapshot};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -580,4 +580,48 @@ while True:
     assert!(look_report.look);
     assert_eq!(look_report.exit_code, 0);
     assert!(look_report.rows.iter().any(|r| r.kind == "look"));
+}
+
+#[test]
+fn validate_svg_drawing_allows_local_use_and_data_image_and_rejects_external_or_svg_data() {
+    let valid_use = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120"><defs><symbol id="icon-ok"><path d="M0 0 L10 10"/></symbol></defs><use href="#icon-ok" x="10" y="10" width="24" height="24"/></svg>"##;
+    let vp = validate_svg_drawing(valid_use).expect("local <use href=\"#icon-ok\"> must pass");
+    assert_eq!(vp.width, 240.0);
+    assert_eq!(vp.height, 120.0);
+
+    let valid_xlink_use = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 240 120"><defs><symbol id="icon-ok"><path d="M0 0 L10 10"/></symbol></defs><use xlink:href="#icon-ok" x="10" y="10"/></svg>"##;
+    assert!(
+        validate_svg_drawing(valid_xlink_use).is_ok(),
+        "local <use xlink:href=\"#icon-ok\"> must pass"
+    );
+
+    for ok_image in [
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><image href="data:image/png;base64,iVBORw0KGgo=" width="24" height="24"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><image href="data:image/jpeg;base64,/9j/4AAQ" width="24" height="24"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><image href="data:image/webp;base64,UklGRh4=" width="24" height="24"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 120 120"><image xlink:href="data:image/png;base64,iVBORw0KGgo=" width="24" height="24"/></svg>"#,
+    ] {
+        assert!(
+            validate_svg_drawing(ok_image).is_ok(),
+            "safe inline raster <image> must pass: {ok_image}"
+        );
+    }
+
+    for bad_svg in [
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><use href="https://evil.example/a.svg#x"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 120 120"><use xlink:href="https://evil.example/a.svg#x"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><use href="other.svg#x"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><use href="javascript:alert(1)"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><use href="data:image/png;base64,iVBORw0KGgo="/></svg>"#,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><use href="#"/></svg>"##,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><image href="https://evil.example/a.png"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 120 120"><image xlink:href="https://evil.example/a.png"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><image href="data:image/svg+xml;base64,PHN2Zz4="/></svg>"#,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><image href="#icon-ok"/></svg>"##,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><image src="data:image/png;base64,iVBORw0KGgo="/></svg>"#,
+    ] {
+        let err = validate_svg_drawing(bad_svg)
+            .expect_err(&format!("unsafe SVG must be rejected: {bad_svg}"));
+        assert_eq!(err.exit_code, 2, "expected usage exit 2 for {bad_svg}");
+    }
 }

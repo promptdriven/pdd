@@ -22,10 +22,12 @@ patterns! {
     FENCE = r"^ {0,3}(`{3,}|~{3,})(.*)$";
     HEADING = r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*$";
     HEADING_CLOSE = r"[ \t]+#+[ \t]*$";
-    OPS_SECTION = r"(?i)^(?:public[ \t]+)?(?:operations|interface|api|commands|functions|methods|handlers)\b";
-    NON_OP_SUBHEADING = r"(?i)^(?:(?:peer|child|prompt)[ \t]+)?(?:calls|ports|resources|tools|errors?|error[ \t]+codes?|dependencies|limits|conventions|notes?|examples?|state|storage|environment|cli|routing|behavior|subcommands?|inputs?|outputs?|returns?|side[ \t]+effects?|error[ \t]+handling|validation|invariants?|overview|summary|contracts?|schemas?|types?)\b";
+    DETAILS_CLOSE = r"(?i)^ {0,3}</details\s*>$";
+    OPS_SECTION = r"(?i)^(?:public[ \t]+)?(?:operations|interface|api|commands|functions|methods|handlers|triggers)\b";
+    NON_OP_SUBHEADING = r"(?i)^(?:(?:peer|child|prompt)[ \t]+)?(?:calls|ports|external[ \t]+ports|port[ \t]+bindings|resources|tools|controls?|routes?|screen[ \t]+state|shared[ \t]+state|errors?|error[ \t]+codes?|dependencies|limits|conventions|notes?|examples?|state|storage|environment|cli|routing|behavior|subcommands?|inputs?|outputs?|returns?|side[ \t]+effects?|error[ \t]+handling|validation|invariants?|overview|summary|contracts?|schemas?|types?)\b";
     OP_HEADING = r"^(?:Operation[ \t]+)?`?([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\s*\([^)]*\))?`?(?:\s*\([^)]*\))?(?:[ \t]*[:—–-].*)?$";
-    NON_OP_TABLE = r"(?i)^(?:fields?|param(?:eter)?s?|arg(?:ument)?s?|inputs?|outputs?|errors?|codes?|exit[ \t]+codes?|ports?|resources?|calls?|status(?:es)?|flags?|options?|keys?|propert(?:y|ies)|env(?:ironment)?|var(?:iable)?s?|types?|returns?|results?|states?|headers?|columns?|examples?|cases?|scenarios?|rules?|checks?|constraints?|targets?)\b";
+    BACKTICK_H3_OP = r"^`([a-z][a-z0-9_]{1,63})(?:\s*\([^)]*\))?`$";
+    NON_OP_TABLE = r"(?i)^(?:fields?|param(?:eter)?s?|arg(?:ument)?s?|inputs?|outputs?|errors?|codes?|exit[ \t]+codes?|ports?|resources?|calls?|controls?|routes?|tag#id|status(?:es)?|flags?|options?|keys?|propert(?:y|ies)|env(?:ironment)?|var(?:iable)?s?|types?|returns?|results?|states?|headers?|columns?|examples?|cases?|scenarios?|rules?|checks?|constraints?|targets?)\b";
     TABLE_SEPARATOR = r"^[ \t]*:?-{1,}:?[ \t]*$";
     TICKED_CELL = r"^`([A-Za-z_][A-Za-z0-9_.-]{0,63})(?:[ \t]*\([^)]*\))?`(?:[ \t]*(?:\([^)]*\))?(?:[ \t]*(?:->|=>|→).*)?)?$";
     PLAIN_CELL = r"^([A-Za-z_][A-Za-z0-9_.-]{0,63})(?:\([^)]*\))?$";
@@ -190,7 +192,7 @@ fn add_table_cell(ops: &mut BTreeSet<String>, cell: &str) {
     }
 }
 
-fn extract_prose_operations(source: &str) -> BTreeSet<String> {
+pub fn extract_prose_operations(source: &str) -> BTreeSet<String> {
     let preserve_newlines = |matched: &regex::Captures<'_>| {
         "\n".repeat(matched[0].bytes().filter(|byte| *byte == b'\n').count())
     };
@@ -199,12 +201,21 @@ fn extract_prose_operations(source: &str) -> BTreeSet<String> {
     let lines = prose_lines(&source);
     let mut ops = BTreeSet::new();
     let mut in_ops = false;
+    let mut in_ignored_h2 = false;
     let mut ignored_depth = None;
     let mut collecting_indent = None;
     let mut table = None;
     let mut lines = lines.into_iter().peekable();
 
     while let Some(line) = lines.next() {
+        if DETAILS_CLOSE.is_match(trim(line)) {
+            in_ops = false;
+            in_ignored_h2 = false;
+            ignored_depth = None;
+            collecting_indent = None;
+            table = None;
+            continue;
+        }
         if let Some(heading) = HEADING.captures(line) {
             let depth = heading[1].len();
             let title = HEADING_CLOSE.replace(&heading[2], "");
@@ -213,6 +224,7 @@ fn extract_prose_operations(source: &str) -> BTreeSet<String> {
             table = None;
             if depth <= 2 {
                 in_ops = depth == 2 && OPS_SECTION.is_match(title);
+                in_ignored_h2 = depth == 2 && !in_ops && NON_OP_SUBHEADING.is_match(title);
                 ignored_depth = None;
             } else if in_ops {
                 if ignored_depth.is_some_and(|ignored| depth <= ignored) {
@@ -228,6 +240,8 @@ fn extract_prose_operations(source: &str) -> BTreeSet<String> {
                         add_matches(&mut ops, &OP_HEADING, title);
                     }
                 }
+            } else if depth == 3 && !in_ignored_h2 {
+                add_matches(&mut ops, &BACKTICK_H3_OP, title);
             }
             continue;
         }
@@ -325,6 +339,10 @@ fn legacy_interface(text: &str) -> Option<serde_json::Map<String, Value>> {
 }
 
 pub fn parse_plain_markdown_operations(prompt: &PromptRead) -> BTreeSet<String> {
+    let prose = extract_prose_operations(prompt.text());
+    if !prose.is_empty() {
+        return prose;
+    }
     let details = prompt.interface_obj().filter(|_| !prompt.is_frontmatter());
     let legacy;
     let interface = if details.is_some() {
@@ -345,5 +363,5 @@ pub fn parse_plain_markdown_operations(prompt: &PromptRead) -> BTreeSet<String> 
             .map(str::to_owned)
             .collect();
     }
-    extract_prose_operations(prompt.text())
+    prose
 }

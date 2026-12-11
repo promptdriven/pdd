@@ -807,16 +807,46 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
         sections.push(rt_section);
     }
 
-    let agy_seats: Vec<_> = ctx
+    let mut agy_rows: Vec<(usize, String, String)> = ctx
         .accessible
         .iter()
         .filter(|account| account["provider"] == "agy")
-        .filter_map(|account| account["label"].as_str())
-        .map(|label| format!("  {}", sanitize_status_text(Some(label))))
+        .filter_map(|account| {
+            let label = sanitize_status_text(account["label"].as_str());
+            if label.is_empty() {
+                return None;
+            }
+            let raw_state = account_display_state(
+                account,
+                ctx.current.active_for("agy"),
+                Some(ctx.current.reauth()),
+            );
+            let state = sanitize_status_text(Some(&raw_state));
+            let state = if state.is_empty() {
+                "ready".to_string()
+            } else {
+                state
+            };
+            let rank = match state.as_str() {
+                "ready" => 0,
+                "cooling" => 1,
+                "paused" => 2,
+                _ => 3,
+            };
+            Some((rank, label, format!("[{state}]")))
+        })
         .collect();
-    if !agy_seats.is_empty() {
-        let mut section = vec!["Antigravity accounts".to_string()];
-        section.extend(agy_seats);
+    if !agy_rows.is_empty() {
+        agy_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let label_w = agy_rows
+            .iter()
+            .map(|(_, label, _)| label.chars().count())
+            .max()
+            .unwrap_or(0);
+        let mut section = vec!["Antigravity Seats".to_string()];
+        for (_, label, state_tag) in agy_rows {
+            section.push(format!("  {label:<label_w$}  {state_tag}"));
+        }
         sections.push(section);
     }
 
@@ -1015,7 +1045,7 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
             };
             action_lines.push(format!("  Re-authenticate \"{label}\" ({prov}):"));
             action_lines.push(format!(
-                "    pdd accounts add --provider {prov} --label {label}"
+                "    pdd accounts add --provider {prov} --label {label} --replace"
             ));
             if let Some(email) = item["provider_email"].as_str() {
                 action_lines.push(format!("    Sign-in email: {email}"));

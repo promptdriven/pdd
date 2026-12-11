@@ -1,35 +1,30 @@
 pub mod boundary_rules;
 pub mod config;
 pub mod diff_spotlight;
-mod prompt_health;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
 pub mod scope;
 
-use crate::plan_audit::audit_product_plan;
 use crate::rules::boundary_rules::{
-    collect_product_boundary_findings, collect_world_key_findings, is_boundary_graph_input,
+    collect_plan_missing_prompt_findings, collect_product_boundary_findings,
+    collect_world_key_findings, is_boundary_graph_input,
 };
 use crate::rules::config::{
     load_base_trusted_lint_overrides, load_project_lint_config,
     load_project_lint_config_from_value, LintPolicy,
 };
-use crate::rules::prompt_health::PromptHealth;
 use crate::rules::prompt_rules::{
     collect_conflict_marker_findings, collect_markdown_integrity_findings,
-    collect_prompt_dependency_findings_with_root, collect_prompt_structure_findings,
+    collect_prompt_dependency_findings_with_root,
 };
-use crate::rules::scenario_compile_lint::collect_scenario_compile_findings;
+use crate::rules::scenario_compile_lint::collect_scenario_compile_findings_with_diff_scope;
 use crate::rules::scope::{
-    extract_bound_modules, is_app_map_path, is_eligible_production_code_file, is_example_dir,
-    is_fixture_dir, scenario_prompt_refs, LintScope, ScopeCaches,
+    extract_bound_modules, is_app_map_path, is_eligible_production_code_file, is_fixture_dir,
+    scenario_prompt_refs, LintScope, ScopeCaches,
 };
-use crate::story::{
-    collect_story_unbound_criteria_findings, is_candidate_scenario_json, is_lintable_story_path,
-    lint_story_with_options,
-};
+use crate::story::{is_candidate_scenario_json, is_lintable_story_path, lint_story_with_options};
 use crate::ui::{collect_svg_layout_findings, SvgLayoutRequest, SvgLayoutStats};
-use pdd_core::graph::product::WORLD_PATH;
+use pdd_core::graph::product::{PLAN_PATH, WORLD_PATH};
 use pdd_core::ownership::{
     find_test_prompt_violations_with_files, header_entries, is_test_owned_path,
 };
@@ -37,7 +32,9 @@ use pdd_core::prompt_meta::count_file_lines;
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, read_safe_utf8, ReadStatus, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_exec, git_files, split_null_tokens, walk_workspace_files};
-use pdd_infra::path::{is_canonical_repo_path, is_secret_path, posix_basename};
+use pdd_infra::path::{
+    is_canonical_repo_path, is_secret_path, posix_basename, strip_suffix_ascii_ci,
+};
 use pdd_infra::redact::{format_diagnostic_line, format_teaching_detail, DiagnosticSpec};
 use pdd_infra::test_paths::looks_like_pdd_scenario_text;
 use serde::Serialize;
@@ -124,11 +121,7 @@ where
             continue;
         }
         let base = posix_basename(rel);
-        let stem = if base.len() >= 3 && base[base.len() - 3..].eq_ignore_ascii_case(".md") {
-            &base[..base.len() - 3]
-        } else {
-            base
-        };
+        let stem = strip_suffix_ascii_ci(base, ".md").unwrap_or(base);
         by_stem
             .entry(stem.to_string())
             .or_default()
@@ -154,13 +147,7 @@ where
         ) {
             continue;
         }
-        let base = if file_name.len() >= 5
-            && file_name[file_name.len() - 5..].eq_ignore_ascii_case(".json")
-        {
-            &file_name[..file_name.len() - 5]
-        } else {
-            file_name
-        };
+        let base = strip_suffix_ascii_ci(file_name, ".json").unwrap_or(file_name);
         if base == "cases" || base.ends_with("-cases") {
             continue;
         }
@@ -379,7 +366,6 @@ pub struct ProjectLintRequest<'a> {
     pub workspace_policy: Option<&'a WorkspacePolicy>,
     pub trust_base_ref: Option<&'a str>,
     pub enforce_base_trust: bool,
-    pub require_full_story_criteria: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -478,11 +464,7 @@ fn resolve_target_stories(
             continue;
         }
         let base = posix_basename(f);
-        let stem = if base.len() >= 3 && base[base.len() - 3..].eq_ignore_ascii_case(".md") {
-            &base[..base.len() - 3]
-        } else {
-            base
-        };
+        let stem = strip_suffix_ascii_ci(base, ".md").unwrap_or(base);
         by_stem.entry(stem.to_string()).or_default().push(f.clone());
     }
     let infer_story = |doc: &Value, scenario_path: &str| -> Option<String> {
@@ -617,9 +599,6 @@ pub fn lint_repo_project_with_svg(
     let base_trusted = (req.config.is_none() && req.enforce_base_trust)
         .then(|| load_base_trusted_lint_overrides(&real_root, req.trust_base_ref));
     let lint_policy = lint_config.effective_policy(base_trusted.as_ref());
-    let prompt_health_limits = base_trusted
-        .as_ref()
-        .map_or_else(|| lint_config.prompt_health(), |base| base.prompt_health());
 
     let has_custom_files = req.files.is_some() && req.scope.is_none();
     let has_explicit_scope = req.scope.as_ref().is_some_and(|s| !s.is_full_repo());
@@ -746,6 +725,7 @@ pub fn lint_repo_project_with_svg(
         })
         .unwrap_or_default();
     let scope_product_plan = req.scope.as_ref().is_some_and(|s| s.product_plan());
+    let is_diff_scope = req.scope.as_ref().is_some_and(|s| s.mode() == "diff");
     let caches: &mut ScopeCaches = match req.scope.as_deref_mut() {
         Some(sc) => sc.caches_mut(),
         None => &mut fallback_caches,
@@ -1056,7 +1036,6 @@ pub fn lint_repo_project_with_svg(
                     format!("Delete {prompt} and keep test assertions in native test files"),
                 ));
             }
-            let mut prose_targets = Vec::new();
             for claim in v.claims() {
                 let test = claim.test_path();
                 if let Some((path, line)) = claim.declaration() {
@@ -1079,20 +1058,7 @@ pub fn lint_repo_project_with_svg(
                         format!("{test} is claimed by {prompt}. Prompts own production modules, not test files."),
                         fix,
                     ));
-                } else if prompt_selected {
-                    prose_targets.push(test);
                 }
-            }
-            if !prose_targets.is_empty() {
-                let tests = prose_targets.join(", ");
-                raw_findings.push(finding(
-                    prompt,
-                    1,
-                    format!(
-                        "{prompt} claims {tests}. Prompts own production modules, not test files."
-                    ),
-                    format!("Remove test-file ownership ({tests}) from {prompt}"),
-                ));
             }
         }
     }
@@ -1105,18 +1071,6 @@ pub fn lint_repo_project_with_svg(
         ));
     }
 
-    let mut prompt_health = PromptHealth::new(
-        &target_prompts,
-        &all_prompts,
-        prompt_health_limits,
-        |rule| {
-            !lint_policy.disabled.contains(rule)
-                && lint_policy
-                    .severities
-                    .get(rule)
-                    .is_none_or(|sev| sev != "off")
-        },
-    );
     let mut prompt_metrics = Vec::new();
     for prompt_path in &target_prompts {
         match read_safe_utf8_detailed(&real_root, prompt_path) {
@@ -1145,23 +1099,11 @@ pub fn lint_repo_project_with_svg(
                     bytes: content.len(),
                     lines,
                 });
-                prompt_health.check_prompt(prompt_path, &content, lines, &mut raw_findings);
                 raw_findings.extend(collect_conflict_marker_findings(&content, prompt_path));
                 raw_findings.extend(collect_markdown_integrity_findings(&content, prompt_path));
-                raw_findings.extend(collect_prompt_structure_findings(
-                    &content,
-                    prompt_path,
-                    false,
-                ));
             }
         }
     }
-    raw_findings.extend(prompt_health.duplicate_findings(|path| {
-        match read_safe_utf8_detailed(&real_root, path) {
-            DetailedUtf8::Ok(content) => Some(content),
-            _ => None,
-        }
-    }));
 
     let stories_with_scenarios =
         build_paired_story_set(&scoped_files, |p| caches.get_full(&real_root, p));
@@ -1226,26 +1168,6 @@ pub fn lint_repo_project_with_svg(
             }
         }
     }
-    if !target_stories.is_empty() {
-        let unbound = collect_story_unbound_criteria_findings(
-            &target_stories,
-            &scoped_files,
-            |p| caches.get_full(&real_root, p),
-            !req.require_full_story_criteria,
-        );
-        for item in unbound {
-            raw_findings.push(RawFinding::new(
-                item.file_path(),
-                item.line(),
-                item.order(),
-                item.code(),
-                item.category(),
-                item.default_severity(),
-                item.detail(),
-                None,
-            ));
-        }
-    }
 
     let target_scenarios: Vec<String> = if has_explicit_scope {
         scope_scenarios
@@ -1307,9 +1229,11 @@ pub fn lint_repo_project_with_svg(
     }
 
     if !target_scenarios.is_empty() {
-        raw_findings.extend(collect_scenario_compile_findings(
+        let diff_direct = is_diff_scope.then_some(&scope_direct_files);
+        raw_findings.extend(collect_scenario_compile_findings_with_diff_scope(
             &target_scenarios,
             &scoped_files,
+            diff_direct,
             |p| caches.get_full(&real_root, p),
         ));
     }
@@ -1411,21 +1335,13 @@ pub fn lint_repo_project_with_svg(
             read_safe_utf8(&real_root, "product/plan.md", DEFAULT_MAX_FILE_BYTES)
         {
             if !plan_text.trim().is_empty() {
-                let map_text = if scoped_set.contains("product/map.md") {
-                    read_safe_utf8(&real_root, "product/map.md", DEFAULT_MAX_FILE_BYTES)
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let mentions_examples = map_text.to_ascii_lowercase().contains("examples")
-                    || plan_text.to_ascii_lowercase().contains("examples");
-                let prompt_files: Vec<(String, String)> = all_prompts
-                    .iter()
-                    .filter(|p| mentions_examples || !is_example_dir(p))
-                    .filter_map(|p| Some((p.clone(), caches.get_prompt(&real_root, p)?)))
-                    .collect();
-                let filter_product_by_prompt = if has_explicit_scope {
+                let filter_plan_by_prompt = if has_explicit_scope {
                     !scope_product_plan
+                } else {
+                    is_reporting_scoped
+                };
+                let filter_prompt_boundary_by_prompt = if has_explicit_scope {
+                    is_diff_scope || !scope_product_plan
                 } else {
                     is_reporting_scoped
                 };
@@ -1436,7 +1352,12 @@ pub fn lint_repo_project_with_svg(
                     .collect();
                 let read_input = |p: &str| texts.get(p).cloned();
                 for item in collect_product_boundary_findings(&scoped_files, &read_input) {
-                    if !filter_product_by_prompt
+                    let filter_this = if item.raw.file_path() == PLAN_PATH {
+                        filter_plan_by_prompt
+                    } else {
+                        filter_prompt_boundary_by_prompt
+                    };
+                    if !filter_this
                         || item
                             .related_prompts
                             .iter()
@@ -1445,23 +1366,14 @@ pub fn lint_repo_project_with_svg(
                         raw_findings.push(item.raw);
                     }
                 }
-                for item in audit_product_plan(&map_text, &plan_text, &prompt_files).findings() {
-                    if !filter_product_by_prompt
+                for item in collect_plan_missing_prompt_findings(&plan_text, &scoped_set) {
+                    if !filter_plan_by_prompt
                         || item
-                            .related_prompts()
+                            .related_prompts
                             .iter()
                             .any(|p| product_prompt_match_set.contains(p))
                     {
-                        raw_findings.push(RawFinding::new(
-                            item.file_path(),
-                            item.line(),
-                            item.order(),
-                            item.code(),
-                            item.category(),
-                            "warn",
-                            item.detail(),
-                            None,
-                        ));
+                        raw_findings.push(item.raw);
                     }
                 }
             }

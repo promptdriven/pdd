@@ -130,7 +130,7 @@ pub fn is_lintable_story_path(path: &str) -> bool {
     if !is_canonical_repo_path(path) {
         return false;
     }
-    if path.len() < 3 || !path[path.len() - 3..].eq_ignore_ascii_case(".md") {
+    if !pdd_infra::path::ends_with_ascii_ci(path, ".md") {
         return false;
     }
     let parts: Vec<&str> = path.split('/').collect();

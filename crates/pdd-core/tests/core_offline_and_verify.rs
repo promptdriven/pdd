@@ -4,10 +4,12 @@
 //! - `pdd status` offline overview (`pdd.status.v1`)
 //! - Secret redaction (`ghp_`, `gho_`, `sk-`, `Bearer`, `AIza`, private keys).
 
+use pdd_core::graph::facts::is_lintable_story_path;
 use pdd_core::ownership::header_entries;
 use pdd_core::status::{format_status_text, inspect_status};
 use pdd_core::verify_paths::{
-    detect_host_capabilities, is_production_surface_file, match_verify_paths, parse_verify_config,
+    detect_host_capabilities, is_production_surface_file, load_verify_config, match_verify_paths,
+    parse_verify_config, VerifyLoadStatus,
 };
 use pdd_infra::redact::redact_secrets;
 use serde_json::json;
@@ -200,17 +202,73 @@ fn status_overview_and_secret_redaction_cover_all_secret_classes() {
         "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----"
     );
     let redacted = redact_secrets(sample, &[]);
-    for secret in [
+    for (idx, pattern) in [
         "ghp_1234567890",
         "gho_abcdef1234",
         "sk-proj-abcdef",
         "super_secret_bearer_token_value",
         "AIzaSyDummyGoogleApiKey",
         "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
-    ] {
+    ]
+    .iter()
+    .enumerate()
+    {
         assert!(
-            !redacted.contains(secret),
-            "secret leaked: {secret} in {redacted}"
+            !redacted.contains(pattern),
+            "redaction fixture #{idx} was not masked"
         );
     }
+}
+
+#[test]
+fn load_verify_config_absent_under_non_english_locale_and_non_ascii_paths() {
+    struct EnvRestore {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    init_git_repo(tmp.path());
+    fs::create_dir_all(tmp.path().join("docs")).unwrap();
+    fs::write(tmp.path().join("docs/设计.md"), "# 设计\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", "."])
+        .current_dir(tmp.path())
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "init without pdd.json"])
+        .current_dir(tmp.path())
+        .status()
+        .unwrap()
+        .success());
+
+    let _guard = EnvRestore {
+        key: "LANG",
+        prev: std::env::var_os("LANG"),
+    };
+    std::env::set_var("LANG", "de_DE.UTF-8");
+
+    let loaded = load_verify_config(tmp.path(), Some("HEAD"));
+    assert_eq!(
+        loaded.load_status(),
+        &VerifyLoadStatus::Absent,
+        "missing pdd.json on base ref must be Absent even under LANG=de_DE.UTF-8"
+    );
+
+    // Non-ASCII repo paths must never panic in story/status inspection.
+    assert!(!is_lintable_story_path("docs/设计.md"));
+    assert!(is_lintable_story_path("user_stories/设计.md"));
+    let view = inspect_status(tmp.path(), &[], false).expect("status handles non-ASCII paths");
+    let view_json = serde_json::to_value(&view).unwrap();
+    assert_eq!(view_json["prompts"].as_array().unwrap().len(), 0);
 }

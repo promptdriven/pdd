@@ -380,7 +380,22 @@ fn exchange_codex_rate_limits(
         .stderr(Stdio::piped())
         .process_group(0);
 
-    let mut child = cmd.spawn().ok()?;
+    let mut child = {
+        let mut spawned = None;
+        for attempt in 0..8 {
+            match cmd.spawn() {
+                Ok(c) => {
+                    spawned = Some(c);
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 7 => {
+                    std::thread::sleep(Duration::from_millis(15 * (attempt + 1)));
+                }
+                Err(_) => return None,
+            }
+        }
+        spawned?
+    };
     let mut stdin = child.stdin.take()?;
     let mut stdout = child.stdout.take()?;
     let mut stderr = child.stderr.take()?;

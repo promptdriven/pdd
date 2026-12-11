@@ -71,7 +71,7 @@ struct LintMetrics<'a> {
 }
 
 fn is_legacy_prompt_path(path: &str) -> bool {
-    path.len() > 7 && path[path.len() - 7..].eq_ignore_ascii_case(".prompt")
+    path.len() > 7 && pdd_infra::path::ends_with_ascii_ci(path, ".prompt")
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -145,7 +145,7 @@ pub fn run_local_lint_with_no_git(req: &LocalLintRequest<'_>, no_git: bool) -> i
 pub fn run_local_lint_with_options(req: &LocalLintRequest<'_>, no_git: bool, metrics: bool) -> i32 {
     let mut out = String::new();
     let mut err = String::new();
-    let code = run_lint(req, no_git, true, metrics, &mut out, &mut err);
+    let code = run_lint(req, no_git, metrics, &mut out, &mut err);
     if !err.is_empty() {
         write_stderr_safe(&err);
     }
@@ -155,50 +155,26 @@ pub fn run_local_lint_with_options(req: &LocalLintRequest<'_>, no_git: bool, met
     code
 }
 
-pub fn run_local_lint_with_mode(req: &LocalLintRequest<'_>, _explicit_local: bool) -> i32 {
-    run_local_lint_with_no_git(req, false)
-}
-
 pub fn run_local_lint_buffered(
     req: &LocalLintRequest<'_>,
     stdout_buf: &mut String,
     stderr_buf: &mut String,
 ) -> i32 {
-    run_local_lint_buffered_with_no_git(req, false, false, false, stdout_buf, stderr_buf)
-}
-
-pub fn run_local_lint_buffered_with_mode(
-    req: &LocalLintRequest<'_>,
-    include_upstream: bool,
-    explicit_local: bool,
-    stdout_buf: &mut String,
-    stderr_buf: &mut String,
-) -> i32 {
-    run_local_lint_buffered_with_no_git(
-        req,
-        include_upstream,
-        explicit_local,
-        false,
-        stdout_buf,
-        stderr_buf,
-    )
+    run_lint(req, false, false, stdout_buf, stderr_buf)
 }
 
 pub fn run_local_lint_buffered_with_no_git(
     req: &LocalLintRequest<'_>,
-    _include_upstream: bool,
-    _explicit_local: bool,
     no_git: bool,
     stdout_buf: &mut String,
     stderr_buf: &mut String,
 ) -> i32 {
-    run_lint(req, no_git, false, false, stdout_buf, stderr_buf)
+    run_lint(req, no_git, false, stdout_buf, stderr_buf)
 }
 
 fn run_lint(
     req: &LocalLintRequest<'_>,
     no_git: bool,
-    preflight: bool,
     metrics: bool,
     stdout_buf: &mut String,
     stderr_buf: &mut String,
@@ -418,7 +394,6 @@ fn run_lint(
             workspace_policy: None,
             trust_base_ref: resolved_diff_base,
             enforce_base_trust: false,
-            require_full_story_criteria: false,
         },
         req.include_svg,
     );
@@ -565,48 +540,26 @@ fn run_lint(
     if !is_git_repo {
         notes.push("Note: no Git file list; linted the files found on disk.".to_string());
     }
-    if preflight {
-        let single_scenario_target = !is_diff_requested
-            && matches!(req.words, [word] if word.ends_with(".json"))
-            && scope.direct_files().len() == 1;
-        match runtime_findings(
-            &root,
-            &effective_files,
-            &scope,
-            &project,
-            single_scenario_target,
-        ) {
-            Ok((runtime, authored_stories)) => {
-                let superseded: HashSet<_> = findings
-                    .iter()
-                    .filter(|finding| {
-                        finding.code() == "story-unbound-criteria"
-                            && authored_stories.contains(finding.path())
-                    })
-                    .map(|finding| finding.formatted().to_string())
-                    .collect();
-                problems.retain(|problem| !superseded.contains(problem));
-                warnings.retain(|warning| !superseded.contains(warning));
-                findings.retain(|finding| !superseded.contains(finding.formatted()));
-                for finding in runtime {
-                    if finding.severity() == "error" {
-                        problems.push(finding.formatted().to_string());
-                    } else {
-                        warnings.push(finding.formatted().to_string());
-                    }
-                    findings.push(finding);
-                }
-            }
-            Err(error) => {
-                return write_lint_failure(
-                    req.json,
-                    metrics,
-                    &format!("Local lint failed. Reason: {}", error.message()),
-                    stdout_buf,
-                    stderr_buf,
-                );
-            }
-        }
+    let single_scenario_target = !is_diff_requested
+        && matches!(req.words, [word] if word.ends_with(".json"))
+        && scope.direct_files().len() == 1;
+    if let Err(error) = apply_runtime_findings(
+        &root,
+        &effective_files,
+        &scope,
+        &project,
+        single_scenario_target,
+        &mut problems,
+        &mut warnings,
+        &mut findings,
+    ) {
+        return write_lint_failure(
+            req.json,
+            metrics,
+            &format!("Local lint failed. Reason: {}", error.message()),
+            stdout_buf,
+            stderr_buf,
+        );
     }
 
     let exit_code = if problems.is_empty() { 0 } else { 1 };
@@ -666,7 +619,7 @@ fn runtime_findings(
     scope: &LintScope,
     project: &ProjectLintResult,
     single_scenario_target: bool,
-) -> Result<(Vec<LintFinding>, HashSet<String>), WorkspaceError> {
+) -> Result<Vec<LintFinding>, WorkspaceError> {
     let found = discover_project_with_files(root, Some(files), true)?;
     let offline_errors: HashSet<_> = project
         .findings()
@@ -689,7 +642,6 @@ fn runtime_findings(
             == Some("off");
     let mut causes = BTreeMap::new();
     let mut story_coverage: BTreeMap<&str, StoryCoverage> = BTreeMap::new();
-    let mut authored_stories = HashSet::new();
     for test in found.tests().iter().filter(|test| {
         !is_fixture_dir(test.path())
             && if single_scenario_target {
@@ -704,9 +656,6 @@ fn runtime_findings(
     }) {
         let checked = found.inspect_test_streaming(test);
         if let (Some(story), Some(coverage)) = (test.story_path(), checked.coverage()) {
-            if coverage.authored {
-                authored_stories.insert(story.to_string());
-            }
             if !single_scenario_target || !coverage.authored {
                 story_coverage
                     .entry(story)
@@ -835,5 +784,96 @@ fn runtime_findings(
             ));
         }
     }
-    Ok((findings, authored_stories))
+    Ok(findings)
+}
+
+/// Result of running the unified offline lint gate (structural rules + Story coverage +
+/// runtime preflight), shared identically by `pdd lint`, `pdd lint --ai` Tier 0, and `pdd prove`.
+#[derive(Debug, Clone)]
+pub struct OfflineLintGateResult {
+    pub ok: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub findings: Vec<LintFinding>,
+    pub untrusted_config_overrides: Vec<String>,
+}
+
+/// Execute the full offline lint gate (`lint_repo_project_with_svg` + `runtime_findings`
+/// including Story coverage `unchecked-criteria` and runtime preflight refusals).
+pub fn run_offline_lint_gate(
+    root: &Path,
+    scope: &mut LintScope,
+    trust_base_ref: Option<&str>,
+    enforce_base_trust: bool,
+    include_svg: bool,
+    single_scenario_target: bool,
+) -> Result<OfflineLintGateResult, WorkspaceError> {
+    let effective_files = scope.effective_files().to_vec();
+    let project = lint_repo_project_with_svg(
+        ProjectLintRequest {
+            root,
+            files: Some(&effective_files),
+            prompt_paths: None,
+            test_paths: None,
+            scope: Some(scope),
+            config: None,
+            workspace_policy: None,
+            trust_base_ref,
+            enforce_base_trust,
+        },
+        include_svg,
+    );
+
+    let mut errors = project.errors().to_vec();
+    let mut warnings = project.warnings().to_vec();
+    let mut findings = project.findings().to_vec();
+    let untrusted_config_overrides = project.untrusted_config_overrides().to_vec();
+
+    apply_runtime_findings(
+        root,
+        &effective_files,
+        scope,
+        &project,
+        single_scenario_target,
+        &mut errors,
+        &mut warnings,
+        &mut findings,
+    )?;
+
+    Ok(OfflineLintGateResult {
+        ok: errors.is_empty(),
+        errors,
+        warnings,
+        findings,
+        untrusted_config_overrides,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_runtime_findings(
+    root: &Path,
+    effective_files: &[String],
+    scope: &LintScope,
+    project: &ProjectLintResult,
+    single_scenario_target: bool,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+    findings: &mut Vec<LintFinding>,
+) -> Result<(), WorkspaceError> {
+    let runtime = runtime_findings(
+        root,
+        effective_files,
+        scope,
+        project,
+        single_scenario_target,
+    )?;
+    for finding in runtime {
+        if finding.severity() == "error" {
+            errors.push(finding.formatted().to_string());
+        } else {
+            warnings.push(finding.formatted().to_string());
+        }
+        findings.push(finding);
+    }
+    Ok(())
 }

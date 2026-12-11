@@ -23,12 +23,34 @@ fn account_text<'a>(account: &'a Value, key: &str) -> Option<&'a str> {
     account.get(key).and_then(Value::as_str)
 }
 
+fn parse_timestamp_value(value: &Value) -> Option<i64> {
+    if let Some(s) = value.as_str() {
+        return parse_iso_to_epoch_ms(s);
+    }
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|u| i64::try_from(u).ok()))
+}
+
 fn account_timestamp(account: &Value, key: &str) -> Option<i64> {
-    account_text(account, key).and_then(parse_iso_to_epoch_ms)
+    account.get(key).and_then(parse_timestamp_value)
+}
+
+fn first_timestamp(value: &Value, keys: &[&str]) -> Option<i64> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(parse_timestamp_value))
 }
 
 fn cooling_return(account: &Value, five: Option<i64>, week: Option<i64>) -> Option<i64> {
-    if let Some(blocked_until) = account_timestamp(account, "cooling_until") {
+    if let Some(blocked_until) = first_timestamp(
+        account,
+        &[
+            "cooling_until",
+            "cooling_until_ms",
+            "cooldown_until",
+            "cooldown_until_ms",
+        ],
+    ) {
         return Some(blocked_until);
     }
     let exhausted = |key| {
@@ -74,6 +96,8 @@ struct QuotaGroup {
     name: String,
     five: QuotaBucket,
     week: QuotaBucket,
+    state: Option<String>,
+    cooling_until: Option<i64>,
 }
 
 impl QuotaGroup {
@@ -107,20 +131,50 @@ impl QuotaGroup {
                 .map(QuotaBucket::from_json)
                 .unwrap_or_default()
         };
+        let state = account_text(group, "state")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let cooling_until = first_timestamp(
+            group,
+            &[
+                "cooling_until",
+                "cooling_until_ms",
+                "cooldown_until",
+                "cooldown_until_ms",
+            ],
+        );
         Some(Self {
             name,
             five: bucket(&["5h", "5_hour", "five_hour"]),
             week: bucket(&["weekly", "week", "7d"]),
+            state,
+            cooling_until,
         })
     }
 
-    fn cells(&self, date: impl Fn(Option<i64>) -> String) -> Vec<Cell> {
+    fn active_cooling_until(&self, now_ms: i64) -> Option<i64> {
+        match self.state.as_deref() {
+            Some("cooling") => self.cooling_until.or_else(|| {
+                match (self.five.left == Some(0), self.week.left == Some(0)) {
+                    (true, true) => Some(self.five.reset?.max(self.week.reset?)),
+                    (true, false) => self.five.reset,
+                    (false, true) => self.week.reset,
+                    (false, false) => self.week.reset.or(self.five.reset),
+                }
+            }),
+            Some(_) => None,
+            None => self.cooling_until.filter(|&ts| ts > now_ms),
+        }
+    }
+
+    fn cells(&self, now_ms: i64, date: impl Fn(Option<i64>) -> String) -> Vec<Cell> {
+        let reset_ts = self.active_cooling_until(now_ms).or(self.week.reset);
         vec![
             Cell::text(format!("    {}", self.name)),
             Cell::default(),
             Cell::percent(self.five.left),
             Cell::percent(self.week.left),
-            Cell::text(date(self.week.reset)),
+            Cell::text(date(reset_ts)),
             Cell::default(),
             Cell::default(),
             Cell::default(),
@@ -452,6 +506,27 @@ pub fn render_accounts_table(
             let label = sanitize_status_text(
                 account_text(account, "label").or_else(|| account_text(account, "account_id")),
             );
+            let quota_groups: Vec<QuotaGroup> = if provider == "agy" && state != "reauth_required" {
+                account
+                    .get("agy_quota_groups")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(QuotaGroup::from_json)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let wake = if state == "cooling" {
+                cooling_return(account, five, week).or_else(|| {
+                    quota_groups
+                        .iter()
+                        .filter_map(|group| group.active_cooling_until(now_ms))
+                        .min()
+                })
+            } else {
+                None
+            };
             groups
                 .entry((provider_rank, provider))
                 .or_default()
@@ -473,23 +548,9 @@ pub fn render_accounts_table(
                         account.get("weekly_used_percent").and_then(Value::as_f64),
                     ),
                     week_reset: week,
-                    quota_groups: if provider == "agy" && state != "reauth_required" {
-                        account
-                            .get("agy_quota_groups")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(QuotaGroup::from_json)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    },
+                    quota_groups,
                     shared_with: extract_shared_with(account),
-                    wake: if state == "cooling" {
-                        cooling_return(account, five, week)
-                    } else {
-                        None
-                    },
+                    wake,
                 });
         }
         let mut owned_reauth = Vec::new();
@@ -531,12 +592,23 @@ pub fn render_accounts_table(
                         Cell::default()
                     }
                 };
-                let quota_reset = |key| {
-                    if row.quota_groups.is_empty() {
-                        Cell::text(date(current(account_timestamp(account, key))))
-                    } else {
-                        Cell::default()
+                let reset_ts = (row.state == "cooling")
+                    .then_some(row.wake)
+                    .flatten()
+                    .or(row.week_reset);
+                let any_group_cooling = row
+                    .quota_groups
+                    .iter()
+                    .any(|group| group.active_cooling_until(now_ms).is_some());
+                let quota_reset = if row.quota_groups.is_empty() {
+                    Cell::text(date(current(reset_ts)))
+                } else if row.state == "cooling" && !any_group_cooling {
+                    match current(row.wake) {
+                        Some(wake) => Cell::text(date(Some(wake))),
+                        None => Cell::default(),
                     }
+                } else {
+                    Cell::default()
                 };
                 let count = if has_credits {
                     credits
@@ -564,7 +636,7 @@ pub fn render_accounts_table(
                     Cell::text(&owner),
                     quota(row.five),
                     quota(row.week),
-                    quota_reset("weekly_reset_at"),
+                    quota_reset,
                     Cell {
                         word: status,
                         color: STATES
@@ -616,7 +688,7 @@ pub fn render_accounts_table(
                 let group_rows: Vec<_> = row
                     .quota_groups
                     .iter()
-                    .map(|group| group.cells(date))
+                    .map(|group| group.cells(now_ms, date))
                     .collect();
                 rows.push((cells, group_rows));
             }
@@ -668,10 +740,12 @@ pub fn render_accounts_table(
             }
         }
         lines.push(String::new());
-        lines.push(
+        let legend = if show_credits {
             "* = seat in use on this machine   % = quota left   RC = reset credits left   times are your time zone"
-                .to_string(),
-        );
+        } else {
+            "* = seat in use on this machine   % = quota left   times are your time zone"
+        };
+        lines.push(legend.to_string());
         if let Some(hint) = format_owned_reauth_hint(&owned_reauth) {
             lines.push(hint);
         }
@@ -1142,5 +1216,277 @@ mod tests {
         let non_codex =
             render_accounts_table(&mixed[2..], &[], &Map::new(), &BTreeMap::new(), 0, false);
         assert!(!non_codex.contains("INTERPRETER"));
+    }
+
+    #[test]
+    fn cooling_seat_falls_back_to_cooling_until_when_weekly_reset_is_missing() {
+        let cooling_iso = "2026-12-11T23:00:00Z";
+        let expected_date = chrono::DateTime::from_timestamp_millis(
+            crate::core::types::parse_iso_to_epoch_ms(cooling_iso).unwrap(),
+        )
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%a %m/%d %H:%M")
+        .to_string();
+
+        let accounts = [
+            json!({
+                "account_id": "glt-claude",
+                "label": "glt-claude",
+                "provider": "claude",
+                "state": "cooling",
+                "is_owner": false,
+                "owner_login": "gltanaka",
+                "weekly_reset_at": null,
+                "cooling_until": cooling_iso,
+            }),
+            json!({
+                "account_id": "ready-no-reset",
+                "label": "ready-no-reset",
+                "provider": "claude",
+                "state": "ready",
+                "is_owner": true,
+                "weekly_reset_at": null,
+                "cooling_until": cooling_iso,
+            }),
+            json!({
+                "account_id": "cooling-no-dates",
+                "label": "cooling-no-dates",
+                "provider": "claude",
+                "state": "cooling",
+                "is_owner": true,
+                "weekly_reset_at": null,
+                "cooling_until": null,
+            }),
+        ];
+
+        let out = render_accounts_table(&accounts, &[], &Map::new(), &BTreeMap::new(), 0, false);
+        let cooling_row = out.lines().find(|l| l.contains("glt-claude")).unwrap();
+        assert!(
+            cooling_row.contains(&expected_date),
+            "cooling row should show cooling_until ({expected_date}), got: {cooling_row}"
+        );
+        assert!(cooling_row.ends_with("cooling"), "{cooling_row}");
+
+        let ready_row = out.lines().find(|l| l.contains("ready-no-reset")).unwrap();
+        assert!(
+            !ready_row.contains(&expected_date),
+            "ready row must not borrow cooling_until: {ready_row}"
+        );
+
+        let no_dates_row = out
+            .lines()
+            .find(|l| l.contains("cooling-no-dates"))
+            .unwrap();
+        assert!(
+            no_dates_row.contains("—  cooling")
+                || no_dates_row.contains("—                cooling"),
+            "cooling row with no timestamps still shows dash: {no_dates_row}"
+        );
+    }
+
+    #[test]
+    fn cooling_until_takes_precedence_over_weekly_reset_for_flat_codex_and_claude_rows() {
+        let fmt_iso = |iso: &str| {
+            chrono::DateTime::from_timestamp_millis(
+                crate::core::types::parse_iso_to_epoch_ms(iso).unwrap(),
+            )
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%a %m/%d %H:%M")
+            .to_string()
+        };
+        let cooling_iso = "2026-12-11T15:30:00Z";
+        let weekly_iso = "2026-12-18T00:00:00Z";
+        let cooling_str = fmt_iso(cooling_iso);
+        let weekly_str = fmt_iso(weekly_iso);
+
+        let accounts = [
+            json!({
+                "account_id": "cx-cool",
+                "label": "cx-cool",
+                "provider": "codex",
+                "state": "cooling",
+                "is_owner": true,
+                "weekly_used_percent": 40.0,
+                "weekly_reset_at": weekly_iso,
+                "cooling_until": cooling_iso,
+            }),
+            json!({
+                "account_id": "cl-cool",
+                "label": "cl-cool",
+                "provider": "claude",
+                "state": "cooling",
+                "is_owner": true,
+                "weekly_used_percent": 30.0,
+                "weekly_reset_at": weekly_iso,
+                "cooling_until": cooling_iso,
+            }),
+            json!({
+                "account_id": "cl-ready",
+                "label": "cl-ready",
+                "provider": "claude",
+                "state": "ready",
+                "is_owner": true,
+                "weekly_used_percent": 30.0,
+                "weekly_reset_at": weekly_iso,
+                "cooling_until": cooling_iso,
+            }),
+        ];
+
+        let out = render_accounts_table(&accounts, &[], &Map::new(), &BTreeMap::new(), 0, false);
+        for label in ["cx-cool", "cl-cool"] {
+            let row = out.lines().find(|l| l.contains(label)).unwrap();
+            assert!(
+                row.contains(&cooling_str),
+                "{label} must display cooling_until ({cooling_str}), got: {row}"
+            );
+            assert!(
+                !row.contains(&weekly_str),
+                "{label} must not show weekly_reset_at ({weekly_str}) while cooling: {row}"
+            );
+        }
+        let ready_row = out.lines().find(|l| l.contains("cl-ready")).unwrap();
+        assert!(
+            ready_row.contains(&weekly_str) && !ready_row.contains(&cooling_str),
+            "ready seat must show weekly_reset_at ({weekly_str}), got: {ready_row}"
+        );
+    }
+
+    #[test]
+    fn grouped_antigravity_rows_show_per_group_and_account_level_cooldowns() {
+        let fmt_ms = |ms: i64| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .unwrap()
+                .with_timezone(&chrono::Local)
+                .format("%a %m/%d %H:%M")
+                .to_string()
+        };
+        let now_ms = crate::core::types::parse_iso_to_epoch_ms("2026-12-11T10:00:00Z").unwrap();
+        let gem_cool_iso = "2026-12-11T14:00:00Z";
+        let gem_cool_ms = crate::core::types::parse_iso_to_epoch_ms(gem_cool_iso).unwrap();
+        let claude_cool_ms =
+            crate::core::types::parse_iso_to_epoch_ms("2026-12-11T16:45:00Z").unwrap();
+        let expired_cool_iso = "2026-12-11T08:00:00Z";
+        let week_reset_iso = "2026-12-18T00:00:00Z";
+        let week_reset_ms = crate::core::types::parse_iso_to_epoch_ms(week_reset_iso).unwrap();
+        let acct_cool_iso = "2026-12-11T19:15:00Z";
+        let acct_cool_ms = crate::core::types::parse_iso_to_epoch_ms(acct_cool_iso).unwrap();
+
+        let accounts = [
+            // (b) Grouped AGY seat with per-group cooling_until (ISO + numeric ms) and expired/ready siblings.
+            json!({
+                "account_id": "agy-per-group",
+                "label": "agy-per-group",
+                "provider": "agy",
+                "state": "cooling",
+                "is_owner": true,
+                "cooling_until": acct_cool_iso,
+                "agy_quota_groups": [
+                    {
+                        "name": "Gemini Models",
+                        "state": "cooling",
+                        "cooling_until": gem_cool_iso,
+                        "buckets": [
+                            { "window": "5h", "remaining_percent": 0 },
+                            { "window": "weekly", "remaining_percent": 20, "reset_time": week_reset_iso }
+                        ]
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "cooling_until_ms": claude_cool_ms,
+                        "buckets": [
+                            { "window": "5h", "remaining_percent": 0 },
+                            { "window": "weekly", "remaining_percent": 50, "reset_time": week_reset_iso }
+                        ]
+                    },
+                    {
+                        "name": "Expired Cooldown",
+                        "cooling_until": expired_cool_iso,
+                        "buckets": [
+                            { "window": "weekly", "remaining_percent": 80, "reset_time": week_reset_iso }
+                        ]
+                    },
+                    {
+                        "name": "Ready Group",
+                        "state": "ready",
+                        "cooling_until": gem_cool_iso,
+                        "buckets": [
+                            { "window": "weekly", "remaining_percent": 90, "reset_time": week_reset_iso }
+                        ]
+                    }
+                ]
+            }),
+            // (c) Grouped AGY seat in cooling state with ONLY account-level cooling_until (no per-group cooldown).
+            json!({
+                "account_id": "agy-acct-cool",
+                "label": "agy-acct-cool",
+                "provider": "agy",
+                "state": "cooling",
+                "is_owner": true,
+                "cooling_until": acct_cool_iso,
+                "agy_quota_groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            { "window": "5h", "remaining_percent": 40 },
+                            { "window": "weekly", "remaining_percent": 60, "reset_time": week_reset_iso }
+                        ]
+                    }
+                ]
+            }),
+        ];
+
+        let out =
+            render_accounts_table(&accounts, &[], &Map::new(), &BTreeMap::new(), now_ms, false);
+        let lines: Vec<&str> = out.lines().collect();
+
+        let per_group_parent = lines.iter().find(|l| l.contains("agy-per-group")).unwrap();
+        assert!(
+            !per_group_parent.contains(&fmt_ms(acct_cool_ms)),
+            "parent row stays clean when child groups carry their own cooldowns: {per_group_parent}"
+        );
+
+        let gem_row = lines.iter().find(|l| l.starts_with("    Gemini")).unwrap();
+        assert!(
+            gem_row.contains(&fmt_ms(gem_cool_ms)) && !gem_row.contains(&fmt_ms(week_reset_ms)),
+            "Gemini child row must render per-group cooling_until over weekly reset: {gem_row}"
+        );
+
+        let claude_row = lines
+            .iter()
+            .find(|l| l.starts_with("    Claude/GPT"))
+            .unwrap();
+        assert!(
+            claude_row.contains(&fmt_ms(claude_cool_ms))
+                && !claude_row.contains(&fmt_ms(week_reset_ms)),
+            "Claude/GPT child row must render numeric cooling_until_ms over weekly reset: {claude_row}"
+        );
+
+        let expired_row = lines
+            .iter()
+            .find(|l| l.starts_with("    Expired Cooldown"))
+            .unwrap();
+        assert!(
+            expired_row.contains(&fmt_ms(week_reset_ms)),
+            "expired per-group cooling_until must fall back to weekly reset: {expired_row}"
+        );
+
+        let ready_group_row = lines
+            .iter()
+            .find(|l| l.starts_with("    Ready Group"))
+            .unwrap();
+        assert!(
+            ready_group_row.contains(&fmt_ms(week_reset_ms))
+                && !ready_group_row.contains(&fmt_ms(gem_cool_ms)),
+            "ready child group must ignore stale cooling_until: {ready_group_row}"
+        );
+
+        let acct_cool_parent = lines.iter().find(|l| l.contains("agy-acct-cool")).unwrap();
+        assert!(
+            acct_cool_parent.contains(&fmt_ms(acct_cool_ms)),
+            "cooling grouped parent with no per-group cooldown must display account-level cooling_until ({}): {acct_cool_parent}",
+            fmt_ms(acct_cool_ms)
+        );
     }
 }

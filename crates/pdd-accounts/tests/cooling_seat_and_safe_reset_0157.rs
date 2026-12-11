@@ -357,25 +357,39 @@ fn safe_accounts_reset_guards_automated_runs_confirmation_dry_run_and_state_sync
     assert_eq!(res.exit_code(), 2);
     assert!(res.message().contains("only supported for Codex"));
 
-    // 2. Automated run blocked by default (NEVER calls /reset endpoint!)
-    let mut auto_env = env.clone();
-    auto_env.insert("PDD_AUTOPILOT_RUN".to_string(), "1".to_string());
+    // 2. Automated run and AI agent sessions blocked by default (NEVER call /reset endpoint!)
     let mut yes_opts = BTreeMap::new();
     yes_opts.insert("--yes".to_string(), AccountsOptionValue::Flag(true));
-    let blocked = run_accounts_cli(&AccountsCliInput {
-        command_id: "accounts.reset",
-        operands: &["work-codex".to_string()],
-        options: &yes_opts,
-        cwd: &cwd,
-        env: &auto_env,
-        stdin_is_tty: false,
-        stdout_is_tty: false,
-        stdin_text: None,
-    });
-    assert_eq!(blocked.exit_code(), 1);
-    assert!(blocked
-        .message()
-        .contains("blocked by local Autopilot policy"));
+    for (var, val) in [
+        ("PDD_AUTOPILOT_RUN", "1"),
+        ("CLAUDECODE", "1"),
+        ("CODEX_CI", "1"),
+        ("CODEX_THREAD_ID", "thread-abc"),
+        ("CODEX_MANAGED_BY_NPM", "1"),
+        ("PDD_AGENT_SESSION", "1"),
+    ] {
+        let mut agent_env = env.clone();
+        agent_env.insert(var.to_string(), val.to_string());
+        let blocked = run_accounts_cli(&AccountsCliInput {
+            command_id: "accounts.reset",
+            operands: &["work-codex".to_string()],
+            options: &yes_opts,
+            cwd: &cwd,
+            env: &agent_env,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stdin_text: None,
+        });
+        assert_eq!(blocked.exit_code(), 1, "env {var} should block reset");
+        assert!(
+            blocked
+                .message()
+                .contains("blocked by local Autopilot policy"),
+            "env {var} should report blocked local Autopilot policy"
+        );
+    }
+    let mut auto_env = env.clone();
+    auto_env.insert("PDD_AUTOPILOT_RUN".to_string(), "1".to_string());
     assert!(
         !recorded
             .lock()

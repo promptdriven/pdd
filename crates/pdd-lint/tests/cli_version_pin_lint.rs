@@ -42,7 +42,6 @@ fn lint_accepts_matching_cli_version_constraints_cleanly() {
         workspace_policy: None,
         trust_base_ref: None,
         enforce_base_trust: false,
-        require_full_story_criteria: false,
     });
     assert!(res.ok());
     assert!(res.findings().is_empty(), "{:?}", res.findings());
@@ -104,7 +103,6 @@ fn lint_supports_strict_deny_ignore_paths_visibility_and_injected_version() {
         workspace_policy: None,
         trust_base_ref: None,
         enforce_base_trust: false,
-        require_full_story_criteria: false,
     });
     assert!(
         !res.ok(),

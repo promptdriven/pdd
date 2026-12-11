@@ -28,12 +28,12 @@ use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
 };
 use crate::leases::{lease_cloud_account, LeaseRequest};
+use crate::wrappers::session::default_is_pid_alive;
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, current_uid, read_json_object_quiet, resolve_absolute, unlink_quiet,
     write_atomic_private,
 };
 use pdd_infra::redact::remember_secret;
-use pdd_infra::subprocess::default_is_pid_alive;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -99,20 +99,22 @@ const CODEX_GLOBAL_BOOL_FLAGS: &[&str] = &[
 ];
 
 pub const PDD_CODEX_HELP_TEXT: &str = "\
-pdd-codex — Launch Codex through your PDD Cloud shared account pool.
+pdd codex — Launch Codex through your PDD Cloud account pool.
 
 Usage:
-  pdd-codex [CODEX_ARGS...]
-  pdd-codex --account <label> [CODEX_ARGS...]
-  pdd-codex logout
-  pdd-codex --pdd-help
+  pdd codex [CODEX_ARGS...]
+  pdd codex --account <label> [CODEX_ARGS...]
+  pdd codex logout
+  pdd codex --pdd-help
 
 Behavior:
-  - Never touches your personal ~/.codex/auth.json or stock `codex` command.
-  - Uses your real ~/.codex/config.toml, chats, skills, plugins, and MCP servers.
-  - Shares one temporary runtime folder and one PDD Cloud lease across concurrent sessions.
-  - Automatically rotates accounts server-side when quota is reached (unless --account is set).
-  - Deletes the temporary runtime auth.json and revokes the lease when the last session exits.
+  - Leaves your personal ~/.codex/auth.json and stock `codex` untouched.
+  - Keeps your ~/.codex/config.toml, chats, skills, plugins, and MCP servers.
+  - Shares one temporary runtime folder and PDD Cloud lease across sessions,
+    and auto-rotates on quota limits (unless --account is set).
+  - Removes temporary runtime auth and revokes the lease on last session exit.
+
+Enroll with: pdd accounts add --provider codex  (alias: pdd-codex --account <label>)
 ";
 
 fn is_known_codex_or_wrapper_option(token: &str) -> bool {

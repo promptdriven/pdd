@@ -240,8 +240,7 @@ fn cli_0157_flag_validation_and_help_surface() {
     // 2. Root help includes all 0.1.57 additions
     let help = String::from_utf8_lossy(&run(&["--help"]).stdout).to_string();
     assert!(help.contains("pdd lint --ai [--diff]"));
-    assert!(help.contains("pdd autopilot cluster"));
-    assert!(help.contains("pdd autopilot eject PLAYBOOK"));
+    assert!(help.contains("pdd autopilot [--json]"));
     assert!(help.contains("pdd metrics [--window DUR]"));
     assert!(help.contains("Help:"));
 
@@ -535,7 +534,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
     assert_eq!(uj["rows"][0]["state"], "passed");
 
     // Single-UUID `--read <UUID>` must NEVER leak batch uncited_clauses
-    let uuid_read = Command::new(pdd)
+    let single_read = Command::new(pdd)
         .args(["test", "--read", req_uuid, "--json"])
         .current_dir(repo.path())
         .env("HOME", home.path())
@@ -545,11 +544,11 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .env("PATH", &full_path)
         .output()
         .unwrap();
-    assert_eq!(uuid_read.status.code(), Some(0));
-    let uuid_j: Value = serde_json::from_slice(&uuid_read.stdout).unwrap();
+    assert_eq!(single_read.status.code(), Some(0));
+    let single_doc: Value = serde_json::from_slice(&single_read.stdout).unwrap();
     assert!(
-        uuid_j.get("uncited_clauses").is_none(),
-        "single-UUID --read must never attach batch uncited_clauses: {uuid_j}"
+        single_doc.get("uncited_clauses").is_none(),
+        "single-request --read must never attach batch uncited_clauses"
     );
 
     // ---- #3764: invalid direct option Fix: line + admitted-interface-unavailable Fix: line ----
@@ -700,7 +699,7 @@ fn matrix85_reconcile_lint_ai_and_direct_try_parity_regressions() {
     .unwrap();
     fs::write(
         repo.path().join("tests/calc.json"),
-        r#"{"story_path":"user_stories/calc.md","entry_path":"prompts/calc.prompt.md","criteria":[{"id":"AC1","text":"Adds two numbers."}],"steps":[{"id":"s1","operation":"add","input":{"a":2,"b":3},"checks":[["AC1","result","/sum","equals",5]]}]}"#,
+        r#"{"story_path":"user_stories/calc.md","entry_path":"prompts/calc.prompt.md","steps":[{"id":"s1","operation":"add","input":{"a":2,"b":3},"checks":[["AC1","result","/sum","equals",5]]}]}"#,
     )
     .unwrap();
     let fake_bin = tempdir().unwrap();

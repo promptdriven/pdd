@@ -8,7 +8,6 @@ I can read "PDD interpreter" in the help and messages that pdd writes, so I know
 2. `pdd test --help` says that it checks Stories on the PDD interpreter with my gh login, never says "PDD runtime" and exits with code 0.
 3. `pdd lint --help` says that it runs the PDD interpreter lint with 0 AI calls, never says "PDD runtime" and exits with code 0.
 4. `pdd . --help` says that it opens the Prompt Interpreter on the PDD interpreter, never says "PDD runtime" or "Simulator", and exits with code 0.
-5. `pdd product --help` says that the product commands make no interpreter calls, never says "runtime" and exits with code 0.
 
 ## What must not change
 

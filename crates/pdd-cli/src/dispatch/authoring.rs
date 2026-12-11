@@ -13,8 +13,9 @@ use pdd_core::discovery::{
 };
 use pdd_core::ownership::{find_owners, run_owner};
 use pdd_core::status::{run_status_with_options, StatusRequest};
+use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
 use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
-use pdd_infra::path::{join_posix, posix_basename, posix_dirname};
+use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::redact::cause_text;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_lint::runner::{run_local_lint_with_options, LocalLintRequest};
@@ -159,8 +160,7 @@ const DIFF_BASE_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
 ];
 
 fn is_standalone_program_target(word: &str) -> bool {
-    let lower = word.to_ascii_lowercase();
-    lower.ends_with(".prompt.md") || posix_basename(&lower) == "app-map.json"
+    word.to_ascii_lowercase().ends_with(".prompt.md")
 }
 
 fn validate_live_local_plan(
@@ -214,7 +214,7 @@ fn validate_live_local_plan(
             });
         if standalone_arg || solo_no_stories {
             write_stderr_safe(
-                "--live-local applies to Story runs, not standalone .prompt.md or app-map.json targets.\n",
+                "--live-local applies to Story runs, not standalone .prompt.md targets.\n",
             );
             return Err(2);
         }
@@ -384,6 +384,8 @@ pub(crate) fn dispatch_vector_export(plan: &ParsedPlan, opts: &RunCliOptions<'_>
 pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let explicit_timeout_minutes =
         opt_str(&plan.options, "--timeout").and_then(|s| s.parse::<i32>().ok());
+    let focused_command = opt_str(&plan.options, "--focused").map(String::from);
+    let focused = plan.options.contains_key("--focused");
     let req = ProveRequest {
         cwd: opts.cwd,
         base: opt_str(&plan.options, "--base"),
@@ -396,12 +398,18 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         env: opts.env,
     };
     let prove_opts = ProveOptions {
-        focused: has_flag(&plan.options, "--focused"),
+        focused,
+        focused_command,
+        include_untracked: has_flag(&plan.options, "--include-untracked"),
+        trust_base: has_flag(&plan.options, "--trust-base"),
+        trust_worktree: has_flag(&plan.options, "--trust-worktree"),
         require_clean: has_flag(&plan.options, "--require-clean"),
         verbose: has_flag(&plan.options, "--verbose"),
+        exact_base: has_flag(&plan.options, "--exact-base"),
+        no_overlay: has_flag(&plan.options, "--no-overlay"),
+        expect_match: opt_str(&plan.options, "--expect-match").map(String::from),
         explicit_timeout_minutes,
-        idle_timeout_ms: None,
-        repeat_loop_threshold: None,
+        timeout_ms_override: None,
     };
     run_prove_with_options(&req, &prove_opts).exit_code
 }
@@ -1219,4 +1227,174 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         live_local,
     };
     run_try_ext(opts.cwd, &plan.operands, &ext, opts.env)
+}
+
+pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let check = has_flag(&plan.options, "--check");
+    let json = has_flag(&plan.options, "--json");
+    let theme_str = opt_str(&plan.options, "--theme").unwrap_or("auto");
+    let Some(theme) = Theme::parse(theme_str) else {
+        write_stderr_safe(&format!(
+            "pdd draw: unsupported --theme value {theme_str:?}\n"
+        ));
+        return 2;
+    };
+    let out_dir = opt_str(&plan.options, "--out-dir").map(|p| {
+        let pb = Path::new(p);
+        if pb.is_absolute() {
+            pb.to_path_buf()
+        } else {
+            opts.cwd.join(pb)
+        }
+    });
+
+    let targets: Vec<std::path::PathBuf> = if plan.operands.is_empty() {
+        let local_prompts = opts.cwd.join("prompts");
+        if local_prompts.is_dir() {
+            vec![local_prompts]
+        } else if let Some(root) = git_root(opts.cwd) {
+            let repo_prompts = root.join("prompts");
+            if repo_prompts.is_dir() {
+                vec![repo_prompts]
+            } else {
+                vec![opts.cwd.to_path_buf()]
+            }
+        } else {
+            vec![opts.cwd.to_path_buf()]
+        }
+    } else {
+        plan.operands.iter().map(std::path::PathBuf::from).collect()
+    };
+
+    let report = match draw_paths_in(
+        opts.cwd,
+        &targets,
+        &DrawOptions {
+            check,
+            theme,
+            out_dir,
+        },
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            if json {
+                let payload = serde_json::json!({
+                    "schema_version": "pdd.draw.v1",
+                    "ok": false,
+                    "check": check,
+                    "error": err.message,
+                });
+                let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+            } else {
+                write_stderr_safe(&format!("pdd draw: {}\n", err.message));
+            }
+            return 2;
+        }
+    };
+
+    if json {
+        let payload = serde_json::json!({
+            "schema_version": "pdd.draw.v1",
+            "ok": report.ok,
+            "check": report.check,
+            "written": report.written,
+            "unchanged": report.unchanged,
+            "fresh": report.fresh,
+            "stale": report.stale,
+            "missing": report.missing,
+            "orphan": report.orphan,
+            "failed": report.failed,
+            "cards": report.cards,
+            "skipped": report.skipped,
+        });
+        let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+        return if report.ok { 0 } else { 1 };
+    }
+
+    if !report.cards.is_empty() {
+        let mut out = format!(
+            "{:<28} {:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {:<22} {:>7} {:>7}  {}\n",
+            "prompt",
+            "rows",
+            "inputs",
+            "outputs",
+            "merged",
+            "on row",
+            "crossings",
+            "below P / C / S / ports",
+            "height",
+            "bytes",
+            "status"
+        );
+        for card in &report.cards {
+            let status_label = match card.status {
+                CardStatus::Written => "WRITTEN",
+                CardStatus::Unchanged => "OK",
+                CardStatus::Fresh => "OK",
+                CardStatus::Stale => "STALE",
+                CardStatus::Missing => "MISSING",
+                CardStatus::Orphan => "ORPHAN",
+                CardStatus::Failed => "FAILED",
+            };
+            let rows_col = format!("{} {}", card.entries, card.word);
+            let deps_col = format!(
+                "{} / {} / {} / {}",
+                card.deps[0], card.deps[1], card.deps[2], card.deps[3]
+            );
+            let id_col = if card.id.is_empty() {
+                let fallback = if !card.prompt_path.as_os_str().is_empty() {
+                    &card.prompt_path
+                } else {
+                    &card.svg_path
+                };
+                fallback
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                card.id.clone()
+            };
+            out.push_str(&format!(
+                "{id_col:<28} {rows_col:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {deps_col:<22} {:>5}px {:>7}  {status_label}\n",
+                card.inputs,
+                card.outputs,
+                card.merged,
+                card.inline,
+                card.crossings,
+                card.height,
+                card.bytes,
+            ));
+            for pr in card.problems.iter().take(8) {
+                out.push_str(&format!("     - {pr}\n"));
+            }
+        }
+        let _ = write_stdout_epipe_safe(&out);
+    }
+
+    for sk in &report.skipped {
+        let rel = sk.path.strip_prefix(opts.cwd).unwrap_or(&sk.path).display();
+        let _ = write_stdout_epipe_safe(&format!("skipped, no card: {rel} ({})\n", sk.reason));
+    }
+
+    if report.ok {
+        let _ = write_stdout_epipe_safe("all cards OK\n");
+        0
+    } else {
+        if report.stale > 0 || report.missing > 0 {
+            let _ = write_stdout_epipe_safe(&format!(
+                "{} stale, {} missing. Run: pdd draw\n",
+                report.stale, report.missing
+            ));
+        }
+        if report.orphan > 0 {
+            let _ = write_stdout_epipe_safe(&format!(
+                "{} orphan .prompt.svg cards found (remove stale card files)\n",
+                report.orphan
+            ));
+        }
+        if report.failed > 0 {
+            let _ = write_stdout_epipe_safe(&format!("{} cards FAILED\n", report.failed));
+        }
+        1
+    }
 }

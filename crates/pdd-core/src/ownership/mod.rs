@@ -6,7 +6,7 @@ use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus};
 use pdd_infra::git::{git_files, git_root};
 use pdd_infra::glob_regex::sha256_hex;
 use pdd_infra::path::{
-    is_canonical_repo_path, join_posix, posix_basename, posix_dirname, rel_posix,
+    is_canonical_repo_path, is_secret_path, join_posix, posix_basename, posix_dirname, rel_posix,
 };
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use regex::Regex;
@@ -22,6 +22,18 @@ pub const PROMPT_BINDINGS_LIMIT: usize = 1024 * 1024;
 const PROMPT_CLAIMS_HEAD_LIMIT: usize = 65_536;
 const LINE_LIMIT: usize = 1100;
 const WHOLE_LIMIT: usize = 10 * 1024 * 1024;
+
+pub(crate) fn is_blocked_secret_path(file_path: &str) -> bool {
+    if is_secret_path(file_path) {
+        return true;
+    }
+    let base_lower = posix_basename(file_path).to_ascii_lowercase();
+    base_lower == ".env"
+        || base_lower.starts_with(".env.")
+        || base_lower == "credentials"
+        || base_lower.starts_with("credentials.")
+        || base_lower == ".aws-credentials"
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeaderEntry {

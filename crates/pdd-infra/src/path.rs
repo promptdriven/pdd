@@ -92,6 +92,22 @@ pub fn posix_basename(path: &str) -> &str {
     }
 }
 
+/// Byte-safe ASCII case-insensitive suffix check (never panics on non-ASCII UTF-8).
+pub fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let fb = suffix.as_bytes();
+    sb.len() >= fb.len() && sb[sb.len() - fb.len()..].eq_ignore_ascii_case(fb)
+}
+
+/// Byte-safe ASCII case-insensitive suffix strip (never panics on non-ASCII UTF-8).
+pub fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if ends_with_ascii_ci(s, suffix) {
+        s.get(..s.len() - suffix.len())
+    } else {
+        None
+    }
+}
+
 pub fn join_posix(base_dir: &str, target: &str) -> String {
     if target.starts_with('/') {
         return normalize_posix_path(target);
@@ -134,18 +150,6 @@ pub fn is_secret_path(file_path: &str) -> bool {
         || lower.ends_with("/.pdd/agents.json")
         || lower == ".config/pdd/agents.json"
         || lower.ends_with("/.config/pdd/agents.json")
-}
-
-pub fn is_blocked_secret_path(file_path: &str) -> bool {
-    if is_secret_path(file_path) {
-        return true;
-    }
-    let base_lower = posix_basename(file_path).to_ascii_lowercase();
-    base_lower == ".env"
-        || base_lower.starts_with(".env.")
-        || base_lower == "credentials"
-        || base_lower.starts_with("credentials.")
-        || base_lower == ".aws-credentials"
 }
 
 fn has_installed_pdd_skill(root: &Path) -> bool {

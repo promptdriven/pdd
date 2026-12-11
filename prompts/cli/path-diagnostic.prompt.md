@@ -56,5 +56,5 @@ All exported functions are strictly read-only: they never write files, delete bi
 ## Dependencies
 
 - Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before changing this prompt.
-- Uses [CLI format helpers](cli-format.prompt.md) (re-exporting `shortenHomePath`), [install kind](install-kind.prompt.md) (`classifyInstallKind`, `quoteShellArg`, `resolveInstalledRoot`), and `src/shared/package-root.mjs`.
+- Uses `shortenHomePath`, [install kind](install-kind.prompt.md) (`classifyInstallKind`, `quoteShellArg`, `resolveInstalledRoot`), and `src/shared/package-root.mjs`.
 - Navigation only: [CLI](pdd-cli.prompt.md), [Host doctor](doctor.prompt.md), and [CLI update](cli-update.prompt.md) consume these helpers.

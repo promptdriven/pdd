@@ -22,12 +22,12 @@ use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
 };
 use crate::leases::{lease_cloud_account, LeaseRequest};
+use crate::wrappers::session::{default_is_pid_alive, signal_to_exit_code};
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, current_uid, read_json_object_quiet, resolve_absolute,
     resolve_pdd_state_base, unlink_quiet, write_atomic_private,
 };
 use pdd_infra::redact::{redact_secrets, remember_secret};
-use pdd_infra::subprocess::{default_is_pid_alive, signal_to_exit_code};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -52,11 +52,13 @@ Usage:
   pdd agy --account <label> [AGY_ARGS...]
   pdd agy --pdd-help
 
-Put --account <label> (or --account=<label>) before Antigravity flags such as
---conversation (for example: pdd agy --account <label> --conversation=ID).
-The pdd-agy alias also works.
+Behavior:
+  - Leaves your personal Antigravity login untouched.
+  - Put --account <label> (or --account=<label>) before Antigravity flags such as
+    --conversation (for example: pdd agy --account <label> --conversation=ID).
+  - The pdd-agy alias also works.
 
-Enroll with pdd accounts add --provider agy or pdd accounts import --provider agy.
+Enroll with: pdd accounts add --provider agy  (or: pdd accounts import --provider agy)
 ";
 
 fn root(env: &BTreeMap<String, String>) -> PathBuf {

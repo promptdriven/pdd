@@ -574,18 +574,18 @@ fn bin_entries_stay_inside_the_package_and_hostile_specs_are_quoted() {
         real_package_root: None,
         hint: None,
     };
-    let git = npm_command_for_install(
+    let reg = npm_command_for_install(
         &volta,
         "install",
-        "github:promptdriven/pdd#v1",
+        "@promptdriven/pdd@latest",
         &BTreeMap::new(),
     );
-    assert_eq!(git.command, "/v/bin/npm");
-    assert!(git.args.iter().any(|a| a == "--allow-git=root"));
-    assert!(!git
+    assert_eq!(reg.command, "/v/bin/npm");
+    assert!(reg.args.iter().any(|a| a == "--ignore-scripts"));
+    assert!(!reg
         .args
         .iter()
-        .any(|a| a == "--prefix" || a == "--allow-git=all"));
+        .any(|a| a == "--prefix" || a.starts_with("--allow-git")));
     for hostile in [
         "github:promptdriven/pdd#v1 --evil",
         "--registry=github:promptdriven/pdd#v1",
@@ -905,10 +905,12 @@ fn setup_skills_removes_only_pdd_owned_retired_copies() {
     );
     assert!(linked.join(".pdd-skill.json").is_file());
     assert!(project_copy.join(".pdd-skill.json").is_file());
-    for skill in ["pdd", "pdd-autopilot"] {
+    for skill in ["pdd", "autopilot"] {
         assert!(agents.join(skill).join("SKILL.md").is_file(), "{skill}");
         assert!(claude.join(skill).join("SKILL.md").is_file(), "{skill}");
     }
+    assert!(!agents.join("pdd-autopilot").exists());
+    assert!(!claude.join("pdd-autopilot").exists());
 
     // Discovery reports the project copy as a stranded retired skill.
     let rows = find_skills(None, &project, &home, None, None).unwrap();

@@ -6,7 +6,7 @@ You talk to your coding agent. Your agent runs PDD. This page shows the full pat
 
 | Step | You do | You get |
 |---|---|---|
-| [1. Install](#1-install) | Paste one line into your agent | The `pdd` command and the `/pdd` and `/pdd-autopilot` skills |
+| [1. Install](#1-install) | Paste one line into your agent | The `pdd` command and the `/pdd` and `/autopilot` skills |
 | [2. Sign in](#2-sign-in-for-live-previews-optional) (optional) | Sign in with GitHub | Live previews |
 | [3. Ask](#3-ask-your-agent) | Type `/pdd` and what you want | Prompts, Stories, and tests |
 | [4. Try](#4-try-it-before-code-exists) | Click through the preview | The right behavior, before code exists |
@@ -37,11 +37,11 @@ With uv (Python):
 uv tool install pdd-cli && pdd setup
 ```
 
-`pdd setup [--yes] [--skip-repo] [--skills-dir PATH]` installs the `/pdd` and `/pdd-autopilot` skills for your coding agents and offers to connect live preview tools. `--yes` confirms only MCP registration. `--skills-dir PATH` selects a custom skill folder.
+`pdd setup [--yes] [--skip-repo] [--skills-dir PATH]` installs the `/pdd` and `/autopilot` skills for your coding agents, checks prerequisites (`git`, `Node >= 22.16.0`, `gh`) and PDD Cloud waitlist access, pre-stages `@promptdriven/runtime-client`, and offers to connect live preview tools and accounts. `--yes` confirms only MCP registration. `--skills-dir PATH` selects a custom skill folder.
 
 With stdin and stdout on a terminal inside a Git worktree and `CI` unset or empty, setup lists the instruction files it would create or update and asks `Apply repository setup? [Y/n]`. Press Enter to apply or type `n` to skip. Use `--skip-repo` to omit the offer. For scripts and CI, run `pdd init` explicitly if you want the instructions.
 
-You need Git and one signed-in coding agent. The npm install also needs [Node.js](https://nodejs.org) 16 or newer. PDD is tested on macOS and Linux.
+You need Git and one signed-in coding agent. Hosted `pdd test`, live runs, and `pdd mcp` also require [Node.js](https://nodejs.org) 22.16.0 or newer. PDD is tested on macOS and Linux.
 
 Check that everything is healthy:
 

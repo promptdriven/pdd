@@ -1,8 +1,18 @@
 //! Cross-process directory and file locking primitives matching `src/shared/file-lock.mjs`.
 
 use super::types::{now_epoch_ms, CloudAccountsError};
-use pdd_infra::fs_safe::{create_private_dir_atomic, read_json_object_quiet};
-use pdd_infra::fs_safe::{open_options_mode, open_options_nofollow};
+use pdd_infra::fs_safe::{
+    create_private_dir_atomic, open_options_mode, open_options_nofollow, read_json_object_quiet,
+};
+use regex::Regex;
+use serde_json::json;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, UNIX_EPOCH};
+use uuid::Uuid;
 
 fn open_options_nofollow_nonblock(opts: &mut OpenOptions) -> &mut OpenOptions {
     #[cfg(unix)]
@@ -15,16 +25,21 @@ fn open_options_nofollow_nonblock(opts: &mut OpenOptions) -> &mut OpenOptions {
         opts
     }
 }
-use pdd_infra::subprocess::default_is_pid_alive;
-use regex::Regex;
-use serde_json::json;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
-use uuid::Uuid;
+
+/// Check whether an OS process owned by the current user is alive (`kill(pid, 0) == 0`).
+pub(crate) fn default_is_pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
 
 pub const DEFAULT_LOCK_TIMEOUT_MS: i64 = 25_000;
 pub const DEFAULT_STALE_LOCK_MS: i64 = 30_000;

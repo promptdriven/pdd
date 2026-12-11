@@ -5,7 +5,9 @@ use crate::scenario::criteria::{
     CriteriaBindingClassification,
 };
 use crate::scenario::{compile_scenario_text, extract_story_criteria, numbered_story_criteria};
-use pdd_infra::fs_safe::{read_regular_bytes, write_atomic, ReadStatus, DEFAULT_MAX_FILE_BYTES};
+use pdd_infra::fs_safe::{
+    open_options_nofollow, read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES,
+};
 use pdd_infra::git::git_root;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde::Serialize;
@@ -16,6 +18,31 @@ use std::path::{Path, PathBuf};
 
 const STORY_STEP_LIMIT: usize = 15;
 const STORY_LINE_LIMIT: usize = 1000;
+
+fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("missing parent directory for {}", path.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pdd-tmp");
+    let tmp = parent.join(format!(".{name}.pdd-tmp-{}", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    open_options_nofollow(&mut opts);
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("open temp {}: {e}", tmp.display()))?;
+    std::io::Write::write_all(&mut file, content)
+        .map_err(|e| format!("write temp {}: {e}", tmp.display()))?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), path.display())
+    })
+}
 
 pub fn normalize_selection_words(
     raw_words: &[String],

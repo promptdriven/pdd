@@ -1161,7 +1161,16 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
             }
         };
 
+    static DETAILS_CLOSE_RE: OnceLock<Regex> = OnceLock::new();
+    let details_close_re =
+        DETAILS_CLOSE_RE.get_or_init(|| Regex::new(r"(?i)^ {0,3}</details\s*>$").expect("re"));
+
     for item in &masked {
+        if details_close_re.is_match(item.text.trim_end()) {
+            in_deps = false;
+            in_caller_nav = false;
+            continue;
+        }
         if let Some(cap) = h2_re.captures(&item.text) {
             let title = cap[1].trim();
             in_deps = deps_re.is_match(title);

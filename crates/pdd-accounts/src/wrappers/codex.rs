@@ -30,9 +30,9 @@ use crate::config::codex_gateway::{
     CodexGatewayCliArgsInput,
 };
 use crate::config::codex_mirror::build_codex_home_mirror_cli_args;
+use crate::wrappers::session::signal_to_exit_code;
 use pdd_infra::fs_safe::{create_private_dir_atomic, current_uid, resolve_absolute};
 use pdd_infra::redact::redact_secrets;
-use pdd_infra::subprocess::signal_to_exit_code;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;

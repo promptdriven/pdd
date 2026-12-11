@@ -155,7 +155,7 @@ fn root_help_is_grouped_short_wrapped_and_identical_for_every_alias() {
     assert!(help.lines().count() <= 55, "root help is too long");
     assert_lines_fit("root help", help, 80);
     assert!(help.starts_with("PDD: prompt-driven development"));
-    assert!(help.contains("Usage: pdd <PROMPT.md|STORY|.>"));
+    assert!(help.contains("Usage: pdd run <PROMPT.md|STORY|.>"));
 
     // Groups and the Quick start steps keep their order.
     let order = |text: &str, needles: &[&str]| {
@@ -181,14 +181,16 @@ fn root_help_is_grouped_short_wrapped_and_identical_for_every_alias() {
             "  pdd lint [TARGET...] [--diff]",
             "  pdd lint --ai [--diff]",
             "  pdd test [STORY...]",
-            "  pdd <PROMPT.md|STORY|.>",
+            "  pdd run <PROMPT.md|STORY|.>",
             "  pdd prove [--base REF]",
             "  pdd vector export [INPUT]",
             "  pdd update",
-            "Product (pdd product --help):",
             "Autopilot (pdd autopilot --help):",
-            "  pdd autopilot status",
+            "  pdd autopilot [--json]",
             "Cloud accounts (pdd accounts --help):",
+            "  pdd codex [ARGS...]",
+            "  pdd claude [ARGS...]",
+            "  pdd agy [ARGS...]",
             "Help:",
             "  pdd --version",
             "  pdd help all",
@@ -203,6 +205,10 @@ fn root_help_is_grouped_short_wrapped_and_identical_for_every_alias() {
         "pdd graph",
         "pdd mcp",
         "pdd jobs",
+        "pdd product",
+        "pdd try",
+        "private prompt interpreter",
+        "share|auto",
     ] {
         assert!(!lower.contains(word), "root help mentions {word:?}");
     }
@@ -249,13 +255,16 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
         "test",
         "lint",
         "prove",
+        "run",
         ".",
         "setup",
         "init",
         "doctor",
         "update",
+        "install",
+        "mcp",
+        "jobs",
         "accounts",
-        "product",
         "autopilot",
         "metrics",
     ] {
@@ -266,14 +275,17 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
             assert_eq!(out.code, 0, "{words:?}");
             assert_eq!(out.stderr, "", "{words:?}");
             assert_lines_fit(&format!("{words:?}"), &out.stdout, 80);
-            assert!(!out.stdout.to_lowercase().contains("simulat"), "{words:?}");
+            let lower = out.stdout.to_lowercase();
+            assert!(!lower.contains("simulat"), "{words:?}");
+            assert!(!lower.contains("private prompt interpreter"), "{words:?}");
+            assert!(!out.stdout.contains("Try "), "{words:?}: {}", out.stdout);
         }
         let full = unwrap(&pdd(&sb, &[family, "--help", "--all"]).stdout);
         let forms: Vec<&str> = public_command_routes()
             .iter()
             .filter(|r| {
                 if family == "." {
-                    r.id == "try"
+                    r.id == "run"
                 } else {
                     r.prefix.first() == Some(&family)
                 }
@@ -301,23 +313,38 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
         assert!(row.to_lowercase().contains(state), "{row}");
     }
     assert!(pdd(&sb, &[".", "--help"]).stdout.lines().count() <= 22);
+    assert_eq!(
+        pdd(&sb, &["run", "--help"]).stdout,
+        pdd(&sb, &[".", "--help"]).stdout
+    );
+    assert_eq!(
+        pdd(&sb, &["run"]).stdout,
+        pdd(&sb, &["run", "--help"]).stdout
+    );
     let setup_help = pdd(&sb, &["setup", "--help"]).stdout;
     assert!(setup_help.contains("--skills-dir PATH"));
     assert!(setup_help.contains("--skip-repo"));
     assert!(setup_help.contains("non-interactive"));
     assert!(!setup_help.contains("--update"));
-    let start_help = pdd(&sb, &["autopilot", "start", "--help"]).stdout;
-    for flag in ["--mode observe|auto", "--provider NAME", "--once"] {
+    let autopilot_help = pdd(&sb, &["autopilot", "--help"]).stdout;
+    for needle in [
+        "pdd autopilot [--json]",
+        "/autopilot",
+        "$autopilot",
+        "pdd setup",
+        "pdd install herdr",
+        "pdd metrics",
+    ] {
         assert!(
-            start_help.contains(flag),
-            "autopilot start help lacks {flag}"
+            autopilot_help.contains(needle),
+            "autopilot help lacks {needle}"
         );
     }
-    assert!(!start_help.contains("--engine"));
+    assert!(!autopilot_help.contains("--engine"));
 
-    let bare = pdd(&sb, &["product"]);
-    assert_eq!((bare.code, bare.stderr.as_str()), (0, ""));
-    assert_eq!(bare.stdout, pdd(&sb, &["product", "--help"]).stdout);
+    let removed_product = pdd(&sb, &["product"]);
+    assert_eq!(removed_product.code, 2);
+    assert!(removed_product.stderr.contains("pdd product was removed"));
 }
 
 /// `test/grouped-help.test.mjs`: `pdd mcp` refuses an interactive terminal with exit 2.
@@ -342,13 +369,13 @@ fn mcp_refuses_an_interactive_terminal() {
 #[test]
 fn single_dash_help_routes_and_unknown_command_names_are_clean() {
     let sb = sandbox();
-    for family in ["autopilot", "product"] {
+    for family in ["autopilot", "accounts"] {
         let short = pdd(&sb, &[family, "-help"]);
         assert_eq!(short.code, 0, "{family} -help");
         assert_eq!(short.stdout, pdd(&sb, &[family, "--help"]).stdout);
         assert!(short.stdout.contains(&format!("pdd {family}")));
     }
-    for (word, shown) in [("install", "\"install\""), ("se\x1btup", "\"se tup\"")] {
+    for (word, shown) in [("deploy", "\"deploy\""), ("se\x1btup", "\"se tup\"")] {
         let out = pdd(&sb, &[word]);
         assert_eq!(out.code, 2, "{word:?}");
         assert_eq!(out.stdout, "");
@@ -457,6 +484,14 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
             &["prompts/app.prompt.md"][..],
             false,
         ),
+        (
+            &["run", "prompts/app.prompt.md", "arg1"][..],
+            &["prompts/app.prompt.md", "arg1"][..],
+            false,
+        ),
+        (&["run", "."][..], &[][..], false),
+        (&["run", "my-story", "--page"][..], &["my-story"][..], false),
+        (&["run", "--stop", "my-story"][..], &["my-story"][..], true),
         (&["--stop", "my-story"], &["my-story"], true),
     ] {
         let plan = parse_argv(&argv(words), |_| None).unwrap();
@@ -464,6 +499,13 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
         assert_eq!(plan.operands, operands, "{words:?}");
         assert_eq!(plan.options.contains_key("--stop"), stop, "{words:?}");
     }
+    let bad_run = parse_argv(&argv(&["run", "--bogus"]), |_| None).unwrap_err();
+    assert_eq!(bad_run.exit_code, 2);
+    assert!(
+        bad_run.message.contains("pdd run --help"),
+        "{}",
+        bad_run.message
+    );
     for removed in ["sim", "simulate"] {
         let err = parse_argv(&argv(&[removed, "my-story"]), |_| None).unwrap_err();
         assert_eq!(err.exit_code, 2);
@@ -634,10 +676,9 @@ fn target_code_notes_no_commits_and_groups_repeated_skip_reasons() {
 }
 
 /// `test/metrics.test.mjs`: the trusted `origin/main:WORKFLOW.md` `metrics:` block sets the
-/// `pdd metrics` window over machine.json, and an unknown key in it stops Autopilot with
-/// exit 2 naming the key.
+/// `pdd metrics` window over machine.json, and `pdd autopilot --json` remains offline & clean.
 #[test]
-fn workflow_metrics_block_sets_metrics_window_and_bad_keys_stop_autopilot() {
+fn workflow_metrics_block_sets_metrics_window_over_machine_json() {
     let sb = sandbox();
     let repo = tempdir().unwrap();
     let root = repo.path();
@@ -651,10 +692,14 @@ fn workflow_metrics_block_sets_metrics_window_and_bad_keys_stop_autopilot() {
             "https://github.com/acme/my-service.git",
         ],
     );
+    let template_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/autopilot/templates/WORKFLOW.md");
     let block = "metrics:\n  timezone: America/New_York\n  day_start: \"08:30\"\n  window: 48h\n  by: day\n  scope: autopilot\n";
-    let wf = pdd_autopilot::workflow::read_bundled_playbook("WORKFLOW.md")
-        .unwrap()
-        .replace("hooks:\n", &format!("{block}hooks:\n"));
+    let base_wf = fs::read_to_string(&template_path).unwrap();
+    let wf = base_wf.replace(
+        "metrics:\n  timezone: UTC\n  day_start: \"00:00\"\n  days: 7\n",
+        block,
+    );
     let publish = |text: &str| {
         fs::write(root.join("WORKFLOW.md"), text).unwrap();
         git(root, &["add", "."]);
@@ -679,7 +724,6 @@ fn workflow_metrics_block_sets_metrics_window_and_bad_keys_stop_autopilot() {
             .env_remove("GH_TOKEN")
             .output()
             .unwrap();
-        // A failing Autopilot command prints its JSON error on stderr.
         let json: Value = serde_json::from_slice(&out.stdout)
             .or_else(|_| serde_json::from_slice(&out.stderr))
             .unwrap_or(Value::Null);
@@ -698,9 +742,96 @@ fn workflow_metrics_block_sets_metrics_window_and_bad_keys_stop_autopilot() {
         assert_eq!(m["window"][key], want, "window.{key}");
     }
 
-    publish(&wf.replace("  scope: autopilot\n", "  scope: autopilot\n  target: 90\n"));
-    let (code, s) = run(&["autopilot", "status", "--json"]);
-    assert_eq!(code, 2, "{s}");
-    assert_eq!(s["error"], "unknown_key");
-    assert!(s["message"].as_str().unwrap().contains("metrics.target"));
+    let (ap_code, ap) = run(&["autopilot", "--json"]);
+    assert_eq!(ap_code, 0, "{ap}");
+    assert_eq!(ap["schema_version"], "pdd.autopilot-guide.v1");
+    assert_eq!(ap["skill"], "/autopilot");
+}
+
+#[test]
+fn canonical_pdd_run_help_passthrough_and_removed_targets() {
+    use pdd_cli::parser::ResolvedDirectTarget;
+
+    let rt = |w: &str| match w {
+        "todo" => Some(ResolvedDirectTarget {
+            kind: "prompt".into(),
+            operand: "prompts/todo.prompt.md".into(),
+        }),
+        "my-story" => Some(ResolvedDirectTarget {
+            kind: "story".into(),
+            operand: "my-story".into(),
+        }),
+        _ => None,
+    };
+
+    // 1. pdd run --help <target> and pdd run --fresh --help <target> print run help (no bogus unknown option).
+    for words in [
+        &["run", "--help"][..],
+        &["run", "-h"],
+        &["run", "--help", "prompts/a.prompt.md"],
+        &["run", "--fresh", "--help", "prompts/a.prompt.md"],
+        &["run", ".", "--help"],
+    ] {
+        let p = parse_argv(&argv(words), rt).unwrap_or_else(|e| panic!("{words:?}: {}", e.message));
+        assert_eq!(p.local, "help", "{words:?}");
+        assert_eq!(p.help_prefix, vec!["run".to_string()], "{words:?}");
+        assert!(!p.show_all, "{words:?}");
+    }
+
+    // 2. pdd run --help --all, pdd run . --help --all, pdd run . --all --help all set show_all=true
+    //    and render identically to pdd . --help --all.
+    for words in [
+        &["run", "--help", "--all"][..],
+        &["run", "--all", "--help"],
+        &["run", ".", "--help", "--all"],
+        &["run", ".", "--all", "--help"],
+    ] {
+        let p = parse_argv(&argv(words), rt).unwrap_or_else(|e| panic!("{words:?}: {}", e.message));
+        assert_eq!(p.local, "help", "{words:?}");
+        assert_eq!(p.help_prefix, vec!["run".to_string()], "{words:?}");
+        assert!(p.show_all, "{words:?}");
+    }
+    let sb = sandbox();
+    let run_all = pdd(&sb, &["run", "--help", "--all"]);
+    let dot_all = pdd(&sb, &[".", "--help", "--all"]);
+    assert_eq!(run_all.code, 0);
+    assert_eq!(dot_all.code, 0);
+    assert_eq!(
+        run_all.stdout, dot_all.stdout,
+        "pdd run --help --all must match pdd . --help --all"
+    );
+    assert!(
+        !run_all.stdout.contains("app-map.json"),
+        "app-map.json must not appear in pdd run --help --all:\n{}",
+        run_all.stdout
+    );
+    assert!(
+        !run_all.stdout.contains("--product"),
+        "--product must not appear in pdd run --help --all:\n{}",
+        run_all.stdout
+    );
+
+    // 3. Post-target --help passes through for prompt targets and after `--` for Story targets.
+    let prompt_help = parse_argv(&argv(&["run", "prompts/a.prompt.md", "--help"]), rt).unwrap();
+    assert_eq!(prompt_help.local, "runtime-try");
+    assert_eq!(prompt_help.operands, vec!["prompts/a.prompt.md", "--help"]);
+    let slug_help = parse_argv(&argv(&["run", "todo", "--help"]), rt).unwrap();
+    assert_eq!(slug_help.local, "runtime-try");
+    assert_eq!(slug_help.operands, vec!["prompts/todo.prompt.md", "--help"]);
+
+    let story_passthrough = parse_argv(&argv(&["run", "my-story", "--", "--help"]), rt).unwrap();
+    assert_eq!(story_passthrough.local, "runtime-try");
+    assert_eq!(story_passthrough.operands, vec!["my-story", "--help"]);
+
+    // 4. app-map.json and pdd product are rejected cleanly (exit 2).
+    for words in [
+        &["run", "app-map.json"][..],
+        &["app-map.json"],
+        &["run", "--fresh", "app-map.json"],
+        &["product"],
+        &["product", "status"],
+    ] {
+        let err = parse_argv(&argv(words), rt).expect_err(&format!("{words:?} must fail"));
+        assert_eq!(err.exit_code, 2, "{words:?}");
+    }
 }

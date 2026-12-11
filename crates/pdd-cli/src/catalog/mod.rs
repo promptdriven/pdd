@@ -176,6 +176,7 @@ impl OptionSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperandType {
     Text,
+    TextWithChoices(&'static [&'static str]),
     Issue,
     Choice(&'static [&'static str]),
 }
@@ -409,18 +410,18 @@ pub(crate) fn render_help_with_docs_and_options(
                 return template.to_string();
             }
         }
-        let rows: Vec<&HelpForm> = if prefix.len() == 1 && prefix[0] == "." {
-            routes
-                .iter()
-                .find(|r| r.id == "try")
-                .map(|r| {
-                    let mut v: Vec<&HelpForm> = r.forms.iter().collect();
+        let rows: Vec<&HelpForm> = if prefix.len() == 1 && (prefix[0] == "." || prefix[0] == "run")
+        {
+            let mut v: Vec<&HelpForm> = Vec::new();
+            for id in ["run", "try"] {
+                if let Some(r) = routes.iter().find(|r| r.id == id) {
+                    v.extend(r.forms.iter());
                     if show_all {
                         v.extend(r.hidden_forms.iter());
                     }
-                    v
-                })
-                .unwrap_or_default()
+                }
+            }
+            v
         } else {
             let mut matched: Vec<&HelpForm> = routes
                 .iter()

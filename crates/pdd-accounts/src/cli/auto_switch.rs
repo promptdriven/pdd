@@ -3,10 +3,98 @@
 
 use crate::cloud::state::resolve_home_dir;
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
-use pdd_infra::fs_safe::write_atomic_preserving_symlink_and_mode;
+use pdd_infra::fs_safe::{open_options_mode, open_options_nofollow, set_unix_mode};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+fn metadata_mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+fn set_file_unix_mode(file: &File, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, mode);
+        Ok(())
+    }
+}
+
+fn write_atomic_preserving_symlink_and_mode(
+    target_path: &Path,
+    content: &[u8],
+    default_mode: u32,
+) -> Result<(PathBuf, u32), String> {
+    let mut write_path = target_path.to_path_buf();
+    let mut mode = default_mode;
+    if let Ok(lstat) = fs::symlink_metadata(target_path) {
+        if lstat.file_type().is_symlink() {
+            if let Ok(real) = fs::canonicalize(target_path) {
+                write_path = real;
+            }
+        }
+        if let Ok(st) = fs::metadata(&write_path) {
+            let m = metadata_mode(&st);
+            if m != 0 {
+                mode = m;
+            }
+        }
+    }
+    if let Some(parent) = write_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let name = write_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pdd");
+    let tmp_path = write_path.with_file_name(format!(
+        "{name}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let write_res = (|| -> Result<(), String> {
+        let mut fopts = OpenOptions::new();
+        fopts.write(true).create_new(true);
+        open_options_mode(&mut fopts, mode);
+        open_options_nofollow(&mut fopts);
+        let mut f = fopts
+            .open(&tmp_path)
+            .map_err(|e| format!("open {}: {e}", tmp_path.display()))?;
+        std::io::Write::write_all(&mut f, content)
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        let _ = set_file_unix_mode(&f, mode);
+        drop(f);
+        fs::rename(&tmp_path, &write_path).map_err(|e| {
+            format!(
+                "rename {} -> {}: {e}",
+                tmp_path.display(),
+                write_path.display()
+            )
+        })?;
+        let _ = set_unix_mode(&write_path, mode);
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res?;
+    Ok((write_path, mode))
+}
 
 pub const AUTO_BEGIN: &str = "# >>> pdd accounts auto >>>";
 pub const AUTO_END: &str = "# <<< pdd accounts auto <<<";
@@ -115,9 +203,31 @@ pub fn shell_profile_entries(
 /// Runs fail-open, preserves dotfiles symlinks and file permissions, and never creates or touches
 /// profiles that lack a marked block.
 pub fn cleanup_installed_auto_switch_blocks(env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+    cleanup_installed_auto_switch_blocks_avoiding_dir(env, None)
+}
+
+/// Like [`cleanup_installed_auto_switch_blocks`], but skips any symlinked profile whose resolved
+/// target lies inside `avoid_dir` (so `pdd setup` never mutates files inside a user's workspace).
+pub fn cleanup_installed_auto_switch_blocks_avoiding_dir(
+    env: &BTreeMap<String, String>,
+    avoid_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let canonical_avoid = avoid_dir.and_then(|d| fs::canonicalize(d).ok());
     let entries = shell_profile_entries(env, true);
     let mut removed = Vec::new();
     for entry in entries {
+        if let Some(ref avoid_root) = canonical_avoid {
+            let is_symlink = fs::symlink_metadata(&entry.path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_symlink {
+                if let Ok(real_target) = fs::canonicalize(&entry.path) {
+                    if real_target.starts_with(avoid_root) {
+                        continue;
+                    }
+                }
+            }
+        }
         let Ok(existing) = fs::read_to_string(&entry.path) else {
             continue;
         };

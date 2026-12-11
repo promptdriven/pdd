@@ -13,8 +13,9 @@ if (res.status !== 0) {
   console.error(`setup --yes failed (exit ${res.status}): ${(res.stderr || res.stdout || '').trim()}`);
   process.exit(res.status ?? 1);
 }
-if (!String(res.stdout).includes('Done!')) {
-  console.error(`setup --yes missing Done! marker: ${res.stdout}`);
+const out = String(res.stdout);
+if (!out.includes('Done!') && !out.includes('Step 6/6 — Setup complete')) {
+  console.error(`setup --yes missing completion marker: ${out}`);
   process.exit(1);
 }
 if (!existsSync(join(home, '.agents/skills/pdd/SKILL.md'))) {

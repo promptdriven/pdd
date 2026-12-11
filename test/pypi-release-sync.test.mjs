@@ -9,13 +9,13 @@ import { fileURLToPath } from 'node:url';
 import {
   checkVersionParity,
   normalizeReleaseTag,
+  npmDistTagForVersion,
   readPyprojectVersion,
   readPythonInitVersion,
   setReleaseVersion,
   syncPypiVersion,
   toPep440Version,
 } from '../scripts/sync-pypi-version.mjs';
-import { npmDistTagForVersion } from '../scripts/publish-release.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const syncScript = join(root, 'scripts', 'sync-pypi-version.mjs');
@@ -85,7 +85,16 @@ test('#3498 sync-pypi-version updates pyproject.toml + __init__.py on version bu
     assert.equal(bad.status, 1);
   }
 
-  // SemVer prereleases map to PEP 440 in Python while matching SemVer release tags.
+  // SemVer prereleases map to PEP 440 in Python and npm dist-tags while matching SemVer release tags.
+  assert.equal(npmDistTagForVersion('0.1.37'), 'latest');
+  assert.equal(npmDistTagForVersion('0.1.38-alpha.1'), 'alpha');
+  assert.equal(npmDistTagForVersion('0.2.0-beta.1'), 'beta');
+  assert.equal(npmDistTagForVersion('0.2.0-rc.1'), 'next');
+  assert.equal(toPep440Version('0.1.37'), '0.1.37');
+  assert.equal(toPep440Version('0.1.38-alpha.1'), '0.1.38a1');
+  assert.equal(toPep440Version('0.2.0-beta.1'), '0.2.0b1');
+  assert.equal(toPep440Version('0.2.0-rc.1'), '0.2.0rc1');
+  assert.equal(toPep440Version('0.1.38-rc.2'), '0.1.38rc2');
   for (const [semver, pep440] of [['0.2.0-rc.1', '0.2.0rc1'], ['0.2.0-beta.1', '0.2.0b1'], ['0.2.0-alpha.1', '0.2.0a1']]) {
     writeFileSync(join(sandbox, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: semver }, null, 2) + '\n');
     assert.equal(syncPypiVersion({ root: sandbox }), pep440);
@@ -199,7 +208,7 @@ test('version set and check cover every bundled skill in skills/ and the Rust se
   writeFileSync(join(sandbox, 'package.json'), `${JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.52' }, null, 2)}\n`);
   cpSync(join(root, 'python', 'pyproject.toml'), join(sandbox, 'python', 'pyproject.toml'));
   cpSync(join(root, 'python', 'pdd_cli', '__init__.py'), join(sandbox, 'python', 'pdd_cli', '__init__.py'));
-  const skillFiles = ['pdd', 'pdd-autopilot'].flatMap(name => [
+  const skillFiles = ['pdd', 'autopilot'].flatMap(name => [
     join('skills', name, 'SKILL.md'),
     join('crates', 'pdd-setup', 'assets', 'skills', name, 'SKILL.md'),
   ]);

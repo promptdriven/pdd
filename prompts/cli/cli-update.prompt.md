@@ -1,6 +1,6 @@
 # Global PDD CLI updater
 
-Own `src/setup/cli-update.mjs`. The Rust CLI updater in `crates/pdd-setup/src/install/update.rs` follows the same contract. Export `detectGlobalInstallPrefix(packageRoot, ports)`, `classifyInstallKind(packageRoot, ports)`, `hasLegacyUnscopedPdd(prefixOrInstall, ports)`, `resolveReleaseUpdateTarget(options)`, `resolveMainCommitTarget(options)`, and `runCliUpdate(options, ports)`.
+Own `src/setup/cli-update.mjs`. The Rust CLI updater in `crates/pdd-setup/src/install/update.rs` follows the same contract, and `crates/pdd-setup/src/install/tool.rs` owns the optional companion tool installer (`pdd install <tool>`). Export `detectGlobalInstallPrefix(packageRoot, ports)`, `classifyInstallKind(packageRoot, ports)`, `hasLegacyUnscopedPdd(prefixOrInstall, ports)`, `resolveReleaseUpdateTarget(options)`, `resolveMainCommitTarget(options)`, and `runCliUpdate(options, ports)`.
 
 ## Domain decisions
 
@@ -38,6 +38,19 @@ Own `src/setup/cli-update.mjs`. The Rust CLI updater in `crates/pdd-setup/src/in
   - After a native, npm, or Volta update and post-update sync, invoke `formatHostInstallWarnings` (from [PATH & host install diagnostics](path-diagnostic.prompt.md), or optional injected `ports.hostInstallWarnings`) fail-open and write any competing-install or login-shell split warnings (with exact cleanup commands) to `stderr` without altering the update exit code.
 - **Managed `@promptdriven/runtime-client` refresh on `pdd update`:**
   - Explicit `pdd update` (not `--check`) also refreshes `@promptdriven/runtime-client@latest` atomically into `~/.pdd/runtime-client/current` (staging directory, `package.json` + `src/index.mjs` verification, lockfile, atomic swap) and reports the active `@promptdriven/runtime-client` version. When offline or npm fails, fail open with a stderr note and keep using the last working cached or bundled copy without failing the CLI update.
+
+## Optional companion tool installer (`pdd install`)
+
+Own `crates/pdd-setup/src/install/tool.rs` for `pdd install <tool> [--dry-run] [--json]`.
+
+- **Supported tools and normalization:** Accept `herdr` (case-insensitive normalized to `herdr`). Missing or unknown tool names exit `2` with a clear usage message listing supported tools (`herdr`), or structured error JSON (`{ ok: false, tool, supported_tools: ["herdr"], platform, error }`) when `--json` is passed.
+- **Official Herdr platform install commands:**
+  - Linux (`linux`) and macOS (`macos`): `curl -fsSL https://herdr.dev/install.sh | sh`
+  - Windows (`windows`): `powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"`
+- **Already-installed detection:** Probe `PATH` (plus `~/.local/bin/herdr` on Unix) for an executable `herdr`. When already installed, read `herdr --version` best-effort without failing if version probing fails, never re-run the installer, print its path/version and hint `herdr update` to upgrade, and exit `0`.
+- **`--dry-run`:** Never run shell or network commands. Report the detected installation state (including `installed: true`, path, and version if already installed) alongside the exact platform install command and exit `0`.
+- **Real execution:** When not `--dry-run` and not already installed, execute the official platform installer (`sh -c "curl -fsSL https://herdr.dev/install.sh | sh"` on Unix, or `powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"` on Windows), re-probe `herdr` afterwards to verify installation and read its version, and exit `1` with an actionable error and manual retry command if execution fails or `herdr` is still not found.
+- **`--json`:** Emit clean JSON on stdout with `{ ok, tool, installed, version, path, platform, command, executed }` (plus `error` on failure) and never let installer subprocess output pollute stdout.
 
 ## Dependencies
 

@@ -14,7 +14,6 @@ const GROUPS: &[&str] = &[
     "interpreter",
     "mcp",
     "other",
-    "product",
 ];
 
 fn repo_root() -> PathBuf {
@@ -24,13 +23,13 @@ fn repo_root() -> PathBuf {
 fn route_group(route: &RouteSpec) -> &'static str {
     let id = route.id;
     match id {
-        "setup" | "init" | "status" | "owner" | "update" | "doctor" => "setup",
-        "check" | "lint" | "prove" | "try" => "interpreter",
+        "setup" | "uninstall" | "request-access" | "init" | "status" | "owner" | "update"
+        | "install" | "doctor" => "setup",
+        "check" | "lint" | "draw" | "prove" | "run" | "try" => "interpreter",
         "autopilot" | "metrics" => "autopilot",
         "mcp" => "mcp",
         _ if id.starts_with("autopilot.") => "autopilot",
         _ if route.local == "tool" || id == "accounts" || id.starts_with("accounts.") => "accounts",
-        _ if id == "product" || id.starts_with("product.") => "product",
         _ => "other",
     }
 }
@@ -132,8 +131,8 @@ fn render_finds_and_fixes_a_stale_table() {
         ("| `pdd init` |", "| `pdd init-stale` |"),
         ("| `pdd codex [ARGS...]` |", "| `pdd codex` |"),
         (
-            "|---|---|\n| `pdd product",
-            "|---|---|\n| `pdd product-x` |  |\n| `pdd product",
+            "|---|---|\n| `pdd mcp",
+            "|---|---|\n| `pdd mcp-x` |  |\n| `pdd mcp",
         ),
     ] {
         assert!(doc.contains(from), "fixture text missing: {from}");

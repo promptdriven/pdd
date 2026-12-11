@@ -27,12 +27,12 @@ use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
 };
 use crate::leases::{lease_cloud_account, LeaseRequest};
+use crate::wrappers::session::{default_is_pid_alive, signal_to_exit_code};
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, current_uid, read_json_object_quiet, resolve_absolute,
     resolve_pdd_state_base, unlink_quiet, write_atomic_private,
 };
 use pdd_infra::redact::{redact_secrets, remember_secret};
-use pdd_infra::subprocess::{default_is_pid_alive, signal_to_exit_code};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,22 +53,23 @@ const STRIPPED_CLAUDE_ENV_VARS: &[&str] = &[
 ];
 
 pub const PDD_CLAUDE_HELP_TEXT: &str = "\
-pdd-claude — Launch Claude Code through your PDD Cloud shared account pool.
+pdd claude — Launch Claude Code through your PDD Cloud account pool.
 
 Usage:
-  pdd-claude [CLAUDE_ARGS...]
-  pdd-claude --account <label> [CLAUDE_ARGS...]
-  pdd-claude logout
-  pdd-claude --pdd-help
+  pdd claude [CLAUDE_ARGS...]
+  pdd claude --account <label> [CLAUDE_ARGS...]
+  pdd claude logout
+  pdd claude --pdd-help
 
 Behavior:
-  - Never modifies your personal ~/.claude/settings.json, ~/.claude.json, or stock `claude` login.
-  - Keeps all your chats, plugins, skills, hooks, CLAUDE.md, MCP servers, and Claude in Chrome.
-  - Injects a private 0600 temporary --settings file per session and deletes it immediately on exit.
-  - Shares one PDD Cloud lease across concurrent windows and revokes it when the last window exits.
-  - Automatically rotates accounts server-side when quota or auth fails (unless --account is set).
-  - Adds requested effort provenance to JSON session output when available.
-  - Set PDD_CLAUDE_PRESERVE_JSON=1 to preserve stock JSON output byte for byte.
+  - Leaves your personal ~/.claude login and stock `claude` untouched.
+  - Keeps your chats, plugins, skills, hooks, CLAUDE.md, and MCP servers.
+  - Injects a private 0600 temporary --settings file per session and deletes it on exit.
+  - Shares one PDD Cloud lease across windows and auto-rotates on quota or auth limits
+    (unless --account is set).
+  - Set PDD_CLAUDE_PRESERVE_JSON=1 to keep stock JSON output byte for byte.
+
+Enroll with: pdd accounts add --provider claude  (alias: pdd-claude --account <label>)
 ";
 
 pub fn build_pdd_claude_child_env(base_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {

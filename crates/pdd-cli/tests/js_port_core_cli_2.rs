@@ -1108,8 +1108,8 @@ fn scen_test_selection_offline_names_missing_tests_and_unknown_stories() {
 }
 
 #[test]
-fn scen_story_lint_and_unbound_criteria_findings_match_for_lf_crlf_and_cr_stories() {
-    use pdd_lint::story::{collect_story_unbound_criteria_findings, lint_story};
+fn scen_story_lint_matches_for_lf_crlf_and_cr_stories() {
+    use pdd_lint::story::lint_story;
     let lf = SCEN_FLOW_STORY;
     let lint = |text: &str| {
         serde_json::to_value(lint_story(text, "user_stories/greet.md", false)).unwrap()
@@ -1117,42 +1117,6 @@ fn scen_story_lint_and_unbound_criteria_findings_match_for_lf_crlf_and_cr_storie
     for variant in [lf.replace('\n', "\r\n"), lf.replace('\n', "\r")] {
         assert_eq!(lint(&variant), lint(lf), "{variant:?}");
     }
-    let partial = json!({
-        "schema_version": "prompt-runtime.program-scenario.v1",
-        "story_path": "user_stories/greet.md",
-        "criteria": [
-            {"id": "AC1", "text": "Prints hello on stdout with trailing newline."},
-            {"id": "AC2", "text": "Exits with code 0."}
-        ],
-        "initial_world": {},
-        "steps": [{"step_id": "s1", "entry_path": "prompts/greet.prompt.md", "operation": "cli", "input": {},
-                   "checks": [{"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "equals", "value": "hello\n"}]}]
-    })
-    .to_string();
-    let findings = |story: String| {
-        let found = collect_story_unbound_criteria_findings(
-            &["user_stories/greet.md".to_string()],
-            &[
-                "user_stories/greet.md".to_string(),
-                "tests/greet.json".to_string(),
-            ],
-            |p| {
-                Some(if p == "user_stories/greet.md" {
-                    story.clone()
-                } else {
-                    partial.clone()
-                })
-            },
-            false,
-        );
-        format!("{found:?}")
-    };
-    let lf_findings = findings(lf.to_string());
-    assert!(
-        lf_findings.contains("story-unbound-criteria"),
-        "{lf_findings}"
-    );
-    assert_eq!(findings(lf.replace('\n', "\r\n")), lf_findings);
 }
 
 #[test]
@@ -1277,10 +1241,7 @@ fn prove_cli_human_output_shows_tiers_formal_and_shadow_bin_guidance() {
     let (code, out, err) = prove_pdd(&root, &["prove"], &[]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.lines().any(|l| l == "Proved."), "{out}");
-    assert!(
-        !out.contains("Proof tiers:") && !out.contains("Formal: not-applicable"),
-        "{out}"
-    );
+    assert!(!out.contains("Proof tiers:"), "{out}");
     let (code, out, err) = prove_pdd(&root, &["prove", "--verbose"], &[]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(
@@ -1289,7 +1250,6 @@ fn prove_cli_human_output_shows_tiers_formal_and_shadow_bin_guidance() {
         ),
         "{out}"
     );
-    assert!(out.contains("Formal: not-applicable"), "{out}");
 
     // A failing adversarial recipe fails the run and says so in the tier line.
     let (_t, adv) = prove_repo(&[
@@ -1381,30 +1341,6 @@ fn prove_cli_failed_git_status_reports_unknown_scope() {
     assert_eq!(receipt["proofScope"], json!("unknown"), "{out}");
 }
 
-// redteam-hardening "Dogfood fixes": a repo with no origin remote gets an actionable error.
-#[test]
-fn prove_cli_product_status_without_origin_remote_says_how_to_fix() {
-    let (_t, root) = prove_repo(&[
-        (
-            "product/map.md",
-            "# Demo Product: map\nSentence: \"A demo product.\"\nSize: medium (1 CORE Story, 1 part)\n\n## Parts\n| Part | Folder | What it is |\n|---|---|---|\n| api | user_stories/api | Backend API. |\n\n## Stories\n| Id | Tag | Part | Slice | Story |\n|---|---|---|---|---|\n| S01 | CORE | api | 1 | First story |\n",
-        ),
-        (
-            "product/plan.md",
-            "# Demo Product: plan\n\n## Runs\n| Run | Part | Slice | Stories | Needs |\n|---|---|---|---|---|\n| r1 | api | 1 | S01 | - |\n",
-        ),
-    ]);
-    for args in [&["product", "status"][..], &["product", "next"][..]] {
-        let (code, out, err) = prove_pdd(&root, args, &[]);
-        assert_eq!(code, 1, "{args:?}: {out}{err}");
-        assert!(err.contains("No Git \"origin\" remote configured"), "{err}");
-        assert!(
-            err.contains("git remote add origin") && !err.contains("Could not run git"),
-            "{err}"
-        );
-    }
-}
-
 // #3958: untiered paths default to simulated, --focused guards unrun modified tests,
 // --require-clean fails closed on dirty worktrees, and dirty exit-0 emits a prominent warning.
 #[test]
@@ -1464,8 +1400,8 @@ fn prove_cli_3958_dirty_warning_require_clean_tier_and_focused_tests() {
         "expected dirty-worktree diagnostic:\n{out}"
     );
 
-    // 4. Modify tests/test_outbound.py and commit: clean worktree passes --require-clean,
-    //    but --focused fails closed (exit 3) because tests/test_outbound.py is unrun.
+    // 4. Modify tests/test_outbound.py and commit: clean worktree passes --require-clean
+    //    both with bare --focused and with explicit --focused <cmd>.
     prove_put(
         &root,
         "tests/test_outbound.py",
@@ -1474,6 +1410,7 @@ fn prove_cli_3958_dirty_warning_require_clean_tier_and_focused_tests() {
     prove_git(&root, &["add", "-A"]);
     prove_git(&root, &["commit", "-q", "-m", "commit outbound and test"]);
 
+    // 4a. Default merge-base trust refuses custom `--focused CMD` overrides (exit 3).
     let (code, out, err) = prove_pdd(
         &root,
         &[
@@ -1481,15 +1418,45 @@ fn prove_cli_3958_dirty_warning_require_clean_tier_and_focused_tests() {
             "--base",
             "main",
             "--focused",
+            "echo focused-ok",
             "--require-clean",
             "--json",
         ],
         &[],
     );
     assert_eq!(code, 3, "out={out}\nerr={err}");
+    let refused: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(refused["trustBase"], json!(true));
+    assert_eq!(refused["trustWorktree"], json!(false));
+    assert!(
+        out.contains("[trust-base-focused-command]"),
+        "expected trust-base-focused-command diagnostic:\n{out}"
+    );
+
+    // 4b. `--trust-worktree` opts into local iteration with explicit `--focused <cmd>` (exit 0 when base pdd.json is unchanged).
+    let (code, out, err) = prove_pdd(
+        &root,
+        &[
+            "prove",
+            "--base",
+            "main",
+            "--focused",
+            "echo focused-ok",
+            "--trust-worktree",
+            "--require-clean",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "out={out}\nerr={err}");
     let rec: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rec["schema_version"], json!("pdd.prove.v2"));
+    assert_eq!(rec["trustBase"], json!(false));
+    assert_eq!(rec["trustWorktree"], json!(true));
     assert_eq!(rec["dirty"], json!(false));
-    assert_eq!(rec["unrunModifiedTests"], json!(["tests/test_outbound.py"]));
+    assert_eq!(rec["test"]["focused"], json!(true));
+    assert_eq!(rec["test"]["command"], json!("echo focused-ok"));
+    assert_eq!(rec["test"]["ok"], json!(true));
 
     // 5. Full prove (no --focused) on clean committed tree with --require-clean exits 0 with NO dirty warning.
     let (code, out, err) = prove_pdd(&root, &["prove", "--base", "main", "--require-clean"], &[]);

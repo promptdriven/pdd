@@ -12,7 +12,6 @@ use pdd_infra::fs_safe::{
     assert_safe_private_dir, create_private_dir_atomic, current_uid, read_json_object_quiet,
     resolve_absolute, resolve_pdd_state_base, unlink_quiet,
 };
-use pdd_infra::subprocess::{default_is_pid_alive, signal_to_exit_code};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -28,6 +27,18 @@ use std::time::Duration;
 use uuid::Uuid;
 
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 10 * 60 * 1000;
+
+pub(crate) fn signal_to_exit_code(signal: &str) -> i32 {
+    match signal {
+        "SIGINT" => 130,
+        "SIGTERM" => 143,
+        "SIGHUP" => 129,
+        _ => 1,
+    }
+}
+
+pub(crate) use crate::core::lock::default_is_pid_alive;
+
 pub const MIN_REUSABLE_LEASE_REMAINING_MS: i64 = 5 * 60 * 1000;
 
 const AUTO_FAIL_CLOSED_CODES: &[&str] = &[

@@ -24,6 +24,16 @@ export function toPep440Version(version) {
   return `${base}${l.startsWith('a') ? 'a' : l.startsWith('b') ? 'b' : 'rc'}${num}`;
 }
 
+/** Select npm dist-tag matching .github/workflows/release.yml. */
+export function npmDistTagForVersion(version) {
+  const raw = String(version).trim().toLowerCase();
+  if (!raw.includes('-')) return 'latest';
+  if (/-rc(?:\.|\d|$)/.test(raw)) return 'next';
+  if (/-beta(?:\.|\d|$)/.test(raw)) return 'beta';
+  if (/-alpha(?:\.|\d|$)/.test(raw)) return 'alpha';
+  return 'alpha';
+}
+
 export function readPyprojectField(pyprojectText, fieldName) {
   const lines = String(pyprojectText).split(/\r?\n/);
   const pattern = new RegExp(`^${fieldName}\\s*=\\s*"([^"]+)"\\s*(?:#.*)?$`);
@@ -128,7 +138,7 @@ export function readSkillFrontmatterVersion(skillText) {
 }
 
 /** Bundled skills whose `pdd-skills:` frontmatter follows package.json. */
-export const BUNDLED_SKILL_NAMES = ['pdd', 'pdd-autopilot'];
+export const BUNDLED_SKILL_NAMES = ['pdd', 'autopilot'];
 const RUST_SKILLS_DIR = join('crates', 'pdd-setup', 'assets', 'skills');
 
 /** Existing SKILL.md paths (relative to root) under `skills/` or the Rust setup assets. */

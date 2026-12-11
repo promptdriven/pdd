@@ -9,7 +9,7 @@ use pdd_cli::dispatch::{
     resolve_help_doc_paths, resolve_local_direct_target,
 };
 use pdd_cli::{parse_argv, render_completion, render_help, run_cli, RunCliOptions};
-use pdd_runtime::{capture_source_summary, exit_for};
+use pdd_runtime::exit_for;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -439,30 +439,16 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
         Some("X-API-Key")
     );
 
-    let tick_plan = parse_argv(
-        &[
-            "autopilot".to_string(),
-            "tick".to_string(),
-            "--issue".to_string(),
-            "42".to_string(),
-            "--mode".to_string(),
-            "observe".to_string(),
-            "--dry-run".to_string(),
-            "--json".to_string(),
-        ],
-        |_| None,
-    )
-    .unwrap();
-    assert_eq!(tick_plan.local, "autopilot-tick");
-    assert_eq!(tick_plan.options["--issue"].as_str(), Some("42"));
-    assert!(tick_plan.options["--dry-run"].is_flag());
-    assert!(tick_plan.options["--json"].is_flag());
+    let autopilot_plan =
+        parse_argv(&["autopilot".to_string(), "--json".to_string()], |_| None).unwrap();
+    assert_eq!(autopilot_plan.local, "autopilot");
+    assert!(autopilot_plan.options["--json"].is_flag());
 
     let pr_err = parse_argv(&["autopilot".to_string(), "pr".to_string()], |_| None)
         .expect_err("removed autopilot pr must be rejected");
     assert_eq!(pr_err.exit_code, 2);
 
-    let mode_pr_err = parse_argv(
+    let start_err = parse_argv(
         &[
             "autopilot".to_string(),
             "start".to_string(),
@@ -471,8 +457,11 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
         ],
         |_| None,
     )
-    .expect_err("removed --mode pr must be rejected");
-    assert_eq!(mode_pr_err.exit_code, 2);
+    .expect_err("removed autopilot start must be rejected");
+    assert_eq!(start_err.exit_code, 2);
+    assert!(start_err
+        .message
+        .contains("pdd autopilot start was removed"));
 
     // 2. `pdd vector export` dry-run & --write --split --max-steps --json
     let formal_spec = tmp.path().join("cases.formal.json");
@@ -563,33 +552,27 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
         "rejected autopilot pr must not create pdd.json"
     );
 
-    // 6. `pdd autopilot cluster` and `pdd autopilot eject` parse cleanly in 0.1.57
-    let cluster_plan = parse_argv(
-        &[
-            "autopilot".to_string(),
-            "cluster".to_string(),
-            "--apply".to_string(),
-            "--limit".to_string(),
-            "10".to_string(),
-            "--json".to_string(),
-        ],
-        |_| None,
-    )
-    .unwrap();
-    assert_eq!(cluster_plan.local, "autopilot-cluster");
-    assert_eq!(cluster_plan.options["--limit"].as_str(), Some("10"));
-    let eject_plan = parse_argv(
-        &[
-            "autopilot".to_string(),
-            "eject".to_string(),
-            "WORKFLOW.md".to_string(),
-            "--force".to_string(),
-        ],
-        |_| None,
-    )
-    .unwrap();
-    assert_eq!(eject_plan.local, "autopilot-eject");
-    assert_eq!(eject_plan.operands, vec!["WORKFLOW.md".to_string()]);
+    // 6. `pdd autopilot` and `pdd autopilot --json` return the skill-first guide cleanly
+    let ap_text = run_pdd(&["autopilot"]);
+    assert_eq!(ap_text.status.code(), Some(0));
+    let ap_stdout = String::from_utf8_lossy(&ap_text.stdout);
+    assert!(ap_stdout.contains("/autopilot"), "stdout={ap_stdout}");
+    assert!(ap_stdout.contains("$autopilot"), "stdout={ap_stdout}");
+    assert!(ap_stdout.contains("pdd setup"), "stdout={ap_stdout}");
+    assert!(
+        ap_stdout.contains("pdd install herdr"),
+        "stdout={ap_stdout}"
+    );
+    assert!(ap_stdout.contains("pdd metrics"), "stdout={ap_stdout}");
+
+    let ap_json_out = run_pdd(&["autopilot", "--json"]);
+    assert_eq!(ap_json_out.status.code(), Some(0));
+    let ap_json: Value = serde_json::from_slice(&ap_json_out.stdout).unwrap();
+    assert_eq!(ap_json["schema_version"], "pdd.autopilot-guide.v1");
+    assert_eq!(ap_json["skill"], "/autopilot");
+    assert_eq!(ap_json["codex_skill"], "$autopilot");
+    assert_eq!(ap_json["default_runner"], "subagents");
+    assert_eq!(ap_json["mission_control_runner"], "herdr");
 
     // 7. `pdd test --journeys --files --json` exits 2 when no root journeys exist
     let journeys = run_pdd(&["test", "--journeys", "--files", "--json"]);
@@ -710,239 +693,6 @@ Non-CLI test fixture.
             ][..]
         )
     );
-}
-
-#[test]
-fn cli_product_status_json_consumes_saved_checks_without_runtime_url_or_state_mutation() {
-    use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
-
-    let tmp = tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    let home = tmp.path().join("home");
-    let state_dir = tmp.path().join("state");
-    let fake_bin = tmp.path().join("bin");
-    fs::create_dir_all(repo.join("product")).unwrap();
-    fs::create_dir_all(repo.join("prompts")).unwrap();
-    fs::create_dir_all(repo.join("user_stories")).unwrap();
-    fs::create_dir_all(repo.join("tests")).unwrap();
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&fake_bin).unwrap();
-
-    init_git_repo(&repo);
-    let fixture_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("test/runtime/product-saved-checks.json");
-    let fixture_doc: Value =
-        serde_json::from_str(&fs::read_to_string(&fixture_root).unwrap()).unwrap();
-    for (k, v) in fixture_doc["initial_world"]["files"].as_object().unwrap() {
-        let rel = k.strip_prefix("/project/").unwrap();
-        let target = repo.join(rel);
-        fs::create_dir_all(target.parent().unwrap()).unwrap();
-        fs::write(&target, v["content"].as_str().unwrap()).unwrap();
-    }
-    fs::write(
-        repo.join("prompts/order.prompt.md"),
-        "# Order\n\n<details><summary>Runtime interface</summary>\n\n```json\n{\"status\":\"approved\",\"entries\":[{\"operation\":\"place\",\"input_schema\":{\"type\":\"object\"},\"result_schema\":{\"type\":\"object\"}}],\"calls\":[],\"resources\":[],\"conventions\":[]}\n```\n</details>\n",
-    )
-    .unwrap();
-    let mut test_paths = Vec::new();
-    for id in ["S01", "S02", "S03", "S04", "S010"] {
-        let sp = format!("user_stories/{id}-saved.md");
-        let tp = format!("tests/{id}-saved.json");
-        fs::write(
-            repo.join(&sp),
-            format!("# {id}\n\n## Acceptance criteria\n\n1. Order succeeds.\n"),
-        )
-        .unwrap();
-        let doc = json!({
-            "schema_version": "prompt-runtime.program-scenario.v1",
-            "story_path": sp,
-            "criteria": [{ "id": "AC1", "text": "Order succeeds." }],
-            "initial_world": {},
-            "simulation": {},
-            "context": [],
-            "steps": [{
-                "step_id": "step-1",
-                "entry_path": "prompts/order.prompt.md",
-                "operation": "place",
-                "input": {},
-                "checks": [{ "criterion_id": "AC1", "target": "result", "path": "/ok", "op": "equals", "value": true }]
-            }]
-        });
-        fs::write(repo.join(&tp), serde_json::to_string_pretty(&doc).unwrap()).unwrap();
-        test_paths.push(tp);
-    }
-    commit_all(&repo);
-    for args in [
-        &[
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/example/coffee.git",
-        ][..],
-        &["update-ref", "refs/remotes/origin/alpha", "HEAD"][..],
-    ] {
-        assert!(Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success());
-    }
-    let real_repo = fs::canonicalize(&repo).unwrap();
-    let run_dir = real_repo.join(".git/pdd/runs/81");
-    fs::create_dir_all(&run_dir).unwrap();
-    fs::write(
-        run_dir.join("status.json"),
-        serde_json::to_string(&json!({
-            "v": 1,
-            "number": 81,
-            "workflow": "feature",
-            "root": real_repo.to_string_lossy(),
-            "productMarker": "<!-- pdd-product: run=server-1 -->",
-            "state": "running",
-            "done": {},
-            "runtimeHistory": [],
-            "stage": { "id": "prompt-story" }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    // Seed saved batch in PDD_STATE_DIR/batches/ matching 0.1.54 producer format (basename `story` + `story_path`!).
-    let cap_env: BTreeMap<String, String> = std::env::vars().collect();
-    let captured = capture_source_summary(&real_repo, Some(&test_paths), &cap_env).unwrap();
-    let batch_id = "20261030-120000-abcd";
-    let batch_dir = state_dir.join("batches").join(batch_id);
-    fs::create_dir_all(&batch_dir).unwrap();
-    let mut rows = Vec::new();
-    for (idx, id) in ["S01", "S02", "S03", "S04", "S010"].iter().enumerate() {
-        let req_id = format!("11111111-1111-4111-8111-11111111111{idx}");
-        let sp = format!("user_stories/{id}-saved.md");
-        let tp = format!("tests/{id}-saved.json");
-        rows.push(json!({
-            "story": format!("{id}-saved"),
-            "story_path": sp,
-            "test": tp,
-            "request_ids": [req_id],
-            "state": "passed",
-            "ended_at": 2000,
-            "criteria_total": 1,
-            "criterion_texts": { "AC1": "Order succeeds." },
-            "steps": [{
-                "step_id": "step-1",
-                "entry_path": "prompts/order.prompt.md",
-                "operation": "place",
-                "checks": [{ "criterion_id": "AC1", "target": "result", "path": "/ok", "op": "equals", "value": true }]
-            }]
-        }));
-        let receipt = json!({
-            "requestId": req_id,
-            "id": req_id,
-            "command": "check",
-            "state": "passed",
-            "usage": { "calls": 1 },
-            "result": {
-                "exitCode": 0,
-                "refusals": [],
-                "report": {
-                    "criterion_results": [{ "criterion_id": "AC1", "status": "passed" }],
-                    "samples": [{
-                        "sample": 1,
-                        "steps": [{ "step_id": "step-1", "checks": [{ "criterion_id": "AC1", "passed": true }] }]
-                    }]
-                }
-            }
-        });
-        fs::write(
-            batch_dir.join(format!("{req_id}.json")),
-            serde_json::to_string(&receipt).unwrap(),
-        )
-        .unwrap();
-    }
-    fs::write(
-        batch_dir.join("batch.json"),
-        serde_json::to_string(&json!({
-            "version": 1,
-            "batch": batch_id,
-            "root": real_repo.to_string_lossy(),
-            "intent": "check",
-            "created_at": "2026-10-30T12:00:00.000Z",
-            "source_sha256": captured.sha256,
-            "rows": rows,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    // Deterministic metadata-only fake `gh` shim (refuses auth/user calls!).
-    let gh_path = fake_bin.join("gh");
-    fs::write(
-        &gh_path,
-        r#"#!/bin/sh
-issue='{"number":81,"body":"<!-- pdd-product: run=server-1 -->","state":"OPEN","author_association":"MEMBER","user":{"login":"member"},"created_at":"2026-10-01T00:00:00Z"}'
-if [ "$1" = "repo" ]; then
-  printf '{"nameWithOwner":"example/coffee","defaultBranchRef":{"name":"alpha"},"url":"https://github.com/example/coffee"}\n'
-elif [ "$1" = "api" ]; then
-  case "$2" in
-    search/issues\?*) printf '{"items":[%s],"total_count":1,"incomplete_results":false}\n' "$issue" ;;
-    */timeline\?*) printf '[]\n' ;;
-    repos/example/coffee/issues/81) printf 'HTTP/2 200 OK\n\n%s\n' "$issue" ;;
-    *) printf 'Forbidden fixture gh %s\n' "$*" >&2; exit 91 ;;
-  esac
-else
-  printf 'Forbidden fixture gh %s\n' "$*" >&2; exit 91
-fi
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&gh_path, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let before_entries: Vec<String> = fs::read_dir(&batch_dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-
-    let pdd_bin = env!("CARGO_BIN_EXE_pdd");
-    let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
-    let out = Command::new(pdd_bin)
-        .args(["product", "status", "--json"])
-        .current_dir(&real_repo)
-        .env("HOME", &home)
-        .env("PDD_STATE_DIR", &state_dir)
-        .env("PDD_RUNTIME_URL", "invalid-reader-must-not-resolve-runtime")
-        .env("PDD_NO_UPDATE_CHECK", "1")
-        .env("PATH", format!("{}:{orig_path}", fake_bin.display()))
-        .output()
-        .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(
-        status["parts"][1],
-        json!({ "part": "server", "total": 4, "pass": 4, "stale": 0, "notRun": 0 })
-    );
-    assert_eq!(
-        status["slices"][0],
-        json!({ "slice": "1", "total": 13, "pass": 4, "stale": 0, "notRun": 9 })
-    );
-    assert_eq!(status["runs"][0]["state"], "running (step: prompt-story)");
-    let after_entries: Vec<String> = fs::read_dir(&batch_dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(before_entries, after_entries);
 }
 
 #[test]
@@ -1155,7 +905,7 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
     write_demo_repo(tmp.path());
     commit_all(tmp.path());
 
-    let missing_uuid = "11111111-2222-3333-4444-555555555555";
+    let missing_req_id = "11111111-2222-3333-4444-555555555555";
     let passed_uuid = "22222222-3333-4444-5555-666666666666";
     let recorded: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded_srv = Arc::clone(&recorded);
@@ -1181,7 +931,8 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
                 .unwrap()
                 .push((method.clone(), path.clone()));
 
-            let (status, body) = if method == "GET" && path == format!("/v1/runs/{missing_uuid}") {
+            let (status, body) = if method == "GET" && path == format!("/v1/runs/{missing_req_id}")
+            {
                 (
                     "404 Not Found",
                     r#"{"error":{"code":"not-found","message":"Run not found"}}"#.to_string(),
@@ -1223,26 +974,29 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
     };
 
     // 1. Invalid UUID and conflicting flags/operands MUST fail with exit 2 and ZERO network calls.
-    for bad in [
+    for (idx, bad) in [
         &["test", "--request", "not-a-uuid"][..],
-        &["test", "--request", missing_uuid, "calc"][..],
-        &["test", "--request", missing_uuid, "--fresh"][..],
-        &["test", "--request", missing_uuid, "--timeout", "5"][..],
-        &["test", "--request", missing_uuid, "--read"][..],
+        &["test", "--request", missing_req_id, "calc"][..],
+        &["test", "--request", missing_req_id, "--fresh"][..],
+        &["test", "--request", missing_req_id, "--timeout", "5"][..],
+        &["test", "--request", missing_req_id, "--read"][..],
         &[
             "test",
             "--request",
-            missing_uuid,
+            missing_req_id,
             "--live-local",
             "--command-manifest",
             "m.json",
         ][..],
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let out = run_in(tmp.path(), bad);
         assert_eq!(
             out.status.code(),
             Some(2),
-            "expected exit 2 for {bad:?}, got {:?}, stderr={}",
+            "expected exit 2 for invalid --request case #{idx}, got {:?}, stderr={}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
         );
@@ -1253,7 +1007,7 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
     );
 
     // 2. Missing UUID lookup inside repo -> exit 3, batch=null, 0 AI calls, ZERO batches created, ONLY GET.
-    let miss = run_in(tmp.path(), &["test", "--request", missing_uuid, "--json"]);
+    let miss = run_in(tmp.path(), &["test", "--request", missing_req_id, "--json"]);
     assert_eq!(
         miss.status.code(),
         Some(3),
@@ -1272,7 +1026,7 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
         "summary_line={}",
         miss_json["summary_line"]
     );
-    assert_eq!(miss_json["rows"][0]["request_id"], missing_uuid);
+    assert_eq!(miss_json["rows"][0]["request_id"], missing_req_id);
     assert!(
         !state.path().join("batches").exists(),
         "read-only --request must never create batch directories"
@@ -1339,41 +1093,99 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
             .unwrap()
     };
 
-    // 1. Legacy `pdd autopilot pr` and `pdd autopilot start --mode pr` exit 2 matching 0.1.54.
-    for argv in [
-        &["autopilot", "pr"][..],
-        &["autopilot", "start", "--mode", "pr"][..],
+    // 1. Legacy `pdd autopilot pr` exits 2 with generic unsupported error, and removed
+    //    subcommands (`start`, `stop`, `status`, `tick`, `cluster`, `investigate`, `eject`)
+    //    exit 2 pointing to `/autopilot` and `pdd autopilot`.
+    let pr_out = run_pdd(&["autopilot", "pr"]);
+    assert_eq!(pr_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&pr_out.stdout).is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&pr_out.stderr).trim(),
+        "Unsupported command or options in pdd. Run pdd --help for local authoring tools."
+    );
+    for sub in [
+        "start",
+        "stop",
+        "status",
+        "tick",
+        "cluster",
+        "investigate",
+        "eject",
     ] {
-        let out = run_pdd(argv);
-        assert_eq!(out.status.code(), Some(2), "argv={argv:?}");
+        let out = run_pdd(&["autopilot", sub]);
+        assert_eq!(out.status.code(), Some(2), "autopilot {sub}");
         assert!(String::from_utf8_lossy(&out.stdout).is_empty());
-        assert_eq!(
-            String::from_utf8_lossy(&out.stderr).trim(),
-            "Unsupported command or options in pdd. Run pdd --help for local authoring tools."
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("pdd autopilot {sub} was removed")),
+            "autopilot {sub}: stderr={stderr}"
         );
     }
     assert!(!tmp.path().join("pdd.json").exists());
 
-    // 2. `pdd autopilot start` accepts 0.1.57 --mode observe|auto, --provider, --once, --json (and rejects retired --checks).
-    let bad_checks = run_pdd(&["autopilot", "start", "--checks", "4"]);
-    assert_eq!(bad_checks.status.code(), Some(2));
-    let start_plan = parse_argv(
-        &[
-            "autopilot".to_string(),
-            "start".to_string(),
-            "--mode".to_string(),
-            "observe".to_string(),
-            "--provider".to_string(),
-            "codex".to_string(),
-            "--once".to_string(),
-            "--json".to_string(),
-        ],
-        |_| None,
-    )
-    .unwrap();
-    assert_eq!(start_plan.options["--mode"].as_str(), Some("observe"));
-    assert_eq!(start_plan.options["--provider"].as_str(), Some("codex"));
-    assert!(start_plan.options["--once"].is_flag());
+    // 2. `pdd autopilot --json` detects `herdr` on PATH cleanly without side effects.
+    let fake_bin = tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let herdr_bin = fake_bin.path().join("herdr");
+        fs::write(&herdr_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&herdr_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let with_herdr = Command::new(pdd_bin)
+        .args(["autopilot", "--json"])
+        .current_dir(tmp.path())
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", state.path())
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PATH", fake_bin.path())
+        .output()
+        .unwrap();
+    assert_eq!(with_herdr.status.code(), Some(0));
+    let with_herdr_json: Value = serde_json::from_slice(&with_herdr.stdout).unwrap();
+    assert_eq!(with_herdr_json["herdr_detected"], true);
+    assert_eq!(with_herdr_json["active_runner"], "herdr");
+
+    let empty_bin = tempdir().unwrap();
+    let without_herdr = Command::new(pdd_bin)
+        .args(["autopilot", "--json"])
+        .current_dir(tmp.path())
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", state.path())
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PATH", empty_bin.path())
+        .output()
+        .unwrap();
+    assert_eq!(without_herdr.status.code(), Some(0));
+    let without_herdr_json: Value = serde_json::from_slice(&without_herdr.stdout).unwrap();
+    assert_eq!(without_herdr_json["herdr_detected"], false);
+    assert_eq!(without_herdr_json["active_runner"], "subagents");
+
+    // 2b. P1-3 regression: `pdd autopilot --json` also detects `~/.local/bin/herdr` when PATH is empty.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let local_home = tempdir().unwrap();
+        let local_bin = local_home.path().join(".local/bin");
+        fs::create_dir_all(&local_bin).unwrap();
+        let local_herdr = local_bin.join("herdr");
+        fs::write(&local_herdr, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&local_herdr, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let with_local_herdr = Command::new(pdd_bin)
+            .args(["autopilot", "--json"])
+            .current_dir(tmp.path())
+            .env("HOME", local_home.path())
+            .env("PDD_STATE_DIR", state.path())
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .env("PATH", empty_bin.path())
+            .output()
+            .unwrap();
+        assert_eq!(with_local_herdr.status.code(), Some(0));
+        let local_json: Value = serde_json::from_slice(&with_local_herdr.stdout).unwrap();
+        assert_eq!(local_json["herdr_detected"], true);
+        assert_eq!(local_json["active_runner"], "herdr");
+    }
 
     // 3. `pdd <STORY|PROMPT|.> --no-open` forwards `no_open: true` cleanly in both leading & trailing positions.
     for argv in [
@@ -1415,9 +1227,27 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
     fs::create_dir_all(&work_dir).unwrap();
     fs::create_dir_all(&home_dir).unwrap();
 
-    // Copy the compiled binary to an isolated directory without adjacent `skills/` or `package.json`.
+    // Stage the compiled binary in an isolated directory without adjacent `skills/` or `package.json`.
+    // Prefer a hard link (never opens the destination for writing) and retry on Linux ETXTBSY
+    // if a sibling test thread forks while a fallback copy fd is closing.
     let standalone_bin = bin_dir.join("pdd");
-    fs::copy(env!("CARGO_BIN_EXE_pdd"), &standalone_bin).unwrap();
+    if fs::hard_link(env!("CARGO_BIN_EXE_pdd"), &standalone_bin).is_err() {
+        fs::copy(env!("CARGO_BIN_EXE_pdd"), &standalone_bin).unwrap();
+    }
+    let run_standalone = |cmd: &mut Command| -> std::process::Output {
+        for attempt in 0..20 {
+            match cmd.output() {
+                Ok(out) => return out,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 19 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(err) => panic!("failed to execute {}: {err}", standalone_bin.display()),
+            }
+        }
+        unreachable!()
+    };
 
     let work_str = work_dir.to_string_lossy().into_owned();
     let cwd_fake_skill = work_dir.join("skills/pdd/SKILL.md");
@@ -1425,15 +1255,14 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
     // 1. Before `pdd setup`: standalone binary with empty HOME must NEVER print `<cwd>/skills/pdd/SKILL.md`.
     {
         let argv = &["help", "prompting"][..];
-        let out = Command::new(&standalone_bin)
-            .args(argv)
+        let mut cmd = Command::new(&standalone_bin);
+        cmd.args(argv)
             .current_dir(&work_dir)
             .env_clear()
             .env("HOME", &home_dir)
             .env("PATH", "/usr/bin:/bin")
-            .env("PDD_NO_UPDATE_CHECK", "1")
-            .output()
-            .unwrap();
+            .env("PDD_NO_UPDATE_CHECK", "1");
+        let out = run_standalone(&mut cmd);
         assert_eq!(
             out.status.code(),
             Some(0),
@@ -1457,15 +1286,15 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
 
     // 2. After `pdd setup --yes` installs embedded skills into HOME/.agents/skills/pdd:
     //    `pdd help prompting` and `pdd help` print the REAL existing `~/.agents/skills/pdd/` paths.
-    let setup_out = Command::new(&standalone_bin)
+    let mut setup_cmd = Command::new(&standalone_bin);
+    setup_cmd
         .args(["setup", "--yes"])
         .current_dir(&work_dir)
         .env_clear()
         .env("HOME", &home_dir)
         .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
-        .env("PDD_NO_UPDATE_CHECK", "1")
-        .output()
-        .unwrap();
+        .env("PDD_NO_UPDATE_CHECK", "1");
+    let setup_out = run_standalone(&mut setup_cmd);
     assert_eq!(
         setup_out.status.code(),
         Some(0),
@@ -1479,15 +1308,14 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
 
     {
         let argv = &["help", "prompting"][..];
-        let out = Command::new(&standalone_bin)
-            .args(argv)
+        let mut cmd = Command::new(&standalone_bin);
+        cmd.args(argv)
             .current_dir(&work_dir)
             .env_clear()
             .env("HOME", &home_dir)
             .env("PATH", "/usr/bin:/bin")
-            .env("PDD_NO_UPDATE_CHECK", "1")
-            .output()
-            .unwrap();
+            .env("PDD_NO_UPDATE_CHECK", "1");
+        let out = run_standalone(&mut cmd);
         assert_eq!(out.status.code(), Some(0));
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(

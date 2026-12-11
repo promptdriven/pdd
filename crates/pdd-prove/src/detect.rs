@@ -1,5 +1,5 @@
-//! Environment-aware repository test command detection and safe worktree
-//! dependency directory symlinking (PR #3750).
+//! Single consolidated test-runner / virtualenv detector and safe worktree
+//! dependency directory symlinking.
 
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::git_exec;
@@ -20,38 +20,46 @@ fn dep_manifest_or_lockfile_re() -> &'static Regex {
     })
 }
 
-fn resolve_safe_local_venv_pytest(root: &Path) -> Option<String> {
+/// Resolve an untracked, non-symlinked repo-local `.venv` / `venv` pytest binary.
+pub fn resolve_local_venv_pytest(root: &Path) -> Option<String> {
     let in_git_repo = root.join(".git").exists();
+    let candidates: &[(&str, &str)] = if cfg!(windows) {
+        &[("Scripts", "pytest.exe"), ("bin", "pytest")]
+    } else {
+        &[("bin", "pytest")]
+    };
     for venv_dir in [".venv", "venv"] {
         let dir_path = root.join(venv_dir);
-        let bin_dir = dir_path.join("bin");
-        let candidate = bin_dir.join("pytest");
         let Ok(dst) = fs::symlink_metadata(&dir_path) else {
             continue;
         };
         if dst.file_type().is_symlink() || !dst.file_type().is_dir() {
             continue;
         }
-        let Ok(bst) = fs::symlink_metadata(&bin_dir) else {
-            continue;
-        };
-        if bst.file_type().is_symlink() || !bst.file_type().is_dir() {
-            continue;
-        }
-        let Ok(fst) = fs::symlink_metadata(&candidate) else {
-            continue;
-        };
-        if fst.file_type().is_symlink() || !fst.file_type().is_file() {
-            continue;
-        }
-        if in_git_repo {
-            let rel = format!("{venv_dir}/bin/pytest");
-            let tracked = git_exec(root, &["ls-files", "--error-unmatch", "--", &rel]);
-            if tracked.status_code() != Some(1) {
+        for (sub, exe) in candidates {
+            let bin_dir = dir_path.join(sub);
+            let candidate = bin_dir.join(exe);
+            let Ok(bst) = fs::symlink_metadata(&bin_dir) else {
+                continue;
+            };
+            if bst.file_type().is_symlink() || !bst.file_type().is_dir() {
                 continue;
             }
+            let Ok(fst) = fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if fst.file_type().is_symlink() || !fst.file_type().is_file() {
+                continue;
+            }
+            let rel = format!("{venv_dir}/{sub}/{exe}");
+            if in_git_repo {
+                let tracked = git_exec(root, &["ls-files", "--error-unmatch", "--", &rel]);
+                if tracked.status_code() != Some(1) {
+                    continue;
+                }
+            }
+            return Some(rel);
         }
-        return Some(format!("{venv_dir}/bin/pytest"));
     }
     None
 }
@@ -90,6 +98,29 @@ fn python3_has_pytest(
         5_000,
     );
     res.exit_code() == Some(0)
+}
+
+fn has_vitest_config(root: &Path) -> bool {
+    [
+        "vitest.config.ts",
+        "vitest.config.mts",
+        "vitest.config.cts",
+        "vitest.config.js",
+        "vitest.config.mjs",
+        "vitest.config.cjs",
+    ]
+    .iter()
+    .any(|name| root.join(name).exists())
+}
+
+fn pkg_has_dep(pkg: &Value, name: &str) -> bool {
+    pkg.get("dependencies")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key(name))
+        || pkg
+            .get("devDependencies")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key(name))
 }
 
 /// Detect the repository's default test command using the current process environment.
@@ -140,16 +171,11 @@ pub fn detect_repo_test_command_with_probe(
                 }
                 return Some("npm test".to_string());
             }
-            let has_vitest = pkg
-                .get("dependencies")
-                .and_then(|d| d.get("vitest"))
-                .is_some()
-                || pkg
-                    .get("devDependencies")
-                    .and_then(|d| d.get("vitest"))
-                    .is_some();
-            if has_vitest {
+            if pkg_has_dep(&pkg, "vitest") || has_vitest_config(root) {
                 return Some("npx vitest run".to_string());
+            }
+            if pkg_has_dep(&pkg, "jest") {
+                return Some("npx jest".to_string());
             }
             if root.join("bun.lock").exists() || root.join("bun.lockb").exists() {
                 return Some("bun test".to_string());
@@ -167,12 +193,12 @@ pub fn detect_repo_test_command_with_probe(
         || root.join("setup.cfg").exists()
         || root.join("conftest.py").exists()
     {
-        let prefix = if root.join("src").exists() {
+        let prefix = if root.join("src").exists() && !cfg!(windows) {
             "PYTHONPATH=src "
         } else {
             ""
         };
-        if let Some(venv_pytest) = resolve_safe_local_venv_pytest(root) {
+        if let Some(venv_pytest) = resolve_local_venv_pytest(root) {
             return Some(format!("{prefix}{venv_pytest}"));
         }
         let pyproject_text =
@@ -204,7 +230,7 @@ pub fn detect_repo_test_command_with_probe(
             None
         };
         if let Some(dir) = test_dir {
-            let prefix = if root.join("src").exists() {
+            let prefix = if root.join("src").exists() && !cfg!(windows) {
                 "PYTHONPATH=src "
             } else {
                 ""
@@ -276,7 +302,7 @@ pub(crate) fn symlink_local_dependency_dirs(
             if fs::symlink_metadata(&dst_path).is_ok() {
                 continue;
             }
-            if symlink(&src_path, &dst_path).is_ok() {
+            if symlink_dir(&src_path, &dst_path).is_ok() {
                 links.push(dst_path);
                 linked_any = true;
             }
@@ -288,17 +314,88 @@ pub(crate) fn symlink_local_dependency_dirs(
     (links, dirs)
 }
 
-fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn symlink_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(src, dst)
     }
     #[cfg(windows)]
     {
-        if src.is_dir() {
-            std::os::windows::fs::symlink_dir(src, dst)
-        } else {
-            std::os::windows::fs::symlink_file(src, dst)
-        }
+        std::os::windows::fs::symlink_dir(src, dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn detects_js_rust_go_and_python_runners() {
+        let env = BTreeMap::new();
+
+        let d_npm = TempDir::new().unwrap();
+        fs::write(
+            d_npm.path().join("package.json"),
+            r#"{"scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_repo_test_command_with_probe(d_npm.path(), &env, None).as_deref(),
+            Some("npm test")
+        );
+        fs::write(d_npm.path().join("pnpm-lock.yaml"), "").unwrap();
+        assert_eq!(
+            detect_repo_test_command_with_probe(d_npm.path(), &env, None).as_deref(),
+            Some("pnpm test")
+        );
+
+        let d_vitest = TempDir::new().unwrap();
+        fs::write(d_vitest.path().join("package.json"), r#"{}"#).unwrap();
+        fs::write(d_vitest.path().join("vitest.config.ts"), "").unwrap();
+        assert_eq!(
+            detect_repo_test_command_with_probe(d_vitest.path(), &env, None).as_deref(),
+            Some("npx vitest run")
+        );
+
+        let d_rs = TempDir::new().unwrap();
+        fs::write(d_rs.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+        assert_eq!(
+            detect_repo_test_command_with_probe(d_rs.path(), &env, None).as_deref(),
+            Some("cargo test")
+        );
+
+        let d_go = TempDir::new().unwrap();
+        fs::write(d_go.path().join("go.mod"), "module example.com/x\n").unwrap();
+        assert_eq!(
+            detect_repo_test_command_with_probe(d_go.path(), &env, None).as_deref(),
+            Some("go test ./...")
+        );
+
+        let d_py = TempDir::new().unwrap();
+        fs::write(d_py.path().join("pyproject.toml"), "[tool.uv]\n").unwrap();
+        fs::create_dir_all(d_py.path().join("src")).unwrap();
+        let probe = |bin: &str| bin == "uv";
+        assert_eq!(
+            detect_repo_test_command_with_probe(d_py.path(), &env, Some(&probe)).as_deref(),
+            Some(if cfg!(windows) {
+                "uv run pytest"
+            } else {
+                "PYTHONPATH=src uv run pytest"
+            })
+        );
+    }
+
+    #[test]
+    fn prefers_untracked_local_venv_pytest() {
+        let d = TempDir::new().unwrap();
+        fs::write(d.path().join("pyproject.toml"), "[project]\nname='demo'\n").unwrap();
+        let venv_bin = d.path().join(".venv/bin");
+        fs::create_dir_all(&venv_bin).unwrap();
+        fs::write(venv_bin.join("pytest"), "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_local_venv_pytest(d.path()).as_deref(),
+            Some(".venv/bin/pytest")
+        );
     }
 }

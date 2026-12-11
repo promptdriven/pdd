@@ -1,6 +1,7 @@
 use crate::scenario::checks::{is_numeric_or_labeled_id_exact, ScenarioRefusal};
 use crate::scenario::exact_json::{
-    parse_exact_json, stringify_exact_json, to_serde_value, ExactJson, ExactObj,
+    parse_scenario_exact_json as parse_exact_json,
+    stringify_scenario_exact_json as stringify_exact_json, to_serde_value, ExactJson, ExactObj,
 };
 use crate::scenario::{
     bind_omitted_v1_criteria_exact, compile_scenario_exact, compile_scenario_text,
