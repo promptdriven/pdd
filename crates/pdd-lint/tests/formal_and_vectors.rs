@@ -121,8 +121,18 @@ fn svg_layout_reports_hosted_allowlist_refusals_and_allows_css_combinators_and_a
             Some(("href", 2)),
         ),
         (
+            "",
+            "<a href=\"http://example.com\"><text>Plain HTTP</text></a>",
+            Some(("href", 2)),
+        ),
+        (
+            "",
+            "<a href=\"https://localhost/admin\"><text>Localhost</text></a>",
+            Some(("href", 2)),
+        ),
+        (
             "<?xml version=\"1.0\"?>\n",
-            "<style>g .card > rect { fill: #fff }</style><g color=\"#2563EB\"><a href=\"#section\"><text aria-label=\"url(example) &gt; 3\" data-role=\"score\" xml:space=\"preserve\" style=\"font-weight: bold; fill: rgb(0,0,0)\"><tspan dx=\"1px\">Score</tspan></text></a></g>",
+            "<defs><linearGradient id=\"g\"><stop offset=\"0%\"/></linearGradient></defs><style>g .card > rect { fill: #fff }</style><g id=\"section\" color=\"#2563EB\"><rect fill=\"url(#g)\" width=\"10\" height=\"10\"/><a href=\"#section\"><text aria-label=\"url(example) &gt; 3\" data-role=\"score\" xml:space=\"preserve\" style=\"font-weight: bold; fill: rgb(0,0,0)\"><tspan dx=\"1px\">Score</tspan></text></a><a href=\"https://example.com/docs\"><text>Docs</text></a></g>",
             None,
         ),
     ];
@@ -148,6 +158,25 @@ fn svg_layout_reports_hosted_allowlist_refusals_and_allows_css_combinators_and_a
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // Unresolved paint-server url(#missing) reference must be rejected offline.
+    fs::write(
+        repo.path().join(&files[1]),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect fill=\"url(#missing)\" width=\"10\" height=\"10\"/>\n</svg>\n",
+    )
+    .unwrap();
+    let unresolved: Vec<_> = collect_svg_layout_findings(&request, None, None)
+        .into_iter()
+        .map(|finding| finding.into_parts())
+        .collect();
+    assert!(
+        matches!(
+            unresolved.as_slice(),
+            [(path, 2, _, _, _, severity, detail, _)]
+                if path == &files[1] && severity == "error" && detail.contains("unresolved SVG reference \"#missing\"")
+        ),
+        "expected unresolved paint-server reference error, got: {unresolved:?}"
+    );
 }
 
 #[test]

@@ -24,14 +24,13 @@
     "visible_op"
   ],
   "interface-entries.md": [
-    "interface_only",
-    "second_entry"
+    "prose_only"
   ],
   "legacy-interface.md": [
-    "legacy_read"
+    "prose_only"
   ],
   "legacy-top-level.md": [
-    "legacy_export"
+    "prose_only"
   ],
   "links.md": [
     "CaseName",

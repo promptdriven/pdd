@@ -192,7 +192,7 @@ fn add_table_cell(ops: &mut BTreeSet<String>, cell: &str) {
     }
 }
 
-fn extract_prose_operations(source: &str) -> BTreeSet<String> {
+pub(crate) fn extract_prose_operations(source: &str) -> BTreeSet<String> {
     let preserve_newlines = |matched: &regex::Captures<'_>| {
         "\n".repeat(matched[0].bytes().filter(|byte| *byte == b'\n').count())
     };
@@ -339,6 +339,10 @@ fn legacy_interface(text: &str) -> Option<serde_json::Map<String, Value>> {
 }
 
 pub fn parse_plain_markdown_operations(prompt: &PromptRead) -> BTreeSet<String> {
+    let prose = extract_prose_operations(prompt.text());
+    if !prose.is_empty() {
+        return prose;
+    }
     let details = prompt.interface_obj().filter(|_| !prompt.is_frontmatter());
     let legacy;
     let interface = if details.is_some() {
@@ -359,5 +363,5 @@ pub fn parse_plain_markdown_operations(prompt: &PromptRead) -> BTreeSet<String> 
             .map(str::to_owned)
             .collect();
     }
-    extract_prose_operations(prompt.text())
+    prose
 }

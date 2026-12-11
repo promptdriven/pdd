@@ -1,6 +1,7 @@
 //! Universal simulation binding defaults, 1-line compact shorthands, and offline
 //! structural + `initial_world` + `scalar-input` validation matching `prompt-runtime`.
 
+use crate::discovery::preflight::operations::extract_prose_operations;
 use crate::scenario::checks::ScenarioRefusal;
 use crate::scenario::exact_json::{ExactJson, ExactObj};
 use regex::Regex;
@@ -1853,33 +1854,176 @@ fn is_valid_clock_instant(value: &Value) -> bool {
     }
 }
 
-fn is_valid_sql_world_state(state: &Value) -> bool {
+fn is_safe_sql_schema_path(path: &str) -> bool {
+    if path.is_empty()
+        || !path.ends_with(".sql")
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || (path.len() >= 2
+            && path.as_bytes()[0].is_ascii_alphabetic()
+            && path.as_bytes()[1] == b':')
+    {
+        return false;
+    }
+    !path
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+fn is_valid_sql_identifier(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn strip_leading_sql_comments(source: &str) -> &str {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?s)\A(?:[\s\x1c-\x1f]+|--[^\n]*(?:\n|$)|/\*.*?\*/)*").expect("sql comment re")
+    });
+    let end = re.find(source).map_or(0, |m| m.end());
+    &source[end..]
+}
+
+fn is_valid_sql_ddl_statement(stmt: &str) -> bool {
+    static CREATE_RE: OnceLock<Regex> = OnceLock::new();
+    if stmt.len() > 4096 || stmt.contains('\0') {
+        return false;
+    }
+    let trimmed = strip_leading_sql_comments(stmt).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    CREATE_RE
+        .get_or_init(|| {
+            Regex::new(r"(?i)\ACREATE[\s\x1c-\x1f]+(?:TABLE|(?:UNIQUE[\s\x1c-\x1f]+)?INDEX)\b")
+                .expect("sql create re")
+        })
+        .is_match(trimmed)
+}
+
+type FileReader<'a> = dyn FnMut(&str) -> Option<String> + 'a;
+
+fn validate_sql_world_state(
+    state: &Value,
+    mut read_file: Option<&mut FileReader<'_>>,
+) -> Result<(), String> {
     if state.is_null() || state.is_string() {
-        return true;
+        return Ok(());
     }
     let Some(obj) = state.as_object() else {
-        return false;
+        return Err(
+            "a SQL seed object {\"schema\"|\"schema_paths\": [...], \"rows\": {...}} or snapshot"
+                .into(),
+        );
     };
     if obj.len() == 2 && obj.contains_key("snapshot") && obj.contains_key("rows") {
         let snap_ok = obj["snapshot"].is_null() || obj["snapshot"].is_string();
-        return snap_ok && obj["rows"].is_object();
+        if snap_ok && obj["rows"].is_object() {
+            return Ok(());
+        }
+        return Err("a valid SQL snapshot projection {\"snapshot\", \"rows\"}".into());
     }
-    let has_rows = obj.get("rows").is_some_and(|r| {
-        r.as_object()
-            .is_some_and(|m| m.values().all(Value::is_array))
-    });
-    let has_schema = obj.get("schema").is_some_and(|s| {
-        s.as_array()
-            .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
-    });
-    let has_schema_paths = obj.get("schema_paths").is_some_and(|s| {
-        s.as_array()
-            .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
-    });
-    let keys_ok = obj
+    if obj
         .keys()
-        .all(|k| matches!(k.as_str(), "schema" | "schema_paths" | "rows"));
-    keys_ok && has_rows && (has_schema || has_schema_paths)
+        .any(|k| !matches!(k.as_str(), "schema" | "schema_paths" | "rows"))
+    {
+        return Err(
+            "a SQL seed object with only \"schema\", \"schema_paths\", and \"rows\" keys".into(),
+        );
+    }
+    let Some(rows_map) = obj.get("rows").and_then(Value::as_object) else {
+        return Err("a SQL seed object with a \"rows\" map of table names to row arrays".into());
+    };
+    let mut total_rows = 0usize;
+    for (table, items) in rows_map {
+        if !is_valid_sql_identifier(table) {
+            return Err(format!("invalid SQL seed table name \"{table}\""));
+        }
+        let Some(arr) = items.as_array() else {
+            return Err(format!("SQL seed rows[\"{table}\"] must be an array"));
+        };
+        if arr.iter().any(|row| !row.is_object()) {
+            return Err(format!(
+                "SQL seed rows[\"{table}\"] entries must be JSON objects"
+            ));
+        }
+        total_rows += arr.len();
+    }
+    if total_rows > 1000 {
+        return Err("SQL seed rows must contain at most 1000 rows in total".into());
+    }
+
+    let mut schema_count = 0usize;
+    if let Some(schema_val) = obj.get("schema") {
+        let Some(arr) = schema_val.as_array() else {
+            return Err("SQL seed \"schema\" must be an array of CREATE DDL strings".into());
+        };
+        if arr.len() > 100 {
+            return Err("SQL seed \"schema\" must contain at most 100 statements".into());
+        }
+        for stmt in arr {
+            let Some(s) = stmt.as_str() else {
+                return Err("SQL seed \"schema\" entries must be strings".into());
+            };
+            if !is_valid_sql_ddl_statement(s) {
+                return Err(format!(
+                    "SQL seed \"schema\" statement must be a CREATE TABLE or CREATE [UNIQUE] INDEX statement (<= 4096 chars): \"{s}\""
+                ));
+            }
+        }
+        schema_count += arr.len();
+    }
+    if let Some(paths_val) = obj.get("schema_paths") {
+        let Some(arr) = paths_val.as_array() else {
+            return Err("SQL seed \"schema_paths\" must be an array of .sql paths".into());
+        };
+        if arr.len() > 100 {
+            return Err("SQL seed \"schema_paths\" must contain at most 100 paths".into());
+        }
+        let mut seen = HashSet::new();
+        for p in arr {
+            let Some(ps) = p.as_str() else {
+                return Err("SQL seed \"schema_paths\" entries must be strings".into());
+            };
+            if !is_safe_sql_schema_path(ps) {
+                return Err(format!(
+                    "SQL seed schema_paths entry \"{ps}\" must be a safe repo-relative .sql path"
+                ));
+            }
+            if !seen.insert(ps) {
+                return Err(format!(
+                    "SQL seed schema_paths contains duplicate path \"{ps}\""
+                ));
+            }
+            if let Some(rf) = read_file.as_deref_mut() {
+                if rf(ps).is_none() {
+                    return Err(format!(
+                        "SQL seed schema_paths entry \"{ps}\" does not exist in the repository"
+                    ));
+                }
+            }
+        }
+        schema_count += arr.len();
+    }
+    if schema_count == 0 {
+        return Err("SQL seed requires a non-empty \"schema\" or \"schema_paths\" array".into());
+    }
+    Ok(())
+}
+
+fn pointer_tokens(ptr: &str) -> Vec<String> {
+    if ptr.is_empty() {
+        return Vec::new();
+    }
+    ptr[1..]
+        .split('/')
+        .map(|part| part.replace("~1", "/").replace("~0", "~"))
+        .collect()
 }
 
 fn validate_world_container(
@@ -1934,6 +2078,16 @@ fn validate_adapter_mapping(
             step,
         ));
     };
+    if rows.len() > 128 {
+        return Err(ScenarioRefusal::new(
+            "invalid-simulation-binding",
+            format!("{section}.{dir}_mapping"),
+            format!("{dir}_mapping must have at most 128 entries."),
+            None,
+            step,
+        ));
+    }
+    let mut targets: Vec<Vec<String>> = Vec::with_capacity(rows.len());
     for (idx, row) in rows.iter().enumerate() {
         let row_sec = format!("{section}.{dir}_mapping[{idx}]");
         let Some(ro) = row.as_object() else {
@@ -1945,6 +2099,94 @@ fn validate_adapter_mapping(
                 step,
             ));
         };
+        if let Some(mode) = ro.get("mode") {
+            if !matches!(mode.as_str(), Some("static" | "runtime-checked")) {
+                return Err(ScenarioRefusal::new(
+                    "invalid-simulation-binding",
+                    format!("{row_sec}.mode"),
+                    "Adapter mapping \"mode\" must be \"static\" or \"runtime-checked\".",
+                    None,
+                    step,
+                ));
+            }
+        }
+        let mut expected: Vec<&str> = vec!["from", "to"];
+        if ro.contains_key("transform") {
+            match ro.get("transform").and_then(Value::as_str) {
+                Some("json.decode") => {
+                    expected.extend(["transform", "decoded_schema", "select"]);
+                }
+                Some("object.entries") => {
+                    expected.extend(["transform", "keys"]);
+                }
+                Some("json.encode" | "bytes.encode" | "bytes.decode") => {
+                    expected.push("transform");
+                }
+                _ => {
+                    return Err(ScenarioRefusal::new(
+                        "invalid-simulation-binding",
+                        format!("{row_sec}.transform"),
+                        "Adapter mapping \"transform\" must be one of: \"json.decode\", \"json.encode\", \"object.entries\", \"bytes.encode\", \"bytes.decode\" (never null).",
+                        None,
+                        step,
+                    ));
+                }
+            }
+        }
+        if ro.contains_key("mode") {
+            expected.push("mode");
+        }
+        let mut extra: Vec<&str> = ro
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !expected.contains(k))
+            .collect();
+        let mut missing: Vec<&str> = expected
+            .iter()
+            .copied()
+            .filter(|k| !ro.contains_key(*k))
+            .collect();
+        if !extra.is_empty() || !missing.is_empty() {
+            extra.sort_unstable();
+            missing.sort_unstable();
+            return Err(ScenarioRefusal::new(
+                "invalid-simulation-binding",
+                row_sec,
+                format!(
+                    "{dir}_mapping[{idx}] has unexpected fields {} and missing fields {}.",
+                    format_field_list(&extra),
+                    format_field_list(&missing),
+                ),
+                None,
+                step,
+            ));
+        }
+        if ro.get("transform").and_then(Value::as_str) == Some("json.decode") {
+            if !ro.get("decoded_schema").is_some_and(Value::is_object) {
+                return Err(ScenarioRefusal::new(
+                    "invalid-simulation-binding",
+                    format!("{row_sec}.decoded_schema"),
+                    "json.decode transform requires a JSON Schema object in \"decoded_schema\".",
+                    None,
+                    step,
+                ));
+            }
+            require_pointer(row, &row_sec, "select", step)?;
+        }
+        if ro.get("transform").and_then(Value::as_str) == Some("object.entries") {
+            let valid_keys = ro.get("keys").and_then(Value::as_array).is_some_and(|ks| {
+                !ks.is_empty() && ks.iter().all(|k| k.as_str().is_some_and(|s| !s.is_empty()))
+            });
+            if !valid_keys {
+                return Err(ScenarioRefusal::new(
+                    "invalid-simulation-binding",
+                    format!("{row_sec}.keys"),
+                    "object.entries transform requires a non-empty array of string keys.",
+                    None,
+                    step,
+                ));
+            }
+        }
         require_pointer(row, &row_sec, "from", step)?;
         let to_ptr = require_pointer(row, &row_sec, "to", step)?;
         if template.pointer(to_ptr).is_none() {
@@ -1958,16 +2200,159 @@ fn validate_adapter_mapping(
                 step,
             ));
         }
-        if let Some(mode) = ro.get("mode") {
-            if !matches!(mode.as_str(), Some("static" | "runtime-checked")) {
+        let to_tokens = pointer_tokens(to_ptr);
+        if targets
+            .iter()
+            .any(|existing| existing.starts_with(&to_tokens) || to_tokens.starts_with(existing))
+        {
+            return Err(ScenarioRefusal::new(
+                "invalid-simulation-binding",
+                format!("{row_sec}.to"),
+                format!(
+                    "Overlapping {dir}_mapping destination \"{to_ptr}\" collides with an earlier mapping entry."
+                ),
+                None,
+                step,
+            ));
+        }
+        targets.push(to_tokens);
+    }
+    Ok(())
+}
+
+fn validate_fixture_cases_offline(
+    cases: &Value,
+    indexed: bool,
+    section: &str,
+    step: Option<usize>,
+) -> Result<(), ScenarioRefusal> {
+    const MAX_CASES: usize = 1024;
+    let Some(rows) = cases.as_array() else {
+        return Err(ScenarioRefusal::new(
+            "invalid-simulation-binding",
+            format!("{section}.cases"),
+            "fixture.lookup \"cases\" must be a JSON array.",
+            None,
+            step,
+        ));
+    };
+    if rows.len() > MAX_CASES {
+        return Err(ScenarioRefusal::new(
+            "invalid-simulation-binding",
+            format!("{section}.cases"),
+            format!("fixture.lookup \"cases\" exceeds maximum of {MAX_CASES} entries."),
+            None,
+            step,
+        ));
+    }
+    let required: &[&str] = if indexed {
+        &["args", "call_index", "result"]
+    } else {
+        &["args", "result"]
+    };
+    let mut seen_indices: HashSet<u64> = HashSet::new();
+    let mut seen_args: Vec<&Value> = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        let place = format!("{section}.cases[{idx}]");
+        let Some(fields) = row.as_object() else {
+            return Err(ScenarioRefusal::new(
+                "invalid-simulation-binding",
+                place,
+                format!(
+                    "cases[{idx}] must be a JSON object with fields {}.",
+                    format_field_list(required)
+                ),
+                None,
+                step,
+            ));
+        };
+        let mut extra: Vec<&str> = fields
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !required.contains(k))
+            .collect();
+        let mut missing: Vec<&str> = required
+            .iter()
+            .copied()
+            .filter(|k| !fields.contains_key(*k))
+            .collect();
+        if !extra.is_empty() || !missing.is_empty() {
+            extra.sort_unstable();
+            missing.sort_unstable();
+            return Err(ScenarioRefusal::new(
+                "invalid-simulation-binding",
+                place,
+                format!(
+                    "cases[{idx}] has unexpected fields {} and missing fields {}.",
+                    format_field_list(&extra),
+                    format_field_list(&missing),
+                ),
+                None,
+                step,
+            ));
+        }
+        if !row["args"].is_object() {
+            return Err(ScenarioRefusal::new(
+                "invalid-simulation-binding",
+                format!("{place}.args"),
+                format!("cases[{idx}].args must be a JSON object."),
+                None,
+                step,
+            ));
+        }
+        if let Some(nf) = first_nonfinite_float(&row["args"]) {
+            return Err(ScenarioRefusal::new(
+                "invalid-simulation-binding",
+                format!("{place}.args"),
+                format!("Out of range float values are not JSON compliant: {nf}"),
+                None,
+                step,
+            ));
+        }
+        if let Some(nf) = first_nonfinite_float(&row["result"]) {
+            return Err(ScenarioRefusal::new(
+                "invalid-simulation-binding",
+                format!("{place}.result"),
+                format!("Out of range float values are not JSON compliant: {nf}"),
+                None,
+                step,
+            ));
+        }
+        if indexed {
+            let Some(ci) = row["call_index"]
+                .as_u64()
+                .filter(|n| (1..=MAX_CASES as u64).contains(n))
+            else {
                 return Err(ScenarioRefusal::new(
                     "invalid-simulation-binding",
-                    format!("{row_sec}.mode"),
-                    "Adapter mapping \"mode\" must be \"static\" or \"runtime-checked\".",
+                    format!("{place}.call_index"),
+                    format!(
+                        "cases[{idx}].call_index must be a one-based integer between 1 and {MAX_CASES}."
+                    ),
+                    None,
+                    step,
+                ));
+            };
+            if !seen_indices.insert(ci) {
+                return Err(ScenarioRefusal::new(
+                    "invalid-simulation-binding",
+                    format!("{place}.call_index"),
+                    format!("Duplicate fixture.lookup call_index {ci}."),
                     None,
                     step,
                 ));
             }
+        } else {
+            if seen_args.iter().any(|prev| *prev == &row["args"]) {
+                return Err(ScenarioRefusal::new(
+                    "invalid-simulation-binding",
+                    format!("{place}.args"),
+                    format!("Duplicate fixture.lookup case args at cases[{idx}]."),
+                    None,
+                    step,
+                ));
+            }
+            seen_args.push(&row["args"]);
         }
     }
     Ok(())
@@ -1979,6 +2364,7 @@ fn validate_sql_binding_offline(
     world: Option<&Value>,
     section: &str,
     step: Option<usize>,
+    read_file: Option<&mut FileReader<'_>>,
 ) -> Result<(), ScenarioRefusal> {
     let dynamic = fields.contains_key("statement_argument_pointer");
     let expected: Vec<&str> = if dynamic {
@@ -2090,15 +2476,34 @@ fn validate_sql_binding_offline(
         ));
     }
     validate_result_slot(binding, section, step)?;
-    validate_world_container(
-        world,
-        wp,
-        section,
-        "world_pointer",
-        "a SQL seed object {\"schema\"|\"schema_paths\": [...], \"rows\": {...}} or snapshot",
-        is_valid_sql_world_state,
-        step,
-    )?;
+    if let Some(world_val) = world.filter(|w| w.is_object()) {
+        let unresolved_seed = world_has_unresolved_seed(world_val);
+        match lookup_world_value(world_val, wp) {
+            Some(state) => {
+                if let Err(reason) = validate_sql_world_state(state, read_file) {
+                    return Err(ScenarioRefusal::new(
+                        "invalid-simulation-binding",
+                        format!("{section}.world_pointer"),
+                        format!("initial_world at \"{wp}\": {reason}."),
+                        None,
+                        step,
+                    ));
+                }
+            }
+            None if unresolved_seed => {}
+            None => {
+                return Err(ScenarioRefusal::new(
+                    "invalid-simulation-binding",
+                    format!("{section}.world_pointer"),
+                    format!(
+                        "initial_world is missing \"{wp}\" (must be a SQL seed object {{\"schema\"|\"schema_paths\": [...], \"rows\": {{...}}}} or snapshot)."
+                    ),
+                    None,
+                    step,
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2108,6 +2513,7 @@ fn validate_structural_binding_offline(
     world: Option<&Value>,
     section: &str,
     step: Option<usize>,
+    read_file: Option<&mut FileReader<'_>>,
 ) -> Result<(), ScenarioRefusal> {
     let normalized = normalize_port_write_binding(raw_binding);
     let binding = &normalized;
@@ -2122,16 +2528,11 @@ fn validate_structural_binding_offline(
     };
 
     let action_opt = binding.get("action").and_then(Value::as_str);
-    let legacy_reason = matches!(action_opt, Some("fixture.lookup" | "port.write"))
-        && binding
-            .get("bypass_reason")
-            .and_then(Value::as_str)
-            .is_some_and(|reason| (1..=2048).contains(&reason.trim().chars().count()));
-    if fields.contains_key("bypass_reason") && !legacy_reason {
+    if fields.contains_key("bypass_reason") {
         return Err(ScenarioRefusal::new(
             "invalid-simulation-binding",
             format!("{section}.bypass_reason"),
-            "Use a criterion-scoped step simulation_override for deliberate failure simulation.",
+            "Global bypass_reason is unsupported; use a criterion-scoped step simulation_override for deliberate failure simulation.",
             None,
             step,
         ));
@@ -2202,15 +2603,15 @@ fn validate_structural_binding_offline(
                     step,
                 ));
             }
-            let has_target = binding
+            let target_str = binding
                 .get("target")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            let has_op = binding
+                .filter(|s| !s.is_empty());
+            let op_str = binding
                 .get("operation")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            if !has_target || !has_op {
+                .filter(|s| !s.is_empty());
+            let (Some(target), Some(adapter_op)) = (target_str, op_str) else {
                 return Err(ScenarioRefusal::new(
                     "invalid-simulation-binding",
                     section,
@@ -2220,6 +2621,30 @@ fn validate_structural_binding_offline(
                     None,
                     step,
                 ));
+            };
+            if let Some(rf) = read_file {
+                let norm_target = target.strip_prefix("./").unwrap_or(target);
+                let Some(source) = rf(norm_target) else {
+                    return Err(ScenarioRefusal::new(
+                        "invalid-simulation-binding",
+                        format!("{section}.target"),
+                        format!("{action} target \"{target}\" does not exist in the repository."),
+                        None,
+                        step,
+                    ));
+                };
+                let declared_ops = extract_prose_operations(&source);
+                if !declared_ops.is_empty() && !declared_ops.contains(adapter_op) {
+                    return Err(ScenarioRefusal::new(
+                        "invalid-simulation-binding",
+                        format!("{section}.operation"),
+                        format!(
+                            "{action} target \"{target}\" has no declared operation \"{adapter_op}\"."
+                        ),
+                        None,
+                        step,
+                    ));
+                }
             }
             if !binding
                 .get("max_calls")
@@ -2263,13 +2688,13 @@ fn validate_structural_binding_offline(
             return Ok(());
         }
         BindingKind::Sql => {
-            return validate_sql_binding_offline(binding, fields, world, section, step);
+            return validate_sql_binding_offline(binding, fields, world, section, step, read_file);
         }
         _ => {}
     }
 
     let indexed = kind == BindingKind::Fixture && fields.contains_key("world_pointer");
-    validate_binding_fields(fields, kind, indexed, action, section, legacy_reason, step)?;
+    validate_binding_fields(fields, kind, indexed, action, section, false, step)?;
 
     match kind {
         BindingKind::Compute => {
@@ -2314,15 +2739,7 @@ fn validate_structural_binding_offline(
             }
         }
         BindingKind::Fixture => {
-            if !binding.get("cases").is_some_and(Value::is_array) {
-                return Err(ScenarioRefusal::new(
-                    "invalid-simulation-binding",
-                    format!("{section}.cases"),
-                    "fixture.lookup \"cases\" must be a JSON array.",
-                    None,
-                    step,
-                ));
-            }
+            validate_fixture_cases_offline(&binding["cases"], indexed, section, step)?;
             if binding
                 .get("result_value_pointer")
                 .is_none_or(Value::is_null)
@@ -2513,6 +2930,25 @@ fn required_resource_kinds(action: &str, binding: &Value) -> &'static [&'static 
 /// `steps[].simulation_overrides[]`, and bare `{"$step_result": ...}` step inputs (`scalar-input`)
 /// offline against `prompt-runtime`'s exact rules.
 pub fn validate_scenario_simulation(doc: &Value) -> Vec<ScenarioRefusal> {
+    validate_scenario_simulation_inner(doc, None)
+}
+
+/// Same as [`validate_scenario_simulation`], plus repository file resolution for adapter
+/// `target`/`operation` existence and SQL `schema_paths` existence.
+pub fn validate_scenario_simulation_with_files<F>(
+    doc: &Value,
+    mut read_file: F,
+) -> Vec<ScenarioRefusal>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    validate_scenario_simulation_inner(doc, Some(&mut read_file))
+}
+
+fn validate_scenario_simulation_inner(
+    doc: &Value,
+    mut read_file: Option<&mut FileReader<'_>>,
+) -> Vec<ScenarioRefusal> {
     let mut errors = Vec::new();
     let Some(root) = doc.as_object() else {
         return errors;
@@ -2534,9 +2970,14 @@ pub fn validate_scenario_simulation(doc: &Value) -> Vec<ScenarioRefusal> {
         let mut grouped = BTreeMap::<&str, Vec<ResourceReq<'_>>>::new();
         for (operation, binding) in sim_map {
             let section = format!("simulation.{operation}");
-            if let Err(err) =
-                validate_structural_binding_offline(operation, binding, world, &section, None)
-            {
+            if let Err(err) = validate_structural_binding_offline(
+                operation,
+                binding,
+                world,
+                &section,
+                None,
+                read_file.as_deref_mut(),
+            ) {
                 errors.push(err);
                 continue;
             }
@@ -2717,6 +3158,7 @@ pub fn validate_scenario_simulation(doc: &Value) -> Vec<ScenarioRefusal> {
                     world,
                     &format!("{row_sec}.binding"),
                     step_num,
+                    read_file.as_deref_mut(),
                 ) {
                     errors.push(err);
                 }

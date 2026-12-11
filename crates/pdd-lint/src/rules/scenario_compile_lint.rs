@@ -3,7 +3,7 @@ use crate::rules::RawFinding;
 use crate::story::is_lintable_story_path;
 use pdd_core::scenario::{
     compile_scenario, needs_scenario_compile, validate_scenario_integer_relations,
-    validate_scenario_simulation, SHORT_SCENARIO_SCHEMA, V1_SCENARIO_SCHEMA,
+    validate_scenario_simulation_with_files, SHORT_SCENARIO_SCHEMA, V1_SCENARIO_SCHEMA,
 };
 use pdd_infra::path::posix_basename;
 use pdd_infra::test_paths::is_candidate_scenario_json_path;
@@ -152,7 +152,13 @@ where
                     .with_rerun("pdd lint"),
                 );
             }
-            for r in validate_scenario_simulation(&doc) {
+            for r in validate_scenario_simulation_with_files(&doc, |p| {
+                if scoped_set.is_empty() || scoped_set.contains(p) {
+                    read_file(p)
+                } else {
+                    None
+                }
+            }) {
                 let loc = if r.section().is_empty() {
                     String::new()
                 } else {
@@ -259,7 +265,13 @@ where
                     rel_path, 1, 11, code, "scenario", "warn", msg, None,
                 ));
             }
-            for r in validate_scenario_simulation(compiled.doc()) {
+            for r in validate_scenario_simulation_with_files(compiled.doc(), |p| {
+                if scoped_set.is_empty() || scoped_set.contains(p) {
+                    read_file(p)
+                } else {
+                    None
+                }
+            }) {
                 let loc = if r.section().is_empty() {
                     String::new()
                 } else {

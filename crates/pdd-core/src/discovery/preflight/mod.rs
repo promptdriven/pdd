@@ -1,5 +1,5 @@
 pub mod calls;
-mod operations;
+pub(crate) mod operations;
 pub mod schema;
 pub mod test_check;
 

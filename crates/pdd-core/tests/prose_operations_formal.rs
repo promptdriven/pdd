@@ -67,8 +67,8 @@ fn preflight_refuses_operations_absent_from_the_resolved_peer() {
     }
 
     for (call, expected_code) in [
-        ("ledger.legacy_read", None),
-        ("ledger.prose_only", Some("unknown-target-operation")),
+        ("ledger.prose_only", None),
+        ("ledger.legacy_read", Some("unknown-target-operation")),
         ("records.records_query", None),
         ("records.missing_records", Some("unknown-target-operation")),
         ("records.records_qurey", Some("unknown-target-operation")),

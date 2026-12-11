@@ -22,7 +22,7 @@ use pdd_infra::glob_regex::sha256_hex;
 use serde_json::Value;
 pub use simulation::{
     is_valid_rfc6901_pointer, normalize_port_write_binding, validate_scenario_simulation,
-    STATE_FIELDS,
+    validate_scenario_simulation_with_files, STATE_FIELDS,
 };
 use simulation::{
     normalize_simulation_map_exact, normalize_simulation_overrides_exact,

@@ -305,3 +305,109 @@ fn offline_lint_admits_html_layout_checks_and_catches_world_shapes_and_scalar_in
         "expected all 5 bad initial_world containers (blob, port, fixture counter, sql, clock) caught offline, got {sim_binding_count}: {bad_doc}"
     );
 }
+
+#[test]
+fn offline_lint_closes_codex_audit_false_greens_adapter_fixture_bypass_and_sql_paths() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "prompts/app.prompt.md",
+        "# App\n\n## Operations\n\n- `run`: runs.\n",
+    );
+    write(
+        root,
+        "prompts/peer.prompt.md",
+        "# Peer\n\n## Operations\n\n- `fetch`: fetches.\n",
+    );
+    write(root, "db/schema.sql", "CREATE TABLE items (id TEXT);\n");
+    write(
+        root,
+        "user_stories/app.md",
+        "# App\n\n## Acceptance criteria\n\n1. Runs.\n",
+    );
+    let scenario = json!({
+        "entry_path": "prompts/app.prompt.md",
+        "initial_world": {
+            "log": [],
+            "db_dup": {"schema_paths": ["db/schema.sql", "db/schema.sql"], "rows": {"items": []}},
+            "db_bad": {"schema_paths": ["../outside.sql"], "rows": {"items": []}}
+        },
+        "simulation": {
+            "a.null_transform": {
+                "action": "fake.prompt",
+                "target": "prompts/peer.prompt.md",
+                "operation": "fetch",
+                "max_calls": 5,
+                "request_template": {"x": null},
+                "request_mapping": [{"from": "", "to": "/x", "transform": null}],
+                "response_template": null,
+                "response_mapping": [{"from": "", "to": ""}]
+            },
+            "b.missing_target": "fake.prompt(prompts/does_not_exist.prompt.md#fetch)",
+            "c.missing_op": "fake.prompt(prompts/peer.prompt.md#wrong_op)",
+            "d.overlap": {
+                "action": "http.prompt",
+                "target": "prompts/peer.prompt.md",
+                "operation": "fetch",
+                "max_calls": 5,
+                "request_template": {"a": {"b": null}},
+                "request_mapping": [
+                    {"from": "/x", "to": "/a"},
+                    {"from": "/y", "to": "/a/b"}
+                ],
+                "response_template": null,
+                "response_mapping": [{"from": "", "to": ""}]
+            },
+            "e.bool_case": {
+                "action": "fixture.lookup",
+                "cases": [true],
+                "result_template": null,
+                "result_value_pointer": ""
+            },
+            "f.global_bypass": {
+                "action": "port.write",
+                "world_pointer": "/log",
+                "result_template": {"ok": true},
+                "bypass_reason": "should not be allowed globally"
+            },
+            "g.sql_dup": "sql.rows(/db_dup)",
+            "h.sql_bad": "sql.rows(/db_bad)"
+        },
+        "steps": [{
+            "id": "s1",
+            "op": "run",
+            "input": {},
+            "checks": {"1": [["result", "/ok", "=", true]]}
+        }]
+    });
+    write(
+        root,
+        "tests/app.json",
+        &serde_json::to_string_pretty(&scenario).unwrap(),
+    );
+
+    let (code, doc) = lint_json(root);
+    assert_ne!(code, 0, "expected offline lint failures: {doc}");
+    let findings = doc["findings"].as_array().unwrap();
+    let messages: Vec<&str> = findings
+        .iter()
+        .filter(|f| f["code"] == "invalid-simulation-binding")
+        .filter_map(|f| f["message"].as_str())
+        .collect();
+    for needle in [
+        "a.null_transform",
+        "b.missing_target",
+        "c.missing_op",
+        "d.overlap",
+        "e.bool_case",
+        "f.global_bypass",
+        "g.sql_dup",
+        "h.sql_bad",
+    ] {
+        assert!(
+            messages.iter().any(|m| m.contains(needle)),
+            "missing offline refusal for {needle} in {messages:?}"
+        );
+    }
+}

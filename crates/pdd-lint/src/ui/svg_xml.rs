@@ -2,7 +2,9 @@ use super::svg_appearance::{line_at, validate_declarations, validate_elements};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use regex::Regex;
 use roxmltree::{Document, Node, ParsingOptions};
+use std::collections::HashSet;
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -118,11 +120,84 @@ fn has_external_resources(text: &str) -> bool {
             .is_match(&strip_local_hash_urls(text))
 }
 
+fn is_safe_https_anchor_url(val: &str) -> bool {
+    if !val.starts_with("https://")
+        || val.len() > 2048
+        || val.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '\\')
+        })
+    {
+        return false;
+    }
+    let after = &val[8..];
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
+        return false;
+    }
+    let (host, port_opt) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(port) = port_opt {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().ok().filter(|&n| n >= 1).is_none()
+        {
+            return false;
+        }
+    }
+    if host.is_empty() || host.len() > 253 || host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || !lower.contains('.')
+    {
+        return false;
+    }
+    lower.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn collect_url_fragment_refs(text: &str, out: &mut Vec<String>) {
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    if !text
+        .as_bytes()
+        .windows(3)
+        .any(|w| w.eq_ignore_ascii_case(b"url"))
+    {
+        return;
+    }
+    let re =
+        URL_RE.get_or_init(|| Regex::new(r"(?i)url\(\s*([^)]*)\)").expect("svg url ref regex"));
+    for cap in re.captures_iter(text) {
+        let target = cap[1].trim_matches([' ', '\t', '\r', '\n', '"', '\'']);
+        if let Some(id) = target.strip_prefix('#').filter(|id| !id.is_empty()) {
+            out.push(id.to_string());
+        }
+    }
+}
+
 fn validate_lint_resources(doc: &Document<'_>) -> Result<(), (String, usize)> {
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    let mut references: Vec<(String, String, usize)> = Vec::new();
+    let mut tmp_refs: Vec<String> = Vec::new();
+
     for node in doc.descendants().filter(Node::is_element) {
         let tag = node.tag_name().name();
         if tag == "style" {
             let css: String = node.children().filter_map(|child| child.text()).collect();
+            let line = line_at(doc.input_text(), node.range().start);
             let message =
                 if node.children().any(|child| child.is_element()) || css.contains(['<', '&']) {
                     "unsafe SVG content in element <style>"
@@ -132,26 +207,79 @@ fn validate_lint_resources(doc: &Document<'_>) -> Result<(), (String, usize)> {
                     ""
                 };
             if !message.is_empty() {
-                return Err((
-                    message.to_string(),
-                    line_at(doc.input_text(), node.range().start),
-                ));
+                return Err((message.to_string(), line));
+            }
+            tmp_refs.clear();
+            collect_url_fragment_refs(&css, &mut tmp_refs);
+            for id in tmp_refs.drain(..) {
+                references.push(("<style>".to_string(), id, line));
             }
         }
         for attr in node.attributes() {
             let name = attr.name();
             let value = attr.value();
+            let attr_line = line_at(doc.input_text(), attr.range().start);
+            if name == "id" {
+                if value.is_empty() || !seen_ids.insert(value) {
+                    return Err((format!("duplicate or empty SVG id \"{value}\""), attr_line));
+                }
+                continue;
+            }
             if matches!(name, "aria-label" | "lang" | "space" | "dx" | "dy") {
                 continue;
             }
-            let fragment = value.starts_with('#') && value.len() > 1;
-            let embedded_image = tag == "image" && is_safe_data_image(value);
-            if (name == "href" && !(fragment || embedded_image)) || has_external_resources(value) {
+            if matches!(name, "aria-labelledby" | "aria-describedby") {
+                for id in value.split_whitespace() {
+                    references.push((
+                        format!("attribute \"{name}\" on <{tag}>"),
+                        id.to_string(),
+                        attr_line,
+                    ));
+                }
+                continue;
+            }
+            if name == "href" {
+                if let Some(id) = value.strip_prefix('#').filter(|id| !id.is_empty()) {
+                    references.push((
+                        format!("attribute \"href\" on <{tag}>"),
+                        id.to_string(),
+                        attr_line,
+                    ));
+                } else {
+                    let allowed = match tag {
+                        "a" => is_safe_https_anchor_url(value),
+                        "image" => is_safe_data_image(value),
+                        _ => false,
+                    };
+                    if !allowed {
+                        let message = format!(
+                            "external SVG resources are not allowed in attribute \"{name}\" on <{tag}>"
+                        );
+                        return Err((message, attr_line));
+                    }
+                }
+                continue;
+            }
+            if has_external_resources(value) {
                 let message = format!(
                     "external SVG resources are not allowed in attribute \"{name}\" on <{tag}>"
                 );
-                return Err((message, line_at(doc.input_text(), attr.range().start)));
+                return Err((message, attr_line));
             }
+            tmp_refs.clear();
+            collect_url_fragment_refs(value, &mut tmp_refs);
+            for id in tmp_refs.drain(..) {
+                references.push((format!("attribute \"{name}\" on <{tag}>"), id, attr_line));
+            }
+        }
+    }
+
+    for (place, target_id, line) in references {
+        if !seen_ids.contains(target_id.as_str()) {
+            return Err((
+                format!("unresolved SVG reference \"#{target_id}\" in {place}"),
+                line,
+            ));
         }
     }
     Ok(())
