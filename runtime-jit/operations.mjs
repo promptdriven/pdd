@@ -90,10 +90,34 @@ function scenarioStories(sources) {
 }
 
 export function dependencyLinks(path, text) {
-  const section = /^## Dependencies[ \t]*$([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(text);
-  if (!section) return [];
+  const lines = String(text).split(/\r?\n/);
+  let inDeps = false;
+  let fence = null;
+  const bodyLines = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      if (!fence) fence = fenceMatch[1][0];
+      else if (trimmed.startsWith(fence.repeat(3))) fence = null;
+      if (inDeps) bodyLines.push(line);
+      continue;
+    }
+    if (fence) {
+      if (inDeps) bodyLines.push(line);
+      continue;
+    }
+    if (inDeps) {
+      if (/^##\s+/.test(line) || /^<\/details>\s*$/i.test(trimmed)) break;
+      bodyLines.push(line);
+    } else if (/^## Dependencies[ \t]*$/.test(line)) {
+      inDeps = true;
+    }
+  }
+  if (!bodyLines.length) return [];
+  const body = bodyLines.join('\n');
   const edges = new Map();
-  for (const [, label, href] of section[1].matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g)) {
+  for (const [, label, href] of body.matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g)) {
     if (/^[a-z]+:/i.test(href) || href.startsWith('#')) continue;
     let decoded;
     try { decoded = decodeURI(href.split('#')[0]); } catch { continue; }

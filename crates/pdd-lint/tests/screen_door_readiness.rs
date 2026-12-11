@@ -3,9 +3,9 @@
 
 use pdd_lint::ui::screen_compare::{
     decode_snapshot_parts, evaluate_screen_comparison, format_screen_comparison, not_ready_message,
-    parse_not_ready_payload, run_screen_compare, ScreenCompareReport, ScreenPart, ScreenViewport,
+    parse_not_ready_payload, run_screen_compare, BoundingBox, LookBox, ScreenCompareReport,
+    ScreenLookSnapshot, ScreenPart, ScreenViewport,
 };
-use pdd_lint::ui::screen_design::{BoundingBox, LookBox, ScreenLookSnapshot};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;

@@ -122,6 +122,9 @@ const INT_REL_MAX_DEPTH: usize = 8;
 const INT_REL_MAX_NODES: usize = 64;
 
 fn is_valid_rfc6901_pointer(ptr: &str) -> bool {
+    if ptr.is_empty() {
+        return true;
+    }
     if !ptr.starts_with('/') {
         return false;
     }
@@ -345,7 +348,7 @@ pub fn validate_integer_relation_value(
             let bad: Vec<&str> = eobj
                 .keys()
                 .map(String::as_str)
-                .filter(|k| !matches!(*k, "ref_target" | "ref_path" | "ref_json_path"))
+                .filter(|k| !matches!(*k, "ref_target" | "ref_path"))
                 .collect();
             if !bad.is_empty() {
                 return Err(ScenarioRefusal::new(
@@ -383,23 +386,12 @@ pub fn validate_integer_relation_value(
                     "invalid-predicate",
                     format!("{expr_sec}.ref_path"),
                     format!(
-                        "integer_relation \"ref_path\" {} must be an RFC 6901 JSON Pointer starting with \"/\".",
+                        "integer_relation \"ref_path\" {} must be \"\" or an RFC 6901 JSON Pointer starting with \"/\".",
                         eobj.get("ref_path").map(Value::to_string).unwrap_or_else(|| "null".into())
                     ),
                     None,
                     step,
                 ));
-            }
-            if let Some(jp) = eobj.get("ref_json_path") {
-                if !jp.as_str().is_some_and(is_valid_rfc6901_pointer) {
-                    return Err(ScenarioRefusal::new(
-                        "invalid-predicate",
-                        format!("{expr_sec}.ref_json_path"),
-                        format!("integer_relation \"ref_json_path\" {jp} must be an RFC 6901 JSON Pointer starting with \"/\"."),
-                        None,
-                        step,
-                    ));
-                }
             }
             return Ok(());
         }
@@ -1427,6 +1419,76 @@ where
         obj.insert("html".into(), ExactJson::Object(html));
         return Ok(vec![ExactJson::Object(obj)]);
     }
+    if head == "html_count" {
+        if !(4..=5).contains(&tuple.len()) {
+            return Err(ScenarioRefusal::new(
+                "invalid-check",
+                section,
+                "html_count tuple takes [\"html_count\", cssSelector, op, value, htmlPath?].",
+                None,
+                step,
+            ));
+        }
+        let Some(css) = tuple[1].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(ScenarioRefusal::new(
+                "invalid-check",
+                section,
+                "html_count requires a nonblank CSS selector string.",
+                None,
+                step,
+            ));
+        };
+        let norm = normalize_op(&tuple[2], section, step)?;
+        let count_op = if norm.op == "equals" {
+            "count".to_string()
+        } else {
+            norm.op
+        };
+        if !matches!(
+            count_op.as_str(),
+            "count" | "at_least" | "at_most" | "gt" | "gte" | "lt" | "lte"
+        ) {
+            return Err(ScenarioRefusal::new(
+                "invalid-check",
+                section,
+                format!(
+                    "html_count does not support operator \"{count_op}\"; use count (=), at_least (>=), at_most (<=), gt (>), or lt (<)."
+                ),
+                None,
+                step,
+            ));
+        }
+        let val = expand_val(&tuple[3], &format!("{section}[3]"))?;
+        let non_neg_int = match &val {
+            ExactJson::Int(n) => *n >= 0,
+            ExactJson::Float(f) => f.is_finite() && *f >= 0.0 && f.fract() == 0.0,
+            _ => false,
+        };
+        if !non_neg_int {
+            return Err(ScenarioRefusal::new(
+                "invalid-check",
+                format!("{section}[3]"),
+                "html_count expected value must be a non-negative integer.",
+                None,
+                step,
+            ));
+        }
+        let html_path = validate_html_path(tuple.get(4), "html_count", section, step)?;
+        let mut html = ExactObj::new();
+        html.insert("selector".into(), ExactJson::Str(css.to_string()));
+        html.insert("kind".into(), ExactJson::Str("element".into()));
+        let mut obj = ExactObj::new();
+        obj.insert("criterion_id".into(), ExactJson::Str(criterion_id.into()));
+        obj.insert("target".into(), ExactJson::Str("result".into()));
+        obj.insert("path".into(), ExactJson::Str(html_path.into()));
+        obj.insert("op".into(), ExactJson::Str(count_op.clone()));
+        if matches!(count_op.as_str(), "at_least" | "at_most") {
+            obj.insert("measure".into(), ExactJson::Str("value".into()));
+        }
+        obj.insert("value".into(), val);
+        obj.insert("html".into(), ExactJson::Object(html));
+        return Ok(vec![ExactJson::Object(obj)]);
+    }
     if head == "html" {
         if !(4..=5).contains(&tuple.len()) || tuple[2].as_str() != Some("labels_include") {
             return Err(ScenarioRefusal::new(
@@ -1494,7 +1556,7 @@ where
             "invalid-check",
             section,
             format!(
-                "Unknown check target \"{head_disp}\". Allowed targets: result, world, calls, error, html, html_exists, html_text, html_attr."
+                "Unknown check target \"{head_disp}\". Allowed targets: result, world, calls, error, html, html_exists, html_text, html_attr, html_count."
             ),
             None,
             step,
@@ -1510,11 +1572,38 @@ where
             step,
         ));
     }
-    let path = if head == "calls" {
-        normalize_calls_path(&tuple[1], entry_path, section, step)?
+    let (path, json_path): (String, Option<String>) = if head == "calls" {
+        (
+            normalize_calls_path(&tuple[1], entry_path, section, step)?,
+            None,
+        )
     } else {
         match tuple[1].as_str() {
-            Some(s) if s.is_empty() || s.starts_with('/') => s.to_string(),
+            Some(s) if s.contains("#json:") => {
+                let (outer, inner) = s.split_once("#json:").expect("checked");
+                if !is_valid_rfc6901_pointer(outer) || !is_valid_rfc6901_pointer(inner) {
+                    return Err(ScenarioRefusal::new(
+                        "invalid-check",
+                        section,
+                        format!(
+                            "Check path \"{s}\" must use valid RFC 6901 JSON Pointers on both sides of \"#json:\"."
+                        ),
+                        None,
+                        step,
+                    ));
+                }
+                if head == "error" {
+                    return Err(ScenarioRefusal::new(
+                        "invalid-check",
+                        section,
+                        "\"#json:\" json_path shorthand is supported on \"result\" and \"world\" targets, not \"error\".",
+                        None,
+                        step,
+                    ));
+                }
+                (outer.to_string(), Some(inner.to_string()))
+            }
+            Some(s) if s.is_empty() || s.starts_with('/') => (s.to_string(), None),
             _ => {
                 return Err(ScenarioRefusal::new(
                     "invalid-check",
@@ -1575,6 +1664,9 @@ where
                 obj.insert("criterion_id".into(), ExactJson::Str(criterion_id.into()));
                 obj.insert("target".into(), ExactJson::Str(head.into()));
                 obj.insert("path".into(), ExactJson::Str(path.clone()));
+                if let Some(ref jp) = json_path {
+                    obj.insert("json_path".into(), ExactJson::Str(jp.clone()));
+                }
                 obj.insert("op".into(), ExactJson::Str("contains".into()));
                 obj.insert("value".into(), sub.clone());
                 ExactJson::Object(obj)
@@ -1588,6 +1680,9 @@ where
         obj.insert("criterion_id".into(), ExactJson::Str(criterion_id.into()));
         obj.insert("target".into(), ExactJson::Str(head.into()));
         obj.insert("path".into(), ExactJson::Str(path));
+        if let Some(jp) = json_path {
+            obj.insert("json_path".into(), ExactJson::Str(jp));
+        }
         obj.insert("op".into(), ExactJson::Str("exists".into()));
         obj.insert("value".into(), ExactJson::Bool(true));
         return Ok(vec![ExactJson::Object(obj)]);
@@ -1612,6 +1707,9 @@ where
     obj.insert("criterion_id".into(), ExactJson::Str(criterion_id.into()));
     obj.insert("target".into(), ExactJson::Str(head.into()));
     obj.insert("path".into(), ExactJson::Str(path));
+    if let Some(jp) = json_path {
+        obj.insert("json_path".into(), ExactJson::Str(jp));
+    }
     obj.insert("op".into(), ExactJson::Str(norm.op));
     if let Some(m) = norm.measure {
         obj.insert("measure".into(), ExactJson::Str(m));

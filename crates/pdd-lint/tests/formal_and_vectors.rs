@@ -5,14 +5,11 @@
 //! and `test/screen-compare.test.mjs`.
 
 use pdd_lint::ui::screen_compare::{
-    compare_parts, evaluate_screen_comparison, format_screen_comparison, run_screen_compare,
-    validate_screen_url, validate_svg_drawing, ScreenPart, ScreenViewport,
+    compare_parts, evaluate_screen_comparison, evaluate_screen_look, format_screen_comparison,
+    run_screen_compare, validate_screen_url, validate_svg_drawing, BoundingBox, LookBox,
+    ScreenLookSnapshot, ScreenPart, ScreenViewport,
 };
-use pdd_lint::ui::screen_design::{
-    evaluate_screen_look, lint_screen_design, AppMapDesignInput, BoundingBox, LookBox,
-    PromptDesignInput, ScreenDef, ScreenLookSnapshot, StylesheetInput,
-};
-use pdd_lint::ui::{lint_svg_layouts, SvgLayoutRequest};
+use pdd_lint::ui::{collect_svg_layout_findings, SvgLayoutRequest};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -60,6 +57,129 @@ fn screen_id_sizes_use_viewport_tolerance_and_text_uses_centers() {
 }
 
 #[test]
+fn svg_layout_reports_hosted_allowlist_refusals_and_allows_css_combinators_and_anchors() {
+    let repo = tempdir().unwrap();
+    let files = ["game.prompt.md".to_string(), "game.ui.svg".to_string()];
+    fs::write(
+        repo.path().join(&files[0]),
+        "# Game\n\n## Appearance\n\n![Drawing](game.ui.svg)\n",
+    )
+    .unwrap();
+    let request = SvgLayoutRequest {
+        root: repo.path(),
+        files: &files,
+        prompt_paths: None,
+        skip_missing_drawing: false,
+    };
+    type SvgCase<'a> = (&'a str, &'a str, Option<(&'a str, usize)>);
+    let cases: &[SvgCase<'_>] = &[
+        (
+            "",
+            "<text\n    style=\"font-variant-numeric: tabular-nums\">Score</text>",
+            Some(("style", 3)),
+        ),
+        (
+            "",
+            "<text font-variant-numeric=\"tabular-nums\">Score</text>",
+            Some(("font-variant-numeric", 2)),
+        ),
+        ("<!DOCTYPE svg>\n", "", Some(("DOCTYPE", 1))),
+        (
+            "",
+            "<defs>\r    <filter id=\"shadow\"/>\r\n  </defs>",
+            Some(("filter", 3)),
+        ),
+        ("", "<g data-state=\"ready\"/>", Some(("data-state", 2))),
+        ("", "<path fill-rule=\"evenodd\"/>", Some(("fill-rule", 2))),
+        ("", "<text dx=\"1\">Score</text>", Some(("dx", 2))),
+        ("", "<g data-scope=\"other\"/>", Some(("data-scope", 2))),
+        (
+            "",
+            "<text fill=\"var(--color)\">Score</text>",
+            Some(("fill", 2)),
+        ),
+        (
+            "",
+            "<text style=\"&#xfeff;font-weight:bold\">Score</text>",
+            Some(("style", 2)),
+        ),
+        ("", "<g transform=\"calc&#x85;(1)\"/>", Some(("transform", 2))),
+        (
+            "",
+            "<s:rect xmlns:s=\"http://example.test/not-svg\"/>",
+            Some(("rect", 2)),
+        ),
+        ("", "<use\n    href=\"other.svg#card\"/>", Some(("href", 3))),
+        (
+            "",
+            "<style>\n  @import 'local.css';\n</style>",
+            Some(("style", 2)),
+        ),
+        (
+            "",
+            "<a href=\"javascript:alert(1)\"><text>Click</text></a>",
+            Some(("href", 2)),
+        ),
+        (
+            "",
+            "<a href=\"http://example.com\"><text>Plain HTTP</text></a>",
+            Some(("href", 2)),
+        ),
+        (
+            "",
+            "<a href=\"https://localhost/admin\"><text>Localhost</text></a>",
+            Some(("href", 2)),
+        ),
+        (
+            "<?xml version=\"1.0\"?>\n",
+            "<defs><linearGradient id=\"g\"><stop offset=\"0%\"/></linearGradient></defs><style>g .card > rect { fill: #fff }</style><g id=\"section\" color=\"#2563EB\"><rect fill=\"url(#g)\" width=\"10\" height=\"10\"/><a href=\"#section\"><text aria-label=\"url(example) &gt; 3\" data-role=\"score\" xml:space=\"preserve\" style=\"font-weight: bold; fill: rgb(0,0,0)\"><tspan dx=\"1px\">Score</tspan></text></a><a href=\"https://example.com/docs\"><text>Docs</text></a></g>",
+            None,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for &(declaration, svg, expected) in cases {
+        let source =
+            format!("{declaration}<svg xmlns=\"http://www.w3.org/2000/svg\">\n  {svg}\n</svg>\n");
+        fs::write(repo.path().join(&files[1]), source).unwrap();
+        let findings = collect_svg_layout_findings(&request, None, None);
+        let actual: Vec<_> = findings
+            .into_iter()
+            .map(|finding| finding.into_parts())
+            .collect();
+        if let Some((feature, line)) = expected {
+            if !matches!(actual.as_slice(), [(path, row, _, code, _, severity, detail, _)]
+                if path == &files[1] && *row == line && code == "svg-unsafe-content"
+                    && severity == "error" && detail.contains(feature))
+            {
+                failures.push(format!("{feature} on line {line}: {actual:?}"));
+            }
+        } else {
+            assert!(actual.is_empty(), "valid SVG rejected: {actual:?}");
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // Unresolved paint-server url(#missing) reference must be rejected offline.
+    fs::write(
+        repo.path().join(&files[1]),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect fill=\"url(#missing)\" width=\"10\" height=\"10\"/>\n</svg>\n",
+    )
+    .unwrap();
+    let unresolved: Vec<_> = collect_svg_layout_findings(&request, None, None)
+        .into_iter()
+        .map(|finding| finding.into_parts())
+        .collect();
+    assert!(
+        matches!(
+            unresolved.as_slice(),
+            [(path, 2, _, _, _, severity, detail, _)]
+                if path == &files[1] && severity == "error" && detail.contains("unresolved SVG reference \"#missing\"")
+        ),
+        "expected unresolved paint-server reference error, got: {unresolved:?}"
+    );
+}
+
+#[test]
 fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {
     let tmp = tempdir().unwrap();
     let prompt_file = "prompts/screen.prompt.md";
@@ -91,7 +211,7 @@ fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {
     .unwrap();
 
     let ok_files = vec![prompt_file.to_string(), valid_svg.to_string()];
-    let ok_warnings = lint_svg_layouts(
+    let ok_findings = collect_svg_layout_findings(
         &SvgLayoutRequest {
             root: tmp.path(),
             files: &ok_files,
@@ -102,8 +222,8 @@ fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {
         None,
     );
     assert!(
-        ok_warnings.is_empty(),
-        "expected 0 warnings for valid SVG, got: {ok_warnings:?}"
+        ok_findings.is_empty(),
+        "expected 0 findings for valid SVG, got: {ok_findings:?}"
     );
 
     let bad_prompt = "prompts/broken_screens.prompt.md";
@@ -117,7 +237,7 @@ fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {
         missing_vb_svg.to_string(),
         malformed_svg.to_string(),
     ];
-    let bad_warnings = lint_svg_layouts(
+    let bad_findings = collect_svg_layout_findings(
         &SvgLayoutRequest {
             root: tmp.path(),
             files: &bad_files,
@@ -128,16 +248,17 @@ fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {
         None,
     );
     assert!(
-        bad_warnings
+        bad_findings
             .iter()
-            .any(|w| w.contains("views/no_viewbox.ui.svg") && w.contains("viewBox")),
-        "missing viewBox warning expected, got: {bad_warnings:?}"
+            .any(|f| f.detail().contains("views/no_viewbox.ui.svg")
+                && f.detail().contains("viewBox")),
+        "missing viewBox finding expected, got: {bad_findings:?}"
     );
     assert!(
-        bad_warnings
+        bad_findings
             .iter()
-            .any(|w| w.contains("views/broken.ui.svg")),
-        "malformed XML warning expected, got: {bad_warnings:?}"
+            .any(|f| f.detail().contains("views/broken.ui.svg")),
+        "malformed XML finding expected, got: {bad_findings:?}"
     );
 
     fs::write(
@@ -145,7 +266,7 @@ fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {
         "# Notes\n\nProgress is 10%.\n\n<!-- ordinary -- comment -->\n",
     )
     .unwrap();
-    assert!(lint_svg_layouts(
+    assert!(collect_svg_layout_findings(
         &SvgLayoutRequest {
             root: tmp.path(),
             files: &bad_files,
@@ -159,76 +280,7 @@ fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {
 }
 
 #[test]
-fn formal_screen_design_check_rules_1_2_3_and_active_states() {
-    // Rule 1: 64 configurations
-    let mut checked = 0usize;
-    for source in ["mockup", "operation"] {
-        for format in ["svg", "html"] {
-            for top_sheets in [vec![], vec!["styles/app.css".to_string()]] {
-                for screen_sheets in [vec![], vec!["styles/screen.css".to_string()]] {
-                    for drawings in [
-                        vec![],
-                        vec!["prompts/views/ledger__stacked.ui.svg".to_string()],
-                    ] {
-                        for has_class in [false, true] {
-                            let warnings = lint_screen_design(
-                                &[AppMapDesignInput {
-                                    path: "app-map.json".to_string(),
-                                    stylesheets: top_sheets.clone(),
-                                    screens: vec![ScreenDef {
-                                        id: "screen-one".to_string(),
-                                        prompt_path: "prompts/screen.prompt.md".to_string(),
-                                        source: source.to_string(),
-                                        format: format.to_string(),
-                                        stylesheets: screen_sheets.clone(),
-                                    }],
-                                }],
-                                &[
-                                    StylesheetInput {
-                                        path: "styles/app.css".to_string(),
-                                        content: Some(".card { background: #1e293b; }".to_string()),
-                                        error: None,
-                                    },
-                                    StylesheetInput {
-                                        path: "styles/screen.css".to_string(),
-                                        content: Some(".btn { background: #0284c7; }".to_string()),
-                                        error: None,
-                                    },
-                                ],
-                                &[PromptDesignInput {
-                                    path: "prompts/screen.prompt.md".to_string(),
-                                    prose: if has_class {
-                                        "Render `.card` and `.btn`.".to_string()
-                                    } else {
-                                        "Render screen-one.".to_string()
-                                    },
-                                    drawings: drawings.clone(),
-                                }],
-                            );
-                            let missing = warnings
-                                .iter()
-                                .any(|w| w.contains("with no stylesheet in \"stylesheets\""));
-                            if source == "mockup" || drawings.is_empty() {
-                                assert!(!missing);
-                                assert!(warnings.is_empty());
-                            } else if source == "operation"
-                                && format == "html"
-                                && top_sheets.is_empty()
-                                && screen_sheets.is_empty()
-                            {
-                                assert!(missing);
-                            } else {
-                                assert!(!missing);
-                            }
-                            checked += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    assert_eq!(checked, 64);
-
+fn formal_screen_design_check_rules_2_3_and_active_states() {
     // Rule 2: Without --look, evaluate_screen_comparison never emits look rows (64 configs)
     let viewport = ScreenViewport {
         width: 400.0,

@@ -442,3 +442,60 @@ pub fn collect_world_key_findings(
     }
     out
 }
+
+/// Mechanical declared-but-missing link check for `product/plan.md ## Prompts`:
+/// warns when a `.prompt.md` path explicitly listed under `## Prompts` does not exist
+/// in the repository. Never nags about extra prompts on disk or scrapes prose for calls.
+pub fn collect_plan_missing_prompt_findings(
+    plan_text: &str,
+    existing_files: &HashSet<String>,
+) -> Vec<BoundaryFinding> {
+    let Some(block) = find_section_lines(plan_text, "Prompts", true) else {
+        return Vec::new();
+    };
+    static PROMPT_PATH_RE: OnceLock<Regex> = OnceLock::new();
+    let path_re = PROMPT_PATH_RE.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Za-z0-9_./-])((?:\.\.?/)*[A-Za-z0-9_][A-Za-z0-9_./-]*\.prompt\.md)")
+            .expect("re")
+    });
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for line in block.lines() {
+        for cap in path_re.captures_iter(line.text()) {
+            let raw = &cap[1];
+            let candidate = if raw.starts_with("../") || raw.starts_with("./") {
+                join_posix(posix_dirname(PLAN_PATH), raw)
+            } else {
+                raw.to_string()
+            };
+            if candidate.starts_with("../") || !seen.insert(candidate.clone()) {
+                continue;
+            }
+            if !existing_files.contains(&candidate) {
+                out.push(BoundaryFinding {
+                    raw: RawFinding::new(
+                        PLAN_PATH,
+                        line.line_no(),
+                        4,
+                        "product-prompt-inventory-drift",
+                        "product plan",
+                        "warn",
+                        format_teaching_detail(
+                            &format!(
+                                "Prompt inventory drift: {PLAN_PATH} lists \"{candidate}\", which does not exist in this repository"
+                            ),
+                            &format!(
+                                "Create \"{candidate}\" or remove the missing prompt reference at {PLAN_PATH}:{}",
+                                line.line_no()
+                            ),
+                            "pdd lint",
+                        ),
+                        None,
+                    ),
+                    related_prompts: vec![candidate],
+                });
+            }
+        }
+    }
+    out
+}
