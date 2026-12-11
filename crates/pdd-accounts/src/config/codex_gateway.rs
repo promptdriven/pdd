@@ -328,6 +328,7 @@ pub fn build_codex_gateway_feature_patch(
     if include_shell_snapshot {
         next.insert("shell_snapshot".to_string(), Value::Bool(false));
     }
+    next.insert("apps".to_string(), Value::Bool(false));
     next
 }
 
@@ -816,6 +817,8 @@ pub fn build_codex_gateway_cli_args(input: &CodexGatewayCliArgsInput<'_>) -> Vec
     args.push("features.daemon_auto_start=false".to_string());
     args.push("-c".to_string());
     args.push("features.shell_snapshot=false".to_string());
+    args.push("-c".to_string());
+    args.push("features.apps=false".to_string());
     if !input.native_backend_api {
         args.push("-c".to_string());
         args.push("features.responses_websockets=false".to_string());
@@ -1616,6 +1619,59 @@ fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
             std::os::windows::fs::symlink_dir(src, dst)
         } else {
             std::os::windows::fs::symlink_file(src, dst)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feature_patch_disables_codex_apps_for_both_native_and_legacy_modes() {
+        let mut prev = Map::new();
+        prev.insert("apps".to_string(), Value::Bool(true));
+        prev.insert("custom_flag".to_string(), Value::Bool(true));
+
+        let native = build_codex_gateway_feature_patch(Some(&prev), true, true);
+        assert_eq!(native.get("daemon_auto_start"), Some(&Value::Bool(false)));
+        assert_eq!(native.get("shell_snapshot"), Some(&Value::Bool(false)));
+        assert_eq!(native.get("apps"), Some(&Value::Bool(false)));
+        assert_eq!(native.get("custom_flag"), Some(&Value::Bool(true)));
+        assert_eq!(native.get("responses_websockets"), None);
+
+        let legacy = build_codex_gateway_feature_patch(Some(&prev), false, false);
+        assert_eq!(
+            legacy.get("responses_websockets"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(legacy.get("apps"), Some(&Value::Bool(false)));
+        assert_eq!(legacy.get("custom_flag"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn gateway_cli_args_disable_codex_apps_alongside_daemon_and_shell_snapshot() {
+        let env = BTreeMap::new();
+        for native_backend_api in [true, false] {
+            let args = build_codex_gateway_cli_args(&CodexGatewayCliArgsInput {
+                backend_api_url: "https://accounts.example.invalid/v1/codex-gateway/backend-api",
+                user_codex_home: None,
+                runtime_codex_home: None,
+                empty_subshell_codex_home: None,
+                user_config_text: None,
+                native_backend_api,
+                codex_args: &[],
+                cwd: None,
+                env: &env,
+            });
+            let pairs: Vec<(&str, &str)> = args
+                .windows(2)
+                .filter(|w| w[0] == "-c")
+                .map(|w| (w[0].as_str(), w[1].as_str()))
+                .collect();
+            assert!(pairs.contains(&("-c", "features.daemon_auto_start=false")));
+            assert!(pairs.contains(&("-c", "features.shell_snapshot=false")));
+            assert!(pairs.contains(&("-c", "features.apps=false")));
         }
     }
 }
