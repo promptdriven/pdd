@@ -35,8 +35,11 @@ pub(super) fn parse_semver(version: &str) -> Option<[u64; 3]> {
 }
 
 fn compare_skill_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
-    parse_semver(a)?;
-    parse_semver(b)?;
+    let a = a.trim();
+    let b = b.trim();
+    if !crate::skills::is_strict_semver(a) || !crate::skills::is_strict_semver(b) {
+        return None;
+    }
     Some(crate::skills::compare_versions(a, b))
 }
 
@@ -335,9 +338,17 @@ pub(super) fn check_skills_health(
     })
     .collect();
 
+    struct DoctorNewerGroup {
+        installed_version: String,
+        skill_names: Vec<String>,
+        roots: Vec<String>,
+        first_raw_root: String,
+    }
+
     let mut seen_canon = HashSet::new();
     let mut roots = Vec::new();
     let mut findings = Vec::new();
+    let mut newer_groups: Vec<DoctorNewerGroup> = Vec::new();
     let mut remediations = Vec::new();
     let mut rem_seen = HashSet::new();
     let mut add_rem = |r: &str| {
@@ -530,31 +541,33 @@ pub(super) fn check_skills_health(
 
             let newer_rem = if !newer_details.is_empty() {
                 add_rem("pdd upgrade");
-                let newer_desc = newer_details
-                    .iter()
-                    .map(|(n, _, v, _)| match v {
-                        Some(ver) => format!("{n} {}", clean_diag_text(ver)),
-                        None => n.clone(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let skill_noun = if newer_details.len() == 1 {
-                    "skill"
-                } else {
-                    "skills"
-                };
-                findings.push(DoctorFinding {
-                    check: "skills".to_string(),
-                    severity: "warn".to_string(),
-                    code: "skills-newer-than-cli".to_string(),
-                    message: format!(
-                        "{}: pdd CLI {} is older than installed PDD {skill_noun} ({newer_desc})",
-                        clean_diag_text(&shorten_home_path(&root_str, Some(home))),
-                        clean_diag_text(pdd_version),
-                    ),
-                    path: Some(root_str.clone()),
-                    remediation: Some("pdd upgrade".to_string()),
-                });
+                let short_root = clean_diag_text(&shorten_home_path(&root_str, Some(home)));
+                for (name, _, ver_opt, _) in &newer_details {
+                    let installed_version = ver_opt
+                        .as_deref()
+                        .map(clean_diag_text)
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let group = if let Some(existing) = newer_groups
+                        .iter_mut()
+                        .find(|g| g.installed_version == installed_version)
+                    {
+                        existing
+                    } else {
+                        newer_groups.push(DoctorNewerGroup {
+                            installed_version,
+                            skill_names: Vec::new(),
+                            roots: Vec::new(),
+                            first_raw_root: root_str.clone(),
+                        });
+                        newer_groups.last_mut().expect("pushed group")
+                    };
+                    if !group.skill_names.iter().any(|n| n == name) {
+                        group.skill_names.push(name.clone());
+                    }
+                    if !group.roots.iter().any(|r| r == &short_root) {
+                        group.roots.push(short_root.clone());
+                    }
+                }
                 Some("pdd upgrade".to_string())
             } else {
                 None
@@ -659,6 +672,28 @@ pub(super) fn check_skills_health(
                 remediation: newer_rem.or(stale_rem).or(retired_rem),
             });
         }
+    }
+
+    for group in newer_groups {
+        let skill_noun = if group.skill_names.len() == 1 {
+            "skill"
+        } else {
+            "skills"
+        };
+        findings.push(DoctorFinding {
+            check: "skills".to_string(),
+            severity: "warn".to_string(),
+            code: "skills-newer-than-cli".to_string(),
+            message: format!(
+                "{}: pdd CLI {} is older than installed PDD {skill_noun} {} ({})",
+                group.roots.join(", "),
+                clean_diag_text(pdd_version),
+                group.skill_names.join(", "),
+                group.installed_version,
+            ),
+            path: Some(group.first_raw_root),
+            remediation: Some("pdd upgrade".to_string()),
+        });
     }
 
     if !any_current && findings.is_empty() {

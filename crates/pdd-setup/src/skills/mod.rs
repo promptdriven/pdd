@@ -224,16 +224,45 @@ pub(crate) fn is_inside_any_root(target_path: &Path, roots: &[PathBuf]) -> bool 
     false
 }
 
+pub(crate) fn is_strict_semver(v: &str) -> bool {
+    static STRICT_SEMVER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = STRICT_SEMVER_RE.get_or_init(|| {
+        Regex::new(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$").expect("regex")
+    });
+    re.is_match(v)
+}
+
 fn parse_frontmatter_version_str(text: &str) -> Option<String> {
     static FM_RE: OnceLock<Regex> = OnceLock::new();
-    static VER_RE: OnceLock<Regex> = OnceLock::new();
+    static LINE_RE: OnceLock<Regex> = OnceLock::new();
     let fm_re =
         FM_RE.get_or_init(|| Regex::new(r"(?s)^---\r?\n(.*?)\r?\n---(?:\r?\n|$)").expect("regex"));
     let fm = fm_re.captures(text)?.get(1)?.as_str();
-    let ver_re = VER_RE.get_or_init(|| {
-        Regex::new(r#"(?m)^\s*pdd-skills:\s*["']?(\d[\d.]*(?:-[0-9A-Za-z.-]+)?)"#).expect("regex")
-    });
-    ver_re.captures(fm).map(|c| c[1].to_string())
+    let line_re =
+        LINE_RE.get_or_init(|| Regex::new(r"(?m)^\s*pdd-skills:\s*(.*)$").expect("regex"));
+    let raw = line_re.captures(fm)?.get(1)?.as_str().trim();
+    let scalar = if let Some(rest) = raw.strip_prefix('"') {
+        let (quoted, trailing) = rest.split_once('"')?;
+        let trailing = trailing.trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return None;
+        }
+        quoted.trim()
+    } else if let Some(rest) = raw.strip_prefix('\'') {
+        let (quoted, trailing) = rest.split_once('\'')?;
+        let trailing = trailing.trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return None;
+        }
+        quoted.trim()
+    } else {
+        let without_comment = match raw.find(" #").or_else(|| raw.find("\t#")) {
+            Some(idx) => &raw[..idx],
+            None => raw,
+        };
+        without_comment.trim()
+    };
+    is_strict_semver(scalar).then(|| scalar.to_string())
 }
 
 pub(crate) fn skill_frontmatter_version(dir: &Path) -> Option<String> {
@@ -293,21 +322,6 @@ pub(crate) fn pdd_managed(dest: &Path) -> Result<bool, String> {
     Ok(skill_frontmatter_version(dest).is_some())
 }
 
-fn is_valid_semver_prefix(v: &str) -> bool {
-    let core = v.trim().split(['-', '+']).next().unwrap_or("");
-    let mut parts = core.split('.');
-    matches!(
-        (parts.next(), parts.next(), parts.next()),
-        (Some(a), Some(b), Some(c))
-            if !a.is_empty()
-                && a.bytes().all(|x| x.is_ascii_digit())
-                && !b.is_empty()
-                && b.bytes().all(|x| x.is_ascii_digit())
-                && !c.is_empty()
-                && c.bytes().all(|x| x.is_ascii_digit())
-    )
-}
-
 pub(crate) fn installed_newer_skill_version(dest: &Path, cli_version: &str) -> Option<String> {
     let info = fs::symlink_metadata(dest).ok()?;
     if !info.file_type().is_dir() || has_git_dir(dest) {
@@ -322,7 +336,7 @@ pub(crate) fn installed_newer_skill_version(dest: &Path, cli_version: &str) -> O
     [marker_ver, frontmatter_ver]
         .into_iter()
         .flatten()
-        .filter(|v| is_valid_semver_prefix(v))
+        .filter(|v| is_strict_semver(v))
         .filter(|v| compare_versions(v, cli_version) == std::cmp::Ordering::Greater)
         .max_by(|a, b| compare_versions(a, b))
 }
@@ -403,7 +417,7 @@ fn copy_state(
     }
     let effective_floor = match bundled_fm_ver {
         Some(bfv)
-            if is_valid_semver_prefix(bfv)
+            if is_strict_semver(bfv)
                 && compare_versions(bfv, version) == std::cmp::Ordering::Greater =>
         {
             bfv

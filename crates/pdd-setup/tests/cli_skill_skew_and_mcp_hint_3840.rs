@@ -818,3 +818,193 @@ fn older_marker_never_masks_newer_skill_md_frontmatter_in_setup_sync_or_doctor()
         );
     }
 }
+
+#[test]
+fn malformed_pdd_skills_frontmatter_with_trailing_garbage_is_rejected() {
+    for raw_scalar in [
+        "9.9.9garbage",
+        "\"9.9.9garbage\"",
+        "\"9.9.9\"garbage",
+        "9.9.9 extra",
+        "\"9.9.9'",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        let state = root.join("state");
+        let cwd = root.join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+
+        let env = base_env(&home);
+
+        // Seed a skill with a valid older marker AND malformed trailing-garbage `pdd-skills:` frontmatter.
+        let claude_pdd = home.join(".claude/skills/pdd");
+        fs::create_dir_all(&claude_pdd).unwrap();
+        fs::write(
+            claude_pdd.join("SKILL.md"),
+            format!(
+                "---\nname: pdd\nmetadata:\n  pdd-skills: {raw_scalar}\n---\nmalformed version\n"
+            ),
+        )
+        .unwrap();
+        write_skill_marker(&claude_pdd, "0.1.50", "old-digest");
+
+        // 1. doctor must NOT classify trailing garbage as `skills-newer-than-cli`.
+        let doc = collect_doctor_report(&DoctorOptions {
+            package_root: None,
+            current_bin: Some(root.join("pdd").as_path()),
+            cwd: &cwd,
+            env: &env,
+            home: Some(&home),
+            json: false,
+            check_login_shells: false,
+            probe_timeout_ms: Some(500),
+            node_version: Some("22.16.0"),
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: None,
+            spawn_override: None,
+        });
+        assert!(
+            !doc.findings
+                .iter()
+                .any(|f| f.code == "skills-newer-than-cli"),
+            "doctor must reject malformed frontmatter {raw_scalar}: {:?}",
+            doc.findings
+        );
+
+        // 2. run_setup must NOT emit a CLI-older skew warning and MUST refresh the older marked copy.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_setup(
+            &RunSetupOptions {
+                package_root: None,
+                current_bin: Some(root.join("pdd").as_path()),
+                cwd: &cwd,
+                env: &env,
+                yes: true,
+                update: false,
+                interactive: false,
+                skills_dir: None,
+                skip_host_warnings: true,
+            },
+            Cursor::new(Vec::<u8>::new()),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+        let out_str = String::from_utf8_lossy(&out);
+        assert!(
+            !out_str.contains("is older than installed PDD") && !out_str.contains("pdd upgrade"),
+            "setup must not emit skew warning for malformed {raw_scalar}:\n{out_str}"
+        );
+        assert!(
+            fs::read_to_string(claude_pdd.join(".pdd-skill.json"))
+                .unwrap()
+                .contains(BUNDLED_VERSION),
+            "older marked copy with malformed frontmatter {raw_scalar} should refresh to {BUNDLED_VERSION}"
+        );
+
+        // 3. Unmarked copy with trailing garbage must not emit a skew warning in sync either.
+        let agents_pdd = home.join(".agents/skills/pdd");
+        let _ = fs::remove_file(agents_pdd.join(".pdd-skill.json"));
+        fs::write(
+            agents_pdd.join("SKILL.md"),
+            format!(
+                "---\nname: pdd\nmetadata:\n  pdd-skills: {raw_scalar}\n---\nunmarked malformed\n"
+            ),
+        )
+        .unwrap();
+        let sync_res = sync_owned_user_skills(&SyncSkillsOptions {
+            package_root: None,
+            home: &home,
+            claude_config_dir: None,
+            codex_home: None,
+            state_root: Some(&state),
+            env: &env,
+            force: true,
+        });
+        assert!(
+            sync_res.newer_skills.is_empty() && sync_res.warnings.is_empty(),
+            "sync must reject malformed {raw_scalar}: {:?}",
+            sync_res.warnings
+        );
+    }
+}
+
+#[test]
+fn doctor_deduplicates_newer_skill_findings_across_multiple_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let home = root.join("home");
+    let cwd = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    // Seed identical newer `pdd` (9.9.9) and `autopilot` (9.9.9) in BOTH ~/.agents/skills and ~/.claude/skills.
+    for root_rel in [".agents/skills", ".claude/skills"] {
+        write_skill_md(
+            &home.join(root_rel).join("pdd"),
+            "pdd",
+            "9.9.9",
+            "newer pdd",
+        );
+        write_skill_md(
+            &home.join(root_rel).join("autopilot"),
+            "autopilot",
+            "9.9.9",
+            "newer autopilot",
+        );
+    }
+
+    let env = base_env(&home);
+    let report = collect_doctor_report(&DoctorOptions {
+        package_root: None,
+        current_bin: Some(root.join("pdd").as_path()),
+        cwd: &cwd,
+        env: &env,
+        home: Some(&home),
+        json: false,
+        check_login_shells: false,
+        probe_timeout_ms: Some(500),
+        node_version: Some("22.16.0"),
+        system_roots: Some(&[]),
+        login_shells: Some(&[]),
+        uid_override: None,
+        spawn_override: None,
+    });
+
+    let skew_findings: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.code == "skills-newer-than-cli")
+        .collect();
+    assert_eq!(
+        skew_findings.len(),
+        1,
+        "expected a single deduplicated skills-newer-than-cli finding across both roots: {skew_findings:?}"
+    );
+    assert!(
+        skew_findings[0].message.contains("~/.agents/skills")
+            && skew_findings[0].message.contains("~/.claude/skills")
+            && skew_findings[0].message.contains(BUNDLED_VERSION)
+            && skew_findings[0].message.contains("9.9.9"),
+        "deduplicated finding must list both roots and both versions: {}",
+        skew_findings[0].message
+    );
+    assert_eq!(skew_findings[0].remediation.as_deref(), Some("pdd upgrade"));
+
+    let home_str = home.to_string_lossy().into_owned();
+    let formatted = format_doctor_report(&report, Some(&home_str));
+    assert_eq!(
+        formatted
+            .lines()
+            .filter(|l| l.contains("is older than installed PDD"))
+            .count(),
+        1,
+        "formatted doctor output should show one deduplicated skew bullet:\n{formatted}"
+    );
+    assert!(formatted.contains("fix: pdd upgrade"), "{formatted}");
+}
