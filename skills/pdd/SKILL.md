@@ -30,7 +30,7 @@ metadata:
 - **Pure code bugs:** Check ownership; state `Defect:` and `Not caught because:`. If the prompt is right, skip Step 3's pause and go to Red→Green TDD.
 - **Features & prompt bugs:** Load [references/prompting.md](references/prompting.md) + [references/stories.md](references/stories.md) (+ [product.md](references/product.md) multi-part, [ui-and-screens.md](references/ui-and-screens.md) UI — keep `.ui.svg` mockups ON). Keep **100% Truth** (`// Prompt: <path>` in first 4 KiB).
 - **3-Lane Parallel Authoring** *(fall back sequentially without subagents)*:
-  1. **Lock shared contract:** `contracts/*.md` + `product/plan.md` on multi-module apps, or a ~10-line shared spec (file paths, HTML IDs, state fields, deterministic rules) on small 1-screen apps.
+  1. **Lock shared contract:** Lock op names, error codes, `Tag#id`s, `state.*`, and `product/design.md` (via `contracts/*.md` + `product/plan.md`, or a ~10-line spec on 1-screen apps).
   2. **Fan out 3 lanes simultaneously:**
      - **Lane 1:** Prompts (`prompts/*.prompt.md`)
      - **Lane 2:** `.ui.svg` mockups (`views/*.ui.svg`, ON for UI screens)
@@ -41,9 +41,9 @@ metadata:
 
 Stay in Prompt Space for features/behavior changes until checks pass and the person approves Code Space *(pure code bugs, `small-change`, explicit `"all the way"` with green checks, or opt-out skip this pause)*:
 
-1. **Lint:** Offline `pdd lint` + optional advisory `pdd lint --ai` (exits `0` on warnings).
+1. **Draw & lint:** Run `pdd draw` (check with `pdd draw --check`), offline `pdd lint`, and optional `pdd lint --ai`.
 2. **Test:** `pdd test --jit [STORY...]` (Node 22.16+); on exit `2`/`5`, fall back to plain `pdd test` (never jump to Code Space on `--jit` failure; inspect via `pdd test --read --details`).
-3. **Run live on the Prompt Interpreter** *(keep URLs private)*: CLI `--cli` · HTTP `--serve [PORT]` · Math/data `pdd <PROMPT.md> [ARGS...]` or `--page --tab call` · UI `--page` or `--serve [PORT]`.
+3. **Run live on Prompt Interpreter** *(private URLs)*: `pdd <PROMPT.md>` with `--cli` (CLI), `--serve [PORT]` (HTTP), `[ARGS...]`/`--page --tab call` (data), or `--page` (UI).
 4. **Review & wait:** 30s reader check ([references/review.md](references/review.md); plus premise challenge for pricing/security/multi-party), share 1-screen Story/cases + lint/test/live summary, then wait for approval.
 - **Two-strike stop:** On 2 service failures (exit `5`, server `4`, unresolved `3`), pause in Prompt Space and report command, exit code, and sanitized error (`Not proved`). Keep repair loops for exit `1`.
 
@@ -52,7 +52,7 @@ Stay in Prompt Space for features/behavior changes until checks pass and the per
 Load [references/verification.md](references/verification.md) before finalizing code:
 
 - Exercise the real user surface, keep `verify.paths` current, and cover every Story criterion 1-to-1 in native tests (Red→Green TDD on bugs).
-- Run `pdd lint --diff`, native tests, safe local live checks (ask before personal credentials), and **`pdd prove`**.
+- Run `pdd draw --check`, `pdd lint --diff`, native tests, safe local live checks (ask before personal creds), and **`pdd prove`**.
 - **Independent check:** Trivial pure-code fixes (`pdd prove --base ... --expect ...`) verify in-session; non-trivial changes use a Fresh Verifier + Blind Read-Only Reviewer ([references/review.md](references/review.md)).
 
 ## Rules that never bend

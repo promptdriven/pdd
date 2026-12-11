@@ -146,7 +146,7 @@ Omitted `null` pointers auto-fill; run fast offline `pdd lint` to validate every
 |---|---|---|
 | Key-value / world | `"kv.get(/kv, key=/key)"`, `"kv.put(/kv, key=/key, value=/value)"`, `"world.read(/p)"`, `"world.write(/p, value=/v)"` | 1-line shorthands (omit `/kv` only when keys sit at root `/`; full `key-value.get\|put`, `world.read\|write` also supported) |
 | Record collection | `collection.get` / `collection.get-or-null` / `collection.merge` | `world_pointer`, `key_argument_pointer`, `item_key_pointer` (+ `value_argument_pointer` on `merge`) |
-| SQL / tables | `"sql.rows(/db)"`, `"sql.exec(/db)"` *(shorthands for `sql.execute`)* | `world_pointer`, `statement_argument_pointer` (`statement=/sql`), `parameters_argument_pointer` (`params=/params`), `result_mode: "rows"\|"execute"` *(in-memory SQLite)* |
+| SQL / tables | `"sql.rows(/db)"`, `"sql.exec(/db)"` *(shorthands for `sql.execute`)* | `world_pointer`, `statement_argument_pointer` (`statement=/sql`), `parameters_argument_pointer` (`params=/params`), `result_mode: "rows"\|"empty"` *(in-memory SQLite; also `"native"`, `"json-rows"`, `"json-row"`, `"json-value"`, `"boolean"`)* |
 | Clock | `"clock.now"` *(or `"clock.now(result=/now)"`)* | Deterministic ISO-8601 timestamp from `initial_world.clock` |
 | Blob / UTF-8 files | `"blob.read(/files)"` / `"blob.write(/files)"` / `"blob.stat(/files)"` | `world_pointer`, `path_argument_pointer` (+ `content_argument_pointer` on `write`) |
 | Varying service | `fixture.lookup` | `world_pointer` *(counter starting at `0`)*, `cases: [{args, call_index, result}]` |
@@ -154,6 +154,6 @@ Omitted `null` pointers auto-fill; run fast offline `pdd lint` to validate every
 | Peer / adapter prompt | `"fake.prompt(prompts/svc.prompt.md#op)"`, `"http.prompt(target#op)"`, `"port.prompt(target#op)"` | Optional `, max_calls=10` (target under `## Dependencies`; full object form supports `request_mapping`/`response_mapping`) |
 | Deterministic hash | `compute` (`compute.hash_utf8`, `compute.hash_json`) | Built-in `compute.*` ops are auto-bound *(keep keyed crypto/HMAC native)* |
 
-- **Peers & per-step faults:** Assert peer calls with `["calls", "internal:<peer>", "=", 1]`; inject single-step faults via step-level `"simulation_overrides"`.
+- **Peers & per-step faults:** Assert peer calls with `["calls", "internal:<peer>", "=", 1]`; inject single-step faults via step-level `"simulation_overrides": [{"operation": "<port.op>", "criterion_id": "1", "failure_quote": "<exact prompt quote>", "reason": "<why>", "binding": ...}]` (exact 5 keys; `binding` accepts any simulation shorthand or object).
 - **Owner-local commands (`--live-local`):** Run against allow-listed local commands via `pdd test <STORY> --live-local --command-manifest <path>` (manifest outside Git; add `--allow-live-writes` for confirmed writes; see `pdd test --help --all`).
 - **Dates, money & gate:** Use integer minor units ([prompting.md §4](prompting.md#4-behavioral-preservation-and-numerical-meaning)) and ISO-8601 strings with injected clocks. Follow the Prompt-Space gate (`pdd lint`, `pdd test --jit`, `pdd test --read --details`) in [SKILL.md](../SKILL.md) Step 3.

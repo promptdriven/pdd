@@ -545,3 +545,211 @@ fn pypi_console_script_is_the_same_install_as_the_wheel_native_binary() {
         );
     }
 }
+
+#[test]
+fn npm_global_setup_and_doctor_agree_on_pdd_mjs_mcp_entrypoint() {
+    for with_node_exec_path in [true, false] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        let prefix = root.join("prefix");
+        let node_modules = prefix.join("lib/node_modules/@promptdriven");
+        let pkg_root = node_modules.join("pdd");
+        let bin_dir = prefix.join("bin");
+        let fake_node = bin_dir.join("node");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        make_exec(&fake_node, "#!/bin/sh\necho v22.16.0\n");
+        let pdd_mjs = pkg_root.join("bin/pdd.mjs");
+        make_exec(&pdd_mjs, "#!/usr/bin/env node\n");
+        fs::write(
+            pkg_root.join("package.json"),
+            r#"{"name":"@promptdriven/pdd","version":"0.2.0"}"#,
+        )
+        .unwrap();
+        let native_bin = node_modules.join("pdd-linux-arm64/bin/pdd");
+        make_exec(&native_bin, "\x7fELF fake native pdd\n");
+        symlink(
+            "../lib/node_modules/@promptdriven/pdd/bin/pdd.mjs",
+            bin_dir.join("pdd"),
+        )
+        .unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+        env.insert("PDD_LAUNCHER".to_string(), "npm-native".to_string());
+        env.insert(
+            "PDD_PACKAGE_ROOT".to_string(),
+            pkg_root.to_string_lossy().into_owned(),
+        );
+        if with_node_exec_path {
+            env.insert(
+                "PDD_NODE_EXEC_PATH".to_string(),
+                fake_node.to_string_lossy().into_owned(),
+            );
+        }
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let setup_code = run_setup(
+            &RunSetupOptions {
+                package_root: Some(&pkg_root),
+                current_bin: Some(&native_bin),
+                cwd: root,
+                env: &env,
+                yes: true,
+                update: false,
+                interactive: false,
+                skills_dir: None,
+                skip_host_warnings: true,
+            },
+            Cursor::new(Vec::new()),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(
+            setup_code,
+            0,
+            "with_node_exec_path={with_node_exec_path} stderr={}",
+            String::from_utf8_lossy(&stderr)
+        );
+
+        let expected_cmd = if with_node_exec_path {
+            fake_node.to_string_lossy().into_owned()
+        } else {
+            "node".to_string()
+        };
+        let expected_mjs = pdd_mjs.to_string_lossy().into_owned();
+
+        let claude_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+        assert_eq!(claude_json["mcpServers"]["pdd"]["command"], expected_cmd);
+        assert_eq!(
+            claude_json["mcpServers"]["pdd"]["args"],
+            serde_json::json!([expected_mjs, "mcp"])
+        );
+
+        let codex_toml = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(codex_toml.contains(&expected_cmd), "{codex_toml}");
+        assert!(codex_toml.contains("bin/pdd.mjs"), "{codex_toml}");
+        assert!(
+            !codex_toml.contains("pdd-linux-arm64"),
+            "must not write internal platform binary into MCP config: {codex_toml}"
+        );
+
+        let report = collect_doctor_report(&DoctorOptions {
+            package_root: Some(&pkg_root),
+            current_bin: Some(&native_bin),
+            cwd: root,
+            env: &env,
+            home: Some(&home),
+            json: true,
+            check_login_shells: false,
+            probe_timeout_ms: Some(1_000),
+            node_version: Some("v22.16.0"),
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: Some(None),
+            spawn_override: None,
+        });
+        assert_eq!(
+            report.checks.mcp.status, "ok",
+            "with_node_exec_path={with_node_exec_path}: agents={:?} findings={:?}",
+            report.checks.mcp.agents, report.findings
+        );
+        let mcp_findings: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.check == "mcp")
+            .collect();
+        assert!(
+            mcp_findings.is_empty(),
+            "with_node_exec_path={with_node_exec_path}: expected 0 mcp findings, got {mcp_findings:?}"
+        );
+        assert!(
+            report.checks.mcp.agents.len() >= 3,
+            "expected Codex, Claude Code, Antigravity checked: {:?}",
+            report.checks.mcp.agents
+        );
+        assert!(
+            report.checks.mcp.agents.iter().all(|a| a.status == "ok"),
+            "{:?}",
+            report.checks.mcp.agents
+        );
+    }
+
+    // A standalone cargo binary that merely inherited PDD_LAUNCHER=npm-native still registers itself
+    // and passes doctor MCP health cleanly.
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let home = root.join("home");
+    let pkg_root = root.join("prefix/lib/node_modules/@promptdriven/pdd");
+    let cargo_bin = root.join("cargo/bin/pdd");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    make_exec(&pkg_root.join("bin/pdd.mjs"), "#!/usr/bin/env node\n");
+    make_exec(&cargo_bin, "\x7fELF fake cargo pdd\n");
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PATH".to_string(),
+        cargo_bin.parent().unwrap().to_string_lossy().into_owned(),
+    );
+    env.insert("PDD_LAUNCHER".to_string(), "npm-native".to_string());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    assert_eq!(
+        run_setup(
+            &RunSetupOptions {
+                package_root: Some(&pkg_root),
+                current_bin: Some(&cargo_bin),
+                cwd: root,
+                env: &env,
+                yes: true,
+                update: false,
+                interactive: false,
+                skills_dir: None,
+                skip_host_warnings: true,
+            },
+            Cursor::new(Vec::new()),
+            &mut stdout,
+            &mut stderr,
+        ),
+        0
+    );
+    let claude_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(
+        claude_json["mcpServers"]["pdd"]["command"],
+        cargo_bin.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["pdd"]["args"],
+        serde_json::json!(["mcp"])
+    );
+    let report = collect_doctor_report(&DoctorOptions {
+        package_root: Some(&pkg_root),
+        current_bin: Some(&cargo_bin),
+        cwd: root,
+        env: &env,
+        home: Some(&home),
+        json: true,
+        check_login_shells: false,
+        probe_timeout_ms: Some(1_000),
+        node_version: Some("v22.16.0"),
+        system_roots: Some(&[]),
+        login_shells: Some(&[]),
+        uid_override: Some(None),
+        spawn_override: None,
+    });
+    assert_eq!(report.checks.mcp.status, "ok", "{:?}", report.checks.mcp);
+    assert!(
+        report.findings.iter().all(|f| f.check != "mcp"),
+        "{:?}",
+        report.findings
+    );
+}

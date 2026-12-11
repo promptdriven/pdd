@@ -70,7 +70,7 @@ Read paired Stories, scenarios (`tests/*.json`), product docs, and native tests 
 
 ## What to flag
 
-1. **Story contradicting prompt:** A Story acceptance criterion or invariant (for example under `## Rules to check`) conflicts with the paired prompt rules, defaults, error codes, or domain decisions (for example under `## Domain decisions`).
+1. **Story contradicting prompt:** A Story acceptance criterion or invariant (for example under `## Rules to check`) conflicts with the paired prompt's rules, defaults, error codes, or refusal cases in the plain-prose body.
 2. **Dropped requirements:** A Story acceptance criterion, `product/map.md` or `product/plan.md` obligation, or explicit contract promise has no supporting rule in the owning prompt.
 3. **Prompt rules with no test:** A material prompt rule, failure branch, or negative invariant has no check in paired scenarios or tests — especially refusal paths that lack an unchanged-state check.
 4. **Silent scope drift:** A Story or scenario depends on outputs, flags, or error codes that the owning prompt never defines, or silently weakens a required check.
