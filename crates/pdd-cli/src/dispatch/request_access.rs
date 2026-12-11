@@ -15,9 +15,9 @@ const ENDPOINT: &str = "/v1/accounts/request-access";
 const TERMS_URL: &str = "https://promptdriven.ai/terms-of-service";
 const PRIVACY_URL: &str = "https://promptdriven.ai/privacy-policy";
 const USE_CASES: [&str; 4] = ["personal", "business", "research", "enterprise"];
-const SKIPPED: &str = "  • Skipped. Join later with `pdd request-access`.";
+const SKIPPED: &str = "  • Skipped. Request access later with `pdd request-access`.";
 const JOINED: [&str; 3] = [
-    "  ✓ You're on the PDD Cloud waitlist. We review every request by hand and email you when you're in.",
+    "  ✓ You're on the Prompt Interpreter waitlist. We review every request by hand and email you when you're in.",
     "    Check anytime with `pdd request-access --status`.",
     "    Say hi on Discord: https://discord.gg/Yp4RTh8bG7",
 ];
@@ -257,13 +257,13 @@ pub(super) fn run(options: &BTreeMap<String, OptionValue>, opts: &RunCliOptions<
 /// Lines `pdd setup` prints for an existing application; `None` when no request exists.
 pub(crate) fn setup_status_lines(snapshot: &Value) -> Option<Vec<String>> {
     match snapshot["status"].as_str()? {
-        "approved" => Some(vec!["  ✓ PDD Cloud access ready.".to_owned()]),
+        "approved" => Some(vec!["  ✓ Prompt Interpreter access active.".to_owned()]),
         "pending" => Some(vec![
-            "  • PDD Cloud access: pending review. Check anytime with `pdd request-access --status`."
+            "  • Prompt Interpreter access: pending review. Check anytime with `pdd request-access --status`."
                 .to_owned(),
         ]),
         "rejected" => {
-            let mut lines = vec!["  • PDD Cloud access: not approved.".to_owned()];
+            let mut lines = vec!["  • Prompt Interpreter access: not approved.".to_owned()];
             let reason = content(snapshot, "rejection_reason");
             if !reason.is_empty() {
                 lines.push(format!("    Reason: {reason}"));
@@ -285,50 +285,76 @@ fn offer_io<R: BufRead, W: Write>(
     if !interactive || yes {
         let _ = writeln!(
             stdout,
-            "  • Check or join the PDD Cloud waitlist anytime with `pdd request-access`."
+            "  • Check or request Prompt Interpreter access with `pdd request-access`."
         );
         return Ok(CloudAccessStatus::Skipped);
     }
     let snapshot = send(opts, "GET", None, Duration::from_secs(15))?;
-    if let Some(lines) = setup_status_lines(&snapshot) {
-        for text in lines {
-            let _ = writeln!(stdout, "{text}");
+    let current_status = snapshot["status"].as_str().unwrap_or("");
+    if matches!(current_status, "approved" | "pending") {
+        if let Some(lines) = setup_status_lines(&snapshot) {
+            for text in lines {
+                let _ = writeln!(stdout, "{text}");
+            }
         }
-        let status = match snapshot["status"].as_str() {
-            Some("approved") => CloudAccessStatus::Approved,
-            Some("pending") => CloudAccessStatus::Pending,
-            Some("rejected") => CloudAccessStatus::Rejected,
-            _ => CloudAccessStatus::Skipped,
-        };
-        return Ok(status);
+        return Ok(if current_status == "approved" {
+            CloudAccessStatus::Approved
+        } else {
+            CloudAccessStatus::Pending
+        });
+    }
+    if current_status == "rejected" {
+        if let Some(lines) = setup_status_lines(&snapshot) {
+            for text in lines {
+                let _ = writeln!(stdout, "{text}");
+            }
+        }
     }
     let version = content(&snapshot, "current_terms_version");
     let login = content(&snapshot, "github_login");
     if !login.is_empty() {
-        let _ = writeln!(stdout, "  • Join the PDD Cloud waitlist as @{login}.");
+        let _ = writeln!(stdout, "  • Request Prompt Interpreter access as @{login}.");
     }
     let _ = writeln!(stdout, "    Terms of Service ({version}): {TERMS_URL}");
     let _ = writeln!(stdout, "    Privacy Policy: {PRIVACY_URL}");
     let reply = ask_reader(
         stdin,
         stdout,
-        "  Join the PDD Cloud waitlist? This accepts the Terms and Privacy Policy. [Y/n] ",
+        "  Request Prompt Interpreter access now (or enter an invite code)? [Y/n] ",
     );
-    let consented = reply
-        .as_deref()
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "" | "y" | "yes"));
-    if !consented {
+    let Some(raw_reply) = reply else {
         let _ = writeln!(stdout, "{SKIPPED}");
-        return Ok(CloudAccessStatus::Skipped);
+        return Ok(if current_status == "rejected" {
+            CloudAccessStatus::Rejected
+        } else {
+            CloudAccessStatus::Skipped
+        });
+    };
+    let lower = raw_reply.to_ascii_lowercase();
+    if matches!(lower.as_str(), "n" | "no") {
+        let _ = writeln!(stdout, "{SKIPPED}");
+        return Ok(if current_status == "rejected" {
+            CloudAccessStatus::Rejected
+        } else {
+            CloudAccessStatus::Skipped
+        });
     }
-    let body = json!({
+    let invite_code = if matches!(lower.as_str(), "" | "y" | "yes") {
+        None
+    } else {
+        Some(raw_reply)
+    };
+    let mut body = json!({
         "accept_terms": true,
         "terms_version": version,
         "use_case": "personal",
     });
+    if let Some(code) = invite_code {
+        body["invite_code"] = json!(code);
+    }
     let result = send(opts, "POST", Some(&body), Duration::from_secs(65))?;
     if result["status"] == "approved" {
-        let _ = writeln!(stdout, "  ✓ PDD Cloud access ready.");
+        let _ = writeln!(stdout, "  ✓ Prompt Interpreter access active.");
         Ok(CloudAccessStatus::Approved)
     } else {
         for text in JOINED {
@@ -339,8 +365,8 @@ fn offer_io<R: BufRead, W: Write>(
 }
 
 /// Called by `pdd setup` Step 2 when GitHub auth is detected.
-/// Strictly advisory: never fails or blocks setup; returns `CloudAccessStatus`
-/// so Step 6 accurately reports `Needs action` when Cloud access isn't approved.
+/// Never crashes setup; returns `CloudAccessStatus` so Step 4 knows whether
+/// PDD Cloud accounts are available and Step 6 accurately reports status.
 pub(super) fn offer_from_setup_io<R: BufRead, W: Write>(
     opts: &RunCliOptions<'_>,
     interactive: bool,
@@ -353,10 +379,10 @@ pub(super) fn offer_from_setup_io<R: BufRead, W: Write>(
         Err(error) => {
             let msg = match (error.status(), error.code()) {
                 (401, _) | (_, "missing_auth_token") => {
-                    "  • Run `gh auth login`, then `pdd request-access` to join the waitlist."
+                    "  • Run `gh auth login`, then `pdd request-access` to enable Prompt Interpreter access."
                 }
                 _ => {
-                    "  • Could not reach PDD Cloud. Join the waitlist later with `pdd request-access`."
+                    "  • Could not reach Prompt Interpreter service. Request access later with `pdd request-access`."
                 }
             };
             let _ = writeln!(stdout, "{msg}");
@@ -374,13 +400,13 @@ mod tests {
         let lines = |value: Value| setup_status_lines(&value);
         assert_eq!(
             lines(json!({ "status": "approved" })),
-            Some(vec!["  ✓ PDD Cloud access ready.".to_owned()])
+            Some(vec!["  ✓ Prompt Interpreter access active.".to_owned()])
         );
         assert!(lines(json!({ "status": "pending" })).unwrap()[0].contains("pending review"));
         assert_eq!(
             lines(json!({ "status": "rejected", "rejection_reason": "Add detail" })),
             Some(vec![
-                "  • PDD Cloud access: not approved.".to_owned(),
+                "  • Prompt Interpreter access: not approved.".to_owned(),
                 "    Reason: Add detail".to_owned(),
                 "    Update it with `pdd request-access`.".to_owned(),
             ])

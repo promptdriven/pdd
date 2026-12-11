@@ -560,6 +560,7 @@ fn npm_global_setup_and_doctor_agree_on_pdd_mjs_mcp_entrypoint() {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(home.join(".codex")).unwrap();
         fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(home.join(".claude.json"), "{}\n").unwrap();
         fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
         fs::create_dir_all(&bin_dir).unwrap();
 
@@ -691,6 +692,7 @@ fn npm_global_setup_and_doctor_agree_on_pdd_mjs_mcp_entrypoint() {
     let pkg_root = root.join("prefix/lib/node_modules/@promptdriven/pdd");
     let cargo_bin = root.join("cargo/bin/pdd");
     fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::write(home.join(".claude.json"), "{}\n").unwrap();
     make_exec(&pkg_root.join("bin/pdd.mjs"), "#!/usr/bin/env node\n");
     make_exec(&cargo_bin, "\x7fELF fake cargo pdd\n");
     let mut env = BTreeMap::new();

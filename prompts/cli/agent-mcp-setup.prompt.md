@@ -46,7 +46,7 @@ Alex has Codex and Claude Code installed and runs `pdd setup`. PDD detects both 
 | Agent | Config path | Registered entry | Detected by |
 |---|---|---|---|
 | Codex | `$CODEX_HOME/config.toml` (else `~/.codex/config.toml`) | TOML `[mcp_servers.pdd]` with `command`, `args`, `default_tools_approval_mode = "approve"`, `tool_timeout_sec = 600` | Config file/dir or `codex` on `PATH` |
-| Claude Code | `$CLAUDE_CONFIG_DIR/.claude.json` (else `~/.claude.json`) | JSON `/mcpServers/pdd` with `type: "stdio"`, `command`, `args` | Config file/dir or `claude` on `PATH` |
+| Claude Code | `$CLAUDE_CONFIG_DIR/.claude.json` (else `~/.claude.json`) | JSON `/mcpServers/pdd` with `type: "stdio"`, `command`, `args` | Existing config JSON (`~/.claude.json` or `$CLAUDE_CONFIG_DIR/.claude.json`), `<claudeBase>/settings.json`, `<claudeBase>/plugins`, or `claude` on `PATH` (never a bare `~/.claude/` or `~/.claude/skills/` folder) |
 | Gemini CLI | `~/.gemini/settings.json` | JSON `/mcpServers/pdd` with `command`, `args`, `trust: true`, `timeout: 600000` | Existing `~/.gemini/settings.json` or `gemini` on `PATH` (never bare `~/.gemini/`) |
 | Antigravity (`agy`) | `~/.gemini/config/mcp_config.json` | JSON `/mcpServers/pdd` with `command`, `args` | Existing `mcp_config.json`, `~/.gemini/antigravity-cli`, or `agy` on `PATH` (never bare `~/.gemini/config`) |
 

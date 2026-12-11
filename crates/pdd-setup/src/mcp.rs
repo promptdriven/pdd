@@ -1,7 +1,7 @@
 // Prompt: prompts/cli/agent-mcp-setup.prompt.md
 
 pub use crate::agents::{load_agent_definitions, AgentDefinition};
-use crate::skills::{executable_on_path, has_antigravity_install};
+use crate::skills::{executable_on_path, has_antigravity_install, has_claude_code_install};
 use pdd_infra::fs_safe::write_atomic_private;
 use pdd_infra::path::display_path;
 use pdd_infra::subprocess::lookup_env_ci;
@@ -591,7 +591,7 @@ where
             },
         ),
         (
-            claude_dir.exists() || claude_file.exists() || executable_on_path("claude", opts.env),
+            has_claude_code_install(&home, claude_env.as_deref(), opts.env),
             McpCandidate {
                 name: "Claude Code",
                 file: claude_file.clone(),

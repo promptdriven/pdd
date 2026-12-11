@@ -444,12 +444,23 @@ fn setup_never_reports_ready_when_prereqs_or_prestaging_need_action() {
     let text = String::from_utf8_lossy(&out);
     assert_eq!(code, 0, "skills installed cleanly:\n{text}");
     assert!(!text.contains("Step 6/6 — Ready!"), "{text}");
-    assert!(text.contains("Needs action"), "{text}");
-    assert!(text.contains("pdd draw"), "{text}");
-    assert!(text.contains("pdd run <PROMPT.md|STORY|.>"), "{text}");
-    assert!(text.contains("pdd accounts add --provider"), "{text}");
+    assert!(!text.contains("Done!"), "{text}");
+    assert!(
+        text.contains("Setup incomplete — still needed:"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("pdd draw")
+            && !text.contains("pdd lint")
+            && !text.contains("pdd test"),
+        "Step 6 must not dump CLI commands:\n{text}"
+    );
+    assert!(
+        !text.contains("needed for live previews"),
+        "must not use misleading live-previews wording:\n{text}"
+    );
 
-    // Prereqs present, but runtime-client pre-staging fails -> Needs action (never Ready!), exit 0.
+    // Prereqs present, but runtime-client pre-staging fails -> Setup incomplete (never Ready!), exit 0.
     write_exec(&bin.join("git"), "#!/bin/sh\nexit 0\n");
     write_exec(&bin.join("node"), "#!/bin/sh\necho v22.16.0\n");
     let mut fail_stage = |_node_ok: bool, _out: &mut Vec<u8>| -> bool { false };
@@ -478,9 +489,9 @@ fn setup_never_reports_ready_when_prereqs_or_prestaging_need_action() {
     let text2 = String::from_utf8_lossy(&out2);
     assert_eq!(code2, 0, "skills+MCP installed cleanly:\n{text2}");
     assert!(!text2.contains("Step 6/6 — Ready!"), "{text2}");
-    assert!(text2.contains("Needs action"), "{text2}");
+    assert!(text2.contains("Setup incomplete — still needed:"), "{text2}");
     assert!(
-        text2.contains("@promptdriven/runtime-client pre-staging"),
+        text2.contains("@promptdriven/runtime-client"),
         "{text2}"
     );
 }
@@ -804,8 +815,8 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
     let text = String::from_utf8_lossy(&out);
     assert!(!text.contains("Step 6/6 — Ready!"), "{text}");
     assert!(
-        text.contains("Needs action (git)"),
-        "broken git stub must trigger Needs action: {text}"
+        text.contains("Setup incomplete — still needed:") && text.contains("git"),
+        "broken git stub must trigger Setup incomplete: {text}"
     );
 
     // Doctor reports git-broken (warn, exit 1), and ignores substring-only legacy shell comments!
@@ -896,7 +907,7 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
         (CloudAccessStatus::Pending, "pending review"),
         (CloudAccessStatus::Rejected, "not approved"),
         (CloudAccessStatus::Offline, "offline"),
-        (CloudAccessStatus::Skipped, "PDD Cloud access"),
+        (CloudAccessStatus::Skipped, "Prompt Interpreter access"),
     ] {
         let mut cloud_hook = |_: &mut Cursor<Vec<u8>>, _: &mut Vec<u8>| status;
         let mut out_c = Vec::new();
@@ -922,12 +933,12 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
         let s = String::from_utf8_lossy(&out_c);
         assert!(!s.contains("Step 6/6 — Ready!"), "{status:?}:\n{s}");
         assert!(
-            s.contains("Needs action") && s.contains(needle),
+            s.contains("Setup incomplete — still needed:") && s.contains(needle),
             "{status:?} expected {needle:?} in:\n{s}"
         );
     }
 
-    // Skipped non-interactive MCP registration (yes=false, interactive=false, detected codex config) -> Needs action!
+    // Skipped non-interactive MCP registration (yes=false, interactive=false, detected codex config) -> Setup incomplete!
     fs::create_dir_all(home.join(".codex")).unwrap();
     fs::write(home.join(".codex/config.toml"), "model = \"o3\"\n").unwrap();
     let mut approved_hook = |_: &mut Cursor<Vec<u8>>, _: &mut Vec<u8>| CloudAccessStatus::Approved;
@@ -954,7 +965,8 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
     let text_mcp = String::from_utf8_lossy(&out_mcp);
     assert!(!text_mcp.contains("Step 6/6 — Ready!"), "{text_mcp}");
     assert!(
-        text_mcp.contains("Needs action") && text_mcp.contains("MCP registration"),
+        text_mcp.contains("Setup incomplete — still needed:")
+            && text_mcp.contains("MCP registration"),
         "{text_mcp}"
     );
 
@@ -982,7 +994,10 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
     assert_eq!(code_ready, 0);
     let text_ready = String::from_utf8_lossy(&out_ready);
     assert!(
-        text_ready.contains("Step 6/6 — Ready! Two ways to work with PDD:"),
+        text_ready.contains("Step 6/6 — Ready!")
+            && text_ready.contains("pdd claude")
+            && text_ready.contains("Prompt Space")
+            && !text_ready.contains("pdd draw"),
         "{text_ready}"
     );
 
