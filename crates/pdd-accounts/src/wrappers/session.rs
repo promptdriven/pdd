@@ -3,6 +3,7 @@
 //! guarded lease heartbeat thread, signal-forwarding inherited process spawning,
 //! and fail-open/fail-closed error classification.
 
+use crate::cloud::classify::{classify_codex_exec_failure_line, CodexExecFailureMatch};
 use crate::cloud::client::heartbeat_cloud_lease;
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
@@ -15,7 +16,7 @@ use pdd_infra::subprocess::{default_is_pid_alive, signal_to_exit_code};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -633,32 +634,7 @@ fn spawn_binary(
 
     match status {
         Ok(st) => {
-            let code = if let Some(c) = st.code() {
-                c
-            } else {
-                #[cfg(unix)]
-                {
-                    if let Some(sig) = st.signal() {
-                        let name = match sig {
-                            libc::SIGINT => "SIGINT",
-                            libc::SIGTERM => "SIGTERM",
-                            libc::SIGHUP => "SIGHUP",
-                            _ => "",
-                        };
-                        if name.is_empty() {
-                            1
-                        } else {
-                            signal_to_exit_code(name)
-                        }
-                    } else {
-                        1
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    1
-                }
-            };
+            let code = exit_status_to_code(st);
             SpawnWrappedResult {
                 exit_code: code,
                 spawn_error: None,
@@ -667,6 +643,303 @@ fn spawn_binary(
         Err(err) => SpawnWrappedResult {
             exit_code: 1,
             spawn_error: Some(err.to_string()),
+        },
+    }
+}
+
+fn exit_status_to_code(st: std::process::ExitStatus) -> i32 {
+    if let Some(c) = st.code() {
+        c
+    } else {
+        #[cfg(unix)]
+        {
+            if let Some(sig) = st.signal() {
+                let name = match sig {
+                    libc::SIGINT => "SIGINT",
+                    libc::SIGTERM => "SIGTERM",
+                    libc::SIGHUP => "SIGHUP",
+                    _ => "",
+                };
+                if name.is_empty() {
+                    1
+                } else {
+                    signal_to_exit_code(name)
+                }
+            } else {
+                1
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            1
+        }
+    }
+}
+
+pub(super) const MAX_CAPTURED_STDIN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STDERR_SCAN_LINE_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Default)]
+pub(super) struct CapturedStdinState {
+    pub bytes: Vec<u8>,
+    pub eof: bool,
+    pub overflow: bool,
+}
+
+pub(super) enum TeeStdinMode {
+    Inherit,
+    CaptureAndForward(Arc<(Mutex<CapturedStdinState>, Condvar)>),
+    Replay(Vec<u8>),
+    Null,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SpawnWrappedTeeResult {
+    exit_code: i32,
+    spawn_error: Option<String>,
+    stdout_bytes: u64,
+    classified_failure: Option<CodexExecFailureMatch>,
+}
+
+impl SpawnWrappedTeeResult {
+    pub(super) fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
+    pub(super) fn spawn_error(&self) -> Option<&str> {
+        self.spawn_error.as_deref()
+    }
+
+    pub(super) fn stdout_bytes(&self) -> u64 {
+        self.stdout_bytes
+    }
+
+    pub(super) fn classified_failure(&self) -> Option<&CodexExecFailureMatch> {
+        self.classified_failure.as_ref()
+    }
+}
+
+fn update_best_failure(best: &mut Option<CodexExecFailureMatch>, line: &str) {
+    if let Some(cand) = classify_codex_exec_failure_line(line) {
+        if best
+            .as_ref()
+            .is_none_or(|cur| cand.kind.priority() > cur.kind.priority())
+        {
+            *best = Some(cand);
+        }
+    }
+}
+
+/// Spawn a non-interactive wrapped binary (e.g. `codex exec`), streaming `stdout` and `stderr`
+/// directly to the parent streams in real time while counting `stdout` bytes, scanning `stderr`
+/// lines for seat/credit/quota failures, and optionally capturing/replaying piped `stdin`.
+pub(super) fn spawn_wrapped_binary_tee(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdin_mode: TeeStdinMode,
+) -> SpawnWrappedTeeResult {
+    let _auto_guard =
+        (WRAPPER_SIGNAL_GUARD_DEPTH.load(Ordering::SeqCst) <= 0).then(WrapperSignalGuard::install);
+    let prev_sig = RECEIVED_WRAPPER_SIGNAL.load(Ordering::SeqCst);
+
+    let stdin_stdio = match stdin_mode {
+        TeeStdinMode::Inherit => Stdio::inherit(),
+        TeeStdinMode::Null => Stdio::null(),
+        TeeStdinMode::CaptureAndForward(_) | TeeStdinMode::Replay(_) => Stdio::piped(),
+    };
+
+    let mut cmd = Command::new(command);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(stdin_stdio)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let code = if err.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            };
+            let msg = if err.kind() == io::ErrorKind::NotFound {
+                format!("spawn {command} ENOENT: {err}")
+            } else {
+                err.to_string()
+            };
+            return SpawnWrappedTeeResult {
+                exit_code: code,
+                spawn_error: Some(msg),
+                stdout_bytes: 0,
+                classified_failure: None,
+            };
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        let child_pid = child.id() as libc::pid_t;
+        ACTIVE_WRAPPED_CHILD_PID.store(child_pid, Ordering::SeqCst);
+        let now_sig = RECEIVED_WRAPPER_SIGNAL.load(Ordering::SeqCst);
+        if now_sig != 0 && now_sig != prev_sig {
+            forward_signal_to_child_pid(child_pid, now_sig);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = prev_sig;
+
+    let replay_stdin_handle = match stdin_mode {
+        TeeStdinMode::CaptureAndForward(shared_state) => {
+            let mut child_stdin = child.stdin.take();
+            let _ = thread::spawn(move || {
+                let mut parent_stdin = io::stdin();
+                let mut buf = [0u8; 8192];
+                loop {
+                    match parent_stdin.read(&mut buf) {
+                        Ok(0) => {
+                            drop(child_stdin);
+                            let (lock, cvar) = &*shared_state;
+                            if let Ok(mut guard) = lock.lock() {
+                                guard.eof = true;
+                                cvar.notify_all();
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            let slice = &buf[..n];
+                            if let Some(ref mut w) = child_stdin {
+                                if w.write_all(slice).is_err() || w.flush().is_err() {
+                                    child_stdin = None;
+                                }
+                            }
+                            let (lock, _) = &*shared_state;
+                            if let Ok(mut guard) = lock.lock() {
+                                if !guard.overflow {
+                                    if guard.bytes.len() + n <= MAX_CAPTURED_STDIN_BYTES {
+                                        guard.bytes.extend_from_slice(slice);
+                                    } else {
+                                        guard.overflow = true;
+                                        guard.bytes.clear();
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            drop(child_stdin);
+                            let (lock, cvar) = &*shared_state;
+                            if let Ok(mut guard) = lock.lock() {
+                                guard.eof = true;
+                                cvar.notify_all();
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+            None
+        }
+        TeeStdinMode::Replay(bytes) => {
+            let child_stdin = child.stdin.take();
+            Some(thread::spawn(move || {
+                if let Some(mut w) = child_stdin {
+                    let _ = w.write_all(&bytes);
+                    let _ = w.flush();
+                }
+            }))
+        }
+        TeeStdinMode::Inherit | TeeStdinMode::Null => None,
+    };
+
+    let stdout_handle = child.stdout.take().map(|mut reader| {
+        thread::spawn(move || -> u64 {
+            let mut out = io::stdout();
+            let mut buf = [0u8; 8192];
+            let mut total = 0u64;
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total = total.saturating_add(n as u64);
+                        let _ = out.write_all(&buf[..n]);
+                        let _ = out.flush();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            total
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|mut reader| {
+        thread::spawn(move || -> Option<CodexExecFailureMatch> {
+            let mut err_out = io::stderr();
+            let mut buf = [0u8; 8192];
+            let mut line_buf = Vec::new();
+            let mut best: Option<CodexExecFailureMatch> = None;
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let slice = &buf[..n];
+                        let _ = err_out.write_all(slice);
+                        let _ = err_out.flush();
+                        for &b in slice {
+                            if b == b'\n' || b == b'\r' {
+                                if !line_buf.is_empty() {
+                                    let line = String::from_utf8_lossy(&line_buf);
+                                    update_best_failure(&mut best, &line);
+                                    line_buf.clear();
+                                }
+                            } else if line_buf.len() < MAX_STDERR_SCAN_LINE_BYTES {
+                                line_buf.push(b);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if !line_buf.is_empty() {
+                let line = String::from_utf8_lossy(&line_buf);
+                update_best_failure(&mut best, &line);
+            }
+            best
+        })
+    });
+
+    let status = loop {
+        match child.wait() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => break other,
+        }
+    };
+    ACTIVE_WRAPPED_CHILD_PID.store(0, Ordering::SeqCst);
+
+    if let Some(h) = replay_stdin_handle {
+        let _ = h.join();
+    }
+    let stdout_bytes = stdout_handle.and_then(|h| h.join().ok()).unwrap_or(0);
+    let classified_failure = stderr_handle.and_then(|h| h.join().ok()).flatten();
+
+    match status {
+        Ok(st) => SpawnWrappedTeeResult {
+            exit_code: exit_status_to_code(st),
+            spawn_error: None,
+            stdout_bytes,
+            classified_failure,
+        },
+        Err(err) => SpawnWrappedTeeResult {
+            exit_code: 1,
+            spawn_error: Some(err.to_string()),
+            stdout_bytes,
+            classified_failure,
         },
     }
 }

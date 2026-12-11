@@ -19,7 +19,7 @@ use pdd_setup::release::{
     check_release_notice, run_detailed_version_with_options, DetailedVersionPorts,
     ReleaseNoticeOptions,
 };
-use pdd_setup::skills::find_skills;
+use pdd_setup::skills::{find_skills, parse_abs_env_path};
 use pdd_setup::{format_retired_line, format_stale_line, run_setup, RunSetupOptions};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
@@ -69,16 +69,8 @@ pub(crate) fn dispatch_version(detailed: bool, plan: &ParsedPlan, opts: &RunCliO
     let _ = write_stdout_epipe_safe(&format!("{version}\n"));
 
     let home = resolve_home(opts.env);
-    let claude_config_dir = opts
-        .env
-        .get("CLAUDE_CONFIG_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let codex_home = opts
-        .env
-        .get("CODEX_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let claude_config_dir = parse_abs_env_path(opts.env, "CLAUDE_CONFIG_DIR");
+    let codex_home = parse_abs_env_path(opts.env, "CODEX_HOME");
     if let Ok(rows) = find_skills(
         opts.package_root,
         opts.cwd,

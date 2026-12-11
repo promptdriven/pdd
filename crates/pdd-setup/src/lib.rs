@@ -12,11 +12,10 @@ use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::path::display_path;
 use pdd_infra::subprocess::run_direct_command;
 use skills::{
-    executable_on_path, find_skills, setup_skills, RetiredSkillEntry, SetupSkillsOptions,
-    StaleSkillEntry, BUNDLED_VERSION,
+    canonical_path, executable_on_path, find_skills, is_project_skill_folder, parse_abs_env_path,
+    setup_skills, RetiredSkillEntry, SetupSkillsOptions, StaleSkillEntry, BUNDLED_VERSION,
 };
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -43,10 +42,6 @@ fn check_pdd_account_non_blocking(env: &BTreeMap<String, String>, home: &str) ->
     (true, ok)
 }
 
-fn canonical_folder(folder: &Path) -> PathBuf {
-    fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf())
-}
-
 fn is_project_folder(folder: &Path, scope: Option<&str>, cwd: &Path, home: &Path) -> bool {
     if scope == Some("project") {
         return true;
@@ -54,16 +49,7 @@ fn is_project_folder(folder: &Path, scope: Option<&str>, cwd: &Path, home: &Path
     if scope == Some("user") {
         return false;
     }
-    if !home.as_os_str().is_empty() && canonical_folder(cwd) == canonical_folder(home) {
-        return false;
-    }
-    [
-        cwd.join(".agents/skills"),
-        cwd.join(".codex/skills"),
-        cwd.join(".claude/skills"),
-    ]
-    .iter()
-    .any(|p| p == folder)
+    is_project_skill_folder(folder, cwd, home)
 }
 
 fn skill_count(folders: &[PathBuf]) -> String {
@@ -233,16 +219,8 @@ where
         }
     }
 
-    let claude_config_dir = opts
-        .env
-        .get("CLAUDE_CONFIG_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let codex_home = opts
-        .env
-        .get("CODEX_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let claude_config_dir = parse_abs_env_path(opts.env, "CLAUDE_CONFIG_DIR");
+    let codex_home = parse_abs_env_path(opts.env, "CODEX_HOME");
     let show_path = |folder: &Path| {
         display_path(
             &folder.to_string_lossy(),
@@ -304,7 +282,7 @@ where
                     );
                 }
                 if let (Some(ref found), Some(ref stale)) = (&res.found, &res.stale) {
-                    reported_stale_roots.insert(canonical_folder(found));
+                    reported_stale_roots.insert(canonical_path(found));
                     let _ = writeln!(
                         stdout,
                         "{}",
@@ -353,7 +331,7 @@ where
                         let Some(folder) = row.found.as_deref().or(row.root.as_deref()) else {
                             continue;
                         };
-                        let key = canonical_folder(folder);
+                        let key = canonical_path(folder);
                         let has_older = row.stale.as_deref() == Some("older")
                             || row.stale_skills.iter().any(|s| s.state == "older");
                         if row.found.is_some()

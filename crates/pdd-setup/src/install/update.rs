@@ -1,12 +1,15 @@
 use super::kind::{
-    canonical_dir, classify_install_kind, detect_native_pdd_binary, format_npm_install_command,
-    format_npm_uninstall_command, has_legacy_unscoped_pdd, is_native_binary,
-    is_native_binary_magic, npm_command_for_install, resolve_installed_bin_entry,
-    resolve_installed_root, scrub_volta_env, InstallClassification, PythonUpgrade,
+    canonical_dir, classify_install_kind_with_owner_uid, detect_native_pdd_binary,
+    format_npm_install_command, format_npm_uninstall_command, has_legacy_unscoped_pdd,
+    is_native_binary, is_native_binary_magic, npm_command_for_install, quote_shell_arg,
+    resolve_installed_bin_entry, resolve_installed_root, scrub_volta_env, InstallClassification,
+    PathOwnerUidFn, PythonUpgrade,
 };
 use super::path_diag::{format_host_install_warnings, DiagnoseHostOptions, ProbeSpawnFn};
 use crate::release::{is_newer_release, parse_release_version, pick_latest_release};
-use crate::skills::{find_skills, sync_owned_user_skills, SyncSkillsOptions, BUNDLED_VERSION};
+use crate::skills::{
+    find_skills, parse_abs_env_path, sync_owned_user_skills, SyncSkillsOptions, BUNDLED_VERSION,
+};
 use pdd_infra::fs_safe::{read_json_object_quiet, resolve_pdd_state_base, write_atomic_private};
 use pdd_infra::subprocess::{run_direct_command, ExecResult};
 use regex::Regex;
@@ -588,7 +591,10 @@ fn current_exe_if_pdd_binary() -> Option<PathBuf> {
 /// Classify the active CLI install, checking the running native executable BEFORE
 /// inspecting `package_root` (`PDD_PACKAGE_ROOT`) so a native Rust `pdd` binary can NEVER
 /// be misclassified as `"npm-global"` and overwritten by `npm install -g`.
-fn resolve_update_install(opts: &CliUpdateOptions<'_>) -> (InstallClassification, Option<PathBuf>) {
+fn resolve_update_install(
+    opts: &CliUpdateOptions<'_>,
+    owner_uid_override: Option<PathOwnerUidFn<'_>>,
+) -> (InstallClassification, Option<PathBuf>) {
     // When invoked through the npm launcher (`PDD_LAUNCHER=npm-native`) or the PyPI launcher
     // (`PDD_LAUNCHER=pypi-native`), `pdd update` classifies the launcher's package root (e.g.
     // `git-checkout`, `npm-global` or `pypi`). Standalone native binaries set neither and
@@ -613,7 +619,12 @@ fn resolve_update_install(opts: &CliUpdateOptions<'_>) -> (InstallClassification
             .parent()
             .and_then(|bin_dir| (bin_dir.file_name()? == "_bin").then_some(bin_dir.parent()?));
         if let Some(root) = wheel_root {
-            let install = classify_install_kind(root, opts.env, opts.uid_override);
+            let install = classify_install_kind_with_owner_uid(
+                root,
+                opts.env,
+                opts.uid_override,
+                owner_uid_override,
+            );
             if matches!(install.kind.as_str(), "pypi" | "git-checkout") {
                 return (install, None);
             }
@@ -638,7 +649,12 @@ fn resolve_update_install(opts: &CliUpdateOptions<'_>) -> (InstallClassification
             Some(native_bin),
         );
     }
-    let install = classify_install_kind(opts.package_root, opts.env, opts.uid_override);
+    let install = classify_install_kind_with_owner_uid(
+        opts.package_root,
+        opts.env,
+        opts.uid_override,
+        owner_uid_override,
+    );
     let detected_bin = if install.kind == "native-binary" {
         install
             .real_package_root
@@ -688,16 +704,8 @@ fn sync_user_skills_in_process(
     skipped_skills: &mut Vec<SkippedSkillItem>,
     failed_skills: &mut Vec<FailedSkillItem>,
 ) {
-    let claude_dir = opts
-        .env
-        .get("CLAUDE_CONFIG_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let codex_home = opts
-        .env
-        .get("CODEX_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let claude_dir = parse_abs_env_path(opts.env, "CLAUDE_CONFIG_DIR");
+    let codex_home = parse_abs_env_path(opts.env, "CODEX_HOME");
     let sync_res = sync_owned_user_skills(&SyncSkillsOptions {
         package_root: skill_pkg_root,
         home: resolved_home,
@@ -832,7 +840,16 @@ pub fn check_cli_update<WOut: Write, WErr: Write>(
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> CliUpdateResult {
-    let (install, _detected_bin) = resolve_update_install(opts);
+    check_cli_update_with_owner_uid(opts, None, stdout, stderr)
+}
+
+pub fn check_cli_update_with_owner_uid<WOut: Write, WErr: Write>(
+    opts: &CliUpdateOptions<'_>,
+    owner_uid_override: Option<PathOwnerUidFn<'_>>,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> CliUpdateResult {
+    let (install, _detected_bin) = resolve_update_install(opts, owner_uid_override);
     if let Some((tool, _)) = install.python_upgrade() {
         let _ = writeln!(stdout, "Would run: {}", tool.hint);
         return CliUpdateResult::default();
@@ -1146,6 +1163,25 @@ fn run_native_binary_update<WOut: Write, WErr: Write>(
     }
 }
 
+fn suggested_user_npm_prefix(
+    detected_prefix: Option<&Path>,
+    home: Option<&Path>,
+) -> (&'static str, &'static str) {
+    let default_target = ("~/.npm-global", "$HOME/.npm-global/bin");
+    let (Some(prefix), Some(home)) = (detected_prefix, home) else {
+        return default_target;
+    };
+    if home.as_os_str().is_empty() {
+        return default_target;
+    }
+    let default_dir = home.join(".npm-global");
+    if prefix == default_dir || canonical_dir(prefix) == canonical_dir(&default_dir) {
+        ("~/.local/npm-global", "$HOME/.local/npm-global/bin")
+    } else {
+        default_target
+    }
+}
+
 fn refuse_update(
     install: &InstallClassification,
     opts: &CliUpdateOptions<'_>,
@@ -1159,13 +1195,62 @@ fn refuse_update(
         .real_package_root
         .as_deref()
         .unwrap_or(opts.package_root);
+    let effective_home = opts
+        .home
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            opts.env
+                .get("HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(dirs::home_dir);
     let pkg_shown = crate::install::path_diag::shorten_home_path(
         &root.to_string_lossy(),
         opts.home.map(|h| h.to_string_lossy()).as_deref(),
     );
+    let fix_block = if install.kind == "unowned-prefix" {
+        let (target_prefix, target_path_expr) =
+            suggested_user_npm_prefix(install.prefix.as_deref(), effective_home.as_deref());
+        if hint.starts_with("sudo ") {
+            let installed_pkg = install.package_name.as_deref().unwrap_or_else(|| {
+                if install.is_legacy_unscoped {
+                    "pdd"
+                } else if root.ends_with("@promptdriven/pdd") {
+                    "@promptdriven/pdd"
+                } else if root.file_name().and_then(|n| n.to_str()) == Some("pdd") {
+                    "pdd"
+                } else {
+                    "@promptdriven/pdd"
+                }
+            });
+            let uninstall_cmd = match install.prefix.as_deref() {
+                Some(prefix) if !prefix.as_os_str().is_empty() => format!(
+                    "sudo npm uninstall -g --prefix {} {installed_pkg}",
+                    quote_shell_arg(&prefix.to_string_lossy())
+                ),
+                _ => format!("sudo npm uninstall -g {installed_pkg}"),
+            };
+            [
+                format!("Run `{hint}` (elevates only npm, not `pdd setup`)."),
+                format!("       Or switch to a user-owned npm prefix (`{target_prefix}`) so future upgrades need no sudo:"),
+                format!("         npm config set prefix {target_prefix}"),
+                format!("         export PATH=\"{target_path_expr}:$PATH\"  # add {target_prefix}/bin to PATH in your shell profile"),
+                "         npm install -g @promptdriven/pdd && pdd setup".to_string(),
+                format!("         {uninstall_cmd}"),
+            ]
+            .join("\n")
+        } else {
+            format!(
+                "Run `{hint}` using a user-owned npm prefix (`npm config set prefix {target_prefix}`, then add `{target_prefix}/bin` to `PATH`), or upgrade as the directory owner."
+            )
+        }
+    } else {
+        format!("Run `{hint}`.")
+    };
     let _ = writeln!(
         stderr,
-        "pdd update skips {} ({pkg_shown}).\n  Invariant: pdd update requires a supported, user-owned installation.\n  Fix: Run `{hint}`.\n  Rerun: pdd --version",
+        "pdd update skips {} ({pkg_shown}).\n  Invariant: pdd update requires a supported, user-owned installation.\n  Fix: {fix_block}\n  Rerun: pdd --version",
         skip_label(&install.kind),
     );
     CliUpdateResult {
@@ -1292,6 +1377,15 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> CliUpdateResult {
+    run_cli_update_with_owner_uid(opts, None, stdout, stderr)
+}
+
+pub fn run_cli_update_with_owner_uid<WOut: Write, WErr: Write>(
+    opts: &CliUpdateOptions<'_>,
+    owner_uid_override: Option<PathOwnerUidFn<'_>>,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> CliUpdateResult {
     static EEXIST_RE: OnceLock<Regex> = OnceLock::new();
     let eexist_re = EEXIST_RE.get_or_init(|| Regex::new(r"\bEEXIST\b").expect("valid regex"));
 
@@ -1307,7 +1401,7 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
         .or_else(dirs::home_dir)
         .unwrap_or_default();
 
-    let (install, detected_bin) = resolve_update_install(opts);
+    let (install, detected_bin) = resolve_update_install(opts, owner_uid_override);
     if let Some((tool, venv)) = install.python_upgrade() {
         let root = install
             .real_package_root
