@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/cli-update.prompt.md
+
 use super::kind::is_native_binary_magic;
 use pdd_infra::fs_safe::write_atomic_private;
 use serde_json::Value;

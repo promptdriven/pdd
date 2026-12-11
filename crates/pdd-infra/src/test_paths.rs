@@ -131,7 +131,7 @@ fn has_test_dir_segment(path: &str) -> bool {
 /// `crates/pdd-infra/src/test_paths.rs`) follow snake_case naming and are
 /// production modules, not standalone test suites (which live in `tests/` or use `.test.rs`).
 fn is_production_rust_src_module(path: &str) -> bool {
-    if path.len() < 3 || !path[path.len() - 3..].eq_ignore_ascii_case(".rs") {
+    if !crate::path::ends_with_ascii_ci(path, ".rs") {
         return false;
     }
     let parts: Vec<&str> = path.split('/').collect();
@@ -196,7 +196,7 @@ fn is_non_scenario_json_name(base: &str) -> bool {
 }
 
 pub fn is_candidate_scenario_json_path(rel_path: &str, allow_dunder_tests: bool) -> bool {
-    if rel_path.len() < 5 || !rel_path[rel_path.len() - 5..].eq_ignore_ascii_case(".json") {
+    if !crate::path::ends_with_ascii_ci(rel_path, ".json") {
         return false;
     }
     let normalized = rel_path.replace('\\', "/");
@@ -758,4 +758,18 @@ pub fn detect_pytest_config_edits(
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_ascii_paths_do_not_panic_on_suffix_checks() {
+        assert!(!is_candidate_scenario_json_path("docs/设计.md", true));
+        assert!(!is_candidate_scenario_json_path("设计.md", true));
+        assert!(is_candidate_scenario_json_path("tests/设计.json", true));
+        assert!(!is_test_owned_path_match("src/设计.rs"));
+        assert!(!is_test_owned_path_match("docs/设计.md"));
+    }
 }

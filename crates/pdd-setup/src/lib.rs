@@ -39,12 +39,24 @@ fn normalize_mcp_node_exec_path(raw: &str, is_file: impl Fn(&Path) -> bool) -> O
     if norm.contains("fnm_multishells") {
         return None;
     }
-    for (cellar_prefix, stable_bin) in [
-        ("/opt/homebrew/Cellar/node/", "/opt/homebrew/bin/node"),
-        ("/usr/local/Cellar/node/", "/usr/local/bin/node"),
-    ] {
-        if norm.starts_with(cellar_prefix) && is_file(Path::new(stable_bin)) {
-            return Some(stable_bin.to_string());
+    for prefix in ["/opt/homebrew", "/usr/local"] {
+        let unversioned_cellar = format!("{prefix}/Cellar/node/");
+        if norm.starts_with(&unversioned_cellar) {
+            let stable_bin = format!("{prefix}/bin/node");
+            if is_file(Path::new(&stable_bin)) {
+                return Some(stable_bin);
+            }
+        }
+        let versioned_cellar = format!("{prefix}/Cellar/node@");
+        if let Some(rest) = norm.strip_prefix(&versioned_cellar) {
+            if let Some((major, _)) = rest.split_once('/') {
+                if !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()) {
+                    let stable_bin = format!("{prefix}/opt/node@{major}/bin/node");
+                    if is_file(Path::new(&stable_bin)) {
+                        return Some(stable_bin);
+                    }
+                }
+            }
         }
     }
     if let Some(idx) = norm.find("/.volta/tools/image/node/") {
@@ -638,6 +650,14 @@ where
                         skill_names(&res.installed)
                     );
                 }
+                if !res.collisions.is_empty() {
+                    let _ = writeln!(
+                        stdout,
+                        "Warning: skipped {} in {} because an existing non-PDD skill folder with the same name was found (left untouched).",
+                        skill_names(&res.collisions),
+                        show_path(&res.root)
+                    );
+                }
                 if let Some(ref err) = res.error {
                     let _ = writeln!(
                         stderr,
@@ -919,8 +939,12 @@ mod mcp_node_path_tests {
         let existing: HashSet<&str> = [
             "/opt/homebrew/Cellar/node/22.16.0/bin/node",
             "/opt/homebrew/bin/node",
+            "/opt/homebrew/Cellar/node@22/22.18.0/bin/node",
+            "/opt/homebrew/opt/node@22/bin/node",
             "/usr/local/Cellar/node/22.16.0/bin/node",
             "/usr/local/bin/node",
+            "/usr/local/Cellar/node@22/22.18.0/bin/node",
+            "/usr/local/opt/node@22/bin/node",
             "/Users/dev/.volta/tools/image/node/22.16.0/bin/node",
             "/Users/dev/.volta/bin/node",
             "/var/folders/xx/fnm_multishells/12345_1700000000/bin/node",
@@ -936,10 +960,22 @@ mod mcp_node_path_tests {
                 .as_deref(),
             Some("/opt/homebrew/bin/node")
         );
+        // 1b. Apple Silicon Homebrew versioned Cellar node@22 -> /opt/homebrew/opt/node@22/bin/node
+        assert_eq!(
+            normalize_mcp_node_exec_path("/opt/homebrew/Cellar/node@22/22.18.0/bin/node", has)
+                .as_deref(),
+            Some("/opt/homebrew/opt/node@22/bin/node")
+        );
         // 2. Intel Homebrew Cellar -> /usr/local/bin/node
         assert_eq!(
             normalize_mcp_node_exec_path("/usr/local/Cellar/node/22.16.0/bin/node", has).as_deref(),
             Some("/usr/local/bin/node")
+        );
+        // 2b. Intel Homebrew versioned Cellar node@22 -> /usr/local/opt/node@22/bin/node
+        assert_eq!(
+            normalize_mcp_node_exec_path("/usr/local/Cellar/node@22/22.18.0/bin/node", has)
+                .as_deref(),
+            Some("/usr/local/opt/node@22/bin/node")
         );
         // 3. Volta version-pinned image -> <prefix>/.volta/bin/node
         assert_eq!(
@@ -1018,5 +1054,65 @@ mod mcp_node_path_tests {
         );
         let (cmd2, _) = resolve_mcp_command_and_args(Some(&platform_bin), Some(&pkg_root), &env);
         assert_eq!(cmd2, "node");
+    }
+
+    #[test]
+    fn setup_reports_unmarked_autopilot_collision_without_overwriting_or_suggesting_npx() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cwd = tmp.path().join("repo");
+        let custom_dir = tmp.path().join("skills");
+        let user_autopilot = custom_dir.join("autopilot");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&user_autopilot).unwrap();
+        let user_content = "---\nname: autopilot\n---\nMy own unrelated autopilot skill.\n";
+        std::fs::write(user_autopilot.join("SKILL.md"), user_content).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert("PATH".to_string(), String::new());
+
+        let skills_dir_str = custom_dir.to_string_lossy().into_owned();
+        let opts = RunSetupOptions {
+            package_root: None,
+            cwd: &cwd,
+            env: &env,
+            current_bin: None,
+            skills_dir: Some(&skills_dir_str),
+            yes: true,
+            update: false,
+            interactive: false,
+            skip_host_warnings: true,
+        };
+
+        // Run twice: first installs `pdd`, second re-checks existing `pdd` + user `autopilot`.
+        for run_idx in 0..2 {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = run_setup(&opts, std::io::Cursor::new(""), &mut stdout, &mut stderr);
+            assert_eq!(
+                code,
+                0,
+                "run {run_idx} stderr={}",
+                String::from_utf8_lossy(&stderr)
+            );
+            let out = String::from_utf8_lossy(&stdout);
+            assert!(
+                out.contains("Warning: skipped autopilot in")
+                    && out.contains("existing non-PDD skill folder"),
+                "run {run_idx} should report name collision warning: {out}"
+            );
+            assert!(
+                !out.contains("npx skills add"),
+                "run {run_idx} must never suggest npx overwrite for user skill: {out}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(user_autopilot.join("SKILL.md")).unwrap(),
+                user_content,
+                "user's unmarked autopilot skill must remain untouched"
+            );
+            assert!(custom_dir.join("pdd/SKILL.md").is_file());
+        }
     }
 }

@@ -31,15 +31,16 @@ pub struct ResetCommandInput<'a> {
 }
 
 pub fn is_autopilot_reset_blocked(cwd: &Path, env: &BTreeMap<String, String>) -> bool {
+    let has_non_empty = |key: &str| env.get(key).is_some_and(|s| !s.trim().is_empty());
     let in_automated_run = env.get("PDD_AUTOPILOT_RUN").map(String::as_str) == Some("1")
         || env.get("PDD_AUTOPILOT_WORKER").map(String::as_str) == Some("1")
         || env.get("PDD_CLOUD_STEP_ISOLATED").map(String::as_str) == Some("1")
-        || env
-            .get("PDD_AUTOPILOT_CONTEXT")
-            .is_some_and(|s| !s.trim().is_empty())
-        || env
-            .get("PDD_AGENT_SESSION")
-            .is_some_and(|s| !s.trim().is_empty());
+        || has_non_empty("PDD_AUTOPILOT_CONTEXT")
+        || has_non_empty("PDD_AGENT_SESSION")
+        || has_non_empty("CLAUDECODE")
+        || has_non_empty("CODEX_CI")
+        || has_non_empty("CODEX_THREAD_ID")
+        || has_non_empty("CODEX_MANAGED_BY_NPM");
     if !in_automated_run {
         return false;
     }

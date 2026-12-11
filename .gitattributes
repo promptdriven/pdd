@@ -2,6 +2,7 @@
 # Linguist until an upstream language definition exists; see #3731).
 prompts/*.prompt.md linguist-detectable=true
 prompts/**/*.prompt.md linguist-detectable=true
+*.prompt.svg linguist-generated=true eol=lf
 
 # Third-party vendored TOML parser (smol-toml, BSD-3-Clause).
 src/shared/toml/** linguist-vendored

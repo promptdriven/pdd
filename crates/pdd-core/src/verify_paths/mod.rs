@@ -1028,10 +1028,10 @@ pub fn load_verify_config(root: &Path, git_ref: Option<&str>) -> VerifyConfig {
         if ls.ok() {
             let entry = ls.stdout_utf8();
             let trimmed = entry.trim();
-            if !trimmed.is_empty()
-                && !trimmed.starts_with("100644 ")
-                && !trimmed.starts_with("100755 ")
-            {
+            if trimmed.is_empty() {
+                return VerifyConfig::empty(Some(src), VerifyLoadStatus::Absent);
+            }
+            if !trimmed.starts_with("100644 ") && !trimmed.starts_with("100755 ") {
                 return VerifyConfig::empty(Some(src), VerifyLoadStatus::Unreadable);
             }
         }

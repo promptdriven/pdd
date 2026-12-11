@@ -32,7 +32,9 @@ use pdd_core::prompt_meta::count_file_lines;
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, read_safe_utf8, ReadStatus, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_exec, git_files, split_null_tokens, walk_workspace_files};
-use pdd_infra::path::{is_canonical_repo_path, is_secret_path, posix_basename};
+use pdd_infra::path::{
+    is_canonical_repo_path, is_secret_path, posix_basename, strip_suffix_ascii_ci,
+};
 use pdd_infra::redact::{format_diagnostic_line, format_teaching_detail, DiagnosticSpec};
 use pdd_infra::test_paths::looks_like_pdd_scenario_text;
 use serde::Serialize;
@@ -119,11 +121,7 @@ where
             continue;
         }
         let base = posix_basename(rel);
-        let stem = if base.len() >= 3 && base[base.len() - 3..].eq_ignore_ascii_case(".md") {
-            &base[..base.len() - 3]
-        } else {
-            base
-        };
+        let stem = strip_suffix_ascii_ci(base, ".md").unwrap_or(base);
         by_stem
             .entry(stem.to_string())
             .or_default()
@@ -149,13 +147,7 @@ where
         ) {
             continue;
         }
-        let base = if file_name.len() >= 5
-            && file_name[file_name.len() - 5..].eq_ignore_ascii_case(".json")
-        {
-            &file_name[..file_name.len() - 5]
-        } else {
-            file_name
-        };
+        let base = strip_suffix_ascii_ci(file_name, ".json").unwrap_or(file_name);
         if base == "cases" || base.ends_with("-cases") {
             continue;
         }
@@ -472,11 +464,7 @@ fn resolve_target_stories(
             continue;
         }
         let base = posix_basename(f);
-        let stem = if base.len() >= 3 && base[base.len() - 3..].eq_ignore_ascii_case(".md") {
-            &base[..base.len() - 3]
-        } else {
-            base
-        };
+        let stem = strip_suffix_ascii_ci(base, ".md").unwrap_or(base);
         by_stem.entry(stem.to_string()).or_default().push(f.clone());
     }
     let infer_story = |doc: &Value, scenario_path: &str| -> Option<String> {

@@ -51,6 +51,8 @@ pub fn git_exec(cwd: &Path, args: &[&str]) -> GitOutput {
     match Command::new("git")
         .args(args)
         .current_dir(cwd)
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

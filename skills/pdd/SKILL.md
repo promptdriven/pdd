@@ -26,11 +26,11 @@ metadata:
 
 ## Step 2 — Author Prompt Space first (zero implementation code)
 
-- **Prompt Space only:** For new apps/features, write **zero** implementation code (`index.html`, `src/`, etc.) before Step 3 approval. Deliver `prompts/*.prompt.md`, `.prompt.svg` (`pdd draw`), `views/*.ui.svg` (UI screens), `user_stories/*.md`, and paired `tests/<story>.json`.
+- **Prompt Space only:** Write **zero** implementation code (`index.html`, `src/`, etc.) before Step 3 approval. Deliver `prompts/*.prompt.md`, `.prompt.svg` (`pdd draw`), `views/*.ui.svg` (UI screens), `user_stories/*.md`, and paired `tests/<story>.json`.
 - **Bugs:** Fix defect + missing guard. If the prompt is right, state `Defect:` + `Not caught because:` and go straight to Red→Green TDD.
-- **Load guides:** [prompting.md](references/prompting.md) + [stories.md](references/stories.md) (+ [product.md](references/product.md) multi-part, [ui-and-screens.md](references/ui-and-screens.md) UI). Keep **100% Truth** (`// Prompt: <path>` in first 4 KiB).
-- **3-Lane Parallel Authoring** *(run sequentially without subagents)*:
-  1. **Lock shared contract:** Op names, error codes, `Tag#id`s, `state.*`, and `product/design.md` (`contracts/*.md` + `product/plan.md`, or a ~10-line spec for 1-screen apps).
+- **Read guides before writing any prompt or test:** [prompting.md](references/prompting.md) + [stories.md](references/stories.md) (+ [product.md](references/product.md) multi-part, [ui-and-screens.md](references/ui-and-screens.md) UI). Keep **100% Truth** (`// Prompt: <path>` in first 4 KiB).
+- **3-Lane Parallel Authoring** *(if subagents are unavailable, run the lanes in order)*:
+  1. **Lock shared contract:** Op names, error codes, `Tag#id`s, `state.*` (`contracts/*.md` + `product/plan.md` for multi-part, `product/design.md` for 2+ screens, or a ~10-line spec for 1-screen apps).
   2. **Fan out 3 lanes:** (1) `prompts/*.prompt.md`, (2) `views/*.ui.svg` (UI screens), (3) `user_stories/*.md` then `tests/<story>.json` sequentially in one subagent so ACs and assertions stay aligned.
   3. **Verify:** Run `pdd draw` + `pdd lint`.
 
@@ -38,7 +38,7 @@ metadata:
 
 Stay strictly in Prompt Space — write no implementation code until checks pass and the person approves Code Space *(pure code bugs, `small-change`, explicit `"all the way"` with green checks, or opt-out skip this pause)*:
 
-1. **Draw & lint:** Run `pdd draw` (check with `pdd draw --check`), offline `pdd lint`, and optional `pdd lint --ai`. If asked to stop after `pdd lint` (skipping `pdd test`/preview), commit Prompt Space files only and stop.
+1. **Draw & lint:** Run `pdd draw` (check with `pdd draw --check`), offline `pdd lint`, and optional `pdd lint --ai`. If asked to stop after `pdd lint`, commit Prompt Space files and stop.
 2. **Test:** `pdd test --jit [STORY...]` (Node 22.16+); on exit `2`/`5`, fall back to `pdd test` (never jump to Code Space on `--jit` failure; inspect via `pdd test --read --details`).
 3. **Prompt Interpreter** *(private URLs)*: `pdd <PROMPT.md>` with `--cli`, `--serve [PORT]`, `[ARGS...]`/`--page --tab call`, or `--page` (UI).
 4. **Review & wait:** 30s reader check ([review.md](references/review.md); premise challenge for pricing/security/multi-party), share 1-screen summary, wait.

@@ -9,8 +9,8 @@ use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_safe_head_utf8, read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::git_show;
 use pdd_infra::path::{
-    is_canonical_repo_path, is_secret_path, join_posix, normalize_posix_path, posix_basename,
-    posix_dirname, rel_posix,
+    ends_with_ascii_ci, is_canonical_repo_path, is_secret_path, join_posix, normalize_posix_path,
+    posix_basename, posix_dirname, rel_posix, strip_suffix_ascii_ci,
 };
 use regex::Regex;
 use serde::Serialize;
@@ -176,8 +176,7 @@ fn extract_prompt_svg_targets(prompt_text: &str, prompt_path: &str) -> Vec<Strin
             .trim();
         if stripped.is_empty()
             || scheme_re.is_match(stripped)
-            || stripped.len() < 7
-            || !stripped[stripped.len() - 7..].eq_ignore_ascii_case(".ui.svg")
+            || !ends_with_ascii_ci(stripped, ".ui.svg")
         {
             return;
         }
@@ -251,12 +250,7 @@ fn infer_story_for_scenario(
     if non_scenario_json_name_re().is_match(file_name) {
         return None;
     }
-    let base =
-        if file_name.len() >= 5 && file_name[file_name.len() - 5..].eq_ignore_ascii_case(".json") {
-            &file_name[..file_name.len() - 5]
-        } else {
-            file_name
-        };
+    let base = strip_suffix_ascii_ci(file_name, ".json").unwrap_or(file_name);
     let mut owners = Vec::new();
     if by_stem.contains_key(base) {
         owners.push(base);
@@ -371,37 +365,31 @@ fn match_target_words(
             }
         }
         if !found && !stripped.contains('/') {
-            let lower = stripped.to_ascii_lowercase();
-            let has_prompt_ext = lower.ends_with(".prompt.md");
-            let has_md_ext = !has_prompt_ext && lower.ends_with(".md");
-            let has_json_ext = lower.ends_with(".json");
+            let prompt_slug = strip_suffix_ascii_ci(stripped, ".prompt.md");
+            let md_slug = if prompt_slug.is_none() {
+                strip_suffix_ascii_ci(stripped, ".md")
+            } else {
+                None
+            };
+            let json_slug = strip_suffix_ascii_ci(stripped, ".json");
+            let has_prompt_ext = prompt_slug.is_some();
+            let has_md_ext = md_slug.is_some();
+            let has_json_ext = json_slug.is_some();
             let allow_story = !has_prompt_ext && !has_json_ext;
             let allow_scenario = !has_prompt_ext && !has_md_ext;
             let allow_prompt = !has_md_ext && !has_json_ext;
-            let slug = if has_prompt_ext {
-                &stripped[..stripped.len() - 10]
-            } else if has_md_ext {
-                &stripped[..stripped.len() - 3]
-            } else if has_json_ext {
-                &stripped[..stripped.len() - 5]
-            } else {
-                stripped
-            };
+            let slug = prompt_slug.or(md_slug).or(json_slug).unwrap_or(stripped);
             for f in &non_fixture_allowed {
                 let base = posix_basename(f);
-                let base_lower = base.to_ascii_lowercase();
                 let matches_slug = (allow_story
                     && is_lintable_story_path(f)
-                    && base_lower.ends_with(".md")
-                    && &base[..base.len() - 3] == slug)
+                    && strip_suffix_ascii_ci(base, ".md") == Some(slug))
                     || (allow_scenario
                         && is_scenario_json_path(f)
-                        && base_lower.ends_with(".json")
-                        && &base[..base.len() - 5] == slug)
+                        && strip_suffix_ascii_ci(base, ".json") == Some(slug))
                     || (allow_prompt
                         && f.ends_with(".prompt.md")
-                        && base_lower.ends_with(".prompt.md")
-                        && &base[..base.len() - 10] == slug);
+                        && strip_suffix_ascii_ci(base, ".prompt.md") == Some(slug));
                 if matches_slug {
                     matched.insert((*f).clone());
                     found = true;
@@ -840,11 +828,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
     let mut story_by_stem: HashMap<String, Vec<String>> = HashMap::new();
     for f in &all_stories {
         let base = posix_basename(f);
-        let stem = if base.len() >= 3 && base[base.len() - 3..].eq_ignore_ascii_case(".md") {
-            &base[..base.len() - 3]
-        } else {
-            base
-        };
+        let stem = strip_suffix_ascii_ci(base, ".md").unwrap_or(base);
         story_by_stem
             .entry(stem.to_string())
             .or_default()
@@ -901,13 +885,9 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             }
         }
         let base_name = posix_basename(sc);
-        let base_stem = if base_name.len() >= 5
-            && base_name[base_name.len() - 5..].eq_ignore_ascii_case(".json")
-        {
-            base_name[..base_name.len() - 5].to_string()
-        } else {
-            base_name.to_string()
-        };
+        let base_stem = strip_suffix_ascii_ci(base_name, ".json")
+            .unwrap_or(base_name)
+            .to_string();
         let idx = scenario_index.len();
         scenario_index.push(ScenarioRec {
             path: sc.clone(),
@@ -934,9 +914,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
 
     let needs_reverse_deps = !deleted_or_renamed_old_paths.is_empty()
         || direct_files.iter().any(|p| {
-            p.ends_with(".prompt.md")
-                || is_contract_doc_path(p)
-                || (p.len() >= 7 && p[p.len() - 7..].eq_ignore_ascii_case(".ui.svg"))
+            p.ends_with(".prompt.md") || is_contract_doc_path(p) || ends_with_ascii_ci(p, ".ui.svg")
         });
     let mut reverse_dep_prompts: HashMap<String, HashSet<String>> = HashMap::new();
     let mut reverse_svg_prompts: HashMap<String, HashSet<String>> = HashMap::new();
@@ -1185,7 +1163,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             }
             continue;
         }
-        if seed.len() >= 7 && seed[seed.len() - 7..].eq_ignore_ascii_case(".ui.svg") {
+        if ends_with_ascii_ci(seed, ".ui.svg") {
             if let Some(callers) = reverse_svg_prompts.get(seed) {
                 for caller in callers {
                     add_prompt(caller, &mut prompts);
@@ -1269,11 +1247,9 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         let old_story_slug = if is_lintable_story_path(old_path) {
             let base = posix_basename(old_path);
             Some(
-                if base.len() >= 3 && base[base.len() - 3..].eq_ignore_ascii_case(".md") {
-                    base[..base.len() - 3].to_string()
-                } else {
-                    base.to_string()
-                },
+                strip_suffix_ascii_ci(base, ".md")
+                    .unwrap_or(base)
+                    .to_string(),
             )
         } else {
             None
