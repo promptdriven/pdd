@@ -964,16 +964,13 @@ dependencies = [
 name = "pdd-prove"
 version = "0.1.68"
 dependencies = [
- "libc",
  "pdd-core",
  "pdd-infra",
  "pdd-lint",
  "regex",
- "roxmltree",
  "serde",
  "serde_json",
  "tempfile",
- "toml",
 ]
 
 [[package]]

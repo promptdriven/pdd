@@ -385,6 +385,8 @@ pub(crate) fn dispatch_vector_export(plan: &ParsedPlan, opts: &RunCliOptions<'_>
 pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let explicit_timeout_minutes =
         opt_str(&plan.options, "--timeout").and_then(|s| s.parse::<i32>().ok());
+    let focused_command = opt_str(&plan.options, "--focused").map(String::from);
+    let focused = plan.options.contains_key("--focused");
     let req = ProveRequest {
         cwd: opts.cwd,
         base: opt_str(&plan.options, "--base"),
@@ -397,12 +399,17 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         env: opts.env,
     };
     let prove_opts = ProveOptions {
-        focused: has_flag(&plan.options, "--focused"),
+        focused,
+        focused_command,
+        include_untracked: has_flag(&plan.options, "--include-untracked"),
+        trust_base: has_flag(&plan.options, "--trust-base"),
         require_clean: has_flag(&plan.options, "--require-clean"),
         verbose: has_flag(&plan.options, "--verbose"),
+        exact_base: has_flag(&plan.options, "--exact-base"),
+        no_overlay: has_flag(&plan.options, "--no-overlay"),
+        expect_match: opt_str(&plan.options, "--expect-match").map(String::from),
         explicit_timeout_minutes,
-        idle_timeout_ms: None,
-        repeat_loop_threshold: None,
+        timeout_ms_override: None,
     };
     run_prove_with_options(&req, &prove_opts).exit_code
 }

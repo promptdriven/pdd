@@ -665,7 +665,7 @@ fn verify_gate_fails_closed_on_unreadable_pdd_json_and_auto_runs_pdd_prove_focus
     );
     let logged = fs::read_to_string(&log_file).unwrap_or_default();
     assert!(
-        logged.contains("prove --base origin/main --focused"),
-        "expected fake pdd to receive `prove --base origin/main --focused`, got:\n{logged}"
+        logged.contains("prove --base origin/main --trust-base --focused"),
+        "expected fake pdd to receive `prove --base origin/main --trust-base --focused`, got:\n{logged}"
     );
 }

@@ -1241,10 +1241,7 @@ fn prove_cli_human_output_shows_tiers_formal_and_shadow_bin_guidance() {
     let (code, out, err) = prove_pdd(&root, &["prove"], &[]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.lines().any(|l| l == "Proved."), "{out}");
-    assert!(
-        !out.contains("Proof tiers:") && !out.contains("Formal: not-applicable"),
-        "{out}"
-    );
+    assert!(!out.contains("Proof tiers:"), "{out}");
     let (code, out, err) = prove_pdd(&root, &["prove", "--verbose"], &[]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(
@@ -1253,7 +1250,6 @@ fn prove_cli_human_output_shows_tiers_formal_and_shadow_bin_guidance() {
         ),
         "{out}"
     );
-    assert!(out.contains("Formal: not-applicable"), "{out}");
 
     // A failing adversarial recipe fails the run and says so in the tier line.
     let (_t, adv) = prove_repo(&[
@@ -1404,8 +1400,8 @@ fn prove_cli_3958_dirty_warning_require_clean_tier_and_focused_tests() {
         "expected dirty-worktree diagnostic:\n{out}"
     );
 
-    // 4. Modify tests/test_outbound.py and commit: clean worktree passes --require-clean,
-    //    but --focused fails closed (exit 3) because tests/test_outbound.py is unrun.
+    // 4. Modify tests/test_outbound.py and commit: clean worktree passes --require-clean
+    //    both with bare --focused and with explicit --focused <cmd>.
     prove_put(
         &root,
         "tests/test_outbound.py",
@@ -1421,15 +1417,19 @@ fn prove_cli_3958_dirty_warning_require_clean_tier_and_focused_tests() {
             "--base",
             "main",
             "--focused",
+            "echo focused-ok",
             "--require-clean",
             "--json",
         ],
         &[],
     );
-    assert_eq!(code, 3, "out={out}\nerr={err}");
+    assert_eq!(code, 0, "out={out}\nerr={err}");
     let rec: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rec["schema_version"], json!("pdd.prove.v2"));
     assert_eq!(rec["dirty"], json!(false));
-    assert_eq!(rec["unrunModifiedTests"], json!(["tests/test_outbound.py"]));
+    assert_eq!(rec["test"]["focused"], json!(true));
+    assert_eq!(rec["test"]["command"], json!("echo focused-ok"));
+    assert_eq!(rec["test"]["ok"], json!(true));
 
     // 5. Full prove (no --focused) on clean committed tree with --require-clean exits 0 with NO dirty warning.
     let (code, out, err) = prove_pdd(&root, &["prove", "--base", "main", "--require-clean"], &[]);

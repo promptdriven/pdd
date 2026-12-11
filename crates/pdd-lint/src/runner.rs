@@ -544,32 +544,23 @@ fn run_lint(
     let single_scenario_target = !is_diff_requested
         && matches!(req.words, [word] if word.ends_with(".json"))
         && scope.direct_files().len() == 1;
-    match runtime_findings(
+    if let Err(error) = apply_runtime_findings(
         &root,
         &effective_files,
         &scope,
         &project,
         single_scenario_target,
+        &mut problems,
+        &mut warnings,
+        &mut findings,
     ) {
-        Ok(runtime) => {
-            for finding in runtime {
-                if finding.severity() == "error" {
-                    problems.push(finding.formatted().to_string());
-                } else {
-                    warnings.push(finding.formatted().to_string());
-                }
-                findings.push(finding);
-            }
-        }
-        Err(error) => {
-            return write_lint_failure(
-                req.json,
-                metrics,
-                &format!("Local lint failed. Reason: {}", error.message()),
-                stdout_buf,
-                stderr_buf,
-            );
-        }
+        return write_lint_failure(
+            req.json,
+            metrics,
+            &format!("Local lint failed. Reason: {}", error.message()),
+            stdout_buf,
+            stderr_buf,
+        );
     }
 
     let exit_code = if problems.is_empty() { 0 } else { 1 };
@@ -795,4 +786,96 @@ fn runtime_findings(
         }
     }
     Ok(findings)
+}
+
+/// Result of running the unified offline lint gate (structural rules + Story coverage +
+/// runtime preflight), shared identically by `pdd lint`, `pdd lint --ai` Tier 0, and `pdd prove`.
+#[derive(Debug, Clone)]
+pub struct OfflineLintGateResult {
+    pub ok: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub findings: Vec<LintFinding>,
+    pub untrusted_config_overrides: Vec<String>,
+}
+
+/// Execute the full offline lint gate (`lint_repo_project_with_svg` + `runtime_findings`
+/// including Story coverage `unchecked-criteria` and runtime preflight refusals).
+pub fn run_offline_lint_gate(
+    root: &Path,
+    scope: &mut LintScope,
+    trust_base_ref: Option<&str>,
+    enforce_base_trust: bool,
+    include_svg: bool,
+    single_scenario_target: bool,
+) -> Result<OfflineLintGateResult, WorkspaceError> {
+    let effective_files = scope.effective_files().to_vec();
+    let project = lint_repo_project_with_svg(
+        ProjectLintRequest {
+            root,
+            files: Some(&effective_files),
+            prompt_paths: None,
+            test_paths: None,
+            scope: Some(scope),
+            config: None,
+            workspace_policy: None,
+            trust_base_ref,
+            enforce_base_trust,
+            require_full_story_criteria: false,
+        },
+        include_svg,
+    );
+
+    let mut errors = project.errors().to_vec();
+    let mut warnings = project.warnings().to_vec();
+    let mut findings = project.findings().to_vec();
+    let untrusted_config_overrides = project.untrusted_config_overrides().to_vec();
+
+    apply_runtime_findings(
+        root,
+        &effective_files,
+        scope,
+        &project,
+        single_scenario_target,
+        &mut errors,
+        &mut warnings,
+        &mut findings,
+    )?;
+
+    Ok(OfflineLintGateResult {
+        ok: errors.is_empty(),
+        errors,
+        warnings,
+        findings,
+        untrusted_config_overrides,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_runtime_findings(
+    root: &Path,
+    effective_files: &[String],
+    scope: &LintScope,
+    project: &ProjectLintResult,
+    single_scenario_target: bool,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+    findings: &mut Vec<LintFinding>,
+) -> Result<(), WorkspaceError> {
+    let runtime = runtime_findings(
+        root,
+        effective_files,
+        scope,
+        project,
+        single_scenario_target,
+    )?;
+    for finding in runtime {
+        if finding.severity() == "error" {
+            errors.push(finding.formatted().to_string());
+        } else {
+            warnings.push(finding.formatted().to_string());
+        }
+        findings.push(finding);
+    }
+    Ok(())
 }
