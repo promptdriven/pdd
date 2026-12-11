@@ -21,8 +21,9 @@ use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::path::display_path;
 use pdd_infra::subprocess::{lookup_env_ci, run_direct_command};
 use skills::{
-    canonical_path, executable_on_path, find_skills, is_project_skill_folder, parse_abs_env_path,
-    setup_skills, RetiredSkillEntry, SetupSkillsOptions, StaleSkillEntry, BUNDLED_VERSION,
+    canonical_path, executable_on_path, find_skills, format_cli_skill_skew_warnings,
+    is_project_skill_folder, parse_abs_env_path, setup_skills, NewerSkillEntry, RetiredSkillEntry,
+    SetupSkillsOptions, StaleSkillEntry, BUNDLED_VERSION,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
@@ -407,6 +408,7 @@ where
     let mut missing_prereqs: Vec<&'static str> = Vec::new();
     let mut cloud_action: Option<&'static str> = None;
     let mut mcp_skipped = false;
+    let mut has_newer_skills = false;
     let mut prestage_failed = false;
     let mut no_agent_cli = false;
 
@@ -584,7 +586,9 @@ where
     let mut reported_stale_roots = HashSet::new();
     match setup_skills(&skill_opts) {
         Ok(results) => {
+            let mut all_newer_skills: Vec<NewerSkillEntry> = Vec::new();
             for res in &results {
+                all_newer_skills.extend(res.newer_skills.iter().cloned());
                 if !res.removed.is_empty() {
                     let _ = writeln!(
                         stdout,
@@ -668,6 +672,16 @@ where
                         res.root.display()
                     );
                     code = 1;
+                }
+            }
+            let skew_warnings = format_cli_skill_skew_warnings(
+                &all_newer_skills,
+                (!home_str.is_empty()).then_some(home_str.as_str()),
+            );
+            if !skew_warnings.is_empty() {
+                has_newer_skills = true;
+                for warning in &skew_warnings {
+                    let _ = writeln!(stdout, "{warning}");
                 }
             }
             if opts.update && opts.skills_dir.is_none() {
@@ -856,6 +870,9 @@ where
         }
         if mcp_skipped {
             action_items.push("MCP registration");
+        }
+        if has_newer_skills {
+            action_items.push("CLI upgrade (`pdd upgrade`)");
         }
         if prestage_failed {
             action_items.push("@promptdriven/runtime-client pre-staging");

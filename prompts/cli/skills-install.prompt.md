@@ -20,7 +20,7 @@ Coding agents read skills from user-level folders that also hold a person's own 
 |---|---|---|---|---|
 | `has_claude_plugin_install` | `{ home: text, claude_config_dir? }` | `{ installed: bool, path?: text }` | — | `fs.read` |
 | `setup_skills` | `{ package_root?, cwd, home, claude_config_dir?, codex_home?, skills_dir?, env }` | `{ results: SkillRoot[] }` | `io_error` | `fs.read`, `fs.write` |
-| `sync_owned_user_skills` | `{ package_root?, home, claude_config_dir?, codex_home?, state_root?, env, force: bool }` | `{ updated: text[] }` | — | `fs.read`, `fs.write` |
+| `sync_owned_user_skills` | `{ package_root?, home, claude_config_dir?, codex_home?, state_root?, env, force: bool }` | `{ updated: text[], warnings: text[] }` | — | `fs.read`, `fs.write` |
 | `find_skills` | `{ package_root?, cwd, home, claude_config_dir?, codex_home? }` | `{ results: SkillRoot[] }` | — | `fs.read` |
 
 ## Shared state
@@ -49,7 +49,7 @@ Bundled skills are the 2 visible skills `pdd` and `autopilot`, each carrying `pd
 
 **A folder is PDD-managed only when it is a real non-symlink directory with no `.git` inside and holds either a regular `.pdd-skill.json` (`{"package":"pdd","version","digest"}`) or a regular `SKILL.md` with `pdd-skills: <version>` frontmatter.**
 
-Version checks use full SemVer precedence where prereleases sort below releases. Older or same-version differing PDD-managed copies are replaced atomically via a sibling temporary directory and swap. Newer SemVer copies are never downgraded, unmarked user folders are never modified, and symlinks or developer Git checkouts are never overwritten.
+Version checks use full SemVer precedence where prereleases sort below releases, and `pdd-skills:` frontmatter values must be strict SemVer scalars (optional matching quotes and trailing `#` comment only; values with trailing garbage are ignored). Older or same-version differing PDD-managed copies are replaced atomically via a sibling temporary directory and swap. Newer SemVer copies are never downgraded, unmarked user folders are never modified, and symlinks or developer Git checkouts are never overwritten. Whenever a PDD-managed skill folder carries a strictly newer SemVer than the running CLI — inspecting both `.pdd-skill.json` and `SKILL.md` `pdd-skills:` frontmatter and using the newer SemVer so an older marker never masks newer frontmatter — PDD keeps the newer copy untouched and emits a deduplicated version-skew warning naming both versions and instructing the user to run `pdd upgrade`. Equal or older installed skill versions do not trigger the CLI-older skew warning.
 
 Retired cleanup removes real PDD-managed retired folders and unlinks (without following targets) retired symlinks only when they do not point into a Git checkout and are either broken or point to a PDD-managed folder in another known user agent skill root.
 
@@ -80,19 +80,19 @@ Default global roots are:
 - `~/.gemini/skills` and `~/.gemini/config/skills` when Antigravity is detected or either folder already holds PDD or retired skills.
 - Existing PDD-managed secondary Codex roots (`~/.codex/skills`, `$CODEX_HOME/skills`) refreshed only if already present, never created from scratch.
 
-When explicit `skills_dir` (`--skills-dir PATH`) is passed, `setup_skills` targets only that folder. Any disk read or write failure says no → `io_error`.
+When explicit `skills_dir` (`--skills-dir PATH`) is passed, `setup_skills` targets only that folder. Any PDD-managed skill whose installed version is strictly newer than the running CLI is recorded on its root result so `pdd setup` prints a deduplicated version-skew warning naming both versions and `pdd upgrade` without modifying that skill folder. Any disk read or write failure says no → `io_error`.
 
 For example: running `pdd setup --skills-dir /tmp/custom-skills` writes `pdd` and `autopilot` only into `/tmp/custom-skills` and skips `~/.agents/skills` and `~/.claude/skills`.
 
 ### `sync_owned_user_skills`
 
-Runs automatic once-per-version synchronization of PDD-managed user skill folders and returns `{ updated }`.
+Runs automatic once-per-version synchronization of PDD-managed user skill folders and returns `{ updated, warnings }`.
 
 **Auto-sync saves `<state_root>/skills-sync.json` (`{"version": VERSION}`) only after a clean pass with zero errors and zero stranded retired skills.**
 
-When `force` is `false` and the cached SemVer in `skills-sync.json` is greater than or equal to the current CLI version, it skips scanning and never downgrades the cached version.
+When `force` is `false` and the cached SemVer in `skills-sync.json` is greater than or equal to the current CLI version, auto-sync skips copying and never downgrades `skills-sync.json`, while still scanning PDD-managed user skill folders read-only to return deduplicated version-skew warnings naming both versions and `pdd upgrade` whenever any installed skill has a strictly newer SemVer than the current CLI version.
 
-For example: if `skills-sync.json` already holds `"0.9.0"` and `force` is `false`, `pdd` `0.9.0` exits immediately with `updated: []`, whereas `0.8.9` also skips without downgrading `"0.9.0"`.
+For example: if `skills-sync.json` already holds `"0.9.0"` and `force` is `false`, `pdd` `0.9.0` skips writes with `updated: []` and returns `warnings: []` when skills match `0.9.0`, yet still returns a `pdd upgrade` warning if a `1.0.0` skill is later installed under `~/.claude/skills/pdd`; running `0.8.9` likewise keeps `"0.9.0"` untouched and warns with `pdd upgrade`.
 
 ### `find_skills`
 

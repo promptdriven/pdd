@@ -19,6 +19,7 @@ use bundled::{
 use pdd_infra::fs_safe::{
     remove_symlink_cross_platform, resolve_pdd_state_base, write_atomic_private,
 };
+use pdd_infra::path::display_path;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -45,6 +46,14 @@ pub struct RetiredSkillEntry {
     pub version: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NewerSkillEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub installed_version: String,
+    pub cli_version: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentSkillSetupResult {
     pub agent: String,
@@ -53,6 +62,7 @@ pub struct AgentSkillSetupResult {
     pub plugin_managed: bool,
     pub stale: Option<String>,
     pub stale_skills: Vec<StaleSkillEntry>,
+    pub newer_skills: Vec<NewerSkillEntry>,
     pub collisions: Vec<PathBuf>,
     pub installed: Vec<PathBuf>,
     pub updated: Vec<PathBuf>,
@@ -97,6 +107,8 @@ pub struct SyncSkillsOptions<'a> {
 pub struct SyncSkillsOutcome {
     pub updated: Vec<PathBuf>,
     pub errors: Vec<(PathBuf, String)>,
+    pub newer_skills: Vec<NewerSkillEntry>,
+    pub warnings: Vec<String>,
 }
 
 struct RetiredCtx {
@@ -212,22 +224,66 @@ pub(crate) fn is_inside_any_root(target_path: &Path, roots: &[PathBuf]) -> bool 
     false
 }
 
-pub(crate) fn skill_frontmatter_version(dir: &Path) -> Option<String> {
+pub(crate) fn is_strict_semver(v: &str) -> bool {
+    static STRICT_SEMVER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = STRICT_SEMVER_RE.get_or_init(|| {
+        Regex::new(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$").expect("regex")
+    });
+    re.is_match(v)
+}
+
+fn parse_frontmatter_version_str(text: &str) -> Option<String> {
     static FM_RE: OnceLock<Regex> = OnceLock::new();
-    static VER_RE: OnceLock<Regex> = OnceLock::new();
+    static LINE_RE: OnceLock<Regex> = OnceLock::new();
+    let fm_re =
+        FM_RE.get_or_init(|| Regex::new(r"(?s)^---\r?\n(.*?)\r?\n---(?:\r?\n|$)").expect("regex"));
+    let fm = fm_re.captures(text)?.get(1)?.as_str();
+    let line_re =
+        LINE_RE.get_or_init(|| Regex::new(r"(?m)^\s*pdd-skills:\s*(.*)$").expect("regex"));
+    let raw = line_re.captures(fm)?.get(1)?.as_str().trim();
+    let scalar = if let Some(rest) = raw.strip_prefix('"') {
+        let (quoted, trailing) = rest.split_once('"')?;
+        let trailing = trailing.trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return None;
+        }
+        quoted.trim()
+    } else if let Some(rest) = raw.strip_prefix('\'') {
+        let (quoted, trailing) = rest.split_once('\'')?;
+        let trailing = trailing.trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return None;
+        }
+        quoted.trim()
+    } else {
+        let without_comment = match raw.find(" #").or_else(|| raw.find("\t#")) {
+            Some(idx) => &raw[..idx],
+            None => raw,
+        };
+        without_comment.trim()
+    };
+    is_strict_semver(scalar).then(|| scalar.to_string())
+}
+
+pub(crate) fn skill_frontmatter_version(dir: &Path) -> Option<String> {
     let skill_file = dir.join("SKILL.md");
     let meta = fs::symlink_metadata(&skill_file).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
     let text = fs::read_to_string(&skill_file).ok()?;
-    let fm_re =
-        FM_RE.get_or_init(|| Regex::new(r"(?s)^---\r?\n(.*?)\r?\n---(?:\r?\n|$)").expect("regex"));
-    let fm = fm_re.captures(&text)?.get(1)?.as_str();
-    let ver_re = VER_RE.get_or_init(|| {
-        Regex::new(r#"(?m)^\s*pdd-skills:\s*["']?(\d[\d.]*(?:-[0-9A-Za-z.-]+)?)"#).expect("regex")
-    });
-    ver_re.captures(fm).map(|c| c[1].to_string())
+    parse_frontmatter_version_str(&text)
+}
+
+fn bundled_skill_frontmatter_version(skill: &BundledSkill) -> Option<String> {
+    match &skill.payload {
+        bundled::SkillPayload::DiskDir(dir) => skill_frontmatter_version(dir),
+        bundled::SkillPayload::Embedded(entries) => entries
+            .iter()
+            .find(|(rel, _)| *rel == "SKILL.md")
+            .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok())
+            .and_then(parse_frontmatter_version_str),
+    }
 }
 
 fn has_marker_file(dir: &Path) -> Result<bool, String> {
@@ -266,13 +322,109 @@ pub(crate) fn pdd_managed(dest: &Path) -> Result<bool, String> {
     Ok(skill_frontmatter_version(dest).is_some())
 }
 
-fn copy_state(dest: &Path, version: &str, sum: &str) -> Result<CopyState, String> {
+pub(crate) fn installed_newer_skill_version(dest: &Path, cli_version: &str) -> Option<String> {
+    let info = fs::symlink_metadata(dest).ok()?;
+    if !info.file_type().is_dir() || has_git_dir(dest) {
+        return None;
+    }
+    let marker_ver = if has_marker_file(dest).unwrap_or(false) {
+        marker_version(dest)
+    } else {
+        None
+    };
+    let frontmatter_ver = skill_frontmatter_version(dest);
+    [marker_ver, frontmatter_ver]
+        .into_iter()
+        .flatten()
+        .filter(|v| is_strict_semver(v))
+        .filter(|v| compare_versions(v, cli_version) == std::cmp::Ordering::Greater)
+        .max_by(|a, b| compare_versions(a, b))
+}
+
+pub fn format_cli_skill_skew_warnings(
+    entries: &[NewerSkillEntry],
+    home: Option<&str>,
+) -> Vec<String> {
+    struct SkewGroup {
+        cli_version: String,
+        installed_version: String,
+        skill_names: Vec<String>,
+        roots: Vec<String>,
+        seen_roots: HashSet<PathBuf>,
+    }
+
+    let mut groups: Vec<SkewGroup> = Vec::new();
+    for entry in entries {
+        let root_dir = entry.path.parent().unwrap_or(&entry.path);
+        let canon_root = canonical_path(root_dir);
+        let shown_root = display_path(&root_dir.to_string_lossy(), home);
+
+        let group = if let Some(existing) = groups.iter_mut().find(|g| {
+            g.cli_version == entry.cli_version && g.installed_version == entry.installed_version
+        }) {
+            existing
+        } else {
+            groups.push(SkewGroup {
+                cli_version: entry.cli_version.clone(),
+                installed_version: entry.installed_version.clone(),
+                skill_names: Vec::new(),
+                roots: Vec::new(),
+                seen_roots: HashSet::new(),
+            });
+            groups.last_mut().expect("pushed group")
+        };
+
+        if !group.skill_names.iter().any(|n| n == &entry.name) {
+            group.skill_names.push(entry.name.clone());
+        }
+        if group.seen_roots.insert(canon_root) {
+            group.roots.push(shown_root);
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|g| {
+            let skill_noun = if g.skill_names.len() == 1 {
+                "skill"
+            } else {
+                "skills"
+            };
+            format!(
+                "Warning: pdd CLI {} is older than installed PDD {skill_noun} {} ({}) in {} (kept untouched to avoid downgrade). Run `pdd upgrade` to update the CLI.",
+                g.cli_version,
+                g.skill_names.join(", "),
+                g.installed_version,
+                g.roots.join(", ")
+            )
+        })
+        .collect()
+}
+
+fn copy_state(
+    dest: &Path,
+    version: &str,
+    sum: &str,
+    bundled_fm_ver: Option<&str>,
+) -> Result<CopyState, String> {
     let info = match fs::symlink_metadata(dest) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CopyState::Missing),
         Err(e) => return Err(format!("lstat {}: {e}", dest.display())),
     };
     if !info.file_type().is_dir() || has_git_dir(dest) {
+        return Ok(CopyState::Keep);
+    }
+    let effective_floor = match bundled_fm_ver {
+        Some(bfv)
+            if is_strict_semver(bfv)
+                && compare_versions(bfv, version) == std::cmp::Ordering::Greater =>
+        {
+            bfv
+        }
+        _ => version,
+    };
+    if installed_newer_skill_version(dest, effective_floor).is_some() {
         return Ok(CopyState::Keep);
     }
     if has_marker_file(dest)? {
@@ -424,6 +576,9 @@ fn copy_skill(skill: &BundledSkill, parent: &Path, version: &str) -> Result<Path
 }
 
 fn found_state(dir: &Path, version: &str, sum: &str) -> Option<(String, Option<String>)> {
+    if installed_newer_skill_version(dir, version).is_some() {
+        return None;
+    }
     match fs::read_to_string(dir.join(SKILL_MARKER)) {
         Ok(text) => {
             let frontmatter_ver = skill_frontmatter_version(dir);
@@ -777,6 +932,7 @@ fn setup_agent(
             plugin_managed: true,
             stale: None,
             stale_skills: Vec::new(),
+            newer_skills: Vec::new(),
             collisions: Vec::new(),
             installed: Vec::new(),
             updated: Vec::new(),
@@ -797,6 +953,7 @@ fn setup_agent(
         plugin_managed: false,
         stale: None,
         stale_skills: Vec::new(),
+        newer_skills: Vec::new(),
         collisions: Vec::new(),
         installed: Vec::new(),
         updated: Vec::new(),
@@ -806,7 +963,19 @@ fn setup_agent(
 
     let run = (|| -> Result<(), String> {
         for skill in skills {
-            if copy_state(&root.join(&skill.name), version, &skill.digest)? == CopyState::Update {
+            let dest = root.join(&skill.name);
+            let bundled_fm_ver = bundled_skill_frontmatter_version(skill);
+            if let Some(installed_version) = installed_newer_skill_version(&dest, version) {
+                res.newer_skills.push(NewerSkillEntry {
+                    name: skill.name.clone(),
+                    path: dest.clone(),
+                    installed_version,
+                    cli_version: version.to_string(),
+                });
+            }
+            if copy_state(&dest, version, &skill.digest, bundled_fm_ver.as_deref())?
+                == CopyState::Update
+            {
                 res.updated.push(copy_skill(skill, &root, version)?);
             }
         }
@@ -817,7 +986,10 @@ fn setup_agent(
         if res.found.is_none() {
             for skill in skills {
                 let dest = root.join(&skill.name);
-                if copy_state(&dest, version, &skill.digest)? == CopyState::Missing {
+                let bundled_fm_ver = bundled_skill_frontmatter_version(skill);
+                if copy_state(&dest, version, &skill.digest, bundled_fm_ver.as_deref())?
+                    == CopyState::Missing
+                {
                     res.installed.push(copy_skill(skill, &root, version)?);
                 } else if is_unmarked_skill_collision(&dest, &skill.digest) {
                     res.collisions.push(dest);
@@ -1114,13 +1286,43 @@ pub fn complete_legacy_update_skill_handoff(opts: &SyncSkillsOptions<'_>) -> boo
     !outcome.updated.is_empty() && outcome.errors.is_empty()
 }
 
+fn collect_newer_user_skills(opts: &SyncSkillsOptions<'_>, version: &str) -> Vec<NewerSkillEntry> {
+    let claude_plugin = has_claude_plugin_install(opts.home, opts.claude_config_dir).is_some();
+    let mut seen = HashSet::new();
+    let mut newer = Vec::new();
+    for entry in user_skill_roots(opts.home, opts.claude_config_dir, opts.codex_home) {
+        if entry.agent == SkillAgent::Claude && claude_plugin {
+            continue;
+        }
+        if !seen.insert(canonical_path(&entry.path)) {
+            continue;
+        }
+        for &name in PDD_SKILL_NAMES {
+            let dest = entry.path.join(name);
+            if let Some(installed_version) = installed_newer_skill_version(&dest, version) {
+                newer.push(NewerSkillEntry {
+                    name: name.to_string(),
+                    path: dest,
+                    installed_version,
+                    cli_version: version.to_string(),
+                });
+            }
+        }
+    }
+    newer
+}
+
 pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome {
     if opts.home.as_os_str().is_empty() {
         return SyncSkillsOutcome {
             updated: Vec::new(),
             errors: Vec::new(),
+            newer_skills: Vec::new(),
+            warnings: Vec::new(),
         };
     }
+    let home_str = opts.home.to_string_lossy().into_owned();
+    let home_opt = (!home_str.is_empty()).then_some(home_str.as_str());
     let version = read_package_version(opts.package_root);
     let resolved_state_root = match opts.state_root {
         Some(sr) => sr.to_path_buf(),
@@ -1134,9 +1336,13 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
     };
     let sync_file = resolved_state_root.join("skills-sync.json");
     if !opts.force && sync_state_matches_current(&sync_file, &version) {
+        let newer_skills = collect_newer_user_skills(opts, &version);
+        let warnings = format_cli_skill_skew_warnings(&newer_skills, home_opt);
         return SyncSkillsOutcome {
             updated: Vec::new(),
             errors: Vec::new(),
+            newer_skills,
+            warnings,
         };
     }
 
@@ -1180,11 +1386,14 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
         return SyncSkillsOutcome {
             updated: Vec::new(),
             errors: Vec::new(),
+            newer_skills: Vec::new(),
+            warnings: Vec::new(),
         };
     }
 
     let mut updated = Vec::new();
     let mut errors = Vec::new();
+    let mut newer_skills = Vec::new();
     let skills = if !owned_roots.is_empty() {
         match load_bundled_skills(opts.package_root) {
             Ok(b) => b.skills,
@@ -1195,7 +1404,12 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
                         .unwrap_or_else(|| opts.home.to_path_buf()),
                     err,
                 ));
-                return SyncSkillsOutcome { updated, errors };
+                return SyncSkillsOutcome {
+                    updated,
+                    errors,
+                    newer_skills,
+                    warnings: Vec::new(),
+                };
             }
         }
     } else {
@@ -1206,7 +1420,17 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
         let mut changed = false;
         let step = (|| -> Result<(), String> {
             for skill in &skills {
-                let state = copy_state(&root.join(&skill.name), &version, &skill.digest)?;
+                let dest = root.join(&skill.name);
+                let bundled_fm_ver = bundled_skill_frontmatter_version(skill);
+                if let Some(installed_version) = installed_newer_skill_version(&dest, &version) {
+                    newer_skills.push(NewerSkillEntry {
+                        name: skill.name.clone(),
+                        path: dest.clone(),
+                        installed_version,
+                        cli_version: version.clone(),
+                    });
+                }
+                let state = copy_state(&dest, &version, &skill.digest, bundled_fm_ver.as_deref())?;
                 if state == CopyState::Update || state == CopyState::Missing {
                     copy_skill(skill, &root, &version)?;
                     changed = true;
@@ -1242,7 +1466,13 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
         write_sync_state(&sync_file, &version);
     }
 
-    SyncSkillsOutcome { updated, errors }
+    let warnings = format_cli_skill_skew_warnings(&newer_skills, home_opt);
+    SyncSkillsOutcome {
+        updated,
+        errors,
+        newer_skills,
+        warnings,
+    }
 }
 
 pub fn find_skills(
