@@ -199,6 +199,22 @@ impl Lease {
         }
     }
 
+    fn start_proxy(
+        self,
+        session: &Path,
+        invalidate: Option<LeaseInvalidator>,
+        direct_upstream: Option<Url>,
+    ) -> Result<SessionProxy, CloudAccountsError> {
+        if direct_upstream.is_some() && !is_loopback_url(&self.route) {
+            return Err(CloudAccountsError::new(
+                "PDD_AGY_DIRECT_UPSTREAM_URL is only allowed with a loopback gateway route.",
+                "invalid_direct_upstream",
+            ));
+        }
+        SessionProxy::start(session, self.route, self.grant, invalidate, direct_upstream)
+            .map_err(io_error)
+    }
+
     fn summary<'a>(&self, accounts: &'a [Value]) -> Option<&'a Value> {
         accounts.iter().find(|acc| {
             acc["provider"] == "agy"
@@ -1010,24 +1026,11 @@ fn run_session(
         }),
     )?;
 
-    if direct_upstream.is_some() && !is_loopback_url(&lease.route) {
-        return Err(CloudAccountsError::new(
-            "PDD_AGY_DIRECT_UPSTREAM_URL is only allowed with a loopback gateway route.",
-            "invalid_direct_upstream",
-        ));
-    }
     let invalidate = parsed
         .preferred_account()
         .is_none()
         .then(|| lease_invalidator(root.clone(), member.group));
-    let proxy = SessionProxy::start(
-        &session,
-        lease.route,
-        lease.grant,
-        invalidate,
-        direct_upstream,
-    )
-    .map_err(io_error)?;
+    let proxy = lease.start_proxy(&session, invalidate, direct_upstream)?;
     let mut child_env = profile.child_env(env);
     proxy.configure_child(&mut child_env);
     let command = env
