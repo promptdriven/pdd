@@ -29,6 +29,7 @@ struct GatewayState {
     leases: usize,
     releases: usize,
     gateway_requests: Vec<RecordedRequest>,
+    gateway_url_override: Option<String>,
 }
 
 struct FakeCloudGateway {
@@ -156,7 +157,13 @@ fn handle_gateway(socket: TcpStream, origin: &str, state: &Mutex<GatewayState>) 
         return;
     };
     if req.path == "/v1/accounts/lease" {
-        state.lock().unwrap().leases += 1;
+        let gateway_url = {
+            let mut gw = state.lock().unwrap();
+            gw.leases += 1;
+            gw.gateway_url_override
+                .clone()
+                .unwrap_or_else(|| format!("{origin}/v1/agy-gateway/{LEASE_ID}"))
+        };
         write_json_response(
             socket,
             200,
@@ -172,7 +179,7 @@ fn handle_gateway(socket: TcpStream, origin: &str, state: &Mutex<GatewayState>) 
                     "lease_id": LEASE_ID,
                     "gateway_bearer_token": GATEWAY_GRANT,
                     "delivery_mode": "gateway_grant",
-                    "agy_gateway_url": format!("{origin}/v1/agy-gateway/{LEASE_ID}"),
+                    "agy_gateway_url": gateway_url,
                     "expires_at": "2099-01-01T00:00:00Z",
                 }
             }),
@@ -378,6 +385,8 @@ fn oauth2_and_www_passthrough_preserves_third_party_traffic_and_isolates_gateway
             ("POST", "/oauth2.googleapis.com/token"),
             ("POST", "/oauth2.googleapis.com/token"),
             ("POST", "/oauth2.googleapis.com/token"),
+            ("POST", "/oauth2.googleapis.com/token"),
+            ("POST", "/oauth2.googleapis.com/token"),
             (
                 "GET",
                 "/oauth2.googleapis.com/tokeninfo?access_token=third-party-check"
@@ -410,10 +419,18 @@ fn oauth2_and_www_passthrough_preserves_third_party_traffic_and_isolates_gateway
         .body
         .contains("\"refresh_token\":\"1//real-json-refresh\""));
     assert_eq!(
-        direct[5].headers.get("authorization").map(String::as_str),
+        direct[3].body,
+        r#"{"refresh_token":"real-tok","refresh_token":"pdd-agy-placeholder"}"#
+    );
+    assert_eq!(
+        direct[4].body,
+        r#"{"refresh_token":"pdd-agy-placeholder","refresh_token":"pdd-agy-placeholder"}"#
+    );
+    assert_eq!(
+        direct[7].headers.get("authorization").map(String::as_str),
         Some("Bearer real-third-party-oauth-cred")
     );
-    assert!(!direct[6].headers.contains_key("authorization"));
+    assert!(!direct[8].headers.contains_key("authorization"));
 }
 
 #[test]
@@ -503,6 +520,28 @@ fn oauth2_and_www_passthrough_child() {
         .json()
         .unwrap();
     assert_eq!(real_json["source"], "direct-oauth-upstream");
+
+    // 5b. Duplicate JSON refresh_token keys (real + placeholder, and duplicate placeholder)
+    // must fail closed and forward directly upstream rather than returning the local stub.
+    let dup_mixed_json: Value = client
+        .post("https://oauth2.googleapis.com/token")
+        .header("content-type", "application/json")
+        .body(r#"{"refresh_token":"real-tok","refresh_token":"pdd-agy-placeholder"}"#)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(dup_mixed_json["source"], "direct-oauth-upstream");
+
+    let dup_placeholder_json: Value = client
+        .post("https://oauth2.googleapis.com/token")
+        .header("content-type", "application/json")
+        .body(r#"{"refresh_token":"pdd-agy-placeholder","refresh_token":"pdd-agy-placeholder"}"#)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(dup_placeholder_json["source"], "direct-oauth-upstream");
 
     // 6. Oversized POST /token (> 64 KiB) -> 413 Payload Too Large locally.
     let oversized = client
@@ -691,8 +730,14 @@ fn rejects_non_loopback_direct_upstream_override_before_acquiring_lease() {
     let tmp = tempdir().unwrap();
     let cloud = FakeCloudGateway::start();
     let env = base_env(tmp.path(), &cloud);
-    let fixture = write_fake_agy(tmp.path(), "agy-unused", "exit 0");
+    let marker = tmp.path().join("agy-should-not-run");
+    let fixture = write_fake_agy(
+        tmp.path(),
+        "agy-unused",
+        &format!("touch \"{}\"", marker.display()),
+    );
 
+    // 1. Non-loopback PDD_AGY_DIRECT_UPSTREAM_URL -> fails before acquiring a lease.
     let output = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .envs(&env)
@@ -701,5 +746,49 @@ fn rejects_non_loopback_direct_upstream_override_before_acquiring_lease() {
         .output()
         .unwrap();
     assert!(!output.status.success());
+    assert!(!marker.exists());
     assert_eq!(cloud.state.lock().unwrap().leases, 0);
+
+    // 2. Loopback PDD_AGY_DIRECT_UPSTREAM_URL against default (production) Cloud Accounts URL -> rejected.
+    let mut prod_default_env = env.clone();
+    prod_default_env.remove("PDD_ACCOUNTS_URL");
+    let out_default = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+        .env_clear()
+        .envs(&prod_default_env)
+        .env("PDD_AGY_BIN", &fixture)
+        .env("PDD_AGY_DIRECT_UPSTREAM_URL", "http://127.0.0.1:9999")
+        .output()
+        .unwrap();
+    assert!(!out_default.status.success());
+    assert!(!marker.exists());
+
+    // 3. Loopback PDD_AGY_DIRECT_UPSTREAM_URL against explicit production Cloud Accounts URL -> rejected.
+    let out_prod = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+        .env_clear()
+        .envs(&env)
+        .env("PDD_ACCOUNTS_URL", "https://accounts.promptdriven.ai")
+        .env("PDD_AGY_BIN", &fixture)
+        .env("PDD_AGY_DIRECT_UPSTREAM_URL", "http://127.0.0.1:9999")
+        .output()
+        .unwrap();
+    assert!(!out_prod.status.success());
+    assert!(!marker.exists());
+
+    // 4. Loopback PDD_ACCOUNTS_URL returning a non-loopback production gateway route -> fails before
+    // spawning agy and releases the unused lease cleanly.
+    cloud.state.lock().unwrap().gateway_url_override = Some(format!(
+        "https://accounts.promptdriven.ai/v1/agy-gateway/{LEASE_ID}"
+    ));
+    let out_prod_route = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+        .env_clear()
+        .envs(&env)
+        .env("PDD_AGY_BIN", &fixture)
+        .env("PDD_AGY_DIRECT_UPSTREAM_URL", "http://127.0.0.1:9999")
+        .output()
+        .unwrap();
+    assert!(!out_prod_route.status.success());
+    assert!(!marker.exists());
+    let gw = cloud.state.lock().unwrap();
+    assert_eq!(gw.leases, 1);
+    assert_eq!(gw.releases, 1);
 }

@@ -156,6 +156,14 @@ impl SessionProxy {
         invalidate_lease: Option<LeaseInvalidator>,
         direct_upstream: Option<Url>,
     ) -> io::Result<Self> {
+        if let Some(ref direct) = direct_upstream {
+            if !is_loopback_url(&route) || !is_loopback_url(direct) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "direct upstream override requires loopback gateway and upstream URLs",
+                ));
+            }
+        }
         let (tls, ca_cert) = session_tls(dir)?;
         let upstream = reqwest::Client::builder()
             .no_proxy()
@@ -557,25 +565,76 @@ fn is_placeholder_oauth_token_request(headers: &HeaderMap, body: &[u8]) -> bool 
     false
 }
 
+fn is_loopback_url(url: &Url) -> bool {
+    url.host_str().is_some_and(|h| {
+        matches!(
+            h.to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1" | "[::1]"
+        )
+    })
+}
+
 fn form_refresh_token_is_placeholder(body: &[u8]) -> bool {
-    let mut saw_any = false;
+    let mut refresh_token_count = 0usize;
     let mut all_placeholder = true;
     for (key, value) in url::form_urlencoded::parse(body) {
         if key == "refresh_token" {
-            saw_any = true;
+            refresh_token_count += 1;
             if value != PLACEHOLDER {
                 all_placeholder = false;
             }
         }
     }
-    saw_any && all_placeholder
+    refresh_token_count == 1 && all_placeholder
 }
 
 fn json_refresh_token_is_placeholder(body: &[u8]) -> bool {
+    struct PlaceholderRefreshVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for PlaceholderRefreshVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut refresh_token_count = 0usize;
+            let mut all_placeholder = true;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == "refresh_token" {
+                    refresh_token_count += 1;
+                    let value = map.next_value::<serde_json::Value>()?;
+                    if value.as_str() != Some(PLACEHOLDER) {
+                        all_placeholder = false;
+                    }
+                } else {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(refresh_token_count == 1 && all_placeholder)
+        }
+    }
+
+    struct PlaceholderRefreshPayload(bool);
+
+    impl<'de> serde::Deserialize<'de> for PlaceholderRefreshPayload {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer
+                .deserialize_map(PlaceholderRefreshVisitor)
+                .map(Self)
+        }
+    }
+
     matches!(
-        serde_json::from_slice::<serde_json::Value>(body),
-        Ok(serde_json::Value::Object(map))
-            if map.get("refresh_token").and_then(serde_json::Value::as_str) == Some(PLACEHOLDER)
+        serde_json::from_slice::<PlaceholderRefreshPayload>(body),
+        Ok(PlaceholderRefreshPayload(true))
     )
 }
 

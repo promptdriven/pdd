@@ -346,11 +346,18 @@ fn valid_lease_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+fn is_loopback_url(url: &Url) -> bool {
+    url.host_str().is_some_and(|h| {
+        matches!(
+            h.to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1" | "[::1]"
+        )
+    })
+}
+
 fn normalize_route(url: &str, id: &str) -> Option<Url> {
     let mut url = Url::parse(url).ok()?;
-    let loopback = url
-        .host_str()
-        .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]"));
+    let loopback = is_loopback_url(&url);
     if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
         || url.host().is_none()
         || !url.username().is_empty()
@@ -385,16 +392,23 @@ fn parse_direct_upstream_override(
     };
     let invalid = || {
         CloudAccountsError::new(
-            "Invalid PDD_AGY_DIRECT_UPSTREAM_URL: expected a loopback http(s) origin.",
+            "Invalid PDD_AGY_DIRECT_UPSTREAM_URL: expected a loopback http(s) origin with a loopback Cloud Accounts endpoint.",
             "invalid_direct_upstream",
         )
     };
+    let accounts_raw = env
+        .get("PDD_ACCOUNTS_URL")
+        .or_else(|| env.get("PDD_CLOUD_URL"))
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(invalid)?;
+    let accounts_url = Url::parse(accounts_raw).map_err(|_| invalid())?;
+    if !is_loopback_url(&accounts_url) {
+        return Err(invalid());
+    }
     let url = Url::parse(raw).map_err(|_| invalid())?;
-    let loopback = url
-        .host_str()
-        .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]"));
     if !matches!(url.scheme(), "http" | "https")
-        || !loopback
+        || !is_loopback_url(&url)
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -996,6 +1010,12 @@ fn run_session(
         }),
     )?;
 
+    if direct_upstream.is_some() && !is_loopback_url(&lease.route) {
+        return Err(CloudAccountsError::new(
+            "PDD_AGY_DIRECT_UPSTREAM_URL is only allowed with a loopback gateway route.",
+            "invalid_direct_upstream",
+        ));
+    }
     let invalidate = parsed
         .preferred_account()
         .is_none()
