@@ -1438,3 +1438,7 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
     assert!(msg_re
         .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo"));
 }
+
+#[cfg(unix)]
+#[path = "support/auto_switch_4092.rs"]
+mod auto_switch_4092;
