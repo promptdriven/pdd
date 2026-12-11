@@ -352,6 +352,7 @@ pub(crate) fn dispatch_status(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
         paths: &plan.operands,
         files: has_flag(&plan.options, "--files"),
         changed: has_flag(&plan.options, "--changed"),
+        stale: has_flag(&plan.options, "--stale"),
         from: opt_str(&plan.options, "--from"),
         branch: has_flag(&plan.options, "--branch"),
         all: has_flag(&plan.options, "--all"),

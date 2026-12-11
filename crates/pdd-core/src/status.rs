@@ -6,6 +6,7 @@ use crate::ownership::changed_map::{
     EvaluatedChangedMapReport, ReminderItem,
 };
 use crate::ownership::{find_owners, normalize_candidate_rel};
+use crate::staleness::{has_git_head, inspect_repo_staleness, StalePair};
 use crate::verify_paths::{load_verify_config, match_verify_paths};
 use pdd_infra::fs_safe::read_bounded_utf8;
 use pdd_infra::git::git_root;
@@ -30,6 +31,7 @@ pub struct StatusRequest<'a> {
     pub paths: &'a [String],
     pub files: bool,
     pub changed: bool,
+    pub stale: bool,
     pub from: Option<&'a str>,
     pub branch: bool,
     pub all: bool,
@@ -102,6 +104,12 @@ pub struct StatusView {
     changed_map: Option<EvaluatedChangedMapReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     check: Option<StatusCheckSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale: Option<Vec<StalePair>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_checked_pairs: Option<usize>,
+    #[serde(skip)]
+    stale_git_available: bool,
     files: Vec<StatusFileRow>,
 }
 
@@ -124,6 +132,14 @@ impl StatusView {
 
     pub fn discovery_warnings(&self) -> &[String] {
         &self.discovery_warnings
+    }
+
+    pub fn stale(&self) -> Option<&[StalePair]> {
+        self.stale.as_deref()
+    }
+
+    pub fn stale_checked_pairs(&self) -> Option<usize> {
+        self.stale_checked_pairs
     }
 }
 
@@ -192,6 +208,13 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
             "Cannot combine --files with --changed, --from, --branch, or --check.".to_string(),
         ));
     }
+    if req.stale && (req.files || changed_mode) {
+        return Err((
+            2,
+            "Cannot combine --stale with --files, --changed, --from, --branch, or --check."
+                .to_string(),
+        ));
+    }
     if req.files && !req.paths.is_empty() {
         return Err((
             2,
@@ -205,8 +228,13 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         ));
     }
 
-    let Some(root) = git_root(req.cwd) else {
-        return Err((2, NON_GIT_MESSAGE.to_string()));
+    let (root, in_git_repo) = match git_root(req.cwd) {
+        Some(r) => (r, true),
+        None if req.stale => (
+            fs::canonicalize(req.cwd).unwrap_or_else(|_| req.cwd.to_path_buf()),
+            false,
+        ),
+        None => return Err((2, NON_GIT_MESSAGE.to_string())),
     };
 
     let mut changed_files: Vec<String> = Vec::new();
@@ -253,6 +281,53 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         target_paths = explicit_paths.into_iter().collect();
     } else {
         target_paths = Vec::new();
+    }
+
+    if req.stale && !in_git_repo {
+        let (instruction_file, has_pdd_block) = read_instruction_block_state(&root);
+        let verify_config = load_verify_config(&root, None);
+        return Ok(StatusView {
+            schema_version: "pdd.status.v1",
+            root: root.to_string_lossy().into_owned(),
+            instruction_file,
+            has_pdd_block,
+            counts: StatusCounts {
+                prompts: 0,
+                stories: 0,
+                tests: 0,
+                orphans: 0,
+                discovery_warnings: 0,
+                warnings: 0,
+                verify_paths: verify_config.paths().len(),
+            },
+            prompts: Vec::new(),
+            stories: Vec::new(),
+            tests: Vec::new(),
+            orphans: Vec::new(),
+            discovery_warnings: Vec::new(),
+            verify: StatusVerifySection {
+                test: verify_config.test_cmd().map(String::from),
+                paths: verify_config
+                    .paths()
+                    .iter()
+                    .map(|p| StatusVerifyPathSummary {
+                        id: p.id().to_string(),
+                        name: p.name().to_string(),
+                        when: p.when().to_vec(),
+                        needs: p.needs().to_vec(),
+                    })
+                    .collect(),
+                matched: Vec::new(),
+                errors: verify_config.errors().to_vec(),
+            },
+            changed: None,
+            changed_map: None,
+            check: None,
+            stale: Some(Vec::new()),
+            stale_checked_pairs: Some(0),
+            stale_git_available: false,
+            files: Vec::new(),
+        });
     }
 
     let discovered =
@@ -350,6 +425,17 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         None
     };
 
+    let (stale, stale_checked_pairs, stale_git_available) = if req.stale {
+        let filter_set: Option<HashSet<String>> =
+            (!target_paths.is_empty()).then(|| target_paths.iter().cloned().collect());
+        let git_ok = has_git_head(&root);
+        let report =
+            inspect_repo_staleness(&root, discovered.discovery_visible(), filter_set.as_ref());
+        (Some(report.stale), Some(report.checked_pairs), git_ok)
+    } else {
+        (None, None, false)
+    };
+
     let discovery_warnings = discovered.warnings().to_vec();
     let discovery_warning_count = discovery_warnings.len();
 
@@ -398,6 +484,9 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         },
         changed_map: changed_map_report,
         check: check_summary,
+        stale,
+        stale_checked_pairs,
+        stale_git_available,
         files: ownership_rows,
     })
 }
@@ -412,6 +501,7 @@ pub fn inspect_status(
         paths,
         files: false,
         changed,
+        stale: false,
         from: None,
         branch: false,
         all: false,
@@ -599,6 +689,42 @@ pub fn format_status_text(view: &StatusView) -> String {
     )
 }
 
+fn format_stale_lines(view: &StatusView) -> Vec<String> {
+    let stale = view.stale.as_deref().unwrap_or(&[]);
+    let checked = view.stale_checked_pairs.unwrap_or(0);
+    if !view.stale_git_available {
+        return vec![
+            "Prompt-code staleness: 0 stale pairs (Git history unavailable; skipped).".to_string(),
+        ];
+    }
+    if stale.is_empty() {
+        return vec![format!(
+            "Prompt-code staleness: 0 stale pairs ({} bound {} checked).",
+            checked,
+            if checked == 1 { "pair" } else { "pairs" }
+        )];
+    }
+    let mut lines = vec![format!(
+        "Warning: Prompt-code staleness found {} stale {} out of {} checked (advisory; exit 0):",
+        stale.len(),
+        if stale.len() == 1 { "pair" } else { "pairs" },
+        checked,
+    )];
+    for pair in stale {
+        let p_ref = pair.prompt_commit.as_deref().unwrap_or("unknown");
+        let c_ref = pair.code_commit.as_deref().unwrap_or("unknown");
+        lines.push(format!(
+            "  [{}] {} ({}) <-> {} ({})",
+            pair.direction, pair.prompt, p_ref, pair.code, c_ref
+        ));
+    }
+    lines.push(
+        "Note: Staleness is a Git-history warning only (exit 0). For behavioral verification, run `pdd test --target both` or `pdd prove`."
+            .to_string(),
+    );
+    lines
+}
+
 pub fn run_status_with_options(req: StatusRequest<'_>) -> i32 {
     let view = match inspect_status_with_options(req) {
         Ok(v) => v,
@@ -616,6 +742,8 @@ pub fn run_status_with_options(req: StatusRequest<'_>) -> i32 {
     } else {
         let lines = if req.files {
             format_files_lines(&view, req.all)
+        } else if req.stale {
+            format_stale_lines(&view)
         } else {
             format_status_lines(&view, req.check)
         };
@@ -634,6 +762,7 @@ pub fn run_status(cwd: &Path, paths: &[String], changed: bool, json: bool) -> i3
         paths,
         files: false,
         changed,
+        stale: false,
         from: None,
         branch: false,
         all: false,
