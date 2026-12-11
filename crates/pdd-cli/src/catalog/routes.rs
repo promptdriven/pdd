@@ -15,7 +15,7 @@ const CHOICES_3: &[&str] = &[
 const CHOICES_4: &[&str] = &["call", "screen", "terminal", "world"];
 const CHOICES_5: &[&str] = &["codex", "claude"];
 const ACCOUNT_ENROLL_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
-const CHOICES_6: &[&str] = &["on", "off", "status"];
+const CHOICES_6: &[&str] = &["off", "status"];
 const CHOICES_7: &[&str] = &["prompt-pr", "code"];
 const CHOICES_8: &[&str] = &["codex", "claude", "gemini", "agy"];
 const CHOICES_9: &[&str] = &["observe", "auto"];
@@ -421,7 +421,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd accounts status [--json]", description: "Show Cloud account enrollment, isolated Codex home, shell auto-switch status, active leases, and token refresh/expiry health." }],
+        forms: &[HelpForm { form: "pdd accounts status [--json]", description: "Show Cloud account enrollment, isolated Codex home, active leases, and token refresh/expiry health." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -533,8 +533,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[OperandSpec { name: "mode", ty: OperandType::Choice(CHOICES_6), optional: false, repeat: false }],
         options: &[],
-        forms: &[],
-        hidden_forms: &[HelpForm { form: "pdd accounts auto on|off|status", description: "Manage the legacy shell wrapper in ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish for plain terminal codex and claude launches (off by default; prefer pdd codex, pdd claude, and pdd agy)." }],
+        forms: &[HelpForm { form: "pdd accounts auto off|status", description: "Remove any shell auto-switch block from ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish, or check whether one is present." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.pause",

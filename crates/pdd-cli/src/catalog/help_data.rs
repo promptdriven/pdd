@@ -13,6 +13,7 @@ pub const REMOVED_COMMANDS: &[RemovedCommand] = &[
     RemovedCommand { words: &["contracts"], message: "pdd contracts was removed. Link contracts/*.md under ## Dependencies and run pdd lint instead." },
     RemovedCommand { words: &["product", "contracts"], message: "pdd product contracts was removed. Link contracts/*.md under ## Dependencies and run pdd lint instead." },
     RemovedCommand { words: &["files"], message: "pdd files was removed. Run pdd status --files instead." },
+    RemovedCommand { words: &["accounts", "auto", "on"], message: "pdd accounts auto on was removed. PDD does not override stock codex or claude commands; use pdd-codex or pdd-claude (or pdd codex / pdd claude) instead." },
 ];
 
 pub const HELP_HEADING: &str = "PDD: prompt-driven development for your coding agent.";

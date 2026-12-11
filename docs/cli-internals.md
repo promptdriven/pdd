@@ -325,19 +325,18 @@ Launchers for PDD Cloud accounts. The hyphen forms `pdd-codex`, `pdd-claude`, an
   own `~/.codex/` untouched, and zero tokens appear in process arguments. Claude
   steps pass `CLAUDE_CODE_OAUTH_TOKEN` in the child environment, plus
   `ANTHROPIC_BASE_URL` on shared gateway grants.
-- **Isolated PDD homes and opt-in terminal auto-switch.** Local Codex leases
+- **Isolated PDD homes and explicit PDD commands.** Local Codex leases
   live inside `$PDD_STATE_DIR/codex-home` (`~/.local/state/pdd/codex-home`, mode
   `0700`, with `cli_auth_credentials_store = "file"`, merged user `~/.codex/config.toml`
   settings, and symlinked `~/.codex` skills, memories, sessions, history, and rules),
-  leaving `~/.codex/auth.json` untouched. `pdd accounts auto on` writes one marked
-  block in `~/.zshrc`, `~/.bashrc`, and `~/.config/fish/config.fish` that routes
-  plain `codex` and `claude` invocations through `PDD_CODEX_AUTO_FAIL_OPEN=1 command pdd-codex`
-  and `PDD_CLAUDE_AUTO_FAIL_OPEN=1 command pdd-claude` (passing through to stock
-  `codex` / `claude` when `pdd-codex` / `pdd-claude` is absent, or failing open to
-  personal credentials on transient Cloud outage while keeping `codex login` / `logout`
-  on `~/.codex`). Set `PDD_LEGACY_PTY_ROTATE=1` to use the legacy `pdd accounts sync`
-  and `pdd accounts codex --` PTY rotation path. `pdd accounts auto off` removes the
-  marked block cleanly.
+  leaving `~/.codex/auth.json` untouched. Stock `codex` and `claude` commands stay
+  untouched with the user's own login and shell aliases; users, scripts, and agents
+  invoke `pdd codex`, `pdd-codex`, `pdd claude`, or `pdd-claude` directly to use PDD
+  Cloud seats while sharing session history with the stock tools. `pdd accounts auto off`
+  and `pdd accounts auto status` remove or inspect any marked `# >>> pdd accounts auto >>>`
+  block in `~/.zshrc`, `~/.bashrc`, and `~/.config/fish/config.fish`, and normal `pdd`
+  runs automatically remove any existing marked block while preserving symlinks,
+  permissions, and unrelated user lines.
 
 ## GitHub API budget
 
