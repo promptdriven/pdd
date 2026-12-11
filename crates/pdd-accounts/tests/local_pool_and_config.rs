@@ -345,6 +345,8 @@ fn codex_and_claude_gateway_materialization_overlays_and_restore_work_cleanly() 
     assert!(joined.contains("chatgpt_base_url="));
     assert!(joined.contains("openai_base_url="));
     assert!(joined.contains("features.daemon_auto_start=false"));
+    assert!(joined.contains("features.shell_snapshot=false"));
+    assert!(joined.contains("features.apps=false"));
     assert!(joined.contains("shell_environment_policy.filters="));
 
     // Strip legacy CLI exclude args
@@ -360,6 +362,11 @@ fn codex_and_claude_gateway_materialization_overlays_and_restore_work_cleanly() 
     assert!(mat_cx.managed_codex_gateway());
     assert!(managed_codex_auth_path(&env).is_file());
     assert!(managed_codex_config_path(&env).is_file());
+    let managed_cfg = fs::read_to_string(managed_codex_config_path(&env)).unwrap();
+    assert!(
+        managed_cfg.contains("apps = false"),
+        "expected materialized gateway config to disable codex_apps: {managed_cfg}"
+    );
     let personal_auth = fs::read_to_string(home.join(".codex/auth.json")).unwrap();
     assert!(personal_auth.contains("personal-rt"));
 
