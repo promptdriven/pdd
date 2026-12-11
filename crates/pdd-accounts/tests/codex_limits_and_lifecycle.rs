@@ -307,3 +307,6 @@ fn process_lifecycle_parses_table_finds_descendants_and_guards_pid_reuse() {
         .iter()
         .any(|(t, s)| *t == -100 && s == "SIGTERM"));
 }
+
+#[path = "support/codex_exec_failover.rs"]
+mod codex_exec_failover;

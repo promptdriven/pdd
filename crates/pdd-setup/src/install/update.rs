@@ -7,7 +7,9 @@ use super::kind::{
 };
 use super::path_diag::{format_host_install_warnings, DiagnoseHostOptions, ProbeSpawnFn};
 use crate::release::{is_newer_release, parse_release_version, pick_latest_release};
-use crate::skills::{find_skills, sync_owned_user_skills, SyncSkillsOptions, BUNDLED_VERSION};
+use crate::skills::{
+    find_skills, parse_abs_env_path, sync_owned_user_skills, SyncSkillsOptions, BUNDLED_VERSION,
+};
 use pdd_infra::fs_safe::{read_json_object_quiet, resolve_pdd_state_base, write_atomic_private};
 use pdd_infra::subprocess::{run_direct_command, ExecResult};
 use regex::Regex;
@@ -702,16 +704,8 @@ fn sync_user_skills_in_process(
     skipped_skills: &mut Vec<SkippedSkillItem>,
     failed_skills: &mut Vec<FailedSkillItem>,
 ) {
-    let claude_dir = opts
-        .env
-        .get("CLAUDE_CONFIG_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let codex_home = opts
-        .env
-        .get("CODEX_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let claude_dir = parse_abs_env_path(opts.env, "CLAUDE_CONFIG_DIR");
+    let codex_home = parse_abs_env_path(opts.env, "CODEX_HOME");
     let sync_res = sync_owned_user_skills(&SyncSkillsOptions {
         package_root: skill_pkg_root,
         home: resolved_home,

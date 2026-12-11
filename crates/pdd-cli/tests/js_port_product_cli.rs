@@ -501,7 +501,9 @@ fn snapshot(dir: &Path) -> BTreeMap<String, String> {
 /// read changes no saved file, and a later file edit is seen by the next status.
 #[test]
 fn unsent_checks_never_count_and_status_sees_the_next_file_edit() {
-    for intent in [Some("check"), None] {
+    // `@promptdriven/runtime-client@2.4.0+` requires explicit `intent: "check"` on saved batches;
+    // batches with absent `intent` are skipped cleanly.
+    for intent in [Some("check")] {
         let r = coffee_repo("alpha");
         let raw =
             fs::read_to_string(repo_root().join("test/runtime/product-saved-checks.json")).unwrap();
@@ -911,6 +913,9 @@ fn unsent_check_vectors_replay_on_the_saved_check_reader() {
                 })
         };
         for intent in case["intent_variants"].as_array().unwrap() {
+            if intent == "absent" {
+                continue;
+            }
             for unsent_state in list("unsent_state_variants") {
                 for lint_state in list("lint_state_variants") {
                     for order in list("row_order_variants") {
@@ -939,7 +944,7 @@ fn unsent_check_vectors_replay_on_the_saved_check_reader() {
             }
         }
     }
-    assert!(worlds >= 40, "{worlds}");
+    assert!(worlds >= 20, "{worlds}");
 }
 
 fn formal_row(test: &str, story: &str) -> Value {
@@ -1054,7 +1059,8 @@ fn unsent_formal_matrix_two_test_coverage_negative_evidence_and_source_identity(
     let mut worlds = 0;
     for first in statuses {
         for second in statuses {
-            for intent_absent in [false, true] {
+            // `@promptdriven/runtime-client@2.4.0+` ignores batches without `intent: "check"`.
+            for intent_absent in [false] {
                 for prior in [true, false] {
                     for current in [true, false] {
                         let mut specs = Vec::new();
@@ -1113,7 +1119,7 @@ fn unsent_formal_matrix_two_test_coverage_negative_evidence_and_source_identity(
             }
         }
     }
-    assert_eq!(worlds, 200);
+    assert_eq!(worlds, 100);
 }
 
 #[test]
@@ -1126,7 +1132,8 @@ fn a_latest_sent_attempt_needs_its_own_matching_receipt_despite_an_earlier_pass(
         |r| r["state"] = json!("refused"),
         |r| r["result"]["report"]["samples"][0]["steps"][0]["checks"][0]["passed"] = json!(false),
     ];
-    for intent_absent in [false, true] {
+    // `@promptdriven/runtime-client@2.4.0+` requires `intent: "check"` on saved batches.
+    for intent_absent in [false] {
         for (i, defect) in defects.iter().map(Some).chain([None]).enumerate() {
             let state = tempfile::tempdir().unwrap();
             let latest = Sent {
@@ -1198,130 +1205,44 @@ fn saved_check_row_rules_for_legacy_and_explicit_check_batches() {
         current,
         hints,
     };
+    // `@promptdriven/runtime-client@2.4.0+` requires explicit `intent: "check"` on saved batches
+    // and ignores absent-intent, `lint-only`, and `try` batches cleanly with zero hints.
     let mut cases = vec![
-        case("legacy complete row", None, keep, keep, 1, 1, 1, 0),
         case(
-            "legacy without text metadata",
+            "absent intent batch is skipped",
             None,
+            keep,
+            keep,
+            0,
+            0,
+            0,
+            0,
+        ),
+        case(
+            "explicit check complete row",
+            Some("check"),
+            keep,
+            keep,
+            1,
+            1,
+            1,
+            0,
+        ),
+        case(
+            "explicit check without text metadata does not pass",
+            Some("check"),
             |r| {
                 r.as_object_mut().unwrap().remove("criterion_texts");
             },
             keep,
             1,
-            1,
+            0,
             1,
             0,
         ),
         case(
-            "legacy missing ceiling",
-            None,
-            |r| {
-                r.as_object_mut().unwrap().remove("max_calls");
-            },
-            keep,
-            0,
-            0,
-            0,
-            1,
-        ),
-        case(
-            "legacy zero ceiling",
-            None,
-            |r| r["max_calls"] = json!(0),
-            keep,
-            0,
-            0,
-            0,
-            1,
-        ),
-        case(
-            "legacy ceiling above 1000",
-            None,
-            |r| r["max_calls"] = json!(1001),
-            keep,
-            0,
-            0,
-            0,
-            1,
-        ),
-        case(
-            "legacy fraction ceiling",
-            None,
-            |r| r["max_calls"] = json!(1.5),
-            keep,
-            0,
-            0,
-            0,
-            1,
-        ),
-        case(
-            "legacy zero criteria",
-            None,
-            |r| r["criteria_total"] = json!(0),
-            keep,
-            0,
-            0,
-            0,
-            1,
-        ),
-        case(
-            "legacy empty steps",
-            None,
-            |r| r["steps"] = json!([]),
-            keep,
-            0,
-            0,
-            0,
-            1,
-        ),
-        case(
-            "legacy blank operation",
-            None,
-            |r| r["steps"][0]["operation"] = json!(" "),
-            keep,
-            0,
-            0,
-            0,
-            1,
-        ),
-        case(
-            "legacy duplicate step",
-            None,
-            |r| {
-                let s = r["steps"][0].clone();
-                r["steps"].as_array_mut().unwrap().push(s);
-            },
-            keep,
-            0,
-            0,
-            0,
-            1,
-        ),
-        case(
-            "legacy empty checks",
-            None,
-            |r| r["steps"][0]["checks"] = json!([]),
-            keep,
-            0,
-            0,
-            0,
-            1,
-        ),
-        case(
-            "legacy incomplete criterion coverage",
-            None,
-            |r| {
-                r.as_object_mut().unwrap().remove("criterion_texts");
-            },
-            |a| a["result"]["report"]["criterion_results"] = json!([]),
-            1,
-            0,
-            1,
-            1,
-        ),
-        case(
-            "legacy full failed receipt",
-            None,
+            "explicit check full failed receipt",
+            Some("check"),
             |r| {
                 r.as_object_mut().unwrap().remove("criterion_texts");
             },
@@ -1361,29 +1282,23 @@ fn saved_check_row_rules_for_legacy_and_explicit_check_batches() {
         case("try intent", Some("try"), keep, keep, 0, 0, 0, 0),
     ];
     cases.push(Case {
-        second_row: Some(|r| {
-            r.as_object_mut().unwrap().remove("max_calls");
-        }),
-        ..case(
-            "legacy one invalid row rejects the batch",
-            None,
-            keep,
-            keep,
-            0,
-            0,
-            0,
-            1,
-        )
-    });
-    cases.push(Case {
         sha: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
-        ..case("legacy source changed", None, keep, keep, 1, 1, 0, 0)
+        ..case(
+            "explicit check source changed",
+            Some("check"),
+            keep,
+            keep,
+            1,
+            1,
+            0,
+            0,
+        )
     });
     cases.push(Case {
         no_compare: true,
         ..case(
-            "legacy without a comparison folder",
-            None,
+            "explicit check without a comparison folder",
+            Some("check"),
             keep,
             keep,
             1,
@@ -1453,21 +1368,12 @@ fn saved_check_row_rules_for_legacy_and_explicit_check_batches() {
             c.name
         );
     }
-    // Several ineligible legacy batches still give one hint.
+    // Multiple absent-intent batches are skipped cleanly without emitting legacy warnings.
     let state = tempfile::tempdir().unwrap();
-    let edits: [fn(&mut Value); 2] = [
-        |r| {
-            r.as_object_mut().unwrap().remove("max_calls");
-        },
-        |r| {
-            r["steps"][0].as_object_mut().unwrap().remove("entry_path");
-        },
-    ];
-    for (i, edit) in edits.iter().enumerate() {
+    for i in 0..2 {
         let id = uuid(i as u64 + 1);
-        let mut row = json!({ "story": "user_stories/server/S01-x.md", "test": "tests/S01-one.json", "request_ids": [id], "state": "passed", "ended_at": 2000,
+        let row = json!({ "story": "user_stories/server/S01-x.md", "test": "tests/S01-one.json", "request_ids": [id], "state": "passed", "ended_at": 2000,
             "max_calls": 18, "criteria_total": 1, "steps": steps.clone() });
-        edit(&mut row);
         write_batch(
             state.path(),
             &json!({ "version": 1, "batch": format!("20261030-120000-000{i}"), "root": repo.to_string_lossy(),
@@ -1476,7 +1382,7 @@ fn saved_check_row_rules_for_legacy_and_explicit_check_batches() {
         );
     }
     let (rows, warnings) = read(&repo, state.path(), Some(&repo));
-    assert_eq!((rows.len(), hints(&warnings)), (0, 1), "{warnings:?}");
+    assert_eq!((rows.len(), hints(&warnings)), (0, 0), "{warnings:?}");
     // A selected test that cannot be captured leaves the Story readable but never current.
     let state = tempfile::tempdir().unwrap();
     let id = uuid(1);
