@@ -155,7 +155,7 @@ fn root_help_is_grouped_short_wrapped_and_identical_for_every_alias() {
     assert!(help.lines().count() <= 55, "root help is too long");
     assert_lines_fit("root help", help, 80);
     assert!(help.starts_with("PDD: prompt-driven development"));
-    assert!(help.contains("Usage: pdd <PROMPT.md|STORY|.>"));
+    assert!(help.contains("Usage: pdd run <PROMPT.md|STORY|.>"));
 
     // Groups and the Quick start steps keep their order.
     let order = |text: &str, needles: &[&str]| {
@@ -181,13 +181,16 @@ fn root_help_is_grouped_short_wrapped_and_identical_for_every_alias() {
             "  pdd lint [TARGET...] [--diff]",
             "  pdd lint --ai [--diff]",
             "  pdd test [STORY...]",
-            "  pdd <PROMPT.md|STORY|.>",
+            "  pdd run <PROMPT.md|STORY|.>",
             "  pdd prove [--base REF]",
             "  pdd vector export [INPUT]",
             "  pdd update",
             "Autopilot (pdd autopilot --help):",
             "  pdd autopilot status",
             "Cloud accounts (pdd accounts --help):",
+            "  pdd codex [ARGS...]",
+            "  pdd claude [ARGS...]",
+            "  pdd agy [ARGS...]",
             "Help:",
             "  pdd --version",
             "  pdd help all",
@@ -202,6 +205,10 @@ fn root_help_is_grouped_short_wrapped_and_identical_for_every_alias() {
         "pdd graph",
         "pdd mcp",
         "pdd jobs",
+        "pdd product",
+        "pdd try",
+        "private prompt interpreter",
+        "share|auto",
     ] {
         assert!(!lower.contains(word), "root help mentions {word:?}");
     }
@@ -248,11 +255,14 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
         "test",
         "lint",
         "prove",
+        "run",
         ".",
         "setup",
         "init",
         "doctor",
         "update",
+        "mcp",
+        "jobs",
         "accounts",
         "autopilot",
         "metrics",
@@ -264,7 +274,10 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
             assert_eq!(out.code, 0, "{words:?}");
             assert_eq!(out.stderr, "", "{words:?}");
             assert_lines_fit(&format!("{words:?}"), &out.stdout, 80);
-            assert!(!out.stdout.to_lowercase().contains("simulat"), "{words:?}");
+            let lower = out.stdout.to_lowercase();
+            assert!(!lower.contains("simulat"), "{words:?}");
+            assert!(!lower.contains("private prompt interpreter"), "{words:?}");
+            assert!(!out.stdout.contains("Try "), "{words:?}: {}", out.stdout);
         }
         let full = unwrap(&pdd(&sb, &[family, "--help", "--all"]).stdout);
         let forms: Vec<&str> = public_command_routes()
@@ -299,6 +312,14 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
         assert!(row.to_lowercase().contains(state), "{row}");
     }
     assert!(pdd(&sb, &[".", "--help"]).stdout.lines().count() <= 22);
+    assert_eq!(
+        pdd(&sb, &["run", "--help"]).stdout,
+        pdd(&sb, &[".", "--help"]).stdout
+    );
+    assert_eq!(
+        pdd(&sb, &["run"]).stdout,
+        pdd(&sb, &["run", "--help"]).stdout
+    );
     let setup_help = pdd(&sb, &["setup", "--help"]).stdout;
     assert!(setup_help.contains("--skills-dir PATH"));
     assert!(setup_help.contains("--skip-repo"));
@@ -455,6 +476,14 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
             &["prompts/app.prompt.md"][..],
             false,
         ),
+        (
+            &["run", "prompts/app.prompt.md", "arg1"][..],
+            &["prompts/app.prompt.md", "arg1"][..],
+            false,
+        ),
+        (&["run", "."][..], &[][..], false),
+        (&["run", "my-story", "--page"][..], &["my-story"][..], false),
+        (&["run", "--stop", "my-story"][..], &["my-story"][..], true),
         (&["--stop", "my-story"], &["my-story"], true),
     ] {
         let plan = parse_argv(&argv(words), |_| None).unwrap();
@@ -462,6 +491,13 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
         assert_eq!(plan.operands, operands, "{words:?}");
         assert_eq!(plan.options.contains_key("--stop"), stop, "{words:?}");
     }
+    let bad_run = parse_argv(&argv(&["run", "--bogus"]), |_| None).unwrap_err();
+    assert_eq!(bad_run.exit_code, 2);
+    assert!(
+        bad_run.message.contains("pdd run --help"),
+        "{}",
+        bad_run.message
+    );
     for removed in ["sim", "simulate"] {
         let err = parse_argv(&argv(&[removed, "my-story"]), |_| None).unwrap_err();
         assert_eq!(err.exit_code, 2);

@@ -531,12 +531,13 @@ pub fn render_accounts_table(
                         Cell::default()
                     }
                 };
-                let quota_reset = |key| {
-                    if row.quota_groups.is_empty() {
-                        Cell::text(date(current(account_timestamp(account, key))))
-                    } else {
-                        Cell::default()
-                    }
+                let reset_ts = row
+                    .week_reset
+                    .or_else(|| (row.state == "cooling").then_some(row.wake).flatten());
+                let quota_reset = if row.quota_groups.is_empty() {
+                    Cell::text(date(current(reset_ts)))
+                } else {
+                    Cell::default()
                 };
                 let count = if has_credits {
                     credits
@@ -564,7 +565,7 @@ pub fn render_accounts_table(
                     Cell::text(&owner),
                     quota(row.five),
                     quota(row.week),
-                    quota_reset("weekly_reset_at"),
+                    quota_reset,
                     Cell {
                         word: status,
                         color: STATES
@@ -668,10 +669,12 @@ pub fn render_accounts_table(
             }
         }
         lines.push(String::new());
-        lines.push(
+        let legend = if show_credits {
             "* = seat in use on this machine   % = quota left   RC = reset credits left   times are your time zone"
-                .to_string(),
-        );
+        } else {
+            "* = seat in use on this machine   % = quota left   times are your time zone"
+        };
+        lines.push(legend.to_string());
         if let Some(hint) = format_owned_reauth_hint(&owned_reauth) {
             lines.push(hint);
         }
@@ -1142,5 +1145,72 @@ mod tests {
         let non_codex =
             render_accounts_table(&mixed[2..], &[], &Map::new(), &BTreeMap::new(), 0, false);
         assert!(!non_codex.contains("INTERPRETER"));
+    }
+
+    #[test]
+    fn cooling_seat_falls_back_to_cooling_until_when_weekly_reset_is_missing() {
+        let cooling_iso = "2026-12-11T23:00:00Z";
+        let expected_date = chrono::DateTime::from_timestamp_millis(
+            crate::core::types::parse_iso_to_epoch_ms(cooling_iso).unwrap(),
+        )
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%a %m/%d %H:%M")
+        .to_string();
+
+        let accounts = [
+            json!({
+                "account_id": "glt-claude",
+                "label": "glt-claude",
+                "provider": "claude",
+                "state": "cooling",
+                "is_owner": false,
+                "owner_login": "gltanaka",
+                "weekly_reset_at": null,
+                "cooling_until": cooling_iso,
+            }),
+            json!({
+                "account_id": "ready-no-reset",
+                "label": "ready-no-reset",
+                "provider": "claude",
+                "state": "ready",
+                "is_owner": true,
+                "weekly_reset_at": null,
+                "cooling_until": cooling_iso,
+            }),
+            json!({
+                "account_id": "cooling-no-dates",
+                "label": "cooling-no-dates",
+                "provider": "claude",
+                "state": "cooling",
+                "is_owner": true,
+                "weekly_reset_at": null,
+                "cooling_until": null,
+            }),
+        ];
+
+        let out = render_accounts_table(&accounts, &[], &Map::new(), &BTreeMap::new(), 0, false);
+        let cooling_row = out.lines().find(|l| l.contains("glt-claude")).unwrap();
+        assert!(
+            cooling_row.contains(&expected_date),
+            "cooling row should show cooling_until ({expected_date}), got: {cooling_row}"
+        );
+        assert!(cooling_row.ends_with("cooling"), "{cooling_row}");
+
+        let ready_row = out.lines().find(|l| l.contains("ready-no-reset")).unwrap();
+        assert!(
+            !ready_row.contains(&expected_date),
+            "ready row must not borrow cooling_until: {ready_row}"
+        );
+
+        let no_dates_row = out
+            .lines()
+            .find(|l| l.contains("cooling-no-dates"))
+            .unwrap();
+        assert!(
+            no_dates_row.contains("—  cooling")
+                || no_dates_row.contains("—                cooling"),
+            "cooling row with no timestamps still shows dash: {no_dates_row}"
+        );
     }
 }
