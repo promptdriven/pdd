@@ -1,12 +1,12 @@
 ---
 mode: observe
-# code_space: auto      # read by the pdd-autopilot skill; the headless loader rejects this key, so it stays a comment here
+code_space: auto
 allow_same_family_in_observe: false
 base: main
 label: pdd:autopilot
 require_label: false
 exclude_labels: []
-max_concurrent: 2
+max_concurrent: auto     # up to 16, bounded by non-overlapping file lanes and host headroom
 max_triage_per_tick: 10
 max_turns: 40
 timeout_minutes: 30
@@ -29,7 +29,7 @@ protected_paths:
   - python/pyproject.toml
   - scripts/publish-release.mjs
   - scripts/sync-pypi-version.mjs
-  - crates/pdd-autopilot/**
+  - skills/autopilot/**
   - crates/pdd-runtime/src/client/auth.rs
 hooks:
   after_create: ""
@@ -69,7 +69,7 @@ providers:
 
 # Autopilot workflow for promptdriven/pdd
 
-Autopilot reads this file only from `origin/main`. It works with the `pdd-autopilot` skill and with `pdd autopilot`. Start from `skills/pdd-autopilot/SKILL.md`.
+Autopilot reads this file only from `origin/main`. Invoke `/autopilot` (`$autopilot` in Codex) in your coding agent; playbooks live in `skills/autopilot/`.
 
 ## Mode
 

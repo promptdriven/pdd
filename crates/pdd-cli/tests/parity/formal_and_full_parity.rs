@@ -313,8 +313,8 @@ fn full_repo_end_to_end_cli_integration_across_all_subsystems_and_epipe() {
         &["accounts", "auto", "status"][..],
         &["accounts", "sync", "--quiet"][..],
         &["metrics", "--repo", "acme/demo", "--offline", "--json"][..],
-        &["autopilot", "status", "--json"][..],
-        &["autopilot", "investigate", "--json"][..],
+        &["autopilot"][..],
+        &["autopilot", "--json"][..],
     ] {
         let out = run_pdd(args);
         assert_eq!(

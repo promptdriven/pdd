@@ -851,31 +851,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "pdd-autopilot"
-version = "0.1.68"
-dependencies = [
- "chrono",
- "dirs",
- "hex",
- "libc",
- "pdd-accounts",
- "pdd-core",
- "pdd-infra",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "uuid",
-]
-
-[[package]]
 name = "pdd-cli"
 version = "0.1.68"
 dependencies = [
  "dirs",
  "pdd-accounts",
- "pdd-autopilot",
  "pdd-core",
  "pdd-draw",
  "pdd-infra",

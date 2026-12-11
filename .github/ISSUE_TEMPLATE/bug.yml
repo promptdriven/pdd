@@ -51,7 +51,7 @@ body:
     id: link
     attributes:
       label: Runtime link or run id
-      description: The report link that `pdd test` printed, a request ID, or for an Autopilot run the output of `pdd autopilot status --json`. Anyone with a report link can open it, so add it only when you agree. Never paste a Prompt Interpreter link. Anyone with a Prompt Interpreter link can use it.
+      description: The report link that `pdd test` printed, a request ID, or for an Autopilot run the output of `pdd autopilot --json` and `pdd metrics --window 24h`. Anyone with a report link can open it, so add it only when you agree. Never paste a Prompt Interpreter link. Anyone with a Prompt Interpreter link can use it.
     validations:
       required: false
   - type: textarea

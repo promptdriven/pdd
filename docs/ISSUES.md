@@ -54,7 +54,7 @@ Then collect:
 - **The goal.** What the person tried to do, in one sentence.
 - **The command.** The exact command that failed.
 - **The output.** The full output, copied as text. Do not retype it. Add the exit code: run `echo $?` directly after the command.
-- **The link or ID.** The report link that `pdd test` printed (`https://…/r/…`), or a request ID that pdd printed. For an Autopilot run, the issue number and the output of `pdd autopilot status --json` and `git --version`.
+- **The link or ID.** The report link that `pdd test` printed (`https://…/r/…`), or a request ID that pdd printed. For an Autopilot run, the issue number and the output of `pdd autopilot --json`, `pdd metrics --window 24h`, and `git --version`.
 - **The expected result.** What the person expected to see.
 - **The smallest example.** The smallest repo or set of files that shows the problem. For example: one prompt, one Story with 2 criteria and its test file. `pdd test --files` lists the files that a check sends.
 - **The agent.** The name and version of the agent that ran pdd. Write "none" when the person typed the command.

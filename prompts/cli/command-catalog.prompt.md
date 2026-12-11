@@ -19,7 +19,7 @@ Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before
 | `try` | *(empty — direct execution)* | `runtime-try` | | `simulate`, `sim`, `try` (in `REMOVED_COMMANDS`: `Run pdd <PROMPT.md|STORY> instead.`) |
 
 - A quiet word (`-V` or the hidden `upgrade` alias for `update`) parses like the prefix of its route, with nothing added. Completion never offers it.
-- A removed word runs nothing. The [argument parser](argument-parser.prompt.md#removed-names) refuses route-owned removed words (`check`, `check --lint`) and standalone `REMOVED_COMMANDS` (`simulate`, `sim`, `try` → `Run pdd <PROMPT.md|STORY> instead.`, `workflow` → actionable pointer to `/pdd`, `pdd prove`, and `pdd autopilot`, `approve` → actionable pointer to review and approve prompt changes in chat or GitHub PR review, `graph` / `autopilot graph` → actionable pointer to `pdd autopilot cluster` or GitHub native issue dependencies, `contracts` / `product contracts` → actionable pointer to link `contracts/*.md` under `## Dependencies` and run `pdd lint`, `files` → `Run pdd status --files instead.`, and `accounts auto on` → actionable pointer to `pdd-codex` and `pdd-claude`) with exit 2 and zero side effects.
+- A removed word runs nothing. The [argument parser](argument-parser.prompt.md#removed-names) refuses route-owned removed words (`check`, `check --lint`) and standalone `REMOVED_COMMANDS` (`simulate`, `sim`, `try` → `Run pdd run <PROMPT.md|STORY> (or pdd <PROMPT.md|STORY>) instead.`, `workflow` → actionable pointer to `/pdd`, `pdd prove`, and `/autopilot` / `pdd autopilot`, `approve` → actionable pointer to review and approve prompt changes in chat or GitHub PR review, `graph` / `autopilot graph` → actionable pointer to `/autopilot` triage or GitHub native issue dependencies, `autopilot start|stop|status|tick|cluster|investigate|eject` → actionable pointer to `/autopilot` (`$autopilot` in Codex) and `pdd autopilot`, `contracts` / `product contracts` → actionable pointer to link `contracts/*.md` under `## Dependencies` and run `pdd lint`, `files` → `Run pdd status --files instead.`, and `accounts auto on` → actionable pointer to `pdd-codex` and `pdd-claude`) with exit 2 and zero side effects.
 
 ## Core PDD workflow routes
 
@@ -62,17 +62,11 @@ The `accounts.add` and `accounts.import` routes accept optional `--no-interprete
 Register `accounts.show` with a required text `label` operand and publish `pdd accounts show LABEL [--provider codex|claude|agy] [--json]`. Describe account metadata and the owner's sign-in email in accounts help and mention `show` in the root Cloud accounts group.
 Allow `agy` as an explicit provider for sharing, unsharing, leaving, removing, and viewing the audit log. These routes reuse the existing Cloud Accounts authorization and lease revocation behavior.
 
-## Autopilot routes
+## Autopilot route
 
-Catalog exactly 7 Autopilot routes, all executed by [Autopilot CLI and ledger](../autopilot/cli-and-ledger.prompt.md):
+Catalog one lightweight Autopilot guide route (`autopilot`):
 
-- `autopilot.start` (`autopilot start`, local `autopilot-start`): options `--mode` (`observe|auto`), `--provider` (text), `--concurrency` (`integer` `1..16`), `--profile` (`laptop|vm|custom`), `--min-free-ram-gb` (text), `--min-free-disk-gb` (text), `--max-cpu-load` (text), `--once` (flag), `--json` (flag). Form: `pdd autopilot start [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile laptop|vm|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--json]`.
-- `autopilot.stop` (`autopilot stop`, local `autopilot-stop`): options `--clear-breaker` (flag), `--json` (flag). Form: `pdd autopilot stop [--clear-breaker] [--json]`.
-- `autopilot.status` (`autopilot status`, local `autopilot-status`): option `--json` (flag). Form: `pdd autopilot status [--json]`.
-- `autopilot.tick` (`autopilot tick`, local `autopilot-tick`): options `--issue` (text), `--mode` (`observe|auto`), `--provider` (text), `--concurrency` (`integer` `1..16`), `--profile` (`laptop|vm|custom`), `--min-free-ram-gb` (text), `--min-free-disk-gb` (text), `--max-cpu-load` (text), `--dry-run` (flag), `--json` (flag). Form: `pdd autopilot tick [--issue N] [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile laptop|vm|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--json]`.
-- `autopilot.cluster` (`autopilot cluster`, local `autopilot-cluster`): options `--apply` (flag), `--provider` (text), `--limit` (`integer` `1..200`), `--json` (flag). Form: `pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]`.
-- `autopilot.investigate` (`autopilot investigate`, local `autopilot-investigate`): options `--provider` (text), `--json` (flag). Form: `pdd autopilot investigate [--provider NAME] [--json]`.
-- `autopilot.eject` (`autopilot eject`, local `autopilot-eject`): operand `playbook` (text), options `--force` (flag), `--json` (flag). Form: `pdd autopilot eject PLAYBOOK [--force] [--json]`.
+- `autopilot` (`autopilot`, local `autopilot`): option `--json` (flag). Form: `pdd autopilot [--json]`. Prints a concise guide explaining that Autopilot runs as the `/autopilot` skill in your coding agent (`$autopilot` in Codex; `/autopilot` in Antigravity, Claude Code, and Gemini), defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is on `PATH`, with pointers to `pdd setup`, `pdd install herdr`, and `pdd metrics`. Surfaced under the `Autopilot (pdd autopilot --help)` group in root help alongside `pdd metrics`, with a focused `pdd autopilot --help` template.
 
 ## Metrics route
 
