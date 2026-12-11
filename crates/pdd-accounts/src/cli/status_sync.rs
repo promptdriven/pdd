@@ -816,8 +816,11 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
             if label.is_empty() {
                 return None;
             }
-            let raw_state =
-                account_display_state(account, ctx.current.active_for("agy"), Some(ctx.current.reauth()));
+            let raw_state = account_display_state(
+                account,
+                ctx.current.active_for("agy"),
+                Some(ctx.current.reauth()),
+            );
             let state = sanitize_status_text(Some(&raw_state));
             let state = if state.is_empty() {
                 "ready".to_string()

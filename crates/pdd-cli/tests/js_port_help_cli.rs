@@ -494,7 +494,11 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
     }
     let bad_run = parse_argv(&argv(&["run", "--bogus"]), |_| None).unwrap_err();
     assert_eq!(bad_run.exit_code, 2);
-    assert!(bad_run.message.contains("pdd run --help"), "{}", bad_run.message);
+    assert!(
+        bad_run.message.contains("pdd run --help"),
+        "{}",
+        bad_run.message
+    );
     for removed in ["sim", "simulate"] {
         let err = parse_argv(&argv(&[removed, "my-story"]), |_| None).unwrap_err();
         assert_eq!(err.exit_code, 2);
