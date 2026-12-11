@@ -8,6 +8,8 @@ pub(crate) mod agy_selection;
 pub mod claude;
 pub mod claude_args;
 pub mod codex;
+pub mod codex_exec;
+pub(crate) mod codex_session;
 pub mod live_seats;
 pub mod seat_visibility;
 pub mod session;
