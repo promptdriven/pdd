@@ -16,6 +16,7 @@ use pdd_runtime::manager::{
 use pdd_runtime::{run_jobs, run_mcp};
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
 use pdd_setup::install::kind::python_update_command;
+use pdd_setup::install::tool::{run_install_tool, InstallToolOptions};
 use pdd_setup::install::update::{check_cli_update, run_cli_update, CliUpdateOptions};
 use pdd_setup::project::{init_project_with_env, preview_repository_setup, InstructionChange};
 use pdd_setup::release::{
@@ -660,6 +661,23 @@ pub(crate) fn dispatch_update(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
         }
         code
     }
+}
+
+pub(crate) fn dispatch_install(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let home = resolve_home(opts.env);
+    let install_opts = InstallToolOptions {
+        tool: plan.operands.first().map(String::as_str),
+        dry_run: has_flag(&plan.options, "--dry-run"),
+        json: has_flag(&plan.options, "--json"),
+        cwd: opts.cwd,
+        env: opts.env,
+        home: (!home.as_os_str().is_empty()).then_some(home.as_path()),
+        platform_override: None,
+        spawn_override: None,
+    };
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    run_install_tool(&install_opts, &mut stdout, &mut stderr).exit_code
 }
 
 pub(crate) fn dispatch_jobs(opts: &RunCliOptions<'_>) -> i32 {

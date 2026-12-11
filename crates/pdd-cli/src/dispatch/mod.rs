@@ -22,8 +22,9 @@ use crate::dispatch::authoring::{
 };
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
 use crate::dispatch::ecosystem::{
-    current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_jobs,
-    dispatch_mcp, dispatch_setup, dispatch_uninstall, dispatch_update, dispatch_version,
+    current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_install,
+    dispatch_jobs, dispatch_mcp, dispatch_setup, dispatch_uninstall, dispatch_update,
+    dispatch_version,
 };
 pub use crate::dispatch::jit::jit_request_for_plan;
 use crate::dispatch::jit::{dispatch_jit, refuse_offline_without_jit};
@@ -69,6 +70,7 @@ const SKIP_AUTO_SWITCH_CLEANUP_ROUTES: &[&str] = &[
     "help",
     "completion",
     "doctor",
+    "install",
     "mcp",
     "setup",
     "uninstall",
@@ -80,13 +82,7 @@ const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "version",
     "version-detailed",
     "completion",
-    "autopilot-start",
-    "autopilot-stop",
-    "autopilot-status",
-    "autopilot-tick",
-    "autopilot-cluster",
-    "autopilot-investigate",
-    "autopilot-eject",
+    "autopilot",
     "metrics",
     "file-owner",
     "status",
@@ -97,6 +93,7 @@ const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "vector-export",
     "mcp",
     "setup",
+    "install",
     "uninstall",
     "request-access",
     "doctor",
@@ -524,9 +521,10 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "init" => dispatch_init(opts),
         "doctor" => dispatch_doctor(&plan, opts),
         "update" => dispatch_update(&plan, opts),
+        "install" => dispatch_install(&plan, opts),
         "accounts" => dispatch_accounts(&plan, opts),
         "metrics" => dispatch_metrics(&plan, opts),
-        other if other.starts_with("autopilot") => dispatch_autopilot(&plan, opts),
+        "autopilot" => dispatch_autopilot(&plan, opts),
         _ => {
             write_stderr_safe("Unsupported command in pdd. Run pdd --help.\n");
             2
@@ -624,6 +622,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             | "update-sync"
             | "project-files"
             | "setup"
+            | "install"
             | "uninstall"
             | "request-access"
             | "doctor"
@@ -634,13 +633,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             | "prove"
             | "vector-export"
             | "metrics"
-            | "autopilot-start"
-            | "autopilot-stop"
-            | "autopilot-status"
-            | "autopilot-tick"
-            | "autopilot-cluster"
-            | "autopilot-investigate"
-            | "autopilot-eject"
+            | "autopilot"
     );
     if !skip_notice
         && !quiet_direct

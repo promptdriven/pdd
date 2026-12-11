@@ -24,7 +24,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 
 | Group | Commands |
 |---|---|
-| [Set up your machine and repo](#set-up-your-machine-and-repo) | `pdd setup`, `pdd init`, `pdd status`, `pdd owner`, `pdd update`, `pdd doctor` |
+| [Set up your machine and repo](#set-up-your-machine-and-repo) | `pdd setup`, `pdd init`, `pdd status`, `pdd owner`, `pdd update`, `pdd install`, `pdd doctor` |
 | [Check, run and prove prompts](#check-run-and-prove-prompts) | `pdd lint`, `pdd draw`, `pdd test`, `pdd prove`, `pdd run <PROMPT.md\|STORY\|.>` |
 | [Autopilot on this machine](#autopilot-on-this-machine) | `pdd autopilot`, `pdd metrics` |
 | [Prompt Interpreter MCP tools](#prompt-interpreter-mcp-tools) | `pdd mcp` |
@@ -43,6 +43,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | `pdd status --changed [PATH...] [--from RANGE] [--branch] [--all] [--check] [--json]` | Inspect changed code files against their owning prompts and changed symbols using local Git and working files only (read-only, zero AI calls). --from, --branch, or --check implies --changed; --check fails with exit 1 on broken ownership links or stale legacy hashes. |
 | `pdd owner <file...> [--json]` | Show which prompt owns each file from top-of-file // Prompt: headers or pdd-bindings.json (also reads legacy Generated from headers); local files only. |
 | `pdd update [--dry-run]` | Update pdd through npm, Volta, uv tool, or pipx and refresh skills. |
+| `pdd install <tool> [--dry-run] [--json]` | Install optional companion tools (supported: herdr). Checks whether the tool is already installed before running the official platform installer; pass --dry-run to preview the command without executing. |
 | `pdd doctor [--json]` | Run read-only health checks for Node (>= 22.16.0), competing pdd installs, login-shell PATH splits, legacy shell blocks, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found. |
 | `pdd request-access [--accept-terms --use-case CASE \| --status \| --wait]` | Request PDD Cloud access, check waitlist status, or wait for review. |
 | `pdd uninstall [--yes] [--dry-run] [--skills-dir PATH]` | Cleanly remove PDD skills, MCP registrations, managed runtime-client cache, PDD state folder, and legacy shell blocks without touching your own ~/.claude or ~/.codex data. |
@@ -57,6 +58,8 @@ While a newer npm release is publishing, PDD uses the latest version npm has ava
 Run `pdd init` to set up repository instructions explicitly, including in scripts and CI. It works from any directory in the Git worktree and uses the current directory outside Git.
 
 `pdd status`, `pdd owner` and `pdd doctor` only read. They make no network call and no AI call.
+
+`pdd install herdr [--dry-run] [--json]` installs optional Herdr Mission-Control using its official platform installer (`curl -fsSL https://herdr.dev/install.sh | sh` on Linux/macOS, or `powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"` on Windows). It checks `PATH` (and `~/.local/bin/herdr` on Unix) first and skips re-installing when `herdr` is already present. Pass `--dry-run` to preview the command without executing it, or `--json` for structured JSON output.
 
 More detail: [Setup, skills and health checks](cli-internals.md#setup-skills-and-health-checks), [Inspect authored files](cli-internals.md#inspect-authored-files), [Find the prompt that owns a file](cli-internals.md#find-the-prompt-that-owns-a-file), [Inspect changed code files](cli-internals.md#inspect-changed-code-files-against-owning-prompts).
 
@@ -140,24 +143,18 @@ More detail: [Tests on the PDD interpreter](cli-internals.md#tests-on-the-pdd-in
 
 ## Autopilot on this machine
 
-Autopilot works on your GitHub issues without a chat. Read the [Autopilot guide](AUTOPILOT.md) first. Run these commands inside a Git clone, with Node.js 22.20.0 or newer.
+Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent, defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`). Read the [Autopilot guide](AUTOPILOT.md) first.
 
 <!-- BEGIN GENERATED: cli-commands:autopilot -->
 | Command | What it does |
 |---|---|
-| `pdd autopilot start [--mode observe\|auto] [--provider NAME] [--concurrency N] [--profile laptop\|vm\|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--json]` | Start Autopilot for this repository using trusted WORKFLOW.md configuration and optional machine resource limits; pass --once to run a single tick immediately. |
-| `pdd autopilot stop [--clear-breaker] [--json]` | Stop Autopilot for this repository; pass --clear-breaker to clear an active post-merge circuit breaker. |
-| `pdd autopilot status [--json]` | Show Autopilot effective mode, runner state, machine resource capacity, circuit breaker status, and recent ledger entries for this repository. |
-| `pdd autopilot tick [--issue N] [--mode observe\|auto] [--provider NAME] [--concurrency N] [--profile laptop\|vm\|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--json]` | Run one bounded Autopilot tick using trusted base playbooks, WORKFLOW.md, and live machine resource guards; defaults to observe mode without merging. |
-| `pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]` | Analyze open issues with the read-only BACKLOG-PLANNER playbook to group independent work, small same-file bundles, and native blocked-by links (pass --apply to write GitHub blocked-by links). |
-| `pdd autopilot investigate [--provider NAME] [--json]` | Inspect post-merge CI health, circuit breaker state, and recent Autopilot ledger entries with the read-only INVESTIGATE playbook. |
-| `pdd autopilot eject PLAYBOOK [--force] [--json]` | Copy a bundled Autopilot playbook (WORKFLOW.md or .pdd/autopilot/<NAME>) into this repository for local customization; pass --force to overwrite an existing file. |
+| `pdd autopilot [--json]` | Show how to run the /autopilot skill ($autopilot in Codex) in your coding agent, with pdd setup, optional Herdr Mission-Control (pdd install herdr), and pdd metrics pointers. |
 | `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--days N\|--weeks N\|--window DUR\|today\|yesterday] [--by day\|week] [--since ISO] [--until ISO] [--scope autopilot\|all] [--details] [--markdown\|--json] [--offline]` | Measure issue pool, taken rate, PRs, merge conversion, in-review backlog, regressions, and run outcomes across daily or weekly windows for any timezone and day boundary. |
 <!-- END GENERATED: cli-commands:autopilot -->
 
-Autopilot reads `WORKFLOW.md` and the files in `.pdd/autopilot/` only from your base branch on GitHub (`origin/<base>`). It never reads them from an open pull request or from uncommitted files.
+Autopilot reads `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/triage.md` only from your base branch on GitHub (`origin/<base>`). It never reads them from an open pull request or from uncommitted files.
 
-More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-configuration-workflowmd-and-playbooks), [Tick pipeline](cli-internals.md#tick-pipeline-worktrees-and-trust-boundaries), [Circuit breaker and local state](cli-internals.md#post-merge-circuit-breaker-and-local-state).
+More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-configuration-workflowmd-and-playbooks), [Execution pipeline and trust boundaries](cli-internals.md#tick-pipeline-worktrees-and-trust-boundaries), [Local state and personal profile](cli-internals.md#post-merge-circuit-breaker-and-local-state).
 
 ## Prompt Interpreter MCP tools
 

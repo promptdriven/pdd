@@ -8,9 +8,9 @@ metadata:
 
 # Autopilot
 
-Autopilot turns open GitHub issues into verified, reviewed pull requests in isolated worktrees. Invoke it with `/autopilot` (Claude Code, Antigravity, Gemini) or `$autopilot` (Codex).
+Autopilot turns open GitHub issues into verified, reviewed pull requests in isolated worktrees. Invoke it with `/autopilot` (Antigravity, Claude Code, Gemini) or `$autopilot` (Codex).
 
-Nothing here requires extra daemons or wrappers — use the `pdd` CLI when present (`pdd lint`, `pdd test`, `pdd prove`, `pdd accounts`), or fall back to `git worktree`, `gh`, `jq`, and native subagents.
+Defaults to native **subagents** (zero extra setup — works Day-0 inside your coding agent) and **automatically upgrades to Herdr Mission-Control** when `herdr` is installed on `PATH` (1-line optional upgrade: `pdd install herdr`). Use the `pdd` CLI when present (`pdd lint`, `pdd test`, `pdd prove`, `pdd accounts`, `pdd metrics`), or fall back to `git worktree`, `gh`, and `jq`.
 
 ## Step 0 — Orient (every run, every resume)
 
@@ -20,8 +20,10 @@ Nothing here requires extra daemons or wrappers — use the `pdd` CLI when prese
 2. **Base branch & trusted config (from `origin/<base>` ONLY):**
    - Resolve `<base>` via `git symbolic-ref --short refs/remotes/origin/HEAD` (default `main`).
    - Run `git fetch origin <base>` and read `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/triage.md` strictly with `git show origin/<base>:<path>` — **never** from a PR, topic branch, or working tree.
-   - Missing files default to `mode: observe`, `code_space: auto`, `max_repair_rounds: 2`, and [templates/REVIEW.md](templates/REVIEW.md).
-3. **Personal profile:** Read `$PDD_AUTOPILOT_PROFILE` or `~/.config/pdd-autopilot/profile.md`. Missing file defaults safely to `mode: observe`, current agent CLI, `runner: subagents` (or `exec`), `reviewer_cli: none` (`same-family`, never auto-merges), and `state_root: ${XDG_STATE_HOME:-$HOME/.local/state}/pdd-autopilot`.
+   - Missing files default to `mode: observe`, `code_space: auto`, `max_concurrent: auto`, `max_repair_rounds: 2`, and [templates/REVIEW.md](templates/REVIEW.md).
+3. **Personal profile & runner selection:** Read `$PDD_AUTOPILOT_PROFILE` or `~/.config/pdd-autopilot/profile.md`. Missing file defaults safely to `mode: observe`, current agent CLI, `reviewer_cli: none` (`same-family`, never auto-merges), and `state_root: ${XDG_STATE_HOME:-$HOME/.local/state}/pdd-autopilot`.
+   - **Default (`runner: subagents`):** Spawn Owners and Reviewers as native subagents with zero extra setup.
+   - **Herdr Mission-Control auto-upgrade:** When `herdr` is on `PATH` (especially inside an active Herdr session, or when `runner: herdr` is set in profile), automatically run in **Herdr Mission-Control mode** — named workspaces/panes per worker (`herdr workspace create` / `herdr pane run`), live watching, mixed CLI families (`pdd agy`, `pdd codex`, `pdd claude`), crash isolation, and direct steering. Monitor with `herdr workspace list` (`agent_status: done|working`) and `herdr pane read <pane>`, never blind sleep loops. Install optionally via `pdd install herdr`.
 4. **Run store (outside every repo and `/tmp`):** Fix once at run start and persist in `$STATE/current-run`:
    ```sh
    STATE="$state_root/<owner>-<repo>"
@@ -40,6 +42,12 @@ Nothing here requires extra daemons or wrappers — use the `pdd` CLI when prese
 | Starter repo config & blind review contract | templates | [templates/WORKFLOW.md](templates/WORKFLOW.md), [templates/REVIEW.md](templates/REVIEW.md) |
 
 "Run autopilot on this repo" runs `triage` → `pick` → `build` → `review` → `ship` (if `mode: auto`) → `retro`.
+
+## Continuous autonomous loop (wakeup trigger)
+
+Do not stall indefinitely at the `>` prompt after a batch finishes or while lanes wait on CI/review:
+- Register the host agent's native recurring schedule (for example, `/schedule` or cron wakeup every 15 minutes, or on PR merge) to re-enter **Step 0** (`git fetch origin <base>`, refresh open PR fences, clean merged worktrees, and dispatch newly unblocked lanes automatically).
+- Stop scheduling once the backlog is empty and no Autopilot PRs remain open, or when the person pauses Autopilot.
 
 ## Roles & core rules
 

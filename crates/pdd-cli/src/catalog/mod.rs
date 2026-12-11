@@ -178,6 +178,7 @@ impl OptionSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperandType {
     Text,
+    TextWithChoices(&'static [&'static str]),
     Issue,
     Choice(&'static [&'static str]),
 }

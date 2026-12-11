@@ -10,7 +10,6 @@ members = [
     "crates/pdd-runtime",
     "crates/pdd-accounts",
     "crates/pdd-metrics",
-    "crates/pdd-autopilot",
     "crates/pdd-cli",
 ]
 
