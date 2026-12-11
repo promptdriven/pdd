@@ -35,9 +35,7 @@
     "docs/ISSUES.md",
     "skills/",
     "examples/",
-    "runtime-jit/",
-    "test/runtime/fake-*.json",
-    "user_stories/fake-*.md"
+    "runtime-jit/"
   ],
   "scripts": {
     "test": "cargo test --locked --workspace && npm run test:tooling",

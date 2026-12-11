@@ -1278,27 +1278,313 @@ fn compile_and_bind_give_identical_output_for_lf_and_crlf_stories() {
 }
 
 // ---------------------------------------------------------------------------
-// test/fakes-examples.test.mjs (compile part; replay ran the JS example modules)
+// Inline fake-binding scenarios (SQL, files, hash, service, decision, factory)
 // ---------------------------------------------------------------------------
 
 #[test]
 fn fake_example_scenarios_compile_to_replayable_v1_checks() {
-    for name in [
-        "database", "files", "hash", "service", "decision", "factory",
-    ] {
-        let raw = fs::read_to_string(fixture(&format!("test/runtime/fake-{name}.json"))).unwrap();
-        let story = fs::read_to_string(fixture(&format!("user_stories/fake-{name}.md"))).unwrap();
-        let story_path = format!("user_stories/fake-{name}.md");
+    let cases: [(&str, &str, &str); 6] = [
+        (
+            "database",
+            "# database\n\n\
+             As a developer testing a SQL lookup module, I want to query a seeded book table deterministically, so that I verify query results without opening a live database.\n\n\
+             ## Acceptance criteria\n\n\
+             1. Looking up book 1 returns Dune and leaves its stored row unchanged.\n",
+            r#"{
+  "entry_path": "prompts/fakes/database.prompt.md",
+  "initial_world": {
+    "database": {
+      "schema": [
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL)"
+      ],
+      "rows": {
+        "books": [
+          {
+            "id": 1,
+            "title": "Dune"
+          }
+        ]
+      }
+    }
+  },
+  "simulation": {
+    "db.find": {
+      "action": "sql.execute",
+      "world_pointer": "/database",
+      "statement": "SELECT title FROM books WHERE id = :id",
+      "result_mode": "rows",
+      "result_template": {
+        "rows": []
+      },
+      "result_value_pointer": "/rows"
+    }
+  },
+  "steps": [
+    {
+      "id": "seeded-book",
+      "op": "findBook",
+      "input": {
+        "id": 1
+      },
+      "checks": {
+        "1": [
+          ["result", "/rows", "=", [{"title": "Dune"}]],
+          ["world", "/database/rows/books", "=", [{"id": 1, "title": "Dune"}]]
+        ]
+      }
+    }
+  ]
+}"#,
+        ),
+        (
+            "files",
+            "# files\n\n\
+             As a developer testing a note reader module, I want to read a seeded UTF-8 file deterministically, so that file reads are verified without touching the host disk.\n\n\
+             ## Acceptance criteria\n\n\
+             1. Reading notes/hello.txt returns Hello followed by one newline.\n",
+            r#"{
+  "entry_path": "prompts/fakes/files.prompt.md",
+  "initial_world": {
+    "files": {
+      "notes/hello.txt": {
+        "content": "Hello\n",
+        "is_symlink": false
+      }
+    }
+  },
+  "simulation": {
+    "files.read": {
+      "action": "blob.read",
+      "world_pointer": "/files",
+      "path_argument_pointer": "/path",
+      "content_argument_pointer": null,
+      "result_template": {
+        "content": ""
+      },
+      "result_value_pointer": "/content"
+    }
+  },
+  "steps": [
+    {
+      "id": "read-note",
+      "op": "readNote",
+      "input": {
+        "path": "notes/hello.txt"
+      },
+      "checks": {
+        "1": [
+          ["result", "/content", "=", "Hello\n"]
+        ]
+      }
+    }
+  ]
+}"#,
+        ),
+        (
+            "hash",
+            "# hash\n\n\
+             As a developer testing a fingerprinting module, I want to hash exact UTF-8 input deterministically, so that the digest matches standard SHA-256 output.\n\n\
+             ## Acceptance criteria\n\n\
+             1. The fingerprint of \"abc\" returns its lowercase hexadecimal SHA-256 digest without modifying the input bytes.\n",
+            r#"{
+  "entry_path": "prompts/fakes/hash.prompt.md",
+  "initial_world": {},
+  "simulation": {
+    "compute.hash_utf8": {
+      "action": "compute",
+      "result_template": {
+        "value": null
+      },
+      "result_value_pointer": "/value"
+    }
+  },
+  "steps": [
+    {
+      "id": "hash-abc",
+      "op": "fingerprint",
+      "input": {
+        "text": "abc"
+      },
+      "checks": {
+        "1": [
+          ["result", "/value", "=", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"]
+        ]
+      }
+    }
+  ]
+}"#,
+        ),
+        (
+            "service",
+            "# service\n\n\
+             As a developer testing a service client wrapper, I want lookups to forward exact IDs to an injected callback deterministically, so that forwarding is verified without live network access.\n\n\
+             ## Acceptance criteria\n\n\
+             1. Looking up book-7 forwards that exact ID once and returns Available from the supplied reply.\n",
+            r#"{
+  "entry_path": "prompts/fakes/service.prompt.md",
+  "initial_world": {
+    "requests": []
+  },
+  "simulation": {
+    "service.lookup": {
+      "action": "port.write",
+      "world_pointer": "/requests",
+      "result_template": {
+        "label": "Available"
+      }
+    }
+  },
+  "steps": [
+    {
+      "id": "lookup-book",
+      "op": "lookup",
+      "input": {
+        "id": "book-7"
+      },
+      "checks": {
+        "1": [
+          ["result", "/label", "=", "Available"],
+          ["world", "/requests", "=", [{"id": "book-7"}]]
+        ]
+      }
+    }
+  ]
+}"#,
+        ),
+        (
+            "decision",
+            "# decision\n\n\
+             As a developer testing a lookup decision module, I want to verify pure reply handling and service-backed lookups deterministically, so that no live network call is needed.\n\n\
+             ## Acceptance criteria\n\n\
+             1. A supplied unavailable reply shows Unavailable without a request; looking up book-7 requests it once and shows Available for an available reply.\n",
+            r#"{
+  "entry_path": "prompts/fakes/decision.prompt.md",
+  "initial_world": {
+    "requests": []
+  },
+  "simulation": {
+    "service.lookup": {
+      "action": "port.write",
+      "world_pointer": "/requests",
+      "result_template": {
+        "available": true
+      }
+    }
+  },
+  "steps": [
+    {
+      "id": "pure-unavailable",
+      "op": "decideReply",
+      "input": {
+        "reply": {
+          "available": false
+        }
+      },
+      "checks": {
+        "1": [
+          ["result", "/label", "=", "Unavailable"],
+          ["world", "/requests", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "effect-available",
+      "op": "doLookup",
+      "input": {
+        "id": "book-7"
+      },
+      "checks": {
+        "1": [
+          ["result", "/label", "=", "Available"],
+          ["world", "/requests", "=", [{"id": "book-7"}]]
+        ]
+      }
+    }
+  ]
+}"#,
+        ),
+        (
+            "factory",
+            "# factory\n\n\
+             As a developer testing a stateful greeter factory, I want each created instance to keep its own prefix deterministically, so that greeting outputs are verified without external state.\n\n\
+             ## Acceptance criteria\n\n\
+             1. A greeter made with Hello followed by a space remembers it and greets Ada as Hello Ada.\n",
+            r#"{
+  "entry_path": "prompts/fakes/factory.prompt.md",
+  "initial_world": {
+    "instances": []
+  },
+  "simulation": {
+    "instances.store": {
+      "action": "collection.merge",
+      "world_pointer": "/instances",
+      "key_argument_pointer": "/handle",
+      "value_argument_pointer": "/config",
+      "item_key_pointer": "/handle",
+      "item_value_pointer": "/config",
+      "result_template": {
+        "config": null
+      },
+      "result_value_pointer": "/config"
+    },
+    "instances.load": {
+      "action": "collection.get",
+      "world_pointer": "/instances",
+      "key_argument_pointer": "/handle",
+      "value_argument_pointer": null,
+      "item_key_pointer": "/handle",
+      "item_value_pointer": "/config",
+      "result_template": {
+        "config": null
+      },
+      "result_value_pointer": "/config"
+    }
+  },
+  "steps": [
+    {
+      "id": "create",
+      "op": "createGreeter",
+      "input": {
+        "prefix": "Hello "
+      },
+      "checks": {
+        "1": [
+          ["world", "/instances/0/config", "=", {"prefix": "Hello "}]
+        ]
+      }
+    },
+    {
+      "id": "greet",
+      "op": "greet",
+      "input": {
+        "handle": {
+          "$step": "create#/handle"
+        },
+        "name": "Ada"
+      },
+      "checks": {
+        "1": [
+          ["result", "/text", "=", "Hello Ada"]
+        ]
+      }
+    }
+  ]
+}"#,
+        ),
+    ];
+
+    for (name, story, raw) in cases {
+        let story_path = format!("user_stories/{name}.md");
         let res = compile_scenario_text(
-            &raw,
-            &format!("test/runtime/fake-{name}.json"),
+            raw,
+            &format!("tests/{name}.json"),
             Some(&story_path),
-            Some(&story),
+            Some(story),
         )
         .unwrap();
-        assert!(res.refusal().is_none(), "fake-{name}: {:?}", res.refusal());
+        assert!(res.refusal().is_none(), "{name}: {:?}", res.refusal());
         let doc = res.doc();
-        assert_eq!(doc["schema_version"], V1_SCENARIO_SCHEMA, "fake-{name}");
+        assert_eq!(doc["schema_version"], V1_SCENARIO_SCHEMA, "{name}");
         assert_eq!(doc["story_path"], json!(story_path));
         let steps = doc["steps"].as_array().unwrap();
         assert!(!steps.is_empty());
@@ -1307,21 +1593,21 @@ fn fake_example_scenarios_compile_to_replayable_v1_checks() {
                 step["entry_path"]
                     .as_str()
                     .unwrap()
-                    .starts_with("examples/fakes/"),
-                "fake-{name}"
+                    .starts_with("prompts/fakes/"),
+                "{name}"
             );
             for check in step["checks"].as_array().unwrap() {
-                assert_eq!(check["op"], "equals", "fake-{name}");
+                assert_eq!(check["op"], "equals", "{name}");
                 assert!(
                     ["result", "world"].contains(&check["target"].as_str().unwrap()),
-                    "fake-{name}"
+                    "{name}"
                 );
                 assert!(
                     check["criterion_id"]
                         .as_str()
                         .unwrap()
                         .starts_with("ac-sha256-"),
-                    "fake-{name}"
+                    "{name}"
                 );
             }
         }

@@ -18,7 +18,7 @@ Every person and coding agent enters PDD through this single command line. Check
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `runPdd` | [CliInvocation](../../contracts/cli.md#cliinvocation) | [CliOutput](../../contracts/cli.md#clioutput) | `command_input_error` | `argument-parser.parseArgv`, `command-catalog.public_help_text`, `interpreter-version.runDetailedVersion`, `package.readVersion`, `skills.findSkills`, `diagnostics.pathDiagnostic`, `setup.setupSkills`, `setup.setupProject`, `setup.setupAgentMcp`, `dispatch.prove`, `dispatch.startRun`, `dispatch.requestUptake`, `agents.checkWorkflowAgents` |
+| `runPdd` | [CliInvocation](../../contracts/cli.md#cliinvocation) | [CliOutput](../../contracts/cli.md#clioutput) | — | `argument-parser.parseArgv`, `command-catalog.public_help_text`, `interpreter-version.runDetailedVersion`, `package.readVersion`, `skills.findSkills`, `diagnostics.pathDiagnostic`, `setup.setupSkills`, `setup.setupProject`, `setup.setupAgentMcp`, `dispatch.prove`, `dispatch.startRun`, `dispatch.requestUptake`, `agents.checkWorkflowAgents` |
 | `renderHelp` | `{ prefix?: text[], packageRoot?: text, topic?: text, showAll?: bool }` | `{ text: text }` | — | `command-catalog.public_help_text` |
 
 ## External ports
@@ -55,7 +55,7 @@ Maya opens a terminal in her repository and runs `pdd --help`. The CLI prints th
 
 ### `runPdd`
 
-A person or coding agent runs `pdd` with raw command-line arguments and environment settings, and gets back `stdout`, `stderr`, and an exit code in `0..255`.
+A person or coding agent runs `pdd` with raw command-line arguments and environment settings, and always gets back a `{ exit_code, stdout, stderr }` result with an exit code in `0..255`.
 
 **Version checks follow two separate paths so `-V` stays strictly local while `-VV` checks the Prompt Interpreter without local noise.**
 
@@ -70,11 +70,9 @@ All other commands route by group after syntax checks pass:
 - Autopilot, accounts, and wrappers: `pdd autopilot` prints a lean offline guide pointing to `/autopilot`, `pdd install herdr`, and `pdd metrics`. `pdd install herdr` installs optional Herdr Mission-Control. Tool wrappers (`codex`, `claude`, `agy`), `accounts`, `metrics`, `update` (and quiet alias `upgrade`), and `request-access` return exit codes in `0..255`.
 - Quiet maintenance: on normal interactive non-JSON, non-discovery, non-setup/init/status/doctor/update/autopilot/tool runs, the CLI runs once-per-version user skill sync fail-open and may print the 24-hour cached release notice to `stderr` without changing `stdout` or the exit code.
 
-For example: `pdd statis` writes `Unknown command "statis". Run pdd --help to see the commands.\n` to `stderr` and exits `2`. `pdd test --bogus` names `--bogus` on `stderr` without saying `Unknown command` and exits `2`. `pdd prompting` names `Unknown command` and `prompting` on `stderr` and exits `2`. `-VV extra`, `-VVV`, and `--version -VV` each mention `pdd --help` on `stderr`, exit `2`, and make zero external or interpreter calls.
+When `argument-parser.parseArgv` rejects invalid syntax, an unknown command, an unknown option, bad version flags, or a removed command word, `runPdd` does not raise a structured error object. It catches the refusal and returns a normal `{ exit_code: 2, stdout: "", stderr: "<message>\n" }` result with empty `stdout`, one newline-terminated guidance line on `stderr`, and zero calls to any file, skill, diagnostic, credential, dispatch, or Prompt Interpreter port.
 
-It says no when:
-
-- arguments contain invalid syntax, an unknown command, an unknown option, bad version flags, or a removed command word → `command_input_error` (exit `2`, empty `stdout`, zero external calls)
+For example: `pdd statis` returns `{ exit_code: 2, stdout: "", stderr: "Unknown command \"statis\". Run pdd --help to see the commands.\n" }`. `pdd test --bogus` returns `exit_code: 2` and `stdout: ""`, naming `--bogus` on `stderr` without saying `Unknown command`. `pdd prompting` returns `exit_code: 2` and `stdout: ""`, naming `Unknown command` and `prompting` on `stderr`. `-VV extra`, `-VVV`, and `--version -VV` each return `exit_code: 2` and `stdout: ""`, mention `pdd --help` on `stderr`, and make zero external or interpreter calls.
 
 ## Printing help offline
 
