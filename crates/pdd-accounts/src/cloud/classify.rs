@@ -46,6 +46,31 @@ fn hard_quota_re() -> &'static Regex {
     })
 }
 
+fn workspace_out_of_credits_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)your\s+workspace\s+is\s+out\s+of\s+credits|out\s+of\s+credits|credit\s+balance\s+is\s+too\s+low",
+        )
+        .expect("valid regex")
+    })
+}
+
+fn workspace_routing_failed_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)workspace\s+routing\s+discovery\s+failed").expect("valid regex")
+    })
+}
+
+fn strip_ansi_csi(raw: &str) -> String {
+    static CSI_RE: OnceLock<Regex> = OnceLock::new();
+    CSI_RE
+        .get_or_init(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("valid regex"))
+        .replace_all(raw, "")
+        .into_owned()
+}
+
 fn looks_like_test_diagnostic(s: &str) -> bool {
     static RE1: OnceLock<Regex> = OnceLock::new();
     static RE2: OnceLock<Regex> = OnceLock::new();
@@ -390,4 +415,132 @@ pub fn classify_lease_failure_text(text: &str) -> LeaseFailureKind {
     } else {
         LeaseFailureKind::Other
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexExecFailureKind {
+    WorkspaceOutOfCredits,
+    SharedAccountInactive,
+    WorkspaceRoutingFailed,
+    QuotaExhausted,
+    AuthFailure,
+}
+
+impl CodexExecFailureKind {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::WorkspaceOutOfCredits => "workspace_out_of_credits",
+            Self::SharedAccountInactive => "shared_account_inactive",
+            Self::WorkspaceRoutingFailed => "workspace_routing_failed",
+            Self::QuotaExhausted => "quota_exhausted",
+            Self::AuthFailure => "auth_failure",
+        }
+    }
+
+    pub fn should_report_usage(self) -> bool {
+        matches!(self, Self::WorkspaceOutOfCredits | Self::QuotaExhausted)
+    }
+
+    pub fn priority(self) -> u8 {
+        match self {
+            Self::WorkspaceOutOfCredits => 5,
+            Self::SharedAccountInactive => 4,
+            Self::WorkspaceRoutingFailed => 3,
+            Self::QuotaExhausted => 2,
+            Self::AuthFailure => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexExecFailureMatch {
+    pub kind: CodexExecFailureKind,
+    pub matched_line: String,
+    pub is_explicit_reauth: bool,
+}
+
+impl CodexExecFailureMatch {
+    pub fn code(&self) -> &'static str {
+        if self.kind == CodexExecFailureKind::AuthFailure && self.is_explicit_reauth {
+            "reauth_required"
+        } else {
+            self.kind.code()
+        }
+    }
+}
+
+pub fn is_workspace_out_of_credits_text(text: &str) -> bool {
+    let s = strip_ansi_csi(text);
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && !looks_like_test_diagnostic(trimmed)
+        && workspace_out_of_credits_re().is_match(trimmed)
+}
+
+pub fn is_workspace_routing_failed_text(text: &str) -> bool {
+    let s = strip_ansi_csi(text);
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && !looks_like_test_diagnostic(trimmed)
+        && workspace_routing_failed_re().is_match(trimmed)
+}
+
+pub fn classify_codex_exec_failure_line(line: &str) -> Option<CodexExecFailureMatch> {
+    let cleaned = strip_ansi_csi(line);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || looks_like_test_diagnostic(trimmed) {
+        return None;
+    }
+    if workspace_out_of_credits_re().is_match(trimmed) {
+        return Some(CodexExecFailureMatch {
+            kind: CodexExecFailureKind::WorkspaceOutOfCredits,
+            matched_line: trimmed.to_string(),
+            is_explicit_reauth: false,
+        });
+    }
+    if gateway_grant_revoked_re().is_match(trimmed) {
+        return Some(CodexExecFailureMatch {
+            kind: CodexExecFailureKind::SharedAccountInactive,
+            matched_line: trimmed.to_string(),
+            is_explicit_reauth: false,
+        });
+    }
+    if workspace_routing_failed_re().is_match(trimmed) {
+        return Some(CodexExecFailureMatch {
+            kind: CodexExecFailureKind::WorkspaceRoutingFailed,
+            matched_line: trimmed.to_string(),
+            is_explicit_reauth: false,
+        });
+    }
+    if classify_rate_limit_failure(trimmed, None) == Some("quota_exhausted") {
+        return Some(CodexExecFailureMatch {
+            kind: CodexExecFailureKind::QuotaExhausted,
+            matched_line: trimmed.to_string(),
+            is_explicit_reauth: false,
+        });
+    }
+    let explicit_reauth = is_explicit_reauth_code_text(trimmed);
+    if explicit_reauth || is_auth_failure_message(trimmed) {
+        return Some(CodexExecFailureMatch {
+            kind: CodexExecFailureKind::AuthFailure,
+            matched_line: trimmed.to_string(),
+            is_explicit_reauth: explicit_reauth,
+        });
+    }
+    None
+}
+
+pub fn classify_codex_exec_failure_stderr(stderr_text: &str) -> Option<CodexExecFailureMatch> {
+    let mut best: Option<CodexExecFailureMatch> = None;
+    for line in stderr_text.lines() {
+        if let Some(cand) = classify_codex_exec_failure_line(line) {
+            if best
+                .as_ref()
+                .is_none_or(|cur| cand.kind.priority() > cur.kind.priority())
+            {
+                best = Some(cand);
+            }
+        }
+    }
+    best
 }

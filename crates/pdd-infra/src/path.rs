@@ -168,7 +168,7 @@ fn resolve_home_from_env(env: &BTreeMap<String, String>) -> Option<PathBuf> {
 /// `CARGO_MANIFEST_DIR`. Checks:
 /// 1. Explicit `PDD_PACKAGE_ROOT`
 /// 2. Executable-adjacent / package-layout `skills/pdd/SKILL.md` (and `share/pdd/skills/pdd/SKILL.md`)
-/// 3. User-installed skill roots (`~/.agents`, `$CLAUDE_CONFIG_DIR`/`~/.claude`, `~/.gemini/config`, `$CODEX_HOME`/`~/.codex`)
+/// 3. User-installed skill roots (`~/.agents`, `$CLAUDE_CONFIG_DIR`/`~/.claude`, `~/.gemini`, `~/.gemini/config`, `$CODEX_HOME`/`~/.codex`)
 pub fn resolve_package_root_from(
     exe: Option<&Path>,
     env: &BTreeMap<String, String>,
@@ -208,6 +208,7 @@ pub fn resolve_package_root_from(
         user_roots.push(h.join(".claude"));
     }
     if let Some(ref h) = home {
+        user_roots.push(h.join(".gemini"));
         user_roots.push(h.join(".gemini/config"));
     }
     if let Some(codex_home) = non_empty_abs_env_path(env, "CODEX_HOME") {
