@@ -1,4 +1,4 @@
-use crate::skills::executable_on_path;
+use crate::skills::{executable_on_path, has_antigravity_install};
 use pdd_infra::fs_safe::{read_bounded_utf8, write_atomic_private};
 use pdd_infra::glob_regex::sha256_hex;
 use pdd_infra::path::display_path;
@@ -681,9 +681,7 @@ where
             },
         ),
         (
-            agy_file.exists()
-                || home.join(".gemini/antigravity-cli").exists()
-                || executable_on_path("agy", opts.env),
+            has_antigravity_install(&home, opts.env),
             McpCandidate {
                 name: "Antigravity",
                 file: agy_file,
