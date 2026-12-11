@@ -12,7 +12,7 @@
 <rect x="21.48" y="253" width="257.52" height="56" rx="6" class="f1e s1b"/>
 <rect x="641" y="83.5" width="257.52" height="26" rx="6" class="f1g s1b"/>
 <rect x="641" y="140" width="257.52" height="26" rx="6" class="f1g s1b"/>
-<rect x="641" y="204" width="257.52" height="26" rx="6" class="f1g s1b"/>
+<rect x="641" y="196.5" width="257.52" height="41" rx="6" class="f1g s1b"/>
 <rect x="641" y="268" width="257.52" height="26" rx="6" class="f1g s1b"/>
 <rect x="20" y="343" width="505" height="100" rx="10" class="f1g s1b"/>
 <rect x="163.82" y="355" width="144.32" height="26" rx="13" class="f2 s3"/>
@@ -57,7 +57,7 @@
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
 <g font-size="13.5" font-weight="700" class="f11"><text x="351" y="42">cli/skills-install</text></g>
 <g font-size="12" font-weight="700" class="f19"><text x="371" y="101">has_claude_plugin_install</text><text x="371" y="157.5">setup_skills</text><text x="371" y="221.5">sync_owned_user_skills</text><text x="371" y="285.5">find_skills</text></g>
-<g font-size="11.5" class="f13"><text x="32.48" y="93">{ home: text,</text><text x="32.48" y="108">claude_config_dir? }</text><text x="32.48" y="142">{ package_root?, cwd, home,</text><text x="32.48" y="157">claude_config_dir?,</text><text x="32.48" y="172">codex_home?, skills_dir?, env }</text><text x="32.48" y="206">{ package_root?, home,</text><text x="32.48" y="221">claude_config_dir?, codex_home?,</text><text x="32.48" y="236">state_root?, env, force: bool }</text><text x="32.48" y="270">{ package_root?, cwd,</text><text x="32.48" y="285">home, claude_config_dir?,</text><text x="32.48" y="300">codex_home? }</text><text x="652" y="100.5">{ installed: bool, path?: text }</text><text x="652" y="157">{ results: SkillRoot[] }</text><text x="652" y="221">{ updated: text[] }</text><text x="652" y="285">{ results: SkillRoot[] }</text></g>
+<g font-size="11.5" class="f13"><text x="32.48" y="93">{ home: text,</text><text x="32.48" y="108">claude_config_dir? }</text><text x="32.48" y="142">{ package_root?, cwd, home,</text><text x="32.48" y="157">claude_config_dir?,</text><text x="32.48" y="172">codex_home?, skills_dir?, env }</text><text x="32.48" y="206">{ package_root?, home,</text><text x="32.48" y="221">claude_config_dir?, codex_home?,</text><text x="32.48" y="236">state_root?, env, force: bool }</text><text x="32.48" y="270">{ package_root?, cwd,</text><text x="32.48" y="285">home, claude_config_dir?,</text><text x="32.48" y="300">codex_home? }</text><text x="652" y="100.5">{ installed: bool, path?: text }</text><text x="652" y="157">{ results: SkillRoot[] }</text><text x="652" y="213.5">{ updated: text[],</text><text x="652" y="228.5">warnings: text[] }</text><text x="652" y="285">{ results: SkillRoot[] }</text></g>
 <g font-size="11.5" class="f5"><text x="191.82" y="372">InstallState</text></g>
 <g font-size="11.5" font-weight="700" class="ft"><text x="191.82" y="422">skill_roots<tspan font-size="11.5" font-weight="400" class="ft"> ·</tspan><tspan font-size="11.5" font-weight="400" class="ft"> SkillRoot</tspan></text></g>
 <g font-size="11.5" class="fb"><text x="585" y="389">fs.read</text><text x="585" y="421">fs.write</text></g>
