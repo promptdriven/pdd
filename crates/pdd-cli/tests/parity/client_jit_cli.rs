@@ -228,8 +228,43 @@ fn run_pdd(args: &[&str], cwd: &Path, env: &BTreeMap<String, String>) -> Output 
         .unwrap()
 }
 
-/// `first`, then only system folders for `git`, so no other `pdd` install is on PATH.
-fn path_with(first: &Path) -> String {
+/// `first`, plus an isolated bin dir inside `sb.root` symlinking only basic system tools
+/// (`git`, `sh`, etc.), so no global `/usr/bin/pdd` install on the host ever leaks onto PATH
+/// and read-only directories like `/opt/hostedtoolcache/...` are never written to.
+#[cfg(unix)]
+fn path_with(sb: &Sandbox, first: &Path) -> String {
+    use std::os::unix::fs::symlink;
+    let sys_bin = sb.root.join("sys-bin");
+    fs::create_dir_all(&sys_bin).expect("create isolated sys-bin");
+    let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for fallback in ["/usr/bin", "/bin", "/usr/local/bin"] {
+        let p = PathBuf::from(fallback);
+        if !search_dirs.contains(&p) {
+            search_dirs.push(p);
+        }
+    }
+    for tool in [
+        "git", "sh", "env", "cat", "rm", "mkdir", "cp", "mv", "pwd", "dirname", "basename",
+    ] {
+        let dst = sys_bin.join(tool);
+        if dst.exists() {
+            continue;
+        }
+        for dir in &search_dirs {
+            let src = dir.join(tool);
+            if src.is_file() {
+                let _ = symlink(&src, &dst);
+                break;
+            }
+        }
+    }
+    format!("{}:{}", first.display(), sys_bin.display())
+}
+
+#[cfg(not(unix))]
+fn path_with(_sb: &Sandbox, first: &Path) -> String {
     format!("{}:/usr/bin:/bin", first.display())
 }
 
@@ -238,7 +273,7 @@ fn path_with(first: &Path) -> String {
 fn ordinary_commands_never_start_node() {
     let sb = sandbox();
     install_fake_node(&sb, "v22.14.0");
-    let env = base_env(&sb, &path_with(&sb.fake_bin));
+    let env = base_env(&sb, &path_with(&sb, &sb.fake_bin));
     for args in [
         &["--version"][..],
         &["status", "--json"][..],
@@ -270,7 +305,7 @@ fn ordinary_commands_never_start_node() {
 fn usage_errors_exit_2_without_node() {
     let sb = sandbox();
     install_fake_node(&sb, "v22.14.0");
-    let env = base_env(&sb, &path_with(&sb.fake_bin));
+    let env = base_env(&sb, &path_with(&sb, &sb.fake_bin));
     for args in [
         &["jit", "invalidate"][..],
         &["test", "--jit", "--no-jit"][..],
@@ -291,7 +326,7 @@ fn old_or_missing_node_exits_2_with_one_line() {
     install_fake_node(&sb, "v18.0.0");
     let bridge = sb.root.join("bridge.mjs");
     fs::write(&bridge, "").unwrap();
-    let mut env = base_env(&sb, &path_with(&sb.fake_bin));
+    let mut env = base_env(&sb, &path_with(&sb, &sb.fake_bin));
     env.insert(
         "PDD_JIT_BRIDGE_PATH".to_string(),
         bridge.display().to_string(),
@@ -326,7 +361,7 @@ fn old_or_missing_node_exits_2_with_one_line() {
 fn missing_bridge_override_exits_2() {
     let sb = sandbox();
     install_fake_node(&sb, "v22.14.0");
-    let mut env = base_env(&sb, &path_with(&sb.fake_bin));
+    let mut env = base_env(&sb, &path_with(&sb, &sb.fake_bin));
     env.insert(
         "PDD_JIT_BRIDGE_PATH".to_string(),
         sb.root.join("nope/bridge.mjs").display().to_string(),
@@ -346,7 +381,7 @@ fn fake_node_bridge_receives_argv_env_and_returns_exit_code() {
     install_fake_node(&sb, "v22.14.0");
     let bridge = sb.root.join("stub-bridge.mjs");
     fs::write(&bridge, "").unwrap();
-    let mut env = base_env(&sb, &path_with(&sb.fake_bin));
+    let mut env = base_env(&sb, &path_with(&sb, &sb.fake_bin));
     env.insert(
         "PDD_JIT_BRIDGE_PATH".to_string(),
         bridge.display().to_string(),
@@ -428,7 +463,7 @@ process.exitCode = Number(process.env.STUB_EXIT ?? 0);
         ),
     )
     .unwrap();
-    let mut env = base_env(&sb, &path_with(&node_dir));
+    let mut env = base_env(&sb, &path_with(&sb, &node_dir));
     env.insert(
         "PDD_JIT_BRIDGE_PATH".to_string(),
         bridge.display().to_string(),
@@ -526,7 +561,7 @@ fn jit_test_run(
 ) -> (Option<i32>, Value, String) {
     let bridge = sb.root.join("stub-bridge.mjs");
     fs::write(&bridge, "").unwrap();
-    let mut env = base_env(sb, &path_with(&sb.fake_bin));
+    let mut env = base_env(sb, &path_with(sb, &sb.fake_bin));
     env.insert(
         "PDD_JIT_BRIDGE_PATH".to_string(),
         bridge.display().to_string(),
@@ -758,11 +793,7 @@ exit 0
 
     let mut env = base_env(
         &sb,
-        &format!(
-            "{}:{}:/usr/bin:/bin",
-            sb.fake_bin.display(),
-            node_dir.display()
-        ),
+        &format!("{}:{}", sb.fake_bin.display(), path_with(&sb, &node_dir)),
     );
     // Allow first-run auto-install and do NOT set PDD_JIT_BRIDGE_PATH or PDD_PACKAGE_ROOT.
     env.remove("PDD_RUNTIME_CLIENT_NO_INSTALL");

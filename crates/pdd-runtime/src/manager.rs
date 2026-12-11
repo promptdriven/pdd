@@ -28,7 +28,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub const RUNTIME_CLIENT_PACKAGE_NAME: &str = "@promptdriven/runtime-client";
-pub const RUNTIME_CLIENT_LATEST_SPEC: &str = "@promptdriven/runtime-client@latest";
+pub const RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE: u64 = 3;
+pub const RUNTIME_CLIENT_LATEST_SPEC: &str = "@promptdriven/runtime-client@>=2.2.0 <3.0.0";
 pub const RUNTIME_CLIENT_PATH_ENV: &str = "PDD_RUNTIME_CLIENT_PATH";
 pub const RUNTIME_CLIENT_HOME_ENV: &str = "PDD_RUNTIME_CLIENT_HOME";
 pub const RUNTIME_CLIENT_NO_INSTALL_ENV: &str = "PDD_RUNTIME_CLIENT_NO_INSTALL";
@@ -156,6 +157,10 @@ pub fn compare_semver(a: &str, b: &str) -> Ordering {
         (None, Some(_)) => Ordering::Less,
         (None, None) => Ordering::Equal,
     }
+}
+
+pub fn is_within_semver_ceiling(version: &str) -> bool {
+    parse_semver(version).is_some_and(|v| v.major < RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE)
 }
 
 pub fn is_higher_semver(candidate: &str, active: &str) -> bool {
@@ -286,6 +291,9 @@ pub fn find_managed_runtime_client(
     ];
     for cand in candidates {
         if let Some((dir, version)) = validate_runtime_client_dir(&cand) {
+            if !is_within_semver_ceiling(&version) {
+                continue;
+            }
             return Some(ResolvedRuntimeClient {
                 dir,
                 version,
@@ -701,6 +709,15 @@ pub fn refresh_managed_runtime_client(
             active: current_active(env, package_root, current_exe),
         };
     };
+    if !is_within_semver_ceiling(&version) {
+        let _ = fs::remove_dir_all(&staging);
+        return RefreshOutcome::Failed {
+            reason: format!(
+                "Downloaded @promptdriven/runtime-client@{version} exceeds supported ceiling (<{RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE}.0.0); upgrade pdd first."
+            ),
+            active: current_active(env, package_root, current_exe),
+        };
+    }
 
     let mut swapped_old = false;
     if current.exists() {
@@ -754,7 +771,7 @@ pub fn maybe_spawn_background_refresh(
     {
         return false;
     }
-    if !is_higher_semver(hint_version, active_version) {
+    if !is_within_semver_ceiling(hint_version) || !is_higher_semver(hint_version, active_version) {
         return false;
     }
     let mut cmd = Command::new(node_path);

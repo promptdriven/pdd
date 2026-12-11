@@ -1,19 +1,19 @@
 # Stories and scenario JSON
 
-A **Story** states one cohesive standalone user loop — who acts, what they do, and what observable outcome they get — so a person can read and approve it in about one minute (`<= 35` lines, `1` to `6` criteria).
+A **Story** states one cohesive standalone user loop (`<= 35` lines, `1–6` criteria) so a person can read and approve it in about a minute.
 
 ## 1. When to write, edit, or skip a Story
 
-- **`0` Stories + `"No Story: <reason>"` PR line:** Internal refactors, `kind: native-only` plumbing, or changes already covered by an existing Story over an injected port.
-- **Edit the existing Story:** When extending or changing an existing user-facing slice, update its Story and scenario rather than minting a duplicate.
-- **`1` Story per cohesive standalone user loop:** Keep related steps of one loop together (`1–3` Stories for small single-module apps; size larger products to genuinely independent user loops, each `<= 35` lines with `1–6` criteria).
-- **Technical invariants belong in `.prompt.md`:** Keep symlinks, `.GIT` casing, schema edge cases, and buffer limits in `.prompt.md` `## Domain decisions` (verified natively), never in `user_stories/*.md`.
+- **`0` Stories + `"No Story: <reason>"` PR line:** Internal refactors, `kind: native-only` plumbing, or changes already covered by an existing Story.
+- **Edit the existing Story:** When extending an existing user-facing slice, update its Story and scenario rather than minting a duplicate.
+- **`1` Story per cohesive standalone user loop:** Keep related steps of one loop together (`1–3` Stories for small apps; `<= 35` lines, `1–6` criteria each).
+- **Technical invariants belong in `.prompt.md`:** Keep schema edge cases, normalization, buffer limits, and security invariants in `.prompt.md` (verified natively), never in `user_stories/*.md`.
 
 ## 2. Story structure
 
 1. `# Title`: the user loop in plain words.
 2. One role line: `As a <specific role>, I want <action>, so that <reason>.`
-3. `## Acceptance criteria`: `1` to `6` numbered items starting at `1.` (the only numbered list in the file), one item per line, straight quotes (`"`). AC1 should name the real user-facing surface.
+3. `## Acceptance criteria`: `1` to `6` numbered items starting at `1.` (the only numbered list in the file), one item per line, straight quotes (`"`). AC1 names the real user-facing surface.
 4. Optional bullet (`-`) sections: `## What must not change` and `## Rules to check` (user-visible forbidden outcomes only).
 
 ```markdown
@@ -32,42 +32,62 @@ As a person who keeps a to-do list in the terminal, I want to mark a task as don
 - Marking an unknown task fails cleanly. Forbidden: mutating any saved task when the id is missing.
 ```
 
-### Five authoring rules
-
-1. Name a specific role (`"a customer"`, `"a shop owner"`) and concrete values (`"Sam"`, `"08:30"`, `"$9.00"`), never generic `"a user"` or `"the system"`.
-2. Keep implementation code and internal plumbing out of Stories (including inside fenced code blocks) — move implementation details to the owning `.prompt.md` and large sample fixtures to `tests/` or `fixtures/`. Exact values and short examples are fine when they define what the user actually sees; avoid vague fillers (`"correctly"`, `"gracefully"`).
-3. Write `1` observable check per material claim without piling redundant assertions onto one claim.
-4. Ground negative and failure criteria with `calls = 0`, unchanged `world` state, or `simulation_overrides`.
-5. Keep long fixtures in the paired scenario JSON, not inline in the Story.
+- **Authoring rules:** Name a specific role and concrete values (`"Sam"`, `"08:30"`, `"$9.00"`), never `"a user"` or vague fillers (`"correctly"`, `"gracefully"`). Keep implementation code out of Stories, put large fixtures in `tests/`, and ground negative criteria with `calls = 0`, unchanged `world`, or `simulation_overrides`.
 
 ## 3. Compact scenario JSON (`tests/<slug>.json`)
 
-Place `<slug>.json` in `tests/` or `test/` (use `tests/runtime/` or `test/runtime/` when the repo keeps native tests in `tests/` or `test/`). Keep compact scenario JSON directly on disk (`/v1/check`, `/v1/lint`, `/v1/try` accept it natively):
+Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native tests live in `tests/`). Omit `schema_version`, `story_path`, and `criteria` — PDD binds `user_stories/<slug>.md` automatically.
 
-- Omit `schema_version`, `story_path`, and `criteria` so PDD infers `user_stories/<slug>.md` and binds numbered criteria automatically to current `ac-sha256-...` IDs.
-- Set top-level `"entry_path"` (override per step when calling another prompt).
-- Use top-level `"seeds"` + step `"from"` + `"patch"` to template repeated step inputs cleanly (do not combine `"from"` and `"input"` on the same step). All steps execute against top-level `"initial_world"` (carrying world mutations forward across sequential steps); in multi-part product repos, reuse the shared seed file via `initial_world: {"$seed": "contracts/seed-world.json", "set": {...}}` instead of copying world blobs into every test. Because `"patch"` uses RFC 7396 JSON Merge Patch (where `null` deletes keys), use `"set": {"/a/b": null}` to assign literal `null` or replace array elements.
-- Chain `{"$step": "step-id#/field"}` directly against the step's returned object (for example `{"$step": "init#/state"}`, never `init#/result/state`), or mutate shared `"initial_world"` only for persistence criteria. `$step` works only inside step `"input"`; in `"checks"`, write the expected value literally (`pdd lint` refuses `$step` there).
-- **UI steps:** Open a screen with a `render` step whose input is `{"state": {}}`. Send each user action as a `handle_event` step with `state` and `event`. Event shapes: button `{"kind": "button", "target": "start", "value": null}`; key `{"kind": "key", "target": "board", "value": "ArrowUp"}`; form `{"kind": "submit", "target": "order-form", "fields": {"qty": "5"}}`; link `{"kind": "link", "target": "nav-history", "href": "/history"}`; timer tick `{"kind": "tick", "timer_id": "main-tick", "generation": 1, "sequence": 1, "elapsed_ms": 1000}`. `target` is the HTML id that the prompt names.
-- **HTML vs. `state` checks:** Check `html_*` on the initial render. Check it again only on a major screen or view change, where the layout itself changes. Check repeated in-screen updates (scores, counters, lists, board or grid positions, status changes) with `/state/...`. The runtime then verifies the behavior without a full HTML render on every step.
-- Keep scenarios compact: **every criterion needs at least one exact check** (one cohesive step may verify multiple criteria; `5–8` steps typical, cap `15` steps, `<= 16 KiB` serialized `initial_world` + `seeds`, `<= 10` moves/rows/calls per step, `10` min server cap per step; split larger suites into focused companion files `tests/<Story>.<focus>.json`). Omit step `"model"`. Plain `pdd lint` shows the runtime size warnings as `runtime-warning`.
+- **Let fast offline `pdd lint` catch schema issues:** Run `pdd lint` right after editing to verify pointers, operators, simulation mocks, and criterion coverage with zero network or AI calls.
+- **Setup steps & checks:** Omit `"checks"` on setup/steering steps; cover every Story criterion with `>= 1` exact check across the file (`result`, `error`, `world`, `calls`, `html_exists`, `html_text`, `html_attr`, `html_count`; use `/body#json:/field` to inspect JSON-encoded HTTP bodies; exact operators `=`, `!=`, `<`, `<=`, `>`, `>=`, `not_contains`, `one_of`, `count`, `all_in`, `integer_relation`; supplemental `contains`/`exists` must pair with an exact check).
+- **Chaining, seeds & size:** Chain prior outputs in `"input"` via `{"$step": "step-id#/field"}` (never in `"checks"` — write expected values literally). Reuse shared worlds via `"initial_world": {"$seed": "contracts/seed-world.json", "set": {...}}`. Stay lean (`5–8` steps typical, cap `15`, `<= 16 KiB` world/seeds, omit `"model"`).
+
+### Template A: Backend / API logic & multi-port mock
+
+*HTTP server/socket transport wrappers are `kind: native-only`; test HTTP handlers, services, libraries, and data pipelines directly with this template (use `/body#json:/field` for JSON-encoded HTTP bodies).*
+
+```json
+{
+  "entry_path": "prompts/orders.prompt.md",
+  "initial_world": {"kv": {"stock": {"sku-1": 1}}, "events": []},
+  "simulation": {
+    "stock.get": "kv.get(/kv/stock, key=/key)",
+    "stock.put": "kv.put(/kv/stock, key=/key, value=/value)",
+    "audit.emit": {"action": "port.write", "world_pointer": "/events", "result_template": {"ok": true}}
+  },
+  "steps": [
+    {
+      "id": "reserve-ok",
+      "op": "handle_request",
+      "input": {"method": "POST", "path": "/orders", "body": {"sku": "sku-1", "qty": 1}},
+      "checks": {
+        "1": [["result", "/status", "=", 201], ["result", "/body#json:/status", "=", "reserved"], ["world", "/kv/stock/sku-1", "=", 0], ["calls", "audit.emit", "=", 1]]
+      }
+    },
+    {
+      "id": "reserve-empty",
+      "op": "handle_request",
+      "input": {"method": "POST", "path": "/orders", "body": {"sku": "sku-1", "qty": 1}},
+      "checks": {
+        "2": [["result", "/status", "=", 409], ["result", "/body#json:/code", "=", "out_of_stock"], ["calls", "stock.put", "=", 0]]
+      }
+    }
+  ]
+}
+```
+
+### Template B: CLI program
 
 ```json
 {
   "entry_path": "prompts/todo.prompt.md",
-  "initial_world": {
-    "kv": {
-      "tasks": [
-        {"id": 1, "title": "Buy milk", "done": false},
-        {"id": 4, "title": "Call mom", "done": false}
-      ]
-    }
-  },
+  "initial_world": {"kv": {"tasks": [{"id": 1, "title": "Buy milk", "done": false}, {"id": 4, "title": "Call mom", "done": false}]}},
   "simulation": {
-    "store.load": {"action": "key-value.get", "world_pointer": "/kv", "key_argument_pointer": "/key", "value_argument_pointer": null, "item_key_pointer": null, "item_value_pointer": null, "result_template": {"value": null}, "result_value_pointer": "/value"},
-    "store.save": {"action": "key-value.put", "world_pointer": "/kv", "key_argument_pointer": "/key", "value_argument_pointer": "/value", "item_key_pointer": null, "item_value_pointer": null, "result_template": {"value": []}, "result_value_pointer": "/value"}
+    "world_store.get": "kv.get(/kv, key=/key)",
+    "world_store.put": "kv.put(/kv, key=/key, value=/value)"
   },
   "steps": [
+    {"id": "seed-extra", "op": "main", "input": {"argv": ["add", "Pay rent"]}},
     {
       "id": "done-4",
       "op": "main",
@@ -82,21 +102,56 @@ Place `<slug>.json` in `tests/` or `test/` (use `tests/runtime/` or `test/runtim
       "op": "main",
       "input": {"argv": ["done", "9"]},
       "checks": {
-        "3": [["result", "/stderr", "=", "todo: no task #9\n"], ["result", "/exit_code", "=", 1], ["calls", "store.save", "=", 0]]
+        "3": [["result", "/stderr", "=", "todo: no task #9\n"], ["result", "/exit_code", "=", 1], ["calls", "world_store.put", "=", 0]]
       }
     }
   ]
 }
 ```
 
-## 4. Check targets, operators, schemas, and dates
+### Template C: UI screen
 
-- **4 targets:** `result`, `error` (shorthand `["error", "=", "code"]`), `world`, `calls` (never `output`), plus HTML shorthands on the returned `html`: `["html_exists", "button#start"]`, `["html_text", "span#score", "=", "42"]`, `["html_attr", "button#start", "value", "=", "start"]` and `["html", "button", "labels_include", ["Start", "Pause"]]`. **HTML rules:** `["html", ...]` accepts only `"labels_include"` (never `"count"` — check counts on `/state` or check sentinel elements with `html_exists`); selectors match one element only (`tag`, `tag#id`, `tag[attr=val]` — write the tag like `span#score`, never `#score`, never CSS combinators like `>` or spaces, never `:not(...)`, and use `html_attr` for multi-class elements). `input` is valid only as a `ref_target` reference source.
-- **14 exact operators:** `equals` (`=`), `not_equals` (`!=`), `not_contains`, `count`, `one_of`, `all_in`, `equals_ignore_case`, `at_least` (`>=`), `at_most` (`<=`), `lt` (`<`), `lte`, `gt` (`>`), `gte`, `integer_relation` (plus `html_exists`, `len>=`, `len<=`).
-- **2 supplemental operators** (pair with at least one exact check on the same criterion): `contains` (`contains_all`), non-HTML `exists`.
-- **Exact integer conservation (`integer_relation`):** check object `{"target": "result", "path": "", "op": "integer_relation", "value": {"left": <expr>, "compare": "eq"|"le"|"ge", "right": <expr>}}` (or tuple `["result", "", "integer_relation", {"left": <expr>, "compare": "eq"|"le"|"ge", "right": <expr>}]`) across `result`, `input`, and `world` using `field` (RFC 6901 pointer starting with `/`), `ref_target`/`ref_path`, `integer` (base-10 string, not a JSON number), `sum` (2–8 operands), and `product` (2–8 operands), e.g. `{"left": {"sum": [{"field": "/subtotal"}, {"integer": "1"}]}, "compare": "eq", "right": {"field": "/total"}}`.
-- **Explicit `$contract` / `state_schema` rules:** top-level `"type": "object"`, explicit `properties`, `required`, `"additionalProperties": false`; single-string `type` (nullable uses `oneOf`); arrays require `items`; `$ref`, `$defs`, `anyOf`, `if` are refused.
-- **Money & dates:** follow [prompting.md §4](prompting.md#4-behavioral-preservation-and-numerical-meaning) for integer minor units and rounding; use ISO-8601 date strings and inject clocks as input or a `clock.now` port.
-- **Commands:** `pdd lint` (offline deterministic check), `pdd lint --ai` (recommended advisory AI review, exit `0` on AI warnings), `pdd test [STORY...]`, `pdd test --read <batch> --details`.
-- **Client JIT:** For repeated Checks with Node.js 22+, prefer `pdd test --jit [STORY...]`: compiled operations run locally with 0 AI calls, and other steps fall back to the hosted interpreter. On exit `2` or `5`, run plain `pdd test`. See [SKILL.md](../SKILL.md) Step 2.
-- **Two-strike non-prompt/service stop rule:** Follow [SKILL.md](../SKILL.md) Step 2: if `pdd test` fails twice for a non-prompt/service reason (exit `5` service/auth/quota/maintenance/network unavailable, unfixable server-side exit `4`, or unresolved exit `3` after `--read`), stop retrying and stop debugging the PDD runtime; report the exact command, exit code, and sanitized error line cleanly (disclosing `Not proved` for prompt checks). Keep normal repair loops for real behavior check failures (exit `1`) and locally fixable scenario/lint refusals (such as invalid compact scenario JSON or `impossible-result-value-pointer`).
+**Record clicks instead of hand-typing 600 lines:** drive the live screen with `pdd mcp` (`try_open` → `try_run` → `try_save_case`), then trim to the Story's checks. Open with `render` (`{"state": {}}`), send actions via `handle_event` (`button`, `key`, `submit`, `link`, `tick`), check `html_*` (including `html_count`) on initial render or major view switches, and check `/state/...` for in-screen updates. HTML selectors must target a single element with a tag prefix (write `tag#id` like `span#score` or `div.cell` — never bare `#score` or CSS combinators like `#board .cell` or `div#board > div.cell`).
+
+```json
+{
+  "entry_path": "prompts/counter.prompt.md",
+  "steps": [
+    {
+      "id": "open",
+      "op": "render",
+      "input": {"state": {}},
+      "checks": {
+        "1": [["html_exists", "button#start"], ["html_text", "span#score", "=", "0"], ["html_count", "button", "=", 2]]
+      }
+    },
+    {"id": "start", "op": "handle_event", "input": {"state": {"$step": "open#/state"}, "event": {"kind": "button", "target": "start", "value": "start"}}},
+    {
+      "id": "move-up",
+      "op": "handle_event",
+      "input": {"state": {"$step": "start#/state"}, "event": {"kind": "key", "target": "board", "value": "ArrowUp"}},
+      "checks": {
+        "2": [["result", "/state/running", "=", true], ["result", "/state/score", "=", 1]]
+      }
+    }
+  ]
+}
+```
+
+## 4. Simulation port bindings and `--live-local`
+
+Omitted `null` pointers auto-fill; run fast offline `pdd lint` to validate every binding key and pointer.
+
+| Family | Action / shorthand | Key fields |
+|---|---|---|
+| Key-value / world | `"kv.get(/kv, key=/key)"`, `"kv.put(/kv, key=/key, value=/value)"`, `"world.read(/p)"`, `"world.write(/p, value=/v)"` | 1-line shorthands (omit `/kv` only when keys sit at root `/`; full `key-value.get\|put`, `world.read\|write` also supported) |
+| Record collection | `collection.get` / `collection.get-or-null` / `collection.merge` | `world_pointer`, `key_argument_pointer`, `item_key_pointer` (+ `value_argument_pointer` on `merge`) |
+| SQL / tables | `sql.execute` | `world_pointer`, `statement`, `result_mode: "rows"` *(in-memory SQLite)* |
+| Blob / UTF-8 files | `blob.read` / `blob.write` / `blob.stat` | `world_pointer`, `path_argument_pointer` (+ `content_argument_pointer` on `write`) |
+| Varying service | `fixture.lookup` | `world_pointer` *(counter starting at `0`)*, `cases: [{args, call_index, result}]` |
+| Write / error fake | `port.write` | `world_pointer`, `result_template` *(records args, returns fixed reply)* |
+| Deterministic hash | `compute` (`compute.hash_utf8`, `compute.hash_json`) | Built-in `compute.*` ops are auto-bound *(keep keyed crypto/HMAC native)* |
+
+- **Peers & per-step faults:** Assert peer calls with `["calls", "internal:<peer>", "=", 1]`; inject single-step faults via step-level `"simulation_overrides"`.
+- **Owner-local commands (`--live-local`):** Run against allow-listed local commands via `pdd test <STORY> --live-local --command-manifest <path>` (manifest outside Git; add `--allow-live-writes` for confirmed writes; see `pdd test --help --all`).
+- **Dates, money & gate:** Use integer minor units ([prompting.md §4](prompting.md#4-behavioral-preservation-and-numerical-meaning)) and ISO-8601 strings with injected clocks. Follow the Prompt-Space gate (`pdd lint`, `pdd test --jit`, `pdd test --read --details`) in [SKILL.md](../SKILL.md) Step 3.

@@ -11,12 +11,12 @@ Autopilot works on your GitHub issues without a chat. For each issue, it builds 
 
 | Way | Start it with | Best for |
 |---|---|---|
-| **`pdd-autopilot` skill** | `/pdd-autopilot` in Claude Code, Gemini, or Antigravity, or `$pdd-autopilot` in Codex | Driving issues from the agent you already use, on PDD and plain repositories, with one or many repositories |
+| **`autopilot` skill** | `/autopilot` in Claude Code, Gemini, or Antigravity, or `$autopilot` in Codex | Driving issues from the agent you already use, on PDD and plain repositories, with one or many repositories |
 | **`pdd autopilot` command** | `pdd autopilot tick` or `pdd autopilot start` | Unattended runs on one repository (the rest of this page) |
 
-`pdd setup` installs the `pdd-autopilot` skill next to the `pdd` skill. The skill needs only `git`, `gh`, and a coding agent. It uses `pdd`, `jq`, and a terminal multiplexer when they are present.
+`pdd setup` installs the `autopilot` skill next to the `pdd` skill. The skill needs only `git`, `gh`, and a coding agent. It uses `pdd`, `jq`, and a terminal multiplexer when they are present.
 
-The skill routes each request to a playbook: `setup` → `triage` / `triage-eval` → `pick` → `autopilot-full` → `orchestrate` → `review-swarm`, `babysit`, `shipping`, `metrics`, `worktree-cleanup`, and `retro`. Each pull request gets one owner, one worktree off `origin/<base>`, and one branch named `pdd/issue-<N>-<slug>`. The Lead verifies it at the exact head commit with three independent lanes: deterministic gates, a BEFORE and AFTER live proof on the real user surface, and a blind audit that loads `REVIEW.md` from the base commit.
+The skill routes each request to three consolidated playbooks: `triage-and-pick`, `build-and-ship`, and `review-and-retro` (plus starter `WORKFLOW.md` and `REVIEW.md` templates). Each pull request gets one owner, one worktree off `origin/<base>`, and one branch named `pdd/issue-<N>-<slug>`. The Lead verifies it at the exact head commit with three independent lanes: deterministic gates, a BEFORE and AFTER live proof on the real user surface, and a blind audit that loads `REVIEW.md` from the base commit.
 
 Both ways read their trusted files from `origin/<base>` only, never from a pull request or the working tree:
 
@@ -127,12 +127,12 @@ Autopilot reads `WORKFLOW.md` and `.pdd/autopilot/*.md` **only from your base br
 | Setting | What it controls | Default |
 |---|---|---|
 | `mode` | `observe` (human merges) or `auto` | `observe` |
-| `code_space` | How far the `pdd-autopilot` skill goes past prompts in one PR: `auto`, `on_demand`, or `always`. Only the skill reads it; the headless loader rejects the key, so set it only in repositories that the headless command does not run | `auto` |
+| `code_space` | How far the `autopilot` skill goes past prompts in one PR: `auto`, `on_demand`, or `always`. Only the skill reads it; the headless loader rejects the key, so set it only in repositories that the headless command does not run | `auto` |
 | `live_proof_cmd`, `live_proof_repos` | The command that proves a change live on the BEFORE and AFTER trees, and public sample repositories it runs in. Skill only, like `code_space`. Empty means the skill finds the surface from the diff | Empty |
 | `metrics` | `pdd metrics` defaults: `timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope` | Local timezone, `00:00`, 7 days |
 | `base` | Target branch for pull requests | `main` |
 | `label` | Priority GitHub label | `pdd:autopilot` |
-| `max_concurrent` | Max issues running at once (1–16). The `pdd-autopilot` skill also accepts `auto` and runs `min(ceiling, lanes, machine budget)` workers | `2` |
+| `max_concurrent` | Max issues running at once (1–16). The `autopilot` skill also accepts `auto` and runs `min(ceiling, lanes, machine budget)` workers | `2` |
 | `max_cost_usd` | Stage cost cap in US dollars | `15` |
 | `trusted_users` | Extra GitHub logins whose comments Autopilot reads | Owner and write collaborators |
 | `providers` | Builder and reviewer agents | `agy` builds |

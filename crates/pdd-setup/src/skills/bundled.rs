@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 
 pub const BUNDLED_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub const PDD_SKILL_NAMES: &[&str] = &["pdd", "pdd-autopilot"];
+pub const PDD_SKILL_NAMES: &[&str] = &["pdd", "autopilot"];
 
 pub const RETIRED_SKILL_NAMES: &[&str] = &[
+    "pdd-autopilot",
     "pdd-check",
     "pdd-merge",
     "pdd-setup",
@@ -21,138 +22,58 @@ pub const RETIRED_SKILL_NAMES: &[&str] = &[
 const EMBEDDED_PDD_FILES: &[(&str, &[u8])] = &[
     (
         "SKILL.md",
-        include_bytes!("../../assets/skills/pdd/SKILL.md"),
-    ),
-    (
-        "references/BREAK-IT.md",
-        include_bytes!("../../assets/skills/pdd/references/BREAK-IT.md"),
-    ),
-    (
-        "references/PROMPT-REVIEW-RULES.md",
-        include_bytes!("../../assets/skills/pdd/references/PROMPT-REVIEW-RULES.md"),
-    ),
-    (
-        "references/SOLVE.md",
-        include_bytes!("../../assets/skills/pdd/references/SOLVE.md"),
-    ),
-    (
-        "references/adversarial-audit.md",
-        include_bytes!("../../assets/skills/pdd/references/adversarial-audit.md"),
-    ),
-    (
-        "references/formal.md",
-        include_bytes!("../../assets/skills/pdd/references/formal.md"),
-    ),
-    (
-        "references/ports-and-cli.md",
-        include_bytes!("../../assets/skills/pdd/references/ports-and-cli.md"),
+        include_str!("../../../../skills/pdd/SKILL.md").as_bytes(),
     ),
     (
         "references/product.md",
-        include_bytes!("../../assets/skills/pdd/references/product.md"),
+        include_str!("../../../../skills/pdd/references/product.md").as_bytes(),
     ),
     (
         "references/prompting.md",
-        include_bytes!("../../assets/skills/pdd/references/prompting.md"),
+        include_str!("../../../../skills/pdd/references/prompting.md").as_bytes(),
     ),
     (
-        "references/review/abuse.md",
-        include_bytes!("../../assets/skills/pdd/references/review/abuse.md"),
-    ),
-    (
-        "references/review/contract.md",
-        include_bytes!("../../assets/skills/pdd/references/review/contract.md"),
-    ),
-    (
-        "references/review/design.md",
-        include_bytes!("../../assets/skills/pdd/references/review/design.md"),
-    ),
-    (
-        "references/review/interfaces.md",
-        include_bytes!("../../assets/skills/pdd/references/review/interfaces.md"),
-    ),
-    (
-        "references/review/trace.md",
-        include_bytes!("../../assets/skills/pdd/references/review/trace.md"),
+        "references/review.md",
+        include_str!("../../../../skills/pdd/references/review.md").as_bytes(),
     ),
     (
         "references/stories.md",
-        include_bytes!("../../assets/skills/pdd/references/stories.md"),
+        include_str!("../../../../skills/pdd/references/stories.md").as_bytes(),
     ),
     (
         "references/ui-and-screens.md",
-        include_bytes!("../../assets/skills/pdd/references/ui-and-screens.md"),
+        include_str!("../../../../skills/pdd/references/ui-and-screens.md").as_bytes(),
     ),
     (
         "references/verification.md",
-        include_bytes!("../../assets/skills/pdd/references/verification.md"),
+        include_str!("../../../../skills/pdd/references/verification.md").as_bytes(),
     ),
 ];
 
-const EMBEDDED_PDD_AUTOPILOT_FILES: &[(&str, &[u8])] = &[
+const EMBEDDED_AUTOPILOT_FILES: &[(&str, &[u8])] = &[
     (
         "SKILL.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/SKILL.md"),
+        include_str!("../../../../skills/autopilot/SKILL.md").as_bytes(),
     ),
     (
-        "playbooks/autopilot-full.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/playbooks/autopilot-full.md"),
+        "playbooks/build-and-ship.md",
+        include_str!("../../../../skills/autopilot/playbooks/build-and-ship.md").as_bytes(),
     ),
     (
-        "playbooks/babysit.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/playbooks/babysit.md"),
+        "playbooks/review-and-retro.md",
+        include_str!("../../../../skills/autopilot/playbooks/review-and-retro.md").as_bytes(),
     ),
     (
-        "playbooks/metrics.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/playbooks/metrics.md"),
-    ),
-    (
-        "playbooks/orchestrate.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/playbooks/orchestrate.md"),
-    ),
-    (
-        "playbooks/pick.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/playbooks/pick.md"),
-    ),
-    (
-        "playbooks/retro.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/playbooks/retro.md"),
-    ),
-    (
-        "playbooks/review-swarm.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/playbooks/review-swarm.md"),
-    ),
-    (
-        "playbooks/setup.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/playbooks/setup.md"),
-    ),
-    (
-        "playbooks/shipping.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/playbooks/shipping.md"),
-    ),
-    (
-        "playbooks/triage-eval.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/playbooks/triage-eval.md"),
-    ),
-    (
-        "playbooks/triage.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/playbooks/triage.md"),
-    ),
-    (
-        "playbooks/worktree-cleanup.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/playbooks/worktree-cleanup.md"),
+        "playbooks/triage-and-pick.md",
+        include_str!("../../../../skills/autopilot/playbooks/triage-and-pick.md").as_bytes(),
     ),
     (
         "templates/REVIEW.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/templates/REVIEW.md"),
+        include_str!("../../../../skills/autopilot/templates/REVIEW.md").as_bytes(),
     ),
     (
         "templates/WORKFLOW.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/templates/WORKFLOW.md"),
-    ),
-    (
-        "templates/triage.md",
-        include_bytes!("../../assets/skills/pdd-autopilot/templates/triage.md"),
+        include_str!("../../../../skills/autopilot/templates/WORKFLOW.md").as_bytes(),
     ),
 ];
 
@@ -260,7 +181,7 @@ pub(crate) fn load_bundled_skills(package_root: Option<&Path>) -> Result<Bundled
         }
         let embedded = match name {
             "pdd" => EMBEDDED_PDD_FILES,
-            "pdd-autopilot" => EMBEDDED_PDD_AUTOPILOT_FILES,
+            "autopilot" => EMBEDDED_AUTOPILOT_FILES,
             _ => continue,
         };
         skills.push(BundledSkill {

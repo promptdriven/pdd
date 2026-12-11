@@ -7,6 +7,7 @@ mod autopilot;
 mod ecosystem;
 mod jit;
 pub mod readonly_agent;
+mod request_access;
 
 use crate::catalog::{render_help_with_docs_and_options, render_topic_with_docs};
 use crate::completion::render_completion;
@@ -20,7 +21,7 @@ use crate::dispatch::authoring::{
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
 use crate::dispatch::ecosystem::{
     current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_jobs,
-    dispatch_mcp, dispatch_setup, dispatch_update, dispatch_version,
+    dispatch_mcp, dispatch_setup, dispatch_uninstall, dispatch_update, dispatch_version,
 };
 pub use crate::dispatch::jit::jit_request_for_plan;
 use crate::dispatch::jit::{dispatch_jit, refuse_offline_without_jit};
@@ -86,6 +87,8 @@ const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "vector-export",
     "mcp",
     "setup",
+    "uninstall",
+    "request-access",
     "doctor",
     "update",
 ];
@@ -506,6 +509,8 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "runtime-jobs" => dispatch_jobs(opts),
         "mcp" => dispatch_mcp(opts),
         "setup" => dispatch_setup(&plan, opts),
+        "uninstall" => dispatch_uninstall(&plan, opts),
+        "request-access" => request_access::run(&plan.options, opts),
         "init" => dispatch_init(opts),
         "doctor" => dispatch_doctor(&plan, opts),
         "update" => dispatch_update(&plan, opts),
@@ -609,6 +614,8 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             | "update-sync"
             | "project-files"
             | "setup"
+            | "uninstall"
+            | "request-access"
             | "doctor"
             | "init"
             | "status"

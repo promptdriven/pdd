@@ -173,7 +173,7 @@ fn has_git_dir(dir: &Path) -> bool {
     dir.join(".git").exists()
 }
 
-fn is_inside_git_checkout(target_path: &Path, home: Option<&Path>) -> bool {
+pub(crate) fn is_inside_git_checkout(target_path: &Path, home: Option<&Path>) -> bool {
     let stop_at = home.map(canonical_path);
     let mut cur = target_path.to_path_buf();
     for _ in 0..64 {
@@ -193,7 +193,7 @@ fn is_inside_git_checkout(target_path: &Path, home: Option<&Path>) -> bool {
     false
 }
 
-fn is_inside_any_root(target_path: &Path, roots: &[PathBuf]) -> bool {
+pub(crate) fn is_inside_any_root(target_path: &Path, roots: &[PathBuf]) -> bool {
     let canon_target = canonical_path(target_path);
     for root in roots {
         let canon_root = canonical_path(root);
@@ -245,7 +245,7 @@ fn marker_version(dir: &Path) -> Option<String> {
         .map(String::from)
 }
 
-fn pdd_managed(dest: &Path) -> Result<bool, String> {
+pub(crate) fn pdd_managed(dest: &Path) -> Result<bool, String> {
     let info = match fs::symlink_metadata(dest) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -828,6 +828,36 @@ fn read_sync_state_version(sync_file: &Path) -> Option<String> {
         .map(String::from)
 }
 
+fn sync_state_matches_current(sync_file: &Path, version: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(sync_file) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(synced) = v
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    match compare_versions(synced, version) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => v
+            .get("skills")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.len() == PDD_SKILL_NAMES.len()
+                    && arr
+                        .iter()
+                        .zip(PDD_SKILL_NAMES.iter())
+                        .all(|(val, expected)| val.as_str() == Some(*expected))
+            }),
+    }
+}
+
 fn write_sync_state(sync_file: &Path, version: &str) {
     if read_sync_state_version(sync_file)
         .as_deref()
@@ -835,8 +865,53 @@ fn write_sync_state(sync_file: &Path, version: &str) {
     {
         return;
     }
-    let payload = format!("{}\n", serde_json::json!({ "version": version }));
+    let payload = format!(
+        "{}\n",
+        serde_json::json!({ "version": version, "skills": PDD_SKILL_NAMES })
+    );
     let _ = write_atomic_private(sync_file, payload.as_bytes(), 0o700, 0o600);
+}
+
+/// Completes a pre-rename (`0.1.68` and earlier) `pdd update` skill handoff where the older
+/// updater ran its in-process sync against the newly installed package, stamping retired
+/// `pdd-autopilot` with `current_version` without installing `autopilot`.
+/// Returns `true` only when that exact handoff fingerprint is detected and repaired; stays
+/// strictly read-only for all other states (stale/older skills, unrelated retired skills, etc.).
+pub fn complete_legacy_update_skill_handoff(opts: &SyncSkillsOptions<'_>) -> bool {
+    if opts.home.as_os_str().is_empty() {
+        return false;
+    }
+    let version = read_package_version(opts.package_root);
+    let claude_plugin = has_claude_plugin_install(opts.home, opts.claude_config_dir).is_some();
+
+    let needs_handoff = user_skill_roots(opts.home, opts.claude_config_dir, opts.codex_home)
+        .into_iter()
+        .filter(|entry| !(entry.agent == SkillAgent::Claude && claude_plugin))
+        .any(|entry| {
+            let root = &entry.path;
+            let legacy = root.join("pdd-autopilot");
+            let replacement = root.join("autopilot");
+            !has_skill(root, "autopilot")
+                && !replacement.exists()
+                && pdd_managed(&legacy).unwrap_or(false)
+                && marker_version(&legacy)
+                    .as_deref()
+                    .is_some_and(|v| compare_versions(v, &version) == std::cmp::Ordering::Equal)
+        });
+    if !needs_handoff {
+        return false;
+    }
+    let force_opts = SyncSkillsOptions {
+        package_root: opts.package_root,
+        home: opts.home,
+        claude_config_dir: opts.claude_config_dir,
+        codex_home: opts.codex_home,
+        state_root: opts.state_root,
+        env: opts.env,
+        force: true,
+    };
+    let outcome = sync_owned_user_skills(&force_opts);
+    !outcome.updated.is_empty() && outcome.errors.is_empty()
 }
 
 pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome {
@@ -858,11 +933,7 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
         }
     };
     let sync_file = resolved_state_root.join("skills-sync.json");
-    if !opts.force
-        && read_sync_state_version(&sync_file)
-            .as_deref()
-            .is_some_and(|synced| compare_versions(synced, &version) != std::cmp::Ordering::Less)
-    {
+    if !opts.force && sync_state_matches_current(&sync_file, &version) {
         return SyncSkillsOutcome {
             updated: Vec::new(),
             errors: Vec::new(),
@@ -1141,7 +1212,7 @@ mod tests {
     fn make_pkg(root: &Path, version: &str, body_tag: &str) -> PathBuf {
         let pkg = root.join(format!("pkg-{version}-{body_tag}"));
         fs::create_dir_all(pkg.join("skills/pdd")).unwrap();
-        fs::create_dir_all(pkg.join("skills/pdd-autopilot")).unwrap();
+        fs::create_dir_all(pkg.join("skills/autopilot")).unwrap();
         fs::write(
             pkg.join("package.json"),
             format!("{{\"name\":\"@promptdriven/pdd\",\"version\":\"{version}\"}}\n"),
@@ -1288,7 +1359,7 @@ mod tests {
             .contains("0.1.66 refresh"));
 
         // 5. Missing bundled skill still installs cleanly.
-        fs::remove_dir_all(claude_skills.join("pdd-autopilot")).unwrap();
+        fs::remove_dir_all(claude_skills.join("autopilot")).unwrap();
         let missing_out = sync_owned_user_skills(&SyncSkillsOptions {
             package_root: Some(&pkg_66_alt),
             home: &home,
@@ -1299,7 +1370,7 @@ mod tests {
             force: true,
         });
         assert!(missing_out.updated.contains(&claude_skills));
-        assert!(claude_skills.join("pdd-autopilot/SKILL.md").is_file());
+        assert!(claude_skills.join("autopilot/SKILL.md").is_file());
 
         // 6. Upgrade 0.1.65 -> 0.1.66 succeeds cleanly.
         let home2 = root.join("home2");

@@ -905,10 +905,12 @@ fn setup_skills_removes_only_pdd_owned_retired_copies() {
     );
     assert!(linked.join(".pdd-skill.json").is_file());
     assert!(project_copy.join(".pdd-skill.json").is_file());
-    for skill in ["pdd", "pdd-autopilot"] {
+    for skill in ["pdd", "autopilot"] {
         assert!(agents.join(skill).join("SKILL.md").is_file(), "{skill}");
         assert!(claude.join(skill).join("SKILL.md").is_file(), "{skill}");
     }
+    assert!(!agents.join("pdd-autopilot").exists());
+    assert!(!claude.join("pdd-autopilot").exists());
 
     // Discovery reports the project copy as a stranded retired skill.
     let rows = find_skills(None, &project, &home, None, None).unwrap();

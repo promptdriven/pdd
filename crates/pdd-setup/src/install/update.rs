@@ -375,9 +375,7 @@ fn is_usable_platform_binary(path: &Path) -> bool {
     }
 }
 
-// Match the npm launcher's platform packages. A caller's executable override is not
-// evidence that the npm installation itself has its native runtime.
-fn npm_native_installed(package: &Path) -> Option<bool> {
+fn resolve_npm_native_pdd_binary(package: &Path) -> Option<PathBuf> {
     let (platform, binary) = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => ("linux-x64", "pdd"),
         ("linux", "aarch64") => ("linux-arm64", "pdd"),
@@ -395,20 +393,38 @@ fn npm_native_installed(package: &Path) -> Option<bool> {
     let expected = version
         .as_ref()
         .and_then(|p| p.get("version"))
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)?;
     let native = std::iter::once(nested)
         .chain(hoisted)
-        .find(|native| native.join("package.json").is_file());
-    Some(native.is_some_and(|native| {
-        let manifest = read_json_object_quiet(&native.join("package.json"));
-        expected.is_some()
-            && manifest
-                .as_ref()
-                .and_then(|p| p.get("version"))
-                .and_then(Value::as_str)
-                == expected
-            && is_usable_platform_binary(&native.join("bin").join(binary))
-    }))
+        .find(|native| native.join("package.json").is_file())?;
+    let manifest = read_json_object_quiet(&native.join("package.json"));
+    if manifest
+        .as_ref()
+        .and_then(|p| p.get("version"))
+        .and_then(Value::as_str)
+        != Some(expected)
+    {
+        return None;
+    }
+    let bin_path = native.join("bin").join(binary);
+    is_usable_platform_binary(&bin_path).then_some(bin_path)
+}
+
+// Match the npm launcher's platform packages. A caller's executable override is not
+// evidence that the npm installation itself has its native runtime.
+fn npm_native_installed(package: &Path) -> Option<bool> {
+    let _platform_supported = matches!(
+        (std::env::consts::OS, std::env::consts::ARCH),
+        ("linux", "x86_64")
+            | ("linux", "aarch64")
+            | ("macos", "x86_64")
+            | ("macos", "aarch64")
+            | ("windows", "x86_64")
+    );
+    if !_platform_supported {
+        return None;
+    }
+    Some(resolve_npm_native_pdd_binary(package).is_some())
 }
 
 fn read_npm_release_version(
@@ -1666,17 +1682,29 @@ pub fn run_cli_update_with_owner_uid<WOut: Write, WErr: Write>(
 
     if let Some(ref entry) = bin_entry {
         // Pure-native rule: never delegate `setup --update` to `node` or `.mjs`/`.js` scripts;
-        // fall through to the native Rust skill sync implementation instead.
+        // when the npm package entry is a JS launcher, delegate directly to its installed native
+        // platform binary so the newly installed version performs post-update skill migration.
         let is_js_script = entry
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("mjs") || e.eq_ignore_ascii_case("js"));
-        if !is_js_script {
+        let native_delegate = if is_js_script {
+            resolve_npm_native_pdd_binary(&target_pkg_root)
+        } else {
+            Some(entry.clone())
+        };
+        if let Some(delegate_bin) = native_delegate {
             let mut child_env = if is_volta {
                 scrub_volta_env(opts.env, install.volta_home.as_deref())
             } else {
                 opts.env.clone()
             };
+            if is_js_script {
+                child_env.insert(
+                    "PDD_PACKAGE_ROOT".to_string(),
+                    target_pkg_root.to_string_lossy().into_owned(),
+                );
+            }
             if !resolved_home.as_os_str().is_empty() {
                 child_env.insert(
                     "HOME".to_string(),
@@ -1694,7 +1722,7 @@ pub fn run_cli_update_with_owner_uid<WOut: Write, WErr: Write>(
             }
             child_env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
 
-            let cmd = entry.to_string_lossy().into_owned();
+            let cmd = delegate_bin.to_string_lossy().into_owned();
             let run_setup = |flag: &str| {
                 let args = ["setup".to_string(), flag.to_string()];
                 spawn_fn(&cmd, &args, opts.cwd, &child_env, 60000)

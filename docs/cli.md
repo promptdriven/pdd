@@ -43,7 +43,9 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | `pdd status --changed [PATH...] [--from RANGE] [--branch] [--all] [--check] [--json]` | Inspect changed code files against their owning prompts and changed symbols using local Git and working files only (read-only, zero AI calls). --from, --branch, or --check implies --changed; --check fails with exit 1 on broken ownership links or stale legacy hashes. |
 | `pdd owner <file...> [--json]` | Show which prompt owns each file from top-of-file // Prompt: headers or pdd-bindings.json (also reads legacy Generated from headers); local files only. |
 | `pdd update [--dry-run]` | Update pdd through npm, Volta, uv tool, or pipx and refresh skills. |
-| `pdd doctor [--json]` | Run read-only health checks for Node, competing pdd installs, login-shell PATH splits, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found. |
+| `pdd doctor [--json]` | Run read-only health checks for Node (>= 22.16.0), competing pdd installs, login-shell PATH splits, legacy shell blocks, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found. |
+| `pdd request-access [--accept-terms --use-case CASE \| --status \| --wait]` | Request PDD Cloud access, check waitlist status, or wait for review. |
+| `pdd uninstall [--yes] [--dry-run]` | Cleanly remove PDD skills, MCP registrations, managed runtime-client cache, PDD state folder, and legacy shell blocks without touching your own ~/.claude or ~/.codex data. |
 <!-- END GENERATED: cli-commands:setup -->
 
 `pdd update` uses npm for npm and Volta installations. For user-owned Python tool installations, it runs `uv tool upgrade pdd-cli` or `pipx upgrade pdd-cli` and then runs `pdd setup --update` from that installation. Pass `--dry-run` to print the Python upgrade command or check release availability without changing the installation. If the package manager is unavailable or the upgrade fails, PDD prints the command to run manually. For plain pip installations, run `pip install -U pdd-cli`.

@@ -6,10 +6,11 @@ use pdd_runtime::bridge::{locate_runtime_runner, RUNTIME_RUNNER_PATH_ENV};
 use pdd_runtime::compiled_test::exact_json::{parse_exact_json, stringify_exact_json};
 use pdd_runtime::jit::{resolve_bridge, BridgeLocation, BRIDGE_PATH_ENV};
 use pdd_runtime::manager::{
-    compare_semver, is_higher_semver, maybe_spawn_background_refresh, parse_semver,
-    refresh_managed_runtime_client, resolve_runtime_client, RefreshOutcome, ResolveOptions,
-    RuntimeClientError, RuntimeClientSource, RUNTIME_CLIENT_HOME_ENV,
-    RUNTIME_CLIENT_NO_BG_REFRESH_ENV, RUNTIME_CLIENT_NO_INSTALL_ENV, RUNTIME_CLIENT_PATH_ENV,
+    compare_semver, is_higher_semver, is_within_semver_ceiling, maybe_spawn_background_refresh,
+    parse_semver, refresh_managed_runtime_client, resolve_runtime_client, RefreshOutcome,
+    ResolveOptions, RuntimeClientError, RuntimeClientSource, RUNTIME_CLIENT_HOME_ENV,
+    RUNTIME_CLIENT_LATEST_SPEC, RUNTIME_CLIENT_NO_BG_REFRESH_ENV, RUNTIME_CLIENT_NO_INSTALL_ENV,
+    RUNTIME_CLIENT_PATH_ENV,
 };
 use pdd_runtime::runners::{
     embedded_runners_digest, materialize_embedded_runners, RUNNER_BRIDGE, RUNNER_CACHE,
@@ -74,6 +75,12 @@ fn semver_parsing_and_comparison() {
     assert!(!is_higher_semver("2.2.0", "2.2.0"));
     assert!(!is_higher_semver("2.1.9", "2.2.0"));
     assert!(!is_higher_semver("bogus", "2.2.0"));
+
+    assert!(RUNTIME_CLIENT_LATEST_SPEC.contains("<3.0.0"));
+    assert!(is_within_semver_ceiling("2.4.0"));
+    assert!(is_within_semver_ceiling("2.99.0"));
+    assert!(!is_within_semver_ceiling("3.0.0"));
+    assert!(!is_within_semver_ceiling("3.1.0-alpha.1"));
 }
 
 #[test]
@@ -303,6 +310,16 @@ fn background_refresh_triggers_only_on_strictly_higher_server_hint() {
     ));
     assert!(!marker.exists());
     env.remove(RUNTIME_CLIENT_NO_BG_REFRESH_ENV);
+
+    // Hints at or above the <3.0.0 ceiling must NOT spawn background refresh.
+    assert!(!maybe_spawn_background_refresh(
+        "3.0.0",
+        "2.4.0",
+        &fake_node,
+        &fake_runner,
+        &env
+    ));
+    assert!(!marker.exists());
 
     // Strictly higher hint spawns detached refresh.
     assert!(maybe_spawn_background_refresh(

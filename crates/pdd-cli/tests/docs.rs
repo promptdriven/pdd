@@ -23,7 +23,8 @@ fn repo_root() -> PathBuf {
 fn route_group(route: &RouteSpec) -> &'static str {
     let id = route.id;
     match id {
-        "setup" | "init" | "status" | "owner" | "update" | "doctor" => "setup",
+        "setup" | "uninstall" | "request-access" | "init" | "status" | "owner" | "update"
+        | "doctor" => "setup",
         "check" | "lint" | "draw" | "prove" | "run" | "try" => "interpreter",
         "autopilot" | "metrics" => "autopilot",
         "mcp" => "mcp",

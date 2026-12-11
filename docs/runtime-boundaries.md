@@ -17,7 +17,7 @@ behavior verdict. If server access is outside the task's permission, leave remot
 unverified. When server access is allowed, `pdd lint --remote` requests complete diagnostics and prints the problems the server reports;
 correct them and check again before submitting a behavior check.
 
-The AI cannot compute a hash. Declare a compute resource with hash_json or hash_utf8, or keep this criterion in native tests. This applies when the program must build or verify a SHA-256 hash: both operations return a lowercase SHA-256. Keep any other digest, for example an HMAC, in native tests. See [ports and CLI reference](../skills/pdd/references/ports-and-cli.md) for the resource and simulation entries and the native binding limits.
+The AI cannot compute a hash. Declare a compute resource with hash_json or hash_utf8, or keep this criterion in native tests. This applies when the program must build or verify a SHA-256 hash: both operations return a lowercase SHA-256. Keep any other digest, for example an HMAC, in native tests. See [Story guide](../skills/pdd/references/stories.md#4-simulation-port-bindings-and---live-local) for the resource and simulation entries and the native binding limits.
 
 ## Native factories and JSON operations
 
@@ -29,7 +29,7 @@ Factories, constructors and objects of methods can bind through opaque string ha
 Put injected I/O and callbacks behind declared `port` operations. A `port.write` simulation
 records arguments in the scenario world and returns the scenario-declared result. Bind
 these operations to the actual dependency contract and keep expected values owned by the
-Story and test. See [Ports and CLI](../skills/pdd/references/ports-and-cli.md) for saved data and resources.
+Story and test. See [Story guide](../skills/pdd/references/stories.md#4-simulation-port-bindings-and---live-local) for saved data and resources.
 
 | Declared simulation | What it covers |
 |---|---|

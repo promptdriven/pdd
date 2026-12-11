@@ -138,7 +138,7 @@ export function readSkillFrontmatterVersion(skillText) {
 }
 
 /** Bundled skills whose `pdd-skills:` frontmatter follows package.json. */
-export const BUNDLED_SKILL_NAMES = ['pdd', 'pdd-autopilot'];
+export const BUNDLED_SKILL_NAMES = ['pdd', 'autopilot'];
 const RUST_SKILLS_DIR = join('crates', 'pdd-setup', 'assets', 'skills');
 
 /** Existing SKILL.md paths (relative to root) under `skills/` or the Rust setup assets. */

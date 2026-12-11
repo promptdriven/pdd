@@ -208,7 +208,7 @@ test('version set and check cover every bundled skill in skills/ and the Rust se
   writeFileSync(join(sandbox, 'package.json'), `${JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.52' }, null, 2)}\n`);
   cpSync(join(root, 'python', 'pyproject.toml'), join(sandbox, 'python', 'pyproject.toml'));
   cpSync(join(root, 'python', 'pdd_cli', '__init__.py'), join(sandbox, 'python', 'pdd_cli', '__init__.py'));
-  const skillFiles = ['pdd', 'pdd-autopilot'].flatMap(name => [
+  const skillFiles = ['pdd', 'autopilot'].flatMap(name => [
     join('skills', name, 'SKILL.md'),
     join('crates', 'pdd-setup', 'assets', 'skills', name, 'SKILL.md'),
   ]);
