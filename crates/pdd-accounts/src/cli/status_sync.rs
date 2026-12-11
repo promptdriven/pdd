@@ -6,15 +6,17 @@
 use super::auto_switch::{has_auto_switch_block, shell_profile_entries};
 use super::enroll::{apply_materialized_lease, has_local_materialized_file};
 use super::format::{
-    account_display_state, account_email_metadata, format_expiry_remaining, format_seat_access,
-    format_status_quota, format_utc_timestamp, sanitize_status_text, with_left_percent_active_map,
-    with_left_percent_fields,
+    account_display_state, account_email_metadata, extract_extra_credits_display,
+    extract_reset_credits_mode, format_expiry_remaining, format_seat_access, format_status_quota,
+    format_utc_timestamp, sanitize_status_text, strip_non_owner_overage_balance,
+    with_left_percent_active_map, with_left_percent_fields, ExtraCreditsIndicator,
 };
 use super::reset_advisory::{
     extract_account_billing_status, extract_account_reset_credits, summarize_accounts_reset_status,
     AccountBillingStatus, ResetStatusSummary,
 };
 use super::share::fetch_accounts_list;
+use super::share::is_owned_account;
 use crate::cloud::classify::{
     extract_error_account_id, is_local_reauth_unresolved, is_reauth_required_account,
     is_reauth_required_error,
@@ -150,6 +152,7 @@ pub fn run_sync_command(input: &SyncCommandInput<'_>) -> (i32, String) {
             update_state: false,
             auto_rotate: None,
             allow_cooling: false,
+            allow_paid_credits: None,
             timeout_ms: input.timeout_ms,
             max_retries: if input.quiet || input.print_codex_home {
                 Some(0)
@@ -447,14 +450,16 @@ pub fn reconcile_listed_state(
                 .and_then(Value::as_str)
                 .unwrap_or(eid);
             merged.insert("label".to_string(), Value::String(label.to_string()));
-            merged.insert(
-                "state".to_string(),
-                Value::String(account_display_state(
-                    live,
-                    Some(&effective_entry),
-                    Some(&next_reauth),
-                )),
-            );
+            let was_cooling = entry.get("state").and_then(Value::as_str) == Some("cooling");
+            let display_state =
+                account_display_state(live, Some(&effective_entry), Some(&next_reauth));
+            if display_state != "cooling" && was_cooling {
+                // A cooling pin only applies while the seat is cooling; drop it
+                // when Cloud reports the seat ready again so it cannot re-pin
+                // the next time the seat cools down.
+                merged.remove("pinned_while_cooling");
+            }
+            merged.insert("state".to_string(), Value::String(display_state));
             let last_ref = live
                 .get("last_refresh_at")
                 .or_else(|| live.get("refreshed_at"))
@@ -868,6 +873,8 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
             lease_line: String,
             resets_line: String,
             billing_line: String,
+            extra_credits_line: String,
+            reset_mode_line: String,
         }
         let rows: Vec<ActiveRow> = active_entries
             .iter()
@@ -930,6 +937,24 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
                 let resets_line =
                     extract_account_reset_credits(seat_source, ctx.now_ms).format_countdown();
                 let billing_line = extract_account_billing_status(seat_source).format_line();
+                let owned = is_owned_account(seat_source);
+                let extra_credits_line = extract_extra_credits_display(seat_source, owned)
+                    .map(|ec| {
+                        let status_word = match ec.indicator {
+                            ExtraCreditsIndicator::Active => "active",
+                            ExtraCreditsIndicator::Eligible => "eligible",
+                        };
+                        match ec.owner_balance {
+                            Some(bal) => format!("{status_word} (balance: {bal})"),
+                            None => status_word.to_string(),
+                        }
+                    })
+                    .unwrap_or_default();
+                let reset_mode_line = match extract_reset_credits_mode(seat_source) {
+                    Some("auto") => "auto".to_string(),
+                    Some("expiring_only") => "expiring_only".to_string(),
+                    _ => String::new(),
+                };
                 let prov_clean = {
                     let s = sanitize_status_text(Some(prov));
                     if s.is_empty() {
@@ -961,6 +986,8 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
                     lease_line,
                     resets_line,
                     billing_line,
+                    extra_credits_line,
+                    reset_mode_line,
                 }
             })
             .collect();
@@ -1006,6 +1033,18 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
             if !row.billing_line.is_empty() {
                 seat_lines.push(format!("    {:<10}  {}", "Billing:", row.billing_line));
             }
+            if !row.extra_credits_line.is_empty() {
+                seat_lines.push(format!(
+                    "    {:<10}  {}",
+                    "Credits:", row.extra_credits_line
+                ));
+            }
+            if !row.reset_mode_line.is_empty() {
+                seat_lines.push(format!(
+                    "    {:<10}  {}",
+                    "Reset mode:", row.reset_mode_line
+                ));
+            }
         }
         sections.push(seat_lines);
     } else if ctx.current.enrolled() {
@@ -1014,6 +1053,52 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
 
     if let Some(reset_section) = render_reset_credits_section(ctx.reset_summary) {
         sections.push(reset_section);
+    }
+
+    let policy_rows: Vec<(String, Vec<String>)> = ctx
+        .accessible
+        .iter()
+        .filter_map(|acc| {
+            let owned = is_owned_account(acc);
+            let mut tags = Vec::new();
+            if let Some(ec) = extract_extra_credits_display(acc, owned) {
+                let word = match ec.indicator {
+                    ExtraCreditsIndicator::Active => "extra-credits active",
+                    ExtraCreditsIndicator::Eligible => "extra-credits eligible",
+                };
+                match ec.owner_balance {
+                    Some(bal) => tags.push(format!("{word} (balance: {bal})")),
+                    None => tags.push(word.to_string()),
+                }
+            }
+            if let Some(mode) = extract_reset_credits_mode(acc) {
+                if matches!(mode, "auto" | "expiring_only") {
+                    tags.push(format!("reset-credits: {mode}"));
+                }
+            }
+            if tags.is_empty() {
+                return None;
+            }
+            let lbl = sanitize_status_text(
+                acc.get("label")
+                    .or_else(|| acc.get("account_id"))
+                    .and_then(Value::as_str),
+            );
+            let lbl = if lbl.is_empty() { "-".to_string() } else { lbl };
+            Some((lbl, tags))
+        })
+        .collect();
+    if !policy_rows.is_empty() {
+        let lbl_w = policy_rows
+            .iter()
+            .map(|(l, _)| l.chars().count())
+            .max()
+            .unwrap_or(0);
+        let mut pol_lines = vec!["Credits & Reset Policy".to_string()];
+        for (lbl, tags) in policy_rows {
+            pol_lines.push(format!("  {lbl:<lbl_w$}  {}", tags.join(" · ")));
+        }
+        sections.push(pol_lines);
     }
 
     if let Some(alert_section) = render_expiry_alerts_section(ctx.reset_summary.expiry_alerts()) {
@@ -1222,6 +1307,7 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
                     .map(|s| Value::String(s.to_string()))
                     .unwrap_or(Value::Null),
             );
+            strip_non_owner_overage_balance(&mut obj, is_owned_account(acc));
             with_left_percent_fields(&Value::Object(obj))
         })
         .collect();
