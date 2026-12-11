@@ -3,7 +3,7 @@ name: autopilot
 description: "Autonomous GitHub issue-to-PR workflow for any repository, with or without PDD. Triage issues, pick a fenced backlog, build one verified PR per issue in its own worktree, run a base-pinned blind review swarm, babysit CI, land safely, and report metrics. Use when the person asks to run Autopilot, triage or work through issues, review or land Autopilot PRs, or report metrics."
 disable-model-invocation: true
 metadata:
-  pdd-skills: 0.1.68
+  pdd-skills: 0.2.0
 ---
 
 # Autopilot
