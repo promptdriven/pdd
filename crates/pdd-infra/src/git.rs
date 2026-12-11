@@ -123,27 +123,6 @@ pub fn git_files(root: &Path) -> Result<Vec<String>, String> {
     Ok(split_null_sorted(&out.stdout_utf8()))
 }
 
-pub fn git_tracked_files(root: &Path) -> Result<Vec<String>, String> {
-    let out = git_exec(
-        root,
-        &[
-            "--literal-pathspecs",
-            "-c",
-            "core.quotepath=false",
-            "ls-files",
-            "-z",
-        ],
-    );
-    if !out.ok() {
-        return Err("pdd could not list tracked Git files.".to_string());
-    }
-    Ok(split_null_sorted(&out.stdout_utf8()))
-}
-
-pub fn has_git_head(root: &Path) -> bool {
-    git_exec(root, &["rev-parse", "--verify", "HEAD"]).ok()
-}
-
 pub fn resolve_default_base_ref(cwd: &Path) -> Option<String> {
     for candidate in [
         "origin/HEAD",

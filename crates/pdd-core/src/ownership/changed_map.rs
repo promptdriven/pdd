@@ -1,3 +1,4 @@
+use super::is_blocked_secret_path;
 pub use crate::ownership::git_diff::{extract_diff_summary, ChangedSymbol, DiffStats, DiffSummary};
 use crate::ownership::git_diff::{
     git_all_entries, git_branch_entries, git_range_entries, git_unified_diff, git_working_entries,
@@ -12,7 +13,7 @@ use crate::workspace::{is_valid_allowed_path, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus};
 use pdd_infra::git::{git_files, git_root};
 use pdd_infra::glob_regex::{compile_glob_matcher, GlobMatcher};
-use pdd_infra::path::{is_blocked_secret_path, is_canonical_repo_path, sanitize_one_line};
+use pdd_infra::path::{is_canonical_repo_path, sanitize_one_line};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;

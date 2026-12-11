@@ -310,31 +310,6 @@ pub fn read_bounded_utf8(
     String::from_utf8(buf).map_err(|err| format!("{}: invalid UTF-8: {err}", file_path.display()))
 }
 
-pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("missing parent directory for {}", path.display()))?;
-    fs::create_dir_all(parent).map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("pdd-tmp");
-    let tmp = parent.join(format!(".{name}.pdd-tmp-{}", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    open_options_nofollow(&mut opts);
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("open temp {}: {e}", tmp.display()))?;
-    std::io::Write::write_all(&mut file, content)
-        .map_err(|e| format!("write temp {}: {e}", tmp.display()))?;
-    drop(file);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename {} -> {}: {e}", tmp.display(), path.display())
-    })
-}
-
 fn assert_dir_within(base_real: &Path, full_path: &Path, rel_path: &str) -> Result<(), String> {
     let parent = full_path
         .parent()
@@ -756,60 +731,4 @@ pub fn assert_safe_private_dir(
     }
     let _ = set_unix_mode(&target, 0o700);
     Ok(target)
-}
-
-/// Atomically update a user shell profile file while preserving dotfiles symlinks
-/// (Stow/chezmoi) by resolving the symlink target before atomic write+rename, and
-/// preserving existing file mode bits (defaulting to `default_mode` for new files).
-pub fn write_atomic_preserving_symlink_and_mode(
-    target_path: &Path,
-    content: &[u8],
-    default_mode: u32,
-) -> Result<(PathBuf, u32), String> {
-    let mut write_path = target_path.to_path_buf();
-    let mut mode = default_mode;
-    if let Ok(lstat) = fs::symlink_metadata(target_path) {
-        if lstat.file_type().is_symlink() {
-            if let Ok(real) = fs::canonicalize(target_path) {
-                write_path = real;
-            }
-        }
-        if let Ok(st) = fs::metadata(&write_path) {
-            let m = metadata_mode(&st);
-            if m != 0 {
-                mode = m;
-            }
-        }
-    }
-    if let Some(parent) = write_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    let tmp_path = sibling_temp_path(&write_path);
-    let write_res = (|| -> Result<(), String> {
-        let mut fopts = OpenOptions::new();
-        fopts.write(true).create_new(true);
-        open_options_mode(&mut fopts, mode);
-        open_options_nofollow(&mut fopts);
-        let mut f = fopts
-            .open(&tmp_path)
-            .map_err(|e| format!("open {}: {e}", tmp_path.display()))?;
-        std::io::Write::write_all(&mut f, content)
-            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
-        let _ = set_file_unix_mode(&f, mode);
-        drop(f);
-        fs::rename(&tmp_path, &write_path).map_err(|e| {
-            format!(
-                "rename {} -> {}: {e}",
-                tmp_path.display(),
-                write_path.display()
-            )
-        })?;
-        let _ = set_unix_mode(&write_path, mode);
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res?;
-    Ok((write_path, mode))
 }

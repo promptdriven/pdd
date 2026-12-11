@@ -15,7 +15,7 @@ fn open_options_nofollow_nonblock(opts: &mut OpenOptions) -> &mut OpenOptions {
         opts
     }
 }
-use pdd_infra::subprocess::default_is_pid_alive;
+use crate::wrappers::session::default_is_pid_alive;
 use regex::Regex;
 use serde_json::json;
 use std::fs::{self, OpenOptions};

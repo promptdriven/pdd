@@ -27,12 +27,12 @@ use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
 };
 use crate::leases::{lease_cloud_account, LeaseRequest};
+use crate::wrappers::session::{default_is_pid_alive, signal_to_exit_code};
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, current_uid, read_json_object_quiet, resolve_absolute,
     resolve_pdd_state_base, unlink_quiet, write_atomic_private,
 };
 use pdd_infra::redact::{redact_secrets, remember_secret};
-use pdd_infra::subprocess::{default_is_pid_alive, signal_to_exit_code};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};

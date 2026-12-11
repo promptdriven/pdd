@@ -3,7 +3,7 @@ use pdd_infra::fs_safe::{read_bounded_utf8, write_atomic_private};
 use pdd_infra::glob_regex::sha256_hex;
 use pdd_infra::path::display_path;
 use pdd_infra::redact::remember_secret;
-use pdd_infra::toml_util::{parse_toml_to_json, replace_toml_pdd_section};
+use pdd_infra::toml_util::parse_toml_to_json;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -13,6 +13,58 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const MAX_AGENTS_CONFIG_BYTES: usize = 65536;
+
+fn replace_toml_pdd_section(before: &str, wanted_block: &str) -> Option<String> {
+    static SECTION_RE: OnceLock<Regex> = OnceLock::new();
+    static ANY_HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    static OWNED_KEY_RE: OnceLock<Regex> = OnceLock::new();
+
+    let section_re = SECTION_RE
+        .get_or_init(|| Regex::new(r"^\s*\[mcp_servers\.pdd\]\s*(?:#.*)?$").expect("regex"));
+    let any_header_re = ANY_HEADER_RE.get_or_init(|| Regex::new(r"^\s*\[").expect("regex"));
+    let owned_key_re = OWNED_KEY_RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:command|args|default_tools_approval_mode|tool_timeout_sec)\s*=")
+            .expect("regex")
+    });
+
+    let lines: Vec<&str> = before
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    let start = lines.iter().position(|line| section_re.is_match(line))?;
+    let mut end = lines.len();
+    for (idx, line) in lines.iter().enumerate().skip(start + 1) {
+        if any_header_re.is_match(line) {
+            end = idx;
+            break;
+        }
+    }
+
+    let before_part = &lines[..start];
+    let after_part = &lines[end..];
+    let preserved_extras: Vec<&str> = lines[start + 1..end]
+        .iter()
+        .copied()
+        .filter(|line| !line.trim().is_empty() && !owned_key_re.is_match(line))
+        .collect();
+
+    let mut merged: Vec<&str> = Vec::new();
+    merged.extend_from_slice(before_part);
+    for l in wanted_block.trim_end().split('\n') {
+        merged.push(l);
+    }
+    merged.extend(preserved_extras);
+    if !after_part.is_empty() && !after_part[0].is_empty() {
+        merged.push("");
+    }
+    merged.extend_from_slice(after_part);
+
+    let mut joined = merged.join("\n");
+    if !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    Some(joined)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentDefinition {

@@ -136,18 +136,6 @@ pub fn is_secret_path(file_path: &str) -> bool {
         || lower.ends_with("/.config/pdd/agents.json")
 }
 
-pub fn is_blocked_secret_path(file_path: &str) -> bool {
-    if is_secret_path(file_path) {
-        return true;
-    }
-    let base_lower = posix_basename(file_path).to_ascii_lowercase();
-    base_lower == ".env"
-        || base_lower.starts_with(".env.")
-        || base_lower == "credentials"
-        || base_lower.starts_with("credentials.")
-        || base_lower == ".aws-credentials"
-}
-
 fn has_installed_pdd_skill(root: &Path) -> bool {
     root.join("skills/pdd/SKILL.md").is_file()
 }

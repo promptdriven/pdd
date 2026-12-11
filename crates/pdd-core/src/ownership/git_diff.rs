@@ -1,8 +1,6 @@
-use pdd_infra::git::{
-    git_exec, git_tracked_files, has_git_head, merge_base, resolve_default_base_ref,
-    split_null_tokens,
-};
-use pdd_infra::path::{is_blocked_secret_path, sanitize_one_line};
+use super::is_blocked_secret_path;
+use pdd_infra::git::{git_exec, merge_base, resolve_default_base_ref, split_null_tokens};
+use pdd_infra::path::sanitize_one_line;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -18,6 +16,29 @@ const SAFE_GIT_DIFF_PREFIX: &[&str] = &[
     "-c",
     "diff.mnemonicPrefix=false",
 ];
+
+fn git_tracked_files(root: &Path) -> Result<Vec<String>, String> {
+    let out = git_exec(
+        root,
+        &[
+            "--literal-pathspecs",
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "-z",
+        ],
+    );
+    if !out.ok() {
+        return Err("pdd could not list tracked Git files.".to_string());
+    }
+    let mut items = split_null_tokens(&out.stdout_utf8());
+    items.sort();
+    Ok(items)
+}
+
+fn has_git_head(root: &Path) -> bool {
+    git_exec(root, &["rev-parse", "--verify", "HEAD"]).ok()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChangedSymbol {
