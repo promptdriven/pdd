@@ -5,7 +5,7 @@
 
 use crate::detect::symlink_local_dependency_dirs;
 use crate::exec::{exec_shell, format_tail_snippet, CommandResult, ExecConfig};
-use crate::runner::{
+use crate::types::{
     format_require_clean_reason, inspect_worktree_status, list_tracked_diff_files,
     list_untracked_files, resolve_timeout_ms, ProveOptions, ProveOutput, ProveRequest, EXIT_FAILED,
     EXIT_NOT_PROVED, EXIT_PROVED, EXIT_USAGE, OUTCOME_FAILED, OUTCOME_NOT_PROVED, OUTCOME_PROVED,

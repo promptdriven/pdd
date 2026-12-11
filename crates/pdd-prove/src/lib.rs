@@ -2,6 +2,7 @@ pub mod contrast;
 pub mod detect;
 pub mod exec;
 pub mod runner;
+pub mod types;
 
 pub use contrast::run_bug_contrast;
 pub use detect::{
@@ -9,7 +10,8 @@ pub use detect::{
     detect_repo_test_command_with_probe, resolve_local_venv_pytest,
 };
 pub use exec::{exec_shell, summarize_output, CommandResult, ExecConfig, DEFAULT_TIMEOUT_MS};
-pub use runner::{
-    run_prove, run_prove_with_options, ProveOptions, ProveOutput, ProveRequest, EXIT_FAILED,
-    EXIT_NOT_PROVED, EXIT_PROVED, EXIT_USAGE, OUTCOME_FAILED, OUTCOME_NOT_PROVED, OUTCOME_PROVED,
+pub use runner::{run_prove, run_prove_with_options};
+pub use types::{
+    ProveOptions, ProveOutput, ProveRequest, EXIT_FAILED, EXIT_NOT_PROVED, EXIT_PROVED, EXIT_USAGE,
+    OUTCOME_FAILED, OUTCOME_NOT_PROVED, OUTCOME_PROVED,
 };
