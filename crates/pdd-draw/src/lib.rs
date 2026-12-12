@@ -9,6 +9,7 @@ pub mod layout;
 pub mod markdown;
 pub mod metrics;
 pub mod model;
+mod table;
 
 pub use canvas::Theme;
 pub use layout::{render_model, RenderOutput};
