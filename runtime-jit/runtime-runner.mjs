@@ -16,6 +16,9 @@ const TRY_DOORS_URL = pathToFileURL(join(HERE, 'try-doors.mjs')).href;
 import {
   buildHostedEmbedOpenUrl,
   detectRepoSlug,
+  finishTryExit,
+  openerCommand,
+  storyLabel,
   watchTryClosedFromWebsite,
   withJobContextHeaders,
 } from './hosted-context.mjs';
@@ -1117,7 +1120,7 @@ export function buildHostPorts({
     env,
     gh: createGhPort(env),
     clientVersion: pkgVersion,
-    fetch: withJobContextHeaders(createHintAwareFetch({ activeVersion, env }), { cwd: payloadCwd || process.cwd() }),
+    fetch: withJobContextHeaders(createHintAwareFetch({ activeVersion, env }), { cwd: payloadCwd || process.cwd(), env }),
     isStoryPath,
     hasAcceptance,
     expectedTestPath,
@@ -1140,8 +1143,8 @@ export function buildHostPorts({
           repoSlug: detectRepoSlug(payloadCwd || process.cwd()),
           label: String(payloadTargetLabel || ''),
         });
-        const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
-        const child = spawn(cmd, [wrapped], { stdio: 'ignore', env });
+        const { cmd, args } = openerCommand(wrapped);
+        const child = spawn(cmd, args, { stdio: 'ignore', env, windowsVerbatimArguments: process.platform === 'win32' });
         let settled = false;
         const finish = (ok) => { if (!settled) { settled = true; done(ok); } };
         const timer = setTimeout(() => finish(true), 10000);
@@ -1386,7 +1389,7 @@ async function main() {
     runtimeMod: mod,
     payloadOptions: payload.options ?? null,
     payloadCwd: payload.cwd ?? process.cwd(),
-    payloadTargetLabel: Array.isArray(payload.words) && payload.words[0] ? String(payload.words[0]) : '',
+    payloadTargetLabel: Array.isArray(payload.words) && payload.words[0] ? storyLabel(payload.words[0]) : '',
   });
 
   if (command === 'check') {
@@ -1428,11 +1431,10 @@ async function main() {
       },
       ports,
     );
-    if (websiteClose && await websiteClose.closedFromWebsite()) {
-      process.stdout.write('This session was closed from the website.\n');
-      return 0;
-    }
-    return typeof code === 'number' ? code : 0;
+    const closed = Boolean(websiteClose && await websiteClose.closedFromWebsite());
+    const result = finishTryExit(code, closed);
+    if (result.message) process.stdout.write(result.message);
+    return result.code;
   }
 
   if (command === 'mcp') {

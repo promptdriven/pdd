@@ -1,10 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  allowedWebOrigin,
   buildHostedEmbedOpenUrl,
+  finishTryExit,
+  openerCommand,
+  slugFromRemote,
+  storyLabel,
   watchTryClosedFromWebsite,
   storyTitleForScenario,
   withJobContextHeaders,
@@ -36,13 +41,56 @@ test('buildHostedEmbedOpenUrl wraps hosted runtime URLs into /account?tab=interp
 
   const loopbackExplicit = buildHostedEmbedOpenUrl('http://127.0.0.1:18788/s/tok_page_123/', {
     env: { PDD_WEB_ORIGIN: 'http://localhost:3000' },
-    repoSlug: 'sample-pdd-app',
+    repoSlug: 'promptdriven/sample-pdd-app',
     label: 'greet',
   });
   assert.equal(
     loopbackExplicit,
-    'http://localhost:3000/account?tab=interpreter#s=tok_page_123&repo=sample-pdd-app&label=greet',
+    'http://localhost:3000/account?tab=interpreter#s=tok_page_123&repo=promptdriven%2Fsample-pdd-app&label=greet',
   );
+});
+
+test('the browser handoff label is only the story name and the web origin must be trusted', () => {
+  assert.equal(storyLabel('/Users/ana/work/app/user_stories/greet.md'), 'greet');
+  assert.equal(storyLabel('C:\\work\\app\\tests\\runtime\\big_job.json'), 'big_job');
+  const wrapped = buildHostedEmbedOpenUrl('https://runtime.promptdriven.ai/s/tok_abc123/', {
+    env: { PDD_WEB_ORIGIN: 'https://evil.example' },
+    repoSlug: 'not a slug',
+    label: '/Users/ana/work/app/user_stories/greet.md',
+  });
+  assert.equal(wrapped, 'https://pdd.dev/account?tab=interpreter#s=tok_abc123&label=greet');
+  assert.equal(allowedWebOrigin('https://pdd.dev'), 'https://pdd.dev');
+  assert.equal(allowedWebOrigin('https://staging.promptdriven.ai/'), 'https://staging.promptdriven.ai');
+  assert.equal(allowedWebOrigin('http://127.0.0.1:3000'), 'http://127.0.0.1:3000');
+  assert.equal(allowedWebOrigin('http://pdd.dev'), '');
+  assert.equal(allowedWebOrigin('https://promptdriven.ai.evil.example'), '');
+  assert.equal(allowedWebOrigin('https://pdd.dev/path'), '');
+  // An untrusted origin does not turn on wrapping for a local runtime.
+  const local = buildHostedEmbedOpenUrl('http://127.0.0.1:4567/s/tok_page_123/', { env: { PDD_WEB_ORIGIN: 'https://evil.example' } });
+  assert.equal(local, 'http://127.0.0.1:4567/s/tok_page_123/');
+});
+
+test('repo names come only from a GitHub origin, without secrets', () => {
+  assert.equal(slugFromRemote('https://github.com/promptdriven/pdd.git'), 'promptdriven/pdd');
+  assert.equal(slugFromRemote('git@github.com:promptdriven/pdd_cloud.git'), 'promptdriven/pdd_cloud');
+  assert.equal(slugFromRemote('ssh://git@github.com/o/r'), 'o/r');
+  assert.equal(slugFromRemote('https://x-access-token:secret@github.com/o/r.git?token=abc#x'), 'o/r');
+  assert.equal(slugFromRemote('/srv/git/team/project.git'), '');
+  assert.equal(slugFromRemote('file:///srv/git/team/project'), '');
+  assert.equal(slugFromRemote('https://gitlab.com/o/r'), '');
+  assert.equal(slugFromRemote('https://github.com/o/r/tree/main'), '');
+});
+
+test('the Try exit code stays unless the session was closed from the website', () => {
+  assert.deepEqual(finishTryExit(4, false), { code: 4, message: '' });
+  assert.deepEqual(finishTryExit(0, false), { code: 0, message: '' });
+  assert.deepEqual(finishTryExit(4, true), { code: 0, message: 'This session was closed from the website.\n' });
+});
+
+test('the browser opener fits each platform', () => {
+  assert.deepEqual(openerCommand('https://x/a?b=1&c=2', 'darwin'), { cmd: 'open', args: ['https://x/a?b=1&c=2'] });
+  assert.deepEqual(openerCommand('https://x/a?b=1&c=2', 'linux'), { cmd: 'xdg-open', args: ['https://x/a?b=1&c=2'] });
+  assert.deepEqual(openerCommand('https://x/a?b=1&c=2', 'win32'), { cmd: 'cmd', args: ['/c', 'start', '""', '"https://x/a?b=1&c=2"'] });
 });
 
 test('watchTryClosedFromWebsite reports a session the owner ended from the website', async () => {
@@ -71,6 +119,16 @@ test('watchTryClosedFromWebsite stays quiet for other ends and live sessions', a
   assert.equal(await expired.closedFromWebsite(), false);
 });
 
+test('the closed-from-website lookup gives up after its timeout', async () => {
+  const hang = watchTryClosedFromWebsite((url) => (String(url).endsWith('/tests')
+    ? Promise.resolve({ status: 410, json: async () => ({}) })
+    : new Promise(() => {})), { timeoutMs: 50 });
+  await hang.fetch('https://runtime.example/v1/try/abc/tests');
+  const started = Date.now();
+  assert.equal(await hang.closedFromWebsite(), false);
+  assert.ok(Date.now() - started < 1000);
+});
+
 
 test('storyTitleForScenario reads the story heading for a scenario or seed', () => {
   const root = mkdtempSync(join(tmpdir(), 'pdd-story-'));
@@ -83,8 +141,31 @@ test('storyTitleForScenario reads the story heading for a scenario or seed', () 
     assert.equal(storyTitleForScenario(root, 'tests/runtime/missing.json'), '');
     assert.equal(storyTitleForScenario(root, '../etc/passwd'), '');
     assert.equal(storyTitleForScenario(root, null), '');
+    // Standard check tests map to the same story file.
+    assert.equal(storyTitleForScenario(root, 'tests/big_job.json'), 'Run a 3-stage pipeline');
+    // Only the first 4 KiB is read.
+    writeFileSync(join(root, 'user_stories', 'late.md'), `${'x\n'.repeat(3000)}# Story: Too late\n`);
+    assert.equal(storyTitleForScenario(root, 'tests/runtime/late.json'), '');
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('storyTitleForScenario never follows a link out of the repository', () => {
+  const base = mkdtempSync(join(tmpdir(), 'pdd-story-link-'));
+  try {
+    const root = join(base, 'repo');
+    const outside = join(base, 'outside');
+    mkdirSync(join(root, 'user_stories'), { recursive: true });
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'secret.md'), '# Story: Outside secret\n');
+    symlinkSync(join(outside, 'secret.md'), join(root, 'user_stories', 'leak.md'));
+    assert.equal(storyTitleForScenario(root, 'tests/runtime/leak.json'), '');
+    rmSync(join(root, 'user_stories'), { recursive: true });
+    symlinkSync(outside, join(root, 'user_stories'));
+    assert.equal(storyTitleForScenario(root, 'tests/runtime/secret.json'), '');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 });
 
@@ -107,5 +188,28 @@ test('withJobContextHeaders labels job submits and leaves other requests alone',
     assert.deepEqual(seen[2].headers, { Accept: 'x' });
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a successful hosted check submit leaves the marker for agent timing; nothing else does', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pdd-marker-'));
+  try {
+    const marker = join(dir, 'pdd-hosted-check-abc.flag');
+    const env = { PDD_HOSTED_CHECK_MARKER: marker };
+    let status = 500;
+    const fetch = withJobContextHeaders(async () => ({ status }), { cwd: dir, env });
+    await fetch('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
+    assert.equal(existsSync(marker), false, 'a failed submit is not a hosted check');
+    status = 202;
+    await fetch('https://runtime.example/v1/try', { method: 'POST', body: '{}' });
+    assert.equal(existsSync(marker), false, 'a Try is not a check');
+    await fetch('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
+    assert.equal(existsSync(marker), true);
+    const other = join(dir, 'elsewhere.txt');
+    const fetch2 = withJobContextHeaders(async () => ({ status: 202 }), { cwd: dir, env: { PDD_HOSTED_CHECK_MARKER: other } });
+    await fetch2('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
+    assert.equal(existsSync(other), false, 'only a pdd marker file name is written');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

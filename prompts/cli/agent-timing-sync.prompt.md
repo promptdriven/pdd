@@ -6,7 +6,7 @@ People must never see a slower or failed `pdd test` because of this upload, and 
 
 **In short**
 - Starts when a hosted `pdd test` finishes.
-- Limits: one request with at most `500` turns, a `4`-second upload timeout, a `3`-second limit for reading logs, and up to `20000` remembered turn keys.
+- Limits: logs are read while the test runs (at most `10` seconds); after the test it waits at most `1.5` seconds; one request with at most `500` turns; up to `20000` remembered turn keys.
 - When it fails: nothing is shown and the exit code does not change; the unsent turns go next time.
 
 ![Inputs, outputs and dependencies of cli/agent-timing-sync](agent-timing-sync.prompt.svg)
@@ -18,8 +18,9 @@ People must never see a slower or failed `pdd test` because of this upload, and 
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `sync_agent_turns` | `{ cwd: path, env, token?: text, home: path }` | `{ outcome: "skipped" \| "nothing_new" \| "uploaded" \| "failed", count?: int }` | — | `agent-timing.scan_agent_turns`, `fs.read`, `fs.write`, `http.post` |
-| `repo_slug` | `{ repo_root: path }` | `{ slug: text }` | — | `fs.read` |
+| `sync_agent_turns` | `{ cwd: path, env, token?: text, home: path, hosted_check_submitted: bool }` | `{ outcome: "skipped" \| "nothing_new" \| "uploaded" \| "failed", count?: int }` | — | `agent-timing.scan_agent_turns`, `fs.read`, `fs.write`, `http.post` |
+| `accounts_endpoint` | `{ env }` | `{ url?: text }` | — | — |
+| `repo_slug` | `{ repo_root: path }` | `{ slug?: text }` | — | `fs.read` |
 
 ## External ports
 
@@ -35,24 +36,36 @@ People must never see a slower or failed `pdd test` because of this upload, and 
 
 ## Sending one test's agent time
 
-Ana runs `pdd test` in `~/work/pdd_cloud`, whose `origin` is `https://github.com/promptdriven/pdd_cloud.git`. The test finishes with exit code `0`. The sync finds the repository root, names it `promptdriven/pdd_cloud`, and reads `3` new turns. It sends them in one `POST` to `https://accounts.promptdriven.ai/v2/runtime/agent-turns` with her `gh` token. PDD Cloud answers `200`, so the sync remembers the three keys in `~/.pdd/agent-timing-state.json`. **The next `pdd test` sends only turns that were not sent before.**
+Ana runs `pdd test` in `~/work/pdd_cloud`, whose `origin` is `https://github.com/promptdriven/pdd_cloud.git`. While the hosted check runs, the sync reads her `gh` token, names the repository `promptdriven/pdd_cloud`, and finds `3` new turns. The runner submits the check to the Prompt Interpreter, which accepts it, so the runner marks it as a hosted check. The test finishes with exit code `1`. The sync sends the three turns in one `POST` to `https://accounts.promptdriven.ai/v2/runtime/agent-turns`. PDD Cloud answers `200` within the `1.5` seconds, so the sync remembers the three keys in `~/.pdd/agent-timing-state.json`. **The next `pdd test` sends only turns that were not sent before.**
 
 ### `sync_agent_turns`
 
-**Sends new turns once and never changes the result of `pdd test`.**
+**Sends new turns once, only after a real hosted check, and never changes the result of `pdd test`.**
 
-The address is `PDD_ACCOUNTS_URL`, else `PDD_BYOK_API_URL`, else `https://accounts.promptdriven.ai`. The body is `{ "turns": [...] }` with each turn's id, repository, agent, phase, start, end, active seconds and token counts. Turns go oldest first. A turn key is `<session_id>::<turn_id>`. Only keys from an answer in the `200` range are remembered. The state file keeps the newest `20000` keys with mode `0600`.
+It starts when the test starts and reads the logs while the test runs. After the test it sends only when the runner really submitted a hosted check and the Prompt Interpreter accepted it; a passed or failed check both count. An offline or local-only run, or a check that was never accepted, sends nothing. After the test it waits at most `1.5` seconds for the logs and the upload together, then gives up quietly.
+
+The address comes from `accounts_endpoint`. The body is `{ "turns": [...] }` with each turn's id, repository, agent, phase, start, end, active seconds and token counts. Turns go oldest first. A turn key is `<session_id>::<turn_id>`. Only keys from an answer in the `200` range are remembered. The state file keeps the newest `20000` keys with mode `0600`.
 
 It sends nothing when:
 
 - `PDD_TELEMETRY` is `0`, `false`, `off` or `no` (any case) → `skipped`, and no log is read
+- the address is not safe → `skipped`
 - there is no `gh` token → `skipped`
 - no folder at or above `cwd` holds `.git` → `skipped`
+- the repository has no GitHub `origin` → `skipped`
+- the runner did not submit a hosted check → `skipped`
+- the logs were not read within the `1.5` seconds → `skipped`
 - every turn was sent before → `nothing_new`
 - the request fails, times out or gets an answer outside the `200` range → `failed`, and the turns stay unsent
 
+### `accounts_endpoint`
+
+**The GitHub token only goes to an `https://` address, or to plain `http://` on this machine.**
+
+The address is `PDD_ACCOUNTS_URL`, else `PDD_BYOK_API_URL`, else `https://accounts.promptdriven.ai`. Plain `http://` is allowed only for `127.0.0.1`, `localhost` and `[::1]`. An address with a user name, password, query or fragment, or any other scheme, gives no address. For example: `http://127.0.0.1:18080` is allowed, and `http://accounts.example.com` is not.
+
 ### `repo_slug`
 
-**The repository name is the `owner/name` of the `origin` GitHub remote, else the folder name.**
+**The repository name is the `owner/name` of the `origin` GitHub remote, or nothing.**
 
-It reads the remote from the repository's Git config, and for a worktree from the main repository's config. For example: `git@github.com:promptdriven/pdd.git` gives `promptdriven/pdd`, and a repository with no remote in `~/work/notes` gives `notes`.
+It reads the remote from the repository's Git config, and for a worktree from the main repository's config. It accepts `https://github.com/<owner>/<name>`, `git@github.com:<owner>/<name>` and `ssh://git@github.com/<owner>/<name>`, with an optional `.git`, and drops any user name, password, query or fragment. Any other remote, such as a local folder or another host, gives no name, and then nothing is sent. For example: `https://x-access-token:secret@github.com/promptdriven/pdd.git` gives `promptdriven/pdd`, and `/srv/git/team/project.git` gives nothing.

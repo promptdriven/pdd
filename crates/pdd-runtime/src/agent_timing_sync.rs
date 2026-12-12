@@ -1,32 +1,39 @@
 // Prompt: prompts/cli/agent-timing-sync.prompt.md
 
 //! After a hosted `pdd test`, sends the repo's new agent turns (numbers only) to PDD Cloud.
+//! Reading the logs happens in the background while the test runs; after the test, the upload
+//! may hold the exit for at most 1.5 seconds.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use url::Url;
 
-use crate::agent_timing::{now_ms, scan_agent_turns, AgentTurn, ScanInput};
+use crate::agent_timing::{now_ms, scan_agent_turns, AgentTurn, ScanInput, MAX_TURNS};
 
-const DEFAULT_ACCOUNTS_URL: &str = "https://accounts.promptdriven.ai";
+pub const DEFAULT_ACCOUNTS_URL: &str = "https://accounts.promptdriven.ai";
+/// The runner creates this file when it really submitted a hosted check.
+pub const HOSTED_CHECK_MARKER_ENV: &str = "PDD_HOSTED_CHECK_MARKER";
+/// After the test ends, waiting for the log scan plus the upload never takes longer than this.
+pub const EXIT_WAIT: Duration = Duration::from_millis(1500);
+/// The background log scan may use this long while the test runs.
+const SCAN_BUDGET: Duration = Duration::from_secs(10);
 const STATE_FILE: &str = "agent-timing-state.json";
 const MAX_REMEMBERED_KEYS: usize = 20_000;
-/// Reading logs stops after this long; the upload has its own short timeout.
-const SCAN_BUDGET: Duration = Duration::from_secs(3);
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncOutcome {
-    /// Nothing was read or sent (turned off, no token, or no repo).
+    /// Nothing was sent, with the reason.
     Skipped(&'static str),
     /// The scan found no new turns.
     NothingNew,
     /// This many turns were accepted by PDD Cloud.
     Uploaded(usize),
-    /// The upload did not succeed; the turns stay unsent for next time.
+    /// The upload did not succeed in time; the turns stay unsent for next time.
     Failed,
 }
 
@@ -40,6 +47,32 @@ pub fn telemetry_disabled(env: &BTreeMap<String, String>) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+/// The upload address: `https://` only, or plain `http://` to a loopback host
+/// (`127.0.0.1`, `localhost`, `[::1]`), with no user name, password, query or fragment.
+/// `None` means the setting is not safe, and nothing is sent (the GitHub token never goes
+/// over plain HTTP to another host).
+pub fn accounts_endpoint(env: &BTreeMap<String, String>) -> Option<String> {
+    let raw = env
+        .get("PDD_ACCOUNTS_URL")
+        .or_else(|| env.get("PDD_BYOK_API_URL"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_ACCOUNTS_URL)
+        .trim_end_matches('/');
+    let parsed = Url::parse(raw).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    let ok = parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback);
+    (ok && !host.is_empty()).then(|| raw.to_string())
 }
 
 /// The nearest folder at or above `start` that holds `.git`.
@@ -82,46 +115,61 @@ fn git_config_path(repo_root: &Path) -> Option<PathBuf> {
     Some(common.join("config"))
 }
 
-/// `owner/name` from a GitHub remote address.
-pub fn slug_from_remote(url: &str) -> Option<String> {
-    let u = url.trim().trim_end_matches('/').trim_end_matches(".git");
-    let rest = u
-        .strip_prefix("git@github.com:")
-        .or_else(|| u.split_once("github.com/").map(|(_, r)| r))?;
-    let mut parts = rest.split('/');
-    let owner = parts.next()?.trim();
-    let name = parts.next()?.trim();
-    (!owner.is_empty() && !name.is_empty()).then(|| format!("{owner}/{name}"))
+fn valid_slug_part(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part.len() <= 100
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// The repo name the website groups by: the `origin` GitHub `owner/name`, else the folder name.
-pub fn repo_slug(repo_root: &Path) -> String {
-    let from_remote = git_config_path(repo_root)
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|cfg| {
-            let mut in_origin = false;
-            for line in cfg.lines() {
-                let l = line.trim();
-                if l.starts_with('[') {
-                    in_origin = l == "[remote \"origin\"]";
-                } else if in_origin {
-                    if let Some(url) = l
-                        .strip_prefix("url")
-                        .map(str::trim)
-                        .and_then(|r| r.strip_prefix('='))
-                    {
-                        return slug_from_remote(url);
-                    }
-                }
+/// `owner/name` from a GitHub remote (`https://github.com/o/r`, `git@github.com:o/r`,
+/// `ssh://git@github.com/o/r`), with any user name, password, query or fragment dropped.
+/// Any other remote gives `None`.
+pub fn slug_from_remote(url: &str) -> Option<String> {
+    let u = url.trim();
+    let path = if let Some(rest) = u.strip_prefix("git@github.com:") {
+        rest.to_string()
+    } else {
+        let parsed = Url::parse(u).ok()?;
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        if host != "github.com" || !matches!(parsed.scheme(), "https" | "ssh" | "git+ssh") {
+            return None;
+        }
+        parsed.path().to_string()
+    };
+    let path = path.split(['?', '#']).next()?.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut parts = path.split('/');
+    let (owner, name) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() || !valid_slug_part(owner) || !valid_slug_part(name) {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
+}
+
+/// The repository name the website groups by: the `owner/name` of the `origin` GitHub remote.
+/// `None` when there is no GitHub `origin`; then nothing is sent.
+pub fn repo_slug(repo_root: &Path) -> Option<String> {
+    let cfg = fs::read_to_string(git_config_path(repo_root)?).ok()?;
+    let mut in_origin = false;
+    for line in cfg.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_origin = l == "[remote \"origin\"]";
+        } else if in_origin {
+            if let Some(url) = l
+                .strip_prefix("url")
+                .map(str::trim)
+                .and_then(|r| r.strip_prefix('='))
+            {
+                return slug_from_remote(url);
             }
-            None
-        });
-    from_remote.unwrap_or_else(|| {
-        repo_root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "local".to_string())
-    })
+        }
+    }
+    None
 }
 
 fn state_path(home: &Path) -> PathBuf {
@@ -162,28 +210,38 @@ pub fn unsent_turns(turns: Vec<AgentTurn>, sent: &[String]) -> Vec<AgentTurn> {
         .filter(|t| !sent.contains(t.key().as_str()))
         .collect();
     fresh.sort_by_key(|t| t.started_at_ms);
-    fresh.truncate(crate::agent_timing::MAX_TURNS);
+    fresh.truncate(MAX_TURNS);
     fresh
 }
 
-/// Sends the repo's new agent turns. Best effort: it never fails the caller and gives up
-/// after a few seconds.
-pub fn sync_agent_turns(
+/// Everything ready for one upload.
+pub struct Prepared {
+    token: String,
+    endpoint: String,
+    turns: Vec<AgentTurn>,
+    state: PathBuf,
+    sent: Vec<String>,
+    client: Option<reqwest::blocking::Client>,
+}
+
+/// Checks every rule, reads the token and the logs, and picks the unsent turns.
+pub fn prepare(
     cwd: &Path,
     env: &BTreeMap<String, String>,
-    token: Option<&str>,
+    read_token: &dyn Fn() -> Option<String>,
     home: &Path,
-) -> SyncOutcome {
+) -> Result<Prepared, SyncOutcome> {
     if telemetry_disabled(env) {
-        return SyncOutcome::Skipped("telemetry_off");
+        return Err(SyncOutcome::Skipped("telemetry_off"));
     }
-    let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else {
-        return SyncOutcome::Skipped("no_token");
-    };
-    let Some(root) = find_repo_root(cwd) else {
-        return SyncOutcome::Skipped("no_repo");
-    };
-    let slug = repo_slug(&root);
+    let endpoint = accounts_endpoint(env).ok_or(SyncOutcome::Skipped("unsafe_endpoint"))?;
+    let root = find_repo_root(cwd).ok_or(SyncOutcome::Skipped("no_repo"))?;
+    let slug = repo_slug(&root).ok_or(SyncOutcome::Skipped("no_github_remote"))?;
+    // The token is read only when this repository has something it could send.
+    let token = read_token()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .ok_or(SyncOutcome::Skipped("no_token"))?;
     let turns = scan_agent_turns(&ScanInput {
         repo_root: &root,
         repo_slug: &slug,
@@ -192,39 +250,117 @@ pub fn sync_agent_turns(
         now_ms: now_ms(),
         budget: SCAN_BUDGET,
     });
-    let path = state_path(home);
-    let mut sent = load_sent(&path);
-    let fresh = unsent_turns(turns, &sent);
-    if fresh.is_empty() {
-        return SyncOutcome::NothingNew;
+    let state = state_path(home);
+    let sent = load_sent(&state);
+    let turns = unsent_turns(turns, &sent);
+    if turns.is_empty() {
+        return Err(SyncOutcome::NothingNew);
     }
-    let base = env
-        .get("PDD_ACCOUNTS_URL")
-        .or_else(|| env.get("PDD_BYOK_API_URL"))
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_ACCOUNTS_URL.to_string());
-    let body = json!({ "turns": fresh.iter().map(AgentTurn::to_json).collect::<Vec<_>>() });
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(UPLOAD_TIMEOUT)
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return SyncOutcome::Failed,
+    Ok(Prepared {
+        token,
+        endpoint,
+        turns,
+        state,
+        sent,
+        client: reqwest::blocking::Client::builder()
+            .timeout(EXIT_WAIT)
+            .build()
+            .ok(),
+    })
+}
+
+/// Sends the prepared turns in one request that may take at most `timeout`.
+pub fn upload(p: Prepared, timeout: Duration) -> SyncOutcome {
+    if timeout < Duration::from_millis(50) {
+        return SyncOutcome::Failed;
+    }
+    let Some(client) = p.client else {
+        return SyncOutcome::Failed;
     };
+    let body = json!({ "turns": p.turns.iter().map(AgentTurn::to_json).collect::<Vec<_>>() });
     let ok = client
-        .post(format!("{base}/v2/runtime/agent-turns"))
-        .bearer_auth(token)
+        .post(format!("{}/v2/runtime/agent-turns", p.endpoint))
+        .bearer_auth(&p.token)
         .json(&body)
+        .timeout(timeout)
         .send()
         .map(|r| r.status().is_success())
         .unwrap_or(false);
     if !ok {
         return SyncOutcome::Failed;
     }
-    sent.extend(fresh.iter().map(AgentTurn::key));
-    save_sent(&path, &sent);
-    SyncOutcome::Uploaded(fresh.len())
+    let mut sent = p.sent;
+    sent.extend(p.turns.iter().map(AgentTurn::key));
+    save_sent(&p.state, &sent);
+    SyncOutcome::Uploaded(p.turns.len())
+}
+
+/// Reads and sends in one go (used by tests and tools; `pdd test` uses [`start`]).
+pub fn sync_agent_turns(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    token: Option<&str>,
+    home: &Path,
+) -> SyncOutcome {
+    let token = token.map(str::to_string);
+    match prepare(cwd, env, &|| token.clone(), home) {
+        Ok(p) => upload(p, EXIT_WAIT),
+        Err(outcome) => outcome,
+    }
+}
+
+/// A sync started together with a hosted `pdd test`.
+pub struct Pending {
+    marker: PathBuf,
+    rx: Receiver<Result<Prepared, SyncOutcome>>,
+}
+
+/// Starts reading the token and the logs in the background, and returns the marker file the
+/// runner creates when it really submits a hosted check. `None` when telemetry is off.
+pub fn start(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    home: &Path,
+    read_token: fn(&BTreeMap<String, String>) -> Option<String>,
+) -> Option<Pending> {
+    if telemetry_disabled(env) || accounts_endpoint(env).is_none() {
+        return None;
+    }
+    let marker = std::env::temp_dir().join(format!(
+        "pdd-hosted-check-{}.flag",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let (tx, rx) = mpsc::channel();
+    let (cwd, env, home) = (cwd.to_path_buf(), env.clone(), home.to_path_buf());
+    std::thread::spawn(move || {
+        let _ = tx.send(prepare(&cwd, &env, &|| read_token(&env), &home));
+    });
+    Some(Pending { marker, rx })
+}
+
+impl Pending {
+    /// The env var to give the runner so it can mark a real hosted check submit.
+    pub fn marker_env(&self) -> (String, String) {
+        (
+            HOSTED_CHECK_MARKER_ENV.to_string(),
+            self.marker.to_string_lossy().into_owned(),
+        )
+    }
+
+    /// After the test: uploads only when a hosted check was submitted, and returns within `wait`.
+    pub fn finish(self, wait: Duration) -> SyncOutcome {
+        let started = Instant::now();
+        let submitted = self.marker.is_file();
+        let _ = fs::remove_file(&self.marker);
+        if !submitted {
+            return SyncOutcome::Skipped("not_hosted");
+        }
+        match self.rx.recv_timeout(wait) {
+            Ok(Ok(p)) => upload(p, wait.saturating_sub(started.elapsed())),
+            Ok(Err(outcome)) => outcome,
+            Err(_) => SyncOutcome::Skipped("scan_not_ready"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -232,21 +368,57 @@ mod tests {
     use super::*;
     use crate::agent_timing::{Agent, Phase};
 
+    fn env_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
     #[test]
     fn telemetry_can_be_turned_off() {
-        let mut env = BTreeMap::new();
-        assert!(!telemetry_disabled(&env));
         for v in ["0", "false", "OFF", "no"] {
-            env.insert("PDD_TELEMETRY".to_string(), v.to_string());
+            let env = env_of(&[("PDD_TELEMETRY", v)]);
             assert!(telemetry_disabled(&env));
             let home = tempfile::tempdir().unwrap();
             assert_eq!(
                 sync_agent_turns(home.path(), &env, Some("tok"), home.path()),
                 SyncOutcome::Skipped("telemetry_off")
             );
+            assert!(start(home.path(), &env, home.path(), |_| None).is_none());
         }
-        env.insert("PDD_TELEMETRY".to_string(), "1".to_string());
-        assert!(!telemetry_disabled(&env));
+        assert!(!telemetry_disabled(&env_of(&[("PDD_TELEMETRY", "1")])));
+    }
+
+    #[test]
+    fn upload_address_must_be_https_or_loopback() {
+        assert_eq!(
+            accounts_endpoint(&BTreeMap::new()).as_deref(),
+            Some(DEFAULT_ACCOUNTS_URL)
+        );
+        let ok = |v: &str| accounts_endpoint(&env_of(&[("PDD_ACCOUNTS_URL", v)]));
+        assert_eq!(
+            ok("https://accounts.example.com/").as_deref(),
+            Some("https://accounts.example.com")
+        );
+        assert!(ok("http://127.0.0.1:18080").is_some());
+        assert!(ok("http://localhost:18080").is_some());
+        assert!(ok("http://accounts.example.com").is_none());
+        assert!(ok("https://user:pw@accounts.example.com").is_none());
+        assert!(ok("https://accounts.example.com/?x=1").is_none());
+        assert!(ok("ftp://accounts.example.com").is_none());
+        let byok = accounts_endpoint(&env_of(&[("PDD_BYOK_API_URL", "http://10.0.0.5:8080")]));
+        assert!(byok.is_none());
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            sync_agent_turns(
+                home.path(),
+                &env_of(&[("PDD_ACCOUNTS_URL", "http://evil.example")]),
+                Some("tok"),
+                home.path()
+            ),
+            SyncOutcome::Skipped("unsafe_endpoint")
+        );
     }
 
     #[test]
@@ -254,26 +426,65 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let env = BTreeMap::new();
         assert_eq!(
-            sync_agent_turns(home.path(), &env, None, home.path()),
-            SyncOutcome::Skipped("no_token")
-        );
-        assert_eq!(
             sync_agent_turns(home.path(), &env, Some("tok"), home.path()),
             SyncOutcome::Skipped("no_repo")
         );
+        let repo = github_repo(home.path());
+        assert_eq!(
+            sync_agent_turns(&repo, &env, None, home.path()),
+            SyncOutcome::Skipped("no_token")
+        );
+    }
+
+    fn github_repo(dir: &Path) -> PathBuf {
+        let repo = dir.join("r");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(
+            repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = git@github.com:o/r.git\n",
+        )
+        .unwrap();
+        repo
     }
 
     #[test]
-    fn repo_name_comes_from_origin_remote() {
+    fn no_token_lookup_outside_a_github_repo() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let home = tempfile::tempdir().unwrap();
+        let pending = start(home.path(), &BTreeMap::new(), home.path(), |_| {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Some("tok".into())
+        })
+        .unwrap();
+        fs::write(pending.marker_env().1, "1").unwrap();
+        assert_eq!(pending.finish(EXIT_WAIT), SyncOutcome::Skipped("no_repo"));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn repo_name_comes_only_from_a_github_origin() {
+        let s = |u: &str| slug_from_remote(u);
         assert_eq!(
-            slug_from_remote("https://github.com/promptdriven/pdd_cloud.git").as_deref(),
+            s("https://github.com/promptdriven/pdd_cloud.git").as_deref(),
             Some("promptdriven/pdd_cloud")
         );
         assert_eq!(
-            slug_from_remote("git@github.com:promptdriven/pdd.git").as_deref(),
+            s("git@github.com:promptdriven/pdd.git").as_deref(),
             Some("promptdriven/pdd")
         );
-        assert_eq!(slug_from_remote("https://example.com/x/y"), None);
+        assert_eq!(
+            s("ssh://git@github.com/promptdriven/pdd").as_deref(),
+            Some("promptdriven/pdd")
+        );
+        assert_eq!(
+            s("https://x-access-token:secret@github.com/o/r.git?ref=1#frag").as_deref(),
+            Some("o/r")
+        );
+        assert_eq!(s("https://example.com/x/y"), None);
+        assert_eq!(s("/srv/git/team/project.git"), None);
+        assert_eq!(s("file:///srv/git/team/project.git"), None);
+        assert_eq!(s("https://github.com/o/r/extra"), None);
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("sample");
         fs::create_dir_all(repo.join(".git")).unwrap();
@@ -282,14 +493,22 @@ mod tests {
             "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/promptdriven/sample-pdd-app.git\n",
         )
         .unwrap();
-        assert_eq!(repo_slug(&repo), "promptdriven/sample-pdd-app");
+        assert_eq!(
+            repo_slug(&repo).as_deref(),
+            Some("promptdriven/sample-pdd-app")
+        );
         assert_eq!(
             find_repo_root(&repo.join(".git")).as_deref(),
             fs::canonicalize(&repo).ok().as_deref()
         );
         let plain = dir.path().join("plain");
         fs::create_dir_all(plain.join(".git")).unwrap();
-        assert_eq!(repo_slug(&plain), "plain");
+        assert_eq!(repo_slug(&plain), None);
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            sync_agent_turns(&plain, &BTreeMap::new(), Some("tok"), home.path()),
+            SyncOutcome::Skipped("no_github_remote")
+        );
     }
 
     #[test]
@@ -305,15 +524,55 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
         };
-        let fresh = unsent_turns(
-            vec![turn("b", 2), turn("a", 1), turn("c", 3)],
-            &["s::b".to_string()],
-        );
+        let b_key = turn("b", 2).key();
+        let fresh = unsent_turns(vec![turn("b", 2), turn("a", 1), turn("c", 3)], &[b_key]);
         let ids: Vec<&str> = fresh.iter().map(|t| t.turn_id.as_str()).collect();
         assert_eq!(ids, vec!["a", "c"]);
         let home = tempfile::tempdir().unwrap();
         let path = state_path(home.path());
-        save_sent(&path, &["s::a".to_string()]);
-        assert_eq!(load_sent(&path), vec!["s::a".to_string()]);
+        save_sent(&path, &["k".to_string()]);
+        assert_eq!(load_sent(&path), vec!["k".to_string()]);
+    }
+
+    #[test]
+    fn nothing_is_sent_unless_the_runner_marked_a_hosted_check() {
+        let home = tempfile::tempdir().unwrap();
+        let env = BTreeMap::new();
+        let pending = start(home.path(), &env, home.path(), |_| Some("tok".into())).unwrap();
+        let (key, path) = pending.marker_env();
+        assert_eq!(key, HOSTED_CHECK_MARKER_ENV);
+        assert!(!Path::new(&path).exists());
+        let t = Instant::now();
+        assert_eq!(
+            pending.finish(EXIT_WAIT),
+            SyncOutcome::Skipped("not_hosted")
+        );
+        assert!(t.elapsed() < Duration::from_millis(200));
+        // With the marker the background result is used; here there is no repo, so it says so.
+        let pending = start(home.path(), &env, home.path(), |_| Some("tok".into())).unwrap();
+        fs::write(pending.marker_env().1, "1").unwrap();
+        let marker = PathBuf::from(pending.marker_env().1);
+        assert_eq!(pending.finish(EXIT_WAIT), SyncOutcome::Skipped("no_repo"));
+        assert!(!marker.exists(), "the marker is removed");
+    }
+
+    #[test]
+    fn finish_never_waits_longer_than_the_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let env = BTreeMap::new();
+        let repo = github_repo(home.path());
+        // A token lookup that hangs stands in for a slow scan.
+        let pending = start(&repo, &env, home.path(), |_| {
+            std::thread::sleep(Duration::from_secs(5));
+            None
+        })
+        .unwrap();
+        fs::write(pending.marker_env().1, "1").unwrap();
+        let t = Instant::now();
+        assert_eq!(
+            pending.finish(Duration::from_millis(300)),
+            SyncOutcome::Skipped("scan_not_ready")
+        );
+        assert!(t.elapsed() < Duration::from_millis(600));
     }
 }

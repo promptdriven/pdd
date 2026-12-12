@@ -751,7 +751,7 @@ pub fn run_check_ext(
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
@@ -775,6 +775,15 @@ pub fn run_check_ext(
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
     });
+    // Agent timing reads its logs while the test runs, and sends them only if the runner
+    // really submitted a hosted check (it creates the marker file then).
+    let timing = home_dir(env).and_then(|home| {
+        crate::agent_timing_sync::start(cwd, env, &home, crate::client::auth::read_gh_token)
+    });
+    if let Some(t) = &timing {
+        let (key, value) = t.marker_env();
+        bridge.child_env.insert(key, value);
+    }
     let code = spawn_runner(
         &bridge,
         "check",
@@ -784,24 +793,17 @@ pub fn run_check_ext(
         ext.suppress_stdout,
         false,
     );
-    sync_agent_turns_after_test(cwd, env);
+    if let Some(t) = timing {
+        let _ = t.finish(crate::agent_timing_sync::EXIT_WAIT);
+    }
     code
 }
 
-/// After a hosted `pdd test`, send this repo's new coding-agent turns (numbers only).
-/// Best effort: it never changes the exit code.
-fn sync_agent_turns_after_test(cwd: &Path, env: &BTreeMap<String, String>) {
-    if crate::agent_timing_sync::telemetry_disabled(env) {
-        return;
-    }
-    let home = env
-        .get("HOME")
+fn home_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    env.get("HOME")
         .filter(|h| !h.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(dirs::home_dir);
-    let Some(home) = home else { return };
-    let token = crate::client::auth::read_gh_token(env);
-    let _ = crate::agent_timing_sync::sync_agent_turns(cwd, env, token.as_deref(), &home);
+        .or_else(dirs::home_dir)
 }
 
 pub fn run_request_mode(

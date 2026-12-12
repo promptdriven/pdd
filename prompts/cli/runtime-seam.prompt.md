@@ -108,7 +108,9 @@ The bridge attaches PDD's shared secret redactor, Story and scenario test select
 
 When `~/.pdd/runtime` is read-only in a sandbox, the bridge falls back to a private temporary state folder outside the repository. When an explicit `PDD_STATE_DIR` is unwritable, it exits with code `2`.
 
-After a hosted `pdd test` finishes, the bridge hands the repository to the agent time upload. That upload never changes the exit code and never prints anything.
+When `pdd run` opens a hosted session in the browser, it uses `open` on macOS, `cmd /c start` on Windows and `xdg-open` elsewhere. The website handoff link carries the session token, the GitHub `owner/name` and only the story name, never a local path. `PDD_WEB_ORIGIN` counts only for `https://pdd.dev`, `https://promptdriven.ai` and its sub-domains, or a loopback address; any other value is ignored. When the owner ends the session from the website, `pdd run` prints `This session was closed from the website.` and exits `0`; otherwise its exit code is unchanged. Each job submit carries the repository and the story title, and the story title is read only from `user_stories/<name>.md` inside the repository.
+
+When a hosted `pdd test` starts, the bridge starts the agent time upload, which reads its logs while the test runs. It gives the runner a marker file name in `PDD_HOSTED_CHECK_MARKER`. The runner creates that file only when the Prompt Interpreter accepts a check submit. After the test, the upload sends only when the marker exists and waits at most `1.5` seconds. It never changes the exit code and never prints anything.
 
 Exit codes follow one fixed scale: `0` pass, `1` failed, `2` usage, `3` unresolved or not proved, `4` refusal, and `5` auth or runtime unavailable.
 
