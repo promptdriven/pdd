@@ -628,6 +628,13 @@ pub fn render_accounts_table(
                             };
                             (label, base_color)
                         }
+                        ExtraCreditsIndicator::Blocked => {
+                            let label = match ec.balance {
+                                Some(bal) => format!("{base} (credits: {bal}, blocked)"),
+                                None => format!("{base} (credits blocked)"),
+                            };
+                            (label, base_color)
+                        }
                     }
                 } else {
                     let base_color = STATES
@@ -1641,8 +1648,24 @@ mod tests {
             "overage_credits": { "enabled": true, "balance": 46343.53 },
             "paid_credits_policy": { "enabled": false }
         });
+        let borrower_blocked = json!({
+            "account_id": "cx-blocked",
+            "label": "cx-blocked",
+            "provider": "codex",
+            "state": "cooling",
+            "is_owner": false,
+            "owner_login": "teammate",
+            "funding_mode": "paid_blocked",
+            "overage_credits": { "enabled": true, "balance": 4.5 },
+            "paid_credits_policy": { "enabled": true }
+        });
         let out = render_accounts_table(
-            &[owner_active, borrower_eligible, borrower_off],
+            &[
+                owner_active,
+                borrower_eligible,
+                borrower_off,
+                borrower_blocked,
+            ],
             &[],
             &Map::new(),
             &BTreeMap::new(),
@@ -1653,6 +1676,10 @@ mod tests {
         assert!(out.contains("ready (credits: 99.99)"), "out={out}");
         assert!(
             out.contains("cooling (credits: 46343.53, off)"),
+            "out={out}"
+        );
+        assert!(
+            out.contains("cooling (credits: 4.50, blocked)"),
             "out={out}"
         );
     }

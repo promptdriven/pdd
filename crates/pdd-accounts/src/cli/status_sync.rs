@@ -942,6 +942,7 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
                             ExtraCreditsIndicator::Active => "active",
                             ExtraCreditsIndicator::Eligible => "eligible",
                             ExtraCreditsIndicator::Off => "off",
+                            ExtraCreditsIndicator::Blocked => "blocked",
                         };
                         match ec.balance {
                             Some(bal) => format!("{status_word} (balance: {bal})"),
@@ -1064,6 +1065,7 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
                     ExtraCreditsIndicator::Active => "extra-credits active",
                     ExtraCreditsIndicator::Eligible => "extra-credits eligible",
                     ExtraCreditsIndicator::Off => "extra-credits off",
+                    ExtraCreditsIndicator::Blocked => "extra-credits blocked",
                 };
                 match ec.balance {
                     Some(bal) => tags.push(format!("{word} (balance: {bal})")),

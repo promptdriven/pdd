@@ -484,6 +484,8 @@ pub enum ExtraCreditsIndicator {
     Eligible,
     /// A balance is known, but extra credits are not switched on.
     Off,
+    /// Extra credits are on, but the server blocks them now (cap, floor, block).
+    Blocked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,6 +545,7 @@ pub fn extract_extra_credits_display(account: &Value) -> Option<ExtraCreditsDisp
     let indicator = match funding_mode {
         Some("paid_active") => ExtraCreditsIndicator::Active,
         Some("paid_eligible") => ExtraCreditsIndicator::Eligible,
+        Some("paid_blocked") => ExtraCreditsIndicator::Blocked,
         _ => {
             let overage_enabled = overage
                 .and_then(|o| o.get("enabled"))
