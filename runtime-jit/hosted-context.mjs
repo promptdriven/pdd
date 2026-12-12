@@ -6,7 +6,6 @@ import { closeSync, openSync, readSync, realpathSync, writeFileSync } from 'node
 import { basename, join, relative, resolve, isAbsolute, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const DEFAULT_WEB_ORIGIN = 'https://pdd.dev';
 /** The closed-from-website lookup gives up after this long. */
 const CLOSE_LOOKUP_TIMEOUT_MS = 3000;
 /** Only the start of a story file is read for its heading. */
@@ -59,8 +58,8 @@ export function detectRepoSlug(cwd) {
 }
 
 /**
- * `PDD_WEB_ORIGIN` when it is safe for the browser handoff: `https://pdd.dev`,
- * `https://promptdriven.ai` or a sub-domain of it, or a loopback address. Otherwise ''.
+ * `PDD_WEB_ORIGIN` when it is safe for the browser handoff: `https://promptdriven.ai`
+ * or a sub-domain of it, or a loopback address. Otherwise ''.
  */
 export function allowedWebOrigin(raw) {
   const value = String(raw ?? '').trim();
@@ -74,8 +73,9 @@ export function allowedWebOrigin(raw) {
   if (u.username || u.password || u.search || u.hash || (u.pathname && u.pathname !== '/')) return '';
   const host = u.hostname.toLowerCase();
   const loopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
-  const trusted = u.protocol === 'https:'
-    && (host === 'pdd.dev' || host === 'promptdriven.ai' || host.endsWith('.promptdriven.ai'));
+  // Only the default HTTPS port: another port is another origin and may be another service.
+  const trusted = u.protocol === 'https:' && u.port === ''
+    && (host === 'promptdriven.ai' || host.endsWith('.promptdriven.ai'));
   if (!trusted && !(loopback && (u.protocol === 'http:' || u.protocol === 'https:'))) return '';
   return u.origin;
 }
@@ -87,21 +87,11 @@ export function storyLabel(word) {
   return last.replace(/\.(md|json)$/i, '').replace(/[^A-Za-z0-9_. -]/g, '').slice(0, 80);
 }
 
-function isProductionRuntimeHost(hostname) {
-  const h = String(hostname || '').toLowerCase();
-  return (
-    h === 'runtime.promptdriven.ai' ||
-    h.endsWith('.promptdriven.ai') ||
-    h === 'pdd.dev' ||
-    h.endsWith('.pdd.dev')
-  );
-}
-
 /**
  * Wrap a hosted `/s/<token>/` runtime URL into `${webOrigin}/account?tab=interpreter#s=<token>&repo=...&label=...`
- * unless `--direct` or `PDD_DIRECT_OPEN=1` is set.
- * Loopback test URLs (`127.0.0.1` / `localhost`) are only wrapped when `PDD_WEB_ORIGIN` is explicitly set,
- * keeping existing CLI parity tests against local stub servers 100% unchanged.
+ * only when `PDD_WEB_ORIGIN` names a trusted origin (see allowedWebOrigin) and neither `--direct`
+ * nor `PDD_DIRECT_OPEN=1` is set. Otherwise the session link opens directly, as before the website
+ * Interpreter existed (it is not live for everyone yet).
  */
 export function buildHostedEmbedOpenUrl(rawUrl, {
   direct = false,
@@ -124,9 +114,8 @@ export function buildHostedEmbedOpenUrl(rawUrl, {
     return str;
   }
 
-  const explicitWebOrigin = allowedWebOrigin(env.PDD_WEB_ORIGIN);
-  const shouldWrap = Boolean(explicitWebOrigin) || isProductionRuntimeHost(parsed.hostname);
-  if (!shouldWrap) {
+  const webOrigin = allowedWebOrigin(env.PDD_WEB_ORIGIN);
+  if (!webOrigin) {
     return str;
   }
 
@@ -136,7 +125,6 @@ export function buildHostedEmbedOpenUrl(rawUrl, {
     return str;
   }
 
-  const webOrigin = explicitWebOrigin || DEFAULT_WEB_ORIGIN;
   const frag = new URLSearchParams();
   if (sMatch) {
     frag.set('s', sMatch[1]);

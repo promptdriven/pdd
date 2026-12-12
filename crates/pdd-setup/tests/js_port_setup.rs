@@ -743,6 +743,7 @@ fn counts(results: &[pdd_setup::skills::AgentSkillSetupResult]) -> Vec<(String, 
 #[test]
 fn setup_skills_updates_only_older_or_changed_copies_that_carry_the_marker() {
     let (_tmp, home) = temp_root();
+    write(&home.join(".claude.json"), "{}\n");
     let env = BTreeMap::new();
     let cwd = home.join("none");
     let opts = skills_opts(&cwd, &home, None, None, &env);

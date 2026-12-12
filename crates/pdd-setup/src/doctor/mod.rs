@@ -7,6 +7,11 @@ pub use checks::{
     DoctorStaleSkill,
 };
 
+use crate::guided::{
+    account_steps, detect_installed_agents, detect_privilege, format_next_steps, prereq_step,
+    prompt_space_missing, step_check_approval, step_gh_login, step_install_agents,
+    step_prompt_space, step_request_access, steps_left_line, NextStep, AGENT_GUIDE,
+};
 use crate::install::path_diag::{
     clean_diag_text, diagnose_host_installs, resolve_safe_home, shorten_home_path,
     CurrentInstallInfo, DiagnoseHostOptions, HostInstallRecord, LoginShellProbe, PathSelectedInfo,
@@ -54,14 +59,8 @@ pub fn probe_git_on_path(cwd: &Path, env: &BTreeMap<String, String>) -> GitProbe
     probe_git(cwd, env, &default_spawn, DEFAULT_TIMEOUT_MS, false)
 }
 
-fn os_git_install_hint() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "xcode-select --install  (or: brew install git)"
-    } else if cfg!(target_os = "windows") {
-        "winget install Git.Git"
-    } else {
-        "sudo apt install git  (or: sudo dnf install git)"
-    }
+fn os_git_install_hint(env: &BTreeMap<String, String>) -> String {
+    prereq_step("git", detect_privilege(env), env).command
 }
 
 fn has_legacy_auto_switch_block(text: &str) -> bool {
@@ -213,6 +212,8 @@ pub struct DoctorReport {
     pub checks: DoctorChecks,
     pub findings: Vec<DoctorFinding>,
     pub remediations: Vec<String>,
+    /// Steps a person still needs, in the same order and words as the `pdd setup` `Next` block.
+    pub next_steps: Vec<NextStep>,
 }
 
 pub(crate) fn has_gh_hosts_config(env: &BTreeMap<String, String>, home: &str) -> bool {
@@ -271,7 +272,7 @@ fn check_gh_health(
     }
     if !executable_on_path("gh", env) {
         let advisory =
-            "gh CLI not installed (optional; needed for hosted pdd test / pdd <PROMPT.md|STORY>)";
+            "gh CLI not installed (needed for Prompt Interpreter access: pdd test, pdd <PROMPT.md|STORY>)";
         let remediation = "Install GitHub CLI (https://cli.github.com) and run: gh auth login";
         return (
             DoctorGhCheck {
@@ -294,7 +295,7 @@ fn check_gh_health(
     }
     if !has_gh_hosts_config(env, home) {
         let advisory =
-            "not signed in (optional; needed for hosted pdd test / pdd <PROMPT.md|STORY>)";
+            "not signed in (needed for Prompt Interpreter access: pdd test, pdd <PROMPT.md|STORY>)";
         return (
             DoctorGhCheck {
                 status: "advisory".to_string(),
@@ -360,7 +361,8 @@ fn check_gh_health(
         );
     }
 
-    let advisory = "not signed in (optional; needed for hosted pdd test / pdd <PROMPT.md|STORY>)";
+    let advisory =
+        "not signed in (needed for Prompt Interpreter access: pdd test, pdd <PROMPT.md|STORY>)";
     (
         DoctorGhCheck {
             status: "advisory".to_string(),
@@ -461,7 +463,7 @@ fn check_git_health(
     timeout_ms: u64,
     has_spawn_override: bool,
 ) -> (DoctorGitCheck, Vec<DoctorFinding>) {
-    let rem = os_git_install_hint();
+    let rem = os_git_install_hint(env);
     match probe_git(cwd, env, spawn_fn, timeout_ms, has_spawn_override) {
         GitProbeStatus::Working { version } => (
             DoctorGitCheck {
@@ -773,7 +775,7 @@ fn check_cloud_access_health(
 
     if !gh_check.authenticated {
         let advisory =
-            "GitHub CLI not signed in (optional; needed for PDD Cloud waitlist & live runs)";
+            "GitHub CLI not signed in (needed for Prompt Interpreter access and live runs)";
         let rem = "gh auth login && pdd request-access";
         return (
             DoctorCloudAccessCheck {
@@ -1145,6 +1147,14 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
         check_cloud_access_health(opts.env, &home, &gh_check);
     findings.extend(cloud_access_findings);
 
+    let next_steps = doctor_next_steps(
+        opts.env,
+        Path::new(&home),
+        git_check.working,
+        node_supported,
+        &gh_check,
+    );
+
     let installs_check = DoctorInstallsCheck {
         status: if install_diag.has_conflict || !legacy_shell_blocks.is_empty() {
             "warn"
@@ -1206,7 +1216,85 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
         },
         findings,
         remediations: all_remediations,
+        next_steps,
     }
+}
+
+/// The `pdd setup` `Next` steps that a read-only, offline check can see.
+fn doctor_next_steps(
+    env: &BTreeMap<String, String>,
+    home: &Path,
+    git_working: bool,
+    node_supported: bool,
+    gh: &DoctorGhCheck,
+) -> Vec<NextStep> {
+    let privilege = detect_privilege(env);
+    let mut steps = Vec::new();
+    if !git_working {
+        steps.push(prereq_step("git", privilege, env));
+    }
+    if !node_supported {
+        steps.push(prereq_step("node", privilege, env));
+    }
+    if !gh.installed {
+        steps.push(prereq_step("gh", privilege, env));
+    }
+    let agents = detect_installed_agents(home, env);
+    steps.extend(step_install_agents(&agents, &[]));
+    let ps_missing = !agents.is_empty() && prompt_space_missing(home, env, &agents);
+    if !gh.authenticated {
+        steps.push(step_gh_login());
+        steps.push(step_request_access());
+    } else if ps_missing {
+        steps.push(step_check_approval());
+    }
+    if ps_missing {
+        steps.push(step_prompt_space());
+    }
+    let with_account = providers_with_local_account(env, home);
+    steps.extend(account_steps(&agents, |p| {
+        with_account.iter().any(|q| q == p)
+    }));
+    steps
+}
+
+/// Providers that the local PDD Cloud state lists (`providers`, an `active` entry, or an
+/// `accounts` item).
+fn providers_with_local_account(env: &BTreeMap<String, String>, home: &Path) -> Vec<String> {
+    let mut env_copy = env.clone();
+    if !home.as_os_str().is_empty() {
+        env_copy
+            .entry("HOME".to_string())
+            .or_insert_with(|| home.to_string_lossy().into_owned());
+    }
+    let state_base = resolve_pdd_state_base(&env_copy);
+    if state_base.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let Some(state) = read_json_object_quiet(&state_base.join("accounts-state.json")) else {
+        return Vec::new();
+    };
+    let mut providers: Vec<String> = state
+        .get("providers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    if let Some(active) = state.get("active").and_then(Value::as_object) {
+        providers.extend(active.keys().cloned());
+    }
+    providers.extend(
+        state
+            .get("accounts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|account| account.get("provider").and_then(Value::as_str))
+            .map(str::to_string),
+    );
+    providers
 }
 
 pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String {
@@ -1664,14 +1752,22 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
     }
 
     lines.push(String::new());
-    if report.ok {
-        lines.push("Healthy: no actionable issues found.".to_string());
-    } else {
+    if !report.ok {
         lines.push(format!(
             "Found {} actionable issue{}.",
             report.summary.issues,
             if report.summary.issues == 1 { "" } else { "s" }
         ));
+    }
+    if report.next_steps.is_empty() {
+        if report.ok {
+            lines.push("Healthy: no actionable issues found.".to_string());
+        }
+    } else {
+        lines.push("Next:".to_string());
+        lines.extend(AGENT_GUIDE.iter().map(|line| format!("  {line}")));
+        lines.extend(format_next_steps(&report.next_steps));
+        lines.push(steps_left_line(report.next_steps.len()));
     }
     format!("{}\n", lines.join("\n"))
 }
