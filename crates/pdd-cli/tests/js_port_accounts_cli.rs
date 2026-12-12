@@ -1803,7 +1803,11 @@ fn accounts_policy_why_and_use_pin_help_and_dispatch() {
     );
     assert_eq!(pol_out.code, 0, "stderr={}", pol_out.stderr);
     let parsed: Value = serde_json::from_str(&pol_out.stdout).expect("json");
-    assert_eq!(parsed["policy"]["paid_credits_enabled"], true);
+    // The mock echoes the request body: credit fields are nested, the mode is top level.
+    assert_eq!(parsed["policy"]["paid_credits_policy"]["enabled"], true);
     assert_eq!(parsed["policy"]["reset_credits_mode"], "expiring_only");
-    assert_eq!(parsed["policy"]["max_daily_spend_delta"], 20);
+    assert_eq!(
+        parsed["policy"]["paid_credits_policy"]["max_daily_spend_delta"],
+        20
+    );
 }
