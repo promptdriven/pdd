@@ -68,8 +68,8 @@ const EMBEDDED_RUNNERS: &[EmbeddedRunner] = &[
         executable: false,
     },
     EmbeddedRunner {
-        name: "agent-timing.mjs",
-        contents: include_str!("../../../runtime-jit/agent-timing.mjs"),
+        name: "hosted-context.mjs",
+        contents: include_str!("../../../runtime-jit/hosted-context.mjs"),
         executable: false,
     },
 ];

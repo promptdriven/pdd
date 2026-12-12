@@ -16,10 +16,9 @@ const TRY_DOORS_URL = pathToFileURL(join(HERE, 'try-doors.mjs')).href;
 import {
   buildHostedEmbedOpenUrl,
   detectRepoSlug,
-  syncLocalAgentTurnsBestEffort,
   watchTryClosedFromWebsite,
   withJobContextHeaders,
-} from './agent-timing.mjs';
+} from './hosted-context.mjs';
 const RUNNER_PATH = fileURLToPath(import.meta.url);
 const LOCK_STALE_MS = 10 * 60 * 1000;
 
@@ -1405,14 +1404,6 @@ async function main() {
       },
       ports,
     );
-    try {
-      const ghToken = await ports.gh?.token?.();
-      await syncLocalAgentTurnsBestEffort({
-        cwd: payload.cwd ?? process.cwd(),
-        env,
-        ghToken: typeof ghToken === 'string' ? ghToken : null,
-      });
-    } catch {}
     return typeof code === 'number' ? code : 0;
   }
 

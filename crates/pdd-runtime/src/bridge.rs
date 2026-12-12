@@ -775,7 +775,7 @@ pub fn run_check_ext(
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
     });
-    spawn_runner(
+    let code = spawn_runner(
         &bridge,
         "check",
         cwd,
@@ -783,7 +783,25 @@ pub fn run_check_ext(
         ext.base.json,
         ext.suppress_stdout,
         false,
-    )
+    );
+    sync_agent_turns_after_test(cwd, env);
+    code
+}
+
+/// After a hosted `pdd test`, send this repo's new coding-agent turns (numbers only).
+/// Best effort: it never changes the exit code.
+fn sync_agent_turns_after_test(cwd: &Path, env: &BTreeMap<String, String>) {
+    if crate::agent_timing_sync::telemetry_disabled(env) {
+        return;
+    }
+    let home = env
+        .get("HOME")
+        .filter(|h| !h.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    let Some(home) = home else { return };
+    let token = crate::client::auth::read_gh_token(env);
+    let _ = crate::agent_timing_sync::sync_agent_turns(cwd, env, token.as_deref(), &home);
 }
 
 pub fn run_request_mode(
