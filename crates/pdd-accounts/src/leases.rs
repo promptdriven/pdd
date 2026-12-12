@@ -80,12 +80,12 @@ pub fn format_preferred_unavailable_fallback_notice(
     fallback: &PreferredUnavailableFallback,
     actual_label: Option<&str>,
 ) -> String {
-    let pref = crate::cli::format::sanitize_status_text(Some(&fallback.label));
+    let pref = crate::core::types::sanitize_status_text(Some(&fallback.label));
     let pref = if pref.is_empty() { "?" } else { pref.as_str() };
     let reason_raw = fallback
         .reason
         .as_deref()
-        .map(|r| crate::cli::format::sanitize_status_text(Some(r)))
+        .map(|r| crate::core::types::sanitize_status_text(Some(r)))
         .filter(|s| !s.is_empty());
     let reason_text = match reason_raw.as_deref() {
         Some("cooling") => "cooling".to_string(),
@@ -93,7 +93,7 @@ pub fn format_preferred_unavailable_fallback_notice(
         Some(other) => other.replace('_', " "),
         None => "unavailable".to_string(),
     };
-    let actual = crate::cli::format::sanitize_status_text(actual_label);
+    let actual = crate::core::types::sanitize_status_text(actual_label);
     let msg = if actual.is_empty() {
         format!("Account \"{pref}\" is {reason_text}; auto-rotated to a ready seat.")
     } else {
@@ -105,7 +105,7 @@ pub fn format_preferred_unavailable_fallback_notice(
 /// Format a sanitized single-line stderr notice when a session launches on
 /// extra credits (`paid_credits`).
 pub fn format_paid_credits_launch_notice(actual_label: Option<&str>) -> String {
-    let actual = crate::cli::format::sanitize_status_text(actual_label);
+    let actual = crate::core::types::sanitize_status_text(actual_label);
     let label = if actual.is_empty() {
         "your account"
     } else {

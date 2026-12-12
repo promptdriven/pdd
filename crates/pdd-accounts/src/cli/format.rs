@@ -6,7 +6,6 @@
 use crate::cloud::classify::{is_local_reauth_unresolved, is_reauth_required_account};
 pub(crate) use crate::cloud::state::{account_provider_email, normalize_provider_email};
 use crate::core::types::{base64url_decode, iso_from_epoch_ms, parse_iso_to_epoch_ms};
-use crate::wrappers::seat_visibility::sanitize_inline_text;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -177,9 +176,7 @@ pub fn account_display_state(
     }
 }
 
-pub fn sanitize_status_text(value: Option<&str>) -> String {
-    sanitize_inline_text(value)
-}
+pub use crate::core::types::sanitize_status_text;
 
 pub fn format_utc_timestamp(iso: Option<&str>) -> String {
     static SEC_RE: OnceLock<Regex> = OnceLock::new();

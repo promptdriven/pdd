@@ -1,5 +1,5 @@
-//! Integration tests for Extra Credits batch runner fix, launch notices,
-//! UI visibility (owner-only balance), `pdd accounts policy`, and `pdd accounts why`.
+// Integration tests for Extra Credits batch runner fix, launch notices,
+// UI visibility (owner-only balance), `pdd accounts policy`, and `pdd accounts why`.
 
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
 use pdd_accounts::leases::{select_cloud_pool_login, SelectCloudPoolOptions};

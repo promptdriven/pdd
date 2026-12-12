@@ -1,11 +1,11 @@
-//! ENG-015 / #3998: bounded account-rotation corrections.
-//! - Plain `pdd codex` must not stay trapped on a cooling seat that was
-//!   selected while it was ready (inherited `auto_rotate: false`).
-//! - Explicit `pdd codex --account LABEL` and an explicit cooling pin from
-//!   `pdd accounts use <cooling seat>` keep their deliberate selection.
-//! - `save_active_lease_metadata` must not inherit a stale rotation flag when
-//!   it leases a different account without an explicit `auto_rotate` field.
-//! - `pdd accounts` shows a cooling selection and how to clear it.
+// ENG-015 / #3998: bounded account-rotation corrections.
+// - Plain `pdd codex` must not stay trapped on a cooling seat that was
+//   selected while it was ready (inherited `auto_rotate: false`).
+// - Explicit `pdd codex --account LABEL` and an explicit cooling pin from
+//   `pdd accounts use <cooling seat>` keep their deliberate selection.
+// - `save_active_lease_metadata` must not inherit a stale rotation flag when
+//   it leases a different account without an explicit `auto_rotate` field.
+// - `pdd accounts` shows a cooling selection and how to clear it.
 
 use pdd_accounts::cli::status_sync::{reconcile_listed_state, sync_state_after_account_removal};
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput};
