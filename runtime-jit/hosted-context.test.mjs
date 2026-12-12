@@ -10,10 +10,29 @@ import {
   openerCommand,
   slugFromRemote,
   storyLabel,
+  storyPathForScenario,
+  tarPaths,
   watchTryClosedFromWebsite,
   storyTitleForScenario,
   withJobContextHeaders,
 } from './hosted-context.mjs';
+
+/** A minimal ustar archive holding `paths` (empty files). */
+function makeTar(paths) {
+  const blocks = [];
+  for (const path of paths) {
+    const header = Buffer.alloc(512);
+    header.write(path, 0, 'utf8');
+    header.write('0000644\0', 100);
+    header.write('00000000000\0', 124);
+    header.write('0', 156);
+    header.write('ustar\0', 257);
+    header.write('00', 263);
+    blocks.push(header);
+  }
+  blocks.push(Buffer.alloc(1024));
+  return Buffer.concat(blocks);
+}
 
 test('buildHostedEmbedOpenUrl wraps hosted runtime URLs into /account?tab=interpreter#s=...', () => {
   const wrapped = buildHostedEmbedOpenUrl('https://runtime.promptdriven.ai/s/tok_abc123/', {
@@ -178,14 +197,62 @@ test('withJobContextHeaders labels job submits and leaves other requests alone',
     const fetch = withJobContextHeaders(async (url, init) => { seen.push({ url, headers: init.headers }); return { status: 202 }; }, { cwd: root });
     const form = new FormData();
     form.set('request', new Blob([JSON.stringify({ seed: 'tests/runtime/greet.json' })], { type: 'application/json' }), 'request.json');
+    form.set('source', new Blob([makeTar(['user_stories/greet.md', 'prompts/greet.prompt.md'])]), 'source.tar');
     await fetch('https://runtime.example/v1/try', { method: 'POST', body: form, headers: { Authorization: 'Bearer t' } });
-    await fetch('https://runtime.example/v1/check', { method: 'POST', body: JSON.stringify({ scenario: 'tests/runtime/greet.json' }) });
+    // Tree upload first, then a submit that names the source by its sha.
+    await fetch('https://runtime.example/v1/trees', { method: 'POST', body: JSON.stringify({ source_sha256: 'abc', files: { 'user_stories/greet.md': {} } }) });
+    seen.pop();
+    await fetch('https://runtime.example/v1/check', { method: 'POST', body: JSON.stringify({ scenario: 'tests/runtime/greet.json', source_sha256: 'abc' }) });
     await fetch('https://runtime.example/v1/runs/abc', { method: 'GET', headers: { Accept: 'x' } });
     assert.equal(seen[0].headers['X-PDD-Story-Title'], 'Greet%20a%20caller');
     assert.equal(seen[0].headers.Authorization, 'Bearer t');
     assert.equal(seen[1].headers['X-PDD-Story-Title'], 'Greet%20a%20caller');
     assert.equal(seen[2].headers['X-PDD-Story-Title'], undefined);
     assert.deepEqual(seen[2].headers, { Accept: 'x' });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the story title goes only with a story file the job uploads', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pdd-upl-'));
+  try {
+    mkdirSync(join(root, 'user_stories'));
+    writeFileSync(join(root, 'user_stories', 'greet.md'), '# Story: Greet a caller\n');
+    const seen = [];
+    const fetch = withJobContextHeaders(async (url, init) => { seen.push(init.headers ?? {}); return { status: 202 }; }, { cwd: root });
+    const form = new FormData();
+    form.set('request', new Blob([JSON.stringify({ seed: 'tests/runtime/greet.json' })]), 'request.json');
+    form.set('source', new Blob([makeTar(['prompts/greet.prompt.md'])]), 'source.tar');
+    await fetch('https://runtime.example/v1/try', { method: 'POST', body: form });
+    assert.equal(seen[0]['X-PDD-Story-Title'], undefined, 'excluded from the upload');
+    await fetch('https://runtime.example/v1/check', { method: 'POST', body: JSON.stringify({ scenario: 'tests/runtime/greet.json', source_sha256: 'unknown' }) });
+    assert.equal(seen[1]['X-PDD-Story-Title'], undefined, 'no file list known');
+    await fetch('https://runtime.example/v1/sources', { method: 'POST', headers: { 'X-Source-Sha256': 'def' }, body: new Blob([makeTar(['./user_stories/greet.md'])]) });
+    await fetch('https://runtime.example/v1/check', { method: 'POST', body: JSON.stringify({ scenario: 'tests/runtime/greet.json', source_sha256: 'def' }) });
+    assert.equal(seen[3]['X-PDD-Story-Title'], 'Greet%20a%20caller');
+    assert.deepEqual([...tarPaths(makeTar(['a/b.md', 'c.txt']))], ['a/b.md', 'c.txt']);
+    assert.equal(tarPaths(Buffer.from('not a tar')).size, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('story files for recorded tests and scoped story seeds', () => {
+  assert.equal(storyPathForScenario('tests/A.recorded.json'), 'user_stories/A.md');
+  assert.equal(storyPathForScenario('tests/runtime/big_job.recorded.json'), 'user_stories/big_job.md');
+  assert.equal(storyPathForScenario('tests/A.json'), 'user_stories/A.md');
+  assert.equal(storyPathForScenario('user_stories/billing/A.md'), 'user_stories/billing/A.md');
+  assert.equal(storyPathForScenario('greet'), 'user_stories/greet.md');
+  assert.equal(storyPathForScenario('../x.md'), '');
+  assert.equal(storyPathForScenario('tests/runtime/sub/x.json'), '');
+  const root = mkdtempSync(join(tmpdir(), 'pdd-scope-'));
+  try {
+    mkdirSync(join(root, 'user_stories', 'billing'), { recursive: true });
+    writeFileSync(join(root, 'user_stories', 'billing', 'A.md'), '# Story: Pay a bill\n');
+    writeFileSync(join(root, 'user_stories', 'A.md'), '# Story: Plain A\n');
+    assert.equal(storyTitleForScenario(root, 'user_stories/billing/A.md'), 'Pay a bill');
+    assert.equal(storyTitleForScenario(root, 'tests/A.recorded.json'), 'Plain A');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

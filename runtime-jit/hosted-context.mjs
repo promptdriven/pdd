@@ -242,30 +242,39 @@ function isInside(root, child) {
   return rel === '' || (!!rel && !rel.startsWith('..') && !isAbsolute(rel));
 }
 
-/** The story name for a scenario or seed path, or '' when it is not a plain story test path. */
-export function storyNameForScenario(scenario) {
+const SAFE_SEGMENT = /^[A-Za-z0-9_.-]+$/;
+
+/**
+ * The story file (inside the repository) for a scenario or seed:
+ * `tests/<name>.json`, `tests/runtime/<name>.json` and their `.recorded.json` forms map to
+ * `user_stories/<name>.md`; a seed that is already `user_stories/<scope>/<name>.md` stays as it
+ * is; a bare `<name>` maps to `user_stories/<name>.md`. Anything else gives ''.
+ */
+export function storyPathForScenario(scenario) {
   const raw = typeof scenario === 'string' ? scenario.trim().replace(/\\/g, '/') : '';
   if (!raw || raw.includes('..') || raw.startsWith('/')) return '';
   const clean = raw.replace(/^\.\/+/, '');
-  const match = clean.match(/^(?:tests\/runtime\/|tests\/|user_stories\/)?([A-Za-z0-9_.-]+)\.(?:json|md)$/i)
-    || clean.match(/^([A-Za-z0-9_.-]+)$/);
-  return match ? match[1] : '';
+  const story = clean.match(/^user_stories\/((?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+)\.md$/i);
+  if (story) return story[1].split('/').every((seg) => SAFE_SEGMENT.test(seg) && seg !== '.') ? `user_stories/${story[1]}.md` : '';
+  const test = clean.match(/^tests\/(?:runtime\/)?([A-Za-z0-9_-][A-Za-z0-9_.-]*?)(?:\.recorded)?\.json$/i);
+  if (test) return `user_stories/${test[1]}.md`;
+  if (SAFE_SEGMENT.test(clean) && !clean.includes('.')) return `user_stories/${clean}.md`;
+  return '';
 }
 
 /**
- * The story heading for a job's scenario or seed: `tests/<name>.json`,
- * `tests/runtime/<name>.json` and `user_stories/<name>.md` map to `user_stories/<name>.md`,
- * whose first `# Story: <title>` (or `# <title>`) line wins. Returns '' when there is no
- * such story file, when the file (after symlinks) is outside the repository, or on any doubt.
- * Reads only the first 4 KiB of one local file.
+ * The story heading for a job's scenario or seed (see `storyPathForScenario`), whose first
+ * `# Story: <title>` (or `# <title>`) line wins. Returns '' when there is no such story file,
+ * when the file (after symlinks) is outside the repository, or on any doubt. Reads only the
+ * first 4 KiB of one local file.
  */
 export function storyTitleForScenario(repoRoot, scenario) {
-  const name = storyNameForScenario(scenario);
-  if (!name || !repoRoot) return '';
+  const storyPath = storyPathForScenario(scenario);
+  if (!storyPath || !repoRoot) return '';
   let fd;
   try {
     const realRoot = realpathSync(repoRoot);
-    const realFile = realpathSync(join(realRoot, 'user_stories', `${name}.md`));
+    const realFile = realpathSync(join(realRoot, ...storyPath.split('/')));
     if (!isInside(realRoot, realFile) || !realFile.startsWith(realRoot + sep)) return '';
     fd = openSync(realFile, 'r');
     const buf = Buffer.alloc(STORY_HEAD_BYTES);
@@ -281,6 +290,63 @@ export function storyTitleForScenario(repoRoot, scenario) {
       try { closeSync(fd); } catch {}
     }
   }
+}
+
+function tarField(block, start, length) {
+  const end = block.indexOf(0, start);
+  return Buffer.from(block.subarray(start, end >= start && end < start + length ? end : start + length)).toString('utf8');
+}
+
+/** The file paths inside a tar archive (ustar, pax `path`, GNU long names); empty on any doubt. */
+export function tarPaths(bytes) {
+  const paths = new Set();
+  try {
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    let offset = 0;
+    let nextName = null;
+    while (offset + 512 <= data.length) {
+      const block = data.subarray(offset, offset + 512);
+      if (block.every((b) => b === 0)) break;
+      const size = parseInt(tarField(block, 124, 12).trim() || '0', 8);
+      if (!Number.isFinite(size) || size < 0) return new Set();
+      const type = String.fromCharCode(block[156] || 48);
+      const body = data.subarray(offset + 512, offset + 512 + size);
+      if (type === 'x') {
+        const match = Buffer.from(body).toString('utf8').match(/(?:^|\n)\d+ path=([^\n]*)\n/);
+        if (match) nextName = match[1];
+      } else if (type === 'L') {
+        nextName = Buffer.from(body).toString('utf8').replace(/\0+$/, '');
+      } else {
+        let name = tarField(block, 0, 100);
+        const prefix = tarField(block, 345, 155);
+        if (prefix && tarField(block, 257, 5) === 'ustar') name = `${prefix}/${name}`;
+        if (nextName) name = nextName;
+        nextName = null;
+        if (type === '0' || type === '\0' || type === '7') paths.add(name.replace(/^\.\/+/, ''));
+      }
+      offset += 512 + Math.ceil(size / 512) * 512;
+    }
+  } catch {
+    return new Set();
+  }
+  return paths;
+}
+
+async function bodyBytes(body) {
+  try {
+    const value = typeof body === 'function' ? body() : body;
+    if (!value) return null;
+    if (typeof value.arrayBuffer === 'function') return new Uint8Array(await value.arrayBuffer());
+    if (value instanceof Uint8Array) return value;
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (typeof value === 'string') return new TextEncoder().encode(value);
+  } catch {}
+  return null;
+}
+
+async function bodyText(body) {
+  const bytes = await bodyBytes(body);
+  return bytes ? Buffer.from(bytes).toString('utf8') : '';
 }
 
 async function readSubmitRequest(body) {
@@ -311,17 +377,36 @@ function plainHeaders(headers) {
 export function withJobContextHeaders(fetchFn, { cwd = process.cwd(), env = process.env } = {}) {
   let repoRoot = null;
   let repoSlug = null;
+  // Files each uploaded source holds, by its `source_sha256`.
+  const uploads = new Map();
   return async (url, init = {}) => {
     let isCheckSubmit = false;
     try {
       const method = String(init?.method || 'GET').toUpperCase();
       const path = new URL(String(url)).pathname;
       isCheckSubmit = method === 'POST' && path === '/v1/check';
+      if (method === 'POST' && path === '/v1/trees') {
+        const tree = JSON.parse(await bodyText(init.body) || '{}');
+        if (typeof tree?.source_sha256 === 'string' && tree.files && typeof tree.files === 'object') {
+          uploads.set(tree.source_sha256, new Set(Object.keys(tree.files).map((p) => p.replace(/^\.\/+/, ''))));
+        }
+      } else if (method === 'POST' && path === '/v1/sources') {
+        const sha = headerValue(init.headers, 'x-source-sha256');
+        const bytes = await bodyBytes(init.body);
+        if (sha && bytes) uploads.set(String(sha), tarPaths(bytes));
+      }
       if (method === 'POST' && (path === '/v1/check' || path === '/v1/try')) {
         repoRoot ??= gitTopLevel(cwd);
         repoSlug ??= detectRepoSlug(cwd);
         const request = await readSubmitRequest(init.body);
-        const title = storyTitleForScenario(repoRoot, request?.scenario ?? request?.seed);
+        const scenario = request?.scenario ?? request?.seed;
+        const storyPath = storyPathForScenario(scenario);
+        // The title goes only with a story file this job really uploads.
+        let uploaded = null;
+        const inline = init.body && typeof init.body.get === 'function' ? init.body.get('source') : null;
+        if (inline) uploaded = tarPaths((await bodyBytes(inline)) ?? new Uint8Array());
+        else if (typeof request?.source_sha256 === 'string') uploaded = uploads.get(request.source_sha256) ?? null;
+        const title = storyPath && uploaded?.has(storyPath) ? storyTitleForScenario(repoRoot, scenario) : '';
         const headers = plainHeaders(init.headers);
         if (repoSlug) headers['X-PDD-Repo-Slug'] = repoSlug;
         if (title) headers['X-PDD-Story-Title'] = encodeURIComponent(title);

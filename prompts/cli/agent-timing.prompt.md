@@ -46,7 +46,7 @@ At 09:00 Ana asks Claude Code in `~/work/pdd_cloud` to add a line to `prompts/gr
 | Agent | Folders it reads | How a session belongs to the repository |
 |---|---|---|
 | Claude Code | `projects` under every `~/.claude*` folder and under `$CLAUDE_CONFIG_DIR` | Folders named after the repository path (every character that is not a letter or a digit becomes `-`) or one of its sub-folders are read. The name only narrows the search: each turn counts only when its prompt line records a working folder inside the repository. |
-| Codex | `~/.codex/sessions`, `$CODEX_HOME/sessions`, and `sessions` folders under `~/.local/state/pdd/codex-*` | Each turn counts only when the working folder the session recorded for that turn is inside the repository. A session that starts elsewhere and moves into the repository keeps its later turns. |
+| Codex | `~/.codex/sessions`, `$CODEX_HOME/sessions`, and `sessions` folders under `~/.local/state/pdd/codex-*` | A log is read in full only when a folder in its first `64` KiB (`session_meta`, `turn_context`) is the repository, inside it, or a folder that holds it. Then each turn counts only when the folder recorded for that turn is inside the repository, so a session started in a parent folder keeps its turns in the repository. |
 | AGY | `~/.gemini/antigravity-cli` and each `~/.local/state/pdd/agy-runtime/<session>/home/.gemini/antigravity-cli` | AGY's `history.jsonl` records each prompt with its folder. A transcript prompt takes the folder of the history entries within `5` seconds, only when they all name the same folder, and that folder is inside the repository. |
 
 Only log files changed in the last `7` days are read, newest first, and a file over `64` MiB is skipped. It stops reading new files after `budget_ms` and returns what it has. For example: `~/work/app_core` and `~/work/app-core` share the Claude folder `-Users-ana-work-app-core`, so a turn there counts for `app_core` only when its line says it ran in `~/work/app_core`. A turn with no recorded folder never counts.
@@ -67,7 +67,7 @@ The result keeps the newest `500` turns by end time, with one entry for each ses
 
 **A turn counts only when its recorded folder is inside the repository, and a changed file counts only when it is inside it too.**
 
-A relative file name is placed against the turn's own folder. Symlinks are followed before the check, so a link that leads outside the repository does not count. For example: a turn in `~/work/app/src` that writes `../../other/a.rs` changes no repository file.
+A relative file name is placed against the turn's own folder. Symlinks are followed before `..` is applied and before the check, so `link/../x.rs` where `link` leads outside the repository does not count. For example: a turn in `~/work/app/src` that writes `../../other/a.rs` changes no repository file.
 
 Changed files come from edit tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `apply_patch`, Codex `FileChange`, AGY `write_to_file` and `replace_file_content`) and from shell commands that write files: redirection with `>` or `>>`, `tee`, in-place `sed` or `perl`, the target of `cp` or `mv`, and file names in scripts that write files. Reading a file is not a change. Tokens are the input and output counts the log records, counted once per model message.
 
@@ -82,6 +82,8 @@ A turn with a silent gap becomes two or more turns. The later parts get the ids 
 The phase comes from the files the turn changed: more prompt files than code files means `prompt`; otherwise `code`, so a tie is `code`. A turn that changed no file takes the phase of the next turn in the same session that did. If none follows, it takes the phase of the previous one. A session that never changed a file gives no turns. There is no time limit per turn: a long working turn is kept whole.
 
 **A turn goes out only when it is final.** A part that ended less than `5` minutes before now may still grow, so it waits for a later run. A turn that borrows its phase from an earlier turn waits until the session has been quiet for `60` minutes, because a later turn may still change files. For example: at 10:31:30 Ana's 10:31 question waits; an hour later it goes out as `code`.
+
+Known limits, left for later: an earlier part of a turn that is still open keeps the turn's token counts as they were when it was sent; and when an AGY account home has no history entry for a prompt, a matching entry from another home can give the folder.
 
 The session and turn ids that leave the machine are hashes of the agent and the log's own ids (`s-` or `t-` plus 24 hex characters), never the raw ids.
 

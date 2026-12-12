@@ -42,9 +42,9 @@ Ana runs `pdd test` in `~/work/pdd_cloud`, whose `origin` is `https://github.com
 
 **Sends new turns once, only after a real hosted check, and never changes the result of `pdd test`.**
 
-It starts when the test starts and reads the logs while the test runs. After the test it sends only when the runner really submitted a hosted check and the Prompt Interpreter accepted it; a passed or failed check both count. An offline or local-only run, or a check that was never accepted, sends nothing. After the test it waits at most `1.5` seconds for the logs and the upload together, then gives up quietly.
+It starts when the test starts and reads the logs while the test runs. Everything that touches the network or the home folder runs in that background work; after the test, `pdd` only waits for it. After the test it sends only when the runner really submitted a hosted check and the Prompt Interpreter accepted it; a passed or failed check both count. An offline or local-only run, or a check that was never accepted, sends nothing. After the test it waits at most `1.5` seconds for the logs and the upload together, then gives up quietly.
 
-The address comes from `accounts_endpoint`. The body is `{ "turns": [...] }` with each turn's id, repository, agent, phase, start, end, active seconds and token counts. Turns go oldest first. A turn key is `<session_id>::<turn_id>`. Only keys from an answer in the `200` range are remembered. The state file keeps the newest `20000` keys with mode `0600`.
+The address comes from `accounts_endpoint`. The upload never follows a redirect, so the token cannot reach another address. Only one upload at a time reads and writes the sent list: it takes the lock file `~/.pdd/agent-timing-state.lock`, and when another run holds it, this run sends nothing. A lock older than `30` seconds is left over from a stopped run and is taken over. The sent list is read again under the lock, and it is saved only when the `1.5` seconds have not run out; PDD Cloud stores a turn sent twice once. The body is `{ "turns": [...] }` with each turn's id, repository, agent, phase, start, end, active seconds and token counts. Turns go oldest first. A turn key is `<session_id>::<turn_id>`. Only keys from an answer in the `200` range are remembered. The state file keeps the newest `20000` keys with mode `0600`.
 
 It sends nothing when:
 
@@ -56,7 +56,8 @@ It sends nothing when:
 - the runner did not submit a hosted check → `skipped`
 - the logs were not read within the `1.5` seconds → `skipped`
 - every turn was sent before → `nothing_new`
-- the request fails, times out or gets an answer outside the `200` range → `failed`, and the turns stay unsent
+- another upload holds the lock → `skipped`
+- the request fails, times out, is redirected or gets an answer outside the `200` range → `failed`, and the turns stay unsent
 
 ### `accounts_endpoint`
 

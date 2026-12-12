@@ -296,17 +296,26 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 }
 
 /// The real location of `path`: symlinks resolved when it (or its folder) exists.
+/// Symlinks are followed before `..` is applied: the longest part of the path that exists is
+/// resolved by the system, and only the part that does not exist yet is joined as written.
 fn real_location(path: &Path) -> PathBuf {
-    let norm = lexical_normalize(path);
-    if let Ok(real) = fs::canonicalize(&norm) {
-        return real;
-    }
-    if let (Some(parent), Some(name)) = (norm.parent(), norm.file_name()) {
-        if let Ok(real_parent) = fs::canonicalize(parent) {
-            return real_parent.join(name);
+    let parts: Vec<Component> = path.components().collect();
+    for i in (1..=parts.len()).rev() {
+        let prefix: PathBuf = parts[..i].iter().collect();
+        if let Ok(mut real) = fs::canonicalize(&prefix) {
+            for c in &parts[i..] {
+                match c {
+                    Component::ParentDir => {
+                        real.pop();
+                    }
+                    Component::CurDir => {}
+                    other => real.push(other.as_os_str()),
+                }
+            }
+            return real;
         }
     }
-    norm
+    lexical_normalize(path)
 }
 
 /// The repository root as given and with symlinks resolved.
@@ -352,11 +361,10 @@ impl RepoRoot {
         (!s.is_empty()).then_some(s)
     }
 
-    fn path_strings(&self) -> [String; 2] {
-        [
-            self.raw.to_string_lossy().into_owned(),
-            self.real.to_string_lossy().into_owned(),
-        ]
+    /// True when the repository is inside `folder` (a session started in a parent folder).
+    pub fn is_inside_folder(&self, folder: &str) -> bool {
+        let p = Path::new(folder.trim());
+        p.is_absolute() && (self.real.starts_with(real_location(p)) || self.raw.starts_with(p))
     }
 }
 
@@ -823,7 +831,10 @@ pub fn parse_codex_session(content: &str) -> Vec<RawTurn> {
     done
 }
 
-fn codex_head_cwd(head: &str) -> Option<String> {
+/// The working folders recorded in the first lines of a Codex log (`session_meta` and
+/// `turn_context`), as plain text (JSON escapes such as Windows `\\` undone).
+pub fn codex_head_cwds(head: &str) -> Vec<String> {
+    let mut out = Vec::new();
     for line in head.lines() {
         let Ok(rec) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -835,11 +846,19 @@ fn codex_head_cwd(head: &str) -> Option<String> {
                 .and_then(|p| p.get("cwd"))
                 .and_then(Value::as_str)
             {
-                return Some(c.to_string());
+                out.push(c.to_string());
             }
         }
     }
-    None
+    out
+}
+
+/// A Codex log is worth reading in full only when a folder in its first lines is the
+/// repository, a folder inside it, or a folder that holds it.
+pub fn codex_candidate(head: &str, root: &RepoRoot) -> bool {
+    codex_head_cwds(head)
+        .iter()
+        .any(|c| root.contains_folder(c) || root.is_inside_folder(c))
 }
 
 // ---------- Antigravity (AGY) ----------
@@ -1137,18 +1156,15 @@ pub fn scan_agent_turns(input: &ScanInput<'_>) -> Vec<AgentTurn> {
     for sessions in codex_session_roots(input.home, input.env) {
         jsonl_files_under(&sessions, 5, cutoff, &mut codex_files);
     }
-    let root_strings = root.path_strings();
     for f in newest_first(codex_files) {
         if over_budget() {
             break;
         }
-        let head_inside = read_head(&f, CODEX_HEAD_BYTES)
-            .and_then(|h| codex_head_cwd(&h))
-            .is_some_and(|c| root.contains_folder(&c));
-        let Some(text) = read_text(&f) else { continue };
-        if !head_inside && !root_strings.iter().any(|r| text.contains(r.as_str())) {
+        // Decide from the first lines only, so unrelated big logs do not use the budget.
+        if !read_head(&f, CODEX_HEAD_BYTES).is_some_and(|h| codex_candidate(&h, &root)) {
             continue;
         }
+        let Some(text) = read_text(&f) else { continue };
         let raw = turns_in_repo(parse_codex_session(&text), &root);
         let sid = format!("codex:{}", file_name_string(&f));
         out.extend(finish_session(&sid, Agent::Codex, slug, raw, now));
@@ -1559,6 +1575,43 @@ mod tests {
             None,
             "a symlink that leads outside the repo does not count"
         );
+    }
+
+    #[test]
+    fn symlinks_are_followed_before_dot_dot() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("sub"), repo.join("link")).unwrap();
+            let root = RepoRoot::new(&repo);
+            let cwd = repo.to_string_lossy().into_owned();
+            // `link/..` is `outside`, not the repo, so this edit is outside the repo.
+            assert_eq!(root.relative_file(Some(&cwd), "link/../x.rs"), None);
+            assert_eq!(
+                root.relative_file(Some(&cwd), "src/../x.rs").as_deref(),
+                Some("x.rs")
+            );
+        }
+    }
+
+    #[test]
+    fn codex_logs_are_chosen_from_their_first_lines() {
+        let root = RepoRoot::new(Path::new("/work/repo"));
+        let head = |cwd: &str| codex_line(0, "session_meta", json!({"id":"a","cwd":cwd}));
+        assert!(codex_candidate(&head("/work/repo/sub"), &root));
+        assert!(
+            codex_candidate(&head("/work"), &root),
+            "a parent folder may move into the repo"
+        );
+        assert!(!codex_candidate(&head("/elsewhere"), &root));
+        assert!(!codex_candidate("not json", &root));
+        // JSON-escaped Windows paths come back as plain text.
+        let win = r#"{"timestamp":"2026-12-12T00:00:00Z","type":"session_meta","payload":{"cwd":"C:\\Users\\ana\\repo"}}"#;
+        assert_eq!(codex_head_cwds(win), vec![r"C:\Users\ana\repo".to_string()]);
     }
 
     #[test]
