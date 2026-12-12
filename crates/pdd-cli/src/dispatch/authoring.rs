@@ -338,6 +338,7 @@ pub fn build_try_options(plan: &ParsedPlan) -> TryOptions {
         maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
         fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_open: has_flag(&plan.options, "--no-open"),
+        direct: has_flag(&plan.options, "--direct"),
         no_wait: has_flag(&plan.options, "--no-wait"),
         agent: opt_str(&plan.options, "--agent").map(String::from),
         data_file: opt_str(&plan.options, "--data").map(String::from),

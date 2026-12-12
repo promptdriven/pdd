@@ -25,6 +25,98 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreferredUnavailableFallback {
+    pub label: String,
+    pub reason: Option<String>,
+}
+
+/// Returns true when a Cloud Accounts lease reply explicitly grants a
+/// paid extra-credits lease (`funding.tier == "paid_credits"` or
+/// `billing_mode == "paid_credits"`).
+pub fn is_paid_credits_lease_reply(reply: &Value) -> bool {
+    let billing_mode = reply
+        .get("billing_mode")
+        .or_else(|| reply.pointer("/lease/billing_mode"))
+        .and_then(Value::as_str);
+    if billing_mode == Some("paid_credits") {
+        return true;
+    }
+    let funding_tier = reply
+        .pointer("/funding/tier")
+        .or_else(|| reply.pointer("/lease/funding/tier"))
+        .and_then(Value::as_str);
+    funding_tier == Some("paid_credits")
+}
+
+/// Extract server-reported `preferred_unavailable_fallback` metadata from a
+/// lease reply when a preferred account could not be leased and Cloud
+/// auto-rotated to another seat.
+pub fn extract_preferred_unavailable_fallback(
+    reply: &Value,
+) -> Option<PreferredUnavailableFallback> {
+    let fb = reply
+        .get("preferred_unavailable_fallback")
+        .or_else(|| reply.pointer("/lease/preferred_unavailable_fallback"))
+        .and_then(Value::as_object)?;
+    let label = fb
+        .get("label")
+        .or_else(|| fb.get("account_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let reason = fb
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Some(PreferredUnavailableFallback { label, reason })
+}
+
+/// Format a sanitized single-line stderr notice for `preferred_unavailable_fallback`.
+pub fn format_preferred_unavailable_fallback_notice(
+    fallback: &PreferredUnavailableFallback,
+    actual_label: Option<&str>,
+) -> String {
+    let pref = crate::core::types::sanitize_status_text(Some(&fallback.label));
+    let pref = if pref.is_empty() { "?" } else { pref.as_str() };
+    let reason_raw = fallback
+        .reason
+        .as_deref()
+        .map(|r| crate::core::types::sanitize_status_text(Some(r)))
+        .filter(|s| !s.is_empty());
+    let reason_text = match reason_raw.as_deref() {
+        Some("cooling") => "cooling".to_string(),
+        Some("reauth_required") => "requiring sign-in".to_string(),
+        Some(other) => other.replace('_', " "),
+        None => "unavailable".to_string(),
+    };
+    let actual = crate::core::types::sanitize_status_text(actual_label);
+    let msg = if actual.is_empty() {
+        format!("Account \"{pref}\" is {reason_text}; auto-rotated to a ready seat.")
+    } else {
+        format!("Account \"{pref}\" is {reason_text}; auto-rotated to \"{actual}\".")
+    };
+    pdd_infra::redact::redact_secrets(&msg, &[])
+}
+
+/// Format a sanitized single-line stderr notice when a session launches on
+/// extra credits (`paid_credits`).
+pub fn format_paid_credits_launch_notice(actual_label: Option<&str>) -> String {
+    let actual = crate::core::types::sanitize_status_text(actual_label);
+    let label = if actual.is_empty() {
+        "your account"
+    } else {
+        actual.as_str()
+    };
+    let msg = format!(
+        "Using extra credits on \"{label}\" (will switch back to free quota automatically when available)."
+    );
+    pdd_infra::redact::redact_secrets(&msg, &[])
+}
+
 pub struct LeaseRequest<'a> {
     pub provider: &'a str,
     pub current_account_id: Option<Option<&'a str>>,
@@ -34,6 +126,7 @@ pub struct LeaseRequest<'a> {
     pub update_state: bool,
     pub auto_rotate: Option<bool>,
     pub allow_cooling: bool,
+    pub allow_paid_credits: Option<bool>,
     pub timeout_ms: i64,
     pub max_retries: Option<usize>,
     pub now_ms: Option<i64>,
@@ -50,6 +143,7 @@ impl<'a> LeaseRequest<'a> {
             update_state: true,
             auto_rotate: None,
             allow_cooling: false,
+            allow_paid_credits: None,
             timeout_ms: 15_000,
             max_retries: None,
             now_ms: None,
@@ -157,6 +251,11 @@ pub fn lease_cloud_account(
         if req.allow_cooling && req.preferred_label.is_some() {
             if let Some(obj) = body.as_object_mut() {
                 obj.insert("allow_cooling".to_string(), Value::Bool(true));
+            }
+        }
+        if let Some(allow_paid) = req.allow_paid_credits {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("allow_paid_credits".to_string(), Value::Bool(allow_paid));
             }
         }
 
@@ -442,6 +541,7 @@ pub fn select_cloud_pool_login(opts: &SelectCloudPoolOptions<'_>) -> CloudPoolSe
                 update_state: true,
                 auto_rotate: None,
                 allow_cooling: false,
+                allow_paid_credits: if opts.allow_credits { Some(true) } else { None },
                 timeout_ms: opts.timeout_ms,
                 max_retries: None,
                 now_ms: opts.now_ms,
@@ -526,9 +626,13 @@ pub fn select_cloud_pool_login(opts: &SelectCloudPoolOptions<'_>) -> CloudPoolSe
                 continue;
             }
 
+            let is_paid_credits = is_paid_credits_lease_reply(&reply);
+
             let five_h = acc.get("five_hour_used_percent").and_then(Value::as_f64);
             let seven_d = acc.get("weekly_used_percent").and_then(Value::as_f64);
-            if five_h.is_some_and(|v| v >= 100.0) || seven_d.is_some_and(|v| v >= 100.0) {
+            if !is_paid_credits
+                && (five_h.is_some_and(|v| v >= 100.0) || seven_d.is_some_and(|v| v >= 100.0))
+            {
                 let rep = json!({
                     "five_hour_used_percent": five_h,
                     "five_hour_reset_at": acc.get("five_hour_reset_at"),
@@ -541,7 +645,8 @@ pub fn select_cloud_pool_login(opts: &SelectCloudPoolOptions<'_>) -> CloudPoolSe
                 continue;
             }
 
-            if provider == "codex"
+            if !is_paid_credits
+                && provider == "codex"
                 && opts.probe_codex_limits
                 && lease.get("delivery_mode").and_then(Value::as_str) != Some("gateway_grant")
             {

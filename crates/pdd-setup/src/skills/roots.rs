@@ -110,6 +110,34 @@ pub fn default_primary_skill_root(home: &Path) -> Option<PathBuf> {
     (!home.as_os_str().is_empty()).then(|| home.join(".agents/skills"))
 }
 
+/// Detect whether Claude Code is installed on this machine.
+///
+/// Shared by skill setup, MCP setup, and `pdd doctor` so detection rules stay
+/// identical everywhere. Never treats a bare `~/.claude/` or `~/.claude/skills/`
+/// directory as Claude Code.
+pub fn has_claude_code_install(
+    home: &Path,
+    claude_config_dir: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> bool {
+    if crate::skills::executable_on_path("claude", env) {
+        return true;
+    }
+    if let Some(dir) = claude_config_dir {
+        if !dir.as_os_str().is_empty() {
+            return true;
+        }
+    }
+    if home.as_os_str().is_empty() {
+        return false;
+    }
+    if home.join(".claude.json").exists() {
+        return true;
+    }
+    let claude_base = home.join(".claude");
+    claude_base.join("settings.json").exists() || claude_base.join("plugins").exists()
+}
+
 /// Detect whether Antigravity (`agy`) is installed on this machine.
 ///
 /// Shared by skill setup, MCP setup, and `pdd doctor` so detection rules stay
@@ -154,7 +182,7 @@ pub fn user_skill_roots(
             agent: SkillAgent::Claude,
             path: claude_base.join("skills"),
             doctor_label: "Claude Code",
-            install_policy: InstallPolicy::Always,
+            install_policy: InstallPolicy::IfAgentDetectedOrOwned,
             primary_read: true,
             doctor_primary: true,
             doctor_required_when_detected: true,
@@ -291,7 +319,10 @@ mod tests {
             ]
         );
         assert_eq!(roots[0].install_policy, InstallPolicy::Always);
-        assert_eq!(roots[1].install_policy, InstallPolicy::Always);
+        assert_eq!(
+            roots[1].install_policy,
+            InstallPolicy::IfAgentDetectedOrOwned
+        );
         assert_eq!(
             roots[2].install_policy,
             InstallPolicy::IfAgentDetectedOrOwned
