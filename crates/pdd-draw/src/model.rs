@@ -3,9 +3,11 @@
 //! Prompt + `contracts/world.md` -> V5.2 diagram model, matching `render_prompt_svg_v52.py` §2.
 
 use crate::markdown::{
-    bullets, cell_codes, extract_authoritative_details, find_code_spans, find_links,
-    find_main_signature, parse_front, plain, sort_codes, split_sections, strip_fences, tables,
-    uniq, CALLS_COLS, EMPTY_CELLS, ERROR_COLS, EXIT_COLS, RETURNS_COLS, TAG_COLS, TAKES_COLS,
+    bullets, cell_codes, extract_authoritative_details, extract_op_subtitles, find_code_spans,
+    find_links, find_main_signature, parse_front, parse_object_cell, plain, sort_codes,
+    split_sections, strip_fences, strip_nullable_suffix, tables, uniq, NestedObjectKind,
+    ParsedObjectField, CALLS_COLS, EMPTY_CELLS, ERROR_COLS, EXIT_COLS, RETURNS_COLS, SUMMARY_COLS,
+    TAG_COLS, TAKES_COLS,
 };
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -16,10 +18,38 @@ use std::sync::OnceLock;
 pub type ContractKey = (String, String);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypePill {
+    pub label: String,
+    pub tone: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableField {
+    pub name: String,
+    pub optional: bool,
+    pub type_pill: Option<TypePill>,
+    pub children: Vec<TableField>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredTable {
+    pub source: Option<String>,
+    pub union_suffix: Option<String>,
+    pub fields: Vec<TableField>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CellKind {
     Contract,
     Text,
+    Table(StructuredTable),
     None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubtitleSource {
+    Table(String),
+    Heading(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +63,7 @@ pub struct CellValue {
 pub struct Entry {
     pub name: String,
     pub code: bool,
+    pub subtitle: Option<SubtitleSource>,
     pub tags: Vec<String>,
     pub takes: CellValue,
     pub returns: CellValue,
@@ -207,6 +238,129 @@ pub fn contract_key(target: &str) -> ContractKey {
     (base, anchor.to_lowercase())
 }
 
+/// Pill label for a type that may be null. No label ever gains a `?`: a required field reads
+/// `T or null`, and an optional field drops the null part because the `OPTIONAL (M)` band or its
+/// muted sub-row already says the value may be missing.
+fn null_label(base: &str, nullable: bool, optional: bool) -> String {
+    if nullable && !optional {
+        format!("{base} or null")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Map a Markdown field type expression into an Option B compact color-coded pill.
+///
+/// Common primitives shorten (`string`/`text` -> `str`, `integer`/`int` -> `int`,
+/// `boolean`/`bool` -> `bool`, `array<open object> or null` -> `object[]`), contract-linked types
+/// keep their exact label in teal (`C`), and unrecognized/custom/literal-union types remain
+/// readable and untruncated in neutral (`X`) pills. Nullable types (`T or null`, `T | null`, `T?`)
+/// read `T or null` when `optional` is false and plain `T` when it is true.
+pub fn compact_type_pill(
+    raw_type: &str,
+    contract_labels: &HashSet<String>,
+    optional: bool,
+) -> TypePill {
+    let trimmed = raw_type.trim();
+    let (core, nullable) = strip_nullable_suffix(trimmed);
+    let pill = |base: &str, tone: &str| TypePill {
+        label: null_label(base, nullable, optional),
+        tone: tone.to_string(),
+    };
+
+    // Contract-linked types stay untruncated in teal (`C`).
+    if contract_labels.contains(core) {
+        return pill(core, "C");
+    }
+    if let Some(base) = core.strip_suffix("[]") {
+        let base = base.trim();
+        if contract_labels.contains(base) {
+            return pill(&format!("{base}[]"), "C");
+        }
+    }
+    let lc = core.to_ascii_lowercase();
+    for prefix in ["array<", "list<"] {
+        if lc.starts_with(prefix) && core.ends_with('>') {
+            let inner = core[prefix.len()..core.len() - 1].trim();
+            if contract_labels.contains(inner) {
+                return pill(&format!("{inner}[]"), "C");
+            }
+        }
+    }
+
+    let mapped: Option<(&str, &str)> = match lc.as_str() {
+        "string" | "text" => Some(("str", "P")),
+        "integer" | "int" | "i32" | "i64" | "u32" | "u64" | "usize" | "isize" => Some(("int", "E")),
+        "number" | "decimal" => Some(("num", "E")),
+        "float" | "double" | "f32" | "f64" => Some(("float", "E")),
+        "boolean" | "bool" => Some(("bool", "C")),
+        "object" | "open object" | "record" | "map" | "json" => Some(("object", "S")),
+        "array<open object>" | "array<object>" => Some((
+            if nullable {
+                "object[]"
+            } else {
+                "array<object>"
+            },
+            "S",
+        )),
+        "object[]" | "open object[]" => Some(("object[]", "S")),
+        "string[]" | "text[]" | "array<string>" | "array<text>" => Some(("str[]", "P")),
+        "integer[]" | "int[]" | "array<integer>" | "array<int>" => Some(("int[]", "E")),
+        "number[]" | "array<number>" => Some(("num[]", "E")),
+        "float[]" | "array<float>" => Some(("float[]", "E")),
+        "boolean[]" | "bool[]" | "array<boolean>" | "array<bool>" => Some(("bool[]", "C")),
+        _ => None,
+    };
+    if let Some((base, tone)) = mapped {
+        return pill(base, tone);
+    }
+
+    // Other `array<T>` / `list<T>` generics keep structural amber tone without truncating.
+    if (lc.starts_with("array<") || lc.starts_with("list<")) && core.ends_with('>') {
+        return pill(core, "S");
+    }
+
+    // Unrecognized, custom, or literal-union types stay readable and untruncated in neutral (`X`).
+    pill(if nullable { core } else { trimmed }, "X")
+}
+
+fn convert_parsed_fields(
+    fields: Vec<ParsedObjectField>,
+    contract_labels: &HashSet<String>,
+) -> Vec<TableField> {
+    fields
+        .into_iter()
+        .map(|f| {
+            let structural = |base: &str, nullable: bool| TypePill {
+                label: null_label(base, nullable, f.optional),
+                tone: "S".to_string(),
+            };
+            let type_pill = match f.nested_kind {
+                Some(NestedObjectKind::Object { nullable }) => Some(structural("object", nullable)),
+                Some(NestedObjectKind::ArrayOfObjects { nullable }) => Some(structural(
+                    if nullable {
+                        "object[]"
+                    } else {
+                        "array<object>"
+                    },
+                    nullable,
+                )),
+                None => f
+                    .raw_type
+                    .as_deref()
+                    .map(|rt| compact_type_pill(rt, contract_labels, f.optional)),
+            };
+            let children = convert_parsed_fields(f.children, contract_labels);
+            TableField {
+                name: f.name,
+                optional: f.optional,
+                type_pill,
+                children,
+            }
+        })
+        .collect()
+}
+
 pub fn cell_value(raw: Option<&str>) -> CellValue {
     let raw = raw.unwrap_or("").trim();
     let text = plain(raw);
@@ -217,12 +371,28 @@ pub fn cell_value(raw: Option<&str>) -> CellValue {
             keys: Vec::new(),
         };
     }
-    let keys = uniq(
-        find_links(raw)
-            .into_iter()
-            .filter(|(_, t)| is_contract(t))
-            .map(|(_, t)| contract_key(&t)),
-    );
+    let contract_links: Vec<(String, ContractKey)> = find_links(raw)
+        .into_iter()
+        .filter(|(_, t)| is_contract(t))
+        .map(|(lab, t)| (plain(&lab), contract_key(&t)))
+        .collect();
+    let contract_labels: HashSet<String> =
+        contract_links.iter().map(|(lab, _)| lab.clone()).collect();
+    let keys = uniq(contract_links.into_iter().map(|(_, ck)| ck));
+
+    if let Some(parsed) = parse_object_cell(&text) {
+        let table = StructuredTable {
+            source: parsed.source,
+            union_suffix: parsed.union_suffix,
+            fields: convert_parsed_fields(parsed.fields, &contract_labels),
+        };
+        return CellValue {
+            text,
+            kind: CellKind::Table(table),
+            keys,
+        };
+    }
+
     let kind = if keys.is_empty() {
         CellKind::Text
     } else {
@@ -426,6 +596,7 @@ pub fn load_prompt_str(
         Err(message) => return Err(DrawError { message }),
     };
     let (pre, secs) = split_sections(&details_lines, "##");
+    let body_subtitles = extract_op_subtitles(&all_lines);
 
     // a. the ONE interface table: the first table inside the authoritative `<details>` block
     //    with a Takes or Returns column.
@@ -461,9 +632,21 @@ pub fn load_prompt_str(
                 if first_plain.is_empty() {
                     continue;
                 }
+                let table_summary = pick(&r, SUMMARY_COLS)
+                    .map(plain)
+                    .filter(|s| !s.is_empty() && !EMPTY_CELLS.contains(&s.to_lowercase().as_str()));
+                let subtitle = if let Some(s) = table_summary {
+                    Some(SubtitleSource::Table(s))
+                } else {
+                    body_subtitles
+                        .get(&first_plain)
+                        .cloned()
+                        .map(SubtitleSource::Heading)
+                };
                 entries.push(Entry {
                     name: first_plain,
                     code: first.trim().starts_with('`'),
+                    subtitle,
                     tags: cell_codes(pick(&r, TAG_COLS)),
                     takes: cell_value(pick(&r, TAKES_COLS)),
                     returns: cell_value(pick(&r, RETURNS_COLS)),
@@ -773,16 +956,42 @@ pub fn load_prompt_str(
     })))
 }
 
+fn push_table_expected(tbl: &StructuredTable, out: &mut Vec<String>) {
+    fn walk_fields(fields: &[TableField], out: &mut Vec<String>) {
+        for f in fields {
+            out.push(f.name.clone());
+            if let Some(pill) = &f.type_pill {
+                out.push(pill.label.clone());
+            }
+            walk_fields(&f.children, out);
+        }
+    }
+    if let Some(src) = &tbl.source {
+        out.push(src.clone());
+    }
+    if let Some(suf) = &tbl.union_suffix {
+        out.push(suf.clone());
+    }
+    walk_fields(&tbl.fields, out);
+}
+
 /// Every value from the Markdown that must appear on the card, in full.
 pub fn expected_strings(m: &PromptModel) -> Vec<String> {
     let mut out = vec![m.id.clone()];
     for e in &m.entries {
         out.push(e.name.clone());
-        if e.takes.kind != CellKind::None {
-            out.push(e.takes.text.clone());
+        if let Some(SubtitleSource::Table(s)) = &e.subtitle {
+            out.push(s.clone());
         }
-        if e.returns.kind != CellKind::None {
-            out.push(e.returns.text.clone());
+        match &e.takes.kind {
+            CellKind::None => {}
+            CellKind::Table(tbl) => push_table_expected(tbl, &mut out),
+            CellKind::Contract | CellKind::Text => out.push(e.takes.text.clone()),
+        }
+        match &e.returns.kind {
+            CellKind::None => {}
+            CellKind::Table(tbl) => push_table_expected(tbl, &mut out),
+            CellKind::Contract | CellKind::Text => out.push(e.returns.text.clone()),
         }
         out.extend(e.tags.iter().cloned());
         out.extend(e.call_labels.iter().cloned());

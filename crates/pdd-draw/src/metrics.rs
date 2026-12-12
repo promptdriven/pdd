@@ -54,7 +54,10 @@ fn char_width_units(c: char) -> f64 {
 }
 
 fn is_wide_glyph(c: char) -> bool {
-    matches!(c, '→' | '←' | '—' | '…' | '≤' | '≥' | '≠' | '×' | '±' | '•')
+    matches!(
+        c,
+        '→' | '←' | '↳' | '—' | '…' | '≤' | '≥' | '≠' | '×' | '±' | '•'
+    )
 }
 
 fn is_east_asian_wide_or_full(cp: u32) -> bool {
