@@ -15,10 +15,11 @@ use doctor::{
     GitProbeStatus, MIN_NODE_VERSION_STR,
 };
 use guided::{
-    agent_display_name, detect_installed_agents, detect_privilege, format_next_steps, host_os,
-    install_step, prereq_step, prompt_space_missing, start_line, step_check_approval,
-    step_gh_login, step_install_agent, step_prompt_space, step_request_access, steps_left_line,
-    Installer, ANTIGRAVITY_URL, INSTALLABLE_AGENTS, NO_INSTALL_ENV,
+    account_steps, agent_display_name, detect_installed_agents, detect_privilege,
+    format_next_steps, host_os, install_step, prereq_step, prompt_space_missing, start_line,
+    step_check_approval, step_gh_login, step_install_agents, step_prompt_space,
+    step_request_access, step_update_access_request, steps_left_line, Installer, AGENT_GUIDE,
+    ANTIGRAVITY_URL, INSTALLABLE_AGENTS, NO_INSTALL_ENV,
 };
 pub use guided::{
     parse_agent_option, parse_agent_picks, prereq_install_plan, InstallPlan, NextStep,
@@ -661,7 +662,7 @@ where
             } else {
                 let _ = writeln!(
                     stdout,
-                    "  • Signing in needs you: run `gh auth login`, then `pdd request-access` (listed under Next)."
+                    "  • Signing in needs you: the GitHub sign-in and the access request are listed under Next."
                 );
             }
         } else {
@@ -677,10 +678,7 @@ where
                     next.access = Some(step_check_approval());
                 }
                 CloudAccessStatus::Rejected => {
-                    next.access = Some(NextStep::new(
-                        "Update your access request",
-                        "pdd request-access",
-                    ));
+                    next.access = Some(step_update_access_request());
                 }
                 CloudAccessStatus::Skipped => next.access = Some(step_request_access()),
             }
@@ -762,9 +760,6 @@ where
         if detected_agents.len() != before && !detected_agents.is_empty() {
             let _ = writeln!(stdout, "  ✓ Found {}.", agent_names(&detected_agents));
         }
-        if detected_agents.is_empty() && next.agents.is_empty() {
-            next.agents.push(step_install_agent());
-        }
 
         // ── Step 4/6 — PDD Cloud accounts (strictly installed providers) ────
         let _ = writeln!(stdout, "\nStep 4/6 — PDD Cloud accounts");
@@ -794,12 +789,9 @@ where
                 "  • Connect PDD Cloud accounts anytime with `pdd accounts add --provider <codex|claude|agy>` or `pdd accounts accept <CODE>`."
             );
         }
-        for provider in &providers_without_account {
-            next.optional.push(NextStep::new(
-                format!("Optional: connect a PDD Cloud account for pdd {provider}"),
-                format!("pdd accounts add --provider {provider}"),
-            ));
-        }
+        next.accounts = account_steps(&installed_providers, |p| {
+            !providers_without_account.iter().any(|q| q == p)
+        });
 
         // ── Step 5/6 — Skills, MCP, runtime client & Prompt Space default ───
         let _ = writeln!(stdout, "\nStep 5/6 — Skills, MCP & Prompt Space default");
@@ -1135,6 +1127,8 @@ where
         let mut steps: Vec<NextStep> = Vec::new();
         steps.append(&mut next.prereqs);
         steps.append(&mut next.agents);
+        let failed: Vec<&str> = next.failed_agents.iter().map(String::as_str).collect();
+        steps.extend(step_install_agents(&detected_agents, &failed));
         if !gh_connected {
             steps.push(step_gh_login());
         }
@@ -1152,11 +1146,7 @@ where
         {
             steps.push(step_prompt_space());
         }
-        let optional: Vec<String> = next
-            .optional
-            .iter()
-            .map(|step| format!("  {}: {}", step.what, step.command))
-            .collect();
+        steps.append(&mut next.accounts);
 
         if code == 0 && steps.is_empty() {
             let _ = writeln!(stdout, "\nStep 6/6 — Ready!");
@@ -1169,21 +1159,18 @@ where
                 stdout,
                 "  Run `pdd init` inside a repo to share these rules with teammates, or `pdd help` for CLI commands."
             );
-            for line in &optional {
-                let _ = writeln!(stdout, "{line}");
-            }
             let _ = writeln!(stdout, "Setup complete.");
         } else {
             let _ = writeln!(stdout, "\nStep 6/6 — Next");
             let _ = writeln!(stdout, "{}", start_line(&detected_agents, false));
             if !steps.is_empty() {
+                for line in AGENT_GUIDE {
+                    let _ = writeln!(stdout, "  {line}");
+                }
                 let _ = writeln!(stdout, "  Steps left, in order:");
                 for line in format_next_steps(&steps) {
                     let _ = writeln!(stdout, "{line}");
                 }
-            }
-            for line in &optional {
-                let _ = writeln!(stdout, "{line}");
             }
             if code != 0 {
                 let _ = writeln!(
@@ -1207,8 +1194,10 @@ where
 struct NextPlan {
     prereqs: Vec<NextStep>,
     agents: Vec<NextStep>,
+    /// Agents whose install failed; their own step replaces the recommended install.
+    failed_agents: Vec<String>,
     access: Option<NextStep>,
-    optional: Vec<NextStep>,
+    accounts: Vec<NextStep>,
 }
 
 /// Answers the wizard's install questions: asks on a terminal, or says yes for `--yes`.
@@ -1302,6 +1291,7 @@ fn install_agent<WOut: Write>(
             format!("Install {label} (needs npm)"),
             format!("pdd setup --yes --agent {id}"),
         ));
+        next.failed_agents.push(id.to_string());
         return;
     }
     let Some(plan) = installer.agent_plan(id, cwd, env) else {
@@ -1320,6 +1310,7 @@ fn install_agent<WOut: Write>(
     }
     next.agents
         .push(install_step(label, &plan, installer.privilege));
+    next.failed_agents.push(id.to_string());
 }
 
 #[cfg(test)]

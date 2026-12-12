@@ -49,11 +49,14 @@ pub fn detect_privilege(env: &BTreeMap<String, String>) -> Privilege {
     }
 }
 
-/// One step a person still needs, printed as `<what>: <command>`.
+/// One step a person still needs, printed as `<what>: <command>` with an optional
+/// note line for what the person does while the command runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NextStep {
     pub what: String,
     pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl NextStep {
@@ -61,16 +64,44 @@ impl NextStep {
         Self {
             what: what.into(),
             command: command.into(),
+            note: None,
         }
+    }
+
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
     }
 }
 
+/// Lines that tell an AI agent to run the steps left with the person.
+pub const AGENT_GUIDE: [&str; 3] = [
+    "If you are an AI agent: run each step below now, one at a time, with the person.",
+    "Show them every code and link as soon as it appears, and wait until each step finishes.",
+    "A step that waits for the person keeps running, so run it in the background and read its output.",
+];
+
+pub const TERMS_URL: &str = "https://promptdriven.ai/terms-of-service";
+
+/// Request command that works without a terminal; the note asks for the person's consent.
+const REQUEST_ACCESS_COMMAND: &str = "pdd request-access --accept-terms --use-case personal";
+
 pub fn step_gh_login() -> NextStep {
-    NextStep::new("Sign in to GitHub", "gh auth login")
+    NextStep::new(
+        "Sign in to GitHub",
+        "gh auth login --web --git-protocol https --hostname github.com",
+    )
+    .with_note("Open https://github.com/login/device and enter the code it prints.")
 }
 
 pub fn step_request_access() -> NextStep {
-    NextStep::new("Request Prompt Interpreter access", "pdd request-access")
+    NextStep::new("Request Prompt Interpreter access", REQUEST_ACCESS_COMMAND)
+        .with_note(format!("This accepts the Terms of Service: {TERMS_URL}"))
+}
+
+pub fn step_update_access_request() -> NextStep {
+    NextStep::new("Update your access request", REQUEST_ACCESS_COMMAND)
+        .with_note(format!("This accepts the Terms of Service: {TERMS_URL}"))
 }
 
 pub fn step_check_approval() -> NextStep {
@@ -84,17 +115,68 @@ pub fn step_prompt_space() -> NextStep {
     )
 }
 
-pub fn step_install_agent() -> NextStep {
-    NextStep::new("Install a coding agent", "pdd setup --yes --agent codex")
+/// Install step for Codex and Claude Code when either is missing. `skip` holds agents
+/// that already have their own step (a failed install). Without any coding agent the
+/// step is required; otherwise it is recommended.
+pub fn step_install_agents(installed: &[&str], skip: &[&str]) -> Option<NextStep> {
+    let missing: Vec<&str> = ["codex", "claude"]
+        .into_iter()
+        .filter(|id| !installed.contains(id) && !skip.contains(id))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let names = missing
+        .iter()
+        .map(|id| agent_display_name(id))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let tag = if installed.is_empty() {
+        ""
+    } else {
+        " (recommended)"
+    };
+    Some(NextStep::new(
+        format!("Install {names}{tag}"),
+        format!("pdd setup --yes --agent {}", missing.join(",")),
+    ))
 }
 
-/// Numbered `    N. <what>: <command>` lines.
-pub fn format_next_steps(steps: &[NextStep]) -> Vec<String> {
-    steps
-        .iter()
-        .enumerate()
-        .map(|(idx, step)| format!("    {}. {}: {}", idx + 1, step.what, step.command))
+/// Recommended PDD Cloud account step for one installed provider.
+pub fn step_account(provider: &str) -> NextStep {
+    let what = format!("Add a PDD Cloud account for pdd {provider} (recommended, after approval)");
+    match provider {
+        "codex" => NextStep::new(what, "pdd accounts add --provider codex --device-auth")
+            .with_note(
+                "Needs a terminal: open https://auth.openai.com/codex/device and enter the code it prints.",
+            ),
+        "claude" => NextStep::new(what, "pdd accounts add --provider claude").with_note(
+            "Needs a terminal: open the link it prints, sign in, and paste the code back.",
+        ),
+        _ => NextStep::new(what, format!("pdd accounts add --provider {provider}")),
+    }
+}
+
+/// Account steps for installed providers (`codex`, `claude`, `agy` order) that `has_account` rejects.
+pub fn account_steps(installed: &[&str], has_account: impl Fn(&str) -> bool) -> Vec<NextStep> {
+    ["codex", "claude", "agy"]
+        .into_iter()
+        .filter(|p| installed.contains(p) && !has_account(p))
+        .map(step_account)
         .collect()
+}
+
+/// Numbered `    N. <what>: <command>` lines, each note on its own line below `<what>`.
+pub fn format_next_steps(steps: &[NextStep]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (idx, step) in steps.iter().enumerate() {
+        let number = format!("{}. ", idx + 1);
+        lines.push(format!("    {number}{}: {}", step.what, step.command));
+        if let Some(note) = &step.note {
+            lines.push(format!("    {}{note}", " ".repeat(number.len())));
+        }
+    }
+    lines
 }
 
 /// The parseable last line for a run with steps left.
@@ -736,13 +818,48 @@ mod tests {
     }
 
     #[test]
+    fn agent_install_step_is_required_without_agents_recommended_otherwise_and_skips_failed_installs(
+    ) {
+        assert_eq!(
+            step_install_agents(&[], &[]),
+            Some(NextStep::new(
+                "Install Codex and Claude Code",
+                "pdd setup --yes --agent codex,claude"
+            ))
+        );
+        assert_eq!(
+            step_install_agents(&["gemini"], &[]).map(|s| s.what),
+            Some("Install Codex and Claude Code (recommended)".to_string())
+        );
+        assert_eq!(
+            step_install_agents(&["codex"], &[]),
+            Some(NextStep::new(
+                "Install Claude Code (recommended)",
+                "pdd setup --yes --agent claude"
+            ))
+        );
+        assert_eq!(
+            step_install_agents(&[], &["codex"]),
+            Some(NextStep::new(
+                "Install Claude Code",
+                "pdd setup --yes --agent claude"
+            ))
+        );
+        assert_eq!(step_install_agents(&["claude", "codex"], &[]), None);
+    }
+
+    #[test]
     fn next_steps_are_numbered_what_colon_command_lines_with_a_parseable_count() {
-        let lines = format_next_steps(&[step_gh_login(), step_request_access()]);
+        let lines =
+            format_next_steps(&[step_gh_login(), step_prompt_space(), step_request_access()]);
         assert_eq!(
             lines,
             vec![
-                "    1. Sign in to GitHub: gh auth login",
-                "    2. Request Prompt Interpreter access: pdd request-access",
+                "    1. Sign in to GitHub: gh auth login --web --git-protocol https --hostname github.com",
+                "       Open https://github.com/login/device and enter the code it prints.",
+                "    2. Start agents in Prompt Space (after access is approved): pdd setup --prompt-space",
+                "    3. Request Prompt Interpreter access: pdd request-access --accept-terms --use-case personal",
+                "       This accepts the Terms of Service: https://promptdriven.ai/terms-of-service",
             ]
         );
         assert_eq!(steps_left_line(1), "Setup incomplete: 1 step left.");

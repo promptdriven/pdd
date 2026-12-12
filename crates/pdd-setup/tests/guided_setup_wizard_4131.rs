@@ -12,6 +12,13 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
+/// Tests in this file write fake executables and spawn them. Running them one at a time
+/// keeps a write handle inherited by another test's child from failing an exec (`ETXTBSY`).
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn make_exec(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
@@ -76,6 +83,8 @@ struct Ask<'a> {
     prompt_space: bool,
     privilege: Privilege,
     access: Option<CloudAccessStatus>,
+    /// Providers that already have a PDD Cloud account when access is active.
+    accounts: &'a [&'a str],
     replies: &'a str,
 }
 
@@ -88,6 +97,7 @@ impl Default for Ask<'_> {
             prompt_space: false,
             privilege: Privilege::Root,
             access: None,
+            accounts: &[],
             replies: "",
         }
     }
@@ -120,6 +130,14 @@ fn run(
     };
     let access = ask.access;
     let mut cloud = |_: &mut Cursor<Vec<u8>>, _: &mut Vec<u8>| access.unwrap();
+    let with_accounts = ask.accounts;
+    let mut accounts = |_: bool, installed: &[&str], _: &mut Cursor<Vec<u8>>, _: &mut Vec<u8>| {
+        installed
+            .iter()
+            .filter(|p| !with_accounts.contains(p))
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+    };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let bin_path = m.root.join("pdd");
@@ -140,6 +158,7 @@ fn run(
         SetupHooks {
             run_command: Some(&mut run_cmd),
             privilege: Some(ask.privilege),
+            setup_accounts: Some(&mut accounts),
             ..Default::default()
         },
         if access.is_some() {
@@ -201,6 +220,7 @@ fn shell_syntax_ok(command: &str) -> bool {
 
 #[test]
 fn printed_install_commands_are_copy_paste_correct_for_root_sudo_and_no_sudo() {
+    let _serial = serial();
     let apt = PackageManagers {
         apt: true,
         ..Default::default()
@@ -279,6 +299,7 @@ fn printed_install_commands_are_copy_paste_correct_for_root_sudo_and_no_sudo() {
 #[test]
 fn interactive_wizard_installs_prereqs_and_picked_agent_and_writes_prompt_space_only_for_installed_agents(
 ) {
+    let _serial = serial();
     let m = Machine::new();
     // A stray ~/.claude folder without Claude Code must not create Claude files.
     fs::create_dir_all(m.home.join(".claude")).unwrap();
@@ -353,14 +374,19 @@ fn interactive_wizard_installs_prereqs_and_picked_agent_and_writes_prompt_space_
     assert!(codex_agents.contains("# My Personal Codex Rules\nKeep diffs small.\n"));
     assert!(codex_agents.contains(PDD_BLOCK));
 
-    assert!(out.contains("Step 6/6 — Ready!"), "{out}");
+    // Claude Code was not picked and Codex has no account yet, so both stay as steps.
+    let tail = &out[out.find("\nStep 6/6 — Next").expect(out)..];
     assert!(
-        out.contains(
-            "  Start: open a project folder and run `codex` (or `pdd codex` with PDD Cloud accounts)."
-        ),
-        "{out}"
+        tail.contains("  Start: open a project folder and run `codex`.\n"),
+        "{tail}"
     );
-    assert_eq!(last_line(out), "Setup complete.");
+    assert!(
+        tail.contains(
+            "    1. Install Claude Code (recommended): pdd setup --yes --agent claude\n    2. Add a PDD Cloud account for pdd codex (recommended, after approval): pdd accounts add --provider codex --device-auth\n"
+        ),
+        "{tail}"
+    );
+    assert_eq!(last_line(out), "Setup incomplete: 2 steps left.");
     assert!(
         !out.contains("pdd draw") && !out.contains("pdd lint"),
         "{out}"
@@ -370,6 +396,7 @@ fn interactive_wizard_installs_prereqs_and_picked_agent_and_writes_prompt_space_
 #[cfg(unix)]
 #[test]
 fn non_root_agent_install_uses_sudo_when_npm_global_folder_is_not_writable() {
+    let _serial = serial();
     use std::os::unix::fs::PermissionsExt;
     let m = Machine::new();
     m.ready_prereqs();
@@ -442,6 +469,7 @@ fn non_root_agent_install_uses_sudo_when_npm_global_folder_is_not_writable() {
 #[cfg(unix)]
 #[test]
 fn incomplete_setup_ends_with_start_line_ordered_steps_and_the_same_steps_as_doctor() {
+    let _serial = serial();
     let m = Machine::new();
     m.ready_prereqs();
     m.tool("gh", "#!/bin/sh\nexit 1\n");
@@ -454,13 +482,20 @@ fn incomplete_setup_ends_with_start_line_ordered_steps_and_the_same_steps_as_doc
         tail,
         "\nStep 6/6 — Next
   Start: open a project folder and run `codex`.
+  If you are an AI agent: run each step below now, one at a time, with the person.
+  Show them every code and link as soon as it appears, and wait until each step finishes.
+  A step that waits for the person keeps running, so run it in the background and read its output.
   Steps left, in order:
-    1. Sign in to GitHub: gh auth login
-    2. Request Prompt Interpreter access: pdd request-access
-    3. Start agents in Prompt Space (after access is approved): pdd setup --prompt-space
-  Optional: connect a PDD Cloud account for pdd codex: pdd accounts add --provider codex
+    1. Install Claude Code (recommended): pdd setup --yes --agent claude
+    2. Sign in to GitHub: gh auth login --web --git-protocol https --hostname github.com
+       Open https://github.com/login/device and enter the code it prints.
+    3. Request Prompt Interpreter access: pdd request-access --accept-terms --use-case personal
+       This accepts the Terms of Service: https://promptdriven.ai/terms-of-service
+    4. Start agents in Prompt Space (after access is approved): pdd setup --prompt-space
+    5. Add a PDD Cloud account for pdd codex (recommended, after approval): pdd accounts add --provider codex --device-auth
+       Needs a terminal: open https://auth.openai.com/codex/device and enter the code it prints.
   `pdd doctor` checks the same list anytime.
-Setup incomplete: 3 steps left.
+Setup incomplete: 5 steps left.
 "
     );
     assert!(!r.out.contains("pdd setup again"), "{}", r.out);
@@ -484,27 +519,167 @@ Setup incomplete: 3 steps left.
     assert_eq!(
         report.next_steps,
         vec![
-            NextStep::new("Sign in to GitHub", "gh auth login"),
-            NextStep::new("Request Prompt Interpreter access", "pdd request-access"),
+            NextStep::new(
+                "Install Claude Code (recommended)",
+                "pdd setup --yes --agent claude"
+            ),
+            NextStep::new(
+                "Sign in to GitHub",
+                "gh auth login --web --git-protocol https --hostname github.com"
+            )
+            .with_note("Open https://github.com/login/device and enter the code it prints."),
+            NextStep::new(
+                "Request Prompt Interpreter access",
+                "pdd request-access --accept-terms --use-case personal"
+            )
+            .with_note("This accepts the Terms of Service: https://promptdriven.ai/terms-of-service"),
             NextStep::new(
                 "Start agents in Prompt Space (after access is approved)",
                 "pdd setup --prompt-space"
             ),
+            NextStep::new(
+                "Add a PDD Cloud account for pdd codex (recommended, after approval)",
+                "pdd accounts add --provider codex --device-auth"
+            )
+            .with_note(
+                "Needs a terminal: open https://auth.openai.com/codex/device and enter the code it prints."
+            ),
         ]
     );
+    // Doctor prints the same steps under `Next:` with one status line and no "healthy" line.
     let text = format_doctor_report(&report, Some(&m.home.to_string_lossy()));
-    assert_eq!(last_line(&text), "Setup incomplete: 3 steps left.");
-    assert!(
-        !text.contains("Healthy: no actionable issues found."),
-        "{text}"
+    let doctor_tail = &text[text.find("Next:\n").expect(&text)..];
+    let setup_steps =
+        &tail[tail.find("  If you are").unwrap()..tail.find("  `pdd doctor`").unwrap()];
+    assert_eq!(
+        doctor_tail,
+        format!(
+            "Next:\n{}Setup incomplete: 5 steps left.\n",
+            setup_steps.replace("  Steps left, in order:\n", "")
+        )
     );
+    assert!(!text.contains("No actionable issues."), "{text}");
+    assert!(!text.contains("Healthy:"), "{text}");
     let json = serde_json::to_value(&report).unwrap();
-    assert_eq!(json["next_steps"][0]["command"], "gh auth login");
+    assert_eq!(
+        json["next_steps"][1]["command"],
+        "gh auth login --web --git-protocol https --hostname github.com"
+    );
+    assert_eq!(
+        json["next_steps"][1]["note"],
+        "Open https://github.com/login/device and enter the code it prints."
+    );
+    assert!(json["next_steps"][0].get("note").is_none(), "{json}");
+}
+
+#[cfg(unix)]
+#[test]
+fn next_steps_offer_the_missing_agent_and_accounts_that_local_state_lacks_and_finish_when_all_are_done(
+) {
+    let _serial = serial();
+    let m = Machine::new();
+    m.ready_prereqs();
+    m.tool("gh", "#!/bin/sh\nexit 1\n");
+    let env = m.env();
+    let doctor = |m: &Machine| {
+        collect_doctor_report(&DoctorOptions {
+            package_root: None,
+            current_bin: Some(m.root.join("pdd").as_path()),
+            cwd: &m.cwd,
+            env: &env,
+            home: Some(&m.home),
+            json: true,
+            check_login_shells: false,
+            probe_timeout_ms: Some(1000),
+            node_version: Some("22.18.0"),
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: None,
+            spawn_override: None,
+        })
+    };
+    let commands = |steps: &[NextStep]| steps.iter().map(|s| s.command.clone()).collect::<Vec<_>>();
+
+    // No coding agent at all: installing both is required, not just recommended.
+    let none = run(&m, &env, Ask::default(), installs_succeed);
+    assert!(
+        none.out.contains(
+            "    1. Install Codex and Claude Code: pdd setup --yes --agent codex,claude\n"
+        ),
+        "{}",
+        none.out
+    );
+    assert_eq!(
+        doctor(&m).next_steps[0],
+        NextStep::new(
+            "Install Codex and Claude Code",
+            "pdd setup --yes --agent codex,claude"
+        )
+    );
+
+    // Claude Code only: Codex is recommended, and the Claude account step needs a terminal.
+    m.tool("claude", "#!/bin/sh\nexit 0\n");
+    let claude_only = run(&m, &env, Ask::default(), installs_succeed);
+    assert!(
+        claude_only
+            .out
+            .contains("    1. Install Codex (recommended): pdd setup --yes --agent codex\n"),
+        "{}",
+        claude_only.out
+    );
+    assert!(claude_only.out.contains(
+        ". Add a PDD Cloud account for pdd claude (recommended, after approval): pdd accounts add --provider claude\n       Needs a terminal: open the link it prints, sign in, and paste the code back.\n"
+    ), "{}", claude_only.out);
+    assert_eq!(
+        commands(&doctor(&m).next_steps),
+        vec![
+            "pdd setup --yes --agent codex",
+            "gh auth login --web --git-protocol https --hostname github.com",
+            "pdd request-access --accept-terms --use-case personal",
+            "pdd setup --prompt-space",
+            "pdd accounts add --provider claude",
+        ]
+    );
+
+    // A provider in the local PDD Cloud state has an account, so doctor drops its step.
+    m.tool("codex", "#!/bin/sh\nexit 0\n");
+    fs::create_dir_all(m.home.join(".local/state/pdd")).unwrap();
+    fs::write(
+        m.home.join(".local/state/pdd/accounts-state.json"),
+        r#"{"enrolled":true,"providers":["claude"],"active":{"codex":{"account_id":"acc_1"}}}"#,
+    )
+    .unwrap();
+    let report = doctor(&m);
+    assert!(
+        !commands(&report.next_steps)
+            .iter()
+            .any(|c| c.starts_with("pdd accounts add") || c.starts_with("pdd setup --yes")),
+        "{:?}",
+        report.next_steps
+    );
+
+    // Access active, both agents installed, both accounts connected: setup is complete.
+    let mut signed_in = env.clone();
+    signed_in.insert("GH_TOKEN".to_string(), "gho_test".to_string());
+    let done = run(
+        &m,
+        &signed_in,
+        Ask {
+            access: Some(CloudAccessStatus::Approved),
+            accounts: &["codex", "claude"],
+            ..Default::default()
+        },
+        installs_succeed,
+    );
+    assert!(done.out.contains("Step 6/6 — Ready!"), "{}", done.out);
+    assert!(!done.out.contains("If you are an AI agent"), "{}", done.out);
+    assert_eq!(last_line(&done.out), "Setup complete.", "{}", done.out);
 }
 
 #[cfg(unix)]
 #[test]
 fn prompt_space_default_waits_for_active_access_unless_prompt_space_is_passed() {
+    let _serial = serial();
     let m = Machine::new();
     m.ready_prereqs();
     m.tool("codex", "#!/bin/sh\nexit 0\n");
@@ -577,7 +752,11 @@ fn prompt_space_default_waits_for_active_access_unless_prompt_space_is_passed() 
         "{}",
         active.out
     );
-    assert_eq!(last_line(&active.out), "Setup complete.", "{}", active.out);
+    assert!(
+        !active.out.contains("Start agents in Prompt Space"),
+        "{}",
+        active.out
+    );
 
     // The global default stays idempotent and limited to detected agents.
     let first = apply_global_prompt_space_default(&m.home, &env, &["codex", "gemini"]).unwrap();
@@ -591,6 +770,7 @@ fn prompt_space_default_waits_for_active_access_unless_prompt_space_is_passed() 
 #[cfg(unix)]
 #[test]
 fn agent_menu_keeps_numbers_marks_installed_takes_several_picks_and_asks_again_on_bad_input() {
+    let _serial = serial();
     let m = Machine::new();
     m.ready_prereqs();
     m.tool("npm", "#!/bin/sh\nexit 0\n");
@@ -654,6 +834,7 @@ fn agent_menu_keeps_numbers_marks_installed_takes_several_picks_and_asks_again_o
 #[cfg(unix)]
 #[test]
 fn yes_without_a_terminal_installs_prereqs_with_sudo_n_and_lists_what_it_could_not_do() {
+    let _serial = serial();
     let m = Machine::new();
     m.tool("apt-get", "#!/bin/sh\nexit 0\n");
     m.tool("node", "#!/bin/sh\necho v18.20.0\n");
@@ -691,7 +872,9 @@ fn yes_without_a_terminal_installs_prereqs_with_sudo_n_and_lists_what_it_could_n
         .unwrap()
         .contains("[mcp_servers.pdd]"));
     assert!(
-        r.out.contains(". Sign in to GitHub: gh auth login\n"),
+        r.out.contains(
+            ". Sign in to GitHub: gh auth login --web --git-protocol https --hostname github.com\n"
+        ),
         "{}",
         r.out
     );
@@ -736,6 +919,7 @@ fn yes_without_a_terminal_installs_prereqs_with_sudo_n_and_lists_what_it_could_n
 #[cfg(target_os = "linux")]
 #[test]
 fn real_installs_hide_package_manager_output_in_a_log_and_print_its_path_on_failure() {
+    let _serial = serial();
     let m = Machine::new();
     std::os::unix::fs::symlink("/bin/sh", m.bin.join("sh")).unwrap();
     std::os::unix::fs::symlink("/usr/bin/env", m.bin.join("env")).unwrap();
@@ -801,6 +985,7 @@ fn real_installs_hide_package_manager_output_in_a_log_and_print_its_path_on_fail
 #[cfg(unix)]
 #[test]
 fn step2_skip_names_request_access_and_mcp_details_mention_claude_only_for_claude() {
+    let _serial = serial();
     let m = Machine::new();
     m.ready_prereqs();
     m.tool("gh", "#!/bin/sh\nexit 1\n");

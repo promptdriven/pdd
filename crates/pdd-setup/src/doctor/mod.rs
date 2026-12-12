@@ -8,9 +8,9 @@ pub use checks::{
 };
 
 use crate::guided::{
-    detect_installed_agents, detect_privilege, format_next_steps, prereq_step,
-    prompt_space_missing, step_check_approval, step_gh_login, step_install_agent,
-    step_prompt_space, step_request_access, steps_left_line, NextStep,
+    account_steps, detect_installed_agents, detect_privilege, format_next_steps, prereq_step,
+    prompt_space_missing, step_check_approval, step_gh_login, step_install_agents,
+    step_prompt_space, step_request_access, steps_left_line, NextStep, AGENT_GUIDE,
 };
 use crate::install::path_diag::{
     clean_diag_text, diagnose_host_installs, resolve_safe_home, shorten_home_path,
@@ -1240,9 +1240,7 @@ fn doctor_next_steps(
         steps.push(prereq_step("gh", privilege, env));
     }
     let agents = detect_installed_agents(home, env);
-    if agents.is_empty() {
-        steps.push(step_install_agent());
-    }
+    steps.extend(step_install_agents(&agents, &[]));
     let ps_missing = !agents.is_empty() && prompt_space_missing(home, env, &agents);
     if !gh.authenticated {
         steps.push(step_gh_login());
@@ -1253,7 +1251,50 @@ fn doctor_next_steps(
     if ps_missing {
         steps.push(step_prompt_space());
     }
+    let with_account = providers_with_local_account(env, home);
+    steps.extend(account_steps(&agents, |p| {
+        with_account.iter().any(|q| q == p)
+    }));
     steps
+}
+
+/// Providers that the local PDD Cloud state lists (`providers`, an `active` entry, or an
+/// `accounts` item).
+fn providers_with_local_account(env: &BTreeMap<String, String>, home: &Path) -> Vec<String> {
+    let mut env_copy = env.clone();
+    if !home.as_os_str().is_empty() {
+        env_copy
+            .entry("HOME".to_string())
+            .or_insert_with(|| home.to_string_lossy().into_owned());
+    }
+    let state_base = resolve_pdd_state_base(&env_copy);
+    if state_base.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let Some(state) = read_json_object_quiet(&state_base.join("accounts-state.json")) else {
+        return Vec::new();
+    };
+    let mut providers: Vec<String> = state
+        .get("providers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    if let Some(active) = state.get("active").and_then(Value::as_object) {
+        providers.extend(active.keys().cloned());
+    }
+    providers.extend(
+        state
+            .get("accounts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|account| account.get("provider").and_then(Value::as_str))
+            .map(str::to_string),
+    );
+    providers
 }
 
 pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String {
@@ -1723,10 +1764,8 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
             lines.push("Healthy: no actionable issues found.".to_string());
         }
     } else {
-        if report.ok {
-            lines.push("No actionable issues.".to_string());
-        }
         lines.push("Next:".to_string());
+        lines.extend(AGENT_GUIDE.iter().map(|line| format!("  {line}")));
         lines.extend(format_next_steps(&report.next_steps));
         lines.push(steps_left_line(report.next_steps.len()));
     }

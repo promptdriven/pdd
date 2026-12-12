@@ -1002,7 +1002,11 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
         "{text_mcp}"
     );
 
-    // Everything ready (git + node + GH_TOKEN + Approved + yes=true MCP + claude CLI) -> Ready!
+    // Everything ready (git + node + GH_TOKEN + Approved + yes=true MCP + Claude Code and
+    // Codex, each with a PDD Cloud account) -> Ready!
+    write_exec(&bin.join("codex"), "#!/bin/sh\nexit 0\n");
+    let mut all_accounts =
+        |_: bool, _: &[&str], _: &mut Cursor<Vec<u8>>, _: &mut Vec<u8>| Vec::<String>::new();
     let mut out_ready = Vec::new();
     let mut err_ready = Vec::new();
     let code_ready = run_setup_with_cloud_status(
@@ -1019,7 +1023,10 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
             agents: &[],
             prompt_space: false,
         },
-        SetupHooks::default(),
+        SetupHooks {
+            setup_accounts: Some(&mut all_accounts),
+            ..Default::default()
+        },
         Some(&mut approved_hook),
         Cursor::new(Vec::<u8>::new()),
         &mut out_ready,
@@ -1037,6 +1044,7 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
 
     // Missing GH_TOKEN / gh AND missing agent CLI -> Needs action!
     fs::remove_file(bin.join("claude")).unwrap();
+    fs::remove_file(bin.join("codex")).unwrap();
     let mut env_no_gh = env.clone();
     env_no_gh.remove("GH_TOKEN");
     let mut out_no_gh = Vec::new();
@@ -1063,7 +1071,8 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
     assert!(!text_no_gh.contains("Step 6/6 — Ready!"), "{text_no_gh}");
     assert!(
         text_no_gh.contains("Sign in to GitHub: gh auth login")
-            && text_no_gh.contains("Install a coding agent: pdd setup --yes --agent codex"),
+            && text_no_gh
+                .contains("Install Codex and Claude Code: pdd setup --yes --agent codex,claude"),
         "{text_no_gh}"
     );
 }
