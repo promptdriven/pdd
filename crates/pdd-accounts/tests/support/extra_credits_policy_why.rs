@@ -1,5 +1,5 @@
 // Integration tests for Extra Credits batch runner fix, launch notices,
-// UI visibility (owner-only balance), `pdd accounts policy`, and `pdd accounts why`.
+// UI visibility (balance for owner and teammates), `pdd accounts policy`, and `pdd accounts why`.
 
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
 use pdd_accounts::leases::{select_cloud_pool_login, SelectCloudPoolOptions};
@@ -441,7 +441,7 @@ fn codex_and_claude_launch_forward_credit_flags_and_print_paid_credits_and_fallb
 }
 
 #[test]
-fn accounts_status_and_list_show_extra_credits_reset_mode_and_hide_borrower_balance() {
+fn accounts_status_and_list_show_extra_credits_reset_mode_and_borrower_balance() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("home");
     let cwd = dir.path().join("repo");
@@ -523,13 +523,8 @@ fn accounts_status_and_list_show_extra_credits_reset_mode_and_hide_borrower_bala
         list_res.message()
     );
     assert!(
-        list_res.message().contains("ready (credits)"),
+        list_res.message().contains("ready (credits: 555.55)"),
         "list={}",
-        list_res.message()
-    );
-    assert!(
-        !list_res.message().contains("555.55"),
-        "borrower balance must never appear in list: {}",
         list_res.message()
     );
 
@@ -553,11 +548,11 @@ fn accounts_status_and_list_show_extra_credits_reset_mode_and_hide_borrower_bala
     );
     assert!(st.contains("reset-credits: expiring_only"), "status={st}");
     assert!(
-        !st.contains("555.55"),
-        "borrower balance must never appear in status: {st}"
+        st.contains("extra-credits eligible (balance: 555.55)"),
+        "status={st}"
     );
 
-    // 3. `pdd accounts status --json` must strip non-owner balance
+    // 3. `pdd accounts status --json` shows the teammate balance too
     let mut json_opts = BTreeMap::new();
     json_opts.insert("--json".to_string(), AccountsOptionValue::Flag(true));
     let status_json_res = run_accounts_cli(&AccountsCliInput {
@@ -572,8 +567,8 @@ fn accounts_status_and_list_show_extra_credits_reset_mode_and_hide_borrower_bala
     });
     assert_eq!(status_json_res.exit_code(), 0);
     assert!(
-        !status_json_res.message().contains("555.55"),
-        "status --json must strip borrower balance: {}",
+        status_json_res.message().contains("555.55"),
+        "status --json must show borrower balance: {}",
         status_json_res.message()
     );
     assert!(status_json_res.message().contains("18.75"));

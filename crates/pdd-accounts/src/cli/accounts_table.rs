@@ -596,7 +596,7 @@ pub fn render_accounts_table(
                 let extra_credits = if sign_in {
                     None
                 } else {
-                    extract_extra_credits_display(account, owned)
+                    extract_extra_credits_display(account)
                 };
                 let (status, status_color) = if sign_in {
                     ("sign in".to_string(), Some(31))
@@ -608,16 +608,23 @@ pub fn render_accounts_table(
                         .map(|i| STATUS_COLORS[i]);
                     match ec.indicator {
                         ExtraCreditsIndicator::Active => {
-                            let label = match ec.owner_balance {
+                            let label = match ec.balance {
                                 Some(bal) => format!("extra-credits ({bal})"),
                                 None => "extra-credits".to_string(),
                             };
                             (label, Some(36))
                         }
                         ExtraCreditsIndicator::Eligible => {
-                            let label = match ec.owner_balance {
+                            let label = match ec.balance {
                                 Some(bal) => format!("{base} (credits: {bal})"),
                                 None => format!("{base} (credits)"),
+                            };
+                            (label, base_color)
+                        }
+                        ExtraCreditsIndicator::Off => {
+                            let label = match ec.balance {
+                                Some(bal) => format!("{base} (credits: {bal}, off)"),
+                                None => base,
                             };
                             (label, base_color)
                         }
@@ -1602,7 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn extra_credits_indicator_shows_balance_only_for_owner() {
+    fn extra_credits_indicator_shows_balance_to_owner_and_teammates() {
         let owner_active = json!({
             "account_id": "cx-own",
             "label": "cx-own",
@@ -1624,8 +1631,18 @@ mod tests {
             "overage_credits": { "enabled": true, "balance": 99.99 },
             "paid_credits_policy": { "enabled": true }
         });
+        let borrower_off = json!({
+            "account_id": "cx-off",
+            "label": "cx-off",
+            "provider": "codex",
+            "state": "cooling",
+            "is_owner": false,
+            "owner_login": "teammate",
+            "overage_credits": { "enabled": true, "balance": 46343.53 },
+            "paid_credits_policy": { "enabled": false }
+        });
         let out = render_accounts_table(
-            &[owner_active, borrower_eligible],
+            &[owner_active, borrower_eligible, borrower_off],
             &[],
             &Map::new(),
             &BTreeMap::new(),
@@ -1633,10 +1650,10 @@ mod tests {
             false,
         );
         assert!(out.contains("extra-credits (42.50)"), "out={out}");
-        assert!(out.contains("ready (credits)"), "out={out}");
+        assert!(out.contains("ready (credits: 99.99)"), "out={out}");
         assert!(
-            !out.contains("99.99"),
-            "borrower must never see owner balance: {out}"
+            out.contains("cooling (credits: 46343.53, off)"),
+            "out={out}"
         );
     }
 }

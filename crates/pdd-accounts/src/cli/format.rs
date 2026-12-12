@@ -482,12 +482,14 @@ pub fn format_agy_select_hint(label: Option<&str>) -> String {
 pub enum ExtraCreditsIndicator {
     Active,
     Eligible,
+    /// A balance is known, but extra credits are not switched on.
+    Off,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtraCreditsDisplay {
     pub indicator: ExtraCreditsIndicator,
-    pub owner_balance: Option<String>,
+    pub balance: Option<String>,
 }
 
 pub fn format_credit_amount(value: f64) -> String {
@@ -503,18 +505,40 @@ pub fn format_credit_amount(value: f64) -> String {
 }
 
 /// Extract extra-credits visibility metadata for an account.
-/// Owner balance is ONLY populated when `is_owner` is `true` so borrower views
-/// never display an owner's balance.
-pub fn extract_extra_credits_display(
-    account: &Value,
-    is_owner: bool,
-) -> Option<ExtraCreditsDisplay> {
+/// Everyone who can see the seat sees its balance.
+pub fn extract_extra_credits_display(account: &Value) -> Option<ExtraCreditsDisplay> {
     let funding_mode = account.get("funding_mode").and_then(Value::as_str);
     let overage = account.get("overage_credits").and_then(Value::as_object);
     let policy = account
         .get("paid_credits_policy")
         .or_else(|| account.get("policy"))
         .and_then(Value::as_object);
+
+    let balance = overage.and_then(|o| {
+        if o.get("unlimited").and_then(Value::as_bool) == Some(true) {
+            return Some("unlimited".to_string());
+        }
+        if let Some(raw) = o.get("balance") {
+            if let Some(s) = raw.as_str() {
+                let clean = pdd_infra::redact::redact_secrets(&sanitize_status_text(Some(s)), &[])
+                    .trim()
+                    .to_string();
+                if !clean.is_empty() {
+                    return Some(clean);
+                }
+            } else if let Some(n) = raw.as_f64().filter(|v| v.is_finite()) {
+                return Some(format_credit_amount(n));
+            }
+        }
+        if let Some(micro) = o
+            .get("balance_micro")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        {
+            return Some(format_credit_amount(micro / 1_000_000.0));
+        }
+        None
+    });
 
     let indicator = match funding_mode {
         Some("paid_active") => ExtraCreditsIndicator::Active,
@@ -529,9 +553,9 @@ pub fn extract_extra_credits_display(
                 .and_then(Value::as_bool)
                 == Some(true);
             if !(overage_enabled && policy_enabled) {
-                return None;
-            }
-            if overage
+                balance.as_ref()?;
+                ExtraCreditsIndicator::Off
+            } else if overage
                 .and_then(|o| o.get("active_now"))
                 .and_then(Value::as_bool)
                 == Some(true)
@@ -543,41 +567,7 @@ pub fn extract_extra_credits_display(
         }
     };
 
-    let owner_balance = if !is_owner {
-        None
-    } else {
-        overage.and_then(|o| {
-            if o.get("unlimited").and_then(Value::as_bool) == Some(true) {
-                return Some("unlimited".to_string());
-            }
-            if let Some(raw) = o.get("balance") {
-                if let Some(s) = raw.as_str() {
-                    let clean =
-                        pdd_infra::redact::redact_secrets(&sanitize_status_text(Some(s)), &[])
-                            .trim()
-                            .to_string();
-                    if !clean.is_empty() {
-                        return Some(clean);
-                    }
-                } else if let Some(n) = raw.as_f64().filter(|v| v.is_finite()) {
-                    return Some(format_credit_amount(n));
-                }
-            }
-            if let Some(micro) = o
-                .get("balance_micro")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite())
-            {
-                return Some(format_credit_amount(micro / 1_000_000.0));
-            }
-            None
-        })
-    };
-
-    Some(ExtraCreditsDisplay {
-        indicator,
-        owner_balance,
-    })
+    Some(ExtraCreditsDisplay { indicator, balance })
 }
 
 /// Extract optional `reset_credits_mode` (`"auto"`, `"expiring_only"`, `"manual"`)
@@ -590,23 +580,6 @@ pub fn extract_reset_credits_mode(account: &Value) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-}
-
-/// Defense-in-depth: strip owner balance fields from `overage_credits` when the
-/// current caller does not own the account.
-pub fn strip_non_owner_overage_balance(account: &mut Map<String, Value>, is_owner: bool) {
-    if is_owner {
-        return;
-    }
-    if let Some(overage) = account
-        .get_mut("overage_credits")
-        .and_then(Value::as_object_mut)
-    {
-        overage.remove("balance");
-        overage.remove("balance_micro");
-        overage.remove("used_micro");
-        overage.remove("limit_micro");
-    }
 }
 
 #[cfg(test)]

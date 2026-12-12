@@ -7,7 +7,6 @@ use super::format::{
     account_display_state, compute_left_percent, extract_extra_credits_display,
     extract_reset_credits_mode, sanitize_status_text, ExtraCreditsIndicator,
 };
-use super::share::is_owned_account;
 use crate::cloud::state::{read_cloud_accounts_state, CloudAccountsState};
 use crate::core::types::parse_iso_to_epoch_ms;
 use pdd_infra::redact::{redact_json_value, redact_secrets};
@@ -231,11 +230,10 @@ fn build_ranked_seat(
     let reset_credits_mode = extract_reset_credits_mode(account).map(String::from);
     let score = extract_rotation_score(account, advisory);
 
-    let owned = is_owned_account(account);
     let extra_credits = if state == "reauth_required" {
         None
     } else {
-        extract_extra_credits_display(account, owned)
+        extract_extra_credits_display(account)
     };
 
     let badge = advisory
@@ -282,13 +280,13 @@ fn build_ranked_seat(
             reasons.push("safe to reset".to_string());
         }
     }
-    if let Some(ref ec) = extra_credits {
-        match ec.indicator {
-            ExtraCreditsIndicator::Active => reasons.push("extra-credits active".to_string()),
-            ExtraCreditsIndicator::Eligible => reasons.push("extra-credits eligible".to_string()),
+    match extra_credits.as_ref().map(|ec| ec.indicator) {
+        Some(ExtraCreditsIndicator::Active) => reasons.push("extra-credits active".to_string()),
+        Some(ExtraCreditsIndicator::Eligible) => reasons.push("extra-credits eligible".to_string()),
+        _ if funding_mode.as_deref() == Some("paid_blocked") => {
+            reasons.push("extra-credits blocked".to_string());
         }
-    } else if funding_mode.as_deref() == Some("paid_blocked") {
-        reasons.push("extra-credits blocked".to_string());
+        _ => {}
     }
     if let Some(ref mode) = reset_credits_mode {
         if matches!(mode.as_str(), "auto" | "expiring_only") {

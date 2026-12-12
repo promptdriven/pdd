@@ -3,11 +3,8 @@
 //! `pdd accounts policy <LABEL>` — inspect or update extra-credits and
 //! reset-credits policy for a PDD Cloud account.
 
-use super::format::{
-    extract_reset_credits_mode, format_credit_amount, sanitize_status_text,
-    strip_non_owner_overage_balance,
-};
-use super::share::{is_owned_account, resolve_account};
+use super::format::{extract_reset_credits_mode, format_credit_amount, sanitize_status_text};
+use super::share::resolve_account;
 use crate::cloud::client::update_cloud_account_policy;
 use crate::core::types::CloudAccountsError;
 use pdd_infra::redact::{redact_json_value, redact_secrets};
@@ -278,13 +275,10 @@ pub fn run_policy_command(
         .get("provider")
         .and_then(Value::as_str)
         .unwrap_or("codex");
-    let owned = is_owned_account(account);
 
     if patch.is_empty() {
         let view = extract_policy_view(&[account]);
         if input.json {
-            let mut acc_obj = account.as_object().cloned().unwrap_or_default();
-            strip_non_owner_overage_balance(&mut acc_obj, owned);
             let payload = json!({
                 "account_id": acc_id,
                 "label": acc_label,
@@ -310,13 +304,7 @@ pub fn run_policy_command(
     }
 
     let patch_val = Value::Object(patch);
-    let mut reply = update_cloud_account_policy(acc_id, &patch_val, input.cwd, input.env, 20_000)?;
-    if let Some(obj) = reply.as_object_mut() {
-        strip_non_owner_overage_balance(obj, owned);
-        if let Some(acc_obj) = obj.get_mut("account").and_then(Value::as_object_mut) {
-            strip_non_owner_overage_balance(acc_obj, owned);
-        }
-    }
+    let reply = update_cloud_account_policy(acc_id, &patch_val, input.cwd, input.env, 20_000)?;
 
     if input.json {
         let body = serde_json::to_string_pretty(&redact_json_value(&reply, &[]))

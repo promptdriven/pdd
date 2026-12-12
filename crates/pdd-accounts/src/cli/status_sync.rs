@@ -8,15 +8,14 @@ use super::enroll::{apply_materialized_lease, has_local_materialized_file};
 use super::format::{
     account_display_state, account_email_metadata, extract_extra_credits_display,
     extract_reset_credits_mode, format_expiry_remaining, format_seat_access, format_status_quota,
-    format_utc_timestamp, sanitize_status_text, strip_non_owner_overage_balance,
-    with_left_percent_active_map, with_left_percent_fields, ExtraCreditsIndicator,
+    format_utc_timestamp, sanitize_status_text, with_left_percent_active_map,
+    with_left_percent_fields, ExtraCreditsIndicator,
 };
 use super::reset_advisory::{
     extract_account_billing_status, extract_account_reset_credits, summarize_accounts_reset_status,
     AccountBillingStatus, ResetStatusSummary,
 };
 use super::share::fetch_accounts_list;
-use super::share::is_owned_account;
 use crate::cloud::classify::{
     extract_error_account_id, is_local_reauth_unresolved, is_reauth_required_account,
     is_reauth_required_error,
@@ -937,14 +936,14 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
                 let resets_line =
                     extract_account_reset_credits(seat_source, ctx.now_ms).format_countdown();
                 let billing_line = extract_account_billing_status(seat_source).format_line();
-                let owned = is_owned_account(seat_source);
-                let extra_credits_line = extract_extra_credits_display(seat_source, owned)
+                let extra_credits_line = extract_extra_credits_display(seat_source)
                     .map(|ec| {
                         let status_word = match ec.indicator {
                             ExtraCreditsIndicator::Active => "active",
                             ExtraCreditsIndicator::Eligible => "eligible",
+                            ExtraCreditsIndicator::Off => "off",
                         };
-                        match ec.owner_balance {
+                        match ec.balance {
                             Some(bal) => format!("{status_word} (balance: {bal})"),
                             None => status_word.to_string(),
                         }
@@ -1059,14 +1058,14 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
         .accessible
         .iter()
         .filter_map(|acc| {
-            let owned = is_owned_account(acc);
             let mut tags = Vec::new();
-            if let Some(ec) = extract_extra_credits_display(acc, owned) {
+            if let Some(ec) = extract_extra_credits_display(acc) {
                 let word = match ec.indicator {
                     ExtraCreditsIndicator::Active => "extra-credits active",
                     ExtraCreditsIndicator::Eligible => "extra-credits eligible",
+                    ExtraCreditsIndicator::Off => "extra-credits off",
                 };
-                match ec.owner_balance {
+                match ec.balance {
                     Some(bal) => tags.push(format!("{word} (balance: {bal})")),
                     None => tags.push(word.to_string()),
                 }
@@ -1307,7 +1306,6 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
                     .map(|s| Value::String(s.to_string()))
                     .unwrap_or(Value::Null),
             );
-            strip_non_owner_overage_balance(&mut obj, is_owned_account(acc));
             with_left_percent_fields(&Value::Object(obj))
         })
         .collect();
