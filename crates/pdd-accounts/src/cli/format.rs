@@ -570,7 +570,7 @@ pub fn extract_extra_credits_display(account: &Value) -> Option<ExtraCreditsDisp
     let indicator = match funding_mode {
         Some("paid_active") => ExtraCreditsIndicator::Active,
         Some("paid_eligible") => ExtraCreditsIndicator::Eligible,
-        _ if !policy_enabled => ExtraCreditsIndicator::Off,
+        _ if !policy_enabled || !flag("enabled") => ExtraCreditsIndicator::Off,
         Some("paid_blocked") => ExtraCreditsIndicator::Blocked,
         _ if flag("active_now") => ExtraCreditsIndicator::Active,
         _ => ExtraCreditsIndicator::Eligible,
