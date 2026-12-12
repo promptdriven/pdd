@@ -9,25 +9,28 @@ pub mod enroll;
 mod enroll_upload;
 pub mod format;
 pub mod import_auth;
+pub mod policy;
 pub mod pty_rotate;
 pub mod reset;
 pub mod reset_advisory;
 pub mod share;
 pub mod status_sync;
+pub mod why;
 
 use accounts_table::render_accounts_table;
 use auto_switch::{
     cleanup_installed_auto_switch_blocks, format_auto_switch_cleanup_notice, run_auto_command,
 };
 use enroll::{
-    apply_materialized_lease, enroll_or_import_account, has_local_materialized_file,
-    EnrollCommandInput,
+    apply_materialized_lease, apply_materialized_lease_with_selection, enroll_or_import_account,
+    has_local_materialized_file, EnrollCommandInput,
 };
 use format::{
     account_display_state, account_email_metadata, account_provider_email,
     format_account_quota_summary, format_agy_select_hint, quote_shell_arg_portable, sanitize_label,
     sanitize_status_text, with_left_percent_active_map, with_left_percent_fields,
 };
+use policy::{run_policy_command, PolicyCommandInput};
 use pty_rotate::run_interactive_codex_with_auto_rotate;
 use reset::{run_reset_command, ResetCommandInput};
 use share::{
@@ -38,6 +41,7 @@ use status_sync::{
     reconcile_listed_state, run_status_command, run_sync_command, sync_state_after_account_removal,
     SyncCommandInput,
 };
+use why::render_accounts_why;
 
 use crate::cloud::classify::{
     extract_error_account_id, is_local_reauth_unresolved, is_reauth_required_account,
@@ -49,7 +53,7 @@ use crate::cloud::client::{
 };
 use crate::cloud::state::{
     mark_local_account_reauth_required, read_cloud_accounts_state, write_cloud_accounts_state,
-    StateUpdate,
+    SaveLeaseMetadataOptions, StateUpdate,
 };
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
@@ -191,13 +195,16 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
         if let Some(owner) = account.get("is_owner").and_then(Value::as_bool) {
             entry.insert("is_owner".to_string(), Value::Bool(owner));
         }
+        let explicit_pin = opt_flag(input.options, "--pin");
         let acc_state = account
             .get("state")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("ready");
+        let hard_pin = explicit_pin || acc_state == "cooling";
         entry.insert("state".to_string(), Value::String(acc_state.to_string()));
-        entry.insert("auto_rotate".to_string(), Value::Bool(false));
+        entry.insert("auto_rotate".to_string(), Value::Bool(!hard_pin));
+        entry.insert("pinned_while_cooling".to_string(), Value::Bool(hard_pin));
         entry.insert("materialized_local".to_string(), Value::Bool(false));
         for key in [
             "five_hour_used_percent",
@@ -247,6 +254,8 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
         invalidate_shared_agy_lease(input.env);
         let cooling_note = if acc_state == "cooling" {
             " (pinned while cooling)"
+        } else if explicit_pin {
+            " (pinned)"
         } else {
             ""
         };
@@ -262,13 +271,22 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
             ),
         ));
     }
+    let explicit_pin = opt_flag(input.options, "--pin");
+    let resolved_state = account
+        .get("state")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_cooling_selection = resolved_state == Some("cooling");
+    let hard_pin = explicit_pin || is_cooling_selection;
+
     let mut req = LeaseRequest::for_provider(acc_provider);
     req.preferred_label = Some(acc_label);
     req.current_account_id = Some(Some(acc_id));
     req.holder_id = "local-cli";
     req.update_state = false;
-    req.auto_rotate = Some(false);
-    req.allow_cooling = true;
+    req.auto_rotate = Some(!hard_pin);
+    req.allow_cooling = hard_pin;
 
     let reply = match lease_cloud_account(&req, input.cwd, input.env) {
         Ok(v) => v,
@@ -330,10 +348,21 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
         if !lease_obj.contains_key("auto_rotate")
             || lease_obj.get("auto_rotate") == Some(&Value::Null)
         {
-            lease_obj.insert("auto_rotate".to_string(), Value::Bool(false));
+            lease_obj.insert("auto_rotate".to_string(), Value::Bool(!hard_pin));
         }
     }
-    apply_materialized_lease(&normalized_reply, input.env, None)?;
+    let selection_state = if reply_acc_id == acc_id {
+        resolved_state
+    } else {
+        None
+    };
+    let selection = SaveLeaseMetadataOptions {
+        selection_state: selection_state.map(str::to_string),
+        cooling_pin: selection_state.map(|state| explicit_pin || state == "cooling"),
+        explicit_pin: explicit_pin && reply_acc_id == acc_id,
+        ..Default::default()
+    };
+    apply_materialized_lease_with_selection(&normalized_reply, input.env, None, &selection)?;
     let synced = read_cloud_accounts_state(input.env);
     let mut all_providers: Vec<String> = Vec::new();
     for a in resolved.accounts() {
@@ -362,13 +391,21 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
         None,
     );
 
-    let final_acc = reply_acc.unwrap_or(account);
+    let final_acc = normalized_reply.get("account").unwrap_or(account);
     let final_label = final_acc
         .get("label")
         .and_then(Value::as_str)
         .unwrap_or(acc_label);
-    let cooling_note = if final_acc.get("state").and_then(Value::as_str) == Some("cooling") {
+    let final_state = final_acc
+        .get("state")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(selection_state)
+        .unwrap_or("");
+    let cooling_note = if final_state == "cooling" {
         " (pinned while cooling)"
+    } else if explicit_pin {
+        " (pinned)"
     } else {
         ""
     };
@@ -413,6 +450,7 @@ fn handle_next(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudA
             update_state: false,
             auto_rotate: None,
             allow_cooling: false,
+            allow_paid_credits: None,
             timeout_ms: 15_000,
             max_retries: None,
             now_ms: None,
@@ -1138,6 +1176,42 @@ fn dispatch_accounts_inner(
         }
         "use" => handle_use(input),
         "next" => handle_next(input),
+        "policy" => {
+            let (code, msg) = run_policy_command(&PolicyCommandInput {
+                label: input.operands.first().map(String::as_str),
+                provider: opt_str(input.options, "--provider"),
+                extra_credits: opt_str(input.options, "--extra-credits"),
+                shared_extra_credits: opt_str(input.options, "--shared-extra-credits"),
+                reset_credits: opt_str(input.options, "--reset-credits"),
+                daily_cap: opt_str(input.options, "--daily-cap"),
+                balance_floor: opt_str(input.options, "--balance-floor"),
+                json: opt_flag(input.options, "--json"),
+                cwd: input.cwd,
+                env: input.env,
+            })?;
+            Ok(AccountsCliResult::new(code, msg))
+        }
+        "why" => {
+            let (listed, stale) = fetch_accounts_list_or_saved(input.cwd, input.env)?;
+            let is_json = opt_flag(input.options, "--json");
+            let rendered = render_accounts_why(
+                listed.accounts(),
+                opt_str(input.options, "--provider"),
+                is_json,
+                input.env,
+            );
+            if stale && !is_json {
+                Ok(AccountsCliResult::new(
+                    0,
+                    format!("{rendered}\n\n{STALE_LIST_NOTE}"),
+                ))
+            } else {
+                if stale {
+                    eprintln!("{STALE_LIST_NOTE}");
+                }
+                Ok(AccountsCliResult::new(0, rendered))
+            }
+        }
         "reset" => {
             let (code, msg) = run_reset_command(&ResetCommandInput {
                 label: input.operands.first().map(String::as_str),

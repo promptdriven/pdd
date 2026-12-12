@@ -17,6 +17,8 @@ const CHOICES_3: &[&str] = &[
 const CHOICES_4: &[&str] = &["call", "screen", "terminal", "world"];
 const CHOICES_5: &[&str] = &["codex", "claude"];
 const ACCOUNT_ENROLL_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
+const ON_OFF_CHOICES: &[&str] = &["on", "off"];
+const RESET_CREDITS_MODES: &[&str] = &["auto", "expiring", "manual"];
 const CHOICES_6: &[&str] = &["off", "status"];
 const CHOICES_10: &[&str] = &["bash", "zsh"];
 const CHOICES_12: &[&str] = &["day", "week"];
@@ -48,6 +50,7 @@ const DIRECT_RUN_OPTIONS: &[OptionSpec] = &[
     OptionSpec::integer("--maintenance-timeout", 0, 86400),
     OptionSpec::flag("--fail-fast"),
     OptionSpec::flag("--no-open"),
+    OptionSpec::flag("--direct"),
     OptionSpec::flag("--stop"),
     OptionSpec::flag("--no-wait"),
     OptionSpec::text("--data"),
@@ -67,8 +70,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--yes"), OptionSpec::text("--skills-dir"), OptionSpec::flag("--skip-repo"), OptionSpec::hidden_flag("--update")],
-        forms: &[HelpForm { form: "pdd setup [--yes] [--skills-dir PATH] [--skip-repo]", description: "Install or refresh PDD skills and offer MCP registration. In an interactive Git worktree outside CI, preview repository instruction edits and offer to apply them with a default-yes prompt. --skip-repo skips the offer. --yes applies only to MCP registration." }],
+        options: &[OptionSpec::flag("--yes"), OptionSpec::repeatable_text("--agent"), OptionSpec::flag("--prompt-space"), OptionSpec::text("--skills-dir"), OptionSpec::flag("--skip-repo"), OptionSpec::hidden_flag("--update")],
+        forms: &[HelpForm { form: "pdd setup [--yes] [--agent LIST] [--prompt-space] [--skills-dir PATH] [--skip-repo]", description: "Set up this machine in 6 steps: prerequisites, Prompt Interpreter access, coding agents, PDD Cloud accounts, skills with MCP and the Prompt Space default, then the steps still left for you. --yes answers yes to every machine setup question, with or without a terminal, and never signs in for you. --agent codex,claude installs those agents. --prompt-space turns on the Prompt Space default now. In an interactive Git worktree outside CI, setup also offers repository setup; --skip-repo skips it." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -477,6 +480,20 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         hidden_forms: &[],
     },
     RouteSpec {
+        id: "accounts.why",
+        prefix: &["accounts", "why"],
+        local: "accounts",
+        quiet: &[],
+        removed: &[],
+        implies: &[],
+        passthrough: false,
+        topics: &[],
+        operands: &[],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd accounts why [--provider codex|claude|agy] [--json]", description: "Explain how PDD ranks accounts for rotation, including badges, optional scores, funding mode, and reset policy." }],
+        hidden_forms: &[],
+    },
+    RouteSpec {
         id: "accounts.add",
         prefix: &["accounts", "add"],
         local: "accounts",
@@ -514,8 +531,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
-        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS)],
-        forms: &[HelpForm { form: "pdd accounts use LABEL [--provider codex|claude|agy]", description: "Pin and materialize LABEL (including cooling accounts) in PDD's isolated Codex/Claude home, or set the default agy seat. For one-off agy pinning, run pdd agy --account LABEL [AGY_ARGS...] with --account before Antigravity flags such as --conversation." }],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::flag("--pin")],
+        forms: &[HelpForm { form: "pdd accounts use LABEL [--provider codex|claude|agy] [--pin]", description: "Prefer LABEL in PDD's isolated Codex/Claude home (auto-rotating if it cools) or set the default agy seat; pass --pin (or select a cooling seat) to hard-pin it. For one-off agy pinning, run pdd agy --account LABEL [AGY_ARGS...] with --account before Antigravity flags such as --conversation." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -530,6 +547,28 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::value("--provider", CHOICES_5)],
         forms: &[HelpForm { form: "pdd accounts next [--provider codex|claude]", description: "Skip the active login and switch to the next ready account sorted by soonest weekly reset." }],
+        hidden_forms: &[],
+    },
+    RouteSpec {
+        id: "accounts.policy",
+        prefix: &["accounts", "policy"],
+        local: "accounts",
+        quiet: &[],
+        removed: &[],
+        implies: &[],
+        passthrough: false,
+        topics: &[],
+        operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
+        options: &[
+            OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS),
+            OptionSpec::value("--extra-credits", ON_OFF_CHOICES),
+            OptionSpec::value("--shared-extra-credits", ON_OFF_CHOICES),
+            OptionSpec::value("--reset-credits", RESET_CREDITS_MODES),
+            OptionSpec::text("--daily-cap"),
+            OptionSpec::text("--balance-floor"),
+            OptionSpec::flag("--json"),
+        ],
+        forms: &[HelpForm { form: "pdd accounts policy LABEL [--provider codex|claude|agy] [--extra-credits on|off] [--shared-extra-credits on|off] [--reset-credits auto|expiring|manual] [--daily-cap AMOUNT] [--balance-floor AMOUNT] [--json]", description: "View or update extra-credits and reset-credits policy for LABEL." }],
         hidden_forms: &[],
     },
     RouteSpec {

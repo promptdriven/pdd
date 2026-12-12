@@ -481,3 +481,9 @@ fn safe_accounts_reset_guards_automated_runs_confirmation_dry_run_and_state_sync
     let bad = load_login_pool(&cwd, &env, None, None).unwrap_err();
     assert!(bad.contains("\"never\", \"manual\", or \"allow\""));
 }
+
+#[path = "support/account_rotation_3998.rs"]
+mod account_rotation_3998;
+
+#[path = "support/extra_credits_policy_why.rs"]
+mod extra_credits_policy_why;

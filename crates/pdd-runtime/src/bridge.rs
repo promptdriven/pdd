@@ -102,6 +102,7 @@ pub struct TryOptions {
     pub maintenance_timeout_secs: Option<u64>,
     pub fail_fast: bool,
     pub no_open: bool,
+    pub direct: bool,
     pub no_wait: bool,
     pub data_file: Option<String>,
     pub show_data: bool,
@@ -561,6 +562,9 @@ fn build_try_options_json(
     {
         map.insert("--no-open".to_string(), Value::Bool(true));
     }
+    if o.direct {
+        map.insert("--direct".to_string(), Value::Bool(true));
+    }
     if o.no_wait {
         map.insert("--no-wait".to_string(), Value::Bool(true));
     }
@@ -740,7 +744,7 @@ pub fn run_check_ext(
         write_err(LF_CACHE_RESET_UNSUPPORTED);
         return 2;
     }
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
@@ -764,7 +768,16 @@ pub fn run_check_ext(
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
     });
-    spawn_runner(
+    // Agent timing reads its logs while the test runs, and sends them only if the runner
+    // really submitted a hosted check (it creates the marker file then).
+    let timing = home_dir(env).and_then(|home| {
+        crate::agent_timing_sync::start(cwd, env, &home, crate::client::auth::read_gh_token)
+    });
+    if let Some(t) = &timing {
+        let (key, value) = t.marker_env();
+        bridge.child_env.insert(key, value);
+    }
+    let code = spawn_runner(
         &bridge,
         "check",
         cwd,
@@ -772,7 +785,18 @@ pub fn run_check_ext(
         ext.base.json,
         ext.suppress_stdout,
         false,
-    )
+    );
+    if let Some(t) = timing {
+        let _ = t.finish(crate::agent_timing_sync::EXIT_WAIT);
+    }
+    code
+}
+
+fn home_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    env.get("HOME")
+        .filter(|h| !h.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
 }
 
 pub fn run_request_mode(

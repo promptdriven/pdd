@@ -17,6 +17,7 @@ pub use super::codex_session::{
     shared_codex_runtime_dir_path, CodexRuntimeSession, ParsedCodexArgs, PDD_CODEX_HELP_TEXT,
 };
 use super::codex_session::{
+    acquire_pinned_codex_session_with_options, acquire_shared_codex_session_with_options,
     inspect_codex_invocation, normalize_writeback_under_lock, parse_codex_args,
     release_pinned_codex_session, run_pdd_codex_logout, start_codex_heartbeat,
     LOCAL_MCP_SUBCOMMANDS, LOCAL_OFFLINE_SUBCOMMANDS, NO_LEASE_SUBCOMMANDS,
@@ -32,10 +33,13 @@ use crate::config::codex_gateway::{
     CodexGatewayCliArgsInput,
 };
 use crate::config::codex_mirror::build_codex_home_mirror_cli_args;
+use crate::leases::{
+    format_paid_credits_launch_notice, format_preferred_unavailable_fallback_notice,
+};
 use crate::wrappers::session::signal_to_exit_code;
 use pdd_infra::fs_safe::{create_private_dir_atomic, current_uid, resolve_absolute};
 use pdd_infra::redact::redact_secrets;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -295,32 +299,23 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         return code;
     }
 
-    let pinned_cooling_label = if parsed.preferred_account().is_none() {
-        read_cloud_accounts_state(env)
-            .active_for("codex")
-            .and_then(|active| {
-                let is_cooling = active.get("state").and_then(Value::as_str) == Some("cooling");
-                let no_auto = active.get("auto_rotate").and_then(Value::as_bool) == Some(false);
-                if is_cooling && no_auto {
-                    active
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                } else {
-                    None
-                }
-            })
-    } else {
-        None
+    let effective_pinned_label = match parsed.preferred_account() {
+        Some(label) => Some(label.to_string()),
+        None => launch_pin_label(None, read_cloud_accounts_state(env).active_for("codex")),
     };
-    let effective_pinned_label = parsed
-        .preferred_account()
-        .or(pinned_cooling_label.as_deref());
+    let allow_paid_credits = parsed.allow_paid_credits();
     let session = match effective_pinned_label {
-        Some(label) => acquire_pinned_codex_session(label, cwd, env),
-        None => acquire_shared_codex_session(cwd, env, Some(codex_bin)),
+        Some(label) => {
+            acquire_pinned_codex_session_with_options(&label, cwd, env, allow_paid_credits)
+        }
+        None => acquire_shared_codex_session_with_options(
+            cwd,
+            env,
+            Some(codex_bin),
+            &[],
+            false,
+            allow_paid_credits,
+        ),
     };
 
     let session = match session {
@@ -345,6 +340,20 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         }
     };
 
+    if let Some(fallback) = session.preferred_unavailable_fallback() {
+        let notice = format_preferred_unavailable_fallback_notice(
+            fallback,
+            session.label().or(session.account_id()),
+        );
+        let _ = writeln!(stderr, "{notice}");
+        let _ = stderr.flush();
+    }
+    if session.is_paid_credits() {
+        let notice = format_paid_credits_launch_notice(session.label().or(session.account_id()));
+        let _ = writeln!(stderr, "{notice}");
+        let _ = stderr.flush();
+    }
+
     if is_codex_exec_subcommand(invocation.subcommand()) {
         return run_codex_exec_with_failover(
             session,
@@ -355,6 +364,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                 env,
                 passthrough_env: &passthrough_env,
                 auto_fail_open,
+                allow_paid_credits,
                 sig_guard: &sig_guard,
             },
             stderr,
@@ -434,4 +444,140 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         );
     }
     code
+}
+
+fn pinned_cooling_label_from_active(active: Option<&Map<String, Value>>) -> Option<String> {
+    let active = active?;
+    let is_cooling = active.get("state").and_then(Value::as_str) == Some("cooling");
+    let no_auto = active.get("auto_rotate").and_then(Value::as_bool) == Some(false);
+    // `auto_rotate: false` is also what a legacy seat selected while ready
+    // leaves behind when it later cools. Only an explicit cooling pin from
+    // `pdd accounts use <cooling seat>` or `--pin` may divert a plain launch
+    // away from ready-account selection. A missing, false, null, or non-boolean
+    // marker is never a pin.
+    let explicitly_pinned =
+        active.get("pinned_while_cooling").and_then(Value::as_bool) == Some(true);
+    if is_cooling && no_auto && explicitly_pinned {
+        active
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    }
+}
+
+/// The seat a launch pins to: an explicit `--account` always wins, otherwise
+/// only a deliberately recorded cooling pin diverts a plain launch.
+fn launch_pin_label(
+    preferred_account: Option<&str>,
+    active: Option<&Map<String, Value>>,
+) -> Option<String> {
+    preferred_account
+        .map(str::to_string)
+        .or_else(|| pinned_cooling_label_from_active(active))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn active(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn cooling_seat_selected_while_ready_is_not_a_pin() {
+        let entry = active(json!({
+            "account_id": "cool-1", "label": "cool-1",
+            "state": "cooling", "auto_rotate": false
+        }));
+        assert_eq!(pinned_cooling_label_from_active(Some(&entry)), None);
+    }
+
+    #[test]
+    fn explicit_cooling_pin_is_kept() {
+        let entry = active(json!({
+            "account_id": "cool-1", "label": "cool-1",
+            "state": "cooling", "auto_rotate": false, "pinned_while_cooling": true
+        }));
+        assert_eq!(
+            pinned_cooling_label_from_active(Some(&entry)),
+            Some("cool-1".to_string())
+        );
+    }
+
+    #[test]
+    fn ready_or_rotating_or_unlabeled_entries_are_not_pins() {
+        let ready = active(json!({
+            "account_id": "a", "label": "a", "state": "ready",
+            "auto_rotate": false, "pinned_while_cooling": true
+        }));
+        assert_eq!(pinned_cooling_label_from_active(Some(&ready)), None);
+
+        let rotating = active(json!({
+            "account_id": "a", "label": "a", "state": "cooling",
+            "auto_rotate": true, "pinned_while_cooling": true
+        }));
+        assert_eq!(pinned_cooling_label_from_active(Some(&rotating)), None);
+
+        let unlabeled = active(json!({
+            "account_id": "a", "state": "cooling",
+            "auto_rotate": false, "pinned_while_cooling": true
+        }));
+        assert_eq!(pinned_cooling_label_from_active(Some(&unlabeled)), None);
+        assert_eq!(pinned_cooling_label_from_active(None), None);
+    }
+
+    #[test]
+    fn malformed_or_incomplete_markers_are_never_pins() {
+        for marker in [json!("true"), json!(1), json!(null), json!(false)] {
+            let entry = active(json!({
+                "account_id": "a", "label": "a", "state": "cooling",
+                "auto_rotate": false, "pinned_while_cooling": marker
+            }));
+            assert_eq!(pinned_cooling_label_from_active(Some(&entry)), None);
+        }
+        let no_state = active(json!({
+            "account_id": "a", "label": "a",
+            "auto_rotate": false, "pinned_while_cooling": true
+        }));
+        assert_eq!(pinned_cooling_label_from_active(Some(&no_state)), None);
+        let no_rotation = active(json!({
+            "account_id": "a", "label": "a", "state": "cooling",
+            "pinned_while_cooling": true
+        }));
+        assert_eq!(pinned_cooling_label_from_active(Some(&no_rotation)), None);
+    }
+
+    #[test]
+    fn launch_decision_matrix() {
+        let inherited_cooling = active(json!({
+            "account_id": "cool-1", "label": "cool-1",
+            "state": "cooling", "auto_rotate": false
+        }));
+        assert_eq!(
+            launch_pin_label(None, Some(&inherited_cooling)),
+            None,
+            "a seat selected while ready and later cooled must not pin"
+        );
+
+        let deliberate_pin = active(json!({
+            "account_id": "cool-1", "label": "cool-1",
+            "state": "cooling", "auto_rotate": false, "pinned_while_cooling": true
+        }));
+        assert_eq!(
+            launch_pin_label(None, Some(&deliberate_pin)),
+            Some("cool-1".to_string()),
+            "an explicit cooling pin stays selected"
+        );
+
+        assert_eq!(
+            launch_pin_label(Some("other-2"), Some(&deliberate_pin)),
+            Some("other-2".to_string())
+        );
+    }
 }
