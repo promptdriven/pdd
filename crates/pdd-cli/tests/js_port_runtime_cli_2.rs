@@ -2,7 +2,7 @@
 //! lines and `criterion_coverage` in `--json` and `--read`, paid `--affected` dispatch
 //! membership and option rejection, `--target code` step rules, `--target both` exit
 //! handling, `--blind-build` and `--live-local` refusals, direct runs (`pdd <prompt>`,
-//! `pdd --product`), saved-batch isolation, `--lf --fresh`, and `pdd -VV`.
+//! `pdd --product`), saved-batch isolation, `--lf` (and the refused `--lf --fresh`), and `pdd -VV`.
 //! Every hosted call goes to a loopback fake runtime (`PDD_RUNTIME_URL`).
 //! Part 2 of the tests ported from JS; shared helpers are repeated in each part.
 #![allow(dead_code, unused_imports)]
@@ -1690,10 +1690,11 @@ fn pd_fail_only_citations_keep_check_citation_without_uncited_summary() {
     }
 }
 
-// test/runtime-client-upgrade-3594.test.mjs (#3594 R1): `pdd test --lf --fresh` reruns only
-// the last failed Story and sends it with fresh: true.
+// `pdd test --lf --fresh` exits 2 before any check: the runtime client's `--fresh` clears the
+// cache that `--lf` reads. `--lf` alone reruns only the last failed Story, and `--fresh` alone
+// sends `fresh: true`.
 #[test]
-fn pd_lf_fresh_reruns_only_the_last_failed_story_fresh() {
+fn pd_lf_reruns_only_the_last_failed_story_and_refuses_fresh() {
     let repo = pd_calc_repo(true);
     let (home, state, gh) = (
         tempdir().unwrap(),
@@ -1720,9 +1721,20 @@ fn pd_lf_fresh_reruns_only_the_last_failed_story_fresh() {
     assert_eq!(first.code, 1, "{}", first.err);
     assert_eq!(checks().len(), 2);
     fail.store(false, Ordering::SeqCst);
-    let lf = pd_run(
+    let lf_fresh = pd_run(
         repo.path(),
         &["test", "--lf", "--fresh", "--json"],
+        home.path(),
+        state.path(),
+        gh.path(),
+        &srv.origin,
+    );
+    assert_eq!(lf_fresh.code, 2, "{}", lf_fresh.err);
+    assert!(lf_fresh.err.contains("--cache-clear"), "{}", lf_fresh.err);
+    assert_eq!(checks().len(), 2, "a refused --lf --fresh sends no check");
+    let lf = pd_run(
+        repo.path(),
+        &["test", "--lf", "--json"],
         home.path(),
         state.path(),
         gh.path(),
@@ -1732,7 +1744,11 @@ fn pd_lf_fresh_reruns_only_the_last_failed_story_fresh() {
     let sent = checks();
     assert_eq!(sent.len(), 3, "only the failed Story runs again");
     assert!(sent[2].to_string().contains("calc2"));
-    // Standalone `--fresh` without `--lf` clears the cache and sends `fresh: true`.
+    assert!(
+        sent[2].get("fresh").is_none(),
+        "plain --lf does not ask for fresh checks"
+    );
+    // Standalone `--fresh` clears the cache (like `--cache-clear`) and sends `fresh: true`.
     let fresh_run = pd_run(
         repo.path(),
         &["test", "calc2", "--fresh", "--json"],

@@ -71,7 +71,7 @@ Catalog option types:
 
 - `text`: non-blank, preserving exact bytes; collects into an array when `repeat: true`.
 - `text-list`: list of non-blank text values.
-- `integer`: whole number with no sign and no leading zero inside `min..max`; `optional-integer` and `optional-text` allow omission.
+- `integer`: whole number with no sign and no leading zero inside `min..max`; `optional-integer` accepts `min..max` with no leading zero (including `0`, such as `--serve 0`) or records a flag when omitted, and `optional-text` allows omission.
 - `uuid`: standard UUID; `uuid-or-batch` accepts a UUID or `YYYYMMDD-HHMMSS-xxxx`.
 - `value`: must match one of the option's exact `choices`.
 - `issue`: positive integer, `owner/repo#N`, or a GitHub issue URL.

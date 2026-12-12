@@ -11,7 +11,6 @@ use std::sync::OnceLock;
 
 const HELP_WORDS: &[&str] = &["--help", "-h", "-help"];
 const DIRECT_TRAILING_OPTIONS: &[&str] = &[
-    "--agent",
     "--tab",
     "--new",
     "--fresh",
@@ -31,7 +30,6 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--fail-fast",
     "--no-open",
     "--stop",
-    "--app-map",
     "--no-wait",
 ];
 const DIRECT_SESSION_CONTROL_OPTIONS: &[&str] = &["--stop", "--save-last", "--product"];
@@ -328,11 +326,14 @@ fn consume_option(
             options.insert(word.clone(), OptionValue::Flag);
             Ok(Some(index))
         }
-        OptionKind::OptionalInteger { min, max, default } => {
+        OptionKind::OptionalInteger { min, max } => {
             let next = words.get(index + 1).map(String::as_str);
             if let Some(n_str) =
                 next.filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             {
+                if n_str.len() > 1 && n_str.starts_with('0') {
+                    return if speculative { Ok(None) } else { Err(fail()) };
+                }
                 let Ok(n) = n_str.parse::<i64>() else {
                     return if speculative { Ok(None) } else { Err(fail()) };
                 };
@@ -342,7 +343,7 @@ fn consume_option(
                 options.insert(word.clone(), OptionValue::Text(n_str.to_string()));
                 Ok(Some(index + 1))
             } else {
-                options.insert(word.clone(), OptionValue::Text(default.to_string()));
+                options.insert(word.clone(), OptionValue::Flag);
                 Ok(Some(index))
             }
         }
