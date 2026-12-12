@@ -34,21 +34,30 @@ function makeTar(paths) {
   return Buffer.concat(blocks);
 }
 
-test('buildHostedEmbedOpenUrl wraps hosted runtime URLs into /account?tab=interpreter#s=...', () => {
-  const wrapped = buildHostedEmbedOpenUrl('https://runtime.promptdriven.ai/s/tok_abc123/', {
+test('by default the hosted session link opens directly', () => {
+  const direct0 = buildHostedEmbedOpenUrl('https://runtime.promptdriven.ai/s/tok_abc123/', {
     env: {},
+    repoSlug: 'promptdriven/sample-pdd-app',
+    label: 'big_job',
+  });
+  assert.equal(direct0, 'https://runtime.promptdriven.ai/s/tok_abc123/');
+});
+
+test('buildHostedEmbedOpenUrl wraps hosted runtime URLs only for a trusted PDD_WEB_ORIGIN', () => {
+  const wrapped = buildHostedEmbedOpenUrl('https://runtime.promptdriven.ai/s/tok_abc123/', {
+    env: { PDD_WEB_ORIGIN: 'https://promptdriven.ai' },
     repoSlug: 'promptdriven/sample-pdd-app',
     label: 'big_job',
   });
   assert.equal(
     wrapped,
-    'https://pdd.dev/account?tab=interpreter#s=tok_abc123&repo=promptdriven%2Fsample-pdd-app&label=big_job',
+    'https://promptdriven.ai/account?tab=interpreter#s=tok_abc123&repo=promptdriven%2Fsample-pdd-app&label=big_job',
   );
 
   // --direct escape hatch preserves raw URL
   const direct = buildHostedEmbedOpenUrl('https://runtime.promptdriven.ai/s/tok_abc123/', {
     direct: true,
-    env: {},
+    env: { PDD_WEB_ORIGIN: 'https://promptdriven.ai' },
   });
   assert.equal(direct, 'https://runtime.promptdriven.ai/s/tok_abc123/');
 
@@ -77,13 +86,20 @@ test('the browser handoff label is only the story name and the web origin must b
     repoSlug: 'not a slug',
     label: '/Users/ana/work/app/user_stories/greet.md',
   });
-  assert.equal(wrapped, 'https://pdd.dev/account?tab=interpreter#s=tok_abc123&label=greet');
-  assert.equal(allowedWebOrigin('https://pdd.dev'), 'https://pdd.dev');
+  // An untrusted origin is ignored: the session link opens directly.
+  assert.equal(wrapped, 'https://runtime.promptdriven.ai/s/tok_abc123/');
+  const trusted = buildHostedEmbedOpenUrl('https://runtime.promptdriven.ai/s/tok_abc123/', {
+    env: { PDD_WEB_ORIGIN: 'https://promptdriven.ai' },
+    repoSlug: 'not a slug',
+    label: '/Users/ana/work/app/user_stories/greet.md',
+  });
+  assert.equal(trusted, 'https://promptdriven.ai/account?tab=interpreter#s=tok_abc123&label=greet');
+  assert.equal(allowedWebOrigin('https://pdd.dev'), '');
   assert.equal(allowedWebOrigin('https://staging.promptdriven.ai/'), 'https://staging.promptdriven.ai');
   assert.equal(allowedWebOrigin('http://127.0.0.1:3000'), 'http://127.0.0.1:3000');
-  assert.equal(allowedWebOrigin('http://pdd.dev'), '');
+  assert.equal(allowedWebOrigin('http://promptdriven.ai'), '');
   assert.equal(allowedWebOrigin('https://promptdriven.ai.evil.example'), '');
-  assert.equal(allowedWebOrigin('https://pdd.dev/path'), '');
+  assert.equal(allowedWebOrigin('https://promptdriven.ai/path'), '');
   // An untrusted origin does not turn on wrapping for a local runtime.
   const local = buildHostedEmbedOpenUrl('http://127.0.0.1:4567/s/tok_page_123/', { env: { PDD_WEB_ORIGIN: 'https://evil.example' } });
   assert.equal(local, 'http://127.0.0.1:4567/s/tok_page_123/');
