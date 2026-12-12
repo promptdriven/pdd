@@ -336,10 +336,29 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
         pdd(&sb, &["run", "--help"]).stdout
     );
     let setup_help = pdd(&sb, &["setup", "--help"]).stdout;
+    assert_lines_fit("pdd setup --help", &setup_help, 79);
     assert!(setup_help.contains("--skills-dir PATH"));
     assert!(setup_help.contains("--skip-repo"));
     assert!(setup_help.contains("non-interactive"));
     assert!(!setup_help.contains("--update"));
+    // The step list follows the real order, including installs of tools and agents.
+    let step_at = |needle: &str| {
+        setup_help
+            .find(needle)
+            .unwrap_or_else(|| panic!("setup help lacks {needle:?}:\n{setup_help}"))
+    };
+    let order = [
+        "1. Prerequisites",
+        "2. Prompt Interpreter access",
+        "3. Coding agents",
+        "4. PDD Cloud accounts",
+        "5. /pdd and /autopilot skills",
+        "6. Next",
+    ];
+    assert!(order.windows(2).all(|w| step_at(w[0]) < step_at(w[1])));
+    assert!(setup_help.contains("install missing ones"));
+    assert!(setup_help.contains("--agent LIST") && setup_help.contains("--prompt-space"));
+    assert!(setup_help.contains("Setup incomplete: N steps left."));
     let autopilot_help = pdd(&sb, &["autopilot", "--help"]).stdout;
     for needle in [
         "pdd autopilot [--json]",

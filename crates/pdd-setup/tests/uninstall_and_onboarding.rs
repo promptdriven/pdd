@@ -110,6 +110,8 @@ fn uninstall_dry_run_real_run_idempotent_and_preserves_user_data_and_symlink_tar
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut setup_out,
@@ -436,6 +438,8 @@ fn setup_never_reports_ready_when_prereqs_or_prestaging_need_action() {
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut out,
@@ -444,12 +448,31 @@ fn setup_never_reports_ready_when_prereqs_or_prestaging_need_action() {
     let text = String::from_utf8_lossy(&out);
     assert_eq!(code, 0, "skills installed cleanly:\n{text}");
     assert!(!text.contains("Step 6/6 — Ready!"), "{text}");
-    assert!(text.contains("Needs action"), "{text}");
-    assert!(text.contains("pdd draw"), "{text}");
-    assert!(text.contains("pdd run <PROMPT.md|STORY|.>"), "{text}");
-    assert!(text.contains("pdd accounts add --provider"), "{text}");
+    assert!(!text.contains("Done!"), "{text}");
+    assert!(text.contains("Step 6/6 — Next"), "{text}");
+    assert!(
+        text.contains("Steps left, in order:") && text.contains("    1. Install git"),
+        "{text}"
+    );
+    assert!(
+        text.trim_end()
+            .lines()
+            .last()
+            .unwrap_or("")
+            .starts_with("Setup incomplete: "),
+        "{text}"
+    );
+    assert!(!text.contains("pdd setup again"), "{text}");
+    assert!(
+        !text.contains("pdd draw") && !text.contains("pdd lint") && !text.contains("pdd test"),
+        "Step 6 must not dump CLI commands:\n{text}"
+    );
+    assert!(
+        !text.contains("needed for live previews"),
+        "must not use misleading live-previews wording:\n{text}"
+    );
 
-    // Prereqs present, but runtime-client pre-staging fails -> Needs action (never Ready!), exit 0.
+    // Prereqs present, but runtime-client pre-staging fails -> Setup incomplete (never Ready!), exit 0.
     write_exec(&bin.join("git"), "#!/bin/sh\nexit 0\n");
     write_exec(&bin.join("node"), "#!/bin/sh\necho v22.16.0\n");
     let mut fail_stage = |_node_ok: bool, _out: &mut Vec<u8>| -> bool { false };
@@ -466,6 +489,8 @@ fn setup_never_reports_ready_when_prereqs_or_prestaging_need_action() {
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         SetupHooks {
             stage_runtime_client: Some(&mut fail_stage),
@@ -478,9 +503,9 @@ fn setup_never_reports_ready_when_prereqs_or_prestaging_need_action() {
     let text2 = String::from_utf8_lossy(&out2);
     assert_eq!(code2, 0, "skills+MCP installed cleanly:\n{text2}");
     assert!(!text2.contains("Step 6/6 — Ready!"), "{text2}");
-    assert!(text2.contains("Needs action"), "{text2}");
+    assert!(text2.contains("Step 6/6 — Next"), "{text2}");
     assert!(
-        text2.contains("@promptdriven/runtime-client pre-staging"),
+        text2.contains("Stage the runtime client: pdd update"),
         "{text2}"
     );
 }
@@ -795,6 +820,8 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut out,
@@ -804,8 +831,8 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
     let text = String::from_utf8_lossy(&out);
     assert!(!text.contains("Step 6/6 — Ready!"), "{text}");
     assert!(
-        text.contains("Needs action (git)"),
-        "broken git stub must trigger Needs action: {text}"
+        text.contains("Setup incomplete: ") && text.contains(". Install git"),
+        "broken git stub must trigger Setup incomplete: {text}"
     );
 
     // Doctor reports git-broken (warn, exit 1), and ignores substring-only legacy shell comments!
@@ -893,10 +920,22 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
     // 3. Setup `Needs action` for pending/rejected/offline cloud status, skipped non-interactive MCP,
     //    missing gh, and missing coding agent CLI — and `Ready!` when everything is ready!
     for (status, needle) in [
-        (CloudAccessStatus::Pending, "pending review"),
-        (CloudAccessStatus::Rejected, "not approved"),
-        (CloudAccessStatus::Offline, "offline"),
-        (CloudAccessStatus::Skipped, "PDD Cloud access"),
+        (
+            CloudAccessStatus::Pending,
+            "Check approval: pdd request-access --status",
+        ),
+        (
+            CloudAccessStatus::Rejected,
+            "Update your access request\n       Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.\n       Only after they say yes, run: pdd request-access --accept-terms --use-case personal\n",
+        ),
+        (
+            CloudAccessStatus::Offline,
+            "Check approval: pdd request-access --status",
+        ),
+        (
+            CloudAccessStatus::Skipped,
+            "Request Prompt Interpreter access\n       Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.\n       Only after they say yes, run: pdd request-access --accept-terms --use-case personal\n",
+        ),
     ] {
         let mut cloud_hook = |_: &mut Cursor<Vec<u8>>, _: &mut Vec<u8>| status;
         let mut out_c = Vec::new();
@@ -912,6 +951,8 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
                 interactive: false,
                 skills_dir: None,
                 skip_host_warnings: true,
+                agents: &[],
+                prompt_space: false,
             },
             SetupHooks::default(),
             Some(&mut cloud_hook),
@@ -922,12 +963,12 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
         let s = String::from_utf8_lossy(&out_c);
         assert!(!s.contains("Step 6/6 — Ready!"), "{status:?}:\n{s}");
         assert!(
-            s.contains("Needs action") && s.contains(needle),
+            s.contains("Setup incomplete: ") && s.contains(needle),
             "{status:?} expected {needle:?} in:\n{s}"
         );
     }
 
-    // Skipped non-interactive MCP registration (yes=false, interactive=false, detected codex config) -> Needs action!
+    // Skipped non-interactive MCP registration (yes=false, interactive=false, detected codex config) -> Setup incomplete!
     fs::create_dir_all(home.join(".codex")).unwrap();
     fs::write(home.join(".codex/config.toml"), "model = \"o3\"\n").unwrap();
     let mut approved_hook = |_: &mut Cursor<Vec<u8>>, _: &mut Vec<u8>| CloudAccessStatus::Approved;
@@ -944,6 +985,8 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         SetupHooks::default(),
         Some(&mut approved_hook),
@@ -954,11 +997,16 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
     let text_mcp = String::from_utf8_lossy(&out_mcp);
     assert!(!text_mcp.contains("Step 6/6 — Ready!"), "{text_mcp}");
     assert!(
-        text_mcp.contains("Needs action") && text_mcp.contains("MCP registration"),
+        text_mcp.contains("Setup incomplete: ")
+            && text_mcp.contains("Register PDD MCP tools: pdd setup --yes"),
         "{text_mcp}"
     );
 
-    // Everything ready (git + node + GH_TOKEN + Approved + yes=true MCP + claude CLI) -> Ready!
+    // Everything ready (git + node + GH_TOKEN + Approved + yes=true MCP + Claude Code and
+    // Codex, each with a PDD Cloud account) -> Ready!
+    write_exec(&bin.join("codex"), "#!/bin/sh\nexit 0\n");
+    let mut all_accounts =
+        |_: bool, _: &[&str], _: &mut Cursor<Vec<u8>>, _: &mut Vec<u8>| Vec::<String>::new();
     let mut out_ready = Vec::new();
     let mut err_ready = Vec::new();
     let code_ready = run_setup_with_cloud_status(
@@ -972,8 +1020,13 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
-        SetupHooks::default(),
+        SetupHooks {
+            setup_accounts: Some(&mut all_accounts),
+            ..Default::default()
+        },
         Some(&mut approved_hook),
         Cursor::new(Vec::<u8>::new()),
         &mut out_ready,
@@ -982,12 +1035,16 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
     assert_eq!(code_ready, 0);
     let text_ready = String::from_utf8_lossy(&out_ready);
     assert!(
-        text_ready.contains("Step 6/6 — Ready! Two ways to work with PDD:"),
+        text_ready.contains("Step 6/6 — Ready!")
+            && text_ready.contains("pdd claude")
+            && text_ready.contains("Prompt Space")
+            && !text_ready.contains("pdd draw"),
         "{text_ready}"
     );
 
     // Missing GH_TOKEN / gh AND missing agent CLI -> Needs action!
     fs::remove_file(bin.join("claude")).unwrap();
+    fs::remove_file(bin.join("codex")).unwrap();
     let mut env_no_gh = env.clone();
     env_no_gh.remove("GH_TOKEN");
     let mut out_no_gh = Vec::new();
@@ -1003,6 +1060,8 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut out_no_gh,
@@ -1011,7 +1070,9 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
     let text_no_gh = String::from_utf8_lossy(&out_no_gh);
     assert!(!text_no_gh.contains("Step 6/6 — Ready!"), "{text_no_gh}");
     assert!(
-        text_no_gh.contains("GitHub CLI (gh)") && text_no_gh.contains("coding agent CLI"),
+        text_no_gh.contains("Sign in to GitHub: gh auth login")
+            && text_no_gh
+                .contains("Install Codex and Claude Code: pdd setup --yes --agent codex,claude"),
         "{text_no_gh}"
     );
 }
