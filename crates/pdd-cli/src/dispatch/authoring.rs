@@ -26,7 +26,7 @@ use pdd_runtime::{
     is_valid_uuid, run_blind_build, run_check, run_check_ext, run_compiled_test_with_verbose,
     run_request_mode, run_target_both, run_try_ext, BlindBuildOptions, CheckOptions,
     CheckOptionsExt, LiveLocalOptions, ServeOptions, TargetBothOptions, TryOptions, TryOptionsExt,
-    LF_FRESH_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
+    LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -539,8 +539,10 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         write_stderr_safe(RETRY_UNRESOLVED_UNSUPPORTED);
         return 2;
     }
-    if has_flag(&plan.options, "--lf") && has_flag(&plan.options, "--fresh") {
-        write_stderr_safe(LF_FRESH_UNSUPPORTED);
+    if has_flag(&plan.options, "--lf")
+        && (has_flag(&plan.options, "--fresh") || has_flag(&plan.options, "--cache-clear"))
+    {
+        write_stderr_safe(LF_CACHE_RESET_UNSUPPORTED);
         return 2;
     }
 

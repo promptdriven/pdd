@@ -248,7 +248,7 @@ For `pdd test --target code`, root `pdd.json` binds entry prompts under `code.ta
 
 ### Cache and reuse
 
-Ordinary `pdd test` reuses complete unchanged Story passes from the Git-ignored `.pdd/cache/test/` folder (showing previous pass time and zero AI calls). `pdd test --lf` selects the last known failures in scope. `pdd test --cache-clear` clears `.pdd/cache/test/` and requests fresh interpreter checks (`fresh: true`). `pdd test --fresh` does the same as `--cache-clear` (also with `--affected` and `--journeys`). `pdd test --lf --fresh` exits `2`, because clearing the cache would drop `--lf`.
+Ordinary `pdd test` reuses complete unchanged Story passes from the Git-ignored `.pdd/cache/test/` folder (showing previous pass time and zero AI calls). `pdd test --lf` selects the last known failures in scope. `pdd test --cache-clear` clears `.pdd/cache/test/` and requests fresh interpreter checks (`fresh: true`). `pdd test --fresh` does the same as `--cache-clear` (also with `--affected` and `--journeys`). `pdd test --lf` with `--fresh` or `--cache-clear` exits `2`, because clearing the cache would drop `--lf`.
 
 Reuse is keyed on reached call targets, exact authored bytes, interpreter origin, call budget, `pdd` version, and the interpreter build and requested model reported by job answers. Passes older than seven days, passes from a different build or model, overlapping concurrent runs, or runs in CI (`CI` set to anything other than empty, `0`, or `false`) execute fresh. Stories using the real clock or AI-played fakes always run fresh; deterministic simulation bindings and fixed ISO-8601/numeric clock values allow reuse.
 
@@ -351,7 +351,7 @@ Configure named agent launchers in `~/.config/pdd/agents.json` (repository `.pdd
 }
 ```
 
-Select a named launcher with `pdd lint --ai --provider "Codex (account-b)"` or `pdd test --blind-build --agent "Codex (account-b)"`. `command` must be an executable program or wrapper script (not a shell alias or function) because PDD starts it without shell startup files. Leading `~` expands in paths and env values; commands and env stay local on your machine.
+Select a named launcher with `pdd lint --ai --provider "Codex (account-b)"`. `command` must be an executable program or wrapper script (not a shell alias or function) because PDD starts it without shell startup files. Leading `~` expands in paths and env values; commands and env stay local on your machine.
 
 ## Sessions, serving and waiting
 

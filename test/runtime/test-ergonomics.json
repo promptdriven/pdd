@@ -161,7 +161,7 @@
         "options": { "--retry-unresolved": "20261125-100000-ab12" }
       },
       "checks": {
-        "5": [
+        "3": [
           ["result", "/handled", "=", true],
           ["result", "/mode", "=", "invalid"],
           ["result", "/exit_code", "=", 2],
@@ -176,6 +176,23 @@
       "input": {
         "words": [],
         "options": { "--lf": true, "--fresh": true }
+      },
+      "checks": {
+        "5": [
+          ["result", "/handled", "=", true],
+          ["result", "/mode", "=", "invalid"],
+          ["result", "/exit_code", "=", 2],
+          ["result", "/ai_calls", "=", 0],
+          ["result", "/error", "!=", null]
+        ]
+      }
+    },
+    {
+      "id": "lf-with-cache-clear-refused",
+      "op": "planTestErgonomicsOptions",
+      "input": {
+        "words": [],
+        "options": { "--lf": true, "--cache-clear": true }
       },
       "checks": {
         "5": [

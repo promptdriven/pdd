@@ -1,6 +1,7 @@
 //! Flags that `pdd` refuses or parses differently (#4133): unsupported runtime-client forms
 //! fail closed with exit 2 before any network call, retired `pdd run` / `pdd lint` flags are
-//! unknown options, and `--serve [PORT]` accepts `0` while refusing leading zeros.
+//! unknown options before or after a prompt file, `--serve [PORT]` accepts `0` while refusing
+//! leading zeros, and ordinary program arguments after a prompt file still pass through.
 
 use pdd_cli::parse_argv;
 use std::io::ErrorKind;
@@ -47,6 +48,10 @@ fn unsupported_and_retired_flags_exit_2_without_network() {
         (&["test", "--retry-unresolved"], "pdd test --retry <BATCH>"),
         (&["test", "--lf", "--fresh"], "pdd test --cache-clear"),
         (
+            &["test", "--lf", "--cache-clear"],
+            "cannot be combined with --fresh or --cache-clear",
+        ),
+        (
             &["test", "calc", "--fresh", "--lf", "--json"],
             "--cache-clear",
         ),
@@ -60,6 +65,28 @@ fn unsupported_and_retired_flags_exit_2_without_network() {
             "unknown option \"--app-map\"",
         ),
         (&["lint", "--verbose"], "unknown option \"--verbose\""),
+        (
+            &["run", "prompts/app.prompt.md", "--agent", "codex"],
+            "unknown option \"--agent\"",
+        ),
+        (
+            &[
+                "run",
+                "prompts/app.prompt.md",
+                "--page",
+                "--app-map",
+                "map.json",
+            ],
+            "unknown option \"--app-map\"",
+        ),
+        (
+            &["run", "prompts/app.prompt.md", "--serve", "070"],
+            "Unsupported command or options",
+        ),
+        (
+            &["prompts/app.prompt.md", "--agent", "codex"],
+            "Unsupported command or options",
+        ),
     ];
     for (words, expected) in cases {
         let out = run_pdd(repo.path(), home.path(), &origin, words);
@@ -91,4 +118,73 @@ fn serve_accepts_zero_and_bare_flag_and_refuses_leading_zeros() {
             .expect_err(&format!("--serve {port} must be refused"));
         assert_eq!(err.exit_code, 2, "--serve {port}");
     }
+}
+
+#[test]
+fn trailing_retired_options_and_bad_ports_say_no_like_the_prefix_forms() {
+    for argv in [
+        &["run", "prompts/app.prompt.md", "--agent", "codex"][..],
+        &["run", "prompts/app.prompt.md", "--app-map", "map.json"],
+        &["run", "prompts/app.prompt.md", "--page", "--agent", "codex"],
+        &["run", "prompts/app.prompt.md", "--serve", "070"],
+        &["run", "prompts/app.prompt.md", "--serve", "65536"],
+        &["run", "prompts/app.prompt.md", "--no-open", "--serve", "00"],
+        &["prompts/app.prompt.md", "--app-map", "map.json"],
+        &["run", "--agent", "codex", "prompts/app.prompt.md"],
+        &["run", "--serve", "070", "prompts/app.prompt.md"],
+    ] {
+        let err =
+            parse_argv(&args(argv), |_| None).expect_err(&format!("{argv:?} must be refused"));
+        assert_eq!(err.exit_code, 2, "{argv:?}");
+    }
+}
+
+#[test]
+fn ordinary_program_arguments_after_a_prompt_file_still_pass_through() {
+    let cases: &[(&[&str], &[&str])] = &[
+        (
+            &["run", "prompts/calc.prompt.md", "add", "1", "2"],
+            &["prompts/calc.prompt.md", "add", "1", "2"],
+        ),
+        (
+            &["run", "prompts/calc.prompt.md", "--verbose"],
+            &["prompts/calc.prompt.md", "--verbose"],
+        ),
+        (
+            &["run", "prompts/calc.prompt.md", "add", "--agent", "codex"],
+            &["prompts/calc.prompt.md", "add", "--agent", "codex"],
+        ),
+        (
+            &["run", "prompts/calc.prompt.md", "--agent", "codex", "add"],
+            &["prompts/calc.prompt.md", "--agent", "codex", "add"],
+        ),
+        (
+            &["run", "prompts/calc.prompt.md", "--", "--agent", "codex"],
+            &["prompts/calc.prompt.md", "--agent", "codex"],
+        ),
+        (
+            &["run", "prompts/calc.prompt.md", "--serve", "070", "add"],
+            &["prompts/calc.prompt.md", "--serve", "070", "add"],
+        ),
+        (
+            &["prompts/calc.prompt.md", "--tab", "4"],
+            &["prompts/calc.prompt.md", "--tab", "4"],
+        ),
+    ];
+    for (argv, operands) in cases {
+        let plan =
+            parse_argv(&args(argv), |_| None).unwrap_or_else(|e| panic!("{argv:?}: {}", e.message));
+        assert_eq!(plan.local, "runtime-try", "{argv:?}");
+        assert_eq!(plan.operands, *operands, "{argv:?}");
+        assert!(plan.options.is_empty(), "{argv:?}: {:?}", plan.options);
+    }
+
+    let session = parse_argv(
+        &args(&["run", "prompts/app.prompt.md", "--serve", "0", "--no-open"]),
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(session.operands, ["prompts/app.prompt.md"]);
+    assert_eq!(session.options["--serve"].as_str(), Some("0"));
+    assert!(session.options["--no-open"].is_flag());
 }
