@@ -9,11 +9,13 @@ pub mod layout;
 pub mod markdown;
 pub mod metrics;
 pub mod model;
+mod table;
 
 pub use canvas::Theme;
 pub use layout::{render_model, RenderOutput};
 pub use model::{
-    load_prompt, load_prompt_str, parse_world_str, DrawError, LoadOutcome, PromptModel,
+    compact_type_pill, load_prompt, load_prompt_str, parse_world_str, CellKind, DrawError,
+    LoadOutcome, PromptModel, StructuredTable, SubtitleSource, TableField, TypePill,
 };
 
 use serde::Serialize;
@@ -291,6 +293,7 @@ pub struct CardReport {
     pub inline: usize,
     pub crossings: usize,
     pub deps: [usize; 4],
+    pub width: i64,
     pub height: i64,
     pub bytes: usize,
     pub problems: Vec<String>,
@@ -607,6 +610,7 @@ pub fn draw_paths_in(
                         inline: 0,
                         crossings: 0,
                         deps: [0; 4],
+                        width: 0,
                         height: 0,
                         bytes: 0,
                         problems: vec![format!(
@@ -637,6 +641,7 @@ pub fn draw_paths_in(
                     inline: 0,
                     crossings: 0,
                     deps: [0; 4],
+                    width: 0,
                     height: 0,
                     bytes: 0,
                     problems: vec![err.message],
@@ -718,6 +723,7 @@ pub fn draw_paths_in(
                     inline: r.inline,
                     crossings: r.crossings,
                     deps: r.deps,
+                    width: r.width,
                     height: r.height,
                     bytes: r.bytes,
                     problems,
@@ -761,6 +767,7 @@ pub fn draw_paths_in(
             inline: 0,
             crossings: 0,
             deps: [0; 4],
+            width: 0,
             height: 0,
             bytes: 0,
             problems: vec![format!(
