@@ -506,6 +506,34 @@ pub fn format_credit_amount(value: f64) -> String {
     }
 }
 
+/// Credit balance shown in the CREDITS column (`None` when the server sent none).
+pub fn extract_credit_balance(account: &Value) -> Option<String> {
+    let o = account.get("overage_credits").and_then(Value::as_object)?;
+    if o.get("unlimited").and_then(Value::as_bool) == Some(true) {
+        return Some("unlimited".to_string());
+    }
+    if let Some(raw) = o.get("balance") {
+        if let Some(s) = raw.as_str() {
+            let clean = pdd_infra::redact::redact_secrets(&sanitize_status_text(Some(s)), &[])
+                .trim()
+                .to_string();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        } else if let Some(n) = raw.as_f64().filter(|v| v.is_finite()) {
+            return Some(format_credit_amount(n));
+        }
+    }
+    if let Some(micro) = o
+        .get("balance_micro")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        return Some(format_credit_amount(micro / 1_000_000.0));
+    }
+    None
+}
+
 /// Extract extra-credits visibility metadata for an account.
 /// Everyone who can see the seat sees its balance.
 pub fn extract_extra_credits_display(account: &Value) -> Option<ExtraCreditsDisplay> {
@@ -516,31 +544,7 @@ pub fn extract_extra_credits_display(account: &Value) -> Option<ExtraCreditsDisp
         .or_else(|| account.get("policy"))
         .and_then(Value::as_object);
 
-    let balance = overage.and_then(|o| {
-        if o.get("unlimited").and_then(Value::as_bool) == Some(true) {
-            return Some("unlimited".to_string());
-        }
-        if let Some(raw) = o.get("balance") {
-            if let Some(s) = raw.as_str() {
-                let clean = pdd_infra::redact::redact_secrets(&sanitize_status_text(Some(s)), &[])
-                    .trim()
-                    .to_string();
-                if !clean.is_empty() {
-                    return Some(clean);
-                }
-            } else if let Some(n) = raw.as_f64().filter(|v| v.is_finite()) {
-                return Some(format_credit_amount(n));
-            }
-        }
-        if let Some(micro) = o
-            .get("balance_micro")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-        {
-            return Some(format_credit_amount(micro / 1_000_000.0));
-        }
-        None
-    });
+    let balance = extract_credit_balance(account);
 
     let flag = |key: &str| {
         overage

@@ -3,8 +3,8 @@
 //! Human-readable Cloud accounts listing table.
 
 use super::format::{
-    account_provider_email, compute_left_percent, extract_extra_credits_display, sanitize_label,
-    sanitize_status_text, ExtraCreditsIndicator,
+    account_provider_email, compute_left_percent, extract_credit_balance,
+    extract_extra_credits_display, sanitize_label, sanitize_status_text, ExtraCreditsIndicator,
 };
 use super::reset_advisory::extract_account_reset_credits;
 use super::share::is_owned_account;
@@ -607,33 +607,14 @@ pub fn render_accounts_table(
                         .position(|state| *state == row.state)
                         .map(|i| STATUS_COLORS[i]);
                     match ec.indicator {
-                        ExtraCreditsIndicator::Active => {
-                            let label = match ec.balance {
-                                Some(bal) => format!("extra-credits ({bal})"),
-                                None => "extra-credits".to_string(),
-                            };
-                            (label, Some(36))
-                        }
+                        // The amount is in the CREDITS column; STATUS shows only the state.
+                        ExtraCreditsIndicator::Active => ("extra-credits".to_string(), Some(36)),
                         ExtraCreditsIndicator::Eligible => {
-                            let label = match ec.balance {
-                                Some(bal) => format!("{base} (credits: {bal})"),
-                                None => format!("{base} (credits)"),
-                            };
-                            (label, base_color)
+                            (format!("{base} (credits on)"), base_color)
                         }
-                        ExtraCreditsIndicator::Off => {
-                            let label = match ec.balance {
-                                Some(bal) => format!("{base} (credits: {bal}, off)"),
-                                None => base,
-                            };
-                            (label, base_color)
-                        }
+                        ExtraCreditsIndicator::Off => (format!("{base} (credits off)"), base_color),
                         ExtraCreditsIndicator::Blocked => {
-                            let label = match ec.balance {
-                                Some(bal) => format!("{base} (credits: {bal}, blocked)"),
-                                None => format!("{base} (credits blocked)"),
-                            };
-                            (label, base_color)
+                            (format!("{base} (credits blocked)"), base_color)
                         }
                     }
                 } else {
@@ -679,6 +660,14 @@ pub fn render_accounts_table(
                 } else {
                     String::new()
                 };
+                // Codex seats always show an amount or —; other providers only when known.
+                let credit_balance = extract_credit_balance(account).unwrap_or_else(|| {
+                    if provider == "codex" {
+                        MISSING.to_string()
+                    } else {
+                        String::new()
+                    }
+                });
                 let interpreter = if provider == "codex" {
                     if account["interpreter_enabled"].as_bool() == Some(true) {
                         "on"
@@ -712,6 +701,7 @@ pub fn render_accounts_table(
                     } else {
                         String::new()
                     }),
+                    Cell::text(credit_balance),
                     Cell::text(interpreter),
                     Cell::text(format_shared_with(&row.shared_with)),
                 ];
@@ -757,10 +747,10 @@ pub fn render_accounts_table(
             .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[6].word.is_empty()));
         let show_interpreter = sections
             .iter()
-            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[8].word.is_empty()));
+            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[9].word.is_empty()));
         let show_shared = sections
             .iter()
-            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[9].word.is_empty()));
+            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[10].word.is_empty()));
         let header = vec![
             sections[0].0.as_str(),
             "",
@@ -770,6 +760,7 @@ pub fn render_accounts_table(
             "STATUS",
             if show_credits { "RC" } else { "" },
             if show_credits { "RC EXPIRES" } else { "" },
+            "CREDITS",
             if show_interpreter { "INTERPRETER" } else { "" },
             if show_shared { "SHARED WITH" } else { "" },
         ];
@@ -1683,20 +1674,30 @@ mod tests {
             0,
             false,
         );
-        assert!(out.contains("extra-credits (42.50)"), "out={out}");
-        assert!(out.contains("ready (credits: 99.99)"), "out={out}");
+        let line = |label: &str| out.lines().find(|l| l.contains(label)).unwrap().to_string();
+        assert!(out.lines().next().unwrap().contains("CREDITS"), "out={out}");
+        // The amount is in the CREDITS column; STATUS shows only the state.
+        assert!(line("cx-own").contains("extra-credits"), "out={out}");
+        assert!(line("cx-own").contains("42.50"), "out={out}");
         assert!(
-            out.contains("cooling (credits: 46343.53, off)"),
+            line("cx-shared").contains("ready (credits on)"),
             "out={out}"
         );
+        assert!(line("cx-shared").contains("99.99"), "out={out}");
         assert!(
-            out.contains("cooling (credits: 4.50, blocked)"),
+            line("cx-off").contains("cooling (credits off)"),
             "out={out}"
         );
-        let none_line = out.lines().find(|l| l.contains("cx-none")).unwrap();
+        assert!(line("cx-off").contains("46343.53"), "out={out}");
         assert!(
-            !none_line.contains("credits"),
-            "no credits label: {none_line}"
+            line("cx-blocked").contains("cooling (credits blocked)"),
+            "out={out}"
+        );
+        assert!(line("cx-blocked").contains("4.50"), "out={out}");
+        let none_line = line("cx-none");
+        assert!(
+            !none_line.contains("(credits"),
+            "no credits state: {none_line}"
         );
     }
 }

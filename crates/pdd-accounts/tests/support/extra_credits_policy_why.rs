@@ -518,12 +518,12 @@ fn accounts_status_and_list_show_extra_credits_reset_mode_and_borrower_balance()
     });
     assert_eq!(list_res.exit_code(), 0, "msg={}", list_res.message());
     assert!(
-        list_res.message().contains("extra-credits (18.75)"),
+        list_res.message().contains("extra-credits") && list_res.message().contains("18.75"),
         "list={}",
         list_res.message()
     );
     assert!(
-        list_res.message().contains("ready (credits: 555.55)"),
+        list_res.message().contains("ready (credits on)") && list_res.message().contains("555.55"),
         "list={}",
         list_res.message()
     );
