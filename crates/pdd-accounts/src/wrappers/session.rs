@@ -96,6 +96,7 @@ pub fn assert_safe_runtime_dir(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedLeadingArgs {
     preferred_account: Option<String>,
+    allow_paid_credits: Option<bool>,
     show_pdd_help: bool,
     rest_args: Vec<String>,
 }
@@ -103,6 +104,10 @@ pub struct ParsedLeadingArgs {
 impl ParsedLeadingArgs {
     pub fn preferred_account(&self) -> Option<&str> {
         self.preferred_account.as_deref()
+    }
+
+    pub fn allow_paid_credits(&self) -> Option<bool> {
+        self.allow_paid_credits
     }
 
     pub fn show_pdd_help(&self) -> bool {
@@ -137,6 +142,7 @@ where
     F: Fn(&str) -> bool,
 {
     let mut preferred_account: Option<String> = None;
+    let mut allow_paid_credits: Option<bool> = None;
     let mut show_pdd_help = false;
     let mut idx = 0usize;
 
@@ -153,6 +159,16 @@ where
         }
         if token == "--pdd-help" {
             show_pdd_help = true;
+            idx += 1;
+            continue;
+        }
+        if token == "--allow-credits" {
+            allow_paid_credits = Some(true);
+            idx += 1;
+            continue;
+        }
+        if token == "--no-credits" {
+            allow_paid_credits = Some(false);
             idx += 1;
             continue;
         }
@@ -181,6 +197,7 @@ where
 
     Ok(ParsedLeadingArgs {
         preferred_account,
+        allow_paid_credits,
         show_pdd_help,
         rest_args: argv[idx..].to_vec(),
     })

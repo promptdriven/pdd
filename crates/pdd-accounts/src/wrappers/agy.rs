@@ -21,7 +21,11 @@ use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
 };
-use crate::leases::{lease_cloud_account, LeaseRequest};
+use crate::leases::{
+    extract_preferred_unavailable_fallback, format_paid_credits_launch_notice,
+    format_preferred_unavailable_fallback_notice, is_paid_credits_lease_reply, lease_cloud_account,
+    LeaseRequest,
+};
 use crate::wrappers::session::{default_is_pid_alive, signal_to_exit_code};
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, current_uid, read_json_object_quiet, resolve_absolute,
@@ -492,9 +496,10 @@ fn join(
     session: &Path,
     preferred: Option<&str>,
     requested: Option<AgyModelGroup>,
+    allow_paid_credits: Option<bool>,
     cwd: &Path,
     env: &BTreeMap<String, String>,
-) -> Result<(Membership, Lease, Option<String>), CloudAccountsError> {
+) -> Result<(Membership, Lease, Vec<String>), CloudAccountsError> {
     let saved_state = read_cloud_accounts_state(env);
     let pinned_default_id = saved_state
         .active_for("agy")
@@ -514,13 +519,13 @@ fn join(
                 accounts: None,
             }
         };
-        let mut notice: Option<String> = None;
+        let mut notices: Vec<String> = Vec::new();
         let (group, lease, created) = if let Some((group, lease)) = lookup.reusable {
             if requested.is_none() {
                 if let Some(accounts) = lookup.accounts.as_deref() {
                     let plan = select_agy_candidate(accounts, None, pinned_default_id.as_deref());
                     if plan.used_gemini_fallback {
-                        notice = Some(lease.gemini_fallback_notice(lease.summary(accounts)));
+                        notices.push(lease.gemini_fallback_notice(lease.summary(accounts)));
                     }
                 }
             }
@@ -537,6 +542,7 @@ fn join(
                 request.auto_rotate = Some(false);
                 request.preferred_label = Some(preferred_label);
                 request.allow_cooling = true;
+                request.allow_paid_credits = allow_paid_credits;
                 request.update_state = false;
                 (lease_cloud_account(&request, cwd, env)?, false)
             } else {
@@ -548,6 +554,7 @@ fn join(
                 request.auto_rotate = Some(true);
                 request.preferred_label = None;
                 request.allow_cooling = false;
+                request.allow_paid_credits = allow_paid_credits;
                 request.update_state = false;
                 if let Some(ref p) = plan {
                     if p.preferred_account_id.is_some() {
@@ -566,6 +573,7 @@ fn join(
                             fb_req.current_account_id = Some(None);
                             fb_req.skip_account_ids = fallback_skips;
                             fb_req.allow_cooling = false;
+                            fb_req.allow_paid_credits = allow_paid_credits;
                             fb_req.update_state = false;
                             let fb_reply = lease_cloud_account(&fb_req, cwd, env)?;
                             if fb_reply["state"] == "leased" {
@@ -594,11 +602,24 @@ fn join(
                 .as_deref()
                 .and_then(|list| lease.summary(list))
                 .or_else(|| reply.get("account").filter(|a| a.is_object()));
+            if let Some(fb) = extract_preferred_unavailable_fallback(&reply) {
+                notices.push(format_preferred_unavailable_fallback_notice(
+                    &fb,
+                    Some(&lease.label),
+                ));
+            }
+            if is_paid_credits_lease_reply(&reply) {
+                notices.push(format_paid_credits_launch_notice(Some(&lease.label)));
+            }
             if let Some(pinned_label) = preferred {
                 let target_group = requested.unwrap_or(AgyModelGroup::Gemini);
-                notice = lease.pinned_depleted_warning(summary, pinned_label, target_group);
+                if let Some(warn) =
+                    lease.pinned_depleted_warning(summary, pinned_label, target_group)
+                {
+                    notices.push(warn);
+                }
             } else if used_gemini_fallback {
-                notice = Some(lease.gemini_fallback_notice(summary));
+                notices.push(lease.gemini_fallback_notice(summary));
             }
             (group, lease, true)
         };
@@ -637,7 +658,7 @@ fn join(
             unlink_quiet(&session.join("membership.json"));
             return Err(error);
         }
-        Ok((membership, lease, notice))
+        Ok((membership, lease, notices))
     })
 }
 
@@ -936,15 +957,16 @@ fn run_session(
     let home = session.join("home");
     let profile = Profile::stage(&canonical_personal, &home).map_err(io_error)?;
     let requested_group = parse_requested_model_group(parsed.rest_args());
-    let (member, lease, notice) = join(
+    let (member, lease, notices) = join(
         &root,
         &session,
         parsed.preferred_account(),
         requested_group,
+        parsed.allow_paid_credits(),
         cwd,
         env,
     )?;
-    if let Some(message) = notice {
+    for message in notices {
         let _ = writeln!(stderr, "{}", redact_secrets(&message, &[]));
     }
     if let Some(signal) = signals.received_signal_name() {
