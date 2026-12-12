@@ -8,6 +8,7 @@ import {
   parseAgentJsonlTurns,
   scanLocalAgentTurns,
   syncLocalAgentTurnsBestEffort,
+  watchTryClosedFromWebsite,
 } from './agent-timing.mjs';
 
 test('buildHostedEmbedOpenUrl wraps hosted runtime URLs into /account?tab=interpreter#s=...', () => {
@@ -131,4 +132,31 @@ test('syncLocalAgentTurnsBestEffort respects PDD_TELEMETRY=0 opt-out', async () 
   });
   assert.equal(res.skipped, true);
   assert.equal(called, false);
+});
+
+
+test('watchTryClosedFromWebsite reports a session the owner ended from the website', async () => {
+  const calls = [];
+  const fake = async (url, init = {}) => {
+    calls.push({ url: String(url), auth: init.headers?.Authorization ?? init.headers?.authorization });
+    if (String(url).endsWith('/tests')) return { status: 410, json: async () => ({}) };
+    return { status: 200, json: async () => ({ ended_by: 'website' }) };
+  };
+  const watch = watchTryClosedFromWebsite(fake);
+  assert.equal(await watch.closedFromWebsite(), false);
+  await watch.fetch('https://runtime.example/v1/try/abc-123/tests', { headers: { Authorization: 'Bearer t' } });
+  assert.equal(await watch.closedFromWebsite(), true);
+  assert.deepEqual(calls.at(-1), { url: 'https://runtime.example/v1/runs/abc-123', auth: 'Bearer t' });
+});
+
+test('watchTryClosedFromWebsite stays quiet for other ends and live sessions', async () => {
+  const live = watchTryClosedFromWebsite(async () => ({ status: 200, json: async () => ({ tests: [] }) }));
+  await live.fetch('https://runtime.example/v1/try/abc/tests');
+  assert.equal(await live.closedFromWebsite(), false);
+
+  const expired = watchTryClosedFromWebsite(async (url) => (String(url).endsWith('/tests')
+    ? { status: 410, json: async () => ({}) }
+    : { status: 200, json: async () => ({ state: 'passed' }) }));
+  await expired.fetch('https://runtime.example/v1/try/abc/tests');
+  assert.equal(await expired.closedFromWebsite(), false);
 });

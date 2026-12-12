@@ -17,6 +17,7 @@ import {
   buildHostedEmbedOpenUrl,
   detectRepoSlug,
   syncLocalAgentTurnsBestEffort,
+  watchTryClosedFromWebsite,
 } from './agent-timing.mjs';
 const RUNNER_PATH = fileURLToPath(import.meta.url);
 const LOCK_STALE_MS = 10 * 60 * 1000;
@@ -1420,6 +1421,8 @@ async function main() {
   }
 
   if (command === 'try') {
+    const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
+    if (websiteClose) ports.fetch = websiteClose.fetch;
     const code = await mod.runTry(
       {
         cwd: payload.cwd ?? process.cwd(),
@@ -1433,6 +1436,10 @@ async function main() {
       },
       ports,
     );
+    if (websiteClose && await websiteClose.closedFromWebsite()) {
+      process.stdout.write('This session was closed from the website.\n');
+      return 0;
+    }
     return typeof code === 'number' ? code : 0;
   }
 

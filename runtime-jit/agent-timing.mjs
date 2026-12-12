@@ -444,3 +444,49 @@ export async function syncLocalAgentTurnsBestEffort({
   }
   return { uploaded: 0, skipped: false };
 }
+
+
+/**
+ * Wrap the runtime fetch for one `pdd run` so the terminal can say why the session closed.
+ * The saved-test watch ends when `/v1/try/<id>/tests` answers 401, 403 or 410. Then
+ * `closedFromWebsite()` reads `/v1/runs/<id>` once and reports whether the owner ended the
+ * session from the website (`ended_by: "website"`).
+ */
+export function watchTryClosedFromWebsite(fetchFn) {
+  const seen = { runUrl: null, authorization: null };
+  const fetch = async (url, init = {}) => {
+    const response = await fetchFn(url, init);
+    try {
+      const parsed = new URL(String(url));
+      const match = parsed.pathname.match(/^\/v1\/try\/([^/]+)\/tests$/);
+      if (match && [401, 403, 410].includes(response.status)) {
+        seen.runUrl = `${parsed.origin}/v1/runs/${match[1]}`;
+        seen.authorization = headerValue(init?.headers, 'authorization');
+      }
+    } catch {}
+    return response;
+  };
+  const closedFromWebsite = async () => {
+    if (!seen.runUrl) return false;
+    try {
+      const headers = { Accept: 'application/json' };
+      if (seen.authorization) headers.Authorization = seen.authorization;
+      const response = await fetchFn(seen.runUrl, { headers });
+      if (response.status !== 200) return false;
+      const doc = await response.json();
+      return doc?.ended_by === 'website';
+    } catch {
+      return false;
+    }
+  };
+  return { fetch, closedFromWebsite };
+}
+
+function headerValue(headers, name) {
+  if (!headers) return null;
+  if (typeof headers.get === 'function') return headers.get(name);
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === name) return value;
+  }
+  return null;
+}
