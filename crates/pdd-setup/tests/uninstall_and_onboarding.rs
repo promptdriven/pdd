@@ -445,14 +445,9 @@ fn setup_never_reports_ready_when_prereqs_or_prestaging_need_action() {
     assert_eq!(code, 0, "skills installed cleanly:\n{text}");
     assert!(!text.contains("Step 6/6 — Ready!"), "{text}");
     assert!(!text.contains("Done!"), "{text}");
+    assert!(text.contains("Setup incomplete — still needed:"), "{text}");
     assert!(
-        text.contains("Setup incomplete — still needed:"),
-        "{text}"
-    );
-    assert!(
-        !text.contains("pdd draw")
-            && !text.contains("pdd lint")
-            && !text.contains("pdd test"),
+        !text.contains("pdd draw") && !text.contains("pdd lint") && !text.contains("pdd test"),
         "Step 6 must not dump CLI commands:\n{text}"
     );
     assert!(
@@ -489,11 +484,11 @@ fn setup_never_reports_ready_when_prereqs_or_prestaging_need_action() {
     let text2 = String::from_utf8_lossy(&out2);
     assert_eq!(code2, 0, "skills+MCP installed cleanly:\n{text2}");
     assert!(!text2.contains("Step 6/6 — Ready!"), "{text2}");
-    assert!(text2.contains("Setup incomplete — still needed:"), "{text2}");
     assert!(
-        text2.contains("@promptdriven/runtime-client"),
+        text2.contains("Setup incomplete — still needed:"),
         "{text2}"
     );
+    assert!(text2.contains("@promptdriven/runtime-client"), "{text2}");
 }
 
 #[cfg(unix)]

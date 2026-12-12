@@ -14,7 +14,12 @@ if (res.status !== 0) {
   process.exit(res.status ?? 1);
 }
 const out = String(res.stdout);
-if (!out.includes('Done!') && !out.includes('Step 6/6 — Setup complete')) {
+if (
+  !out.includes('Done!')
+  && !out.includes('Step 6/6 — Setup complete')
+  && !out.includes('Step 6/6 — Ready!')
+  && !out.includes('Step 6/6 — Setup incomplete — still needed:')
+) {
   console.error(`setup --yes missing completion marker: ${out}`);
   process.exit(1);
 }

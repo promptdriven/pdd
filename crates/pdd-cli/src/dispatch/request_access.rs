@@ -594,7 +594,10 @@ mod tests {
             handle.join().unwrap();
             let out = String::from_utf8_lossy(&stdout);
             assert_eq!(status, CloudAccessStatus::Offline);
-            assert!(out.contains(expected_status), "expected {expected_status} in: {out}");
+            assert!(
+                out.contains(expected_status),
+                "expected {expected_status} in: {out}"
+            );
             assert!(
                 !out.contains("Could not reach Prompt Interpreter service"),
                 "must not claim unreachable on {expected_status}: {out}"

@@ -27,7 +27,11 @@ fn prereq_install_commands_handle_linux_root_nonroot_and_macos() {
     let (p_git, a_git) =
         prereq_install_command_for("git", "linux", true, true, false, false, false).unwrap();
     assert_eq!(p_git, "sh");
-    assert!(!a_git[1].contains("sudo"), "root must omit sudo: {:?}", a_git);
+    assert!(
+        !a_git[1].contains("sudo"),
+        "root must omit sudo: {:?}",
+        a_git
+    );
     assert!(a_git[1].contains("DEBIAN_FRONTEND=noninteractive"));
 
     let (_, a_node) =
@@ -99,41 +103,47 @@ fn interactive_guided_wizard_installs_missing_prereqs_agent_and_writes_global_pr
     let bin_for_cmd = bin.clone();
     let home_for_cmd = home.clone();
     let mut ran_commands: Vec<(String, Vec<String>)> = Vec::new();
-    let mut run_cmd =
-        |prog: &str, args: &[String], _cwd: &Path, _env: &BTreeMap<String, String>, _out: &mut Vec<u8>| -> bool {
-            ran_commands.push((prog.to_string(), args.to_vec()));
-            let joined = format!("{prog} {}", args.join(" "));
-            if joined.contains(" git") || args.last().map(String::as_str) == Some("git") {
-                make_exec(&bin_for_cmd.join("git"), "#!/bin/sh\necho 'git version 2.45.0'\n");
-                return true;
-            }
-            if joined.contains("setup_22.x") || args.last().map(String::as_str) == Some("node") {
-                make_exec(&bin_for_cmd.join("node"), "#!/bin/sh\necho v22.18.0\n");
-                return true;
-            }
-            if joined.contains("install -y -qq gh") || args.last().map(String::as_str) == Some("gh")
-            {
-                make_exec(
+    let mut run_cmd = |prog: &str,
+                       args: &[String],
+                       _cwd: &Path,
+                       _env: &BTreeMap<String, String>,
+                       _out: &mut Vec<u8>|
+     -> bool {
+        ran_commands.push((prog.to_string(), args.to_vec()));
+        let joined = format!("{prog} {}", args.join(" "));
+        if joined.contains(" git") || args.last().map(String::as_str) == Some("git") {
+            make_exec(
+                &bin_for_cmd.join("git"),
+                "#!/bin/sh\necho 'git version 2.45.0'\n",
+            );
+            return true;
+        }
+        if joined.contains("setup_22.x") || args.last().map(String::as_str) == Some("node") {
+            make_exec(&bin_for_cmd.join("node"), "#!/bin/sh\necho v22.18.0\n");
+            return true;
+        }
+        if joined.contains("install -y -qq gh") || args.last().map(String::as_str) == Some("gh") {
+            make_exec(
                     &bin_for_cmd.join("gh"),
                     "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo gho_mock_token; exit 0; fi\nexit 0\n",
                 );
-                return true;
-            }
-            if prog == "gh" && args == ["auth", "login"] {
-                fs::create_dir_all(home_for_cmd.join(".config/gh")).unwrap();
-                fs::write(
-                    home_for_cmd.join(".config/gh/hosts.yml"),
-                    "github.com:\n  user: dev\n",
-                )
-                .unwrap();
-                return true;
-            }
-            if prog == "npm" && args.iter().any(|a| a == "@openai/codex") {
-                make_exec(&bin_for_cmd.join("codex"), "#!/bin/sh\nexit 0\n");
-                return true;
-            }
-            false
-        };
+            return true;
+        }
+        if prog == "gh" && args == ["auth", "login"] {
+            fs::create_dir_all(home_for_cmd.join(".config/gh")).unwrap();
+            fs::write(
+                home_for_cmd.join(".config/gh/hosts.yml"),
+                "github.com:\n  user: dev\n",
+            )
+            .unwrap();
+            return true;
+        }
+        if prog == "npm" && args.iter().any(|a| a == "@openai/codex") {
+            make_exec(&bin_for_cmd.join("codex"), "#!/bin/sh\nexit 0\n");
+            return true;
+        }
+        false
+    };
 
     let mut cloud_hook = |_stdin: &mut Cursor<Vec<u8>>, out: &mut Vec<u8>| {
         use std::io::Write;
@@ -145,18 +155,23 @@ fn interactive_guided_wizard_installs_missing_prereqs_agent_and_writes_global_pr
     let mut stage_rc = |node_ok: bool, out: &mut Vec<u8>| -> bool {
         use std::io::Write;
         staged_node_ok = Some(node_ok);
-        let _ = writeln!(out, "  ✓ Pre-staged @promptdriven/runtime-client@0.2.0 (managed).");
+        let _ = writeln!(
+            out,
+            "  ✓ Pre-staged @promptdriven/runtime-client@0.2.0 (managed)."
+        );
         node_ok
     };
 
     let mut accounts_seen_providers: Vec<String> = Vec::new();
-    let mut accounts_hook =
-        |cloud_active: bool, providers: &[&str], _stdin: &mut Cursor<Vec<u8>>, out: &mut Vec<u8>| {
-            use std::io::Write;
-            assert!(cloud_active);
-            accounts_seen_providers = providers.iter().map(|s| (*s).to_string()).collect();
-            let _ = writeln!(out, "  ✓ Codex: 1 account(s) connected (auto-rotate: on)");
-        };
+    let mut accounts_hook = |cloud_active: bool,
+                             providers: &[&str],
+                             _stdin: &mut Cursor<Vec<u8>>,
+                             out: &mut Vec<u8>| {
+        use std::io::Write;
+        assert!(cloud_active);
+        accounts_seen_providers = providers.iter().map(|s| (*s).to_string()).collect();
+        let _ = writeln!(out, "  ✓ Codex: 1 account(s) connected (auto-rotate: on)");
+    };
 
     // Interactive replies in exact step order:
     // 1. Install git now? [Y/n] -> "" (Yes)
@@ -223,7 +238,10 @@ fn interactive_guided_wizard_installs_missing_prereqs_agent_and_writes_global_pr
 
     // Step 6: Clean Ready screen tailored to Codex, zero CLI command dump!
     assert!(out.contains("Step 6/6 — Ready!"), "{out}");
-    assert!(out.contains("`codex` (or `pdd codex` with PDD Cloud accounts)"), "{out}");
+    assert!(
+        out.contains("`codex` (or `pdd codex` with PDD Cloud accounts)"),
+        "{out}"
+    );
     assert!(out.contains("Prompt Space first"), "{out}");
     assert!(out.contains("`pdd help`"), "{out}");
     assert!(!out.contains("pdd draw"), "{out}");

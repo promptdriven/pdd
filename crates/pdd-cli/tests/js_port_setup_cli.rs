@@ -934,7 +934,10 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
         "pdd test",
         "Done!",
     ] {
-        assert!(!out.contains(forbidden), "unexpected {forbidden:?} in:\n{out}");
+        assert!(
+            !out.contains(forbidden),
+            "unexpected {forbidden:?} in:\n{out}"
+        );
     }
     assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
     assert!(sb.home.join(".agents/skills/autopilot/SKILL.md").is_file());

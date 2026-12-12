@@ -233,10 +233,7 @@ fn provider_display_name(provider: &str) -> &'static str {
 fn ensure_provider_auto_rotate_on(provider: &str, env: &BTreeMap<String, String>) {
     let saved = read_cloud_accounts_state(env);
     let mut next_active = saved.active().clone();
-    let Some(entry) = next_active
-        .get_mut(provider)
-        .and_then(Value::as_object_mut)
-    else {
+    let Some(entry) = next_active.get_mut(provider).and_then(Value::as_object_mut) else {
         return;
     };
     if entry.get("auto_rotate").and_then(Value::as_bool) == Some(false) {
@@ -310,10 +307,9 @@ fn run_setup_accounts_step<R, WOut>(
             let _ = write!(stdout, "  Add another {label} account? [y/N] ");
             let _ = stdout.flush();
             let mut reply = String::new();
-            let wants_add = stdin
-                .read_line(&mut reply)
-                .ok()
-                .is_some_and(|n| n > 0 && matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes"));
+            let wants_add = stdin.read_line(&mut reply).ok().is_some_and(|n| {
+                n > 0 && matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+            });
             if wants_add {
                 let msg = add_for_provider(provider);
                 let trimmed = msg.trim_end_matches('\n');
@@ -378,7 +374,10 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     let yes = has_flag(&plan.options, "--yes");
     let update = has_flag(&plan.options, "--update");
     let skip_repo = has_flag(&plan.options, "--skip-repo");
-    let is_ci = opts.env.get("CI").is_some_and(|value| !value.trim().is_empty());
+    let is_ci = opts
+        .env
+        .get("CI")
+        .is_some_and(|value| !value.trim().is_empty());
     let setup_opts = RunSetupOptions {
         package_root: opts.package_root,
         current_bin: opts.current_bin,
@@ -951,10 +950,9 @@ mod tests {
                 drop(stdout_guard);
                 drop(stdin_guard);
             };
-            let mut approved_hook =
-                |_stdin: &mut LineLockingStdin, _stdout: &mut io::Stdout| {
-                    pdd_setup::CloudAccessStatus::Approved
-                };
+            let mut approved_hook = |_stdin: &mut LineLockingStdin, _stdout: &mut io::Stdout| {
+                pdd_setup::CloudAccessStatus::Approved
+            };
             let hooks = SetupHooks {
                 check_cloud_access: None,
                 stage_runtime_client: None,
@@ -1019,7 +1017,10 @@ mod tests {
         assert!(text.contains("1) Add my Claude Code account now"), "{text}");
         assert!(text.contains("2) Accept a team share code"), "{text}");
         assert!(text.contains("3) Skip for now"), "{text}");
-        assert!(!text.contains("Antigravity"), "uninstalled provider must never be prompted: {text}");
+        assert!(
+            !text.contains("Antigravity"),
+            "uninstalled provider must never be prompted: {text}"
+        );
         assert!(added.is_empty());
         assert_eq!(accepted, vec!["TEAM-123"]);
         assert_eq!(rotated, vec!["codex", "claude"]);

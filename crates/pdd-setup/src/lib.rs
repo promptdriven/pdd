@@ -605,7 +605,8 @@ where
         .unwrap_or_else(|| BUNDLED_VERSION.to_string());
 
     let mut effective_env = opts.env.clone();
-    let guided_interactive = opts.interactive && !opts.yes && !opts.update && !is_ci_env(&effective_env);
+    let guided_interactive =
+        opts.interactive && !opts.yes && !opts.update && !is_ci_env(&effective_env);
 
     let mut code = 0;
     let mut gh_installed = false;
@@ -901,7 +902,11 @@ where
         detected_agents = detect_installed_agents(&setup_home, &effective_env);
 
         let installable_agents: [(&str, &str, Option<(&str, &[&str])>); 3] = [
-            ("codex", "Codex", Some(("npm", &["i", "-g", "@openai/codex"]))),
+            (
+                "codex",
+                "Codex",
+                Some(("npm", &["i", "-g", "@openai/codex"])),
+            ),
             (
                 "claude",
                 "Claude Code",
@@ -911,12 +916,12 @@ where
         ];
 
         let pick_and_install = |choices: &[(&str, &str, Option<(&str, &[&str])>)],
-                                    stdin: &mut R,
-                                    stdout: &mut WOut,
-                                    run_cmd: &mut Option<
+                                stdin: &mut R,
+                                stdout: &mut WOut,
+                                run_cmd: &mut Option<
             &mut dyn FnMut(&str, &[String], &Path, &BTreeMap<String, String>, &mut WOut) -> bool,
         >,
-                                    env: &mut BTreeMap<String, String>| {
+                                env: &mut BTreeMap<String, String>| {
             for (idx, (_, label, _)) in choices.iter().enumerate() {
                 let _ = writeln!(stdout, "    {}) {label}", idx + 1);
             }
@@ -933,9 +938,9 @@ where
                 .and_then(|n| n.checked_sub(1))
                 .and_then(|idx| choices.get(idx))
                 .or_else(|| {
-                    choices
-                        .iter()
-                        .find(|(id, label, _)| *id == trimmed || label.eq_ignore_ascii_case(&trimmed))
+                    choices.iter().find(|(id, label, _)| {
+                        *id == trimmed || label.eq_ignore_ascii_case(&trimmed)
+                    })
                 });
             let Some(&(id, label, cmd_spec)) = chosen else {
                 let _ = writeln!(stdout, "  • Skipped coding agent installation.");
@@ -953,7 +958,8 @@ where
                     }
                     let arg_vec: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
                     let _ = writeln!(stdout, "  • Installing {label}...");
-                    let ok = run_interactive_command(run_cmd, prog, &arg_vec, opts.cwd, env, stdout);
+                    let ok =
+                        run_interactive_command(run_cmd, prog, &arg_vec, opts.cwd, env, stdout);
                     if !ok {
                         let _ = writeln!(
                             stdout,
@@ -971,7 +977,10 @@ where
         };
 
         if !detected_agents.is_empty() {
-            let names: Vec<&str> = detected_agents.iter().map(|a| agent_display_name(a)).collect();
+            let names: Vec<&str> = detected_agents
+                .iter()
+                .map(|a| agent_display_name(a))
+                .collect();
             let _ = writeln!(stdout, "  ✓ Found {}.", names.join(", "));
             if guided_interactive {
                 let uninstalled: Vec<_> = installable_agents
@@ -991,8 +1000,10 @@ where
                     );
                     detected_agents = detect_installed_agents(&setup_home, &effective_env);
                     if !detected_agents.is_empty() {
-                        let updated_names: Vec<&str> =
-                            detected_agents.iter().map(|a| agent_display_name(a)).collect();
+                        let updated_names: Vec<&str> = detected_agents
+                            .iter()
+                            .map(|a| agent_display_name(a))
+                            .collect();
                         let _ = writeln!(stdout, "  ✓ Found {}.", updated_names.join(", "));
                     }
                 }
@@ -1012,8 +1023,10 @@ where
                 );
                 detected_agents = detect_installed_agents(&setup_home, &effective_env);
                 if !detected_agents.is_empty() {
-                    let updated_names: Vec<&str> =
-                        detected_agents.iter().map(|a| agent_display_name(a)).collect();
+                    let updated_names: Vec<&str> = detected_agents
+                        .iter()
+                        .map(|a| agent_display_name(a))
+                        .collect();
                     let _ = writeln!(stdout, "  ✓ Found {}.", updated_names.join(", "));
                 }
             } else {
@@ -1259,14 +1272,20 @@ where
             }
         }
         if guided_interactive && !detected_agents.is_empty() {
-            let names: Vec<&str> = detected_agents.iter().map(|a| agent_display_name(a)).collect();
+            let names: Vec<&str> = detected_agents
+                .iter()
+                .map(|a| agent_display_name(a))
+                .collect();
             let prompt = format!(
                 "  Start in Prompt Space by default in {}? [Y/n] ",
                 names.join(", ")
             );
             if ask_yes_default(&mut stdin, stdout, &prompt) {
-                match apply_global_prompt_space_default(&setup_home, &effective_env, &detected_agents)
-                {
+                match apply_global_prompt_space_default(
+                    &setup_home,
+                    &effective_env,
+                    &detected_agents,
+                ) {
                     Ok(outcome) => {
                         for path in &outcome.updated_files {
                             let _ = writeln!(
@@ -1399,7 +1418,10 @@ where
             } else {
                 still_needed.join(", ")
             };
-            let _ = writeln!(stdout, "\nStep 6/6 — Setup incomplete — still needed: {detail}");
+            let _ = writeln!(
+                stdout,
+                "\nStep 6/6 — Setup incomplete — still needed: {detail}"
+            );
             if still_needed.contains(&"Prompt Interpreter access (pending review)") {
                 let _ = writeln!(
                     stdout,
