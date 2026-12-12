@@ -13,6 +13,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TRY_DOORS_URL = pathToFileURL(join(HERE, 'try-doors.mjs')).href;
+import {
+  buildHostedEmbedOpenUrl,
+  detectRepoSlug,
+  finishTryExit,
+  openerCommand,
+  storyLabel,
+  watchTryClosedFromWebsite,
+  withJobContextHeaders,
+} from './hosted-context.mjs';
 const RUNNER_PATH = fileURLToPath(import.meta.url);
 const LOCK_STALE_MS = 10 * 60 * 1000;
 
@@ -977,6 +986,9 @@ export function buildHostPorts({
   clientVersion = null,
   liveLocal = false,
   runtimeMod = null,
+  payloadOptions = null,
+  payloadCwd = null,
+  payloadTargetLabel = '',
 } = {}) {
   const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const folders = value => value.split('/').slice(0, -1);
@@ -1108,7 +1120,7 @@ export function buildHostPorts({
     env,
     gh: createGhPort(env),
     clientVersion: pkgVersion,
-    fetch: createHintAwareFetch({ activeVersion, env }),
+    fetch: withJobContextHeaders(createHintAwareFetch({ activeVersion, env }), { cwd: payloadCwd || process.cwd(), env }),
     isStoryPath,
     hasAcceptance,
     expectedTestPath,
@@ -1122,6 +1134,26 @@ export function buildHostPorts({
     exitCodeFor,
     promptTestsLabel: 'Prompt tests',
     tryLauncherUrl: TRY_DOORS_URL,
+    openUrl: (rawUrl) => new Promise((done) => {
+      try {
+        const direct = Boolean(payloadOptions?.['--direct']);
+        const wrapped = buildHostedEmbedOpenUrl(rawUrl, {
+          direct,
+          env,
+          repoSlug: detectRepoSlug(payloadCwd || process.cwd()),
+          label: String(payloadTargetLabel || ''),
+        });
+        const { cmd, args } = openerCommand(wrapped);
+        const child = spawn(cmd, args, { stdio: 'ignore', env, windowsVerbatimArguments: process.platform === 'win32' });
+        let settled = false;
+        const finish = (ok) => { if (!settled) { settled = true; done(ok); } };
+        const timer = setTimeout(() => finish(true), 10000);
+        child.once('error', () => { clearTimeout(timer); finish(false); });
+        child.once('exit', (code) => { clearTimeout(timer); finish(code === 0); });
+      } catch {
+        done(false);
+      }
+    }),
     lintSvgLayouts: () => [],
     promptPath: () => null,
     askApproval: async () => false,
@@ -1355,6 +1387,9 @@ async function main() {
     clientVersion: payload.client_version ?? null,
     liveLocal,
     runtimeMod: mod,
+    payloadOptions: payload.options ?? null,
+    payloadCwd: payload.cwd ?? process.cwd(),
+    payloadTargetLabel: Array.isArray(payload.words) && payload.words[0] ? storyLabel(payload.words[0]) : '',
   });
 
   if (command === 'check') {
@@ -1381,6 +1416,8 @@ async function main() {
   }
 
   if (command === 'try') {
+    const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
+    if (websiteClose) ports.fetch = websiteClose.fetch;
     const code = await mod.runTry(
       {
         cwd: payload.cwd ?? process.cwd(),
@@ -1394,7 +1431,10 @@ async function main() {
       },
       ports,
     );
-    return typeof code === 'number' ? code : 0;
+    const closed = Boolean(websiteClose && await websiteClose.closedFromWebsite());
+    const result = finishTryExit(code, closed);
+    if (result.message) process.stdout.write(result.message);
+    return result.code;
   }
 
   if (command === 'mcp') {
