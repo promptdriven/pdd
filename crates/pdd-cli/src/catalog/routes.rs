@@ -73,8 +73,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--yes"), OptionSpec::text("--skills-dir"), OptionSpec::flag("--skip-repo"), OptionSpec::hidden_flag("--update")],
-        forms: &[HelpForm { form: "pdd setup [--yes] [--skills-dir PATH] [--skip-repo]", description: "Install or refresh PDD skills and offer MCP registration. In an interactive Git worktree outside CI, preview repository instruction edits and offer to apply them with a default-yes prompt. --skip-repo skips the offer. --yes applies only to MCP registration." }],
+        options: &[OptionSpec::flag("--yes"), OptionSpec::repeatable_text("--agent"), OptionSpec::flag("--prompt-space"), OptionSpec::text("--skills-dir"), OptionSpec::flag("--skip-repo"), OptionSpec::hidden_flag("--update")],
+        forms: &[HelpForm { form: "pdd setup [--yes] [--agent LIST] [--prompt-space] [--skills-dir PATH] [--skip-repo]", description: "Set up this machine in 6 steps: prerequisites, Prompt Interpreter access, coding agents, PDD Cloud accounts, skills with MCP and the Prompt Space default, then the steps still left for you. --yes answers yes to every machine setup question, with or without a terminal, and never signs in for you. --agent codex,claude installs those agents. --prompt-space turns on the Prompt Space default now. In an interactive Git worktree outside CI, setup also offers repository setup; --skip-repo skips it." }],
         hidden_forms: &[],
     },
     RouteSpec {
