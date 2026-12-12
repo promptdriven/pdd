@@ -506,6 +506,34 @@ pub fn format_credit_amount(value: f64) -> String {
     }
 }
 
+/// Credit balance shown in the CREDITS column (`None` when the server sent none).
+pub fn extract_credit_balance(account: &Value) -> Option<String> {
+    let o = account.get("overage_credits").and_then(Value::as_object)?;
+    if o.get("unlimited").and_then(Value::as_bool) == Some(true) {
+        return Some("unlimited".to_string());
+    }
+    if let Some(raw) = o.get("balance") {
+        if let Some(s) = raw.as_str() {
+            let clean = pdd_infra::redact::redact_secrets(&sanitize_status_text(Some(s)), &[])
+                .trim()
+                .to_string();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        } else if let Some(n) = raw.as_f64().filter(|v| v.is_finite()) {
+            return Some(format_credit_amount(n));
+        }
+    }
+    if let Some(micro) = o
+        .get("balance_micro")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        return Some(format_credit_amount(micro / 1_000_000.0));
+    }
+    None
+}
+
 /// Extract extra-credits visibility metadata for an account.
 /// Everyone who can see the seat sees its balance.
 pub fn extract_extra_credits_display(account: &Value) -> Option<ExtraCreditsDisplay> {
@@ -516,58 +544,36 @@ pub fn extract_extra_credits_display(account: &Value) -> Option<ExtraCreditsDisp
         .or_else(|| account.get("policy"))
         .and_then(Value::as_object);
 
-    let balance = overage.and_then(|o| {
-        if o.get("unlimited").and_then(Value::as_bool) == Some(true) {
-            return Some("unlimited".to_string());
-        }
-        if let Some(raw) = o.get("balance") {
-            if let Some(s) = raw.as_str() {
-                let clean = pdd_infra::redact::redact_secrets(&sanitize_status_text(Some(s)), &[])
-                    .trim()
-                    .to_string();
-                if !clean.is_empty() {
-                    return Some(clean);
-                }
-            } else if let Some(n) = raw.as_f64().filter(|v| v.is_finite()) {
-                return Some(format_credit_amount(n));
-            }
-        }
-        if let Some(micro) = o
-            .get("balance_micro")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-        {
-            return Some(format_credit_amount(micro / 1_000_000.0));
-        }
-        None
-    });
+    let balance = extract_credit_balance(account);
 
+    let flag = |key: &str| {
+        overage
+            .and_then(|o| o.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    // No credits on the account: no label, whatever the policy or funding mode says.
+    let has_credits = matches!(funding_mode, Some("paid_active" | "paid_eligible"))
+        || flag("enabled")
+        || flag("unlimited")
+        || overage
+            .and_then(|o| o.get("balance"))
+            .and_then(Value::as_f64)
+            .is_some_and(|b| b > 0.0);
+    if !has_credits {
+        return None;
+    }
+    let policy_enabled = policy
+        .and_then(|p| p.get("enabled").or_else(|| p.get("paid_credits_enabled")))
+        .and_then(Value::as_bool)
+        == Some(true);
     let indicator = match funding_mode {
         Some("paid_active") => ExtraCreditsIndicator::Active,
         Some("paid_eligible") => ExtraCreditsIndicator::Eligible,
+        _ if !policy_enabled || !flag("enabled") => ExtraCreditsIndicator::Off,
         Some("paid_blocked") => ExtraCreditsIndicator::Blocked,
-        _ => {
-            let overage_enabled = overage
-                .and_then(|o| o.get("enabled"))
-                .and_then(Value::as_bool)
-                == Some(true);
-            let policy_enabled = policy
-                .and_then(|p| p.get("enabled").or_else(|| p.get("paid_credits_enabled")))
-                .and_then(Value::as_bool)
-                == Some(true);
-            if !(overage_enabled && policy_enabled) {
-                balance.as_ref()?;
-                ExtraCreditsIndicator::Off
-            } else if overage
-                .and_then(|o| o.get("active_now"))
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                ExtraCreditsIndicator::Active
-            } else {
-                ExtraCreditsIndicator::Eligible
-            }
-        }
+        _ if flag("active_now") => ExtraCreditsIndicator::Active,
+        _ => ExtraCreditsIndicator::Eligible,
     };
 
     Some(ExtraCreditsDisplay { indicator, balance })

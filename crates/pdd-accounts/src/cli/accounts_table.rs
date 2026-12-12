@@ -3,8 +3,8 @@
 //! Human-readable Cloud accounts listing table.
 
 use super::format::{
-    account_provider_email, compute_left_percent, extract_extra_credits_display, sanitize_label,
-    sanitize_status_text, ExtraCreditsIndicator,
+    account_provider_email, compute_left_percent, extract_credit_balance,
+    extract_extra_credits_display, sanitize_label, sanitize_status_text, ExtraCreditsIndicator,
 };
 use super::reset_advisory::extract_account_reset_credits;
 use super::share::is_owned_account;
@@ -176,6 +176,7 @@ impl QuotaGroup {
             Cell::percent(self.five.left),
             Cell::percent(self.week.left),
             Cell::text(date(reset_ts)),
+            Cell::default(),
             Cell::default(),
             Cell::default(),
             Cell::default(),
@@ -593,49 +594,17 @@ pub fn render_accounts_table(
                     }
                 };
                 let sign_in = row.state == "reauth_required";
-                let extra_credits = if sign_in {
-                    None
-                } else {
-                    extract_extra_credits_display(account)
-                };
+                // STATUS: seat state only, plus `extra-credits` while spending credits now.
+                // Whether credits are on, off or blocked lives in `policy` and `why`.
+                let in_use = !sign_in
+                    && matches!(
+                        extract_extra_credits_display(account).map(|ec| ec.indicator),
+                        Some(ExtraCreditsIndicator::Active)
+                    );
                 let (status, status_color) = if sign_in {
                     ("sign in".to_string(), Some(31))
-                } else if let Some(ec) = extra_credits {
-                    let base = sanitize_status_text(Some(row.state));
-                    let base_color = STATES
-                        .iter()
-                        .position(|state| *state == row.state)
-                        .map(|i| STATUS_COLORS[i]);
-                    match ec.indicator {
-                        ExtraCreditsIndicator::Active => {
-                            let label = match ec.balance {
-                                Some(bal) => format!("extra-credits ({bal})"),
-                                None => "extra-credits".to_string(),
-                            };
-                            (label, Some(36))
-                        }
-                        ExtraCreditsIndicator::Eligible => {
-                            let label = match ec.balance {
-                                Some(bal) => format!("{base} (credits: {bal})"),
-                                None => format!("{base} (credits)"),
-                            };
-                            (label, base_color)
-                        }
-                        ExtraCreditsIndicator::Off => {
-                            let label = match ec.balance {
-                                Some(bal) => format!("{base} (credits: {bal}, off)"),
-                                None => base,
-                            };
-                            (label, base_color)
-                        }
-                        ExtraCreditsIndicator::Blocked => {
-                            let label = match ec.balance {
-                                Some(bal) => format!("{base} (credits: {bal}, blocked)"),
-                                None => format!("{base} (credits blocked)"),
-                            };
-                            (label, base_color)
-                        }
-                    }
+                } else if in_use {
+                    ("extra-credits".to_string(), Some(36))
                 } else {
                     let base_color = STATES
                         .iter()
@@ -679,6 +648,16 @@ pub fn render_accounts_table(
                 } else {
                     String::new()
                 };
+                // Codex seats always show an amount or —; other providers only when known.
+                let credit_balance = extract_credit_balance(account)
+                    .filter(|_| !sign_in)
+                    .unwrap_or_else(|| {
+                        if provider == "codex" {
+                            MISSING.to_string()
+                        } else {
+                            String::new()
+                        }
+                    });
                 let interpreter = if provider == "codex" {
                     if account["interpreter_enabled"].as_bool() == Some(true) {
                         "on"
@@ -712,6 +691,7 @@ pub fn render_accounts_table(
                     } else {
                         String::new()
                     }),
+                    Cell::text(credit_balance),
                     Cell::text(interpreter),
                     Cell::text(format_shared_with(&row.shared_with)),
                 ];
@@ -757,10 +737,10 @@ pub fn render_accounts_table(
             .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[6].word.is_empty()));
         let show_interpreter = sections
             .iter()
-            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[8].word.is_empty()));
+            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[9].word.is_empty()));
         let show_shared = sections
             .iter()
-            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[9].word.is_empty()));
+            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[10].word.is_empty()));
         let header = vec![
             sections[0].0.as_str(),
             "",
@@ -770,6 +750,7 @@ pub fn render_accounts_table(
             "STATUS",
             if show_credits { "RC" } else { "" },
             if show_credits { "RC EXPIRES" } else { "" },
+            "CREDITS",
             if show_interpreter { "INTERPRETER" } else { "" },
             if show_shared { "SHARED WITH" } else { "" },
         ];
@@ -1659,12 +1640,53 @@ mod tests {
             "overage_credits": { "enabled": true, "balance": 4.5 },
             "paid_credits_policy": { "enabled": true }
         });
+        let no_credits = json!({
+            "account_id": "cx-none",
+            "label": "cx-none",
+            "provider": "codex",
+            "state": "cooling",
+            "is_owner": true,
+            "funding_mode": "paid_blocked",
+            "overage_credits": { "enabled": false, "balance": 0 },
+            "paid_credits_policy": { "enabled": true }
+        });
+        let provider_off = json!({
+            "account_id": "cx-provider-off",
+            "label": "cx-provider-off",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "funding_mode": "included",
+            "overage_credits": { "enabled": false, "balance": 12.5 },
+            "paid_credits_policy": { "enabled": true }
+        });
+        let unlimited = json!({
+            "account_id": "cx-unlimited",
+            "label": "cx-unlimited",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "funding_mode": "paid_eligible",
+            "overage_credits": { "enabled": true, "unlimited": true },
+            "paid_credits_policy": { "enabled": true }
+        });
+        let claude_plain = json!({
+            "account_id": "cl-plain",
+            "label": "cl-plain",
+            "provider": "claude",
+            "state": "ready",
+            "is_owner": true
+        });
         let out = render_accounts_table(
             &[
                 owner_active,
                 borrower_eligible,
                 borrower_off,
                 borrower_blocked,
+                no_credits,
+                provider_off,
+                unlimited,
+                claude_plain,
             ],
             &[],
             &Map::new(),
@@ -1672,15 +1694,25 @@ mod tests {
             0,
             false,
         );
-        assert!(out.contains("extra-credits (42.50)"), "out={out}");
-        assert!(out.contains("ready (credits: 99.99)"), "out={out}");
+        let line = |label: &str| out.lines().find(|l| l.contains(label)).unwrap().to_string();
+        assert!(out.lines().next().unwrap().contains("CREDITS"), "out={out}");
+        // STATUS shows only the seat state; on/off/blocked lives in `policy` and `why`.
         assert!(
-            out.contains("cooling (credits: 46343.53, off)"),
-            "out={out}"
+            !out.contains("(credits"),
+            "no credit state in STATUS: {out}"
         );
         assert!(
-            out.contains("cooling (credits: 4.50, blocked)"),
-            "out={out}"
+            !out.contains("extra-credits ("),
+            "no amount in STATUS: {out}"
         );
+        assert!(line("cx-own").contains("extra-credits"), "in use: {out}");
+        assert!(line("cx-own").contains("42.50"), "out={out}");
+        assert!(line("cx-shared").contains("99.99"), "out={out}");
+        assert!(line("cx-off").contains("46343.53"), "out={out}");
+        assert!(line("cx-blocked").contains("4.50"), "out={out}");
+        assert!(line("cx-provider-off").contains("12.50"), "out={out}");
+        assert!(line("cx-unlimited").contains("unlimited"), "out={out}");
+        // A Claude seat without a balance has an empty CREDITS cell.
+        assert!(line("cl-plain").trim_end().ends_with("ready"), "out={out}");
     }
 }

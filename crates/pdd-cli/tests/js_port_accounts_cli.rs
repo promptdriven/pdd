@@ -372,16 +372,20 @@ fn accounts_table_groups_sorts_masks_stale_values_and_uses_local_time() {
     let dash = lines.iter().position(|l| *l == "-").unwrap();
     assert_match(lines[dash + 1], r"^  malformed-seat\s+you\s+");
 
-    // Shared seat: owner, quota left, reset time in local time, and INTERPRETER column right after RC EXPIRES.
-    assert!(lines[0].contains("RC EXPIRES  INTERPRETER"), "{}", lines[0]);
+    // Shared seat: owner, quota left, reset time in local time, then RC EXPIRES, CREDITS and INTERPRETER.
+    assert!(
+        lines[0].contains("RC EXPIRES  CREDITS  INTERPRETER"),
+        "{}",
+        lines[0]
+    );
     assert_match(
         row(&lines, "fast-cx"),
-        r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—\s+off$",
+        r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—\s+—\s+off$",
     );
     // A seat that needs sign-in hides stale quota and shows plain "sign in" with no footnote number.
     assert_match(
         row(&lines, "sign-in-cx"),
-        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—\s+off$",
+        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—\s+—\s+off$",
     );
     assert!(!Regex::new(r"(?m)^\(\d+\) ").unwrap().is_match(&output));
     assert!(!Regex::new(r"(?m)^(?:Codex|Claude|Antigravity): ")
@@ -1575,7 +1579,7 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
     assert_eq!(listing.code, 0, "{}", listing.stderr);
     let list_header = listing.stdout.lines().next().unwrap();
     assert!(
-        list_header.contains("RC EXPIRES  INTERPRETER"),
+        list_header.contains("RC EXPIRES  CREDITS  INTERPRETER"),
         "{list_header}"
     );
     assert!(
