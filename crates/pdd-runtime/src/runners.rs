@@ -67,6 +67,11 @@ const EMBEDDED_RUNNERS: &[EmbeddedRunner] = &[
         contents: include_str!("../../../runtime-jit/try-doors.mjs"),
         executable: false,
     },
+    EmbeddedRunner {
+        name: "agent-timing.mjs",
+        contents: include_str!("../../../runtime-jit/agent-timing.mjs"),
+        executable: false,
+    },
 ];
 
 /// Deterministic SHA-256 hex digest of all embedded `runtime-jit/` runner files.

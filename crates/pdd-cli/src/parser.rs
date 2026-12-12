@@ -30,6 +30,7 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--maintenance-timeout",
     "--fail-fast",
     "--no-open",
+    "--direct",
     "--stop",
     "--app-map",
     "--no-wait",

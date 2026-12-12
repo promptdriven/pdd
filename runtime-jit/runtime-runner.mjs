@@ -13,6 +13,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TRY_DOORS_URL = pathToFileURL(join(HERE, 'try-doors.mjs')).href;
+import {
+  buildHostedEmbedOpenUrl,
+  detectRepoSlug,
+  syncLocalAgentTurnsBestEffort,
+} from './agent-timing.mjs';
 const RUNNER_PATH = fileURLToPath(import.meta.url);
 const LOCK_STALE_MS = 10 * 60 * 1000;
 
@@ -977,6 +982,9 @@ export function buildHostPorts({
   clientVersion = null,
   liveLocal = false,
   runtimeMod = null,
+  payloadOptions = null,
+  payloadCwd = null,
+  payloadTargetLabel = '',
 } = {}) {
   const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const folders = value => value.split('/').slice(0, -1);
@@ -1122,6 +1130,26 @@ export function buildHostPorts({
     exitCodeFor,
     promptTestsLabel: 'Prompt tests',
     tryLauncherUrl: TRY_DOORS_URL,
+    openUrl: (rawUrl) => new Promise((done) => {
+      try {
+        const direct = Boolean(payloadOptions?.['--direct']);
+        const wrapped = buildHostedEmbedOpenUrl(rawUrl, {
+          direct,
+          env,
+          repoSlug: detectRepoSlug(payloadCwd || process.cwd()),
+          label: String(payloadTargetLabel || ''),
+        });
+        const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
+        const child = spawn(cmd, [wrapped], { stdio: 'ignore', env });
+        let settled = false;
+        const finish = (ok) => { if (!settled) { settled = true; done(ok); } };
+        const timer = setTimeout(() => finish(true), 10000);
+        child.once('error', () => { clearTimeout(timer); finish(false); });
+        child.once('exit', (code) => { clearTimeout(timer); finish(code === 0); });
+      } catch {
+        done(false);
+      }
+    }),
     lintSvgLayouts: () => [],
     promptPath: () => null,
     askApproval: async () => false,
@@ -1355,6 +1383,9 @@ async function main() {
     clientVersion: payload.client_version ?? null,
     liveLocal,
     runtimeMod: mod,
+    payloadOptions: payload.options ?? null,
+    payloadCwd: payload.cwd ?? process.cwd(),
+    payloadTargetLabel: Array.isArray(payload.words) && payload.words[0] ? String(payload.words[0]) : '',
   });
 
   if (command === 'check') {
@@ -1372,6 +1403,14 @@ async function main() {
       },
       ports,
     );
+    try {
+      const ghToken = await ports.gh?.token?.();
+      await syncLocalAgentTurnsBestEffort({
+        cwd: payload.cwd ?? process.cwd(),
+        env,
+        ghToken: typeof ghToken === 'string' ? ghToken : null,
+      });
+    } catch {}
     return typeof code === 'number' ? code : 0;
   }
 

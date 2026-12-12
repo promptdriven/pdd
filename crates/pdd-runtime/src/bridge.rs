@@ -101,6 +101,7 @@ pub struct TryOptions {
     pub maintenance_timeout_secs: Option<u64>,
     pub fail_fast: bool,
     pub no_open: bool,
+    pub direct: bool,
     pub no_wait: bool,
     pub agent: Option<String>,
     pub data_file: Option<String>,
@@ -572,6 +573,9 @@ fn build_try_options_json(
                 })))
     {
         map.insert("--no-open".to_string(), Value::Bool(true));
+    }
+    if o.direct {
+        map.insert("--direct".to_string(), Value::Bool(true));
     }
     if o.no_wait {
         map.insert("--no-wait".to_string(), Value::Bool(true));

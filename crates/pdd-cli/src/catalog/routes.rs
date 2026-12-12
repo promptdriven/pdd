@@ -49,6 +49,7 @@ const DIRECT_RUN_OPTIONS: &[OptionSpec] = &[
     OptionSpec::integer("--maintenance-timeout", 0, 86400),
     OptionSpec::flag("--fail-fast"),
     OptionSpec::flag("--no-open"),
+    OptionSpec::flag("--direct"),
     OptionSpec::flag("--stop"),
     OptionSpec::text("--app-map"),
     OptionSpec::flag("--no-wait"),
