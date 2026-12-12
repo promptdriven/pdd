@@ -1400,6 +1400,12 @@ where
                 still_needed.join(", ")
             };
             let _ = writeln!(stdout, "\nStep 6/6 — Setup incomplete — still needed: {detail}");
+            if still_needed.contains(&"Prompt Interpreter access (pending review)") {
+                let _ = writeln!(
+                    stdout,
+                    "  Check approval status anytime with `pdd request-access --status`, then re-run `pdd setup` once approved."
+                );
+            }
             let _ = writeln!(
                 stdout,
                 "  Run `pdd setup` again (or `pdd doctor` to check)."

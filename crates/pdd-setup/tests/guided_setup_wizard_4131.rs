@@ -299,6 +299,12 @@ fn step4_skips_accounts_quietly_when_cloud_access_not_active_and_step5_global_pr
         out.contains("Setup incomplete — still needed: Prompt Interpreter access (pending review)"),
         "{out}"
     );
+    assert!(
+        out.contains(
+            "Check approval status anytime with `pdd request-access --status`, then re-run `pdd setup` once approved."
+        ),
+        "{out}"
+    );
     assert!(!out.contains("Done!"), "{out}");
 
     // Global Prompt Space default idempotency + existing content preservation + installed-only scope.

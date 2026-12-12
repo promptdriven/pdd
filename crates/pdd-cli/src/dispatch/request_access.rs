@@ -58,9 +58,10 @@ fn content(snapshot: &Value, key: &str) -> String {
         .collect()
 }
 
-fn show(snapshot: &Value) {
+fn show_lines(snapshot: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
     let state = content(snapshot, "status");
-    line(&format!(
+    lines.push(format!(
         "Status: {}",
         match state.as_str() {
             "pending" => "pending review",
@@ -76,19 +77,29 @@ fn show(snapshot: &Value) {
         reviewed
     };
     if !date.is_empty() {
-        line(&format!("Date: {date}"));
+        lines.push(format!("Date: {date}"));
     }
     match state.as_str() {
         "rejected" => {
             let reason = content(snapshot, "rejection_reason");
             if !reason.is_empty() {
-                line(&format!("Reason: {reason}"));
+                lines.push(format!("Reason: {reason}"));
             }
         }
-        "approved" => line("You can now run `pdd test` and direct prompt execution."),
-        "not_requested" => line("Submit with `pdd request-access`."),
-        "pending" => line("Check later with `pdd request-access --status`."),
+        "approved" => lines.push(
+            "You can now run `pdd test` and `pdd run <PROMPT.md|STORY|.>` (or open your coding agent to build and run in Prompt Space)."
+                .to_owned(),
+        ),
+        "not_requested" => lines.push("Submit with `pdd request-access`.".to_owned()),
+        "pending" => lines.push("Check later with `pdd request-access --status`.".to_owned()),
         _ => {}
+    }
+    lines
+}
+
+fn show(snapshot: &Value) {
+    for text in show_lines(snapshot) {
+        line(&text);
     }
 }
 
@@ -442,6 +453,15 @@ mod tests {
         );
         assert_eq!(lines(json!({ "status": "not_requested" })), None);
         assert!(JOINED[2].ends_with("https://discord.gg/Yp4RTh8bG7"));
+        let approved_lines = show_lines(&json!({ "status": "approved" }));
+        assert_eq!(
+            approved_lines,
+            vec![
+                "Status: approved".to_owned(),
+                "You can now run `pdd test` and `pdd run <PROMPT.md|STORY|.>` (or open your coding agent to build and run in Prompt Space)."
+                    .to_owned(),
+            ]
+        );
     }
 
     #[test]
