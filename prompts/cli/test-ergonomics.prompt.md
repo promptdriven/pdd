@@ -1,13 +1,13 @@
 # Test ergonomics decision core
 
-Plans `pdd test` ergonomics flags (`--affected --files` and `--retry-unresolved`), chooses non-passed rows from saved batches, decides when to auto-reconcile stale reservations, and checks whether a targeted companion scenario covers its Story alongside siblings.
+Plans `pdd test` ergonomics flags (`--affected --files`, plus the refused `--retry-unresolved` form and `--lf` with `--fresh` or `--cache-clear`), chooses non-passed rows from saved batches, decides when to auto-reconcile stale reservations, and checks whether a targeted companion scenario covers its Story alongside siblings.
 
 Developers rely on fast dry runs, targeted retries, and single-file slices during tight feedback loops. Bad flag combinations, unsafe scenario paths, or unguarded single-file runs could spend unneeded AI calls, drop failed tests during retry, or mark an incomplete Story as passed.
 
 **In short**
-- Starts when `pdd test` parses ergonomics flags, retries a saved batch, checks for stale reservations before dispatch, or grades a targeted companion scenario.
+- Starts when `pdd test` parses ergonomics flags, classifies a saved batch, checks for stale reservations before dispatch, or grades a targeted companion scenario.
 - Limits: batch IDs match `^\d{8}-\d{6}-[a-z0-9]{4}$`, auto-reconcile timeouts clamp to `[100, 60000]` ms (default `10000` ms), zero I/O, and zero AI calls.
-- When it says no: bad flags or batch IDs exit `2` with `0` AI calls, unsafe paths move into `invalid_paths`, and any uncovered Story criterion blocks a targeted slice from passing.
+- When it says no: bad flags or batch IDs, `--retry-unresolved`, and `--lf` with `--fresh` or `--cache-clear` exit `2` with `0` AI calls, unsafe paths move into `invalid_paths`, and any uncovered Story criterion blocks a targeted slice from passing.
 
 ![Inputs, outputs and dependencies of cli/test-ergonomics](test-ergonomics.prompt.svg)
 
@@ -31,7 +31,7 @@ Developers rely on fast dry runs, targeted retries, and single-file slices durin
 
 ## One recovery run from start to finish
 
-Clara ran a 5-scenario check batch `20261125-100000-ab12` where `tests/calc.json` passed and 4 other scenarios ended as `partial`, `unknown`, `not_run`, and `failed`. She runs `pdd test --retry-unresolved 20261125-100000-ab12`. The option planner validates the batch ID before any network call and returns `mode: "retry-unresolved"` with `exit_code: 0`. Next, batch row selection skips `tests/calc.json` (`skipped_count: 1`) and queues the 4 non-passed scenarios in first-seen order. Auto-reconcile sees `--retry-unresolved` is a non-dispatch route and skips preflight work with `timeout_ms: 0`. **Every decision here is pure, never mutates caller inputs, and normalizes missing optional arrays or objects without throwing.**
+Clara ran a 5-scenario check batch `20261125-100000-ab12` where `tests/calc.json` passed and 4 other scenarios ended as `partial`, `unknown`, `not_run`, and `failed`. She runs `pdd test --retry-unresolved 20261125-100000-ab12`. The option planner refuses it before any network call with `mode: "invalid"`, `exit_code: 2`, and `ai_calls: 0`, because the runtime client cannot retry unresolved rows and would otherwise run every Story again. The error tells her to run `pdd test --reconcile 20261125-100000-ab12`, then `pdd test --retry 20261125-100000-ab12` for unstarted checks or `pdd test --lf` for failed Stories. Batch row selection still splits the saved rows: it skips `tests/calc.json` (`skipped_count: 1`) and lists the 4 non-passed scenarios in first-seen order, but `pdd test` sends none of them. Auto-reconcile sees `--retry-unresolved` is a non-dispatch route and skips preflight work with `timeout_ms: 0`. **Every decision here is pure, never mutates caller inputs, and normalizes missing optional arrays or objects without throwing.**
 
 ## Shared ID and path guards
 
@@ -45,24 +45,25 @@ For example: `20261125-100000-ab12` is a valid batch ID, while `"not-a-batch"` o
 
 ### `planTestErgonomicsOptions`
 
-Classifies `--retry-unresolved` and `--affected --files` flag combinations before authentication or network work and returns `{ handled, mode, exit_code, ai_calls, error, batch_id, forwarded_options }`.
+Classifies `--retry-unresolved`, `--lf` with `--fresh` or `--cache-clear`, and `--affected --files` flag combinations before authentication or network work and returns `{ handled, mode, exit_code, ai_calls, error, batch_id, forwarded_options }`.
 
-**Read these four cases from top to bottom; the first match decides the mode and whether the caller stops with exit `2`.**
+**Read these five cases from top to bottom; the first match decides the mode and whether the caller stops with exit `2`.**
 
 | # | Case | `mode` | Allowed flags | Failure outcome |
 |---|---|---|---|---|
-| 1 | `--retry-unresolved` is present | `"retry-unresolved"` | `--retry-unresolved`, `--json`, `--details`, `--timeout`, `--batch-timeout`, `--max-calls`, `--max-total-calls`, `--no-restart-replacement`, `--fresh`, `--cache-clear` | Invalid batch ID, any operand in `words`, or any other option (including `--affected` or `--files`) → `mode: "invalid"`, `handled: true`, `exit_code: 2`, `ai_calls: 0`, one non-empty `error` sentence |
-| 2 | `--affected` is `true` and `--files` is `true` | `"affected-files"` | `--affected`, `--files`, `--json`, optional screen-map path flag | Any operand in `words` or any other option → `mode: "invalid"`, `handled: true`, `exit_code: 2`, `ai_calls: 0`, one non-empty `error` sentence |
-| 3 | `--affected` and `--files` are both present, with either not `true` | `"invalid"` | None | `handled: true`, `exit_code: 2`, `ai_calls: 0`, one non-empty `error` sentence |
-| 4 | All other inputs | `"passthrough"` | Caller-owned | `handled: false`, `exit_code: 0`, `error: null` |
+| 1 | `--retry-unresolved` is present, with any value | `"invalid"` | None | `handled: true`, `exit_code: 2`, `ai_calls: 0`, one `error` sentence naming `pdd test --reconcile BATCH`, `pdd test --retry BATCH`, and `pdd test --lf` |
+| 2 | `--lf` is present with `--fresh`, `--cache-clear`, or both | `"invalid"` | None | `handled: true`, `exit_code: 2`, `ai_calls: 0`, one `error` sentence naming `pdd test --lf` and `pdd test --cache-clear` |
+| 3 | `--affected` is `true` and `--files` is `true` | `"affected-files"` | `--affected`, `--files`, `--json`, optional screen-map path flag | Any operand in `words` or any other option → `mode: "invalid"`, `handled: true`, `exit_code: 2`, `ai_calls: 0`, one non-empty `error` sentence |
+| 4 | `--affected` and `--files` are both present, with either not `true` | `"invalid"` | None | `handled: true`, `exit_code: 2`, `ai_calls: 0`, one non-empty `error` sentence |
+| 5 | All other inputs | `"passthrough"` | Caller-owned | `handled: false`, `exit_code: 0`, `error: null` |
 
-On a valid `"affected-files"` plan, `handled` is `true`, `exit_code` is `0`, `ai_calls` is `0`, and `error` is `null`. On a valid `"retry-unresolved"` plan, `handled` is `true`, `exit_code` is `0`, `error` is `null`, `batch_id` holds the validated ID, and `forwarded_options` holds all allowed flags except `--retry-unresolved`.
+On a valid `"affected-files"` plan, `handled` is `true`, `exit_code` is `0`, `ai_calls` is `0`, and `error` is `null`. `--retry-unresolved` is refused because the runtime client cannot retry unresolved rows and would otherwise run every Story again. `--lf` with `--fresh` or `--cache-clear` is refused because both clear the test cache that `--lf` reads, which would drop `--lf` without a word.
 
-For example: `{ words: [], options: { "--affected": true, "--files": true, "--json": true } }` returns `handled: true`, `mode: "affected-files"`, `exit_code: 0`, `ai_calls: 0`, `error: null`; whereas `{ words: [], options: { "--retry-unresolved": "not-a-batch" } }` returns `handled: true`, `mode: "invalid"`, `exit_code: 2`, `ai_calls: 0`, and a non-null `error`.
+For example: `{ words: [], options: { "--affected": true, "--files": true, "--json": true } }` returns `handled: true`, `mode: "affected-files"`, `exit_code: 0`, `ai_calls: 0`, `error: null`; whereas `{ words: [], options: { "--retry-unresolved": "not-a-batch" } }` or `{ words: [], options: { "--lf": true, "--cache-clear": true } }` returns `handled: true`, `mode: "invalid"`, `exit_code: 2`, `ai_calls: 0`, and a non-null `error`.
 
 ### `selectUnresolvedBatchTests`
 
-Splits a saved check batch into confirmed passed tests (`passed_tests`) and non-passed tests needing retry (`retry_tests`), returning `{ batch_id, retry_tests, passed_tests, skipped_count, all_passed, invalid_paths }`.
+Splits a saved check batch into confirmed passed tests (`passed_tests`) and non-passed tests needing retry (`retry_tests`), returning `{ batch_id, retry_tests, passed_tests, skipped_count, all_passed, invalid_paths }`. While `--retry-unresolved` is refused, `pdd test` sends none of the `retry_tests`.
 
 **A row counts as passed only when its effective state is `"passed"`, `note_code` is not `"criteria-not-checked"`, `failed_check_count` is `0`, and `refusal_count` is `0`.**
 

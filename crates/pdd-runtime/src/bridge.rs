@@ -32,6 +32,11 @@ pub const RUNTIME_RUNNER_PATH_ENV: &str = "PDD_RUNTIME_RUNNER_PATH";
 pub const RUNTIME_RUNNER_RELATIVE_PATH: &str = "runtime-jit/runtime-runner.mjs";
 pub const RUNTIME_NODE_REQUIRED_MESSAGE: &str =
     "Hosted Prompt Interpreter, live preview, and `pdd mcp` commands require Node.js >= 22.16.0 (offline Rust commands such as lint, draw, status, and prove run without Node).";
+/// `pdd test --retry-unresolved` fails closed: the runtime client would run every Story again.
+pub const RETRY_UNRESOLVED_UNSUPPORTED: &str = "pdd test --retry-unresolved is not supported by the runtime client. Run `pdd test --reconcile <BATCH>` followed by `pdd test --retry <BATCH>` (for unstarted checks) or `pdd test --lf` (for failed Stories).\n";
+/// `pdd test --lf` with `--fresh` or `--cache-clear` fails closed: both clear the test cache that
+/// `--lf` reads, so the runtime client would drop `--lf` and run the normal selection.
+pub const LF_CACHE_RESET_UNSUPPORTED: &str = "pdd test --lf cannot be combined with --fresh or --cache-clear: both clear the test cache that --lf reads. Run `pdd test --lf` for the last failures or `pdd test --cache-clear` for fresh checks.\n";
 const EXE_ANCESTOR_LEVELS: usize = 8;
 
 #[derive(Debug, Clone, Default)]
@@ -39,8 +44,6 @@ pub struct CheckOptions {
     pub lint_only: bool,
     pub local_only: bool,
     pub remote: bool,
-    pub emit_v1: bool,
-    pub write: bool,
     pub bind_criteria: bool,
     pub affected: bool,
     pub journeys: Option<Option<String>>,
@@ -62,7 +65,6 @@ pub struct CheckOptions {
     pub maintenance_timeout_secs: Option<u64>,
     pub fail_fast: bool,
     pub no_restart_replacement: bool,
-    pub app_map: Option<String>,
     pub poll_ms: Option<u64>,
 }
 
@@ -96,14 +98,12 @@ pub struct TryOptions {
     pub product: bool,
     pub parts: Option<String>,
     pub journey: Option<String>,
-    pub app_map: Option<String>,
     pub max_calls: Option<u64>,
     pub maintenance_timeout_secs: Option<u64>,
     pub fail_fast: bool,
     pub no_open: bool,
     pub direct: bool,
     pub no_wait: bool,
-    pub agent: Option<String>,
     pub data_file: Option<String>,
     pub show_data: bool,
     pub quiet: bool,
@@ -373,12 +373,6 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     if o.remote {
         map.insert("--remote".to_string(), Value::Bool(true));
     }
-    if o.emit_v1 {
-        map.insert("--emit-v1".to_string(), Value::Bool(true));
-    }
-    if o.write {
-        map.insert("--write".to_string(), Value::Bool(true));
-    }
     if o.bind_criteria {
         map.insert("--bind-criteria".to_string(), Value::Bool(true));
     }
@@ -410,12 +404,6 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     if let Some(ref retry) = o.retry {
         map.insert("--retry".to_string(), Value::String(retry.clone()));
     }
-    if let Some(ref retry_u) = ext.retry_unresolved {
-        map.insert(
-            "--retry-unresolved".to_string(),
-            Value::String(retry_u.clone()),
-        );
-    }
     if let Some(ref rec) = o.reconcile {
         map.insert("--reconcile".to_string(), Value::String(rec.clone()));
     }
@@ -425,9 +413,10 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     if o.last_failed {
         map.insert("--lf".to_string(), Value::Bool(true));
     }
-    // In @promptdriven/runtime-client, `--cache-clear` skips `--lf` filtering;
-    // when `--lf` is active, pass `--lf` so only last-failed stories rerun.
-    if (o.fresh && !o.last_failed) || o.cache_clear {
+    // The runtime client has no check `--fresh`; its `--cache-clear` clears the
+    // test cache and requests `fresh: true`. `--lf` with either is refused before
+    // this point because a cleared cache would drop `--lf`.
+    if o.fresh || o.cache_clear {
         map.insert("--cache-clear".to_string(), Value::Bool(true));
     }
     if o.details {
@@ -459,9 +448,6 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     }
     if o.no_restart_replacement {
         map.insert("--no-restart-replacement".to_string(), Value::Bool(true));
-    }
-    if let Some(ref am) = o.app_map {
-        map.insert("--app-map".to_string(), Value::String(am.clone()));
     }
     if ext.live_local.enabled {
         map.insert("--live-local".to_string(), Value::Bool(true));
@@ -522,9 +508,6 @@ fn build_try_options_json(
     if let Some(ref journey) = o.journey {
         map.insert("--journey".to_string(), Value::String(journey.clone()));
     }
-    if let Some(ref am) = o.app_map {
-        map.insert("--app-map".to_string(), Value::String(am.clone()));
-    }
     if let Some(mc) = o.max_calls {
         map.insert("--max-calls".to_string(), Value::Number(mc.into()));
     }
@@ -537,7 +520,12 @@ fn build_try_options_json(
     if o.fail_fast {
         map.insert("--fail-fast".to_string(), Value::Bool(true));
     }
-    let is_direct_cli_prompt = words.len() > 1
+    // The same rule the runtime client uses to run a prompt as a direct program, which refuses
+    // `--no-open`. A lone `--data` is not in it: that run may open a browser session, so it keeps
+    // the person's `--no-open`.
+    let runs_as_direct_program = words.first().is_some_and(|w| w.ends_with(".prompt.md"))
+        && (words.len() > 1 || o.show_data || o.quiet);
+    let is_direct_cli_prompt = runs_as_direct_program
         || (words.len() == 1
             && words[0].ends_with(".prompt.md")
             && !o.page
@@ -565,7 +553,7 @@ fn build_try_options_json(
         }
     };
     let is_non_browser_try = o.save_last || o.stop || is_direct_cli_prompt;
-    if o.no_open
+    if (o.no_open && !runs_as_direct_program)
         || (!is_non_browser_try
             && (headless_linux
                 || env.get("PDD_NO_BROWSER").is_some_and(|v| {
@@ -579,9 +567,6 @@ fn build_try_options_json(
     }
     if o.no_wait {
         map.insert("--no-wait".to_string(), Value::Bool(true));
-    }
-    if let Some(ref agent) = o.agent {
-        map.insert("--agent".to_string(), Value::String(agent.clone()));
     }
     if let Some(ref data_file) = o.data_file {
         map.insert("--data".to_string(), Value::String(data_file.clone()));
@@ -751,6 +736,14 @@ pub fn run_check_ext(
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
 ) -> i32 {
+    if ext.retry_unresolved.is_some() {
+        write_err(RETRY_UNRESOLVED_UNSUPPORTED);
+        return 2;
+    }
+    if ext.base.last_failed && (ext.base.fresh || ext.base.cache_clear) {
+        write_err(LF_CACHE_RESET_UNSUPPORTED);
+        return 2;
+    }
     let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
@@ -1139,5 +1132,152 @@ mod payload_file_tests {
         assert!(!msg.contains("Client JIT"));
         assert!(!msg.contains("regular pdd commands"));
         assert!(msg.contains("22.16.0"));
+    }
+}
+
+#[cfg(test)]
+mod flag_forwarding_tests {
+    use super::*;
+
+    fn words(items: &[&str]) -> Vec<String> {
+        items.iter().map(|w| w.to_string()).collect()
+    }
+
+    fn display_env(no_browser: bool) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::from([("DISPLAY".to_string(), ":0".to_string())]);
+        if no_browser {
+            env.insert("PDD_NO_BROWSER".to_string(), "1".to_string());
+        }
+        env
+    }
+
+    #[test]
+    fn check_fresh_is_forwarded_as_cache_clear() {
+        let ext = CheckOptionsExt {
+            base: CheckOptions {
+                fresh: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        let (map, _) = build_check_options_json(&ext);
+        assert_eq!(map.get("--cache-clear"), Some(&Value::Bool(true)));
+        assert!(!map.contains_key("--fresh"));
+    }
+
+    #[test]
+    fn unsupported_check_forms_fail_closed_before_node() {
+        let cwd = tempfile::tempdir().unwrap();
+        let env = BTreeMap::new();
+        let lf_fresh = CheckOptionsExt {
+            base: CheckOptions {
+                last_failed: true,
+                fresh: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        assert_eq!(run_check_ext(cwd.path(), &[], &lf_fresh, &env), 2);
+        let lf_cache_clear = CheckOptionsExt {
+            base: CheckOptions {
+                last_failed: true,
+                cache_clear: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        assert_eq!(run_check_ext(cwd.path(), &[], &lf_cache_clear, &env), 2);
+        let retry_unresolved = CheckOptionsExt {
+            retry_unresolved: Some("20261125-100000-ab12".to_string()),
+            ..CheckOptionsExt::default()
+        };
+        assert_eq!(run_check_ext(cwd.path(), &[], &retry_unresolved, &env), 2);
+    }
+
+    #[test]
+    fn serve_sends_explicit_ports_as_text_and_bare_flag_as_true() {
+        let serve = |port: u16, explicit_port: bool| {
+            let ext = TryOptionsExt {
+                base: TryOptions {
+                    serve: Some(port),
+                    ..TryOptions::default()
+                },
+                serve_options: ServeOptions {
+                    explicit_port,
+                    ..ServeOptions::default()
+                },
+                ..TryOptionsExt::default()
+            };
+            build_try_options_json(&ext, &words(&["."]), &display_env(false))
+                .get("--serve")
+                .cloned()
+        };
+        assert_eq!(serve(0, true), Some(Value::String("0".to_string())));
+        assert_eq!(serve(9000, true), Some(Value::String("9000".to_string())));
+        assert_eq!(serve(0, false), Some(Value::Bool(true)));
+    }
+
+    #[test]
+    fn no_open_is_kept_off_direct_cli_runs_only() {
+        let no_open = |argv: &[&str], base: TryOptions, no_browser: bool| {
+            let ext = TryOptionsExt {
+                base,
+                ..TryOptionsExt::default()
+            };
+            build_try_options_json(&ext, &words(argv), &display_env(no_browser))
+                .contains_key("--no-open")
+        };
+        let asked = TryOptions {
+            no_open: true,
+            ..TryOptions::default()
+        };
+        // A direct program run (prompt plus program args, --show-data, -q or --quiet) never
+        // gets --no-open, because the runtime client refuses it there.
+        assert!(!no_open(
+            &["prompts/calc.prompt.md", "add", "1"],
+            asked.clone(),
+            false
+        ));
+        assert!(!no_open(
+            &["prompts/calc.prompt.md"],
+            TryOptions {
+                quiet: true,
+                ..asked.clone()
+            },
+            false
+        ));
+        assert!(!no_open(
+            &["prompts/calc.prompt.md", "add"],
+            TryOptions::default(),
+            true
+        ));
+        // Browser and session runs keep --no-open.
+        assert!(no_open(
+            &["prompts/app.prompt.md"],
+            TryOptions {
+                page: true,
+                ..asked.clone()
+            },
+            false
+        ));
+        assert!(no_open(&["my-story"], asked.clone(), false));
+        // A lone --data may open a browser session, so the person's --no-open stays; with program
+        // args it is a direct program run and --no-open is left out.
+        let with_data = TryOptions {
+            data_file: Some("world.json".to_string()),
+            ..asked.clone()
+        };
+        assert!(no_open(
+            &["prompts/app.prompt.md"],
+            with_data.clone(),
+            false
+        ));
+        assert!(!no_open(
+            &["prompts/calc.prompt.md", "add"],
+            with_data.clone(),
+            false
+        ));
+        // Extra words after a Story are not a direct CLI run, so PDD_NO_BROWSER still applies.
+        assert!(no_open(&["my-story", "extra"], TryOptions::default(), true));
     }
 }

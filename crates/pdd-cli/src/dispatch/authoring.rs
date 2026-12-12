@@ -6,12 +6,10 @@ use super::ai_lint::dispatch_adaptive_ai_lint;
 use crate::catalog::{NAME_LINT, NAME_TEST};
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
-use pdd_core::discovery::scenario_cmds::{
-    normalize_selection_words, run_bind_criteria, run_emit_v1,
-};
+use pdd_core::discovery::scenario_cmds::run_bind_criteria;
 use pdd_core::discovery::{
     discover_project, is_story_path, is_test_folder_json, prompt_markdown_targets, read_prompt,
-    select_tests, DiscoveredProject, MatchedTest, NO_TESTS,
+    DiscoveredProject, MatchedTest,
 };
 use pdd_core::ownership::{find_owners, run_owner};
 use pdd_core::status::{run_status_with_options, StatusRequest};
@@ -28,6 +26,7 @@ use pdd_runtime::{
     is_valid_uuid, run_blind_build, run_check, run_check_ext, run_compiled_test_with_verbose,
     run_request_mode, run_target_both, run_try_ext, BlindBuildOptions, CheckOptions,
     CheckOptionsExt, LiveLocalOptions, ServeOptions, TargetBothOptions, TryOptions, TryOptionsExt,
+    LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -62,28 +61,17 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--resume",
     "--max-total-calls",
     "--no-restart-replacement",
-    "--app-map",
     "--request",
     "--bind-criteria",
 ];
 
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
-    "--lint",
-    "--codex",
-    "--local",
-    "--remote",
     "--target",
     "--ports",
     "--blind-build",
     "--builds",
     "--agent",
     "--resume",
-    "--ai",
-    "--provider",
-    "--model",
-    "--ai-emit-pack",
-    "--ai-emit-verify",
-    "--ai-apply",
     "--read",
     "--retry",
     "--retry-unresolved",
@@ -91,20 +79,15 @@ const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
     "--reconcile-stale",
     "--files",
     "--explain-bindings",
-    "--app-map",
     "--screen",
     "--drawing",
     "--look",
-    "--emit-v1",
-    "--write",
+    "--full-page",
     "--bind-criteria",
     "--affected",
     "--journeys",
     "--lf",
     "--cache-clear",
-    "--diff",
-    "--base",
-    "--issue",
     "--request",
 ];
 
@@ -115,7 +98,6 @@ const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
     "--stop",
     "--save-last",
     "--no-wait",
-    "--agent",
     "--cli",
     "--shell",
     "--serve",
@@ -127,38 +109,6 @@ const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
     "--show-data",
     "--quiet",
     "-q",
-];
-
-const DIFF_BASE_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
-    "--affected",
-    "--journeys",
-    "--lf",
-    "--read",
-    "--retry",
-    "--retry-unresolved",
-    "--reconcile",
-    "--reconcile-stale",
-    "--request",
-    "--screen",
-    "--drawing",
-    "--look",
-    "--full-page",
-    "--target",
-    "--ports",
-    "--blind-build",
-    "--builds",
-    "--agent",
-    "--resume",
-    "--live-local",
-    "--command-manifest",
-    "--allow-live-writes",
-    "--local",
-    "--remote",
-    "--codex",
-    "--issue",
-    "--emit-v1",
-    "--write",
-    "--bind-criteria",
 ];
 
 fn is_standalone_program_target(word: &str) -> bool {
@@ -251,16 +201,12 @@ fn opt_minutes_to_secs(options: &BTreeMap<String, OptionValue>, key: &str) -> Op
     opt_u64(options, key).map(|mins| mins.saturating_mul(60))
 }
 
-/// Build `CheckOptions` for `pdd lint --remote`, `--emit-v1`, `--write`, or `--bind-criteria`,
-/// converting CLI `--timeout MIN` to seconds.
+/// Build `CheckOptions` for `pdd lint --remote`, converting CLI `--timeout MIN` to seconds.
 pub fn build_lint_remote_check_options(plan: &ParsedPlan) -> CheckOptions {
     CheckOptions {
         lint_only: true,
         local_only: false,
         remote: has_flag(&plan.options, "--remote"),
-        emit_v1: has_flag(&plan.options, "--emit-v1"),
-        write: has_flag(&plan.options, "--write"),
-        bind_criteria: has_flag(&plan.options, "--bind-criteria"),
         json: has_flag(&plan.options, "--json"),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
@@ -283,11 +229,9 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         .map(|v| v.as_str().map(String::from));
 
     CheckOptions {
-        lint_only: has_flag(&plan.options, "--lint"),
-        local_only: has_flag(&plan.options, "--local"),
-        remote: has_flag(&plan.options, "--remote"),
-        emit_v1: has_flag(&plan.options, "--emit-v1"),
-        write: has_flag(&plan.options, "--write"),
+        lint_only: false,
+        local_only: false,
+        remote: false,
         bind_criteria: has_flag(&plan.options, "--bind-criteria"),
         affected: has_flag(&plan.options, "--affected"),
         journeys: journeys_opt,
@@ -309,7 +253,6 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
         fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_restart_replacement: has_flag(&plan.options, "--no-restart-replacement"),
-        app_map: opt_str(&plan.options, "--app-map").map(String::from),
         poll_ms: None,
     }
 }
@@ -333,14 +276,12 @@ pub fn build_try_options(plan: &ParsedPlan) -> TryOptions {
         product: has_flag(&plan.options, "--product"),
         parts: opt_str(&plan.options, "--parts").map(String::from),
         journey: opt_str(&plan.options, "--journey").map(String::from),
-        app_map: opt_str(&plan.options, "--app-map").map(String::from),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
         fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_open: has_flag(&plan.options, "--no-open"),
         direct: has_flag(&plan.options, "--direct"),
         no_wait: has_flag(&plan.options, "--no-wait"),
-        agent: opt_str(&plan.options, "--agent").map(String::from),
         data_file: opt_str(&plan.options, "--data").map(String::from),
         show_data: has_flag(&plan.options, "--show-data"),
         quiet: has_flag(&plan.options, "--quiet") || has_flag(&plan.options, "-q"),
@@ -595,6 +536,17 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
 }
 
 pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    if plan.options.contains_key("--retry-unresolved") {
+        write_stderr_safe(RETRY_UNRESOLVED_UNSUPPORTED);
+        return 2;
+    }
+    if has_flag(&plan.options, "--lf")
+        && (has_flag(&plan.options, "--fresh") || has_flag(&plan.options, "--cache-clear"))
+    {
+        write_stderr_safe(LF_CACHE_RESET_UNSUPPORTED);
+        return 2;
+    }
+
     let live_local = match validate_live_local_plan(plan, opts.cwd, true) {
         Ok(ll) => ll,
         Err(code) => return code,
@@ -649,18 +601,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             ..CheckOptions::default()
         };
         return run_check(opts.cwd, &[], &check_opts, opts.env);
-    }
-
-    if has_flag(&plan.options, "--local") {
-        write_stderr_safe("--local requires --lint and accepts only Story words and --json.\n");
-        return 2;
-    }
-
-    if has_flag(&plan.options, "--remote") {
-        write_stderr_safe(&format!(
-            "Use pdd {NAME_LINT} --remote [STORY...] [--json] [--timeout MIN] [--max-calls N].\n"
-        ));
-        return 2;
     }
 
     if let Some(request_val) = plan.options.get("--request") {
@@ -830,15 +770,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return run_bind_criteria(opts.cwd, &plan.operands, has_flag(&plan.options, "--json"));
     }
 
-    if has_flag(&plan.options, "--emit-v1") {
-        return run_emit_v1(
-            opts.cwd,
-            &plan.operands,
-            has_flag(&plan.options, "--write"),
-            has_flag(&plan.options, "--json"),
-        );
-    }
-
     if has_flag(&plan.options, "--affected") && has_flag(&plan.options, "--files") {
         let Some(root) = git_root(opts.cwd) else {
             write_stderr_safe("No Git project root is available.\n");
@@ -898,35 +829,20 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 0;
     }
 
-    let effective_operands =
-        if plan.options.contains_key("--diff") || plan.options.contains_key("--base") {
-            match resolve_diff_scoped_tests(plan, opts) {
-                DiffScopeOutcome::Selected(paths) => paths,
-                DiffScopeOutcome::Done(code) => return code,
-            }
-        } else {
-            plan.operands.clone()
-        };
-
     let check_opts = build_test_check_options(plan);
     let ext = CheckOptionsExt {
         base: check_opts,
-        retry_unresolved: opt_str(&plan.options, "--retry-unresolved").map(String::from),
+        retry_unresolved: None,
         live_local,
         skip_auto_reconcile: false,
         suppress_stdout: false,
     };
-    run_check_ext(opts.cwd, &effective_operands, &ext, opts.env)
+    run_check_ext(opts.cwd, &plan.operands, &ext, opts.env)
 }
 
 /// Read-only single-request lookup for `pdd test --request <UUID>` (0 AI calls, never submits work).
 fn dispatch_test_request(req_id: &str, json: bool, opts: &RunCliOptions<'_>) -> i32 {
     run_request_mode(req_id, json, opts.cwd, opts.env)
-}
-
-enum DiffScopeOutcome {
-    Selected(Vec<String>),
-    Done(i32),
 }
 
 fn collect_changed_files_from_base(root: &Path, base_ref: &str) -> Result<Vec<String>, String> {
@@ -1100,115 +1016,6 @@ fn select_tests_affected_by_paths(
         })
         .map(|t| t.path().to_string())
         .collect()
-}
-
-/// Scope `pdd test --diff [BASE]` / `pdd test --base REF` to Stories affected since `BASE`.
-fn resolve_diff_scoped_tests(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> DiffScopeOutcome {
-    if DIFF_BASE_INCOMPATIBLE_TEST_FLAGS
-        .iter()
-        .any(|f| plan.options.contains_key(*f))
-    {
-        write_stderr_safe(&format!(
-            "This mix of options does not work together. Run pdd {NAME_TEST} --help.\n"
-        ));
-        return DiffScopeOutcome::Done(2);
-    }
-
-    let base_opt = opt_str(&plan.options, "--base").map(str::trim);
-    let diff_ref = plan
-        .options
-        .get("--diff")
-        .and_then(OptionValue::as_str)
-        .map(str::trim);
-    if let (Some(b), Some(d)) = (base_opt, diff_ref) {
-        if b != d {
-            write_stderr_safe(
-                "Pass one base ref: use either --diff BASE or --base BASE, not two different refs.\n",
-            );
-            return DiffScopeOutcome::Done(2);
-        }
-    }
-    let explicit_base = base_opt.or(diff_ref);
-    if let Some(raw) = explicit_base {
-        if raw.is_empty() || raw.starts_with('-') {
-            write_stderr_safe(&format!(
-                "Invalid base ref \"{}\" for --diff/--base.\n",
-                cause_text(raw, &[])
-            ));
-            return DiffScopeOutcome::Done(2);
-        }
-    }
-
-    let Some(root) = git_root(opts.cwd) else {
-        write_stderr_safe("No Git project root is available.\n");
-        return DiffScopeOutcome::Done(2);
-    };
-    let real_root = fs::canonicalize(&root).unwrap_or(root);
-    let base_ref = match explicit_base {
-        Some(b) => b.to_string(),
-        None => resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string()),
-    };
-
-    let changed = match collect_changed_files_from_base(&real_root, &base_ref) {
-        Ok(c) => c,
-        Err(msg) => {
-            write_stderr_safe(&format!("{msg}\n"));
-            return DiffScopeOutcome::Done(2);
-        }
-    };
-
-    let found = match discover_project(&real_root, plan.operands.is_empty()) {
-        Ok(f) => f,
-        Err(e) => {
-            write_stderr_safe(&format!("{}\n", e.message()));
-            return DiffScopeOutcome::Done(e.exit_code());
-        }
-    };
-    if found.tests().is_empty() {
-        write_stderr_safe(&format!("{NO_TESTS}\n"));
-        return DiffScopeOutcome::Done(2);
-    }
-
-    let candidates: Vec<MatchedTest> = if plan.operands.is_empty() {
-        found.tests().to_vec()
-    } else {
-        let norm_words = normalize_selection_words(&plan.operands, opts.cwd, &real_root, &found);
-        let sel = select_tests(&found, &norm_words);
-        if !sel.unknown().is_empty() || !sel.untested().is_empty() {
-            let mut bad = sel.unknown().to_vec();
-            bad.extend_from_slice(sel.untested());
-            write_stderr_safe(&format!("No selected Story tests: {}\n", bad.join(", ")));
-            return DiffScopeOutcome::Done(2);
-        }
-        sel.selected().to_vec()
-    };
-
-    let selected_paths = select_tests_affected_by_paths(&real_root, &found, &candidates, &changed);
-    if selected_paths.is_empty() {
-        let summary =
-            format!("No Story tests are affected by changes against {base_ref}. 0 AI calls.");
-        if has_flag(&plan.options, "--json") {
-            let payload = serde_json::json!({
-                "schema_version": "pdd-runtime.check-result.v1",
-                "ok": true,
-                "batch": Value::Null,
-                "repo": real_root.to_string_lossy(),
-                "base": base_ref,
-                "changed_paths": changed,
-                "exit_code": 0,
-                "summary_line": summary,
-                "rows": [],
-                "files": [],
-                "warnings": [],
-            });
-            let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
-        } else {
-            let _ = write_stdout_epipe_safe(&format!("{summary}\n"));
-        }
-        return DiffScopeOutcome::Done(0);
-    }
-
-    DiffScopeOutcome::Selected(selected_paths)
 }
 
 pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
