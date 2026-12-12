@@ -270,6 +270,8 @@ fn auto_sync_and_setup_update_refresh_gemini_skills_and_preserve_custom_and_dev_
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut stdout,

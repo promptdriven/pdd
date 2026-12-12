@@ -124,13 +124,13 @@ Produced read-only by `pdd setup` and `pdd doctor` to probe local prerequisites 
 | detected_agents | array | yes | Subset of `codex`, `claude`, `gemini`, `agy` detected on host. |
 
 ### SetupPlan
-Previewed by `pdd setup [--yes] [--skills-dir PATH] [--skip-repo]` before writing skills, MCP configs, or repo instructions; never saved.
+Previewed by `pdd setup [--yes] [--agent LIST] [--prompt-space] [--skills-dir PATH] [--skip-repo]` before writing skills, MCP configs, or repo instructions; never saved.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
 | prerequisites | object | yes | Embedded [PrerequisiteProbe](#prerequisiteprobe) result. |
 | skill_roots | array | yes | Planned [SkillRoot](#skillroot) installs, updates, and retired cleanups. |
-| mcp_changes | array | yes | Previewed [McpRegistration](#mcpregistration) diffs; asks `y/N` unless `--yes` (`--yes` applies to MCP only). |
+| mcp_changes | array | yes | Previewed [McpRegistration](#mcpregistration) diffs; asks `y/N` unless `--yes` (`--yes` answers every machine setup question, never the repository offer). |
 | repo_preview | object | no | Previewed [RepoInstructionBlock](#repoinstructionblock) edits; asks `[Y/n]` (Enter accepts, EOF skips) only in interactive Git worktrees outside CI unless `--skip-repo`. |
 | update_only | bool | yes | True for internal `pdd setup --update`, refreshing stale MCP entries silently and skipping repo setup. |
 
@@ -147,6 +147,7 @@ Returned by read-only `pdd doctor [--json]`; never saved.
 | skill_roots | array | yes | Inspected [SkillRoot](#skillroot) health entries. |
 | mcp_registrations | array | yes | Inspected [McpRegistration](#mcpregistration) entries. |
 | findings | array | yes | Ordered `{ severity, code, message, remediation }` items; advisories keep `exit_code` `0`. |
+| next_steps | array | yes | Ordered `{ what, command }` steps a person still needs, in the same order and words as the `pdd setup` `Next` block; empty when setup is complete. |
 
 ### UninstallPlan
 Previewed by `pdd uninstall [--yes] [--dry-run] [--skills-dir PATH]` before removing PDD-managed files; never saved.

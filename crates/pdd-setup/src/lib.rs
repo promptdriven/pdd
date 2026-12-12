@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod doctor;
+pub mod guided;
 pub mod install;
 pub mod mcp;
 pub mod project;
@@ -13,23 +14,32 @@ use doctor::{
     has_gh_hosts_config, is_supported_node_version, probe_git_on_path, probe_node_version_on_path,
     GitProbeStatus, MIN_NODE_VERSION_STR,
 };
+use guided::{
+    agent_display_name, detect_installed_agents, detect_privilege, format_next_steps, host_os,
+    install_step, prereq_step, prompt_space_missing, start_line, step_check_approval,
+    step_gh_login, step_install_agent, step_prompt_space, step_request_access, steps_left_line,
+    Installer, ANTIGRAVITY_URL, INSTALLABLE_AGENTS, NO_INSTALL_ENV,
+};
+pub use guided::{
+    parse_agent_option, parse_agent_picks, prereq_install_plan, InstallPlan, NextStep,
+    PackageManagers, Privilege, RunCommandHook,
+};
 use install::path_diag::{
     format_host_install_warnings, path_diagnostic, resolve_npm_launcher_entry, DiagnoseHostOptions,
 };
 use mcp::{setup_agent_mcp, SetupMcpOptions};
-use pdd_infra::fs_safe::{current_uid, read_json_object_quiet};
+use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::path::display_path;
 use pdd_infra::subprocess::{lookup_env_ci, run_direct_command};
 use project::apply_global_prompt_space_default;
 use skills::{
     canonical_path, executable_on_path, find_skills, has_antigravity_install,
-    is_project_skill_folder, parse_abs_env_path, setup_skills, RetiredSkillEntry,
-    SetupSkillsOptions, StaleSkillEntry, BUNDLED_VERSION,
+    has_claude_code_install, is_project_skill_folder, parse_abs_env_path, setup_skills,
+    RetiredSkillEntry, SetupSkillsOptions, StaleSkillEntry, BUNDLED_VERSION,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 fn normalize_mcp_node_exec_path(raw: &str, is_file: impl Fn(&Path) -> bool) -> Option<String> {
     let trimmed = raw.trim();
@@ -125,142 +135,6 @@ fn check_pdd_account_non_blocking(env: &BTreeMap<String, String>, home: &str) ->
     (true, ok)
 }
 
-fn os_install_hint(tool: &str) -> &'static str {
-    if cfg!(target_os = "macos") {
-        match tool {
-            "git" => "brew install git  (or: xcode-select --install)",
-            "node" => "brew install node  (or download from https://nodejs.org)",
-            "gh" => "brew install gh  (or https://cli.github.com)",
-            _ => "",
-        }
-    } else if cfg!(target_os = "windows") {
-        match tool {
-            "git" => "winget install Git.Git",
-            "node" => "winget install OpenJS.NodeJS.LTS  (or https://nodejs.org)",
-            "gh" => "winget install GitHub.cli  (or https://cli.github.com)",
-            _ => "",
-        }
-    } else {
-        let is_root = current_uid() == 0;
-        match (tool, is_root) {
-            ("git", true) => "apt-get install -y git  (or: dnf install -y git)",
-            ("git", false) => "sudo apt-get install -y git  (or: sudo dnf install -y git)",
-            ("node", _) => "Node.js 22+ via NodeSource setup_22.x or https://nodejs.org",
-            ("gh", true) => "apt-get install -y gh  (or https://cli.github.com)",
-            ("gh", false) => "sudo apt-get install -y gh  (or https://cli.github.com)",
-            _ => "",
-        }
-    }
-}
-
-/// Platform-aware install command `(program, args)` for a prerequisite tool (`git`, `node`, `gh`).
-/// Exposed for unit testing across Linux root/non-root, Debian/Ubuntu apt, dnf, macOS Homebrew, and Windows winget.
-pub fn prereq_install_command_for(
-    tool: &str,
-    target_os: &str,
-    is_root: bool,
-    has_apt: bool,
-    has_dnf: bool,
-    has_brew: bool,
-    has_winget: bool,
-) -> Option<(String, Vec<String>)> {
-    match target_os {
-        "macos" => {
-            if has_brew {
-                let pkg = match tool {
-                    "git" => "git",
-                    "node" => "node",
-                    "gh" => "gh",
-                    _ => return None,
-                };
-                Some((
-                    "brew".to_string(),
-                    vec!["install".to_string(), pkg.to_string()],
-                ))
-            } else if tool == "git" {
-                Some(("xcode-select".to_string(), vec!["--install".to_string()]))
-            } else {
-                None
-            }
-        }
-        "linux" => {
-            let sudo = if is_root { "" } else { "sudo " };
-            let apt = if is_root {
-                "DEBIAN_FRONTEND=noninteractive apt-get"
-            } else {
-                "sudo env DEBIAN_FRONTEND=noninteractive apt-get"
-            };
-            if has_apt {
-                let script = match tool {
-                    "git" => format!("{apt} update -qq && {apt} install -y -qq git"),
-                    "node" => format!(
-                        "set -e; {apt} update -qq; {apt} install -y -qq ca-certificates curl gnupg; curl -fsSL https://deb.nodesource.com/setup_22.x | {sudo}bash -; {apt} install -y -qq nodejs"
-                    ),
-                    "gh" => format!(
-                        "set -e; {apt} update -qq; if apt-cache show gh >/dev/null 2>&1 && {apt} install -y -qq gh; then exit 0; fi; {apt} install -y -qq ca-certificates curl; {sudo}mkdir -p -m 755 /etc/apt/keyrings; curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | {sudo}tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null; {sudo}chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg; echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" | {sudo}tee /etc/apt/sources.list.d/github-cli.list >/dev/null; {apt} update -qq; {apt} install -y -qq gh"
-                    ),
-                    _ => return None,
-                };
-                Some(("sh".to_string(), vec!["-c".to_string(), script]))
-            } else if has_dnf {
-                let pkg = match tool {
-                    "git" => "git",
-                    "node" => "nodejs",
-                    "gh" => "gh",
-                    _ => return None,
-                };
-                let script = format!("{sudo}dnf install -y {pkg}");
-                Some(("sh".to_string(), vec!["-c".to_string(), script]))
-            } else {
-                None
-            }
-        }
-        "windows" => {
-            if !has_winget {
-                return None;
-            }
-            let id = match tool {
-                "git" => "Git.Git",
-                "node" => "OpenJS.NodeJS.LTS",
-                "gh" => "GitHub.cli",
-                _ => return None,
-            };
-            Some((
-                "winget".to_string(),
-                vec![
-                    "install".to_string(),
-                    "--id".to_string(),
-                    id.to_string(),
-                    "-e".to_string(),
-                ],
-            ))
-        }
-        _ => None,
-    }
-}
-
-fn prereq_install_command(
-    tool: &str,
-    env: &BTreeMap<String, String>,
-) -> Option<(String, Vec<String>)> {
-    let target_os = if cfg!(target_os = "macos") {
-        "macos"
-    } else if cfg!(target_os = "windows") {
-        "windows"
-    } else {
-        "linux"
-    };
-    prereq_install_command_for(
-        tool,
-        target_os,
-        current_uid() == 0,
-        executable_on_path("apt-get", env),
-        executable_on_path("dnf", env),
-        executable_on_path("brew", env),
-        executable_on_path("winget", env),
-    )
-}
-
 fn is_ci_env(env: &BTreeMap<String, String>) -> bool {
     env.get("CI").is_some_and(|v| !v.trim().is_empty())
 }
@@ -293,58 +167,6 @@ fn ask_line<R: BufRead, W: Write>(stdin: &mut R, stdout: &mut W, prompt: &str) -
         .ok()
         .filter(|&n| n > 0)
         .map(|_| reply.trim().to_string())
-}
-
-fn agent_display_name(cli: &str) -> &'static str {
-    match cli {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        "agy" => "Antigravity",
-        "gemini" => "Gemini",
-        _ => "Coding Agent",
-    }
-}
-
-fn detect_installed_agents(home: &Path, env: &BTreeMap<String, String>) -> Vec<&'static str> {
-    let mut detected = Vec::new();
-    for cli in ["claude", "codex", "agy", "gemini"] {
-        let present = if cli == "agy" {
-            executable_on_path("agy", env) || has_antigravity_install(home, env)
-        } else {
-            executable_on_path(cli, env)
-        };
-        if present {
-            detected.push(cli);
-        }
-    }
-    detected
-}
-
-/// Command runner override: `(program, args, cwd, env, stdout) -> succeeded`.
-type RunCommandHook<'a, WOut> =
-    dyn FnMut(&str, &[String], &Path, &BTreeMap<String, String>, &mut WOut) -> bool + 'a;
-
-fn run_interactive_command<WOut: Write>(
-    hook: &mut Option<&mut RunCommandHook<'_, WOut>>,
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-    env: &BTreeMap<String, String>,
-    stdout: &mut WOut,
-) -> bool {
-    if let Some(ref mut cb) = hook {
-        return cb(program, args, cwd, env, stdout);
-    }
-    Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .is_ok_and(|st| st.success())
 }
 
 fn is_project_folder(folder: &Path, scope: Option<&str>, cwd: &Path, home: &Path) -> bool {
@@ -472,6 +294,10 @@ pub struct RunSetupOptions<'a> {
     pub interactive: bool,
     pub skills_dir: Option<&'a str>,
     pub skip_host_warnings: bool,
+    /// Coding agents to install when missing (`--agent`), in any mode.
+    pub agents: &'a [&'a str],
+    /// Write the Prompt Space default without asking, even before access is active.
+    pub prompt_space: bool,
 }
 
 #[allow(clippy::type_complexity)]
@@ -482,13 +308,15 @@ pub struct SetupHooks<'a, R, WOut> {
     /// when pre-staging succeeded or was intentionally skipped, `false` on failure).
     pub stage_runtime_client: Option<&'a mut dyn FnMut(bool, &mut WOut) -> bool>,
     /// Step 4: Offer to check/connect PDD Cloud accounts strictly for installed providers
-    /// when `cloud_access_active` is `true`.
-    pub setup_accounts: Option<&'a mut dyn FnMut(bool, &[&str], &mut R, &mut WOut)>,
+    /// when `cloud_access_active` is `true`. Returns the providers still without an account.
+    pub setup_accounts: Option<&'a mut dyn FnMut(bool, &[&str], &mut R, &mut WOut) -> Vec<String>>,
     /// Optional interactive repository instruction setup preview/apply.
     pub offer_repo_setup: Option<&'a mut dyn FnMut(&mut R, &mut WOut) -> Result<(), String>>,
-    /// Optional command runner override for interactive tool installs and `gh auth login`
+    /// Optional command runner override for tool installs, `sudo`, and `gh auth login`
     /// in Steps 1-3 (`(program, args, cwd, env, stdout) -> succeeded`).
     pub run_command: Option<&'a mut RunCommandHook<'a, WOut>>,
+    /// Privilege override for installs (detected from the user id and `sudo` when `None`).
+    pub privilege: Option<Privilege>,
 }
 
 impl<R, WOut> Default for SetupHooks<'_, R, WOut> {
@@ -499,6 +327,7 @@ impl<R, WOut> Default for SetupHooks<'_, R, WOut> {
             setup_accounts: None,
             offer_repo_setup: None,
             run_command: None,
+            privilege: None,
         }
     }
 }
@@ -604,17 +433,33 @@ where
         })
         .unwrap_or_else(|| BUNDLED_VERSION.to_string());
 
-    let mut effective_env = opts.env.clone();
-    let guided_interactive =
-        opts.interactive && !opts.yes && !opts.update && !is_ci_env(&effective_env);
+    let effective_env = opts.env.clone();
+    let is_ci = is_ci_env(&effective_env);
+    let guided_interactive = opts.interactive && !opts.yes && !opts.update && !is_ci;
+    // `--yes` answers every machine setup question, with or without a terminal.
+    let asker = Asker {
+        guided: guided_interactive,
+        auto: opts.yes && !opts.update,
+    };
+    let privilege = hooks
+        .privilege
+        .unwrap_or_else(|| detect_privilege(&effective_env));
+    let no_install = effective_env
+        .get(NO_INSTALL_ENV)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut installer = Installer::new(
+        &mut hooks.run_command,
+        privilege,
+        opts.interactive,
+        no_install,
+    );
+    let pms = PackageManagers::detect(&effective_env);
 
     let mut code = 0;
-    let mut gh_installed = false;
     let mut gh_connected = false;
     let mut cloud_access_active = false;
     let mut node_supported = false;
-    let mut missing_prereqs: Vec<&'static str> = Vec::new();
-    let mut cloud_action: Option<&'static str> = None;
+    let mut next = NextPlan::default();
     let mut mcp_skipped = false;
     let mut prestage_failed = false;
     let mut detected_agents: Vec<&'static str> = Vec::new();
@@ -624,60 +469,44 @@ where
         let _ = writeln!(stdout, "Step 1/6 — Prerequisites");
 
         // 1a. git
-        match probe_git_on_path(opts.cwd, &effective_env) {
-            GitProbeStatus::Working { version: Some(ver) } => {
-                let _ = writeln!(stdout, "  ✓ git {ver} found");
+        let git_status = probe_git_on_path(opts.cwd, &effective_env);
+        if let GitProbeStatus::Working { version } = &git_status {
+            let _ = writeln!(
+                stdout,
+                "  ✓ git{} found",
+                version_suffix(version.as_deref())
+            );
+        } else {
+            if matches!(git_status, GitProbeStatus::Broken) {
+                let _ = writeln!(
+                    stdout,
+                    "  ⚠ git is on PATH but `git --version` failed (e.g. incomplete Xcode Command Line Tools)."
+                );
+            } else {
+                let _ = writeln!(stdout, "  ⚠ git is not installed.");
             }
-            GitProbeStatus::Working { version: None } => {
-                let _ = writeln!(stdout, "  ✓ git found");
-            }
-            status @ (GitProbeStatus::Broken | GitProbeStatus::Missing) => {
-                if matches!(status, GitProbeStatus::Broken) {
-                    let _ = writeln!(
-                        stdout,
-                        "  ⚠ git is on PATH but `git --version` failed (e.g. incomplete Xcode Command Line Tools)."
-                    );
-                } else {
-                    let _ = writeln!(stdout, "  ⚠ git is not installed.");
-                }
-                let mut fixed = false;
-                if guided_interactive {
-                    if let Some((prog, args)) = prereq_install_command("git", &effective_env) {
-                        if ask_yes_default(&mut stdin, stdout, "  Install git now? [Y/n] ") {
-                            let ok = run_interactive_command(
-                                &mut hooks.run_command,
-                                &prog,
-                                &args,
-                                opts.cwd,
-                                &effective_env,
-                                stdout,
-                            );
-                            if ok {
-                                match probe_git_on_path(opts.cwd, &effective_env) {
-                                    GitProbeStatus::Working { version: Some(ver) } => {
-                                        let _ = writeln!(stdout, "  ✓ git {ver} installed");
-                                        fixed = true;
-                                    }
-                                    GitProbeStatus::Working { version: None } => {
-                                        let _ = writeln!(stdout, "  ✓ git installed");
-                                        fixed = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if !fixed {
-                                let _ = writeln!(
-                                    stdout,
-                                    "  ⚠ Could not verify git after installation."
-                                );
-                            }
-                        }
+            let mut fixed = false;
+            if let Some(plan) = prereq_install_plan("git", host_os(), privilege, pms) {
+                if asker.wants(&mut stdin, stdout, "  Install git now? [Y/n] ")
+                    && installer.install("git", "git", &plan, opts.cwd, &effective_env, stdout)
+                {
+                    if let GitProbeStatus::Working { version } =
+                        probe_git_on_path(opts.cwd, &effective_env)
+                    {
+                        let _ = writeln!(
+                            stdout,
+                            "  ✓ git{} installed",
+                            version_suffix(version.as_deref())
+                        );
+                        fixed = true;
+                    } else {
+                        let _ = writeln!(stdout, "  ⚠ Could not verify git after installation.");
                     }
                 }
-                if !fixed {
-                    missing_prereqs.push("git");
-                    let _ = writeln!(stdout, "    Install: {}", os_install_hint("git"));
-                }
+            }
+            if !fixed {
+                next.prereqs
+                    .push(prereq_step("git", privilege, &effective_env));
             }
         }
 
@@ -701,36 +530,31 @@ where
                         "  ⚠ Node.js >= {MIN_NODE_VERSION_STR} is not installed (required for Prompt Interpreter and pdd mcp)."
                     );
                 }
-                if guided_interactive {
-                    if let Some((prog, args)) = prereq_install_command("node", &effective_env) {
-                        let q = if is_upgrade {
-                            "  Upgrade to Node.js 22 now? [Y/n] "
-                        } else {
-                            "  Install Node.js 22 now? [Y/n] "
-                        };
-                        if ask_yes_default(&mut stdin, stdout, q) {
-                            let ok = run_interactive_command(
-                                &mut hooks.run_command,
-                                &prog,
-                                &args,
-                                opts.cwd,
-                                &effective_env,
-                                stdout,
-                            );
-                            if ok {
-                                if let Some(new_ver) =
-                                    probe_node_version_on_path(opts.cwd, &effective_env)
-                                {
-                                    if is_supported_node_version(&new_ver) {
-                                        node_supported = true;
-                                        let _ = writeln!(
-                                            stdout,
-                                            "  ✓ Node.js v{new_ver} installed (>= {MIN_NODE_VERSION_STR})"
-                                        );
-                                    }
-                                }
+                if let Some(plan) = prereq_install_plan("node", host_os(), privilege, pms) {
+                    let q = if is_upgrade {
+                        "  Upgrade to Node.js 22 now? [Y/n] "
+                    } else {
+                        "  Install Node.js 22 now? [Y/n] "
+                    };
+                    if asker.wants(&mut stdin, stdout, q)
+                        && installer.install(
+                            "node",
+                            "Node.js 22",
+                            &plan,
+                            opts.cwd,
+                            &effective_env,
+                            stdout,
+                        )
+                    {
+                        match probe_node_version_on_path(opts.cwd, &effective_env) {
+                            Some(new_ver) if is_supported_node_version(&new_ver) => {
+                                node_supported = true;
+                                let _ = writeln!(
+                                    stdout,
+                                    "  ✓ Node.js v{new_ver} installed (>= {MIN_NODE_VERSION_STR})"
+                                );
                             }
-                            if !node_supported {
+                            _ => {
                                 let _ = writeln!(
                                     stdout,
                                     "  ⚠ Could not verify Node.js >= {MIN_NODE_VERSION_STR} after installation."
@@ -740,17 +564,15 @@ where
                     }
                 }
                 if !node_supported {
-                    missing_prereqs.push("Node.js >= 22.16.0");
-                    let action = if is_upgrade { "Upgrade" } else { "Install" };
-                    let _ = writeln!(stdout, "    {action}: {}", os_install_hint("node"));
+                    next.prereqs
+                        .push(prereq_step("node", privilege, &effective_env));
                 }
             }
         }
 
         // 1c. GitHub CLI (gh) — required for Prompt Interpreter access
-        let (installed, connected) = check_pdd_account_non_blocking(&effective_env, &home_str);
-        gh_installed = installed;
-        gh_connected = connected;
+        let mut gh_installed;
+        (gh_installed, gh_connected) = check_pdd_account_non_blocking(&effective_env, &home_str);
         if gh_installed {
             if gh_connected && !executable_on_path("gh", &effective_env) {
                 let _ = writeln!(
@@ -765,38 +587,32 @@ where
                 stdout,
                 "  ⚠ GitHub CLI (gh) is not installed (required for Prompt Interpreter access)."
             );
-            if guided_interactive {
-                if let Some((prog, args)) = prereq_install_command("gh", &effective_env) {
-                    if ask_yes_default(&mut stdin, stdout, "  Install GitHub CLI (gh) now? [Y/n] ")
-                    {
-                        let ok = run_interactive_command(
-                            &mut hooks.run_command,
-                            &prog,
-                            &args,
-                            opts.cwd,
-                            &effective_env,
+            if let Some(plan) = prereq_install_plan("gh", host_os(), privilege, pms) {
+                if asker.wants(&mut stdin, stdout, "  Install GitHub CLI (gh) now? [Y/n] ")
+                    && installer.install(
+                        "gh",
+                        "GitHub CLI (gh)",
+                        &plan,
+                        opts.cwd,
+                        &effective_env,
+                        stdout,
+                    )
+                {
+                    (gh_installed, gh_connected) =
+                        check_pdd_account_non_blocking(&effective_env, &home_str);
+                    if gh_installed {
+                        let _ = writeln!(stdout, "  ✓ GitHub CLI (gh) installed");
+                    } else {
+                        let _ = writeln!(
                             stdout,
+                            "  ⚠ Could not verify GitHub CLI (gh) after installation."
                         );
-                        if ok {
-                            let (now_installed, now_connected) =
-                                check_pdd_account_non_blocking(&effective_env, &home_str);
-                            gh_installed = now_installed;
-                            gh_connected = now_connected;
-                            if gh_installed {
-                                let _ = writeln!(stdout, "  ✓ GitHub CLI (gh) installed");
-                            }
-                        }
-                        if !gh_installed {
-                            let _ = writeln!(
-                                stdout,
-                                "  ⚠ Could not verify GitHub CLI (gh) after installation."
-                            );
-                        }
                     }
                 }
             }
             if !gh_installed {
-                let _ = writeln!(stdout, "    Install: {}", os_install_hint("gh"));
+                next.prereqs
+                    .push(prereq_step("gh", privilege, &effective_env));
             }
         }
 
@@ -807,270 +623,182 @@ where
                 stdout,
                 "  ⚠ GitHub CLI (gh) is required to sign in for Prompt Interpreter access."
             );
+        } else if !gh_connected {
             let _ = writeln!(
                 stdout,
-                "    Install gh, then run `gh auth login` and `pdd request-access`."
+                "  ⚠ GitHub CLI (gh) is not signed in (required for Prompt Interpreter access)."
             );
-        } else {
-            if !gh_connected {
-                let _ = writeln!(
+            if guided_interactive {
+                if ask_yes_default(
+                    &mut stdin,
                     stdout,
-                    "  ⚠ GitHub CLI (gh) is not signed in (required for Prompt Interpreter access)."
-                );
-                if guided_interactive {
-                    if ask_yes_default(
-                        &mut stdin,
-                        stdout,
-                        "  Sign in with gh auth login now? [Y/n] ",
-                    ) {
-                        let login_args = vec!["auth".to_string(), "login".to_string()];
-                        let ok = run_interactive_command(
-                            &mut hooks.run_command,
-                            "gh",
-                            &login_args,
-                            opts.cwd,
-                            &effective_env,
-                            stdout,
-                        );
-                        if ok {
-                            let (_, now_connected) =
-                                check_pdd_account_non_blocking(&effective_env, &home_str);
-                            gh_connected = now_connected;
-                            if gh_connected {
-                                let _ = writeln!(stdout, "  ✓ Signed in with GitHub CLI (gh).");
-                            } else {
-                                let _ = writeln!(
-                                    stdout,
-                                    "  • GitHub sign-in not detected yet; run `gh auth login` later."
-                                );
-                            }
+                    "  Sign in with gh auth login now? [Y/n] ",
+                ) {
+                    let login_args = vec!["auth".to_string(), "login".to_string()];
+                    if installer.run_attached("gh", &login_args, opts.cwd, &effective_env, stdout) {
+                        (_, gh_connected) =
+                            check_pdd_account_non_blocking(&effective_env, &home_str);
+                        if gh_connected {
+                            let _ = writeln!(stdout, "  ✓ Signed in with GitHub CLI (gh).");
                         } else {
                             let _ = writeln!(
                                 stdout,
-                                "  • Could not complete `gh auth login`; run it later to enable Prompt Interpreter access."
+                                "  • GitHub sign-in not detected yet; it is listed under Next."
                             );
                         }
                     } else {
                         let _ = writeln!(
                             stdout,
-                            "  • Skipped. Run `gh auth login` later to enable Prompt Interpreter access."
+                            "  • Could not complete `gh auth login`; it is listed under Next."
                         );
                     }
                 } else {
                     let _ = writeln!(
                         stdout,
-                        "  • Run `gh auth login`, then `pdd request-access` to enable Prompt Interpreter access."
+                        "  • Skipped. Run `gh auth login`, then `pdd request-access`, to enable Prompt Interpreter access."
                     );
                 }
             } else {
-                let _ = writeln!(stdout, "  ✓ GitHub sign-in detected.");
+                let _ = writeln!(
+                    stdout,
+                    "  • Signing in needs you: run `gh auth login`, then `pdd request-access` (listed under Next)."
+                );
             }
+        } else {
+            let _ = writeln!(stdout, "  ✓ GitHub sign-in detected.");
+        }
 
-            if gh_connected {
-                if let Some(ref mut hook) = check_cloud_access_status {
-                    match hook(&mut stdin, stdout) {
-                        CloudAccessStatus::Approved => {
-                            cloud_access_active = true;
-                        }
-                        CloudAccessStatus::Pending => {
-                            cloud_action = Some("Prompt Interpreter access (pending review)");
-                        }
-                        CloudAccessStatus::Rejected => {
-                            cloud_action = Some("Prompt Interpreter access (not approved)");
-                        }
-                        CloudAccessStatus::Offline => {
-                            cloud_action = Some("Prompt Interpreter access (offline)");
-                        }
-                        CloudAccessStatus::Skipped => {
-                            cloud_action = Some("Prompt Interpreter access");
-                        }
-                    }
-                } else if let Some(ref mut hook) = hooks.check_cloud_access {
-                    hook(&mut stdin, stdout);
-                } else {
-                    cloud_action = Some("Prompt Interpreter access");
-                    let _ = writeln!(
-                        stdout,
-                        "  • Check or request Prompt Interpreter access with `pdd request-access`."
-                    );
+        if !gh_connected {
+            next.access = Some(step_request_access());
+        } else if let Some(ref mut hook) = check_cloud_access_status {
+            match hook(&mut stdin, stdout) {
+                CloudAccessStatus::Approved => cloud_access_active = true,
+                CloudAccessStatus::Pending | CloudAccessStatus::Offline => {
+                    next.access = Some(step_check_approval());
                 }
+                CloudAccessStatus::Rejected => {
+                    next.access = Some(NextStep::new(
+                        "Update your access request",
+                        "pdd request-access",
+                    ));
+                }
+                CloudAccessStatus::Skipped => next.access = Some(step_request_access()),
             }
+        } else if let Some(ref mut hook) = hooks.check_cloud_access {
+            hook(&mut stdin, stdout);
+        } else {
+            next.access = Some(step_request_access());
+            let _ = writeln!(
+                stdout,
+                "  • Check or request Prompt Interpreter access with `pdd request-access`."
+            );
         }
 
         // ── Step 3/6 — Coding agent detection & install (BEFORE skills/MCP) ─
         let _ = writeln!(stdout, "\nStep 3/6 — Coding agents");
         detected_agents = detect_installed_agents(&setup_home, &effective_env);
-
-        let installable_agents: [(&str, &str, Option<(&str, &[&str])>); 3] = [
-            (
-                "codex",
-                "Codex",
-                Some(("npm", &["i", "-g", "@openai/codex"])),
-            ),
-            (
-                "claude",
-                "Claude Code",
-                Some(("npm", &["i", "-g", "@anthropic-ai/claude-code"])),
-            ),
-            ("agy", "Antigravity", None),
-        ];
-
-        let pick_and_install = |choices: &[(&str, &str, Option<(&str, &[&str])>)],
-                                stdin: &mut R,
-                                stdout: &mut WOut,
-                                run_cmd: &mut Option<
-            &mut dyn FnMut(&str, &[String], &Path, &BTreeMap<String, String>, &mut WOut) -> bool,
-        >,
-                                env: &mut BTreeMap<String, String>| {
-            for (idx, (_, label, _)) in choices.iter().enumerate() {
-                let _ = writeln!(stdout, "    {}) {label}", idx + 1);
-            }
-            let skip_idx = choices.len() + 1;
-            let _ = writeln!(stdout, "    {skip_idx}) Skip");
-            let prompt = format!("  Choose [1-{skip_idx}]: ");
-            let Some(raw) = ask_line(stdin, stdout, &prompt) else {
-                return;
-            };
-            let trimmed = raw.trim().to_ascii_lowercase();
-            let chosen = trimmed
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| n.checked_sub(1))
-                .and_then(|idx| choices.get(idx))
-                .or_else(|| {
-                    choices.iter().find(|(id, label, _)| {
-                        *id == trimmed || label.eq_ignore_ascii_case(&trimmed)
-                    })
-                });
-            let Some(&(id, label, cmd_spec)) = chosen else {
-                let _ = writeln!(stdout, "  • Skipped coding agent installation.");
-                return;
-            };
-            match cmd_spec {
-                Some((prog, args)) => {
-                    if !executable_on_path(prog, env) {
-                        let _ = writeln!(
-                            stdout,
-                            "  ⚠ `{prog}` is not available on PATH; install Node.js >= {MIN_NODE_VERSION_STR} first, then run `npm i -g {}`.",
-                            args.last().copied().unwrap_or("")
-                        );
-                        return;
-                    }
-                    let arg_vec: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-                    let _ = writeln!(stdout, "  • Installing {label}...");
-                    let ok =
-                        run_interactive_command(run_cmd, prog, &arg_vec, opts.cwd, env, stdout);
-                    if !ok {
-                        let _ = writeln!(
-                            stdout,
-                            "  ⚠ Could not install {label} automatically (id: {id}). Install it manually and rerun `pdd setup`."
-                        );
-                    }
-                }
-                None => {
-                    let _ = writeln!(
-                        stdout,
-                        "  • Download Antigravity from https://antigravity.google"
-                    );
-                }
-            }
-        };
-
-        if !detected_agents.is_empty() {
-            let names: Vec<&str> = detected_agents
-                .iter()
-                .map(|a| agent_display_name(a))
-                .collect();
-            let _ = writeln!(stdout, "  ✓ Found {}.", names.join(", "));
-            if guided_interactive {
-                let uninstalled: Vec<_> = installable_agents
-                    .iter()
-                    .copied()
-                    .filter(|(id, _, _)| !detected_agents.contains(id))
-                    .collect();
-                if !uninstalled.is_empty()
-                    && ask_no_default(&mut stdin, stdout, "  Install another coding agent? [y/N] ")
-                {
-                    pick_and_install(
-                        &uninstalled,
-                        &mut stdin,
-                        stdout,
-                        &mut hooks.run_command,
-                        &mut effective_env,
-                    );
-                    detected_agents = detect_installed_agents(&setup_home, &effective_env);
-                    if !detected_agents.is_empty() {
-                        let updated_names: Vec<&str> = detected_agents
-                            .iter()
-                            .map(|a| agent_display_name(a))
-                            .collect();
-                        let _ = writeln!(stdout, "  ✓ Found {}.", updated_names.join(", "));
-                    }
-                }
-            }
-        } else if guided_interactive {
-            if ask_yes_default(
-                &mut stdin,
-                stdout,
-                "  No coding agent CLI found. Install one now? [Y/n] ",
-            ) {
-                pick_and_install(
-                    &installable_agents,
-                    &mut stdin,
-                    stdout,
-                    &mut hooks.run_command,
-                    &mut effective_env,
-                );
-                detected_agents = detect_installed_agents(&setup_home, &effective_env);
-                if !detected_agents.is_empty() {
-                    let updated_names: Vec<&str> = detected_agents
-                        .iter()
-                        .map(|a| agent_display_name(a))
-                        .collect();
-                    let _ = writeln!(stdout, "  ✓ Found {}.", updated_names.join(", "));
-                }
-            } else {
-                let _ = writeln!(
-                    stdout,
-                    "  • Skipped. Install Codex, Claude Code, or Antigravity anytime later."
-                );
-            }
-        } else {
+        if detected_agents.is_empty() {
             let _ = writeln!(
                 stdout,
                 "  • No coding agent CLI found (claude, codex, agy, gemini)."
             );
-            let _ = writeln!(
+        } else {
+            let _ = writeln!(stdout, "  ✓ Found {}.", agent_names(&detected_agents));
+        }
+        let picks: Vec<&str> = if !opts.agents.is_empty() {
+            opts.agents.to_vec()
+        } else if guided_interactive {
+            let all_installed = INSTALLABLE_AGENTS
+                .iter()
+                .all(|(id, _)| detected_agents.contains(id));
+            let wants = if detected_agents.is_empty() {
+                ask_yes_default(
+                    &mut stdin,
+                    stdout,
+                    "  No coding agent CLI found. Install one now? [Y/n] ",
+                )
+            } else {
+                !all_installed
+                    && ask_no_default(&mut stdin, stdout, "  Install another coding agent? [y/N] ")
+            };
+            if wants {
+                pick_agents_menu(&mut stdin, stdout, &detected_agents)
+            } else {
+                if detected_agents.is_empty() {
+                    let _ = writeln!(stdout, "  • Skipped coding agent installation.");
+                }
+                Vec::new()
+            }
+        } else {
+            if detected_agents.is_empty() {
+                let _ = writeln!(
+                    stdout,
+                    "  • Install one with `pdd setup --yes --agent codex` (or `--agent claude`)."
+                );
+            }
+            Vec::new()
+        };
+        for id in picks {
+            if detected_agents.contains(&id) {
+                let _ = writeln!(
+                    stdout,
+                    "  ✓ {} is already installed.",
+                    agent_display_name(id)
+                );
+                continue;
+            }
+            install_agent(
+                id,
+                &mut installer,
+                &mut next,
+                opts.cwd,
+                &setup_home,
+                &effective_env,
                 stdout,
-                "    Codex: npm i -g @openai/codex  |  Claude Code: npm i -g @anthropic-ai/claude-code  |  Antigravity: https://antigravity.google"
             );
+        }
+        let before = detected_agents.len();
+        detected_agents = detect_installed_agents(&setup_home, &effective_env);
+        if detected_agents.len() != before && !detected_agents.is_empty() {
+            let _ = writeln!(stdout, "  ✓ Found {}.", agent_names(&detected_agents));
+        }
+        if detected_agents.is_empty() && next.agents.is_empty() {
+            next.agents.push(step_install_agent());
         }
 
         // ── Step 4/6 — PDD Cloud accounts (strictly installed providers) ────
         let _ = writeln!(stdout, "\nStep 4/6 — PDD Cloud accounts");
+        let installed_providers: Vec<&str> = ["codex", "claude", "agy"]
+            .into_iter()
+            .filter(|p| detected_agents.contains(p))
+            .collect();
+        let mut providers_without_account: Vec<String> = installed_providers
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect();
         if !cloud_access_active {
             let _ = writeln!(
                 stdout,
                 "  • PDD Cloud accounts: available once Prompt Interpreter access is active"
             );
+        } else if installed_providers.is_empty() {
+            let _ = writeln!(
+                stdout,
+                "  • No supported coding agent installed yet (codex, claude, agy); skipping PDD Cloud accounts."
+            );
+        } else if let Some(ref mut hook) = hooks.setup_accounts {
+            providers_without_account = hook(true, &installed_providers, &mut stdin, stdout);
         } else {
-            let installed_providers: Vec<&str> = ["codex", "claude", "agy"]
-                .into_iter()
-                .filter(|p| detected_agents.contains(p))
-                .collect();
-            if installed_providers.is_empty() {
-                let _ = writeln!(
-                    stdout,
-                    "  • No supported coding agent installed yet (codex, claude, agy); skipping PDD Cloud accounts."
-                );
-            } else if let Some(ref mut hook) = hooks.setup_accounts {
-                hook(true, &installed_providers, &mut stdin, stdout);
-            } else {
-                let _ = writeln!(
-                    stdout,
-                    "  • Connect PDD Cloud accounts anytime with `pdd accounts add --provider <codex|claude|agy>` or `pdd accounts accept <CODE>`."
-                );
-            }
+            let _ = writeln!(
+                stdout,
+                "  • Connect PDD Cloud accounts anytime with `pdd accounts add --provider <codex|claude|agy>` or `pdd accounts accept <CODE>`."
+            );
+        }
+        for provider in &providers_without_account {
+            next.optional.push(NextStep::new(
+                format!("Optional: connect a PDD Cloud account for pdd {provider}"),
+                format!("pdd accounts add --provider {provider}"),
+            ));
         }
 
         // ── Step 5/6 — Skills, MCP, runtime client & Prompt Space default ───
@@ -1095,6 +823,28 @@ where
         skills_dir: opts.skills_dir,
         env: &effective_env,
     };
+    if !opts.update {
+        let mut targets: Vec<String> = Vec::new();
+        if let Some(custom) = opts.skills_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            targets.push(show_path(&opts.cwd.join(custom)));
+        } else {
+            targets.push(show_path(&setup_home.join(".agents/skills")));
+            if has_claude_code_install(&setup_home, claude_config_dir.as_deref(), &effective_env) {
+                let base = claude_config_dir
+                    .clone()
+                    .unwrap_or_else(|| setup_home.join(".claude"));
+                targets.push(show_path(&base.join("skills")));
+            }
+            if has_antigravity_install(&setup_home, &effective_env) {
+                targets.push(show_path(&setup_home.join(".gemini/skills")));
+            }
+        }
+        let _ = writeln!(
+            stdout,
+            "  • Installing /pdd and /autopilot skills to {}.",
+            targets.join(" and ")
+        );
+    }
     let mut reported_stale_roots = HashSet::new();
     match setup_skills(&skill_opts) {
         Ok(results) => {
@@ -1271,16 +1021,42 @@ where
                 prestage_failed = true;
             }
         }
-        if guided_interactive && !detected_agents.is_empty() {
+        if !detected_agents.is_empty() {
             let names: Vec<&str> = detected_agents
                 .iter()
                 .map(|a| agent_display_name(a))
                 .collect();
-            let prompt = format!(
-                "  Start in Prompt Space by default in {}? [Y/n] ",
-                names.join(", ")
-            );
-            if ask_yes_default(&mut stdin, stdout, &prompt) {
+            let write = if opts.prompt_space {
+                true
+            } else if !cloud_access_active {
+                let _ = writeln!(
+                    stdout,
+                    "  • Prompt Space default not set: Prompt Interpreter access is not active, and the block tells agents to stop without it. Turn it on after approval with `pdd setup --prompt-space`."
+                );
+                false
+            } else if asker.auto {
+                true
+            } else if guided_interactive {
+                let prompt = format!(
+                    "  Start in Prompt Space by default in {}? [Y/n] ",
+                    names.join(", ")
+                );
+                let yes = ask_yes_default(&mut stdin, stdout, &prompt);
+                if !yes {
+                    let _ = writeln!(
+                        stdout,
+                        "  • Skipped global Prompt Space default. Turn it on anytime with `pdd setup --prompt-space`, or run `pdd init` inside a repo."
+                    );
+                }
+                yes
+            } else {
+                let _ = writeln!(
+                    stdout,
+                    "  • Turn on the Prompt Space default with `pdd setup --prompt-space`."
+                );
+                false
+            };
+            if write {
                 match apply_global_prompt_space_default(
                     &setup_home,
                     &effective_env,
@@ -1307,11 +1083,6 @@ where
                         code = 1;
                     }
                 }
-            } else {
-                let _ = writeln!(
-                    stdout,
-                    "  • Skipped global Prompt Space default. Run `pdd init` inside any repo anytime."
-                );
             }
         }
     }
@@ -1359,51 +1130,37 @@ where
         }
     }
 
-    // ── Step 6/6 — Clean Ready Screen ───────────────────────────────────────
+    // ── Step 6/6 — Ready, or Next with the steps left ───────────────────────
     if !opts.update {
-        let mut still_needed = missing_prereqs.clone();
+        let mut steps: Vec<NextStep> = Vec::new();
+        steps.append(&mut next.prereqs);
+        steps.append(&mut next.agents);
         if !gh_connected {
-            if !gh_installed {
-                still_needed.push("GitHub CLI (gh)");
-            } else {
-                still_needed.push("GitHub CLI (gh) sign-in");
-            }
+            steps.push(step_gh_login());
         }
-        if !cloud_access_active {
-            if let Some(reason) = cloud_action {
-                still_needed.push(reason);
-            } else if !gh_connected {
-                still_needed.push("Prompt Interpreter access");
-            }
+        if let Some(access) = next.access.take() {
+            steps.push(access);
         }
-        if mcp_skipped {
-            still_needed.push("MCP registration");
+        if mcp_skipped && !opts.interactive && !opts.yes {
+            steps.push(NextStep::new("Register PDD MCP tools", "pdd setup --yes"));
         }
-        if prestage_failed {
-            still_needed.push("@promptdriven/runtime-client");
+        if prestage_failed && node_supported {
+            steps.push(NextStep::new("Stage the runtime client", "pdd update"));
         }
-        if detected_agents.is_empty() {
-            still_needed.push("coding agent CLI");
+        if !detected_agents.is_empty()
+            && prompt_space_missing(&setup_home, &effective_env, &detected_agents)
+        {
+            steps.push(step_prompt_space());
         }
+        let optional: Vec<String> = next
+            .optional
+            .iter()
+            .map(|step| format!("  {}: {}", step.what, step.command))
+            .collect();
 
-        if code == 0 && still_needed.is_empty() {
+        if code == 0 && steps.is_empty() {
             let _ = writeln!(stdout, "\nStep 6/6 — Ready!");
-            let direct_cmds: Vec<&str> = detected_agents.to_vec();
-            let cloud_cmds: Vec<String> = detected_agents
-                .iter()
-                .filter(|a| matches!(**a, "codex" | "claude" | "agy"))
-                .map(|a| format!("pdd {a}"))
-                .collect();
-            let direct_str = direct_cmds.join(" / ");
-            if cloud_cmds.is_empty() {
-                let _ = writeln!(stdout, "  Open any folder and run `{direct_str}`.");
-            } else {
-                let _ = writeln!(
-                    stdout,
-                    "  Open any folder and run `{direct_str}` (or `{}` with PDD Cloud accounts).",
-                    cloud_cmds.join(" / ")
-                );
-            }
+            let _ = writeln!(stdout, "{}", start_line(&detected_agents, true));
             let _ = writeln!(
                 stdout,
                 "  Describe what you want to build — your agent will build and run it live in Prompt Space first."
@@ -1412,29 +1169,157 @@ where
                 stdout,
                 "  Run `pdd init` inside a repo to share these rules with teammates, or `pdd help` for CLI commands."
             );
+            for line in &optional {
+                let _ = writeln!(stdout, "{line}");
+            }
+            let _ = writeln!(stdout, "Setup complete.");
         } else {
-            let detail = if still_needed.is_empty() {
-                "see errors above".to_string()
-            } else {
-                still_needed.join(", ")
-            };
-            let _ = writeln!(
-                stdout,
-                "\nStep 6/6 — Setup incomplete — still needed: {detail}"
-            );
-            if still_needed.contains(&"Prompt Interpreter access (pending review)") {
+            let _ = writeln!(stdout, "\nStep 6/6 — Next");
+            let _ = writeln!(stdout, "{}", start_line(&detected_agents, false));
+            if !steps.is_empty() {
+                let _ = writeln!(stdout, "  Steps left, in order:");
+                for line in format_next_steps(&steps) {
+                    let _ = writeln!(stdout, "{line}");
+                }
+            }
+            for line in &optional {
+                let _ = writeln!(stdout, "{line}");
+            }
+            if code != 0 {
                 let _ = writeln!(
                     stdout,
-                    "  Check approval status anytime with `pdd request-access --status`, then re-run `pdd setup` once approved."
+                    "  ⚠ Some files could not be written; see the errors above."
                 );
             }
-            let _ = writeln!(
-                stdout,
-                "  Run `pdd setup` again (or `pdd doctor` to check)."
-            );
+            let _ = writeln!(stdout, "  `pdd doctor` checks the same list anytime.");
+            if steps.is_empty() {
+                let _ = writeln!(stdout, "Setup incomplete: fix the errors above.");
+            } else {
+                let _ = writeln!(stdout, "{}", steps_left_line(steps.len()));
+            }
         }
     }
     code
+}
+
+/// Steps a person still needs, collected while the wizard runs (Step 6 adds the rest).
+#[derive(Default)]
+struct NextPlan {
+    prereqs: Vec<NextStep>,
+    agents: Vec<NextStep>,
+    access: Option<NextStep>,
+    optional: Vec<NextStep>,
+}
+
+/// Answers the wizard's install questions: asks on a terminal, or says yes for `--yes`.
+struct Asker {
+    guided: bool,
+    auto: bool,
+}
+
+impl Asker {
+    fn wants<R: BufRead, W: Write>(&self, stdin: &mut R, stdout: &mut W, question: &str) -> bool {
+        self.auto || (self.guided && ask_yes_default(stdin, stdout, question))
+    }
+}
+
+fn version_suffix(version: Option<&str>) -> String {
+    version.map(|v| format!(" {v}")).unwrap_or_default()
+}
+
+fn agent_names(agents: &[&str]) -> String {
+    agents
+        .iter()
+        .map(|a| agent_display_name(a))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Step 3 menu: fixed numbers, installed agents marked, several picks per answer.
+fn pick_agents_menu<R: BufRead, W: Write>(
+    stdin: &mut R,
+    stdout: &mut W,
+    installed: &[&str],
+) -> Vec<&'static str> {
+    for (idx, (id, label)) in INSTALLABLE_AGENTS.iter().enumerate() {
+        let mark = if installed.contains(id) {
+            " (installed)"
+        } else {
+            ""
+        };
+        let _ = writeln!(stdout, "    {}) {label}{mark}", idx + 1);
+    }
+    for _ in 0..3 {
+        let Some(raw) = ask_line(
+            stdin,
+            stdout,
+            "  Choose one or more (for example 1,2 or all; Enter skips): ",
+        ) else {
+            break;
+        };
+        match parse_agent_picks(&raw) {
+            Ok(picks) if picks.is_empty() => break,
+            Ok(picks) => return picks,
+            Err(token) => {
+                let _ = writeln!(
+                    stdout,
+                    "  ⚠ `{token}` is not a choice. Use numbers 1-{}, names such as codex, or all.",
+                    INSTALLABLE_AGENTS.len()
+                );
+            }
+        }
+    }
+    let _ = writeln!(stdout, "  • Skipped coding agent installation.");
+    Vec::new()
+}
+
+/// Install one coding agent and record a `Next` step when it is not on `PATH` afterwards.
+fn install_agent<WOut: Write>(
+    id: &str,
+    installer: &mut Installer<'_, '_, WOut>,
+    next: &mut NextPlan,
+    cwd: &Path,
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    stdout: &mut WOut,
+) {
+    let label = agent_display_name(id);
+    if id == "agy" {
+        let _ = writeln!(
+            stdout,
+            "  • Antigravity has no command-line installer. Download it from {ANTIGRAVITY_URL}"
+        );
+        next.agents
+            .push(NextStep::new("Install Antigravity from", ANTIGRAVITY_URL));
+        return;
+    }
+    if !executable_on_path("npm", env) {
+        let _ = writeln!(
+            stdout,
+            "  ⚠ npm is not on PATH, so {label} cannot be installed yet (npm comes with Node.js >= {MIN_NODE_VERSION_STR})."
+        );
+        next.agents.push(NextStep::new(
+            format!("Install {label} (needs npm)"),
+            format!("pdd setup --yes --agent {id}"),
+        ));
+        return;
+    }
+    let Some(plan) = installer.agent_plan(id, cwd, env) else {
+        return;
+    };
+    let ran = installer.install(id, label, &plan, cwd, env, stdout);
+    if detect_installed_agents(home, env).contains(&id) {
+        let _ = writeln!(stdout, "  ✓ {label} installed.");
+        return;
+    }
+    if ran {
+        let _ = writeln!(
+            stdout,
+            "  ⚠ {label} installed, but `{id}` is not on PATH yet."
+        );
+    }
+    next.agents
+        .push(install_step(label, &plan, installer.privilege));
 }
 
 #[cfg(test)]
@@ -1592,6 +1477,8 @@ mod mcp_node_path_tests {
             update: false,
             interactive: false,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         };
 
         // Run twice: first installs `pdd`, second re-checks existing `pdd` + user `autopilot`.

@@ -34,8 +34,8 @@ use pdd_setup::skills::{
 };
 use pdd_setup::uninstall::{run_uninstall_with_skills_dirs, UninstallOptions};
 use pdd_setup::{
-    format_retired_line, format_stale_line, run_setup_with_cloud_status, RunSetupOptions,
-    SetupHooks,
+    format_retired_line, format_stale_line, parse_agent_option, run_setup_with_cloud_status,
+    RunSetupOptions, SetupHooks,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -265,7 +265,8 @@ fn run_setup_accounts_step<R, WOut>(
     mut add_for_provider: impl FnMut(&str) -> String,
     mut accept_share: impl FnMut(&str) -> String,
     mut ensure_auto_rotate: impl FnMut(&str),
-) where
+) -> Vec<String>
+where
     R: BufRead,
     WOut: Write,
 {
@@ -274,9 +275,10 @@ fn run_setup_accounts_step<R, WOut>(
         .filter(|p| installed_providers.contains(p))
         .collect();
     if providers.is_empty() {
-        return;
+        return Vec::new();
     }
     if !interactive || yes || is_ci {
+        let mut without_account = Vec::new();
         for provider in &providers {
             let label = provider_display_name(provider);
             let count = count_for_provider(provider);
@@ -287,19 +289,23 @@ fn run_setup_accounts_step<R, WOut>(
                     "  ✓ {label}: {count} account(s) connected (auto-rotate: on)"
                 );
             } else {
+                without_account.push((*provider).to_string());
                 let _ = writeln!(
                     stdout,
                     "  • {label}: connect an account anytime with `pdd accounts add --provider {provider}` or `pdd accounts accept <CODE>`."
                 );
             }
         }
-        return;
+        return without_account;
     }
 
+    // Providers that have an account, or where the person just added or accepted one.
+    let mut handled: Vec<&str> = Vec::new();
     for provider in &providers {
         let label = provider_display_name(provider);
         let count = count_for_provider(provider);
         if count > 0 {
+            handled.push(provider);
             ensure_auto_rotate(provider);
             let _ = writeln!(
                 stdout,
@@ -330,13 +336,14 @@ fn run_setup_accounts_step<R, WOut>(
         let _ = stdout.flush();
         let mut reply = String::new();
         let Ok(n) = stdin.read_line(&mut reply) else {
-            return;
+            break;
         };
         if n == 0 {
-            return;
+            break;
         }
         match reply.trim().to_ascii_lowercase().as_str() {
             "1" | "add" => {
+                handled.push(provider);
                 let msg = add_for_provider(provider);
                 let trimmed = msg.trim_end_matches('\n');
                 if !trimmed.is_empty() {
@@ -349,13 +356,14 @@ fn run_setup_accounts_step<R, WOut>(
                 let _ = stdout.flush();
                 let mut code_reply = String::new();
                 if stdin.read_line(&mut code_reply).ok().unwrap_or(0) == 0 {
-                    return;
+                    break;
                 }
                 let share_code = code_reply.trim().to_string();
                 if share_code.is_empty() {
                     let _ = writeln!(stdout, "  • Skipped {label} accounts for now.");
                     continue;
                 }
+                handled.push(provider);
                 let msg = accept_share(&share_code);
                 let trimmed = msg.trim_end_matches('\n');
                 if !trimmed.is_empty() {
@@ -368,9 +376,26 @@ fn run_setup_accounts_step<R, WOut>(
             }
         }
     }
+    providers
+        .into_iter()
+        .filter(|p| !handled.contains(p))
+        .map(str::to_string)
+        .collect()
 }
 
 pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let agent_values: Vec<String> = match plan.options.get("--agent") {
+        Some(OptionValue::List(items)) => items.clone(),
+        Some(OptionValue::Text(text)) => vec![text.clone()],
+        _ => Vec::new(),
+    };
+    let agents = match parse_agent_option(&agent_values) {
+        Ok(agents) => agents,
+        Err(message) => {
+            write_stderr_safe(&format!("{message}\n"));
+            return 2;
+        }
+    };
     let interactive = opts.stdin_is_tty && opts.stdout_is_tty;
     let yes = has_flag(&plan.options, "--yes");
     let update = has_flag(&plan.options, "--update");
@@ -389,6 +414,8 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         interactive,
         skills_dir: opt_str(&plan.options, "--skills-dir"),
         skip_host_warnings: false,
+        agents: &agents,
+        prompt_space: has_flag(&plan.options, "--prompt-space"),
     };
 
     let exe_fallback = std::env::current_exe().ok();
@@ -457,9 +484,13 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     let mut accounts_hook = |cloud_access_active: bool,
                              installed_providers: &[&str],
                              stdin: &mut LineLockingStdin,
-                             stdout: &mut io::Stdout| {
+                             stdout: &mut io::Stdout|
+     -> Vec<String> {
         if !cloud_access_active {
-            return;
+            return installed_providers
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect();
         }
         let listed = fetch_saved_accounts_list(opts.cwd, opts.env).ok();
         let local_state = read_cloud_accounts_state(opts.env);
@@ -522,7 +553,7 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
             add_for_provider,
             accept_share,
             |provider| ensure_provider_auto_rotate_on(provider, opts.env),
-        );
+        )
     };
 
     let want_repo_offer = interactive && !update && !skip_repo && !is_ci;
@@ -536,6 +567,7 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         setup_accounts: Some(&mut accounts_hook),
         offer_repo_setup: want_repo_offer.then_some(&mut repo_hook as &mut _),
         run_command: None,
+        privilege: None,
     };
 
     let stdin = LineLockingStdin::new();
@@ -934,6 +966,8 @@ mod tests {
                 interactive: false,
                 skills_dir: None,
                 skip_host_warnings: true,
+                agents: &[],
+                prompt_space: false,
             };
 
             let mut hook_called = false;
@@ -950,6 +984,7 @@ mod tests {
                 drop(stderr_guard);
                 drop(stdout_guard);
                 drop(stdin_guard);
+                Vec::new()
             };
             let mut approved_hook = |_stdin: &mut LineLockingStdin, _stdout: &mut io::Stdout| {
                 pdd_setup::CloudAccessStatus::Approved
@@ -960,6 +995,7 @@ mod tests {
                 setup_accounts: Some(&mut accounts_hook),
                 offer_repo_setup: None,
                 run_command: None,
+                privilege: None,
             };
 
             let stdin = LineLockingStdin::new();
@@ -991,7 +1027,7 @@ mod tests {
         let mut rotated = Vec::new();
         // Installed: codex (2 existing accounts -> answer 'n' to add another), claude (0 -> choose 2 + code), agy NOT installed.
         let mut stdin = std::io::Cursor::new(b"n\n2\nTEAM-123\n".to_vec());
-        run_setup_accounts_step(
+        let without_account = run_setup_accounts_step(
             true,
             false,
             false,
@@ -1024,6 +1060,8 @@ mod tests {
         );
         assert!(added.is_empty());
         assert_eq!(accepted, vec!["TEAM-123"]);
+        // Codex has accounts and Claude just accepted a share code: nothing is left.
+        assert!(without_account.is_empty(), "{without_account:?}");
         assert_eq!(rotated, vec!["codex", "claude"]);
     }
 }

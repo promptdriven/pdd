@@ -276,6 +276,8 @@ fn setup_init_doctor_and_release_helpers_work_cleanly() {
             interactive: false,
             skills_dir: Some(&custom_skills.to_string_lossy()),
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut stdout,

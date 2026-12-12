@@ -725,9 +725,14 @@ where
                             change.preview
                         );
                     }
+                    let claude_note = if changes.iter().any(|c| c.name == "Claude Code") {
+                        " Claude Code keeps its normal tool approval controls."
+                    } else {
+                        ""
+                    };
                     let _ = writeln!(
                         stdout,
-                        "Only the PDD server is approved to run on your intent. Claude Code keeps its normal tool approval controls."
+                        "Only the PDD server is approved to run on your intent.{claude_note}"
                     );
                     details_shown = true;
                     let _ = writeln!(stdout);

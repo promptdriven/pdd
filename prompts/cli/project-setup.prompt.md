@@ -5,7 +5,7 @@ Plans, previews, and writes the managed Prompt Space instruction block in reposi
 Coding agents follow Prompt Space rules only when their repository or global instruction files say so. Checking symlinks, markers, and concurrent edits before writing ensures PDD never damages existing instructions, never touches `.gitignore`, and never copies skills into a repository.
 
 **In short**
-- Starts when a person runs `pdd init`, confirms the interactive repository step in `pdd setup`, or opts into the global Prompt Space default in `pdd setup` Step 5.
+- Starts when a person runs `pdd init`, confirms the interactive repository step in `pdd setup`, or turns on the global Prompt Space default in `pdd setup` Step 5 (once Prompt Interpreter access is active, or with `--prompt-space`).
 - Limits: edits only the `<!-- pdd:start -->` to `<!-- pdd:end -->` span in regular files (new files use mode `0644`) and appends `*.prompt.svg linguist-generated=true` to `.gitattributes` when absent.
 - When it says no: escaping symlinks, non-regular targets, malformed markers, or concurrent edits after preview abort before writing any file.
 
@@ -22,7 +22,8 @@ Coding agents follow Prompt Space rules only when their repository or global ins
 | `plan_project_setup` | `{ cwd: text, env }` | [SetupPlan](../../contracts/setup.md#setupplan) | `unsafe_target`, `malformed_markers` | `git.root`, `fs.read`, `skills-install.has_claude_plugin_install` |
 | `setup_project_with_env` | `{ cwd: text, env }` | [RepoInstructionBlock](../../contracts/setup.md#repoinstructionblock) | `unsafe_target`, `malformed_markers`, `plan_drifted` | `git.root`, `fs.read`, `fs.write` |
 | `init_project_with_env` | `{ cwd: text, env }` | `{ root, in_git: bool, language?, test_command?, file, files, updated_files, changed: bool }` | `unsafe_target`, `malformed_markers` | `git.root`, `fs.read`, `fs.write` |
-| `apply_global_prompt_space_default` | `{ home: text, env, detected_agents: text[] }` | `{ updated_files: text[], unchanged_files: text[] }` | `unsafe_target`, `malformed_markers` | `fs.read`, `fs.write` |
+| `global_prompt_space_targets` | `{ home: text, env, detected_agents: text[] }` | `{ paths: text[] }` | — | — |
+| `apply_global_prompt_space_default` | `{ home: text, env, detected_agents: text[] }` | `{ updated_files: text[], unchanged_files: text[] }` | `unsafe_target`, `malformed_markers` | `global_prompt_space_targets`, `fs.read`, `fs.write` |
 
 ## External ports
 
@@ -88,21 +89,6 @@ It says no when:
 
 - a target fails symlink or regular-file checks → `unsafe_target`
 - a target contains malformed markers → `malformed_markers`
-
-### `apply_global_prompt_space_default`
-
-Inserts or updates `PDD_BLOCK` in the user-global instruction files strictly for detected coding agents (`Codex` -> `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md`, `Claude Code` -> `$CLAUDE_CONFIG_DIR/CLAUDE.md` or `~/.claude/CLAUDE.md`, `Gemini` or `Antigravity` -> `~/.gemini/GEMINI.md`).
-
-**Existing user text in global instruction files is preserved byte for byte outside the `<!-- pdd:start -->` to `<!-- pdd:end -->` span, and files for undetected agents are never created.**
-
-Parent directories are created only for detected agents, symlinks and non-regular files are refused before writing, and running it twice changes nothing when bytes already match.
-
-It says no when:
-
-- a global target path or its parent is a symlink or not a regular file → `unsafe_target`
-- a global target contains unpaired, nested, or duplicate `<!-- pdd:start -->` / `<!-- pdd:end -->` markers → `malformed_markers`
-
-For example: when only `codex` is detected, `apply_global_prompt_space_default` creates or updates `~/.codex/AGENTS.md` and never touches `~/.claude/CLAUDE.md` or `~/.gemini/GEMINI.md`.
 - a target's content changed after the preview was computed → `plan_drifted`
 
 ### `init_project_with_env`
@@ -116,9 +102,13 @@ It says no when:
 - a target fails symlink or regular-file checks → `unsafe_target`
 - a target contains malformed markers → `malformed_markers`
 
+### `global_prompt_space_targets`
+
+Lists the user-global instruction file of each detected coding agent, once each, in the order the agents are given: `Codex` -> `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md`, `Claude Code` -> `$CLAUDE_CONFIG_DIR/CLAUDE.md` or `~/.claude/CLAUDE.md`, `Gemini` or `Antigravity` -> `~/.gemini/GEMINI.md`. **It only computes paths and never reads or writes a file.** `pdd setup` and `pdd doctor` both read these files to tell whether the Prompt Space default is still missing. For example: `["gemini", "agy"]` gives the one path `~/.gemini/GEMINI.md`.
+
 ### `apply_global_prompt_space_default`
 
-Inserts or updates `PDD_BLOCK` in the user-global instruction files strictly for detected coding agents (`Codex` -> `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md`, `Claude Code` -> `$CLAUDE_CONFIG_DIR/CLAUDE.md` or `~/.claude/CLAUDE.md`, `Gemini` or `Antigravity` -> `~/.gemini/GEMINI.md`).
+Inserts or updates `PDD_BLOCK` in every file that `global_prompt_space_targets` lists for the detected coding agents.
 
 **Existing user text in global instruction files is preserved byte for byte outside the `<!-- pdd:start -->` to `<!-- pdd:end -->` span, and files for undetected agents are never created.**
 

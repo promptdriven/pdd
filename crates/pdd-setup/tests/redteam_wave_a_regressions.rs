@@ -352,6 +352,8 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut setup_out,
@@ -371,7 +373,7 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         "{setup_stdout}"
     );
     assert!(
-        setup_stdout.contains("Setup incomplete — still needed:"),
+        setup_stdout.contains("Step 6/6 — Next") && setup_stdout.contains("Setup incomplete: "),
         "{setup_stdout}"
     );
     assert!(home.join(".agents/skills/pdd/SKILL.md").is_file());

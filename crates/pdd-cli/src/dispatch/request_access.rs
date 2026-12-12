@@ -323,6 +323,29 @@ pub(crate) fn setup_status_lines(snapshot: &Value) -> Option<Vec<String>> {
     }
 }
 
+/// Report the access status without submitting anything (`pdd setup --yes`).
+fn setup_status_only<W: Write>(snapshot: &Value, stdout: &mut W) -> CloudAccessStatus {
+    match setup_status_lines(snapshot) {
+        Some(lines) => {
+            for text in lines {
+                let _ = writeln!(stdout, "{text}");
+            }
+        }
+        None => {
+            let _ = writeln!(
+                stdout,
+                "  • Prompt Interpreter access not requested yet. Requesting it accepts the Terms of Service, so it is listed under Next for you."
+            );
+        }
+    }
+    match snapshot["status"].as_str().unwrap_or("") {
+        "approved" => CloudAccessStatus::Approved,
+        "pending" => CloudAccessStatus::Pending,
+        "rejected" => CloudAccessStatus::Rejected,
+        _ => CloudAccessStatus::Skipped,
+    }
+}
+
 fn offer_io<R: BufRead, W: Write>(
     opts: &RunCliOptions<'_>,
     interactive: bool,
@@ -330,7 +353,7 @@ fn offer_io<R: BufRead, W: Write>(
     stdin: &mut R,
     stdout: &mut W,
 ) -> Result<CloudAccessStatus, CloudAccountsError> {
-    if !interactive || yes {
+    if !interactive && !yes {
         let _ = writeln!(
             stdout,
             "  • Check or request Prompt Interpreter access with `pdd request-access`."
@@ -339,6 +362,10 @@ fn offer_io<R: BufRead, W: Write>(
     }
     let snapshot = send(opts, "GET", None, Duration::from_secs(15))?;
     let current_status = snapshot["status"].as_str().unwrap_or("");
+    if yes {
+        // `--yes` only reads the status: requesting access accepts the Terms for a person.
+        return Ok(setup_status_only(&snapshot, stdout));
+    }
     if matches!(current_status, "approved" | "pending") {
         if let Some(lines) = setup_status_lines(&snapshot) {
             for text in lines {
@@ -549,6 +576,65 @@ mod tests {
         assert_eq!(run(&options, &opts), 0);
         handle.join().unwrap();
         assert_eq!(*methods.lock().unwrap(), vec!["GET", "POST"]);
+    }
+
+    #[test]
+    fn setup_yes_only_reads_the_access_status_and_never_submits_a_request() {
+        use std::io::{Cursor, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        for (status, expected) in [
+            ("not_requested", CloudAccessStatus::Skipped),
+            ("pending", CloudAccessStatus::Pending),
+            ("approved", CloudAccessStatus::Approved),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen = Arc::clone(&methods);
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                seen.lock()
+                    .unwrap()
+                    .push(req.split_whitespace().next().unwrap_or("").to_owned());
+                let body = format!(
+                    r#"{{"status":"{status}","current_terms_version":"2026-01","github_login":"sam"}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+            let mut env = BTreeMap::new();
+            env.insert("PDD_ACCOUNTS_URL".to_owned(), format!("http://{addr}"));
+            env.insert("GH_TOKEN".to_owned(), "gho_test_yes".to_owned());
+            let opts = RunCliOptions {
+                cwd: std::path::Path::new("."),
+                env: &env,
+                package_root: None,
+                current_bin: None,
+                stdin_is_tty: false,
+                stdout_is_tty: false,
+                stderr_is_tty: false,
+            };
+            let mut stdin = Cursor::new(Vec::<u8>::new());
+            let mut stdout = Vec::<u8>::new();
+            let got = offer_from_setup_io(&opts, false, true, &mut stdin, &mut stdout);
+            handle.join().unwrap();
+            let out = String::from_utf8_lossy(&stdout);
+            assert_eq!(got, expected, "{status}: {out}");
+            assert_eq!(*methods.lock().unwrap(), vec!["GET"], "{status}");
+            assert!(!out.contains("? [Y/n]"), "{out}");
+            if status == "not_requested" {
+                assert!(out.contains("access not requested yet"), "{out}");
+            }
+        }
     }
 
     #[test]

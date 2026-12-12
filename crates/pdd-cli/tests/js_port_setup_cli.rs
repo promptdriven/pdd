@@ -321,7 +321,9 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
         "{out}"
     );
     assert!(
-        out.contains("Setup incomplete — still needed:")
+        out.contains("Step 6/6 — Next")
+            && out.contains("Sign in to GitHub: gh auth login")
+            && out.trim_end().ends_with(" left.")
             && !out.contains("needed for live previews")
             && !out.contains("Done!"),
         "{out}"
@@ -409,6 +411,38 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
         "{err}"
     );
     assert!(sb3.home.join(".claude/skills/pdd/SKILL.md").is_file());
+}
+
+#[test]
+fn setup_agent_option_rejects_unknown_agents_before_any_step() {
+    let sb = sandbox();
+    let env = sb.env(&[]);
+    for args in [
+        &["setup", "--agent", "vim"][..],
+        &["setup", "--yes", "--agent", "codex,vim"],
+    ] {
+        let (code, out, err) = text(&pdd(&sb.project, &env, args));
+        assert_eq!(code, Some(2), "{args:?}: {out}{err}");
+        assert!(out.is_empty(), "{args:?}: {out}");
+        assert!(
+            err.contains("unknown agent `vim`") && err.contains("codex, claude, or agy"),
+            "{err}"
+        );
+    }
+    assert!(!sb.home.join(".agents").exists());
+
+    // Known agents pass; without npm, setup lists the install instead of guessing.
+    let (code, out, err) = text(&pdd(
+        &sb.project,
+        &sb.env(&[("PDD_SETUP_NO_INSTALL", "1")]),
+        &["setup", "--yes", "--agent", "codex", "--agent", "claude"],
+    ));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains(". Install Codex (needs npm): pdd setup --yes --agent codex\n")
+            && out.contains(". Install Claude Code (needs npm): pdd setup --yes --agent claude\n"),
+        "{out}"
+    );
 }
 
 // test/setup-defaults.test.mjs and test/setup.test.mjs SETUP3/SETUP5.
@@ -921,8 +955,11 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
         "Step 4/6 — PDD Cloud accounts",
         "PDD Cloud accounts: available once Prompt Interpreter access is active",
         "Step 5/6 — Skills, MCP & Prompt Space default",
-        "Step 6/6 — Setup incomplete — still needed:",
-        "Run `pdd setup` again (or `pdd doctor` to check).",
+        "Step 6/6 — Next",
+        "Steps left, in order:",
+        "Sign in to GitHub: gh auth login",
+        "Request Prompt Interpreter access: pdd request-access",
+        "`pdd doctor` checks the same list anytime.",
     ] {
         assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
     }

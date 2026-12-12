@@ -1,12 +1,15 @@
+use pdd_setup::doctor::{collect_doctor_report, format_doctor_report, DoctorOptions};
+use pdd_setup::guided::{prompt_space_missing, NextStep};
+use pdd_setup::mcp::{setup_agent_mcp, SetupMcpOptions};
 use pdd_setup::project::{apply_global_prompt_space_default, PDD_BLOCK};
 use pdd_setup::{
-    prereq_install_command_for, run_setup_with_cloud_status, CloudAccessStatus, RunSetupOptions,
-    SetupHooks,
+    prereq_install_plan, run_setup_with_cloud_status, CloudAccessStatus, PackageManagers,
+    Privilege, RunSetupOptions, SetupHooks,
 };
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
 fn make_exec(path: &Path, body: &str) {
@@ -21,318 +24,828 @@ fn make_exec(path: &Path, body: &str) {
     }
 }
 
-#[test]
-fn prereq_install_commands_handle_linux_root_nonroot_and_macos() {
-    // Linux root with apt: omits sudo, sets DEBIAN_FRONTEND=noninteractive, NodeSource setup_22.x, gh keyring fallback.
-    let (p_git, a_git) =
-        prereq_install_command_for("git", "linux", true, true, false, false, false).unwrap();
-    assert_eq!(p_git, "sh");
-    assert!(
-        !a_git[1].contains("sudo"),
-        "root must omit sudo: {:?}",
-        a_git
-    );
-    assert!(a_git[1].contains("DEBIAN_FRONTEND=noninteractive"));
-
-    let (_, a_node) =
-        prereq_install_command_for("node", "linux", true, true, false, false, false).unwrap();
-    assert!(!a_node[1].contains("sudo"));
-    assert!(a_node[1].contains("https://deb.nodesource.com/setup_22.x"));
-    assert!(a_node[1].contains("DEBIAN_FRONTEND=noninteractive"));
-
-    let (_, a_gh) =
-        prereq_install_command_for("gh", "linux", true, true, false, false, false).unwrap();
-    assert!(!a_gh[1].contains("sudo"));
-    assert!(a_gh[1].contains("apt-cache show gh"));
-    assert!(a_gh[1].contains("githubcli-archive-keyring.gpg"));
-
-    // Linux non-root with apt: uses sudo + DEBIAN_FRONTEND=noninteractive.
-    let (_, a_git_user) =
-        prereq_install_command_for("git", "linux", false, true, false, false, false).unwrap();
-    assert!(a_git_user[1].contains("sudo env DEBIAN_FRONTEND=noninteractive"));
-
-    // macOS with Homebrew.
-    assert_eq!(
-        prereq_install_command_for("git", "macos", false, false, false, true, false),
-        Some(("brew".into(), vec!["install".into(), "git".into()]))
-    );
-    assert_eq!(
-        prereq_install_command_for("node", "macos", false, false, false, true, false),
-        Some(("brew".into(), vec!["install".into(), "node".into()]))
-    );
-    assert_eq!(
-        prereq_install_command_for("gh", "macos", false, false, false, true, false),
-        Some(("brew".into(), vec!["install".into(), "gh".into()]))
-    );
+/// A temp HOME, a work folder, and a PATH folder with only the tools a test adds.
+struct Machine {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    cwd: PathBuf,
+    bin: PathBuf,
 }
 
-#[cfg(unix)]
-#[test]
-fn interactive_guided_wizard_installs_missing_prereqs_agent_and_writes_global_prompt_space_only_for_installed_agents(
-) {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let cwd = tmp.path().join("work");
-    let bin = tmp.path().join("bin");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cwd).unwrap();
-    fs::create_dir_all(&bin).unwrap();
+impl Machine {
+    fn new() -> Self {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let (home, cwd, bin) = (root.join("home"), root.join("work"), root.join("bin"));
+        for dir in [&home, &cwd, &bin] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        Self {
+            _tmp: tmp,
+            root,
+            home,
+            cwd,
+            bin,
+        }
+    }
 
-    // Seed an empty ~/.claude directory (e.g., stray dir) with NO Claude Code installed —
-    // must NEVER cause ~/.claude/skills, ~/.claude.json, or ~/.claude/CLAUDE.md to be created!
-    fs::create_dir_all(home.join(".claude")).unwrap();
+    fn tool(&self, name: &str, body: &str) {
+        make_exec(&self.bin.join(name), body);
+    }
 
-    // Seed apt-get (Linux) or brew (macOS) plus npm so Step 1 and Step 3 guided installers trigger.
-    make_exec(&bin.join("apt-get"), "#!/bin/sh\nexit 0\n");
-    make_exec(&bin.join("brew"), "#!/bin/sh\nexit 0\n");
-    make_exec(&bin.join("npm"), "#!/bin/sh\nexit 0\n");
-    // Simulate Python-installed user with Node 18 (< 22.16.0), no git, no gh, no coding agent.
-    make_exec(&bin.join("node"), "#!/bin/sh\necho v18.20.0\n");
-    // Existing user rules in ~/.codex/AGENTS.md must be preserved around the managed block.
-    fs::create_dir_all(home.join(".codex")).unwrap();
-    fs::write(
-        home.join(".codex/AGENTS.md"),
-        "# My Personal Codex Rules\nKeep diffs small.\n",
-    )
-    .unwrap();
+    fn ready_prereqs(&self) {
+        self.tool("git", "#!/bin/sh\necho 'git version 2.45.0'\n");
+        self.tool("node", "#!/bin/sh\necho v22.18.0\n");
+    }
 
-    let mut env = BTreeMap::new();
-    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
-    env.insert("PATH".to_string(), bin.to_string_lossy().into_owned());
+    fn env(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), self.home.to_string_lossy().into_owned());
+        env.insert("PATH".to_string(), self.bin.to_string_lossy().into_owned());
+        env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+        env
+    }
+}
 
-    let bin_for_cmd = bin.clone();
-    let home_for_cmd = home.clone();
-    let mut ran_commands: Vec<(String, Vec<String>)> = Vec::new();
+/// How one test run is set up.
+struct Ask<'a> {
+    yes: bool,
+    interactive: bool,
+    agents: &'a [&'a str],
+    prompt_space: bool,
+    privilege: Privilege,
+    access: Option<CloudAccessStatus>,
+    replies: &'a str,
+}
+
+impl Default for Ask<'_> {
+    fn default() -> Self {
+        Self {
+            yes: true,
+            interactive: false,
+            agents: &[],
+            prompt_space: false,
+            privilege: Privilege::Root,
+            access: None,
+            replies: "",
+        }
+    }
+}
+
+struct Run {
+    code: i32,
+    out: String,
+    ran: Vec<String>,
+}
+
+/// One `run_setup` with a recording command hook. `answer` decides each command's result
+/// and may create tools in `bin`.
+fn run(
+    m: &Machine,
+    env: &BTreeMap<String, String>,
+    ask: Ask<'_>,
+    mut answer: impl FnMut(&str, &[String], &Path) -> bool,
+) -> Run {
+    let mut ran = Vec::new();
+    let bin = m.bin.clone();
     let mut run_cmd = |prog: &str,
                        args: &[String],
                        _cwd: &Path,
                        _env: &BTreeMap<String, String>,
                        _out: &mut Vec<u8>|
      -> bool {
-        ran_commands.push((prog.to_string(), args.to_vec()));
-        let joined = format!("{prog} {}", args.join(" "));
-        if joined.contains(" git") || args.last().map(String::as_str) == Some("git") {
-            make_exec(
-                &bin_for_cmd.join("git"),
-                "#!/bin/sh\necho 'git version 2.45.0'\n",
-            );
-            return true;
-        }
-        if joined.contains("setup_22.x") || args.last().map(String::as_str) == Some("node") {
-            make_exec(&bin_for_cmd.join("node"), "#!/bin/sh\necho v22.18.0\n");
-            return true;
-        }
-        if joined.contains("install -y -qq gh") || args.last().map(String::as_str) == Some("gh") {
-            make_exec(
-                    &bin_for_cmd.join("gh"),
-                    "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo gho_mock_token; exit 0; fi\nexit 0\n",
-                );
-            return true;
-        }
-        if prog == "gh" && args == ["auth", "login"] {
-            fs::create_dir_all(home_for_cmd.join(".config/gh")).unwrap();
-            fs::write(
-                home_for_cmd.join(".config/gh/hosts.yml"),
-                "github.com:\n  user: dev\n",
-            )
-            .unwrap();
-            return true;
-        }
-        if prog == "npm" && args.iter().any(|a| a == "@openai/codex") {
-            make_exec(&bin_for_cmd.join("codex"), "#!/bin/sh\nexit 0\n");
-            return true;
-        }
-        false
+        ran.push(format!("{prog} {}", args.join(" ")));
+        answer(prog, args, &bin)
     };
-
-    let mut cloud_hook = |_stdin: &mut Cursor<Vec<u8>>, out: &mut Vec<u8>| {
-        use std::io::Write;
-        let _ = writeln!(out, "  ✓ Prompt Interpreter access active.");
-        CloudAccessStatus::Approved
-    };
-
-    let mut staged_node_ok: Option<bool> = None;
-    let mut stage_rc = |node_ok: bool, out: &mut Vec<u8>| -> bool {
-        use std::io::Write;
-        staged_node_ok = Some(node_ok);
-        let _ = writeln!(
-            out,
-            "  ✓ Pre-staged @promptdriven/runtime-client@0.2.0 (managed)."
-        );
-        node_ok
-    };
-
-    let mut accounts_seen_providers: Vec<String> = Vec::new();
-    let mut accounts_hook = |cloud_active: bool,
-                             providers: &[&str],
-                             _stdin: &mut Cursor<Vec<u8>>,
-                             out: &mut Vec<u8>| {
-        use std::io::Write;
-        assert!(cloud_active);
-        accounts_seen_providers = providers.iter().map(|s| (*s).to_string()).collect();
-        let _ = writeln!(out, "  ✓ Codex: 1 account(s) connected (auto-rotate: on)");
-    };
-
-    // Interactive replies in exact step order:
-    // 1. Install git now? [Y/n] -> "" (Yes)
-    // 2. Upgrade to Node.js 22 now? [Y/n] -> "y"
-    // 3. Install GitHub CLI (gh) now? [Y/n] -> "" (Yes)
-    // 4. Sign in with gh auth login now? [Y/n] -> "" (Yes)
-    // 5. No coding agent CLI found. Install one now? [Y/n] -> "y"
-    // 6. Choose [1-4]: -> "1" (Codex)
-    // 7. Register PDD MCP tools in this 1 config? [y/N/d] -> "y"
-    // 8. Start in Prompt Space by default in Codex? [Y/n] -> "" (Yes)
-    let replies = "\ny\n\n\ny\n1\ny\n\n";
+    let access = ask.access;
+    let mut cloud = |_: &mut Cursor<Vec<u8>>, _: &mut Vec<u8>| access.unwrap();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
+    let bin_path = m.root.join("pdd");
     let code = run_setup_with_cloud_status(
         &RunSetupOptions {
             package_root: None,
-            current_bin: Some(tmp.path().join("pdd").as_path()),
-            cwd: &cwd,
-            env: &env,
-            yes: false,
+            current_bin: Some(bin_path.as_path()),
+            cwd: &m.cwd,
+            env,
+            yes: ask.yes,
             update: false,
-            interactive: true,
+            interactive: ask.interactive,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: ask.agents,
+            prompt_space: ask.prompt_space,
         },
         SetupHooks {
-            check_cloud_access: None,
-            stage_runtime_client: Some(&mut stage_rc),
-            setup_accounts: Some(&mut accounts_hook),
-            offer_repo_setup: None,
             run_command: Some(&mut run_cmd),
+            privilege: Some(ask.privilege),
+            ..Default::default()
         },
-        Some(&mut cloud_hook),
-        Cursor::new(replies.as_bytes().to_vec()),
+        if access.is_some() {
+            Some(&mut cloud)
+        } else {
+            None
+        },
+        Cursor::new(ask.replies.as_bytes().to_vec()),
         &mut stdout,
         &mut stderr,
     );
-
-    let out = String::from_utf8_lossy(&stdout);
-    let err = String::from_utf8_lossy(&stderr);
-    assert_eq!(code, 0, "stderr={err}\nstdout={out}");
-
-    // Step 1 upgraded Node 18 -> 22.18.0, so Step 5 received node_supported=true!
-    assert_eq!(staged_node_ok, Some(true), "{out}");
-    // Step 3 installed Codex BEFORE Step 4 & Step 5!
-    assert_eq!(accounts_seen_providers, vec!["codex"], "{out}");
-    assert!(out.contains("✓ Found Codex."), "{out}");
-
-    // Step 5: NEVER created ghost ~/.claude/skills, ~/.claude.json, or ~/.claude/CLAUDE.md!
-    assert!(home.join(".agents/skills/pdd/SKILL.md").is_file());
-    assert!(home.join(".agents/skills/autopilot/SKILL.md").is_file());
-    assert!(!home.join(".claude/skills").exists());
-    assert!(!home.join(".claude.json").exists());
-    assert!(!home.join(".claude/CLAUDE.md").exists());
-    assert!(!home.join(".gemini/GEMINI.md").exists());
-
-    // Step 5: Registered Codex MCP and wrote 0.2.0 Prompt Space block while preserving user text!
-    assert!(fs::read_to_string(home.join(".codex/config.toml"))
-        .unwrap()
-        .contains("[mcp_servers.pdd]"));
-    let codex_agents = fs::read_to_string(home.join(".codex/AGENTS.md")).unwrap();
-    assert!(codex_agents.contains("# My Personal Codex Rules\nKeep diffs small.\n"));
-    assert!(codex_agents.contains(PDD_BLOCK));
-
-    // Step 6: Clean Ready screen tailored to Codex, zero CLI command dump!
-    assert!(out.contains("Step 6/6 — Ready!"), "{out}");
+    let out = String::from_utf8_lossy(&stdout).into_owned();
     assert!(
-        out.contains("`codex` (or `pdd codex` with PDD Cloud accounts)"),
-        "{out}"
+        code != 0 || stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&stderr)
     );
-    assert!(out.contains("Prompt Space first"), "{out}");
-    assert!(out.contains("`pdd help`"), "{out}");
-    assert!(!out.contains("pdd draw"), "{out}");
-    assert!(!out.contains("pdd lint"), "{out}");
-    assert!(!out.contains("needed for live previews"), "{out}");
+    Run { code, out, ran }
+}
+
+/// Fake installers: apt scripts create the tool, npm creates the agent, sudo checks pass.
+fn installs_succeed(prog: &str, args: &[String], bin: &Path) -> bool {
+    let joined = args.join(" ");
+    if prog == "sudo" && (args == ["-v"] || args == ["-n", "true"]) {
+        return true;
+    }
+    if prog == "sh" {
+        if joined.contains("install -y -qq git") {
+            make_exec(&bin.join("git"), "#!/bin/sh\necho 'git version 2.45.0'\n");
+        } else if joined.contains("setup_22.x") {
+            make_exec(&bin.join("node"), "#!/bin/sh\necho v22.18.0\n");
+        } else if joined.contains("install -y -qq gh") {
+            make_exec(&bin.join("gh"), "#!/bin/sh\nexit 1\n");
+        }
+        return true;
+    }
+    for (pkg, cli) in [
+        ("@openai/codex", "codex"),
+        ("@anthropic-ai/claude-code", "claude"),
+    ] {
+        if args.iter().any(|a| a == pkg) {
+            make_exec(&bin.join(cli), "#!/bin/sh\nexit 0\n");
+            return true;
+        }
+    }
+    false
+}
+
+fn last_line(out: &str) -> &str {
+    out.trim_end().lines().last().unwrap_or("")
+}
+
+fn shell_syntax_ok(command: &str) -> bool {
+    std::process::Command::new("sh")
+        .args(["-n", "-c", command])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[test]
+fn printed_install_commands_are_copy_paste_correct_for_root_sudo_and_no_sudo() {
+    let apt = PackageManagers {
+        apt: true,
+        ..Default::default()
+    };
+    let plan = |tool, privilege| prereq_install_plan(tool, "linux", privilege, apt).unwrap();
+
+    // Root: plain apt-get with `apt-get update` first; nothing needs sudo.
+    let git_root = plan("git", Privilege::Root);
+    assert_eq!(git_root.display, "apt-get update && apt-get install -y git");
+    assert!(!git_root.needs_root);
+    assert!(!git_root.args[1].contains("sudo"));
+    assert!(git_root.args[1].contains("env DEBIAN_FRONTEND=noninteractive apt-get update"));
+    assert_eq!(
+        plan("node", Privilege::Root).display,
+        "apt-get update && apt-get install -y ca-certificates curl gnupg && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs"
+    );
+    assert_eq!(
+        plan("gh", Privilege::Root).display,
+        "apt-get update && apt-get install -y gh"
+    );
+    assert!(plan("gh", Privilege::Root).args[1].contains("githubcli-archive-keyring.gpg"));
+
+    // Non-root with sudo: people paste `sudo ...`; setup runs `sudo -n`, which never waits.
+    let git_sudo = plan("git", Privilege::Sudo);
+    assert_eq!(
+        git_sudo.display,
+        "sudo apt-get update && sudo apt-get install -y git"
+    );
+    assert!(git_sudo.needs_root);
+    assert!(git_sudo.args[1].contains("sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update"));
+    assert!(!git_sudo.args[1].replace("sudo -n ", "").contains("sudo"));
+    let node_sudo = plan("node", Privilege::Sudo);
+    assert!(node_sudo
+        .display
+        .contains("| sudo -E bash - && sudo apt-get install -y nodejs"));
+    assert!(node_sudo.args[1].contains("| sudo -n env DEBIAN_FRONTEND=noninteractive bash -"));
+
+    // Non-root without sudo: the command to run as root, never a `sudo` the machine lacks.
+    let git_nosudo = plan("git", Privilege::NoSudo);
+    assert_eq!(
+        git_nosudo.display,
+        "apt-get update && apt-get install -y git"
+    );
+    assert!(git_nosudo.needs_root);
+
+    for tool in ["git", "node", "gh"] {
+        for privilege in [Privilege::Root, Privilege::Sudo, Privilege::NoSudo] {
+            let p = plan(tool, privilege);
+            assert!(
+                shell_syntax_ok(&p.display),
+                "{tool} {privilege:?}: {}",
+                p.display
+            );
+            assert!(
+                shell_syntax_ok(&p.args[1]),
+                "{tool} {privilege:?}: {}",
+                p.args[1]
+            );
+        }
+    }
+
+    // macOS Homebrew needs no root; no package manager means no command.
+    let brew = PackageManagers {
+        brew: true,
+        ..Default::default()
+    };
+    let node_mac = prereq_install_plan("node", "macos", Privilege::Sudo, brew).unwrap();
+    assert_eq!(node_mac.display, "brew install node");
+    assert!(!node_mac.needs_root);
+    assert!(
+        prereq_install_plan("node", "linux", Privilege::Root, PackageManagers::default()).is_none()
+    );
 }
 
 #[cfg(unix)]
 #[test]
-fn step4_skips_accounts_quietly_when_cloud_access_not_active_and_step5_global_prompt_space_is_idempotent(
+fn interactive_wizard_installs_prereqs_and_picked_agent_and_writes_prompt_space_only_for_installed_agents(
 ) {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let cwd = tmp.path().join("work");
-    let bin = tmp.path().join("bin");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cwd).unwrap();
-    fs::create_dir_all(&bin).unwrap();
-    make_exec(&bin.join("git"), "#!/bin/sh\necho 'git version 2.45.0'\n");
-    make_exec(&bin.join("node"), "#!/bin/sh\necho v22.18.0\n");
-    make_exec(&bin.join("codex"), "#!/bin/sh\nexit 0\n");
+    let m = Machine::new();
+    // A stray ~/.claude folder without Claude Code must not create Claude files.
+    fs::create_dir_all(m.home.join(".claude")).unwrap();
+    m.tool("apt-get", "#!/bin/sh\nexit 0\n");
+    m.tool("brew", "#!/bin/sh\nexit 0\n");
+    m.tool("npm", "#!/bin/sh\nexit 0\n");
+    m.tool("node", "#!/bin/sh\necho v18.20.0\n");
+    fs::create_dir_all(m.home.join(".codex")).unwrap();
+    fs::write(
+        m.home.join(".codex/AGENTS.md"),
+        "# My Personal Codex Rules\nKeep diffs small.\n",
+    )
+    .unwrap();
+    let home = m.home.clone();
+    // Replies in order: install git, upgrade Node, install gh, sign in, install an agent,
+    // menu pick 1, register MCP, Prompt Space default.
+    let r = run(
+        &m,
+        &m.env(),
+        Ask {
+            yes: false,
+            interactive: true,
+            access: Some(CloudAccessStatus::Approved),
+            replies: "\ny\n\n\ny\n1\ny\n\n",
+            ..Default::default()
+        },
+        |prog, args, bin| {
+            if prog == "gh" && args == ["auth", "login"] {
+                fs::create_dir_all(home.join(".config/gh")).unwrap();
+                fs::write(
+                    home.join(".config/gh/hosts.yml"),
+                    "github.com:\n  user: dev\n",
+                )
+                .unwrap();
+                make_exec(
+                    &bin.join("gh"),
+                    "#!/bin/sh\nif [ \"$1\" = auth ] && [ \"$2\" = token ]; then echo gho_mock; fi\nexit 0\n",
+                );
+                return true;
+            }
+            installs_succeed(prog, args, bin)
+        },
+    );
+    let out = &r.out;
+    assert_eq!(r.code, 0, "{out}");
+    if cfg!(target_os = "linux") {
+        assert!(
+            out.contains("  • Installing git: apt-get update && apt-get install -y git\n"),
+            "{out}"
+        );
+        assert!(out.contains("  ✓ git 2.45.0 installed"), "{out}");
+    }
+    assert!(out.contains("  ✓ Node.js v22.18.0 installed"), "{out}");
+    assert!(
+        out.contains("    1) Codex\n    2) Claude Code\n    3) Antigravity\n"),
+        "{out}"
+    );
+    assert!(out.contains("  ✓ Codex installed."), "{out}");
+    assert!(!out.contains("(id: codex)"), "{out}");
 
-    let mut env = BTreeMap::new();
-    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
-    env.insert("PATH".to_string(), bin.to_string_lossy().into_owned());
-    env.insert("GH_TOKEN".to_string(), "gho_pending".to_string());
+    // Skills: says where before installing, and never touches Claude Code folders.
+    let where_line = out
+        .find("  • Installing /pdd and /autopilot skills to ~/.agents/skills.\n")
+        .expect(out);
+    assert!(where_line < out.find("Installed 2 PDD skills").expect(out));
+    assert!(!m.home.join(".claude/skills").exists());
+    assert!(!m.home.join(".claude.json").exists());
+    assert!(!m.home.join(".claude/CLAUDE.md").exists());
+    assert!(!m.home.join(".gemini/GEMINI.md").exists());
 
-    let mut pending_hook = |_stdin: &mut Cursor<Vec<u8>>, out: &mut Vec<u8>| {
-        use std::io::Write;
-        let _ = writeln!(out, "  • Prompt Interpreter access: pending review.");
-        CloudAccessStatus::Pending
+    let codex_agents = fs::read_to_string(m.home.join(".codex/AGENTS.md")).unwrap();
+    assert!(codex_agents.contains("# My Personal Codex Rules\nKeep diffs small.\n"));
+    assert!(codex_agents.contains(PDD_BLOCK));
+
+    assert!(out.contains("Step 6/6 — Ready!"), "{out}");
+    assert!(
+        out.contains(
+            "  Start: open a project folder and run `codex` (or `pdd codex` with PDD Cloud accounts)."
+        ),
+        "{out}"
+    );
+    assert_eq!(last_line(out), "Setup complete.");
+    assert!(
+        !out.contains("pdd draw") && !out.contains("pdd lint"),
+        "{out}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_root_agent_install_uses_sudo_when_npm_global_folder_is_not_writable() {
+    use std::os::unix::fs::PermissionsExt;
+    let m = Machine::new();
+    m.ready_prereqs();
+    // npm's global folder is read-only for this user, as with NodeSource Node in /usr.
+    let prefix = m.root.join("usr");
+    let locked_dirs = [prefix.join("lib/node_modules"), prefix.join("bin")];
+    for dir in &locked_dirs {
+        fs::create_dir_all(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let unlock = || {
+        for dir in &locked_dirs {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     };
-    let mut accounts_called = false;
-    let mut accounts_hook =
-        |_active: bool, _providers: &[&str], _stdin: &mut Cursor<Vec<u8>>, _out: &mut Vec<u8>| {
-            accounts_called = true;
-        };
+    if fs::write(prefix.join("bin/probe"), "").is_ok() {
+        unlock();
+        return; // Running as root: every folder is writable, so there is nothing to prove.
+    }
+    m.tool(
+        "npm",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = prefix ]; then echo '{}'; fi\nexit 0\n",
+            prefix.display()
+        ),
+    );
+    let as_user = || Ask {
+        agents: &["codex"],
+        privilege: Privilege::Sudo,
+        ..Default::default()
+    };
 
+    let ok = run(&m, &m.env(), as_user(), installs_succeed);
+    assert!(
+        ok.out
+            .contains("  • Installing Codex: sudo npm i -g @openai/codex\n"),
+        "{}",
+        ok.out
+    );
+    let npm = m.bin.join("npm");
+    assert!(
+        ok.ran
+            .contains(&format!("sudo -n {} i -g @openai/codex", npm.display())),
+        "{:?}",
+        ok.ran
+    );
+    assert!(ok.out.contains("  ✓ Codex installed."), "{}", ok.out);
+
+    // When sudo fails, setup prints the exact command, without the old id suffix.
+    fs::remove_file(m.bin.join("codex")).unwrap();
+    let failed = run(&m, &m.env(), as_user(), |prog, args, _| {
+        prog == "sudo" && args == ["-n", "true"]
+    });
+    unlock();
+    let out = &failed.out;
+    assert!(
+        out.contains("  ⚠ Could not install Codex.\n    Run: sudo npm i -g @openai/codex\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(". Install Codex: sudo npm i -g @openai/codex\n"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("(id: codex)") && !out.contains("rerun `pdd setup`"),
+        "{out}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn incomplete_setup_ends_with_start_line_ordered_steps_and_the_same_steps_as_doctor() {
+    let m = Machine::new();
+    m.ready_prereqs();
+    m.tool("gh", "#!/bin/sh\nexit 1\n");
+    m.tool("codex", "#!/bin/sh\nexit 0\n");
+    let env = m.env();
+    let r = run(&m, &env, Ask::default(), installs_succeed);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let tail = &r.out[r.out.find("\nStep 6/6").expect(&r.out)..];
+    assert_eq!(
+        tail,
+        "\nStep 6/6 — Next
+  Start: open a project folder and run `codex`.
+  Steps left, in order:
+    1. Sign in to GitHub: gh auth login
+    2. Request Prompt Interpreter access: pdd request-access
+    3. Start agents in Prompt Space (after access is approved): pdd setup --prompt-space
+  Optional: connect a PDD Cloud account for pdd codex: pdd accounts add --provider codex
+  `pdd doctor` checks the same list anytime.
+Setup incomplete: 3 steps left.
+"
+    );
+    assert!(!r.out.contains("pdd setup again"), "{}", r.out);
+
+    // `pdd doctor` on the same machine lists the same three steps and the same last line.
+    let report = collect_doctor_report(&DoctorOptions {
+        package_root: None,
+        current_bin: Some(m.root.join("pdd").as_path()),
+        cwd: &m.cwd,
+        env: &env,
+        home: Some(&m.home),
+        json: true,
+        check_login_shells: false,
+        probe_timeout_ms: Some(1000),
+        node_version: Some("22.18.0"),
+        system_roots: Some(&[]),
+        login_shells: Some(&[]),
+        uid_override: None,
+        spawn_override: None,
+    });
+    assert_eq!(
+        report.next_steps,
+        vec![
+            NextStep::new("Sign in to GitHub", "gh auth login"),
+            NextStep::new("Request Prompt Interpreter access", "pdd request-access"),
+            NextStep::new(
+                "Start agents in Prompt Space (after access is approved)",
+                "pdd setup --prompt-space"
+            ),
+        ]
+    );
+    let text = format_doctor_report(&report, Some(&m.home.to_string_lossy()));
+    assert_eq!(last_line(&text), "Setup incomplete: 3 steps left.");
+    assert!(
+        !text.contains("Healthy: no actionable issues found."),
+        "{text}"
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["next_steps"][0]["command"], "gh auth login");
+}
+
+#[cfg(unix)]
+#[test]
+fn prompt_space_default_waits_for_active_access_unless_prompt_space_is_passed() {
+    let m = Machine::new();
+    m.ready_prereqs();
+    m.tool("codex", "#!/bin/sh\nexit 0\n");
+    let mut env = m.env();
+    env.insert("GH_TOKEN".to_string(), "gho_test".to_string());
+    let agents_md = m.home.join(".codex/AGENTS.md");
+
+    // Pending access on a terminal: no default-Y question and no file.
+    let pending = run(
+        &m,
+        &env,
+        Ask {
+            yes: false,
+            interactive: true,
+            access: Some(CloudAccessStatus::Pending),
+            replies: "n\nn\n",
+            ..Default::default()
+        },
+        installs_succeed,
+    );
+    assert!(
+        !pending.out.contains("Start in Prompt Space by default"),
+        "{}",
+        pending.out
+    );
+    assert!(pending.out.contains(
+        "  • Prompt Space default not set: Prompt Interpreter access is not active, and the block tells agents to stop without it. Turn it on after approval with `pdd setup --prompt-space`.\n"
+    ), "{}", pending.out);
+    assert!(
+        pending
+            .out
+            .contains(". Check approval: pdd request-access --status\n"),
+        "{}",
+        pending.out
+    );
+    assert!(!agents_md.exists());
+
+    // `--yes` without a terminal still waits for access.
+    let pending_yes = Ask {
+        access: Some(CloudAccessStatus::Pending),
+        ..Default::default()
+    };
+    let yes_pending = run(&m, &env, pending_yes, installs_succeed);
+    assert!(!agents_md.exists(), "{}", yes_pending.out);
+
+    // `--prompt-space` writes it even before approval.
+    let forced_ask = Ask {
+        yes: false,
+        prompt_space: true,
+        access: Some(CloudAccessStatus::Pending),
+        ..Default::default()
+    };
+    let forced = run(&m, &env, forced_ask, installs_succeed);
+    assert!(
+        fs::read_to_string(&agents_md).unwrap().contains(PDD_BLOCK),
+        "{}",
+        forced.out
+    );
+    assert!(!prompt_space_missing(&m.home, &env, &["codex"]));
+    fs::remove_file(&agents_md).unwrap();
+
+    // Active access with `--yes` and no terminal writes it and finishes the setup.
+    let active_ask = Ask {
+        access: Some(CloudAccessStatus::Approved),
+        ..Default::default()
+    };
+    let active = run(&m, &env, active_ask, installs_succeed);
+    assert!(
+        fs::read_to_string(&agents_md).unwrap().contains(PDD_BLOCK),
+        "{}",
+        active.out
+    );
+    assert_eq!(last_line(&active.out), "Setup complete.", "{}", active.out);
+
+    // The global default stays idempotent and limited to detected agents.
+    let first = apply_global_prompt_space_default(&m.home, &env, &["codex", "gemini"]).unwrap();
+    assert_eq!(first.updated_files.len(), 1);
+    assert!(!m.home.join(".claude/CLAUDE.md").exists());
+    let second = apply_global_prompt_space_default(&m.home, &env, &["codex", "gemini"]).unwrap();
+    assert!(second.updated_files.is_empty());
+    assert_eq!(second.unchanged_files.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_menu_keeps_numbers_marks_installed_takes_several_picks_and_asks_again_on_bad_input() {
+    let m = Machine::new();
+    m.ready_prereqs();
+    m.tool("npm", "#!/bin/sh\nexit 0\n");
+    m.tool("codex", "#!/bin/sh\nexit 0\n");
+    // Replies: install another agent? yes; a bad pick; then `1 2`; MCP no.
+    let menu = Ask {
+        yes: false,
+        interactive: true,
+        replies: "y\n1,9\n1 2\nn\n",
+        ..Default::default()
+    };
+    let r = run(&m, &m.env(), menu, installs_succeed);
+    let out = &r.out;
+    assert!(
+        out.contains("  ✓ Found Codex.\n  Install another coding agent? [y/N] "),
+        "{out}"
+    );
+    assert!(
+        out.contains("    1) Codex (installed)\n    2) Claude Code\n    3) Antigravity\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  ⚠ `9` is not a choice. Use numbers 1-3, names such as codex, or all.\n"),
+        "{out}"
+    );
+    assert!(out.contains("  ✓ Codex is already installed.\n"), "{out}");
+    assert!(out.contains("  ✓ Claude Code installed.\n"), "{out}");
+    assert!(
+        r.ran
+            .iter()
+            .any(|c| c.ends_with("i -g @anthropic-ai/claude-code")),
+        "{:?}",
+        r.ran
+    );
+    assert!(
+        !r.ran.iter().any(|c| c.ends_with("i -g @openai/codex")),
+        "{:?}",
+        r.ran
+    );
+    assert!(out.contains("  ✓ Found Claude Code, Codex.\n"), "{out}");
+
+    // No agent yet: `1,2` installs both in one run.
+    let m2 = Machine::new();
+    m2.ready_prereqs();
+    m2.tool("npm", "#!/bin/sh\nexit 0\n");
+    let pick_both = Ask {
+        yes: false,
+        interactive: true,
+        replies: "\n1,2\nn\n",
+        ..Default::default()
+    };
+    let both = run(&m2, &m2.env(), pick_both, installs_succeed);
+    assert!(both.out.contains("  ✓ Codex installed.\n"), "{}", both.out);
+    assert!(
+        both.out.contains("  ✓ Claude Code installed.\n"),
+        "{}",
+        both.out
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn yes_without_a_terminal_installs_prereqs_with_sudo_n_and_lists_what_it_could_not_do() {
+    let m = Machine::new();
+    m.tool("apt-get", "#!/bin/sh\nexit 0\n");
+    m.tool("node", "#!/bin/sh\necho v18.20.0\n");
+    m.tool("codex", "#!/bin/sh\nexit 0\n");
+    let as_user = || Ask {
+        privilege: Privilege::Sudo,
+        ..Default::default()
+    };
+    let r = run(&m, &m.env(), as_user(), installs_succeed);
+    assert!(
+        !r.out.contains("[Y/n]") && !r.out.contains("[y/N]"),
+        "{}",
+        r.out
+    );
+    if cfg!(target_os = "linux") {
+        assert_eq!(r.ran[0], "sudo -n true", "{:?}", r.ran);
+        let scripts: Vec<&String> = r.ran.iter().filter(|c| c.starts_with("sh -c")).collect();
+        assert_eq!(scripts.len(), 3, "{:?}", r.ran);
+        for script in scripts {
+            assert!(
+                script.contains("sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update"),
+                "{script}"
+            );
+        }
+        assert!(r.out.contains("  ✓ git 2.45.0 installed"), "{}", r.out);
+        assert!(
+            r.out.contains("  ✓ Node.js v22.18.0 installed"),
+            "{}",
+            r.out
+        );
+        assert!(r.out.contains("  ✓ GitHub CLI (gh) installed"), "{}", r.out);
+    }
+    // MCP needs no person, so --yes registered it; signing in is listed instead.
+    assert!(fs::read_to_string(m.home.join(".codex/config.toml"))
+        .unwrap()
+        .contains("[mcp_servers.pdd]"));
+    assert!(
+        r.out.contains(". Sign in to GitHub: gh auth login\n"),
+        "{}",
+        r.out
+    );
+
+    // sudo needs a password and there is no terminal: nothing waits, commands go to Next.
+    let m2 = Machine::new();
+    m2.tool("apt-get", "#!/bin/sh\nexit 0\n");
+    let locked = run(&m2, &m2.env(), as_user(), |_, _, _| false);
+    if cfg!(target_os = "linux") {
+        assert_eq!(locked.ran, vec!["sudo -n true"], "{}", locked.out);
+        assert!(locked.out.contains(
+            "  ⚠ Cannot install system packages: sudo needs a password and there is no terminal to type it."
+        ), "{}", locked.out);
+        assert!(
+            locked.out.contains(
+                "    1. Install git: sudo apt-get update && sudo apt-get install -y git\n"
+            ),
+            "{}",
+            locked.out
+        );
+    }
+
+    // PDD_SETUP_NO_INSTALL=1 runs no command at all.
+    let mut env = m2.env();
+    env.insert("PDD_SETUP_NO_INSTALL".to_string(), "1".to_string());
+    m2.tool("npm", "#!/bin/sh\nexit 0\n");
+    let off_ask = Ask {
+        agents: &["codex"],
+        ..Default::default()
+    };
+    let off = run(&m2, &env, off_ask, installs_succeed);
+    assert!(off.ran.is_empty(), "{:?}", off.ran);
+    assert!(
+        off.out.contains(
+            "  • Not installing Codex (PDD_SETUP_NO_INSTALL=1). Run: npm i -g @openai/codex\n"
+        ),
+        "{}",
+        off.out
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn real_installs_hide_package_manager_output_in_a_log_and_print_its_path_on_failure() {
+    let m = Machine::new();
+    std::os::unix::fs::symlink("/bin/sh", m.bin.join("sh")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/env", m.bin.join("env")).unwrap();
+    m.tool("node", "#!/bin/sh\necho v22.18.0\n");
+    m.tool("gh", "#!/bin/sh\nexit 1\n");
+    m.tool("codex", "#!/bin/sh\nexit 0\n");
+    m.tool(
+        "apt-get",
+        "#!/bin/sh\ni=0; while [ $i -lt 40 ]; do echo \"Get:$i http://archive noise\"; i=$((i+1)); done\necho 'E: Unable to locate package' >&2\nexit 100\n",
+    );
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
+    let env = m.env();
     let code = run_setup_with_cloud_status(
         &RunSetupOptions {
             package_root: None,
-            current_bin: Some(tmp.path().join("pdd").as_path()),
-            cwd: &cwd,
+            current_bin: None,
+            cwd: &m.cwd,
             env: &env,
             yes: true,
             update: false,
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         SetupHooks {
-            setup_accounts: Some(&mut accounts_hook),
+            privilege: Some(Privilege::Root),
             ..Default::default()
         },
-        Some(&mut pending_hook),
+        None,
         Cursor::new(Vec::new()),
         &mut stdout,
         &mut stderr,
     );
-    assert_eq!(code, 0);
-    assert!(
-        !accounts_called,
-        "Step 4 must never invoke accounts hook when Prompt Interpreter access is not active"
-    );
     let out = String::from_utf8_lossy(&stdout);
+    assert_eq!(code, 0, "{out}");
     assert!(
-        out.contains("PDD Cloud accounts: available once Prompt Interpreter access is active"),
+        !out.contains("noise") && !out.contains("Unable to locate"),
         "{out}"
     );
     assert!(
-        out.contains("Setup incomplete — still needed: Prompt Interpreter access (pending review)"),
+        out.contains("  • Installing git: apt-get update && apt-get install -y git\n"),
         "{out}"
     );
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("  ⚠ Could not install git (log: "))
+        .expect(&out);
+    let log = line
+        .trim_start_matches("  ⚠ Could not install git (log: ")
+        .trim_end_matches(").");
+    let logged = fs::read_to_string(log).unwrap();
+    assert!(logged.contains("Get:39 http://archive noise") && logged.contains("Unable to locate"));
     assert!(
-        out.contains(
-            "Check approval status anytime with `pdd request-access --status`, then re-run `pdd setup` once approved."
-        ),
+        out.contains("    Run: apt-get update && apt-get install -y git\n"),
         "{out}"
     );
-    assert!(!out.contains("Done!"), "{out}");
+    let _ = fs::remove_file(log);
+}
 
-    // Global Prompt Space default idempotency + existing content preservation + installed-only scope.
-    let first = apply_global_prompt_space_default(&home, &env, &["codex", "gemini"]).unwrap();
-    assert_eq!(first.updated_files.len(), 2);
-    assert!(home.join(".codex/AGENTS.md").is_file());
-    assert!(home.join(".gemini/GEMINI.md").is_file());
-    assert!(!home.join(".claude/CLAUDE.md").exists());
+#[cfg(unix)]
+#[test]
+fn step2_skip_names_request_access_and_mcp_details_mention_claude_only_for_claude() {
+    let m = Machine::new();
+    m.ready_prereqs();
+    m.tool("gh", "#!/bin/sh\nexit 1\n");
+    let decline = Ask {
+        yes: false,
+        interactive: true,
+        replies: "n\nn\n",
+        ..Default::default()
+    };
+    let skipped = run(&m, &m.env(), decline, installs_succeed);
+    assert!(skipped.out.contains(
+        "  • Skipped. Run `gh auth login`, then `pdd request-access`, to enable Prompt Interpreter access.\n"
+    ), "{}", skipped.out);
 
-    let second = apply_global_prompt_space_default(&home, &env, &["codex", "gemini"]).unwrap();
-    assert!(second.updated_files.is_empty());
-    assert_eq!(second.unchanged_files.len(), 2);
+    let details = |with_claude: bool| {
+        let home = m.root.join(format!("mcp-home-{with_claude}"));
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(home.join(".codex/config.toml"), "").unwrap();
+        if with_claude {
+            fs::write(home.join(".claude.json"), "{}").unwrap();
+        }
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert("PATH".to_string(), String::new());
+        let mut out = Vec::new();
+        setup_agent_mcp(
+            &SetupMcpOptions {
+                env: &env,
+                pdd_command: "/opt/pdd".to_string(),
+                pdd_args: vec!["mcp".to_string()],
+                interactive: true,
+                yes: false,
+                update_only: false,
+            },
+            Cursor::new(b"d\nn\n".to_vec()),
+            &mut out,
+            std::io::sink(),
+        );
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let codex_only = details(false);
+    assert!(
+        codex_only.contains("Only the PDD server is approved to run on your intent.\n"),
+        "{codex_only}"
+    );
+    assert!(!codex_only.contains("Claude Code keeps"), "{codex_only}");
+    assert!(details(true).contains("Claude Code keeps its normal tool approval controls."));
 }
