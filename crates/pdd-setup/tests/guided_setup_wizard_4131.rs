@@ -54,7 +54,7 @@ fn prereq_install_commands_handle_linux_root_nonroot_and_macos() {
     );
     assert_eq!(
         prereq_install_command_for("node", "macos", false, false, false, true, false),
-        Some(("brew".into(), vec!["install".into(), "node@22".into()]))
+        Some(("brew".into(), vec!["install".into(), "node".into()]))
     );
     assert_eq!(
         prereq_install_command_for("gh", "macos", false, false, false, true, false),
@@ -107,7 +107,7 @@ fn interactive_guided_wizard_installs_missing_prereqs_agent_and_writes_global_pr
                 make_exec(&bin_for_cmd.join("git"), "#!/bin/sh\necho 'git version 2.45.0'\n");
                 return true;
             }
-            if joined.contains("setup_22.x") || joined.contains("node@22") {
+            if joined.contains("setup_22.x") || args.last().map(String::as_str) == Some("node") {
                 make_exec(&bin_for_cmd.join("node"), "#!/bin/sh\necho v22.18.0\n");
                 return true;
             }

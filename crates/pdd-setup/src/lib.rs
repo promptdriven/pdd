@@ -129,7 +129,7 @@ fn os_install_hint(tool: &str) -> &'static str {
     if cfg!(target_os = "macos") {
         match tool {
             "git" => "brew install git  (or: xcode-select --install)",
-            "node" => "brew install node@22  (or download from https://nodejs.org)",
+            "node" => "brew install node  (or download from https://nodejs.org)",
             "gh" => "brew install gh  (or https://cli.github.com)",
             _ => "",
         }
@@ -169,7 +169,7 @@ pub fn prereq_install_command_for(
             if has_brew {
                 let pkg = match tool {
                     "git" => "git",
-                    "node" => "node@22",
+                    "node" => "node",
                     "gh" => "gh",
                     _ => return None,
                 };
@@ -293,29 +293,6 @@ fn ask_line<R: BufRead, W: Write>(stdin: &mut R, stdout: &mut W, prompt: &str) -
         .ok()
         .filter(|&n| n > 0)
         .map(|_| reply.trim().to_string())
-}
-
-fn prepend_path_if_missing(env: &mut BTreeMap<String, String>, dir: &Path) {
-    if !dir.is_dir() {
-        return;
-    }
-    let dir_str = dir.to_string_lossy();
-    let path_key = env
-        .keys()
-        .find(|k| k.eq_ignore_ascii_case("PATH"))
-        .cloned()
-        .unwrap_or_else(|| "PATH".to_string());
-    let current = env.get(&path_key).cloned().unwrap_or_default();
-    if std::env::split_paths(&current).any(|p| p == dir) {
-        return;
-    }
-    let sep = if cfg!(windows) { ";" } else { ":" };
-    let next = if current.is_empty() {
-        dir_str.into_owned()
-    } else {
-        format!("{dir_str}{sep}{current}")
-    };
-    env.insert(path_key, next);
 }
 
 fn agent_display_name(cli: &str) -> &'static str {
@@ -740,14 +717,6 @@ where
                                 stdout,
                             );
                             if ok {
-                                if cfg!(target_os = "macos") {
-                                    for keg in [
-                                        "/opt/homebrew/opt/node@22/bin",
-                                        "/usr/local/opt/node@22/bin",
-                                    ] {
-                                        prepend_path_if_missing(&mut effective_env, Path::new(keg));
-                                    }
-                                }
                                 if let Some(new_ver) =
                                     probe_node_version_on_path(opts.cwd, &effective_env)
                                 {
