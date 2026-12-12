@@ -320,10 +320,12 @@ fn detect_installed_agents(home: &Path, env: &BTreeMap<String, String>) -> Vec<&
     detected
 }
 
+/// Command runner override: `(program, args, cwd, env, stdout) -> succeeded`.
+type RunCommandHook<'a, WOut> =
+    dyn FnMut(&str, &[String], &Path, &BTreeMap<String, String>, &mut WOut) -> bool + 'a;
+
 fn run_interactive_command<WOut: Write>(
-    hook: &mut Option<
-        &mut dyn FnMut(&str, &[String], &Path, &BTreeMap<String, String>, &mut WOut) -> bool,
-    >,
+    hook: &mut Option<&mut RunCommandHook<'_, WOut>>,
     program: &str,
     args: &[String],
     cwd: &Path,
@@ -486,9 +488,7 @@ pub struct SetupHooks<'a, R, WOut> {
     pub offer_repo_setup: Option<&'a mut dyn FnMut(&mut R, &mut WOut) -> Result<(), String>>,
     /// Optional command runner override for interactive tool installs and `gh auth login`
     /// in Steps 1-3 (`(program, args, cwd, env, stdout) -> succeeded`).
-    pub run_command: Option<
-        &'a mut dyn FnMut(&str, &[String], &Path, &BTreeMap<String, String>, &mut WOut) -> bool,
-    >,
+    pub run_command: Option<&'a mut RunCommandHook<'a, WOut>>,
 }
 
 impl<R, WOut> Default for SetupHooks<'_, R, WOut> {

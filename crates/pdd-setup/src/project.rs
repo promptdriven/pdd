@@ -644,16 +644,17 @@ pub fn global_prompt_space_targets(
                     push_unique(home.join(".claude").join("CLAUDE.md"));
                 }
             }
-            "gemini" | "agy" => {
-                if has_home {
-                    push_unique(home.join(".gemini").join("GEMINI.md"));
-                }
+            "gemini" | "agy" if has_home => {
+                push_unique(home.join(".gemini").join("GEMINI.md"));
             }
             _ => {}
         }
     }
     targets
 }
+
+/// One planned global instruction write: path, prior metadata, old bytes, new bytes.
+type PlannedWrite = (PathBuf, Option<fs::Metadata>, Vec<u8>, Vec<u8>);
 
 /// Idempotently insert or update `PDD_BLOCK` in the global agent instruction files
 /// strictly for `detected_agents`, preserving any existing user content outside the
@@ -664,7 +665,7 @@ pub fn apply_global_prompt_space_default(
     detected_agents: &[&str],
 ) -> Result<GlobalPromptSpaceOutcome, String> {
     let targets = global_prompt_space_targets(home, env, detected_agents);
-    let mut planned: Vec<(PathBuf, Option<fs::Metadata>, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut planned: Vec<PlannedWrite> = Vec::new();
 
     for path in targets {
         if let Some(parent) = path.parent() {

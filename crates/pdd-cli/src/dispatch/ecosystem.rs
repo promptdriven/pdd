@@ -253,6 +253,7 @@ fn ensure_provider_auto_rotate_on(provider: &str, env: &BTreeMap<String, String>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_setup_accounts_step<R, WOut>(
     interactive: bool,
     yes: bool,
