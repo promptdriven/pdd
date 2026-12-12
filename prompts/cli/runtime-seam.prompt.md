@@ -20,7 +20,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 |---|---|---|---|---|
 | `resolve_runtime_client` | `{ env, package_root?, current_exe?, offline: bool }` | [RuntimeBinding](../../contracts/cli.md#runtimebinding) | `runtime_client_missing`, `invalid_override` | `fs.stat`, `npm.install` |
 | `resolve_runtime_runner` | `{ env, package_root?, current_exe? }` | `{ runner_path: text, materialized: bool }` | `runner_missing` | `fs.stat`, `fs.write` |
-| `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.planTestErgonomicsOptions`, `scenario-compile.compileScenario` |
+| `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.planTestErgonomicsOptions`, `scenario-compile.compileScenario`, `agent-timing-sync.sync_agent_turns` |
 | `runtime_origin` | `{ env }` | `{ valid: bool, origin: text }` | `invalid_origin` | — |
 
 ## Shared state
@@ -41,6 +41,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 - [Test selection by PDD file names and affected dependency graph](test-selection.prompt.md)
 - [Test ergonomics decision core](test-ergonomics.prompt.md)
 - [Short scenario compiler](scenario-compile.prompt.md)
+- [Agent time upload](agent-timing-sync.prompt.md)
 - [RuntimeBinding](../../contracts/cli.md#runtimebinding)
 - [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
 
@@ -106,6 +107,10 @@ Delegates one hosted command (`test`, `run`, `lint`, `jobs`, or `mcp`) through t
 The bridge attaches PDD's shared secret redactor, Story and scenario test selection, Short JSON compilation (keeping raw authored line counts for complexity checks and keeping unselected sibling tests out of upload archives), `--affected --files`, `--retry-unresolved`, bounded fail-open stale-reservation auto-reconciliation, targeted single-scenario sibling-criteria reconciliation, `--fresh`, `--reconcile`, `--reconcile-stale`, uncited-clause reporting after check batches, and stable launcher paths for `.pdd/try/bin/<program>` shims. It never rewrites MCP JSON-RPC `stdout` or user program `stdout`.
 
 When `~/.pdd/runtime` is read-only in a sandbox, the bridge falls back to a private temporary state folder outside the repository. When an explicit `PDD_STATE_DIR` is unwritable, it exits with code `2`.
+
+When `pdd run` opens a hosted session in the browser, it uses `open` on macOS, `cmd /c start` on Windows and `xdg-open` elsewhere. The website handoff link carries the session token, the GitHub `owner/name` and only the story name, never a local path. `PDD_WEB_ORIGIN` counts only for `https://pdd.dev`, `https://promptdriven.ai` and its sub-domains, or a loopback address; any other value is ignored. When the owner ends the session from the website, `pdd run` prints `This session was closed from the website.` and exits `0`; otherwise its exit code is unchanged. Each job submit carries the repository and the story title. The story file is `user_stories/<name>.md` for `tests/<name>.json`, `tests/runtime/<name>.json` and their `.recorded.json` forms, or the seed itself when it is already `user_stories/<scope>/<name>.md`. The title is sent only when that file is inside the repository and is one of the files the job uploads.
+
+When a hosted `pdd test` starts, the bridge starts the agent time upload, which reads its logs while the test runs. It gives the runner a marker file name in `PDD_HOSTED_CHECK_MARKER`. The runner creates that file only when the Prompt Interpreter accepts a check submit. After the test, the upload sends only when the marker exists and waits at most `1.5` seconds. It never changes the exit code and never prints anything.
 
 Exit codes follow one fixed scale: `0` pass, `1` failed, `2` usage, `3` unresolved or not proved, `4` refusal, and `5` auth or runtime unavailable.
 
