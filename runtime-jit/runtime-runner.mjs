@@ -18,6 +18,7 @@ import {
   detectRepoSlug,
   syncLocalAgentTurnsBestEffort,
   watchTryClosedFromWebsite,
+  withJobContextHeaders,
 } from './agent-timing.mjs';
 const RUNNER_PATH = fileURLToPath(import.meta.url);
 const LOCK_STALE_MS = 10 * 60 * 1000;
@@ -1117,7 +1118,7 @@ export function buildHostPorts({
     env,
     gh: createGhPort(env),
     clientVersion: pkgVersion,
-    fetch: createHintAwareFetch({ activeVersion, env }),
+    fetch: withJobContextHeaders(createHintAwareFetch({ activeVersion, env }), { cwd: payloadCwd || process.cwd() }),
     isStoryPath,
     hasAcceptance,
     expectedTestPath,

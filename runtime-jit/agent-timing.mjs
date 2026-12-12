@@ -490,3 +490,81 @@ function headerValue(headers, name) {
   }
   return null;
 }
+
+
+/** The git top-level folder of `cwd`, or `cwd` when git cannot tell. */
+function gitTopLevel(cwd) {
+  try {
+    const top = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', timeout: 3000 });
+    if (top.status === 0 && top.stdout.trim()) return top.stdout.trim();
+  } catch {}
+  return resolve(cwd);
+}
+
+/**
+ * The story heading for a job's scenario or seed: `tests/runtime/<name>.json` maps to
+ * `user_stories/<name>.md`, whose first `# Story: <title>` (or `# <title>`) line wins.
+ * Returns '' when there is no such story file. Reads only local files.
+ */
+export function storyTitleForScenario(repoRoot, scenario) {
+  const raw = typeof scenario === 'string' ? scenario.trim().replace(/\\/g, '/') : '';
+  if (!raw || raw.includes('..')) return '';
+  const name = raw.replace(/^\.?\/+/, '').replace(/^tests\/runtime\//, '').replace(/^user_stories\//, '')
+    .replace(/\.(json|md)$/i, '');
+  if (!name) return '';
+  try {
+    const text = readFileSync(join(repoRoot, 'user_stories', `${name}.md`), 'utf8');
+    const heading = text.split(/\r?\n/).find((line) => /^#\s+\S/.test(line));
+    if (!heading) return '';
+    return heading.replace(/^#\s+/, '').replace(/^story:\s*/i, '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  } catch {
+    return '';
+  }
+}
+
+async function readSubmitRequest(body) {
+  try {
+    if (typeof body === 'string') return JSON.parse(body);
+    if (body && typeof body.get === 'function') {
+      const part = body.get('request');
+      if (part && typeof part.text === 'function') return JSON.parse(await part.text());
+      if (typeof part === 'string') return JSON.parse(part);
+    }
+  } catch {}
+  return null;
+}
+
+function plainHeaders(headers) {
+  if (!headers) return {};
+  if (typeof headers.entries === 'function' && typeof headers.get === 'function') {
+    return Object.fromEntries(headers.entries());
+  }
+  return { ...headers };
+}
+
+/**
+ * Wrap the runtime fetch so every job submit (`POST /v1/check`, `POST /v1/try`) carries the
+ * repository (`X-PDD-Repo-Slug`, `owner/name`) and the story heading (`X-PDD-Story-Title`,
+ * percent-encoded). PDD Cloud shows them in Billing and Repos. Other requests pass unchanged.
+ */
+export function withJobContextHeaders(fetchFn, { cwd = process.cwd() } = {}) {
+  let repoRoot = null;
+  let repoSlug = null;
+  return async (url, init = {}) => {
+    try {
+      const method = String(init?.method || 'GET').toUpperCase();
+      const path = new URL(String(url)).pathname;
+      if (method === 'POST' && (path === '/v1/check' || path === '/v1/try')) {
+        repoRoot ??= gitTopLevel(cwd);
+        repoSlug ??= detectRepoSlug(cwd);
+        const request = await readSubmitRequest(init.body);
+        const title = storyTitleForScenario(repoRoot, request?.scenario ?? request?.seed);
+        const headers = plainHeaders(init.headers);
+        if (repoSlug && repoSlug.includes('/')) headers['X-PDD-Repo-Slug'] = repoSlug;
+        if (title) headers['X-PDD-Story-Title'] = encodeURIComponent(title);
+        init = { ...init, headers };
+      }
+    } catch {}
+    return fetchFn(url, init);
+  };
+}

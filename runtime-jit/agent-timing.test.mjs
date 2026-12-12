@@ -9,6 +9,8 @@ import {
   scanLocalAgentTurns,
   syncLocalAgentTurnsBestEffort,
   watchTryClosedFromWebsite,
+  storyTitleForScenario,
+  withJobContextHeaders,
 } from './agent-timing.mjs';
 
 test('buildHostedEmbedOpenUrl wraps hosted runtime URLs into /account?tab=interpreter#s=...', () => {
@@ -159,4 +161,43 @@ test('watchTryClosedFromWebsite stays quiet for other ends and live sessions', a
     : { status: 200, json: async () => ({ state: 'passed' }) }));
   await expired.fetch('https://runtime.example/v1/try/abc/tests');
   assert.equal(await expired.closedFromWebsite(), false);
+});
+
+
+test('storyTitleForScenario reads the story heading for a scenario or seed', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pdd-story-'));
+  try {
+    mkdirSync(join(root, 'user_stories'));
+    writeFileSync(join(root, 'user_stories', 'big_job.md'), '# Story: Run a 3-stage pipeline\n\n## Acceptance criteria\n');
+    writeFileSync(join(root, 'user_stories', 'plain.md'), 'intro\n#  Café   menu \n');
+    assert.equal(storyTitleForScenario(root, 'tests/runtime/big_job.json'), 'Run a 3-stage pipeline');
+    assert.equal(storyTitleForScenario(root, 'user_stories/plain.md'), 'Café menu');
+    assert.equal(storyTitleForScenario(root, 'tests/runtime/missing.json'), '');
+    assert.equal(storyTitleForScenario(root, '../etc/passwd'), '');
+    assert.equal(storyTitleForScenario(root, null), '');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('withJobContextHeaders labels job submits and leaves other requests alone', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pdd-ctx-'));
+  try {
+    mkdirSync(join(root, 'user_stories'));
+    writeFileSync(join(root, 'user_stories', 'greet.md'), '# Story: Greet a caller\n');
+    const seen = [];
+    const fetch = withJobContextHeaders(async (url, init) => { seen.push({ url, headers: init.headers }); return { status: 202 }; }, { cwd: root });
+    const form = new FormData();
+    form.set('request', new Blob([JSON.stringify({ seed: 'tests/runtime/greet.json' })], { type: 'application/json' }), 'request.json');
+    await fetch('https://runtime.example/v1/try', { method: 'POST', body: form, headers: { Authorization: 'Bearer t' } });
+    await fetch('https://runtime.example/v1/check', { method: 'POST', body: JSON.stringify({ scenario: 'tests/runtime/greet.json' }) });
+    await fetch('https://runtime.example/v1/runs/abc', { method: 'GET', headers: { Accept: 'x' } });
+    assert.equal(seen[0].headers['X-PDD-Story-Title'], 'Greet%20a%20caller');
+    assert.equal(seen[0].headers.Authorization, 'Bearer t');
+    assert.equal(seen[1].headers['X-PDD-Story-Title'], 'Greet%20a%20caller');
+    assert.equal(seen[2].headers['X-PDD-Story-Title'], undefined);
+    assert.deepEqual(seen[2].headers, { Accept: 'x' });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
