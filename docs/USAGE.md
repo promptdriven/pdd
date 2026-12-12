@@ -256,7 +256,7 @@ Then uninstall the package (`npm uninstall -g @promptdriven/pdd` or `uv tool uni
 
 - PDD is tested on macOS and Linux.
 - Hosted `pdd test`, `pdd run`, `pdd lint --remote`, and `pdd mcp` require Node.js >= 22.16.0 and an approved PDD Cloud account. Native Rust Cloud & network commands (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) use network, GitHub, or PDD Cloud without requiring Node. Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) work locally with zero network calls and without Node.
-- Without `--agent NAME`, PDD picks the first ready agent automatically.
+- Without `--provider NAME`, `pdd lint --ai` picks the first ready agent automatically.
 - Read the test results and `pdd prove` output before merging a pull request.
 
 <a id="3-if-you-have-the-old-python-pdd"></a>
