@@ -238,32 +238,44 @@ pub fn contract_key(target: &str) -> ContractKey {
     (base, anchor.to_lowercase())
 }
 
+/// Pill label for a type that may be null. No label ever gains a `?`: a required field reads
+/// `T or null`, and an optional field drops the null part because the `OPTIONAL (M)` band or its
+/// muted sub-row already says the value may be missing.
+fn null_label(base: &str, nullable: bool, optional: bool) -> String {
+    if nullable && !optional {
+        format!("{base} or null")
+    } else {
+        base.to_string()
+    }
+}
+
 /// Map a Markdown field type expression into an Option B compact color-coded pill.
 ///
 /// Common primitives shorten (`string`/`text` -> `str`, `integer`/`int` -> `int`,
-/// `boolean`/`bool` -> `bool`, `T or null`/`T | null` -> `T?`,
-/// `array<open object> or null` -> `object[]?`), contract-linked types keep their exact label in
-/// teal (`C`), and unrecognized/custom/literal-union types remain readable and untruncated in
-/// neutral (`X`) pills.
-pub fn compact_type_pill(raw_type: &str, contract_labels: &HashSet<String>) -> TypePill {
+/// `boolean`/`bool` -> `bool`, `array<open object> or null` -> `object[]`), contract-linked types
+/// keep their exact label in teal (`C`), and unrecognized/custom/literal-union types remain
+/// readable and untruncated in neutral (`X`) pills. Nullable types (`T or null`, `T | null`, `T?`)
+/// read `T or null` when `optional` is false and plain `T` when it is true.
+pub fn compact_type_pill(
+    raw_type: &str,
+    contract_labels: &HashSet<String>,
+    optional: bool,
+) -> TypePill {
     let trimmed = raw_type.trim();
     let (core, nullable) = strip_nullable_suffix(trimmed);
-    let q = if nullable { "?" } else { "" };
+    let pill = |base: &str, tone: &str| TypePill {
+        label: null_label(base, nullable, optional),
+        tone: tone.to_string(),
+    };
 
     // Contract-linked types stay untruncated in teal (`C`).
     if contract_labels.contains(core) {
-        return TypePill {
-            label: format!("{core}{q}"),
-            tone: "C".to_string(),
-        };
+        return pill(core, "C");
     }
     if let Some(base) = core.strip_suffix("[]") {
         let base = base.trim();
         if contract_labels.contains(base) {
-            return TypePill {
-                label: format!("{base}[]{q}"),
-                tone: "C".to_string(),
-            };
+            return pill(&format!("{base}[]"), "C");
         }
     }
     let lc = core.to_ascii_lowercase();
@@ -271,66 +283,45 @@ pub fn compact_type_pill(raw_type: &str, contract_labels: &HashSet<String>) -> T
         if lc.starts_with(prefix) && core.ends_with('>') {
             let inner = core[prefix.len()..core.len() - 1].trim();
             if contract_labels.contains(inner) {
-                return TypePill {
-                    label: format!("{inner}[]{q}"),
-                    tone: "C".to_string(),
-                };
+                return pill(&format!("{inner}[]"), "C");
             }
         }
     }
 
-    let mapped: Option<(&str, &str, bool)> = match lc.as_str() {
-        "string" | "text" => Some(("str", "P", true)),
-        "integer" | "int" | "i32" | "i64" | "u32" | "u64" | "usize" | "isize" => {
-            Some(("int", "E", true))
-        }
-        "number" | "decimal" => Some(("num", "E", true)),
-        "float" | "double" | "f32" | "f64" => Some(("float", "E", true)),
-        "boolean" | "bool" => Some(("bool", "C", true)),
-        "object" | "open object" | "record" | "map" | "json" => Some(("object", "S", true)),
-        "array<open object>" | "array<object>" => {
+    let mapped: Option<(&str, &str)> = match lc.as_str() {
+        "string" | "text" => Some(("str", "P")),
+        "integer" | "int" | "i32" | "i64" | "u32" | "u64" | "usize" | "isize" => Some(("int", "E")),
+        "number" | "decimal" => Some(("num", "E")),
+        "float" | "double" | "f32" | "f64" => Some(("float", "E")),
+        "boolean" | "bool" => Some(("bool", "C")),
+        "object" | "open object" | "record" | "map" | "json" => Some(("object", "S")),
+        "array<open object>" | "array<object>" => Some((
             if nullable {
-                Some(("object[]?", "S", false))
+                "object[]"
             } else {
-                Some(("array<object>", "S", false))
-            }
-        }
-        "object[]" | "open object[]" => Some(("object[]", "S", true)),
-        "string[]" | "text[]" | "array<string>" | "array<text>" => Some(("str[]", "P", true)),
-        "integer[]" | "int[]" | "array<integer>" | "array<int>" => Some(("int[]", "E", true)),
-        "number[]" | "array<number>" => Some(("num[]", "E", true)),
-        "float[]" | "array<float>" => Some(("float[]", "E", true)),
-        "boolean[]" | "bool[]" | "array<boolean>" | "array<bool>" => Some(("bool[]", "C", true)),
+                "array<object>"
+            },
+            "S",
+        )),
+        "object[]" | "open object[]" => Some(("object[]", "S")),
+        "string[]" | "text[]" | "array<string>" | "array<text>" => Some(("str[]", "P")),
+        "integer[]" | "int[]" | "array<integer>" | "array<int>" => Some(("int[]", "E")),
+        "number[]" | "array<number>" => Some(("num[]", "E")),
+        "float[]" | "array<float>" => Some(("float[]", "E")),
+        "boolean[]" | "bool[]" | "array<boolean>" | "array<bool>" => Some(("bool[]", "C")),
         _ => None,
     };
-    if let Some((base, tone, append_q)) = mapped {
-        return TypePill {
-            label: if append_q {
-                format!("{base}{q}")
-            } else {
-                base.to_string()
-            },
-            tone: tone.to_string(),
-        };
+    if let Some((base, tone)) = mapped {
+        return pill(base, tone);
     }
 
     // Other `array<T>` / `list<T>` generics keep structural amber tone without truncating.
     if (lc.starts_with("array<") || lc.starts_with("list<")) && core.ends_with('>') {
-        return TypePill {
-            label: format!("{core}{q}"),
-            tone: "S".to_string(),
-        };
+        return pill(core, "S");
     }
 
     // Unrecognized, custom, or literal-union types stay readable and untruncated in neutral (`X`).
-    TypePill {
-        label: if nullable {
-            format!("{core}?")
-        } else {
-            trimmed.to_string()
-        },
-        tone: "X".to_string(),
-    }
+    pill(if nullable { core } else { trimmed }, "X")
 }
 
 fn convert_parsed_fields(
@@ -340,27 +331,24 @@ fn convert_parsed_fields(
     fields
         .into_iter()
         .map(|f| {
+            let structural = |base: &str, nullable: bool| TypePill {
+                label: null_label(base, nullable, f.optional),
+                tone: "S".to_string(),
+            };
             let type_pill = match f.nested_kind {
-                Some(NestedObjectKind::Object { nullable }) => Some(TypePill {
-                    label: if nullable {
-                        "object?".to_string()
+                Some(NestedObjectKind::Object { nullable }) => Some(structural("object", nullable)),
+                Some(NestedObjectKind::ArrayOfObjects { nullable }) => Some(structural(
+                    if nullable {
+                        "object[]"
                     } else {
-                        "object".to_string()
+                        "array<object>"
                     },
-                    tone: "S".to_string(),
-                }),
-                Some(NestedObjectKind::ArrayOfObjects { nullable }) => Some(TypePill {
-                    label: if nullable {
-                        "object[]?".to_string()
-                    } else {
-                        "array<object>".to_string()
-                    },
-                    tone: "S".to_string(),
-                }),
+                    nullable,
+                )),
                 None => f
                     .raw_type
                     .as_deref()
-                    .map(|rt| compact_type_pill(rt, contract_labels)),
+                    .map(|rt| compact_type_pill(rt, contract_labels, f.optional)),
             };
             let children = convert_parsed_fields(f.children, contract_labels);
             TableField {
@@ -968,24 +956,14 @@ pub fn load_prompt_str(
     })))
 }
 
-/// Only nested `↳` rows end in `?`: top-level optional rows sit under the `OPTIONAL (M)` band,
-/// which already says optional. A `?` inside a type pill means nullable and is unaffected.
-pub(crate) fn shows_optional_mark(depth: usize, optional: bool) -> bool {
-    optional && depth > 0
-}
-
 fn push_table_expected(tbl: &StructuredTable, out: &mut Vec<String>) {
-    fn walk_fields(fields: &[TableField], depth: usize, out: &mut Vec<String>) {
+    fn walk_fields(fields: &[TableField], out: &mut Vec<String>) {
         for f in fields {
-            if shows_optional_mark(depth, f.optional) {
-                out.push(format!("{}?", f.name));
-            } else {
-                out.push(f.name.clone());
-            }
+            out.push(f.name.clone());
             if let Some(pill) = &f.type_pill {
                 out.push(pill.label.clone());
             }
-            walk_fields(&f.children, depth + 1, out);
+            walk_fields(&f.children, out);
         }
     }
     if let Some(src) = &tbl.source {
@@ -994,7 +972,7 @@ fn push_table_expected(tbl: &StructuredTable, out: &mut Vec<String>) {
     if let Some(suf) = &tbl.union_suffix {
         out.push(suf.clone());
     }
-    walk_fields(&tbl.fields, 0, out);
+    walk_fields(&tbl.fields, out);
 }
 
 /// Every value from the Markdown that must appear on the card, in full.

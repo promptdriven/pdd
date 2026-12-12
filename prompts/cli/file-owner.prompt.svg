@@ -131,7 +131,7 @@
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="227.5" y="568.2">bool</text><text x="801.5" y="422.2">bool</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="ft"><text x="773" y="104.7">array&lt;object&gt;</text></g>
 <g font-size="9.2" font-weight="700" text-anchor="middle" class="fh"><text x="805" y="125.5">str</text><text x="805" y="166.5">str</text></g>
-<g font-size="10" class="f18"><text x="618" y="125">↳ <tspan class="f13">prompt</tspan></text><text x="618" y="145.5">↳ <tspan class="f13">line</tspan></text><text x="618" y="166">↳ <tspan class="f13">hash</tspan><tspan font-weight="700" class="f18">?</tspan></text></g>
+<g font-size="10" class="f18"><text x="618" y="125">↳ <tspan class="f13">prompt</tspan></text><text x="618" y="145.5">↳ <tspan class="f13">line</tspan></text><text x="618" y="166">↳ <tspan class="f1c">hash</tspan></text></g>
 <g font-size="9.2" font-weight="700" text-anchor="middle" class="fb"><text x="805" y="146">int</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="770" y="277.7">&quot;pdd.owner.v1&quot;</text><text x="773" y="444.2">LintFinding[]</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="804.5" y="524.2">int</text></g>

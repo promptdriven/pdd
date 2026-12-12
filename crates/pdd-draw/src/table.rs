@@ -4,7 +4,7 @@
 
 use crate::canvas::{BoxRec, Canvas};
 use crate::metrics::{tw, wrap, StyledRun, TextStyle};
-use crate::model::{shows_optional_mark, FlowGroup, StructuredTable, TableField, TypePill};
+use crate::model::{FlowGroup, StructuredTable, TableField, TypePill};
 
 // Option B structured table visual geometry constants
 const TBL_HDR_H: f64 = 27.0;
@@ -138,13 +138,7 @@ fn single_line_field_w(r: &FlatFieldRow) -> f64 {
     } else {
         0.0
     };
-    let name_w = tw(&r.name, fs, true, bold, 0.0);
-    let q_w = if shows_optional_mark(r.depth, r.optional) {
-        tw("?", fs, true, true, 0.0)
-    } else {
-        0.0
-    };
-    prefix_w + name_w + q_w
+    prefix_w + tw(&r.name, fs, true, bold, 0.0)
 }
 
 fn single_line_pill_w(pill: &TypePill, depth: usize) -> f64 {
@@ -244,17 +238,11 @@ fn plan_table_row(r: &FlatFieldRow, box_w: f64) -> PlannedTableRow {
     } else {
         0.0
     };
-    let q_w = if shows_optional_mark(r.depth, r.optional) {
-        tw("?", fs, true, true, 0.0)
-    } else {
-        0.0
-    };
     let name_avail = (inner_w - pill_reserved - prefix_w).max(32.0);
-    let name_lines = if tw(&r.name, fs, true, bold, 0.0) + q_w <= name_avail {
+    let name_lines = if tw(&r.name, fs, true, bold, 0.0) <= name_avail {
         vec![r.name.clone()]
     } else {
-        // Reserve space for trailing `?` on the last line
-        let mut wrapped = wrap(&r.name, (name_avail - q_w).max(24.0), fs, true, bold);
+        let mut wrapped = wrap(&r.name, name_avail.max(24.0), fs, true, bold);
         if wrapped.is_empty() {
             wrapped.push(r.name.clone());
         }
@@ -449,14 +437,14 @@ fn draw_table_row_content(
     let (fs, bold) = row_name_metrics(row.depth, row.optional);
     let text_lim = Some((indent_x - 0.5, pill_left_x - TBL_COL_GAP + 2.0));
     let first_baseline = ry + if row.depth > 0 { 13.0 } else { 15.0 };
-    let name_fill = if row.depth > 0 {
-        "body"
-    } else if row.optional {
+    // Optional rows, under the band or nested, share one muted style and never show `?`.
+    let name_fill = if row.optional {
         "muted"
+    } else if row.depth > 0 {
+        "body"
     } else {
         "ink"
     };
-    let last_idx = row.name_lines.len().saturating_sub(1);
     let cont_x = if row.depth > 0 {
         indent_x + tw("↳ ", fs, true, false, 0.0)
     } else {
@@ -466,7 +454,6 @@ fn draw_table_row_content(
     for (k, ln) in row.name_lines.iter().enumerate() {
         let by = first_baseline + TBL_LINE_H * (k as f64);
         let is_first = k == 0;
-        let is_last = k == last_idx;
         let mut runs: Vec<StyledRun> = Vec::new();
         let line_x = if is_first { indent_x } else { cont_x };
         if is_first && row.depth > 0 {
@@ -481,13 +468,6 @@ fn draw_table_row_content(
             text: ln.clone(),
             style: TextStyle::new(fs, true, bold, name_fill),
         });
-        if is_last && shows_optional_mark(row.depth, row.optional) {
-            runs.push(StyledRun {
-                x: 0.0,
-                text: "?".to_string(),
-                style: TextStyle::new(fs, true, true, "indigo_t"),
-            });
-        }
         if runs.len() == 1 {
             let r0 = &runs[0];
             cv.text(

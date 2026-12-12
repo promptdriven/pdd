@@ -793,12 +793,12 @@ pub fn has_top_level_union(s: &str) -> bool {
     false
 }
 
-/// Strip a single trailing `| null` or `or null` (or leading `null |` / `null or`) if the
-/// remaining core has no other depth-0 union separators.
+/// Strip a single trailing `| null`, `or null`, or shorthand `?` (or leading `null |` /
+/// `null or`) if the remaining core has no other depth-0 union separators.
 pub fn strip_nullable_suffix(raw: &str) -> (&str, bool) {
     let t = raw.trim();
     let lower = t.to_ascii_lowercase();
-    for suffix in [" or null", "| null", "|null"] {
+    for suffix in [" or null", "| null", "|null", "?"] {
         if lower.ends_with(suffix) {
             let core = t[..t.len() - suffix.len()].trim();
             if !core.is_empty() && !has_top_level_union(core) {
