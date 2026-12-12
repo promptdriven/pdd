@@ -216,10 +216,11 @@ pub fn run_policy_command(
     input: &PolicyCommandInput<'_>,
 ) -> Result<(i32, String), CloudAccountsError> {
     let mut patch = Map::new();
+    let mut paid = Map::new();
     if let Some(raw) = input.extra_credits {
         match parse_on_off("--extra-credits", raw) {
             Ok(v) => {
-                patch.insert("paid_credits_enabled".to_string(), Value::Bool(v));
+                paid.insert("enabled".to_string(), Value::Bool(v));
             }
             Err(msg) => return Ok((2, redact_secrets(&msg, &[]))),
         }
@@ -227,7 +228,7 @@ pub fn run_policy_command(
     if let Some(raw) = input.shared_extra_credits {
         match parse_on_off("--shared-extra-credits", raw) {
             Ok(v) => {
-                patch.insert("allow_shared_overage".to_string(), Value::Bool(v));
+                paid.insert("allow_shared_overage".to_string(), Value::Bool(v));
             }
             Err(msg) => return Ok((2, redact_secrets(&msg, &[]))),
         }
@@ -246,7 +247,7 @@ pub fn run_policy_command(
     if let Some(raw) = input.daily_cap {
         match parse_non_negative_amount("--daily-cap", raw) {
             Ok(v) => {
-                patch.insert("max_daily_spend_delta".to_string(), json_number_from_f64(v));
+                paid.insert("max_daily_spend_delta".to_string(), json_number_from_f64(v));
             }
             Err(msg) => return Ok((2, redact_secrets(&msg, &[]))),
         }
@@ -254,10 +255,13 @@ pub fn run_policy_command(
     if let Some(raw) = input.balance_floor {
         match parse_non_negative_amount("--balance-floor", raw) {
             Ok(v) => {
-                patch.insert("min_balance_floor".to_string(), json_number_from_f64(v));
+                paid.insert("min_balance_floor".to_string(), json_number_from_f64(v));
             }
             Err(msg) => return Ok((2, redact_secrets(&msg, &[]))),
         }
+    }
+    if !paid.is_empty() {
+        patch.insert("paid_credits_policy".to_string(), Value::Object(paid));
     }
 
     let resolved = resolve_account(input.label, input.cwd, input.env, input.provider)?;

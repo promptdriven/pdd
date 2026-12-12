@@ -608,13 +608,24 @@ fn accounts_policy_read_update_and_validation() {
             );
         }
         if method == "PATCH" && path == "/v1/accounts/acc-cx4/policy" {
+            // Like PDD Cloud: only these two top-level fields are accepted.
+            let obj = body.as_object().cloned().unwrap_or_default();
+            if obj
+                .keys()
+                .any(|k| k != "paid_credits_policy" && k != "reset_credits_mode")
+            {
+                return (422, json!({ "error": "extra_forbidden" }));
+            }
             return (
                 200,
                 json!({
-                    "account_id": "acc-cx4",
-                    "label": "cx4",
-                    "provider": "codex",
-                    "policy": body.clone(),
+                    "account": {
+                        "account_id": "acc-cx4",
+                        "label": "cx4",
+                        "provider": "codex",
+                        "paid_credits_policy": obj.get("paid_credits_policy").cloned(),
+                        "reset_credits_mode": obj.get("reset_credits_mode").cloned(),
+                    }
                 }),
             );
         }
@@ -693,11 +704,12 @@ fn accounts_policy_read_update_and_validation() {
         .map(|r| r.body.clone())
         .collect();
     assert_eq!(patch_reqs.len(), 1);
-    assert_eq!(patch_reqs[0]["paid_credits_enabled"], json!(true));
-    assert_eq!(patch_reqs[0]["allow_shared_overage"], json!(false));
+    let paid = &patch_reqs[0]["paid_credits_policy"];
+    assert_eq!(paid["enabled"], json!(true));
+    assert_eq!(paid["allow_shared_overage"], json!(false));
+    assert_eq!(paid["max_daily_spend_delta"], json!(25));
+    assert_eq!(paid["min_balance_floor"], json!(5.5));
     assert_eq!(patch_reqs[0]["reset_credits_mode"], json!("expiring_only"));
-    assert_eq!(patch_reqs[0]["max_daily_spend_delta"], json!(25));
-    assert_eq!(patch_reqs[0]["min_balance_floor"], json!(5.5));
 
     // 3. Invalid --daily-cap exits 2 with no PATCH
     let mut bad_opts = BTreeMap::new();
