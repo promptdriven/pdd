@@ -1659,12 +1659,23 @@ mod tests {
             "overage_credits": { "enabled": true, "balance": 4.5 },
             "paid_credits_policy": { "enabled": true }
         });
+        let no_credits = json!({
+            "account_id": "cx-none",
+            "label": "cx-none",
+            "provider": "codex",
+            "state": "cooling",
+            "is_owner": true,
+            "funding_mode": "paid_blocked",
+            "overage_credits": { "enabled": false, "balance": 0 },
+            "paid_credits_policy": { "enabled": true }
+        });
         let out = render_accounts_table(
             &[
                 owner_active,
                 borrower_eligible,
                 borrower_off,
                 borrower_blocked,
+                no_credits,
             ],
             &[],
             &Map::new(),
@@ -1681,6 +1692,11 @@ mod tests {
         assert!(
             out.contains("cooling (credits: 4.50, blocked)"),
             "out={out}"
+        );
+        let none_line = out.lines().find(|l| l.contains("cx-none")).unwrap();
+        assert!(
+            !none_line.contains("credits"),
+            "no credits label: {none_line}"
         );
     }
 }

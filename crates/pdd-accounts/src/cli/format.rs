@@ -542,32 +542,34 @@ pub fn extract_extra_credits_display(account: &Value) -> Option<ExtraCreditsDisp
         None
     });
 
+    let flag = |key: &str| {
+        overage
+            .and_then(|o| o.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    // No credits on the account: no label, whatever the policy or funding mode says.
+    let has_credits = matches!(funding_mode, Some("paid_active" | "paid_eligible"))
+        || flag("enabled")
+        || flag("unlimited")
+        || overage
+            .and_then(|o| o.get("balance"))
+            .and_then(Value::as_f64)
+            .is_some_and(|b| b > 0.0);
+    if !has_credits {
+        return None;
+    }
+    let policy_enabled = policy
+        .and_then(|p| p.get("enabled").or_else(|| p.get("paid_credits_enabled")))
+        .and_then(Value::as_bool)
+        == Some(true);
     let indicator = match funding_mode {
         Some("paid_active") => ExtraCreditsIndicator::Active,
         Some("paid_eligible") => ExtraCreditsIndicator::Eligible,
+        _ if !policy_enabled => ExtraCreditsIndicator::Off,
         Some("paid_blocked") => ExtraCreditsIndicator::Blocked,
-        _ => {
-            let overage_enabled = overage
-                .and_then(|o| o.get("enabled"))
-                .and_then(Value::as_bool)
-                == Some(true);
-            let policy_enabled = policy
-                .and_then(|p| p.get("enabled").or_else(|| p.get("paid_credits_enabled")))
-                .and_then(Value::as_bool)
-                == Some(true);
-            if !(overage_enabled && policy_enabled) {
-                balance.as_ref()?;
-                ExtraCreditsIndicator::Off
-            } else if overage
-                .and_then(|o| o.get("active_now"))
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                ExtraCreditsIndicator::Active
-            } else {
-                ExtraCreditsIndicator::Eligible
-            }
-        }
+        _ if flag("active_now") => ExtraCreditsIndicator::Active,
+        _ => ExtraCreditsIndicator::Eligible,
     };
 
     Some(ExtraCreditsDisplay { indicator, balance })
