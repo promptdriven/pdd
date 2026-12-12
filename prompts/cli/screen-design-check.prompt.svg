@@ -1,40 +1,48 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="254" viewBox="0 0 920 254" role="img"><title>Inputs, outputs and dependencies of cli/screen-design-check</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
-<rect x="0.5" y="0.5" width="919" height="253" rx="12" class="f14 s1a"/>
-<rect x="297" y="23" width="326" height="134" rx="10" class="f10" opacity="0.07"/>
-<rect x="296" y="20" width="328" height="134" rx="10" class="f1g s1b"/>
-<path d="M296 56V30A10 10 0 0 1 306 20H614A10 10 0 0 1 624 30V56Z" class="f10"/>
-<line x1="296" y1="105" x2="624" y2="105" class="s1a"/>
-<rect x="56.08" y="60" width="183.92" height="41" rx="6" class="f1e s1b"/>
-<rect x="56.08" y="109" width="183.92" height="41" rx="6" class="f1e s1b"/>
-<rect x="680" y="67.5" width="179.84" height="26" rx="6" class="f1g s1b"/>
-<rect x="680" y="116.5" width="179.84" height="26" rx="13" class="f2 s3"/>
-<circle cx="694" cy="129.5" r="8" class="f1"/>
-<rect x="260" y="184" width="400" height="50" rx="10" class="f1g s1b"/>
-<rect x="382.3" y="196" width="136.96" height="26" rx="13" class="f2 s3"/>
-<circle cx="396.3" cy="209" r="8" class="f1"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="287" viewBox="0 0 920 287" role="img"><title>Inputs, outputs and dependencies of cli/screen-design-check</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.fe{fill:#EFF6FF}.fh{fill:#1E40AF}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1m{fill:#F1F5F9}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.sf{stroke:#BFDBFE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.fe{fill:#0F1E3A}.fh{fill:#93C5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1m{fill:#1F2630}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.sf{stroke:#1E3A8A}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="286" rx="12" class="f14 s1a"/>
+<rect x="348.52" y="23" width="308" height="167" rx="10" class="f10" opacity="0.07"/>
+<rect x="347.52" y="20" width="310" height="167" rx="10" class="f1g s1b"/>
+<path d="M347.52 72V30A10 10 0 0 1 357.52 20H647.52A10 10 0 0 1 657.52 30V72Z" class="f10"/>
+<line x1="347.52" y1="141" x2="657.52" y2="141" class="s1a"/>
+<rect x="44.64" y="93.5" width="264.88" height="26" rx="6" class="f1e s1b"/>
+<rect x="44.64" y="151" width="264.88" height="26" rx="6" class="f1e s1b"/>
+<rect x="695.52" y="82" width="179.84" height="49" rx="7" class="f1g"/>
+<path d="M695.52 106V89A7 7 0 0 1 702.52 82H868.36A7 7 0 0 1 875.36 89V106Z" class="f1m"/>
+<line x1="695.52" y1="106" x2="875.36" y2="106" class="s1b"/>
+<path d="M695.52 106H875.36V124A7 7 0 0 1 868.36 131H702.52A7 7 0 0 1 695.52 124Z" class="f1g"/>
+<rect x="820.36" y="109" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="695.52" y="82" width="179.84" height="49" rx="7" fill="none" class="s1b"/>
+<rect x="695.52" y="151" width="179.84" height="26" rx="13" class="f2 s3"/>
+<circle cx="709.52" cy="164" r="8" class="f1"/>
+<rect x="302.52" y="217" width="400" height="50" rx="10" class="f1g s1b"/>
+<rect x="424.82" y="229" width="136.96" height="26" rx="13" class="f2 s3"/>
+<circle cx="438.82" cy="242" r="8" class="f1"/>
 <g fill="none" stroke-width="1.5">
-<path d="M624 129.5H672" class="s0"/>
-<path d="M240 80.5H288M240 129.5H288M624 80.5H672M460 154V176" class="s1d"/>
+<path d="M657.52 164H687.52" class="s0"/>
+<path d="M309.52 106.5H339.52M309.52 164H339.52M657.52 106.5H687.52M502.52 187V209" class="s1d"/>
 </g>
-<path d="M679 129.5l-8 -5v10z" class="f0"/>
-<path d="M295 129.5l-8 -5v10zM295 80.5l-8 -5v10zM460 183l-5 -8h10zM679 80.5l-8 -5v10z" class="f1d"/>
-<circle cx="240" cy="80.5" r="3" class="f1d"/>
-<circle cx="240" cy="129.5" r="3" class="f1d"/>
-<circle cx="624" cy="80.5" r="3" class="f1d"/>
-<circle cx="624" cy="129.5" r="3" class="f0"/>
-<circle cx="460" cy="154" r="3" class="f1d"/>
+<path d="M694.52 164l-8 -5v10z" class="f0"/>
+<path d="M346.52 106.5l-8 -5v10zM346.52 164l-8 -5v10zM502.52 216l-5 -8h10zM694.52 106.5l-8 -5v10z" class="f1d"/>
+<circle cx="309.52" cy="106.5" r="3" class="f1d"/>
+<circle cx="309.52" cy="164" r="3" class="f1d"/>
+<circle cx="657.52" cy="106.5" r="3" class="f1d"/>
+<circle cx="657.52" cy="164" r="3" class="f0"/>
+<circle cx="502.52" cy="187" r="3" class="f1d"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
-<g font-size="11.5" text-anchor="end" class="f12"><text x="608" y="43">2 operations</text></g>
-<g font-size="11" font-weight="700" class="f15"><text x="310" y="85">1</text><text x="310" y="134">2</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="56.08" y="43">INPUTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="680" y="43">OUTPUTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="694" y="133">C</text><text x="396.3" y="212.5">C</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="276" y="213">CONTRACTS</text></g>
+<g font-size="11.5" class="f12"><text x="363.52" y="58">2 operations</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="361.52" y="111">1</text><text x="361.52" y="168.5">2</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="44.64" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="695.52" y="43">OUTPUTS</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="865.36" y="97.5">1 req</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="709.52" y="167.5">C</text><text x="438.82" y="245.5">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="318.52" y="246">CONTRACTS</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
-<g font-size="13.5" font-weight="700" class="f11"><text x="312" y="43">cli/screen-design-check</text></g>
-<g font-size="12" font-weight="700" class="f19"><text x="332" y="85">lintScreenDesign</text><text x="332" y="134">evaluateScreenLook</text></g>
-<g font-size="11.5" class="f13"><text x="67.08" y="77">{ appMaps,</text><text x="67.08" y="92">stylesheets, prompts }</text><text x="67.08" y="126">{ viewport,</text><text x="67.08" y="141">reference, actual }</text><text x="691" y="84.5">{ warnings: text[] }</text></g>
-<g font-size="11.5" class="f5"><text x="708" y="133.5">ScreenCompareResult</text><text x="410.3" y="213">LintFinding</text></g>
+<g font-size="13.5" font-weight="700" class="f11"><text x="363.52" y="42">cli/screen-design-check</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="383.52" y="111">lintScreenDesign</text><text x="383.52" y="168.5">evaluateScreenLook</text></g>
+<g font-size="11.5" class="f13"><text x="55.64" y="110.5">{ appMaps, stylesheets, prompts }</text><text x="55.64" y="168">{ viewport, reference, actual }</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="842.86" y="120.7">str[]</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="706.52" y="121">warnings</text></g>
+<g font-size="11.5" class="f5"><text x="723.52" y="168">ScreenCompareResult</text><text x="452.82" y="246">LintFinding</text></g>
 </g>
 </svg>

@@ -1,52 +1,72 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="363" viewBox="0 0 920 363" role="img"><title>Inputs, outputs and dependencies of cli/codex-limits</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
-<rect x="0.5" y="0.5" width="919" height="362" rx="12" class="f14 s1a"/>
-<rect x="328" y="23" width="264" height="243" rx="10" class="f10" opacity="0.07"/>
-<rect x="327" y="20" width="266" height="243" rx="10" class="f1g s1b"/>
-<path d="M327 56V30A10 10 0 0 1 337 20H583A10 10 0 0 1 593 30V56Z" class="f10"/>
-<line x1="327" y1="105" x2="593" y2="105" class="s1a"/>
-<line x1="327" y1="139" x2="593" y2="139" class="s1a"/>
-<line x1="327" y1="216" x2="593" y2="216" class="s1a"/>
-<rect x="20.84" y="60" width="250.16" height="41" rx="6" class="f1e s1b"/>
-<rect x="20.84" y="109" width="250.16" height="26" rx="6" class="f1e s1b"/>
-<rect x="20.84" y="149.5" width="250.16" height="56" rx="6" class="f1e s1b"/>
-<rect x="20.84" y="226.5" width="250.16" height="26" rx="6" class="f1e s1b"/>
-<rect x="649" y="88.25" width="198.64" height="26" rx="13" class="f2 s3"/>
-<circle cx="663" cy="101.25" r="8" class="f1"/>
-<rect x="649" y="143" width="198.64" height="116" rx="6" class="f1g s1b"/>
-<rect x="260" y="293" width="400" height="50" rx="10" class="f1g s1b"/>
-<rect x="422.83" y="305" width="151.68" height="26" rx="13" class="f8 s9"/>
-<circle cx="436.83" cy="318" r="8" class="f7"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="505" viewBox="0 0 920 505" role="img"><title>Inputs, outputs and dependencies of cli/codex-limits</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="504" rx="12" class="f14 s1a"/>
+<rect x="380.8" y="23" width="264" height="385" rx="10" class="f10" opacity="0.07"/>
+<rect x="379.8" y="20" width="266" height="385" rx="10" class="f1g s1b"/>
+<path d="M379.8 56V30A10 10 0 0 1 389.8 20H635.8A10 10 0 0 1 645.8 30V56Z" class="f10"/>
+<line x1="379.8" y1="117" x2="645.8" y2="117" class="s1a"/>
+<line x1="379.8" y1="163" x2="645.8" y2="163" class="s1a"/>
+<line x1="379.8" y1="291.5" x2="645.8" y2="291.5" class="s1a"/>
+<rect x="62.2" y="66" width="279.6" height="41" rx="6" class="f1e s1b"/>
+<rect x="62.2" y="127" width="279.6" height="26" rx="6" class="f1e s1b"/>
+<rect x="62.2" y="206.75" width="279.6" height="41" rx="6" class="f1e s1b"/>
+<rect x="62.2" y="335.25" width="279.6" height="26" rx="6" class="f1e s1b"/>
+<rect x="683.8" y="100.25" width="174" height="26" rx="13" class="f2 s3"/>
+<circle cx="697.8" cy="113.25" r="8" class="f1"/>
+<rect x="683.8" y="173" width="174" height="222" rx="7" class="f1g"/>
+<path d="M683.8 197V180A7 7 0 0 1 690.8 173H850.8A7 7 0 0 1 857.8 180V197Z" class="f1m"/>
+<line x1="683.8" y1="197" x2="857.8" y2="197" class="s1b"/>
+<rect x="683.8" y="197" width="174" height="22" class="f1g"/>
+<rect x="683.8" y="219" width="174" height="22" class="f1l"/>
+<rect x="808.8" y="222" width="39" height="16" rx="4" class="f2 s3"/>
+<rect x="683.8" y="241" width="174" height="19" class="f1m"/>
+<line x1="683.8" y1="241" x2="857.8" y2="241" class="s1b"/>
+<line x1="683.8" y1="260" x2="857.8" y2="260" class="s1a"/>
+<rect x="683.8" y="260" width="174" height="22" class="f1g"/>
+<rect x="683.8" y="282" width="174" height="22" class="f1l"/>
+<rect x="683.8" y="304" width="174" height="22" class="f1g"/>
+<rect x="683.8" y="326" width="174" height="22" class="f1l"/>
+<rect x="683.8" y="348" width="174" height="22" class="f1g"/>
+<path d="M683.8 370H857.8V388A7 7 0 0 1 850.8 395H690.8A7 7 0 0 1 683.8 388Z" class="f1l"/>
+<rect x="683.8" y="173" width="174" height="222" rx="7" fill="none" class="s1b"/>
+<rect x="312.8" y="435" width="400" height="50" rx="10" class="f1g s1b"/>
+<rect x="475.63" y="447" width="151.68" height="26" rx="13" class="f8 s9"/>
+<circle cx="489.63" cy="460" r="8" class="f7"/>
 <g fill="none" stroke-width="1.5">
-<path d="M593 80.5C617 80.5 617 101.25 641 101.25M593 122C617 122 617 101.25 641 101.25" class="s0"/>
-<path d="M460 263V285" class="s6"/>
-<path d="M271 80.5H319M271 122H319M271 177.5H319M271 239.5H319M593 177.5C617 177.5 617 201 641 201M593 239.5C617 239.5 617 201 641 201" class="s1d"/>
+<path d="M645.8 86.5C660.8 86.5 660.8 113.25 675.8 113.25M645.8 140C660.8 140 660.8 113.25 675.8 113.25" class="s0"/>
+<path d="M512.8 405V427" class="s6"/>
+<path d="M341.8 86.5H371.8M341.8 140H371.8M341.8 227.25H371.8M341.8 348.25H371.8M645.8 227.25C660.8 227.25 660.8 284 675.8 284M645.8 348.25C660.8 348.25 660.8 284 675.8 284" class="s1d"/>
 </g>
-<path d="M648 101.25l-8 -5v10z" class="f0"/>
-<path d="M460 292l-5 -8h10z" class="f6"/>
-<path d="M326 122l-8 -5v10zM326 177.5l-8 -5v10zM326 239.5l-8 -5v10zM326 80.5l-8 -5v10zM648 201l-8 -5v10z" class="f1d"/>
-<circle cx="271" cy="80.5" r="3" class="f1d"/>
-<circle cx="271" cy="122" r="3" class="f1d"/>
-<circle cx="271" cy="177.5" r="3" class="f1d"/>
-<circle cx="271" cy="239.5" r="3" class="f1d"/>
-<circle cx="593" cy="80.5" r="3" class="f0"/>
-<circle cx="593" cy="122" r="3" class="f0"/>
-<circle cx="593" cy="177.5" r="3" class="f1d"/>
-<circle cx="593" cy="239.5" r="3" class="f1d"/>
-<circle cx="460" cy="263" r="3" class="f6"/>
+<path d="M682.8 113.25l-8 -5v10z" class="f0"/>
+<path d="M512.8 434l-5 -8h10z" class="f6"/>
+<path d="M378.8 140l-8 -5v10zM378.8 227.25l-8 -5v10zM378.8 348.25l-8 -5v10zM378.8 86.5l-8 -5v10zM682.8 284l-8 -5v10z" class="f1d"/>
+<circle cx="341.8" cy="86.5" r="3" class="f1d"/>
+<circle cx="341.8" cy="140" r="3" class="f1d"/>
+<circle cx="341.8" cy="227.25" r="3" class="f1d"/>
+<circle cx="341.8" cy="348.25" r="3" class="f1d"/>
+<circle cx="645.8" cy="86.5" r="3" class="f0"/>
+<circle cx="645.8" cy="140" r="3" class="f0"/>
+<circle cx="645.8" cy="227.25" r="3" class="f1d"/>
+<circle cx="645.8" cy="348.25" r="3" class="f1d"/>
+<circle cx="512.8" cy="405" r="3" class="f6"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
-<g font-size="11.5" text-anchor="end" class="f12"><text x="577" y="43">4 operations</text></g>
-<g font-size="11" font-weight="700" class="f15"><text x="341" y="85">1</text><text x="341" y="126.5">2</text><text x="341" y="182">3</text><text x="341" y="244">4</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="20.84" y="43">INPUTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="649" y="43">OUTPUTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="663" y="104.75">C</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="276" y="322">EXTERNAL PORTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="436.83" y="321.5">E</text></g>
+<g font-size="11.5" text-anchor="end" class="f12"><text x="629.8" y="43">4 operations</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="393.8" y="91">1</text><text x="393.8" y="144.5">2</text><text x="393.8" y="231.75">3</text><text x="393.8" y="352.75">4</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="62.2" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="683.8" y="43">OUTPUTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="697.8" y="116.75">C</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="847.8" y="188.5">2 req · 6 opt</text></g>
+<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="694.8" y="253.8">OPTIONAL (6)</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="328.8" y="464">EXTERNAL PORTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="489.63" y="463.5">E</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
-<g font-size="13.5" font-weight="700" class="f11"><text x="343" y="43">cli/codex-limits</text></g>
-<g font-size="12" font-weight="700" class="f19"><text x="363" y="85">read_codex_limits</text><text x="363" y="126.5">parse_codex_limits</text><text x="363" y="182">read_codex_usage_windows</text><text x="363" y="244">parse_codex_usage_windows</text></g>
-<g font-size="11.5" class="f13"><text x="31.84" y="77">{ command, cwd, env,</text><text x="31.84" y="92">weekly_stop_percent? }</text><text x="31.84" y="126">{ reply, weekly_stop_percent? }</text><text x="31.84" y="166.5">{ command, cwd, env,</text><text x="31.84" y="181.5">weekly_stop_percent?,</text><text x="31.84" y="196.5">timeout_ms? }</text><text x="31.84" y="243.5">{ reply, weekly_stop_percent? }</text><text x="660" y="160">{ state, reset_at?,</text><text x="660" y="175">used_percent?,</text><text x="660" y="190">five_hour_used_percent?,</text><text x="660" y="205">five_hour_reset_at?,</text><text x="660" y="220">weekly_used_percent?,</text><text x="660" y="235">weekly_reset_at?,</text><text x="660" y="250">limit_reached: bool }</text></g>
-<g font-size="11.5" class="f5"><text x="677" y="105.25">UsageLimitWindow</text></g>
-<g font-size="11.5" class="fb"><text x="450.83" y="322">process.spawn</text></g>
+<g font-size="13.5" font-weight="700" class="f11"><text x="395.8" y="43">cli/codex-limits</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="415.8" y="91">read_codex_limits</text><text x="415.8" y="144.5">parse_codex_limits</text><text x="415.8" y="231.75">read_codex_usage_windows</text><text x="415.8" y="352.75">parse_codex_usage_windows</text></g>
+<g font-size="11.5" class="f13"><text x="73.2" y="83">{ command, cwd, env,</text><text x="73.2" y="98">weekly_stop_percent? }</text><text x="73.2" y="144">{ reply, weekly_stop_percent? }</text><text x="73.2" y="223.75">{ command, cwd, env,</text><text x="73.2" y="238.75">weekly_stop_percent?, timeout_ms? }</text><text x="73.2" y="352.25">{ reply, weekly_stop_percent? }</text></g>
+<g font-size="11.5" class="f5"><text x="711.8" y="117.25">UsageLimitWindow</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="694.8" y="212">state</text><text x="694.8" y="234">limit_reached</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="828.3" y="233.7">bool</text></g>
+<g font-size="10.3" class="f1c"><text x="694.8" y="275">reset_at<tspan font-weight="700" class="f18">?</tspan></text><text x="694.8" y="297">used_percent<tspan font-weight="700" class="f18">?</tspan></text><text x="694.8" y="319">five_hour_used_percent<tspan font-weight="700" class="f18">?</tspan></text><text x="694.8" y="341">five_hour_reset_at<tspan font-weight="700" class="f18">?</tspan></text><text x="694.8" y="363">weekly_used_percent<tspan font-weight="700" class="f18">?</tspan></text><text x="694.8" y="385">weekly_reset_at<tspan font-weight="700" class="f18">?</tspan></text></g>
+<g font-size="11.5" class="fb"><text x="503.63" y="464">process.spawn</text></g>
 </g>
 </svg>

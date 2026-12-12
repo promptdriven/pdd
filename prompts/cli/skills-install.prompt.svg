@@ -1,65 +1,120 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="463" viewBox="0 0 920 463" role="img"><title>Inputs, outputs and dependencies of cli/skills-install</title><style>.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.fp{fill:#B45309}.fq{fill:#FFFBEB}.fs{fill:#FFFFFF}.ft{fill:#92400E}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.sr{stroke:#FDE68A}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.fp{fill:#FBBF24}.fq{fill:#2A1F0A}.fs{fill:#451A03}.ft{fill:#FCD34D}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.sr{stroke:#78350F}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
-<rect x="0.5" y="0.5" width="919" height="462" rx="12" class="f14 s1a"/>
-<rect x="336" y="23" width="248" height="293" rx="10" class="f10" opacity="0.07"/>
-<rect x="335" y="20" width="250" height="293" rx="10" class="f1g s1b"/>
-<path d="M335 72V30A10 10 0 0 1 345 20H575A10 10 0 0 1 585 30V72Z" class="f10"/>
-<line x1="335" y1="121" x2="585" y2="121" class="s1a"/>
-<line x1="335" y1="185" x2="585" y2="185" class="s1a"/>
-<line x1="335" y1="249" x2="585" y2="249" class="s1a"/>
-<rect x="21.48" y="76" width="257.52" height="41" rx="6" class="f1e s1b"/>
-<rect x="21.48" y="125" width="257.52" height="56" rx="6" class="f1e s1b"/>
-<rect x="21.48" y="189" width="257.52" height="56" rx="6" class="f1e s1b"/>
-<rect x="21.48" y="253" width="257.52" height="56" rx="6" class="f1e s1b"/>
-<rect x="641" y="83.5" width="257.52" height="26" rx="6" class="f1g s1b"/>
-<rect x="641" y="140" width="257.52" height="26" rx="6" class="f1g s1b"/>
-<rect x="641" y="204" width="257.52" height="26" rx="6" class="f1g s1b"/>
-<rect x="641" y="268" width="257.52" height="26" rx="6" class="f1g s1b"/>
-<rect x="20" y="343" width="505" height="100" rx="10" class="f1g s1b"/>
-<rect x="163.82" y="355" width="144.32" height="26" rx="13" class="f2 s3"/>
-<circle cx="177.82" cy="368" r="8" class="f1"/>
-<line x1="20" y1="393" x2="525" y2="393" class="s1a"/>
-<rect x="163.82" y="405" width="257.5" height="26" rx="13" class="fq sr"/>
-<circle cx="177.82" cy="418" r="8" class="fp"/>
-<rect x="541" y="343" width="359" height="100" rx="10" class="f1g s1b"/>
-<rect x="557" y="372" width="327" height="26" rx="13" class="f8 s9"/>
-<circle cx="571" cy="385" r="8" class="f7"/>
-<rect x="557" y="404" width="327" height="26" rx="13" class="f8 s9"/>
-<circle cx="571" cy="417" r="8" class="f7"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="681" viewBox="0 0 920 681" role="img"><title>Inputs, outputs and dependencies of cli/skills-install</title><style>.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.fe{fill:#EFF6FF}.fh{fill:#1E40AF}.fp{fill:#B45309}.fq{fill:#FFFBEB}.fs{fill:#FFFFFF}.ft{fill:#92400E}.fw{fill:#F1F5F9}.fz{fill:#334155}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1m{fill:#F1F5F9}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.sr{stroke:#FDE68A}.sx{stroke:#CBD5E1}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.fe{fill:#0F1E3A}.fh{fill:#93C5FD}.fp{fill:#FBBF24}.fq{fill:#2A1F0A}.fs{fill:#451A03}.ft{fill:#FCD34D}.fw{fill:#1C2128}.fz{fill:#C9D1D9}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1m{fill:#1F2630}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.sr{stroke:#78350F}.sx{stroke:#3D444D}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="680" rx="12" class="f14 s1a"/>
+<rect x="367.44" y="23" width="282" height="511" rx="10" class="f10" opacity="0.07"/>
+<rect x="366.44" y="20" width="284" height="511" rx="10" class="f1g s1b"/>
+<path d="M366.44 56V30A10 10 0 0 1 376.44 20H640.44A10 10 0 0 1 650.44 30V56Z" class="f10"/>
+<line x1="366.44" y1="166" x2="650.44" y2="166" class="s1a"/>
+<line x1="366.44" y1="242" x2="650.44" y2="242" class="s1a"/>
+<line x1="366.44" y1="462" x2="650.44" y2="462" class="s1a"/>
+<rect x="63.56" y="66" width="264.88" height="90" rx="7" class="f1h"/>
+<path d="M63.56 90V73A7 7 0 0 1 70.56 66H321.44A7 7 0 0 1 328.44 73V90Z" class="f1j"/>
+<line x1="63.56" y1="90" x2="328.44" y2="90" class="s1b"/>
+<rect x="63.56" y="90" width="264.88" height="22" class="f1h"/>
+<rect x="285.44" y="93" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="63.56" y="112" width="264.88" height="19" class="f1j"/>
+<line x1="63.56" y1="112" x2="328.44" y2="112" class="s1b"/>
+<line x1="63.56" y1="131" x2="328.44" y2="131" class="s1a"/>
+<path d="M63.56 131H328.44V149A7 7 0 0 1 321.44 156H70.56A7 7 0 0 1 63.56 149Z" class="f1h"/>
+<rect x="63.56" y="66" width="264.88" height="90" rx="7" fill="none" class="s1b"/>
+<rect x="63.56" y="176" width="264.88" height="56" rx="6" class="f1e s1b"/>
+<rect x="63.56" y="252" width="264.88" height="200" rx="7" class="f1h"/>
+<path d="M63.56 276V259A7 7 0 0 1 70.56 252H321.44A7 7 0 0 1 328.44 259V276Z" class="f1j"/>
+<line x1="63.56" y1="276" x2="328.44" y2="276" class="s1b"/>
+<rect x="63.56" y="276" width="264.88" height="22" class="f1h"/>
+<rect x="63.56" y="298" width="264.88" height="22" class="f1i"/>
+<rect x="63.56" y="320" width="264.88" height="22" class="f1h"/>
+<rect x="279.44" y="323" width="39" height="16" rx="4" class="f2 s3"/>
+<rect x="63.56" y="342" width="264.88" height="19" class="f1j"/>
+<line x1="63.56" y1="342" x2="328.44" y2="342" class="s1b"/>
+<line x1="63.56" y1="361" x2="328.44" y2="361" class="s1a"/>
+<rect x="63.56" y="361" width="264.88" height="22" class="f1h"/>
+<rect x="63.56" y="383" width="264.88" height="22" class="f1i"/>
+<rect x="63.56" y="405" width="264.88" height="22" class="f1h"/>
+<path d="M63.56 427H328.44V445A7 7 0 0 1 321.44 452H70.56A7 7 0 0 1 63.56 445Z" class="f1i"/>
+<rect x="63.56" y="252" width="264.88" height="200" rx="7" fill="none" class="s1b"/>
+<rect x="63.56" y="476" width="264.88" height="41" rx="6" class="f1e s1b"/>
+<rect x="688.44" y="66" width="168" height="90" rx="7" class="f1g"/>
+<path d="M688.44 90V73A7 7 0 0 1 695.44 66H849.44A7 7 0 0 1 856.44 73V90Z" class="f1m"/>
+<line x1="688.44" y1="90" x2="856.44" y2="90" class="s1b"/>
+<rect x="688.44" y="90" width="168" height="22" class="f1g"/>
+<rect x="807.44" y="93" width="39" height="16" rx="4" class="f2 s3"/>
+<rect x="688.44" y="112" width="168" height="19" class="f1m"/>
+<line x1="688.44" y1="112" x2="856.44" y2="112" class="s1b"/>
+<line x1="688.44" y1="131" x2="856.44" y2="131" class="s1a"/>
+<path d="M688.44 131H856.44V149A7 7 0 0 1 849.44 156H695.44A7 7 0 0 1 688.44 149Z" class="f1g"/>
+<rect x="813.44" y="134" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="688.44" y="66" width="168" height="90" rx="7" fill="none" class="s1b"/>
+<rect x="688.44" y="179.5" width="168" height="49" rx="7" class="f1g"/>
+<path d="M688.44 203.5V186.5A7 7 0 0 1 695.44 179.5H849.44A7 7 0 0 1 856.44 186.5V203.5Z" class="f1m"/>
+<line x1="688.44" y1="203.5" x2="856.44" y2="203.5" class="s1b"/>
+<path d="M688.44 203.5H856.44V221.5A7 7 0 0 1 849.44 228.5H695.44A7 7 0 0 1 688.44 221.5Z" class="f1g"/>
+<rect x="763.44" y="206.5" width="83" height="16" rx="4" class="fw sx"/>
+<rect x="688.44" y="179.5" width="168" height="49" rx="7" fill="none" class="s1b"/>
+<rect x="688.44" y="327.5" width="168" height="49" rx="7" class="f1g"/>
+<path d="M688.44 351.5V334.5A7 7 0 0 1 695.44 327.5H849.44A7 7 0 0 1 856.44 334.5V351.5Z" class="f1m"/>
+<line x1="688.44" y1="351.5" x2="856.44" y2="351.5" class="s1b"/>
+<path d="M688.44 351.5H856.44V369.5A7 7 0 0 1 849.44 376.5H695.44A7 7 0 0 1 688.44 369.5Z" class="f1g"/>
+<rect x="801.44" y="354.5" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="688.44" y="327.5" width="168" height="49" rx="7" fill="none" class="s1b"/>
+<rect x="688.44" y="472" width="168" height="49" rx="7" class="f1g"/>
+<path d="M688.44 496V479A7 7 0 0 1 695.44 472H849.44A7 7 0 0 1 856.44 479V496Z" class="f1m"/>
+<line x1="688.44" y1="496" x2="856.44" y2="496" class="s1b"/>
+<path d="M688.44 496H856.44V514A7 7 0 0 1 849.44 521H695.44A7 7 0 0 1 688.44 514Z" class="f1g"/>
+<rect x="763.44" y="499" width="83" height="16" rx="4" class="fw sx"/>
+<rect x="688.44" y="472" width="168" height="49" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="561" width="570.44" height="100" rx="10" class="f1g s1b"/>
+<rect x="163.82" y="573" width="144.32" height="26" rx="13" class="f2 s3"/>
+<circle cx="177.82" cy="586" r="8" class="f1"/>
+<line x1="20" y1="611" x2="590.44" y2="611" class="s1a"/>
+<rect x="163.82" y="623" width="257.5" height="26" rx="13" class="fq sr"/>
+<circle cx="177.82" cy="636" r="8" class="fp"/>
+<rect x="606.44" y="561" width="293.56" height="100" rx="10" class="f1g s1b"/>
+<rect x="622.44" y="590" width="261.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="636.44" cy="603" r="8" class="f7"/>
+<rect x="622.44" y="622" width="261.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="636.44" cy="635" r="8" class="f7"/>
 <g fill="none" stroke-width="1.5">
-<path d="M563 313V335" class="s6"/>
-<path d="M279 96.5H327M279 153H327M279 217H327M279 281H327M585 96.5H633M585 153H633M585 217H633M585 281H633M430 313V335" class="s1d"/>
+<path d="M628.44 531V553" class="s6"/>
+<path d="M328.44 111H358.44M328.44 204H358.44M328.44 352H358.44M328.44 496.5H358.44M650.44 111H680.44M650.44 204H680.44M650.44 352H680.44M650.44 496.5H680.44M478.44 531V553" class="s1d"/>
 </g>
-<path d="M563 342l-5 -8h10z" class="f6"/>
-<path d="M334 153l-8 -5v10zM334 217l-8 -5v10zM334 281l-8 -5v10zM334 96.5l-8 -5v10zM430 342l-5 -8h10zM640 153l-8 -5v10zM640 217l-8 -5v10zM640 281l-8 -5v10zM640 96.5l-8 -5v10z" class="f1d"/>
-<circle cx="279" cy="96.5" r="3" class="f1d"/>
-<circle cx="279" cy="153" r="3" class="f1d"/>
-<circle cx="279" cy="217" r="3" class="f1d"/>
-<circle cx="279" cy="281" r="3" class="f1d"/>
-<circle cx="585" cy="96.5" r="3" class="f1d"/>
-<circle cx="585" cy="153" r="3" class="f1d"/>
-<circle cx="585" cy="217" r="3" class="f1d"/>
-<circle cx="585" cy="281" r="3" class="f1d"/>
-<circle cx="430" cy="313" r="3" class="f1d"/>
-<circle cx="563" cy="313" r="3" class="f6"/>
+<path d="M628.44 560l-5 -8h10z" class="f6"/>
+<path d="M365.44 111l-8 -5v10zM365.44 204l-8 -5v10zM365.44 352l-8 -5v10zM365.44 496.5l-8 -5v10zM478.44 560l-5 -8h10zM687.44 111l-8 -5v10zM687.44 204l-8 -5v10zM687.44 352l-8 -5v10zM687.44 496.5l-8 -5v10z" class="f1d"/>
+<circle cx="328.44" cy="111" r="3" class="f1d"/>
+<circle cx="328.44" cy="204" r="3" class="f1d"/>
+<circle cx="328.44" cy="352" r="3" class="f1d"/>
+<circle cx="328.44" cy="496.5" r="3" class="f1d"/>
+<circle cx="650.44" cy="111" r="3" class="f1d"/>
+<circle cx="650.44" cy="204" r="3" class="f1d"/>
+<circle cx="650.44" cy="352" r="3" class="f1d"/>
+<circle cx="650.44" cy="496.5" r="3" class="f1d"/>
+<circle cx="478.44" cy="531" r="3" class="f1d"/>
+<circle cx="628.44" cy="531" r="3" class="f6"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
-<g font-size="11.5" class="f12"><text x="351" y="58">4 operations</text></g>
-<g font-size="11" font-weight="700" class="f15"><text x="349" y="101">1</text><text x="349" y="157.5">2</text><text x="349" y="221.5">3</text><text x="349" y="285.5">4</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="21.48" y="43">INPUTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="641" y="43">OUTPUTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="372">CONTRACTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="177.82" y="371.5">C</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="ft"><text x="36" y="422">SHARED STATE</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="fs"><text x="177.82" y="421.5">S</text></g>
-<g font-size="10.5" text-anchor="end" class="ft"><text x="409.31" y="422">r/w</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="557" y="363">EXTERNAL PORTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="571" y="388.5">E</text><text x="571" y="420.5">E</text></g>
+<g font-size="11.5" text-anchor="end" class="f12"><text x="634.44" y="43">4 operations</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="380.44" y="115.5">1</text><text x="380.44" y="208.5">2</text><text x="380.44" y="356.5">3</text><text x="380.44" y="501">4</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="63.56" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="688.44" y="43">OUTPUTS</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="318.44" y="81.5">1 req · 1 opt</text><text x="318.44" y="267.5">3 req · 4 opt</text><text x="846.44" y="81.5">1 req · 1 opt</text><text x="846.44" y="195">1 req</text><text x="846.44" y="343">1 req</text><text x="846.44" y="487.5">1 req</text></g>
+<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="74.56" y="124.8">OPTIONAL (1)</text><text x="74.56" y="354.8">OPTIONAL (4)</text><text x="699.44" y="124.8">OPTIONAL (1)</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="590">CONTRACTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="177.82" y="589.5">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="ft"><text x="36" y="640">SHARED STATE</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fs"><text x="177.82" y="639.5">S</text></g>
+<g font-size="10.5" text-anchor="end" class="ft"><text x="409.31" y="640">r/w</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="622.44" y="581">EXTERNAL PORTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="636.44" y="606.5">E</text><text x="636.44" y="638.5">E</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
-<g font-size="13.5" font-weight="700" class="f11"><text x="351" y="42">cli/skills-install</text></g>
-<g font-size="12" font-weight="700" class="f19"><text x="371" y="101">has_claude_plugin_install</text><text x="371" y="157.5">setup_skills</text><text x="371" y="221.5">sync_owned_user_skills</text><text x="371" y="285.5">find_skills</text></g>
-<g font-size="11.5" class="f13"><text x="32.48" y="93">{ home: text,</text><text x="32.48" y="108">claude_config_dir? }</text><text x="32.48" y="142">{ package_root?, cwd, home,</text><text x="32.48" y="157">claude_config_dir?,</text><text x="32.48" y="172">codex_home?, skills_dir?, env }</text><text x="32.48" y="206">{ package_root?, home,</text><text x="32.48" y="221">claude_config_dir?, codex_home?,</text><text x="32.48" y="236">state_root?, env, force: bool }</text><text x="32.48" y="270">{ package_root?, cwd,</text><text x="32.48" y="285">home, claude_config_dir?,</text><text x="32.48" y="300">codex_home? }</text><text x="652" y="100.5">{ installed: bool, path?: text }</text><text x="652" y="157">{ results: SkillRoot[] }</text><text x="652" y="221">{ updated: text[] }</text><text x="652" y="285">{ results: SkillRoot[] }</text></g>
-<g font-size="11.5" class="f5"><text x="191.82" y="372">InstallState</text></g>
-<g font-size="11.5" font-weight="700" class="ft"><text x="191.82" y="422">skill_roots<tspan font-size="11.5" font-weight="400" class="ft"> ·</tspan><tspan font-size="11.5" font-weight="400" class="ft"> SkillRoot</tspan></text></g>
-<g font-size="11.5" class="fb"><text x="585" y="389">fs.read</text><text x="585" y="421">fs.write</text></g>
+<g font-size="13.5" font-weight="700" class="f11"><text x="382.44" y="43">cli/skills-install</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="402.44" y="115.5">has_claude_plugin_install</text><text x="402.44" y="208.5">setup_skills</text><text x="402.44" y="356.5">sync_owned_user_skills</text><text x="402.44" y="501">find_skills</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="301.94" y="104.7">str</text><text x="829.94" y="145.7">str</text><text x="823.94" y="366.2">str[]</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="74.56" y="105">home</text><text x="74.56" y="291">home</text><text x="74.56" y="313">env</text><text x="74.56" y="335">force</text><text x="699.44" y="105">installed</text><text x="699.44" y="218.5">results</text><text x="699.44" y="366.5">updated</text><text x="699.44" y="511">results</text></g>
+<g font-size="10.3" class="f1c"><text x="74.56" y="146">claude_config_dir<tspan font-weight="700" class="f18">?</tspan></text><text x="74.56" y="376">package_root<tspan font-weight="700" class="f18">?</tspan></text><text x="74.56" y="398">claude_config_dir<tspan font-weight="700" class="f18">?</tspan></text><text x="74.56" y="420">codex_home<tspan font-weight="700" class="f18">?</tspan></text><text x="74.56" y="442">state_root<tspan font-weight="700" class="f18">?</tspan></text><text x="699.44" y="146">path<tspan font-weight="700" class="f18">?</tspan></text></g>
+<g font-size="11.5" class="f13"><text x="74.56" y="193">{ package_root?, cwd, home,</text><text x="74.56" y="208">claude_config_dir?,</text><text x="74.56" y="223">codex_home?, skills_dir?, env }</text><text x="74.56" y="493">{ package_root?, cwd, home,</text><text x="74.56" y="508">claude_config_dir?, codex_home? }</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="298.94" y="334.7">bool</text><text x="826.94" y="104.7">bool</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="804.94" y="218.2">SkillRoot[]</text><text x="804.94" y="510.7">SkillRoot[]</text></g>
+<g font-size="11.5" class="f5"><text x="191.82" y="590">InstallState</text></g>
+<g font-size="11.5" font-weight="700" class="ft"><text x="191.82" y="640">skill_roots<tspan font-size="11.5" font-weight="400" class="ft"> ·</tspan><tspan font-size="11.5" font-weight="400" class="ft"> SkillRoot</tspan></text></g>
+<g font-size="11.5" class="fb"><text x="650.44" y="607">fs.read</text><text x="650.44" y="639">fs.write</text></g>
 </g>
 </svg>

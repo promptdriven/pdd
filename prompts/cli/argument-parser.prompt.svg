@@ -1,39 +1,58 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="220" viewBox="0 0 920 220" role="img"><title>Inputs, outputs and dependencies of cli/argument-parser</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1d{fill:#475569}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.sf{stroke:#BFDBFE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1d{fill:#9DA7B3}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.sf{stroke:#1E3A8A}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
-<rect x="0.5" y="0.5" width="919" height="219" rx="12" class="f14 s1a"/>
-<rect x="318" y="23" width="284" height="100" rx="10" class="f10" opacity="0.07"/>
-<rect x="317" y="20" width="286" height="100" rx="10" class="f1g s1b"/>
-<path d="M317 56V30A10 10 0 0 1 327 20H593A10 10 0 0 1 603 30V56Z" class="f10"/>
-<rect x="353" y="87.5" width="127" height="18" rx="9" class="fe sf"/>
-<circle cx="363" cy="96.5" r="6" class="fd"/>
-<rect x="125.32" y="75" width="135.68" height="26" rx="13" class="f2 s3"/>
-<circle cx="139.32" cy="88" r="8" class="f1"/>
-<rect x="659" y="60" width="235.44" height="56" rx="6" class="f1g s1b"/>
-<rect x="260" y="150" width="400" height="50" rx="10" class="f1g s1b"/>
-<rect x="382.3" y="162" width="159.04" height="26" rx="13" class="f2 s3"/>
-<circle cx="396.3" cy="175" r="8" class="f1"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="398" viewBox="0 0 920 398" role="img"><title>Inputs, outputs and dependencies of cli/argument-parser</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.sf{stroke:#BFDBFE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.sf{stroke:#1E3A8A}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="397" rx="12" class="f14 s1a"/>
+<rect x="301.84" y="23" width="284" height="278" rx="10" class="f10" opacity="0.07"/>
+<rect x="300.84" y="20" width="286" height="278" rx="10" class="f1g s1b"/>
+<path d="M300.84 56V30A10 10 0 0 1 310.84 20H576.84A10 10 0 0 1 586.84 30V56Z" class="f10"/>
+<rect x="336.84" y="176.5" width="127" height="18" rx="9" class="fe sf"/>
+<circle cx="346.84" cy="185.5" r="6" class="fd"/>
+<rect x="127.16" y="164" width="135.68" height="26" rx="13" class="f2 s3"/>
+<circle cx="141.16" cy="177" r="8" class="f1"/>
+<rect x="624.84" y="66" width="168" height="222" rx="7" class="f1g"/>
+<path d="M624.84 90V73A7 7 0 0 1 631.84 66H785.84A7 7 0 0 1 792.84 73V90Z" class="f1m"/>
+<line x1="624.84" y1="90" x2="792.84" y2="90" class="s1b"/>
+<rect x="624.84" y="90" width="168" height="22" class="f1g"/>
+<rect x="624.84" y="112" width="168" height="22" class="f1l"/>
+<rect x="624.84" y="134" width="168" height="22" class="f1g"/>
+<rect x="737.84" y="137" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="624.84" y="156" width="168" height="22" class="f1l"/>
+<rect x="624.84" y="178" width="168" height="19" class="f1m"/>
+<line x1="624.84" y1="178" x2="792.84" y2="178" class="s1b"/>
+<line x1="624.84" y1="197" x2="792.84" y2="197" class="s1a"/>
+<rect x="624.84" y="197" width="168" height="22" class="f1g"/>
+<rect x="624.84" y="219" width="168" height="22" class="f1l"/>
+<rect x="624.84" y="241" width="168" height="22" class="f1g"/>
+<path d="M624.84 263H792.84V281A7 7 0 0 1 785.84 288H631.84A7 7 0 0 1 624.84 281Z" class="f1l"/>
+<rect x="624.84" y="66" width="168" height="222" rx="7" fill="none" class="s1b"/>
+<rect x="243.84" y="328" width="400" height="50" rx="10" class="f1g s1b"/>
+<rect x="366.14" y="340" width="159.04" height="26" rx="13" class="f2 s3"/>
+<circle cx="380.14" cy="353" r="8" class="f1"/>
 <g fill="none" stroke-width="1.5">
-<path d="M261 88H309" class="s0"/>
-<path d="M603 88H651M460 120V142" class="s1d"/>
+<path d="M262.84 177H292.84" class="s0"/>
+<path d="M586.84 177H616.84M443.84 298V320" class="s1d"/>
 </g>
-<path d="M316 88l-8 -5v10z" class="f0"/>
-<path d="M460 149l-5 -8h10zM658 88l-8 -5v10z" class="f1d"/>
-<circle cx="261" cy="88" r="3" class="f0"/>
-<circle cx="603" cy="88" r="3" class="f1d"/>
-<circle cx="460" cy="120" r="3" class="f1d"/>
+<path d="M299.84 177l-8 -5v10z" class="f0"/>
+<path d="M443.84 327l-5 -8h10zM623.84 177l-8 -5v10z" class="f1d"/>
+<circle cx="262.84" cy="177" r="3" class="f0"/>
+<circle cx="586.84" cy="177" r="3" class="f1d"/>
+<circle cx="443.84" cy="298" r="3" class="f1d"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
-<g font-size="11.5" text-anchor="end" class="f12"><text x="587" y="43">1 operation</text></g>
-<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="363" y="99.5">P</text></g>
-<g font-size="11" font-weight="700" class="f15"><text x="331" y="79.5">1</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="125.32" y="43">INPUTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="659" y="43">OUTPUTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="139.32" y="91.5">C</text><text x="396.3" y="178.5">C</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="276" y="179">CONTRACTS</text></g>
+<g font-size="11.5" text-anchor="end" class="f12"><text x="570.84" y="43">1 operation</text></g>
+<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="346.84" y="188.5">P</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="314.84" y="168.5">1</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="127.16" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="624.84" y="43">OUTPUTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="141.16" y="180.5">C</text><text x="380.14" y="356.5">C</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="782.84" y="81.5">4 req · 4 opt</text></g>
+<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="635.84" y="190.8">OPTIONAL (4)</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="259.84" y="357">CONTRACTS</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
-<g font-size="13.5" font-weight="700" class="f11"><text x="333" y="43">cli/argument-parser</text></g>
-<g font-size="10" class="fh"><text x="374" y="100">command-catalog</text></g>
-<g font-size="12" font-weight="700" class="f19"><text x="353" y="79.5">parseArgv</text></g>
-<g font-size="11.5" class="f5"><text x="153.32" y="92">CliInvocation</text><text x="410.3" y="179">CliCommandSpec</text></g>
-<g font-size="11.5" class="f13"><text x="670" y="77">{ commandId, local, operands:</text><text x="670" y="92">text[], options, helpPrefix?,</text><text x="670" y="107">topic?, all?, showAll? }</text></g>
+<g font-size="13.5" font-weight="700" class="f11"><text x="316.84" y="43">cli/argument-parser</text></g>
+<g font-size="10" class="fh"><text x="357.84" y="189">command-catalog</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="336.84" y="168.5">parseArgv</text></g>
+<g font-size="11.5" class="f5"><text x="155.16" y="181">CliInvocation</text><text x="394.14" y="357">CliCommandSpec</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="635.84" y="105">commandId</text><text x="635.84" y="127">local</text><text x="635.84" y="149">operands</text><text x="635.84" y="171">options</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="760.34" y="148.7">str[]</text></g>
+<g font-size="10.3" class="f1c"><text x="635.84" y="212">helpPrefix<tspan font-weight="700" class="f18">?</tspan></text><text x="635.84" y="234">topic<tspan font-weight="700" class="f18">?</tspan></text><text x="635.84" y="256">all<tspan font-weight="700" class="f18">?</tspan></text><text x="635.84" y="278">showAll<tspan font-weight="700" class="f18">?</tspan></text></g>
 </g>
 </svg>

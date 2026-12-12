@@ -6,7 +6,7 @@ Reviewers grasp module boundaries much faster from a diagram than from raw Markd
 
 **In short**
 - Starts when a person or check runs `pdd draw` or `pdd draw --check` on prompt files or folders.
-- Limits: cards are `920` px wide, text contrast is at least `4.5` in both light and dark themes, and zero AI, network, or browser calls occur.
+- Limits: plain cards are `920` px wide and cards with structured object tables expand up to `1120` px, every field renders in full with zero `+N more` truncation, text contrast is at least `4.5` in both light and dark themes, and zero AI, network, or browser calls occur.
 - When it says no: missing paths, output collisions, broken `<details>` blocks, or layout problems fail closed without writing to disk; `--check` exits `1` on stale, missing, orphan, or failed cards.
 
 ![Inputs, outputs and dependencies of cli/prompt-draw](prompt-draw.prompt.svg)
@@ -38,7 +38,33 @@ Reviewers grasp module boundaries much faster from a diagram than from raw Markd
 
 ## Drawing a prompt card with Ben
 
-Ben updates the interface table in `prompts/cli/orders.prompt.md` and runs `pdd draw prompts/cli/orders.prompt.md`. The renderer reads the single collapsed `Inputs, outputs & dependencies` block and the nearest `contracts/world.md` writer table. It lays out the 920px three-column diagram in `auto` theme, checks every box and contrast ratio, and writes `prompts/cli/orders.prompt.svg`. Next Ben runs `pdd draw --check prompts/cli/orders.prompt.md`. It compares the rendered bytes with disk without writing anything, reports `fresh`, and exits `0`.
+Ben updates the interface table in `prompts/cli/orders.prompt.md` so `create_item` takes `{ item_id: string, actor_id: string, max_uses?: integer or null } (from item_record)` and runs `pdd draw prompts/cli/orders.prompt.md`. The renderer reads the single collapsed `Inputs, outputs & dependencies` block and the nearest `contracts/world.md` writer table. It lays out the three-column diagram in `auto` theme, draws the typed input as a grouped two-column field/type table with a teal `from item_record` header pill, a `2 req · 1 opt` count badge, an `OPTIONAL (1)` divider band, and compact color-coded type pills (`str`, `int?`), checks every box and contrast ratio, and writes `prompts/cli/orders.prompt.svg`. Next Ben runs `pdd draw --check prompts/cli/orders.prompt.md`. It compares the rendered bytes with disk without writing anything, reports `fresh`, and exits `0`.
+
+## Structured object tables
+
+When a `Takes` or `Returns` cell describes a typed object shape, the renderer draws a static two-column table inside that I/O box instead of a comma-wrapped paragraph. **Every typed object cell groups required fields above optional fields with compact color-coded type pills, and non-object or malformed cells fall back cleanly to a plain text box.**
+
+| Cell shape | How it parses and draws |
+|---|---|
+| Typed object (`{ item_id: string, max_uses?: integer or null }`) | Two-column table with a header bar (`N req · M opt`, `N req`, or `M opt`), required fields on top in bold ink, an `OPTIONAL (M)` divider band when optional fields exist, and muted optional (`?`) fields below, preserving Markdown order within each group. |
+| Mixed typed and untyped fields (`{ cwd, paths: text[], out_dir? }`) | Two-column table because at least one top-level entry has `: type`; untyped entries leave the right cell blank. |
+| Nested object or array of objects (`{ summary: { agree: int, disagree: int } }`, `{ members: array<{ id: string, role: string }> }`, `{ entries: [{ prompt: text, line: int }] }`) | Parent row shows a compact structural type pill (`object`, `array<object>`, or nullable `object?` / `object[]?`) with indented `↳` sub-rows directly underneath, up to 2 nesting levels; deeper shapes wrap cleanly inside the type pill. |
+| Trailing parenthetical qualifier (`{ ... } (from item_record)`) | Rendered as a teal `from item_record` pill in the table header bar opposite the field count badge. |
+| Trailing union suffix (`{ ... } \| null`) | Moved into a compact bottom band inside the I/O box separated by a horizontal divider. |
+| Typed object with inline contract links (`{ exit_code: int, receipt?: [ProveReceipt](...) }`) | Renders as a two-column table with the contract type kept untruncated in a teal pill while recording the contract key as drawn so it does not repeat in `CONTRACTS`. |
+| Purely untyped field list (`{ ok, item?, error? }`) | Zero top-level `: type` entries, so it keeps the existing plain text box rather than drawing an empty type column. |
+| Empty `{}`, unbalanced braces, non-object prose, single tokens, or top-level arrays (`[{ a: 1 }]`) | Falls back cleanly to the existing plain text box without failing the card. |
+| Pure contract link (`[PromptCardSvg](...)`) | Keeps the existing contract pill and suppresses repeating that contract in `CONTRACTS`. |
+
+Compact type pills map common primitives to short scannable tokens with color-coded tones: `string` / `text` → `str` (blue), `integer` / `int` → `int` (purple), `number` / `float` → `num` / `float` (purple), `boolean` / `bool` → `bool` (teal), `array<object>` / `array<open object>` / `object[]` → `array<object>` or `object[]` (amber), `object` / `open object` → `object` (amber), and nullable `T or null` / `T | null` suffixes → `T?` (such as `str?`, `int?`, `bool?`, `object[]?`). Contract-linked types keep their exact label in teal pills, and unrecognized, custom, or literal-union types stay readable and untruncated in neutral pills. Every pill text and background pair maintains WCAG contrast of at least `4.5` in both light and dark themes.
+
+Depth-aware parsing walks the cell's plain text after stripping Markdown links and backticks and unescaping `\|` to `|`. It matches outer `{ ... }` while tracking nested `{}`, `[]`, `()`, `<>`, and quoted strings (`"..."` and `'...'` with backslash escapes). Commas, colons, and brackets inside nested types or string literals never split an outer entry. Only parenthetical notes like `(from <record>)` and union suffixes like `| null` that contain no second `{ ... }` object count as trailing qualifiers. A top-level union of two objects such as `{ a: int } | { b: text }` falls back to a plain text box. Each top-level entry splits on the first depth-0 `:`. Field names must be non-empty valid tokens (identifiers with `_`, `-`, `.`, `$`, optional trailing `?`, or quoted keys), and a trailing comma is ignored. For example: `{ filter: "a, b: c", pairs: Map<string, int>, limit?: int }` parses into required rows `filter` and `pairs` above an `OPTIONAL (1)` band containing `limit?`, keeping `"a, b: c"` and `Map<string, int>` intact.
+
+Structured tables use only GitHub-safe static SVG tags (`svg`, `defs`, `style`, `g`, `rect`, `line`, `path`, `circle`, `polygon`, `text`, `tspan`, `title`, `desc`) with no `<clipPath>`, `href`, `onload`, `onclick`, `<script>`, or `<foreignObject>`. Alternating subtle row fills and thin dividers keep rows scannable, and long field names or custom types wrap cleanly at soft breaks (`/ _ - . , ? &` and spaces) without overflowing or overlapping. Cards without structured tables stay compact at `920` px wide; cards with structured tables expand dynamically up to `1120` px with tighter arrow lanes (`38` px) and balanced column widths so multi-field tables breathe cleanly with zero arrow crossings.
+
+In the center operation column, each row renders a subtle 1-line subtitle under the operation name when a short description exists in the prompt (from a `Summary`, `Description`, or `Purpose` table column, or the first sentence of the matching `### <op>` section when it fits on one line), and omits it cleanly when absent.
+
+Completeness validation checks every structured cell by its parsed parts rather than raw punctuation. Every parsed field name (including `?`), every displayed compact type pill label, and every source qualifier or trailing union suffix must appear in full on the card, without requiring literal `{`, `}`, `,`, or `:` punctuation from the Markdown cell.
 
 ## Discovery, loading, and layout rules
 
@@ -58,9 +84,10 @@ It says no when:
 
 Reads one `.prompt.md` file and the nearest `contracts/world.md` writer table into a card model, or skips prompts that have no drawable block.
 
-It reads only the single collapsed `<details>` block titled `Inputs, outputs & dependencies`, ignoring code fences and other collapsed blocks. Prompts without that block, without an interface table carrying inputs or outputs, or with `prompt_svg: false` in frontmatter return `outcome: "skip"`.
+It reads the single collapsed `<details>` block titled `Inputs, outputs & dependencies` for all inputs, outputs, and dependencies (ignoring code fences and other collapsed blocks), plus optional concise first-sentence subtitles from matching `### <op>` body sections. Prompts without that block, without an interface table carrying inputs or outputs, or with `prompt_svg: false` in frontmatter return `outcome: "skip"`.
 
 - Reads the first interface table inside the block, merges adjacent identical inputs or outputs into one flow node, and omits empty cells (`—`, `-`, `none`, `n/a`).
+- Parses typed `{ field: type, ... }` cells with optional trailing qualifiers into structured table models while keeping contract link keys recorded for deduplication; non-object, empty `{}`, purely untyped, or malformed cells stay plain text or contract pills.
 - Reads external ports, port bindings, shared state, peer prompt links, and contract links only from inside that block.
 - Tags each shared state key against `contracts/world.md` as `r/w`, `reads`, `stores`, or `not in world.md`.
 
@@ -77,17 +104,17 @@ It says no when:
 
 ### `render_model`
 
-Draws the 920px three-column flow diagram and dependency bands as deterministic SVG and checks its layout before returning.
+Draws the three-column flow diagram and dependency bands as deterministic SVG and checks its layout before returning.
 
-The same model and theme always produce the exact same SVG bytes on every operating system. Themes can be `auto` (light with dark-mode media overrides), `light`, or `dark`. Inputs sit on the left, operations in the middle, outputs on the right, and dependency bands sit below. Long names wrap at soft breaks (`/ _ - . , ? &`) and are never cut off.
+The same model and theme always produce the exact same SVG bytes on every operating system. Themes can be `auto` (light with dark-mode media overrides), `light`, or `dark`. Inputs sit on the left, operations (with optional 1-line subtitles) sit in the middle, outputs sit on the right, and dependency bands sit below. Plain cards stay `920` px wide; cards with structured object tables expand dynamically up to `1120` px so grouped field/type tables have clean breathing room. Long names wrap at soft breaks (`/ _ - . , ? &`) and are never cut off.
 
-- Contract links already drawn as input or output nodes do not repeat in the bottom `CONTRACTS` band, and peer prompts shown inline on a row do not repeat in `PROMPTS`.
-- Layout checks require WCAG text contrast of at least `4.5` in both light and dark themes, keep every box and label inside its bounds, confirm every label appears in full, and reject summary shortcuts (`+N more`, `CALLERS`, `CALLED BY`, `ERRORS`, `N internal`).
-- Returns card metrics (`entries`, `inputs`, `outputs`, `merged`, `inline`, `crossings`, `deps`, `height`, `bytes`) alongside any `problems` list.
+- Contract links already drawn as input or output nodes (including inside typed object field types) do not repeat in the bottom `CONTRACTS` band, and peer prompts shown inline on a row do not repeat in `PROMPTS`.
+- Layout checks require WCAG text contrast of at least `4.5` in both light and dark themes, keep every box, table row, pill, and label inside its bounds with zero overlaps or arrow crossings, confirm every plain label and every structured field name, displayed type pill, and qualifier appears in full, and reject summary shortcuts (`+N more`, `CALLERS`, `CALLED BY`, `ERRORS`, `N internal`).
+- Returns card metrics (`entries`, `inputs`, `outputs`, `merged`, `inline`, `crossings`, `deps`, `width`, `height`, `bytes`) alongside any `problems` list.
 
 **A card with any layout or contrast problem fails with `layout_problem` so broken diagrams never reach disk.**
 
-For example: if a label overflows its box width, `render_model` returns `layout_problem` with the offending item in `problems`.
+For example: if a table cell label overflows its column width or a parsed field is missing from the SVG text, `render_model` returns `layout_problem` with the offending item in `problems`.
 
 It says no when:
 
