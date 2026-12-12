@@ -47,7 +47,7 @@ An agent sets up the machine with one command:
 pdd setup --yes --agent codex,claude
 ```
 
-It installs everything that needs no person. Setup then lists the steps that need you (GitHub sign-in, Prompt Interpreter access, PDD Cloud accounts, and the Prompt Space default) and tells the agent to run them with you, one at a time. The agent shows you each code and link and waits while you finish each step.
+It installs everything that needs no person. Setup then lists the steps that need you (GitHub sign-in, Prompt Interpreter access, PDD Cloud accounts, and the Prompt Space default) and tells the agent to run them with you, one at a time. The agent shows you each code and link and waits while you finish each step. It asks you to agree to the Terms of Service before it requests access.
 
 `pdd setup [--yes] [--agent LIST] [--prompt-space] [--skip-repo] [--skills-dir PATH]` checks and installs prerequisites (`git`, `Node >= 22.16.0`, `gh`), checks PDD Cloud access, installs the coding agents you pick, installs the `/pdd` and `/autopilot` skills globally for Codex, Claude Code, Gemini CLI, and Antigravity, pre-stages `@promptdriven/runtime-client`, offers to register Prompt Interpreter MCP tools, and turns on the Prompt Space default once your access is active. It ends with the steps that still need you, such as `gh auth login` and `pdd request-access`. `--yes` answers yes to every machine setup question, with or without a terminal, so a coding agent can run `pdd setup --yes --agent codex,claude` for you and then run the remaining steps with you. `--prompt-space` turns on the Prompt Space default now. `--skills-dir PATH` selects a custom skill folder.
 

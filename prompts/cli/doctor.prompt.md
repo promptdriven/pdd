@@ -48,7 +48,7 @@ A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prom
 
 ## One machine from blank to ready
 
-Sam asks Codex to set up PDD on her new Ubuntu laptop, where she is not root. Codex runs `pdd setup --yes --agent codex,claude` without a terminal. Setup installs git, Node 22, and `gh` through `sudo -n`, installs both agents with `sudo npm i -g` because npm's global folder is `/usr`, installs the skills, and registers MCP. It cannot sign Sam in, so its `Next` block tells Codex to run the steps left with her, one at a time, starting with `1. Sign in to GitHub: gh auth login --web --git-protocol https --hostname github.com`. Codex runs it, shows Sam the one-time code and `https://github.com/login/device`, and waits while she enters it. Then it shows her the Terms of Service and, once she accepts, runs `pdd request-access --accept-terms --use-case personal`. Before she signs in, `pdd doctor` writes nothing, lists the same steps, and exits `0`.
+Sam asks Codex to set up PDD on her new Ubuntu laptop, where she is not root. Codex runs `pdd setup --yes --agent codex,claude` without a terminal. Setup installs git, Node 22, and `gh` through `sudo -n`, installs both agents with `sudo npm i -g` because npm's global folder is `/usr`, installs the skills, and registers MCP. It cannot sign Sam in, so its `Next` block tells Codex to run the steps left with her, one at a time, starting with `1. Sign in to GitHub: gh auth login --web --git-protocol https --hostname github.com`. Codex runs it, shows Sam the one-time code and `https://github.com/login/device`, and waits while she enters it. Then it shows her the Terms of Service, asks her to agree, and only after she says yes runs `pdd request-access --accept-terms --use-case personal`. Before she signs in, `pdd doctor` writes nothing, lists the same steps, and exits `0`.
 
 ## Six read-only diagnostic checks
 
@@ -128,7 +128,7 @@ Then come `Steps left, in order:` and numbered `<what>: <command>` lines in this
 1. each missing prerequisite with its exact install command, such as `Install git: sudo apt-get update && sudo apt-get install -y git`
 2. coding agents: the failed command, such as `Install Codex: sudo npm i -g @openai/codex`; `Install Codex and Claude Code: pdd setup --yes --agent codex,claude` when no coding agent is installed; or `Install Claude Code (recommended): pdd setup --yes --agent claude` (or `Install Codex (recommended): pdd setup --yes --agent codex`) when only the other one is missing
 3. `Sign in to GitHub: gh auth login --web --git-protocol https --hostname github.com` with the note `Open https://github.com/login/device and enter the code it prints.`
-4. Prompt Interpreter access: `Request Prompt Interpreter access: pdd request-access --accept-terms --use-case personal` with the note `This accepts the Terms of Service: https://promptdriven.ai/terms-of-service`, or `Check approval: pdd request-access --status` while pending or offline, or `Update your access request:` with the same command and note when not approved
+4. Prompt Interpreter access: `Request Prompt Interpreter access` with the Terms question and the command after it, as described below; or `Check approval: pdd request-access --status` while pending or offline; or `Update your access request` with the same two lines when not approved
 5. `Register PDD MCP tools: pdd setup --yes` when a run without a terminal skipped them
 6. `Stage the runtime client: pdd update` when pre-staging failed although Node is ready
 7. `Start agents in Prompt Space (after access is approved): pdd setup --prompt-space` when a detected agent's global instruction file has no PDD block
@@ -138,6 +138,8 @@ Then come `Steps left, in order:` and numbered `<what>: <command>` lines in this
    - Antigravity: `pdd accounts add --provider agy`
 
 The flags keep each command free of terminal questions: `--web` makes `gh` print its code at once, and `--accept-terms` with a use case lets `pdd request-access` submit without asking. Account logins show their link and code only on a terminal, so those steps say `Needs a terminal`.
+
+The access request accepts the Terms of Service, so the person must agree before anyone runs it. Its step prints `<what>` alone, with no command on that line. Two lines follow, lined up with `<what>`: `Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.` and `Only after they say yes, run: pdd request-access --accept-terms --use-case personal`. The block never shows that command before the question.
 
 Every numbered step counts, the recommended ones too, because a fully set up machine has Prompt Interpreter access, Codex and Claude Code, a PDD Cloud account for each installed provider, and the Prompt Space default. The last line is `Setup incomplete: N steps left.` (`1 step left.` for one step).
 
@@ -163,7 +165,7 @@ Populates `ok`, `exit_code`, `summary: { issues, advisories }`, `checks`, `findi
 
 1. missing `git`, an old or missing Node.js, and missing `gh`, each with its install command
 2. the coding agent install step, as in setup, when Codex or Claude Code is not detected
-3. the GitHub sign-in and the access request, with their notes, when `gh` is not signed in
+3. the GitHub sign-in and the access request, with their notes, when `gh` is not signed in. The access request has `ask_first: true`, so an agent that reads the JSON also asks the person before it runs the command.
 4. `Check approval: pdd request-access --status` when `gh` is signed in but a detected agent's global instruction file has no PDD block
 5. `Start agents in Prompt Space (after access is approved): pdd setup --prompt-space` when a detected agent's global instruction file has no PDD block
 6. the account step, as in setup, for each installed provider that the local PDD Cloud state (`accounts-state.json`) does not list

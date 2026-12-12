@@ -958,7 +958,7 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
         "Step 6/6 — Next",
         "Steps left, in order:",
         "Sign in to GitHub: gh auth login",
-        "Request Prompt Interpreter access: pdd request-access",
+        "Request Prompt Interpreter access\n       Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.\n       Only after they say yes, run: pdd request-access --accept-terms --use-case personal\n",
         "`pdd doctor` checks the same list anytime.",
     ] {
         assert!(out.contains(needle), "missing {needle:?} in:\n{out}");

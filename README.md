@@ -82,7 +82,7 @@ After it installs PDD, your agent runs one command:
 pdd setup --yes --agent codex,claude
 ```
 
-Setup installs everything that needs no person: git, Node.js 22, the GitHub CLI, Codex, Claude Code, the `/pdd` skills, and the MCP tools. Then your agent runs the steps that need you with you, one at a time: GitHub sign-in, Prompt Interpreter access, PDD Cloud accounts, and the Prompt Space default. It shows you each code and link, and `pdd doctor` lists what is left.
+Setup installs everything that needs no person: git, Node.js 22, the GitHub CLI, Codex, Claude Code, the `/pdd` skills, and the MCP tools. Then your agent runs the steps that need you with you, one at a time: GitHub sign-in, Prompt Interpreter access, PDD Cloud accounts, and the Prompt Space default. It shows you each code and link, asks you to agree to the Terms of Service before it requests access, and `pdd doctor` lists what is left.
 
 <a id="autopilot-on-your-own-repository"></a>
 <a id="when-something-goes-wrong"></a>

@@ -147,7 +147,7 @@ Returned by read-only `pdd doctor [--json]`; never saved.
 | skill_roots | array | yes | Inspected [SkillRoot](#skillroot) health entries. |
 | mcp_registrations | array | yes | Inspected [McpRegistration](#mcpregistration) entries. |
 | findings | array | yes | Ordered `{ severity, code, message, remediation }` items; advisories keep `exit_code` `0`. |
-| next_steps | array | yes | Ordered `{ what, command, note? }` steps a person still needs, in the same order and words as the `pdd setup` `Next` block; `note` is present only when the person must act while the command runs (open a link, enter a code, accept terms); empty when setup is complete. |
+| next_steps | array | yes | Ordered `{ what, command, note?, ask_first? }` steps a person still needs, in the same order and words as the `pdd setup` `Next` block; `note` is present only when the person must act (open a link, enter a code, agree to the Terms of Service); `ask_first` is `true` only when the person must agree to the `note` before anyone runs `command`, and is absent otherwise; empty when setup is complete. |
 
 ### UninstallPlan
 Previewed by `pdd uninstall [--yes] [--dry-run] [--skills-dir PATH]` before removing PDD-managed files; never saved.

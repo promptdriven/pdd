@@ -489,8 +489,9 @@ fn incomplete_setup_ends_with_start_line_ordered_steps_and_the_same_steps_as_doc
     1. Install Claude Code (recommended): pdd setup --yes --agent claude
     2. Sign in to GitHub: gh auth login --web --git-protocol https --hostname github.com
        Open https://github.com/login/device and enter the code it prints.
-    3. Request Prompt Interpreter access: pdd request-access --accept-terms --use-case personal
-       This accepts the Terms of Service: https://promptdriven.ai/terms-of-service
+    3. Request Prompt Interpreter access
+       Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.
+       Only after they say yes, run: pdd request-access --accept-terms --use-case personal
     4. Start agents in Prompt Space (after access is approved): pdd setup --prompt-space
     5. Add a PDD Cloud account for pdd codex (recommended, after approval): pdd accounts add --provider codex --device-auth
        Needs a terminal: open https://auth.openai.com/codex/device and enter the code it prints.
@@ -532,7 +533,9 @@ Setup incomplete: 5 steps left.
                 "Request Prompt Interpreter access",
                 "pdd request-access --accept-terms --use-case personal"
             )
-            .with_note("This accepts the Terms of Service: https://promptdriven.ai/terms-of-service"),
+            .with_consent(
+                "Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree."
+            ),
             NextStep::new(
                 "Start agents in Prompt Space (after access is approved)",
                 "pdd setup --prompt-space"
@@ -570,6 +573,28 @@ Setup incomplete: 5 steps left.
         "Open https://github.com/login/device and enter the code it prints."
     );
     assert!(json["next_steps"][0].get("note").is_none(), "{json}");
+    assert!(json["next_steps"][0].get("ask_first").is_none(), "{json}");
+    assert_eq!(json["next_steps"][2]["ask_first"], true, "{json}");
+
+    // Neither setup nor doctor tells anyone to accept the Terms before the person agrees:
+    // the only line with `--accept-terms` comes right after the Terms question.
+    for out in [r.out.as_str(), text.as_str()] {
+        let lines: Vec<&str> = out.lines().collect();
+        let at: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].contains("--accept-terms"))
+            .collect();
+        assert_eq!(at.len(), 1, "{out}");
+        assert_eq!(
+            lines[at[0]].trim_start(),
+            "Only after they say yes, run: pdd request-access --accept-terms --use-case personal",
+            "{out}"
+        );
+        assert!(
+            lines[at[0] - 1]
+                .contains("https://promptdriven.ai/terms-of-service and ask them to agree."),
+            "{out}"
+        );
+    }
 }
 
 #[cfg(unix)]

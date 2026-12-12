@@ -50,13 +50,17 @@ pub fn detect_privilege(env: &BTreeMap<String, String>) -> Privilege {
 }
 
 /// One step a person still needs, printed as `<what>: <command>` with an optional
-/// note line for what the person does while the command runs.
+/// note line for what the person does while the command runs. A step with
+/// `ask_first` prints `<what>` alone, then the question, then the command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NextStep {
     pub what: String,
     pub command: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The person must say yes to the note before anyone runs the command.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ask_first: bool,
 }
 
 impl NextStep {
@@ -65,11 +69,19 @@ impl NextStep {
             what: what.into(),
             command: command.into(),
             note: None,
+            ask_first: false,
         }
     }
 
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.note = Some(note.into());
+        self
+    }
+
+    /// The command runs only after the person says yes to `question`.
+    pub fn with_consent(mut self, question: impl Into<String>) -> Self {
+        self.note = Some(question.into());
+        self.ask_first = true;
         self
     }
 }
@@ -83,8 +95,13 @@ pub const AGENT_GUIDE: [&str; 3] = [
 
 pub const TERMS_URL: &str = "https://promptdriven.ai/terms-of-service";
 
-/// Request command that works without a terminal; the note asks for the person's consent.
+/// Request command that works without a terminal. It accepts the Terms of Service,
+/// so its step asks the person to agree first.
 const REQUEST_ACCESS_COMMAND: &str = "pdd request-access --accept-terms --use-case personal";
+
+fn terms_question() -> String {
+    format!("Show the person the Terms of Service at {TERMS_URL} and ask them to agree.")
+}
 
 pub fn step_gh_login() -> NextStep {
     NextStep::new(
@@ -96,12 +113,12 @@ pub fn step_gh_login() -> NextStep {
 
 pub fn step_request_access() -> NextStep {
     NextStep::new("Request Prompt Interpreter access", REQUEST_ACCESS_COMMAND)
-        .with_note(format!("This accepts the Terms of Service: {TERMS_URL}"))
+        .with_consent(terms_question())
 }
 
 pub fn step_update_access_request() -> NextStep {
     NextStep::new("Update your access request", REQUEST_ACCESS_COMMAND)
-        .with_note(format!("This accepts the Terms of Service: {TERMS_URL}"))
+        .with_consent(terms_question())
 }
 
 pub fn step_check_approval() -> NextStep {
@@ -167,13 +184,25 @@ pub fn account_steps(installed: &[&str], has_account: impl Fn(&str) -> bool) -> 
 }
 
 /// Numbered `    N. <what>: <command>` lines, each note on its own line below `<what>`.
+/// An `ask_first` step never shows its command before the question.
 pub fn format_next_steps(steps: &[NextStep]) -> Vec<String> {
     let mut lines = Vec::new();
     for (idx, step) in steps.iter().enumerate() {
         let number = format!("{}. ", idx + 1);
-        lines.push(format!("    {number}{}: {}", step.what, step.command));
+        let pad = " ".repeat(number.len());
+        if step.ask_first {
+            lines.push(format!("    {number}{}", step.what));
+        } else {
+            lines.push(format!("    {number}{}: {}", step.what, step.command));
+        }
         if let Some(note) = &step.note {
-            lines.push(format!("    {}{note}", " ".repeat(number.len())));
+            lines.push(format!("    {pad}{note}"));
+        }
+        if step.ask_first {
+            lines.push(format!(
+                "    {pad}Only after they say yes, run: {}",
+                step.command
+            ));
         }
     }
     lines
@@ -858,11 +887,32 @@ mod tests {
                 "    1. Sign in to GitHub: gh auth login --web --git-protocol https --hostname github.com",
                 "       Open https://github.com/login/device and enter the code it prints.",
                 "    2. Start agents in Prompt Space (after access is approved): pdd setup --prompt-space",
-                "    3. Request Prompt Interpreter access: pdd request-access --accept-terms --use-case personal",
-                "       This accepts the Terms of Service: https://promptdriven.ai/terms-of-service",
+                "    3. Request Prompt Interpreter access",
+                "       Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.",
+                "       Only after they say yes, run: pdd request-access --accept-terms --use-case personal",
             ]
         );
         assert_eq!(steps_left_line(1), "Setup incomplete: 1 step left.");
         assert_eq!(steps_left_line(3), "Setup incomplete: 3 steps left.");
+    }
+
+    #[test]
+    fn access_steps_ask_the_person_to_agree_to_the_terms_before_the_command() {
+        for step in [step_request_access(), step_update_access_request()] {
+            assert!(step.ask_first, "{step:?}");
+            let lines = format_next_steps(std::slice::from_ref(&step));
+            assert_eq!(
+                lines,
+                vec![
+                    format!("    1. {}", step.what),
+                    "       Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.".to_string(),
+                    "       Only after they say yes, run: pdd request-access --accept-terms --use-case personal".to_string(),
+                ]
+            );
+            let json = serde_json::to_value(&step).unwrap();
+            assert_eq!(json["ask_first"], true, "{json}");
+        }
+        let plain = serde_json::to_value(step_gh_login()).unwrap();
+        assert!(plain.get("ask_first").is_none(), "{plain}");
     }
 }

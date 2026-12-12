@@ -67,7 +67,7 @@ sequenceDiagram
 
 - `pdd setup` installs `/pdd` and `/autopilot` into user skill roots carrying `.pdd-skill.json` markers, skips duplicate Claude Code plugin installs, and never copies skills into the target repository.
 - MCP registration previews per-agent TOML/JSON diffs (`--yes` answers every machine setup question, never the repository offer), while interactive Git worktrees offer a separate `[Y/n]` repository setup preview (`pdd init` runs it explicitly in scripts/CI).
-- Setup ends with a `Next` block of exact commands for the steps that need a person (`gh auth login --web --git-protocol https --hostname github.com`, `pdd request-access --accept-terms --use-case personal`, `pdd setup --prompt-space`, plus the recommended Codex or Claude Code install and PDD Cloud accounts) and the last line `Setup complete.` or `Setup incomplete: N steps left.`; the block tells an AI agent to run each step with the person, and `pdd doctor` lists the same steps.
+- Setup ends with a `Next` block of exact commands for the steps that need a person (`gh auth login --web --git-protocol https --hostname github.com`, `pdd request-access --accept-terms --use-case personal` only after the person agrees to the Terms of Service, `pdd setup --prompt-space`, plus the recommended Codex or Claude Code install and PDD Cloud accounts) and the last line `Setup complete.` or `Setup incomplete: N steps left.`; the block tells an AI agent to run each step with the person, and `pdd doctor` lists the same steps.
 - `pdd doctor` runs read-only host checks exiting `0` when healthy and `1` on actionable issues; `pdd install herdr` installs optional Herdr Mission-Control for multi-pane `/autopilot` orchestration.
 
 ### J2 — Author, lint, draw, Run preview, test, and prove (Built)

@@ -926,7 +926,7 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
         ),
         (
             CloudAccessStatus::Rejected,
-            "Update your access request: pdd request-access",
+            "Update your access request\n       Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.\n       Only after they say yes, run: pdd request-access --accept-terms --use-case personal\n",
         ),
         (
             CloudAccessStatus::Offline,
@@ -934,7 +934,7 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
         ),
         (
             CloudAccessStatus::Skipped,
-            "Request Prompt Interpreter access: pdd request-access",
+            "Request Prompt Interpreter access\n       Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.\n       Only after they say yes, run: pdd request-access --accept-terms --use-case personal\n",
         ),
     ] {
         let mut cloud_hook = |_: &mut Cursor<Vec<u8>>, _: &mut Vec<u8>| status;
