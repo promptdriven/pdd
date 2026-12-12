@@ -28,6 +28,24 @@ fn assert_github_safe_svg(svg: &str) {
     }
 }
 
+/// Full visible text of every `<text>` element, with its `<tspan>` runs joined.
+fn svg_texts(svg: &str) -> Vec<String> {
+    let doc = roxmltree::Document::parse(svg).expect("rendered SVG must be valid XML");
+    doc.descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "text")
+        .map(|n| {
+            n.descendants()
+                .filter(|d| d.is_text())
+                .filter_map(|d| d.text())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+fn has_text(texts: &[String], want: &str) -> bool {
+    texts.iter().any(|t| t == want)
+}
+
 #[test]
 fn ac1_grouped_required_optional_table_with_source_pill_and_compact_types() {
     let md = r#"# Room state transitions
@@ -91,6 +109,20 @@ fn ac1_grouped_required_optional_table_with_source_pill_and_compact_types() {
         assert!(first.svg.contains("day_consent_requests"));
         assert!(!first.svg.contains("more"));
 
+        // Names under the OPTIONAL band drop their trailing `?`; nullable pills keep theirs.
+        let texts = svg_texts(&first.svg);
+        for name in ["room_id", "board_seq", "day_consent_requests", "note"] {
+            assert!(has_text(&texts, name), "{theme:?}: missing row {name:?}");
+            let marked = format!("{name}?");
+            assert!(
+                !has_text(&texts, &marked),
+                "{theme:?}: {marked:?} must drop its `?` under the band"
+            );
+        }
+        for pill in ["int?", "object[]?", "str?"] {
+            assert!(has_text(&texts, pill), "{theme:?}: missing pill {pill:?}");
+        }
+
         // Verify exact model structure
         let LoadOutcome::Loaded(model) = load_prompt_str(
             Path::new("prompts/game/room.prompt.md"),
@@ -131,7 +163,7 @@ fn ac2_nested_object_and_array_rows_plus_depth_aware_literals_and_generics() {
 
 | Operation | Takes | Returns |
 |---|---|---|
-| `tally_votes` | `{ remaining_active_humans: array<{ principal_id: string, joined_order: integer }>, summary: { agree: int, disagree: int }, filter: "a, b: c", pairs: Map<string, int>, limit?: int }` | `{ entries: [{ prompt: text, meta: { level1: { deep_leaf: int } } }], nullable_box?: { code: string } \| null }` |
+| `tally_votes` | `{ remaining_active_humans: array<{ principal_id: string, joined_order: integer }>, summary: { agree: int, disagree: int, note?: text }, filter: "a, b: c", pairs: Map<string, int>, limit?: int }` | `{ entries: [{ prompt: text, meta: { level1: { deep_leaf: int } } }], nullable_box?: { code: string, hint?: text } \| null }` |
 
 </details>
 "#;
@@ -164,6 +196,19 @@ fn ac2_nested_object_and_array_rows_plus_depth_aware_literals_and_generics() {
     assert!(out.svg.contains("&quot;a, b: c&quot;"));
     assert!(out.svg.contains("Map&lt;string, int&gt;"));
     assert!(out.svg.contains("OPTIONAL (1)"));
+
+    // No band groups `↳` sub-rows, so optional sub-rows keep `?`, even under an optional parent.
+    let texts = svg_texts(&out.svg);
+    assert!(has_text(&texts, "↳ note?"), "texts: {texts:?}");
+    assert!(has_text(&texts, "↳ hint?"), "texts: {texts:?}");
+    assert!(has_text(&texts, "↳ agree"));
+    // Top-level optional rows under the band drop `?`.
+    assert!(has_text(&texts, "limit") && !has_text(&texts, "limit?"));
+    assert!(has_text(&texts, "nullable_box") && !has_text(&texts, "nullable_box?"));
+    assert!(
+        has_text(&texts, "object?"),
+        "nullable object pill keeps `?`"
+    );
 
     // Verify 2-level nesting cap: level1 is depth 2, so `{ deep_leaf: int }` stays in its pill
     let LoadOutcome::Loaded(model) = load_prompt_str(
@@ -258,7 +303,7 @@ fn ac4_fallbacks_stay_920px_and_wide_tables_expand_up_to_1120px() {
 
 | Operation | Takes | Returns |
 |---|---|---|
-| `untyped_obj` | `{ ok, item?, error? }` | `plain prose result` |
+| `placeholder_obj` | `{ ... }` | `plain prose result` |
 | `empty_obj` | `{}` | `single_token` |
 | `malformed` | `{ a: string` | `{ a: int } \| { b: text }` |
 | `top_array` | `[{ a: int }]` | [Order](../../contracts/orders.md#order) |
@@ -337,6 +382,126 @@ fn ac4_fallbacks_stay_920px_and_wide_tables_expand_up_to_1120px() {
     assert!(wide_out.svg.contains("| null"));
     assert!(wide_out.svg.contains("from deployment_request_record"));
     assert_github_safe_svg(&wide_out.svg);
+}
+
+#[test]
+fn ac4_untyped_and_mixed_object_cells_render_as_tables_with_empty_type_cells() {
+    let md = r#"# Login pool
+
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Interface
+
+| Operation | Takes | Returns |
+|---|---|---|
+| `acquire_lease` | `{ lease, env }` | `{ ok, item?, error? }` |
+| `draw_paths` | `{ cwd, paths: text[], out_dir? }` | `{ codex_home, auth_path, config_path }` |
+
+</details>
+"#;
+    let path = Path::new("prompts/cli/login-pool.prompt.md");
+    let LoadOutcome::Loaded(model) = load_prompt_str(path, md, &HashMap::new()).unwrap() else {
+        panic!("expected loaded model");
+    };
+
+    let field_shape = |kind: &CellKind| -> Vec<(String, bool, Option<String>)> {
+        let CellKind::Table(tbl) = kind else {
+            panic!("expected a structured table, got {kind:?}");
+        };
+        tbl.fields
+            .iter()
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    f.optional,
+                    f.type_pill.as_ref().map(|p| p.label.clone()),
+                )
+            })
+            .collect()
+    };
+    let row = |name: &str, optional: bool, pill: Option<&str>| {
+        (name.to_string(), optional, pill.map(str::to_string))
+    };
+
+    assert_eq!(
+        field_shape(&model.entries[0].takes.kind),
+        vec![row("lease", false, None), row("env", false, None)]
+    );
+    assert_eq!(
+        field_shape(&model.entries[0].returns.kind),
+        vec![
+            row("ok", false, None),
+            row("item", true, None),
+            row("error", true, None)
+        ]
+    );
+    assert_eq!(
+        field_shape(&model.entries[1].takes.kind),
+        vec![
+            row("cwd", false, None),
+            row("paths", false, Some("str[]")),
+            row("out_dir", true, None)
+        ]
+    );
+    assert_eq!(
+        field_shape(&model.entries[1].returns.kind),
+        vec![
+            row("codex_home", false, None),
+            row("auth_path", false, None),
+            row("config_path", false, None)
+        ]
+    );
+
+    for theme in [Theme::Auto, Theme::Light, Theme::Dark] {
+        let out = render_prompt_str(path, md, &HashMap::new(), theme)
+            .unwrap()
+            .expect("must render");
+        assert!(out.problems.is_empty(), "{theme:?}: {:?}", out.problems);
+        assert_eq!(out.crossings, 0);
+        assert!(out.width <= 1120, "width {}", out.width);
+        assert_github_safe_svg(&out.svg);
+
+        let texts = svg_texts(&out.svg);
+        for want in [
+            "2 req",
+            "1 req · 2 opt",
+            "2 req · 1 opt",
+            "3 req",
+            "OPTIONAL (2)",
+            "OPTIONAL (1)",
+            "str[]",
+        ] {
+            assert!(has_text(&texts, want), "{theme:?}: missing {want:?}");
+        }
+        for name in [
+            "lease",
+            "env",
+            "ok",
+            "item",
+            "error",
+            "cwd",
+            "paths",
+            "out_dir",
+            "codex_home",
+            "auth_path",
+            "config_path",
+        ] {
+            assert!(has_text(&texts, name), "{theme:?}: missing row {name:?}");
+            assert!(!has_text(&texts, &format!("{name}?")));
+        }
+        // Untyped rows draw no type pill, so no compact type label besides `paths` appears.
+        for pill in ["str", "int", "bool", "object", "num"] {
+            assert!(
+                !has_text(&texts, pill),
+                "{theme:?}: unexpected pill {pill:?}"
+            );
+        }
+        assert!(
+            !out.svg.contains("{ lease, env }"),
+            "untyped object must not fall back to a text box"
+        );
+    }
 }
 
 #[test]

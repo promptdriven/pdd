@@ -71,7 +71,7 @@
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="275.5" y="104.7">str</text><text x="759.5" y="136.2">str</text><text x="759.5" y="158.2">str</text><text x="759.5" y="180.2">str</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="145" y="105">command</text><text x="145" y="127">env</text><text x="145" y="149">platform</text><text x="145" y="171">arch</text><text x="145" y="193">root</text></g>
 <g font-size="11.5" class="f5"><text x="162" y="240">CliInvocation</text><text x="646" y="240">CliOutput</text><text x="170.3" y="318">InstallState</text></g>
-<g font-size="10.3" class="f1c"><text x="629" y="136.5">path<tspan font-weight="700" class="f18">?</tspan></text><text x="629" y="158.5">missing<tspan font-weight="700" class="f18">?</tspan></text><text x="629" y="180.5">unsupported<tspan font-weight="700" class="f18">?</tspan></text></g>
+<g font-size="10.3" class="f1c"><text x="629" y="136.5">path</text><text x="629" y="158.5">missing</text><text x="629" y="180.5">unsupported</text></g>
 <g font-size="11.5" class="fb"><text x="624.64" y="318">fs.stat</text><text x="772.32" y="318">process.spawn</text></g>
 </g>
 </svg>

@@ -75,7 +75,7 @@
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="267.58" y="104.7">str</text><text x="267.58" y="126.7">str</text><text x="267.58" y="148.7">str</text><text x="807.42" y="302.7">str</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="97.08" y="105">url</text><text x="97.08" y="127">drawing_path</text><text x="97.08" y="149">cwd</text><text x="97.08" y="171">look</text><text x="97.08" y="193">full_page</text><text x="97.08" y="303">report</text><text x="665.08" y="303">table</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="264.58" y="170.7">bool</text><text x="264.58" y="192.7">bool</text></g>
-<g font-size="10.3" class="f1c"><text x="97.08" y="234">chrome_path<tspan font-weight="700" class="f18">?</tspan></text></g>
+<g font-size="10.3" class="f1c"><text x="97.08" y="234">chrome_path</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="217.08" y="302.7">ScreenCompareResult</text></g>
 <g font-size="11.5" class="f5"><text x="682.08" y="159">ScreenCompareResult</text></g>
 <g font-size="11.5" class="fb"><text x="384.91" y="382">browser.snapshot</text><text x="579.49" y="382">fs.read</text></g>

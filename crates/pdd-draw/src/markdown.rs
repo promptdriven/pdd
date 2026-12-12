@@ -826,8 +826,11 @@ fn is_valid_field_name(name: &str) -> bool {
     {
         return !name[1..name.len() - 1].trim().is_empty();
     }
-    name.chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '$'))
+    // Unquoted names need 1 letter or digit, so placeholders like `{ ... }` stay plain text.
+    name.chars().any(char::is_alphanumeric)
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '$'))
 }
 
 fn parse_nested_type(
@@ -843,7 +846,7 @@ fn parse_nested_type(
     // Case 1: `{ ... }`
     if core.starts_with('{') && find_matching_close(core, 0) == Some(core.len() - 1) {
         let inner = core[1..core.len() - 1].trim();
-        let children = parse_object_fields(inner, depth + 1, false)?;
+        let children = parse_object_fields(inner, depth + 1)?;
         return Some((NestedObjectKind::Object { nullable }, children));
     }
     // Case 2: `[{ ... }]`
@@ -853,7 +856,7 @@ fn parse_nested_type(
             && find_matching_close(inside_arr, 0) == Some(inside_arr.len() - 1)
         {
             let inner = inside_arr[1..inside_arr.len() - 1].trim();
-            let children = parse_object_fields(inner, depth + 1, false)?;
+            let children = parse_object_fields(inner, depth + 1)?;
             return Some((NestedObjectKind::ArrayOfObjects { nullable }, children));
         }
     }
@@ -864,7 +867,7 @@ fn parse_nested_type(
             && find_matching_close(before_arr, 0) == Some(before_arr.len() - 1)
         {
             let inner = before_arr[1..before_arr.len() - 1].trim();
-            let children = parse_object_fields(inner, depth + 1, false)?;
+            let children = parse_object_fields(inner, depth + 1)?;
             return Some((NestedObjectKind::ArrayOfObjects { nullable }, children));
         }
     }
@@ -879,7 +882,7 @@ fn parse_nested_type(
                     && find_matching_close(inside, 0) == Some(inside.len() - 1)
                 {
                     let inner = inside[1..inside.len() - 1].trim();
-                    let children = parse_object_fields(inner, depth + 1, false)?;
+                    let children = parse_object_fields(inner, depth + 1)?;
                     return Some((NestedObjectKind::ArrayOfObjects { nullable }, children));
                 }
             }
@@ -888,11 +891,8 @@ fn parse_nested_type(
     None
 }
 
-fn parse_object_fields(
-    inner: &str,
-    depth: usize,
-    require_typed: bool,
-) -> Option<Vec<ParsedObjectField>> {
+/// Parse the entries of one `{ ... }` body. Entries without `:` are untyped fields.
+fn parse_object_fields(inner: &str, depth: usize) -> Option<Vec<ParsedObjectField>> {
     if inner.is_empty() {
         return None;
     }
@@ -901,7 +901,6 @@ fn parse_object_fields(
         return None;
     }
     let mut fields = Vec::with_capacity(entries.len());
-    let mut typed_count = 0usize;
     for entry in entries {
         if entry.is_empty() {
             return None;
@@ -921,7 +920,6 @@ fn parse_object_fields(
                 if rt.is_empty() {
                     return None;
                 }
-                typed_count += 1;
                 if let Some((nk, kids)) = parse_nested_type(rt, depth) {
                     (Some(rt.to_string()), Some(nk), kids)
                 } else {
@@ -937,9 +935,6 @@ fn parse_object_fields(
             nested_kind,
             children,
         });
-    }
-    if require_typed && typed_count == 0 {
-        return None;
     }
     Some(fields)
 }
@@ -989,9 +984,10 @@ fn parse_trailing_qualifiers(tail: &str) -> Option<(Option<String>, Option<Strin
     Some((source, union_suffix))
 }
 
-/// Depth-aware parser for typed object cells `{ field: type, ... } (from ...) | null`.
-/// Returns `None` for non-objects, empty `{}`, purely untyped `{ a, b }`, top-level object unions,
-/// or malformed syntax so the caller falls back cleanly to a plain text or contract-pill box.
+/// Depth-aware parser for object cells `{ field: type, field, ... } (from ...) | null`.
+/// Any object with 1 or more valid fields parses, typed or not; untyped fields keep `raw_type: None`.
+/// Returns `None` for non-objects, empty `{}`, top-level object unions, or malformed syntax so the
+/// caller falls back cleanly to a plain text or contract-pill box.
 pub fn parse_object_cell(plain_text: &str) -> Option<ParsedObjectCell> {
     let t = plain_text.trim();
     if !t.starts_with('{') {
@@ -1001,7 +997,7 @@ pub fn parse_object_cell(plain_text: &str) -> Option<ParsedObjectCell> {
     let inner = t[1..close].trim();
     let tail = t[close + 1..].trim();
     let (source, union_suffix) = parse_trailing_qualifiers(tail)?;
-    let fields = parse_object_fields(inner, 0, true)?;
+    let fields = parse_object_fields(inner, 0)?;
     Some(ParsedObjectCell {
         source,
         union_suffix,

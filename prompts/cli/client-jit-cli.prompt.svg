@@ -1,109 +1,133 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1054" height="602" viewBox="0 0 1054 602" role="img"><title>Inputs, outputs and dependencies of cli/client-jit-cli</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.fw{fill:#F1F5F9}.fz{fill:#334155}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.sx{stroke:#CBD5E1}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.fw{fill:#1C2128}.fz{fill:#C9D1D9}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.sx{stroke:#3D444D}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
-<rect x="0.5" y="0.5" width="1053" height="601" rx="12" class="f14 s1a"/>
-<rect x="326.72" y="23" width="282" height="482" rx="10" class="f10" opacity="0.07"/>
-<rect x="325.72" y="20" width="284" height="482" rx="10" class="f1g s1b"/>
-<path d="M325.72 56V30A10 10 0 0 1 335.72 20H599.72A10 10 0 0 1 609.72 30V56Z" class="f10"/>
-<rect x="361.72" y="123" width="127" height="18" rx="9" class="fe sf"/>
-<circle cx="371.72" cy="132" r="6" class="fd"/>
-<line x1="325.72" y1="191" x2="609.72" y2="191" class="s1a"/>
-<line x1="325.72" y1="323" x2="609.72" y2="323" class="s1a"/>
-<line x1="325.72" y1="433" x2="609.72" y2="433" class="s1a"/>
-<rect x="361.72" y="467" width="133.4" height="18" rx="9" class="fe sf"/>
-<circle cx="371.72" cy="476" r="6" class="fd"/>
-<rect x="52.28" y="110.5" width="235.44" height="26" rx="13" class="f2 s3"/>
-<circle cx="66.28" cy="123.5" r="8" class="f1"/>
-<rect x="52.28" y="244" width="235.44" height="26" rx="6" class="f1e s1b"/>
-<rect x="52.28" y="357.5" width="235.44" height="41" rx="6" class="f1e s1b"/>
-<rect x="52.28" y="447" width="235.44" height="41" rx="6" class="f1e s1b"/>
-<rect x="647.72" y="66" width="354" height="115" rx="7" class="f1g"/>
-<path d="M647.72 90V73A7 7 0 0 1 654.72 66H994.72A7 7 0 0 1 1001.72 73V90Z" class="f1m"/>
-<line x1="647.72" y1="90" x2="1001.72" y2="90" class="s1b"/>
-<rect x="647.72" y="90" width="354" height="22" class="f1g"/>
-<rect x="647.72" y="112" width="354" height="22" class="f1l"/>
-<rect x="946.72" y="115" width="45" height="16" rx="4" class="fe sf"/>
-<rect x="647.72" y="134" width="354" height="22" class="f1g"/>
-<rect x="952.72" y="137" width="39" height="16" rx="4" class="f2 s3"/>
-<path d="M647.72 156H1001.72V174A7 7 0 0 1 994.72 181H654.72A7 7 0 0 1 647.72 174Z" class="f1l"/>
-<rect x="952.72" y="159" width="39" height="16" rx="4" class="f2 s3"/>
-<rect x="647.72" y="66" width="354" height="115" rx="7" fill="none" class="s1b"/>
-<rect x="647.72" y="201" width="354" height="112" rx="7" class="f1g"/>
-<path d="M647.72 225V208A7 7 0 0 1 654.72 201H994.72A7 7 0 0 1 1001.72 208V225Z" class="f1m"/>
-<line x1="647.72" y1="225" x2="1001.72" y2="225" class="s1b"/>
-<rect x="647.72" y="225" width="354" height="22" class="f1g"/>
-<rect x="756.72" y="228" width="235" height="16" rx="4" class="fw sx"/>
-<rect x="647.72" y="247" width="354" height="19" class="f1m"/>
-<line x1="647.72" y1="247" x2="1001.72" y2="247" class="s1b"/>
-<line x1="647.72" y1="266" x2="1001.72" y2="266" class="s1a"/>
-<rect x="647.72" y="266" width="354" height="22" class="f1g"/>
-<path d="M647.72 288H1001.72V306A7 7 0 0 1 994.72 313H654.72A7 7 0 0 1 647.72 306Z" class="f1l"/>
-<rect x="647.72" y="201" width="354" height="112" rx="7" fill="none" class="s1b"/>
-<rect x="647.72" y="333" width="354" height="90" rx="7" class="f1g"/>
-<path d="M647.72 357V340A7 7 0 0 1 654.72 333H994.72A7 7 0 0 1 1001.72 340V357Z" class="f1m"/>
-<line x1="647.72" y1="357" x2="1001.72" y2="357" class="s1b"/>
-<rect x="647.72" y="357" width="354" height="22" class="f1g"/>
-<rect x="711.72" y="360" width="280" height="16" rx="4" class="fw sx"/>
-<rect x="647.72" y="379" width="354" height="19" class="f1m"/>
-<line x1="647.72" y1="379" x2="1001.72" y2="379" class="s1b"/>
-<line x1="647.72" y1="398" x2="1001.72" y2="398" class="s1a"/>
-<path d="M647.72 398H1001.72V416A7 7 0 0 1 994.72 423H654.72A7 7 0 0 1 647.72 416Z" class="f1g"/>
-<rect x="647.72" y="333" width="354" height="90" rx="7" fill="none" class="s1b"/>
-<rect x="647.72" y="443" width="354" height="49" rx="7" class="f1g"/>
-<path d="M647.72 467V450A7 7 0 0 1 654.72 443H994.72A7 7 0 0 1 1001.72 450V467Z" class="f1m"/>
-<line x1="647.72" y1="467" x2="1001.72" y2="467" class="s1b"/>
-<path d="M647.72 467H1001.72V485A7 7 0 0 1 994.72 492H654.72A7 7 0 0 1 647.72 485Z" class="f1g"/>
-<rect x="958.72" y="470" width="33" height="16" rx="4" class="f8 s9"/>
-<rect x="647.72" y="443" width="354" height="49" rx="7" fill="none" class="s1b"/>
-<rect x="20" y="532" width="529.72" height="50" rx="10" class="f1g s1b"/>
-<rect x="142.3" y="544" width="159.04" height="26" rx="13" class="f2 s3"/>
-<circle cx="156.3" cy="557" r="8" class="f1"/>
-<rect x="565.72" y="532" width="468.28" height="50" rx="10" class="f1g s1b"/>
-<rect x="728.55" y="544" width="140.73" height="26" rx="13" class="f8 s9"/>
-<circle cx="742.55" cy="557" r="8" class="f7"/>
-<rect x="877.27" y="544" width="140.73" height="26" rx="13" class="f8 s9"/>
-<circle cx="891.27" cy="557" r="8" class="f7"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="922" height="753" viewBox="0 0 922 753" role="img"><title>Inputs, outputs and dependencies of cli/client-jit-cli</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.fw{fill:#F1F5F9}.fz{fill:#334155}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.sx{stroke:#CBD5E1}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.fw{fill:#1C2128}.fz{fill:#C9D1D9}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.sx{stroke:#3D444D}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="921" height="752" rx="12" class="f14 s1a"/>
+<rect x="227" y="23" width="282" height="633" rx="10" class="f10" opacity="0.07"/>
+<rect x="226" y="20" width="284" height="633" rx="10" class="f1g s1b"/>
+<path d="M226 56V30A10 10 0 0 1 236 20H500A10 10 0 0 1 510 30V56Z" class="f10"/>
+<rect x="262" y="123" width="127" height="18" rx="9" class="fe sf"/>
+<circle cx="272" cy="132" r="6" class="fd"/>
+<line x1="226" y1="191" x2="510" y2="191" class="s1a"/>
+<line x1="226" y1="323" x2="510" y2="323" class="s1a"/>
+<line x1="226" y1="477" x2="510" y2="477" class="s1a"/>
+<rect x="262" y="564.5" width="133.4" height="18" rx="9" class="fe sf"/>
+<circle cx="272" cy="573.5" r="6" class="fd"/>
+<rect x="20" y="110.5" width="168" height="26" rx="13" class="f2 s3"/>
+<circle cx="34" cy="123.5" r="8" class="f1"/>
+<rect x="20" y="232.5" width="168" height="49" rx="7" class="f1h"/>
+<path d="M20 256.5V239.5A7 7 0 0 1 27 232.5H181A7 7 0 0 1 188 239.5V256.5Z" class="f1j"/>
+<line x1="20" y1="256.5" x2="188" y2="256.5" class="s1b"/>
+<path d="M20 256.5H188V274.5A7 7 0 0 1 181 281.5H27A7 7 0 0 1 20 274.5Z" class="f1h"/>
+<rect x="20" y="232.5" width="168" height="49" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="333" width="168" height="134" rx="7" class="f1h"/>
+<path d="M20 357V340A7 7 0 0 1 27 333H181A7 7 0 0 1 188 340V357Z" class="f1j"/>
+<line x1="20" y1="357" x2="188" y2="357" class="s1b"/>
+<rect x="20" y="357" width="168" height="22" class="f1h"/>
+<rect x="20" y="379" width="168" height="22" class="f1i"/>
+<rect x="20" y="401" width="168" height="19" class="f1j"/>
+<line x1="20" y1="401" x2="188" y2="401" class="s1b"/>
+<line x1="20" y1="420" x2="188" y2="420" class="s1a"/>
+<rect x="20" y="420" width="168" height="22" class="f1h"/>
+<path d="M20 442H188V460A7 7 0 0 1 181 467H27A7 7 0 0 1 20 460Z" class="f1i"/>
+<rect x="20" y="333" width="168" height="134" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="487" width="168" height="156" rx="7" class="f1h"/>
+<path d="M20 511V494A7 7 0 0 1 27 487H181A7 7 0 0 1 188 494V511Z" class="f1j"/>
+<line x1="20" y1="511" x2="188" y2="511" class="s1b"/>
+<rect x="20" y="511" width="168" height="22" class="f1h"/>
+<rect x="20" y="533" width="168" height="22" class="f1i"/>
+<rect x="20" y="555" width="168" height="22" class="f1h"/>
+<rect x="20" y="577" width="168" height="19" class="f1j"/>
+<line x1="20" y1="577" x2="188" y2="577" class="s1b"/>
+<line x1="20" y1="596" x2="188" y2="596" class="s1a"/>
+<rect x="20" y="596" width="168" height="22" class="f1h"/>
+<path d="M20 618H188V636A7 7 0 0 1 181 643H27A7 7 0 0 1 20 636Z" class="f1i"/>
+<rect x="20" y="487" width="168" height="156" rx="7" fill="none" class="s1b"/>
+<rect x="548" y="66" width="354" height="115" rx="7" class="f1g"/>
+<path d="M548 90V73A7 7 0 0 1 555 66H895A7 7 0 0 1 902 73V90Z" class="f1m"/>
+<line x1="548" y1="90" x2="902" y2="90" class="s1b"/>
+<rect x="548" y="90" width="354" height="22" class="f1g"/>
+<rect x="548" y="112" width="354" height="22" class="f1l"/>
+<rect x="847" y="115" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="548" y="134" width="354" height="22" class="f1g"/>
+<rect x="853" y="137" width="39" height="16" rx="4" class="f2 s3"/>
+<path d="M548 156H902V174A7 7 0 0 1 895 181H555A7 7 0 0 1 548 174Z" class="f1l"/>
+<rect x="853" y="159" width="39" height="16" rx="4" class="f2 s3"/>
+<rect x="548" y="66" width="354" height="115" rx="7" fill="none" class="s1b"/>
+<rect x="548" y="201" width="354" height="112" rx="7" class="f1g"/>
+<path d="M548 225V208A7 7 0 0 1 555 201H895A7 7 0 0 1 902 208V225Z" class="f1m"/>
+<line x1="548" y1="225" x2="902" y2="225" class="s1b"/>
+<rect x="548" y="225" width="354" height="22" class="f1g"/>
+<rect x="657" y="228" width="235" height="16" rx="4" class="fw sx"/>
+<rect x="548" y="247" width="354" height="19" class="f1m"/>
+<line x1="548" y1="247" x2="902" y2="247" class="s1b"/>
+<line x1="548" y1="266" x2="902" y2="266" class="s1a"/>
+<rect x="548" y="266" width="354" height="22" class="f1g"/>
+<path d="M548 288H902V306A7 7 0 0 1 895 313H555A7 7 0 0 1 548 306Z" class="f1l"/>
+<rect x="548" y="201" width="354" height="112" rx="7" fill="none" class="s1b"/>
+<rect x="548" y="355" width="354" height="90" rx="7" class="f1g"/>
+<path d="M548 379V362A7 7 0 0 1 555 355H895A7 7 0 0 1 902 362V379Z" class="f1m"/>
+<line x1="548" y1="379" x2="902" y2="379" class="s1b"/>
+<rect x="548" y="379" width="354" height="22" class="f1g"/>
+<rect x="612" y="382" width="280" height="16" rx="4" class="fw sx"/>
+<rect x="548" y="401" width="354" height="19" class="f1m"/>
+<line x1="548" y1="401" x2="902" y2="401" class="s1b"/>
+<line x1="548" y1="420" x2="902" y2="420" class="s1a"/>
+<path d="M548 420H902V438A7 7 0 0 1 895 445H555A7 7 0 0 1 548 438Z" class="f1g"/>
+<rect x="548" y="355" width="354" height="90" rx="7" fill="none" class="s1b"/>
+<rect x="548" y="540.5" width="354" height="49" rx="7" class="f1g"/>
+<path d="M548 564.5V547.5A7 7 0 0 1 555 540.5H895A7 7 0 0 1 902 547.5V564.5Z" class="f1m"/>
+<line x1="548" y1="564.5" x2="902" y2="564.5" class="s1b"/>
+<path d="M548 564.5H902V582.5A7 7 0 0 1 895 589.5H555A7 7 0 0 1 548 582.5Z" class="f1g"/>
+<rect x="859" y="567.5" width="33" height="16" rx="4" class="f8 s9"/>
+<rect x="548" y="540.5" width="354" height="49" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="683" width="399.81" height="50" rx="10" class="f1g s1b"/>
+<rect x="142.3" y="695" width="159.04" height="26" rx="13" class="f2 s3"/>
+<circle cx="156.3" cy="708" r="8" class="f1"/>
+<rect x="435.81" y="683" width="466.19" height="50" rx="10" class="f1g s1b"/>
+<rect x="598.64" y="695" width="139.68" height="26" rx="13" class="f8 s9"/>
+<circle cx="612.64" cy="708" r="8" class="f7"/>
+<rect x="746.32" y="695" width="139.68" height="26" rx="13" class="f8 s9"/>
+<circle cx="760.32" cy="708" r="8" class="f7"/>
 <g fill="none" stroke-width="1.5">
-<path d="M287.72 123.5H317.72" class="s0"/>
-<path d="M587.72 502V524" class="s6"/>
-<path d="M287.72 257H317.72M287.72 378H317.72M287.72 467.5H317.72M609.72 123.5H639.72M609.72 257H639.72M609.72 378H639.72M609.72 467.5H639.72M437.72 502V524" class="s1d"/>
+<path d="M188 123.5H218" class="s0"/>
+<path d="M472.91 653V675" class="s6"/>
+<path d="M188 257H218M188 400H218M188 565H218M510 123.5H540M510 257H540M510 400H540M510 565H540M322.91 653V675" class="s1d"/>
 </g>
-<path d="M324.72 123.5l-8 -5v10z" class="f0"/>
-<path d="M587.72 531l-5 -8h10z" class="f6"/>
-<path d="M324.72 257l-8 -5v10zM324.72 378l-8 -5v10zM324.72 467.5l-8 -5v10zM437.72 531l-5 -8h10zM646.72 123.5l-8 -5v10zM646.72 257l-8 -5v10zM646.72 378l-8 -5v10zM646.72 467.5l-8 -5v10z" class="f1d"/>
-<circle cx="287.72" cy="123.5" r="3" class="f0"/>
-<circle cx="287.72" cy="257" r="3" class="f1d"/>
-<circle cx="287.72" cy="378" r="3" class="f1d"/>
-<circle cx="287.72" cy="467.5" r="3" class="f1d"/>
-<circle cx="609.72" cy="123.5" r="3" class="f1d"/>
-<circle cx="609.72" cy="257" r="3" class="f1d"/>
-<circle cx="609.72" cy="378" r="3" class="f1d"/>
-<circle cx="609.72" cy="467.5" r="3" class="f1d"/>
-<circle cx="437.72" cy="502" r="3" class="f1d"/>
-<circle cx="587.72" cy="502" r="3" class="f6"/>
+<path d="M225 123.5l-8 -5v10z" class="f0"/>
+<path d="M472.91 682l-5 -8h10z" class="f6"/>
+<path d="M225 257l-8 -5v10zM225 400l-8 -5v10zM225 565l-8 -5v10zM322.91 682l-5 -8h10zM547 123.5l-8 -5v10zM547 257l-8 -5v10zM547 400l-8 -5v10zM547 565l-8 -5v10z" class="f1d"/>
+<circle cx="188" cy="123.5" r="3" class="f0"/>
+<circle cx="188" cy="257" r="3" class="f1d"/>
+<circle cx="188" cy="400" r="3" class="f1d"/>
+<circle cx="188" cy="565" r="3" class="f1d"/>
+<circle cx="510" cy="123.5" r="3" class="f1d"/>
+<circle cx="510" cy="257" r="3" class="f1d"/>
+<circle cx="510" cy="400" r="3" class="f1d"/>
+<circle cx="510" cy="565" r="3" class="f1d"/>
+<circle cx="322.91" cy="653" r="3" class="f1d"/>
+<circle cx="472.91" cy="653" r="3" class="f6"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
-<g font-size="11.5" text-anchor="end" class="f12"><text x="593.72" y="43">4 operations</text></g>
-<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="371.72" y="135">P</text><text x="371.72" y="479">P</text></g>
-<g font-size="11" font-weight="700" class="f15"><text x="339.72" y="115">1</text><text x="339.72" y="261.5">2</text><text x="339.72" y="382.5">3</text><text x="339.72" y="459">4</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="52.28" y="43">INPUTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="647.72" y="43">OUTPUTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="66.28" y="127">C</text><text x="156.3" y="560.5">C</text></g>
-<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="991.72" y="81.5">4 req</text><text x="991.72" y="216.5">1 req · 2 opt</text><text x="991.72" y="348.5">1 req · 1 opt</text><text x="991.72" y="458.5">1 req</text></g>
-<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="658.72" y="259.8">OPTIONAL (2)</text><text x="658.72" y="391.8">OPTIONAL (1)</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="561">CONTRACTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="581.72" y="561">EXTERNAL PORTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="742.55" y="560.5">E</text><text x="891.27" y="560.5">E</text></g>
+<g font-size="11.5" text-anchor="end" class="f12"><text x="494" y="43">4 operations</text></g>
+<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="272" y="135">P</text><text x="272" y="576.5">P</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="240" y="115">1</text><text x="240" y="261.5">2</text><text x="240" y="404.5">3</text><text x="240" y="556.5">4</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="20" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="548" y="43">OUTPUTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="34" y="127">C</text><text x="156.3" y="711.5">C</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="178" y="248">1 req</text><text x="178" y="348.5">2 req · 2 opt</text><text x="178" y="502.5">3 req · 2 opt</text><text x="892" y="81.5">4 req</text><text x="892" y="216.5">1 req · 2 opt</text><text x="892" y="370.5">1 req · 1 opt</text><text x="892" y="556">1 req</text></g>
+<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="31" y="413.8">OPTIONAL (2)</text><text x="31" y="589.8">OPTIONAL (2)</text><text x="559" y="259.8">OPTIONAL (2)</text><text x="559" y="413.8">OPTIONAL (1)</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="712">CONTRACTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="451.81" y="712">EXTERNAL PORTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="612.64" y="711.5">E</text><text x="760.32" y="711.5">E</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
-<g font-size="13.5" font-weight="700" class="f11"><text x="341.72" y="43">cli/client-jit-cli</text></g>
-<g font-size="10" class="fh"><text x="382.72" y="135.5">command-catalog</text><text x="382.72" y="479.5">secret-redaction</text></g>
-<g font-size="12" font-weight="700" class="f19"><text x="361.72" y="115">jit_request_for_plan</text><text x="361.72" y="261.5">check_node</text><text x="361.72" y="382.5">locate_bridge</text><text x="361.72" y="459">run_jit</text></g>
-<g font-size="11.5" class="f5"><text x="80.28" y="127.5">CliInvocation</text><text x="170.3" y="561">RuntimeBinding</text></g>
-<g font-size="11.5" class="f13"><text x="63.28" y="261">{ env }</text><text x="63.28" y="374.5">{ env, cwd, package_root?,</text><text x="63.28" y="389.5">current_exe? }</text><text x="63.28" y="464">{ request, cwd, env,</text><text x="63.28" y="479">package_root?, current_exe? }</text></g>
-<g font-size="10.5" font-weight="700" class="f19"><text x="658.72" y="105">command</text><text x="658.72" y="127">args</text><text x="658.72" y="149">json</text><text x="658.72" y="171">offline</text><text x="658.72" y="240">status</text><text x="658.72" y="372">status</text><text x="658.72" y="482">exit_code</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="969.22" y="126.7">str[]</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="972.22" y="148.7">bool</text><text x="972.22" y="170.7">bool</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="874.22" y="239.7">&quot;supported&quot; | &quot;missing&quot; | &quot;too_old&quot;</text><text x="851.72" y="371.7">&quot;found&quot; | &quot;override_missing&quot; | &quot;not_found&quot;</text></g>
-<g font-size="10.3" class="f1c"><text x="658.72" y="281">path<tspan font-weight="700" class="f18">?</tspan></text><text x="658.72" y="303">version<tspan font-weight="700" class="f18">?</tspan></text><text x="658.72" y="413">path<tspan font-weight="700" class="f18">?</tspan></text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="975.22" y="481.7">int</text></g>
-<g font-size="11.5" class="fb"><text x="756.55" y="561">process.spawn</text><text x="905.27" y="561">fs.stat</text></g>
+<g font-size="13.5" font-weight="700" class="f11"><text x="242" y="43">cli/client-jit-cli</text></g>
+<g font-size="10" class="fh"><text x="283" y="135.5">command-catalog</text><text x="283" y="577">secret-redaction</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="262" y="115">jit_request_for_plan</text><text x="262" y="261.5">check_node</text><text x="262" y="404.5">locate_bridge</text><text x="262" y="556.5">run_jit</text></g>
+<g font-size="11.5" class="f5"><text x="48" y="127.5">CliInvocation</text><text x="170.3" y="712">RuntimeBinding</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="31" y="271.5">env</text><text x="31" y="372">env</text><text x="31" y="394">cwd</text><text x="31" y="526">request</text><text x="31" y="548">cwd</text><text x="31" y="570">env</text><text x="559" y="105">command</text><text x="559" y="127">args</text><text x="559" y="149">json</text><text x="559" y="171">offline</text><text x="559" y="240">status</text><text x="559" y="394">status</text><text x="559" y="579.5">exit_code</text></g>
+<g font-size="10.3" class="f1c"><text x="31" y="435">package_root</text><text x="31" y="457">current_exe</text><text x="31" y="611">package_root</text><text x="31" y="633">current_exe</text><text x="559" y="281">path</text><text x="559" y="303">version</text><text x="559" y="435">path</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="869.5" y="126.7">str[]</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="872.5" y="148.7">bool</text><text x="872.5" y="170.7">bool</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="774.5" y="239.7">&quot;supported&quot; | &quot;missing&quot; | &quot;too_old&quot;</text><text x="752" y="393.7">&quot;found&quot; | &quot;override_missing&quot; | &quot;not_found&quot;</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="875.5" y="579.2">int</text></g>
+<g font-size="11.5" class="fb"><text x="626.64" y="712">process.spawn</text><text x="774.32" y="712">fs.stat</text></g>
 </g>
 </svg>

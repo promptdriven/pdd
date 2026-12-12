@@ -968,10 +968,16 @@ pub fn load_prompt_str(
     })))
 }
 
+/// Only nested `↳` rows end in `?`: top-level optional rows sit under the `OPTIONAL (M)` band,
+/// which already says optional. A `?` inside a type pill means nullable and is unaffected.
+pub(crate) fn shows_optional_mark(depth: usize, optional: bool) -> bool {
+    optional && depth > 0
+}
+
 fn push_table_expected(tbl: &StructuredTable, out: &mut Vec<String>) {
-    fn walk_fields(fields: &[TableField], out: &mut Vec<String>) {
+    fn walk_fields(fields: &[TableField], depth: usize, out: &mut Vec<String>) {
         for f in fields {
-            if f.optional {
+            if shows_optional_mark(depth, f.optional) {
                 out.push(format!("{}?", f.name));
             } else {
                 out.push(f.name.clone());
@@ -979,7 +985,7 @@ fn push_table_expected(tbl: &StructuredTable, out: &mut Vec<String>) {
             if let Some(pill) = &f.type_pill {
                 out.push(pill.label.clone());
             }
-            walk_fields(&f.children, out);
+            walk_fields(&f.children, depth + 1, out);
         }
     }
     if let Some(src) = &tbl.source {
@@ -988,7 +994,7 @@ fn push_table_expected(tbl: &StructuredTable, out: &mut Vec<String>) {
     if let Some(suf) = &tbl.union_suffix {
         out.push(suf.clone());
     }
-    walk_fields(&tbl.fields, out);
+    walk_fields(&tbl.fields, 0, out);
 }
 
 /// Every value from the Markdown that must appear on the card, in full.

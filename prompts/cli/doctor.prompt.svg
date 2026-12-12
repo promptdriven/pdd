@@ -1,121 +1,139 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="640" viewBox="0 0 920 640" role="img"><title>Inputs, outputs and dependencies of cli/doctor</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
-<rect x="0.5" y="0.5" width="919" height="639" rx="12" class="f14 s1a"/>
-<rect x="330.68" y="23" width="304" height="472" rx="10" class="f10" opacity="0.07"/>
-<rect x="329.68" y="20" width="306" height="472" rx="10" class="f1g s1b"/>
-<path d="M329.68 56V30A10 10 0 0 1 339.68 20H625.68A10 10 0 0 1 635.68 30V56Z" class="f10"/>
-<rect x="365.68" y="83.5" width="107.8" height="18" rx="9" class="fe sf"/>
-<circle cx="375.68" cy="92.5" r="6" class="fd"/>
-<rect x="479.48" y="83.5" width="127" height="18" rx="9" class="fe sf"/>
-<circle cx="489.48" cy="92.5" r="6" class="fd"/>
-<rect x="365.68" y="105.5" width="120.6" height="18" rx="9" class="fe sf"/>
-<circle cx="375.68" cy="114.5" r="6" class="fd"/>
-<rect x="492.28" y="105.5" width="127" height="18" rx="9" class="fe sf"/>
-<circle cx="502.28" cy="114.5" r="6" class="fd"/>
-<line x1="329.68" y1="134" x2="635.68" y2="134" class="s1a"/>
-<line x1="329.68" y1="203" x2="635.68" y2="203" class="s1a"/>
-<line x1="329.68" y1="379" x2="635.68" y2="379" class="s1a"/>
-<rect x="78.32" y="74.5" width="213.36" height="41" rx="6" class="f1e s1b"/>
-<rect x="78.32" y="155.5" width="213.36" height="26" rx="6" class="f1e s1b"/>
-<rect x="78.32" y="213" width="213.36" height="156" rx="7" class="f1h"/>
-<path d="M78.32 237V220A7 7 0 0 1 85.32 213H284.68A7 7 0 0 1 291.68 220V237Z" class="f1j"/>
-<line x1="78.32" y1="237" x2="291.68" y2="237" class="s1b"/>
-<rect x="78.32" y="237" width="213.36" height="22" class="f1h"/>
-<rect x="78.32" y="259" width="213.36" height="22" class="f1i"/>
-<rect x="78.32" y="281" width="213.36" height="22" class="f1h"/>
-<rect x="242.68" y="284" width="39" height="16" rx="4" class="f2 s3"/>
-<rect x="78.32" y="303" width="213.36" height="19" class="f1j"/>
-<line x1="78.32" y1="303" x2="291.68" y2="303" class="s1b"/>
-<line x1="78.32" y1="322" x2="291.68" y2="322" class="s1a"/>
-<rect x="78.32" y="322" width="213.36" height="22" class="f1h"/>
-<path d="M78.32 344H291.68V362A7 7 0 0 1 284.68 369H85.32A7 7 0 0 1 78.32 362Z" class="f1i"/>
-<rect x="78.32" y="213" width="213.36" height="156" rx="7" fill="none" class="s1b"/>
-<rect x="78.32" y="389" width="213.36" height="93" rx="7" class="f1h"/>
-<path d="M78.32 413V396A7 7 0 0 1 85.32 389H284.68A7 7 0 0 1 291.68 396V413Z" class="f1j"/>
-<line x1="78.32" y1="413" x2="291.68" y2="413" class="s1b"/>
-<rect x="78.32" y="413" width="213.36" height="22" class="f1h"/>
-<rect x="78.32" y="435" width="213.36" height="22" class="f1i"/>
-<rect x="242.68" y="438" width="39" height="16" rx="4" class="f2 s3"/>
-<path d="M78.32 457H291.68V475A7 7 0 0 1 284.68 482H85.32A7 7 0 0 1 78.32 475Z" class="f1h"/>
-<rect x="242.68" y="460" width="39" height="16" rx="4" class="f2 s3"/>
-<rect x="78.32" y="389" width="213.36" height="93" rx="7" fill="none" class="s1b"/>
-<rect x="673.68" y="82" width="168" height="26" rx="13" class="f2 s3"/>
-<circle cx="687.68" cy="95" r="8" class="f1"/>
-<rect x="673.68" y="144" width="168" height="49" rx="7" class="f1g"/>
-<path d="M673.68 168V151A7 7 0 0 1 680.68 144H834.68A7 7 0 0 1 841.68 151V168Z" class="f1m"/>
-<line x1="673.68" y1="168" x2="841.68" y2="168" class="s1b"/>
-<path d="M673.68 168H841.68V186A7 7 0 0 1 834.68 193H680.68A7 7 0 0 1 673.68 186Z" class="f1g"/>
-<rect x="798.68" y="171" width="33" height="16" rx="4" class="fe sf"/>
-<rect x="673.68" y="144" width="168" height="49" rx="7" fill="none" class="s1b"/>
-<rect x="673.68" y="244.5" width="168" height="93" rx="7" class="f1g"/>
-<path d="M673.68 268.5V251.5A7 7 0 0 1 680.68 244.5H834.68A7 7 0 0 1 841.68 251.5V268.5Z" class="f1m"/>
-<line x1="673.68" y1="268.5" x2="841.68" y2="268.5" class="s1b"/>
-<rect x="673.68" y="268.5" width="168" height="22" class="f1g"/>
-<rect x="798.68" y="271.5" width="33" height="16" rx="4" class="f8 s9"/>
-<rect x="673.68" y="290.5" width="168" height="22" class="f1l"/>
-<path d="M673.68 312.5H841.68V330.5A7 7 0 0 1 834.68 337.5H680.68A7 7 0 0 1 673.68 330.5Z" class="f1g"/>
-<rect x="798.68" y="315.5" width="33" height="16" rx="4" class="fe sf"/>
-<rect x="673.68" y="244.5" width="168" height="93" rx="7" fill="none" class="s1b"/>
-<rect x="673.68" y="422.5" width="168" height="26" rx="13" class="f2 s3"/>
-<circle cx="687.68" cy="435.5" r="8" class="f1"/>
-<rect x="20" y="522" width="544.64" height="98" rx="10" class="f1g s1b"/>
-<rect x="142.3" y="542" width="199.17" height="26" rx="13" class="f2 s3"/>
-<circle cx="156.3" cy="555" r="8" class="f1"/>
-<rect x="349.47" y="542" width="199.17" height="26" rx="13" class="f2 s3"/>
-<circle cx="363.47" cy="555" r="8" class="f1"/>
-<rect x="142.3" y="574" width="199.17" height="26" rx="13" class="f2 s3"/>
-<circle cx="156.3" cy="587" r="8" class="f1"/>
-<rect x="349.47" y="574" width="199.17" height="26" rx="13" class="f2 s3"/>
-<circle cx="363.47" cy="587" r="8" class="f1"/>
-<rect x="580.64" y="522" width="319.36" height="98" rx="10" class="f1g s1b"/>
-<rect x="596.64" y="550" width="139.68" height="26" rx="13" class="f8 s9"/>
-<circle cx="610.64" cy="563" r="8" class="f7"/>
-<rect x="744.32" y="550" width="139.68" height="26" rx="13" class="f8 s9"/>
-<circle cx="758.32" cy="563" r="8" class="f7"/>
-<rect x="596.64" y="582" width="139.68" height="26" rx="13" class="f8 s9"/>
-<circle cx="610.64" cy="595" r="8" class="f7"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="779" viewBox="0 0 920 779" role="img"><title>Inputs, outputs and dependencies of cli/doctor</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="778" rx="12" class="f14 s1a"/>
+<rect x="308" y="23" width="304" height="611" rx="10" class="f10" opacity="0.07"/>
+<rect x="307" y="20" width="306" height="611" rx="10" class="f1g s1b"/>
+<path d="M307 56V30A10 10 0 0 1 317 20H603A10 10 0 0 1 613 30V56Z" class="f10"/>
+<rect x="343" y="132.5" width="107.8" height="18" rx="9" class="fe sf"/>
+<circle cx="353" cy="141.5" r="6" class="fd"/>
+<rect x="456.8" y="132.5" width="127" height="18" rx="9" class="fe sf"/>
+<circle cx="466.8" cy="141.5" r="6" class="fd"/>
+<rect x="343" y="154.5" width="120.6" height="18" rx="9" class="fe sf"/>
+<circle cx="353" cy="163.5" r="6" class="fd"/>
+<rect x="469.6" y="154.5" width="127" height="18" rx="9" class="fe sf"/>
+<circle cx="479.6" cy="163.5" r="6" class="fd"/>
+<line x1="307" y1="232" x2="613" y2="232" class="s1a"/>
+<line x1="307" y1="342" x2="613" y2="342" class="s1a"/>
+<line x1="307" y1="518" x2="613" y2="518" class="s1a"/>
+<rect x="101" y="66" width="168" height="156" rx="7" class="f1h"/>
+<path d="M101 90V73A7 7 0 0 1 108 66H262A7 7 0 0 1 269 73V90Z" class="f1j"/>
+<line x1="101" y1="90" x2="269" y2="90" class="s1b"/>
+<rect x="101" y="90" width="168" height="22" class="f1h"/>
+<rect x="101" y="112" width="168" height="22" class="f1i"/>
+<rect x="101" y="134" width="168" height="19" class="f1j"/>
+<line x1="101" y1="134" x2="269" y2="134" class="s1b"/>
+<line x1="101" y1="153" x2="269" y2="153" class="s1a"/>
+<rect x="101" y="153" width="168" height="22" class="f1h"/>
+<rect x="101" y="175" width="168" height="22" class="f1i"/>
+<path d="M101 197H269V215A7 7 0 0 1 262 222H108A7 7 0 0 1 101 215Z" class="f1h"/>
+<rect x="101" y="66" width="168" height="156" rx="7" fill="none" class="s1b"/>
+<rect x="101" y="242" width="168" height="90" rx="7" class="f1h"/>
+<path d="M101 266V249A7 7 0 0 1 108 242H262A7 7 0 0 1 269 249V266Z" class="f1j"/>
+<line x1="101" y1="266" x2="269" y2="266" class="s1b"/>
+<rect x="101" y="266" width="168" height="22" class="f1h"/>
+<rect x="101" y="288" width="168" height="19" class="f1j"/>
+<line x1="101" y1="288" x2="269" y2="288" class="s1b"/>
+<line x1="101" y1="307" x2="269" y2="307" class="s1a"/>
+<path d="M101 307H269V325A7 7 0 0 1 262 332H108A7 7 0 0 1 101 325Z" class="f1h"/>
+<rect x="101" y="242" width="168" height="90" rx="7" fill="none" class="s1b"/>
+<rect x="101" y="352" width="168" height="156" rx="7" class="f1h"/>
+<path d="M101 376V359A7 7 0 0 1 108 352H262A7 7 0 0 1 269 359V376Z" class="f1j"/>
+<line x1="101" y1="376" x2="269" y2="376" class="s1b"/>
+<rect x="101" y="376" width="168" height="22" class="f1h"/>
+<rect x="101" y="398" width="168" height="22" class="f1i"/>
+<rect x="101" y="420" width="168" height="22" class="f1h"/>
+<rect x="220" y="423" width="39" height="16" rx="4" class="f2 s3"/>
+<rect x="101" y="442" width="168" height="19" class="f1j"/>
+<line x1="101" y1="442" x2="269" y2="442" class="s1b"/>
+<line x1="101" y1="461" x2="269" y2="461" class="s1a"/>
+<rect x="101" y="461" width="168" height="22" class="f1h"/>
+<path d="M101 483H269V501A7 7 0 0 1 262 508H108A7 7 0 0 1 101 501Z" class="f1i"/>
+<rect x="101" y="352" width="168" height="156" rx="7" fill="none" class="s1b"/>
+<rect x="101" y="528" width="168" height="93" rx="7" class="f1h"/>
+<path d="M101 552V535A7 7 0 0 1 108 528H262A7 7 0 0 1 269 535V552Z" class="f1j"/>
+<line x1="101" y1="552" x2="269" y2="552" class="s1b"/>
+<rect x="101" y="552" width="168" height="22" class="f1h"/>
+<rect x="101" y="574" width="168" height="22" class="f1i"/>
+<rect x="220" y="577" width="39" height="16" rx="4" class="f2 s3"/>
+<path d="M101 596H269V614A7 7 0 0 1 262 621H108A7 7 0 0 1 101 614Z" class="f1h"/>
+<rect x="220" y="599" width="39" height="16" rx="4" class="f2 s3"/>
+<rect x="101" y="528" width="168" height="93" rx="7" fill="none" class="s1b"/>
+<rect x="651" y="131" width="168" height="26" rx="13" class="f2 s3"/>
+<circle cx="665" cy="144" r="8" class="f1"/>
+<rect x="651" y="262.5" width="168" height="49" rx="7" class="f1g"/>
+<path d="M651 286.5V269.5A7 7 0 0 1 658 262.5H812A7 7 0 0 1 819 269.5V286.5Z" class="f1m"/>
+<line x1="651" y1="286.5" x2="819" y2="286.5" class="s1b"/>
+<path d="M651 286.5H819V304.5A7 7 0 0 1 812 311.5H658A7 7 0 0 1 651 304.5Z" class="f1g"/>
+<rect x="776" y="289.5" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="651" y="262.5" width="168" height="49" rx="7" fill="none" class="s1b"/>
+<rect x="651" y="383.5" width="168" height="93" rx="7" class="f1g"/>
+<path d="M651 407.5V390.5A7 7 0 0 1 658 383.5H812A7 7 0 0 1 819 390.5V407.5Z" class="f1m"/>
+<line x1="651" y1="407.5" x2="819" y2="407.5" class="s1b"/>
+<rect x="651" y="407.5" width="168" height="22" class="f1g"/>
+<rect x="776" y="410.5" width="33" height="16" rx="4" class="f8 s9"/>
+<rect x="651" y="429.5" width="168" height="22" class="f1l"/>
+<path d="M651 451.5H819V469.5A7 7 0 0 1 812 476.5H658A7 7 0 0 1 651 469.5Z" class="f1g"/>
+<rect x="776" y="454.5" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="651" y="383.5" width="168" height="93" rx="7" fill="none" class="s1b"/>
+<rect x="651" y="561.5" width="168" height="26" rx="13" class="f2 s3"/>
+<circle cx="665" cy="574.5" r="8" class="f1"/>
+<rect x="20" y="661" width="533" height="98" rx="10" class="f1g s1b"/>
+<rect x="36" y="689" width="246.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="50" cy="702" r="8" class="f1"/>
+<rect x="290.5" y="689" width="246.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="304.5" cy="702" r="8" class="f1"/>
+<rect x="36" y="721" width="246.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="50" cy="734" r="8" class="f1"/>
+<rect x="290.5" y="721" width="246.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="304.5" cy="734" r="8" class="f1"/>
+<rect x="569" y="661" width="331" height="98" rx="10" class="f1g s1b"/>
+<rect x="585" y="689" width="145.5" height="26" rx="13" class="f8 s9"/>
+<circle cx="599" cy="702" r="8" class="f7"/>
+<rect x="738.5" y="689" width="145.5" height="26" rx="13" class="f8 s9"/>
+<circle cx="752.5" cy="702" r="8" class="f7"/>
+<rect x="585" y="721" width="145.5" height="26" rx="13" class="f8 s9"/>
+<circle cx="599" cy="734" r="8" class="f7"/>
 <g fill="none" stroke-width="1.5">
-<path d="M635.68 95H665.68M635.68 435.5H665.68" class="s0"/>
-<path d="M608.16 492V514" class="s6"/>
-<path d="M291.68 95H321.68M291.68 168.5H321.68M291.68 291H321.68M291.68 435.5H321.68M635.68 168.5H665.68M635.68 291H665.68M447.16 492V514" class="s1d"/>
+<path d="M613 144H643M613 574.5H643" class="s0"/>
+<path d="M591 631V653" class="s6"/>
+<path d="M269 144H299M269 287H299M269 430H299M269 574.5H299M613 287H643M613 430H643M430 631V653" class="s1d"/>
 </g>
-<path d="M672.68 435.5l-8 -5v10zM672.68 95l-8 -5v10z" class="f0"/>
-<path d="M608.16 521l-5 -8h10z" class="f6"/>
-<path d="M328.68 168.5l-8 -5v10zM328.68 291l-8 -5v10zM328.68 435.5l-8 -5v10zM328.68 95l-8 -5v10zM447.16 521l-5 -8h10zM672.68 168.5l-8 -5v10zM672.68 291l-8 -5v10z" class="f1d"/>
-<circle cx="291.68" cy="95" r="3" class="f1d"/>
-<circle cx="291.68" cy="168.5" r="3" class="f1d"/>
-<circle cx="291.68" cy="291" r="3" class="f1d"/>
-<circle cx="291.68" cy="435.5" r="3" class="f1d"/>
-<circle cx="635.68" cy="95" r="3" class="f0"/>
-<circle cx="635.68" cy="168.5" r="3" class="f1d"/>
-<circle cx="635.68" cy="291" r="3" class="f1d"/>
-<circle cx="635.68" cy="435.5" r="3" class="f0"/>
-<circle cx="447.16" cy="492" r="3" class="f1d"/>
-<circle cx="608.16" cy="492" r="3" class="f6"/>
+<path d="M650 144l-8 -5v10zM650 574.5l-8 -5v10z" class="f0"/>
+<path d="M591 660l-5 -8h10z" class="f6"/>
+<path d="M306 144l-8 -5v10zM306 287l-8 -5v10zM306 430l-8 -5v10zM306 574.5l-8 -5v10zM430 660l-5 -8h10zM650 287l-8 -5v10zM650 430l-8 -5v10z" class="f1d"/>
+<circle cx="269" cy="144" r="3" class="f1d"/>
+<circle cx="269" cy="287" r="3" class="f1d"/>
+<circle cx="269" cy="430" r="3" class="f1d"/>
+<circle cx="269" cy="574.5" r="3" class="f1d"/>
+<circle cx="613" cy="144" r="3" class="f0"/>
+<circle cx="613" cy="287" r="3" class="f1d"/>
+<circle cx="613" cy="430" r="3" class="f1d"/>
+<circle cx="613" cy="574.5" r="3" class="f0"/>
+<circle cx="430" cy="631" r="3" class="f1d"/>
+<circle cx="591" cy="631" r="3" class="f6"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
-<g font-size="11.5" text-anchor="end" class="f12"><text x="619.68" y="43">4 operations</text></g>
-<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="375.68" y="95.5">P</text><text x="489.48" y="95.5">P</text><text x="375.68" y="117.5">P</text><text x="502.28" y="117.5">P</text></g>
-<g font-size="11" font-weight="700" class="f15"><text x="343.68" y="75.5">1</text><text x="343.68" y="162.5">2</text><text x="343.68" y="295.5">3</text><text x="343.68" y="440">4</text></g>
-<g font-size="10" class="f1c"><text x="365.68" y="178">Turns a DoctorReport into clean plain terminal text</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="78.32" y="43">INPUTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="673.68" y="43">OUTPUTS</text></g>
-<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="281.68" y="228.5">3 req · 2 opt</text><text x="281.68" y="404.5">3 req</text><text x="831.68" y="159.5">1 req</text><text x="831.68" y="260">3 req</text></g>
-<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="89.32" y="315.8">OPTIONAL (2)</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="687.68" y="98.5">C</text><text x="687.68" y="439">C</text><text x="156.3" y="558.5">C</text><text x="363.47" y="558.5">C</text><text x="156.3" y="590.5">C</text><text x="363.47" y="590.5">C</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="559">CONTRACTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="596.64" y="541">EXTERNAL PORTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="610.64" y="566.5">E</text><text x="758.32" y="566.5">E</text><text x="610.64" y="598.5">E</text></g>
+<g font-size="11.5" text-anchor="end" class="f12"><text x="597" y="43">4 operations</text></g>
+<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="353" y="144.5">P</text><text x="466.8" y="144.5">P</text><text x="353" y="166.5">P</text><text x="479.6" y="166.5">P</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="321" y="124.5">1</text><text x="321" y="281">2</text><text x="321" y="434.5">3</text><text x="321" y="579">4</text></g>
+<g font-size="10" class="f1c"><text x="343" y="296.5">Turns a DoctorReport into clean plain terminal text</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="101" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="651" y="43">OUTPUTS</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="259" y="81.5">2 req · 3 opt</text><text x="259" y="257.5">1 req · 1 opt</text><text x="259" y="367.5">3 req · 2 opt</text><text x="259" y="543.5">3 req</text><text x="809" y="278">1 req</text><text x="809" y="399">3 req</text></g>
+<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="112" y="146.8">OPTIONAL (3)</text><text x="112" y="300.8">OPTIONAL (1)</text><text x="112" y="454.8">OPTIONAL (2)</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="665" y="147.5">C</text><text x="665" y="578">C</text><text x="50" y="705.5">C</text><text x="304.5" y="705.5">C</text><text x="50" y="737.5">C</text><text x="304.5" y="737.5">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="680">CONTRACTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="585" y="680">EXTERNAL PORTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="599" y="705.5">E</text><text x="752.5" y="705.5">E</text><text x="599" y="737.5">E</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
-<g font-size="13.5" font-weight="700" class="f11"><text x="345.68" y="43">cli/doctor</text></g>
-<g font-size="10" class="fh"><text x="386.68" y="96">install-kind</text><text x="500.48" y="96">path-diagnostic</text><text x="386.68" y="118">skills-install</text><text x="513.28" y="118">agent-mcp-setup</text></g>
-<g font-size="12" font-weight="700" class="f19"><text x="365.68" y="75.5">collect_doctor_report</text><text x="365.68" y="162.5">format_doctor_report</text><text x="365.68" y="295.5">run_doctor</text><text x="365.68" y="440">run_uninstall</text></g>
-<g font-size="11.5" class="f13"><text x="89.32" y="91.5">{ cwd, env, package_root?,</text><text x="89.32" y="106.5">home?, probe_timeout_ms? }</text><text x="89.32" y="172.5">{ report, home? }</text></g>
-<g font-size="10.5" font-weight="700" class="f19"><text x="89.32" y="252">cwd</text><text x="89.32" y="274">env</text><text x="89.32" y="296">json</text><text x="89.32" y="428">env</text><text x="89.32" y="450">dry_run</text><text x="89.32" y="472">yes</text><text x="684.68" y="183">text</text><text x="684.68" y="283.5">exit_code</text><text x="684.68" y="305.5">report</text><text x="684.68" y="327.5">output</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="262.18" y="295.7">bool</text><text x="262.18" y="449.7">bool</text><text x="262.18" y="471.7">bool</text></g>
-<g font-size="10.3" class="f1c"><text x="89.32" y="337">package_root<tspan font-weight="700" class="f18">?</tspan></text><text x="89.32" y="359">home<tspan font-weight="700" class="f18">?</tspan></text></g>
-<g font-size="11.5" class="f5"><text x="701.68" y="99">DoctorReport</text><text x="701.68" y="439.5">UninstallPlan</text><text x="170.3" y="559">PrerequisiteProbe</text><text x="377.47" y="559">PathDiagnostic</text><text x="170.3" y="591">SkillRoot</text><text x="377.47" y="591">McpRegistration</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="815.18" y="182.7">str</text><text x="815.18" y="327.2">str</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="815.18" y="283.2">int</text></g>
-<g font-size="11.5" class="fb"><text x="624.64" y="567">fs.read</text><text x="772.32" y="567">fs.write</text><text x="624.64" y="599">process.spawn</text></g>
+<g font-size="13.5" font-weight="700" class="f11"><text x="323" y="43">cli/doctor</text></g>
+<g font-size="10" class="fh"><text x="364" y="145">install-kind</text><text x="477.8" y="145">path-diagnostic</text><text x="364" y="167">skills-install</text><text x="490.6" y="167">agent-mcp-setup</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="343" y="124.5">collect_doctor_report</text><text x="343" y="281">format_doctor_report</text><text x="343" y="434.5">run_doctor</text><text x="343" y="579">run_uninstall</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="112" y="105">cwd</text><text x="112" y="127">env</text><text x="112" y="281">report</text><text x="112" y="391">cwd</text><text x="112" y="413">env</text><text x="112" y="435">json</text><text x="112" y="567">env</text><text x="112" y="589">dry_run</text><text x="112" y="611">yes</text><text x="662" y="301.5">text</text><text x="662" y="422.5">exit_code</text><text x="662" y="444.5">report</text><text x="662" y="466.5">output</text></g>
+<g font-size="10.3" class="f1c"><text x="112" y="168">package_root</text><text x="112" y="190">home</text><text x="112" y="212">probe_timeout_ms</text><text x="112" y="322">home</text><text x="112" y="476">package_root</text><text x="112" y="498">home</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="239.5" y="434.7">bool</text><text x="239.5" y="588.7">bool</text><text x="239.5" y="610.7">bool</text></g>
+<g font-size="11.5" class="f5"><text x="679" y="148">DoctorReport</text><text x="679" y="578.5">UninstallPlan</text><text x="64" y="706">PrerequisiteProbe</text><text x="318.5" y="706">PathDiagnostic</text><text x="64" y="738">SkillRoot</text><text x="318.5" y="738">McpRegistration</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="792.5" y="301.2">str</text><text x="792.5" y="466.2">str</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="792.5" y="422.2">int</text></g>
+<g font-size="11.5" class="fb"><text x="613" y="706">fs.read</text><text x="766.5" y="706">fs.write</text><text x="613" y="738">process.spawn</text></g>
 </g>
 </svg>

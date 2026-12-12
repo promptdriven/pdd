@@ -66,7 +66,7 @@
 <g font-size="12" font-weight="700" class="f19"><text x="348" y="166">evaluateScenarioHygiene</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="117" y="127">doc</text><text x="657" y="105">oversized</text><text x="657" y="127">metrics</text><text x="657" y="206">reasons</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="ft"><text x="238" y="167.7">object</text><text x="778" y="126.7">object</text></g>
-<g font-size="10.3" class="f1c"><text x="117" y="168">options<tspan font-weight="700" class="f18">?</tspan></text><text x="657" y="247">finding<tspan font-weight="700" class="f18">?</tspan></text></g>
+<g font-size="10.3" class="f1c"><text x="117" y="168">options</text><text x="657" y="247">finding</text></g>
 <g font-size="10" class="f18"><text x="125" y="188">↳ <tspan class="f13">path</tspan><tspan font-weight="700" class="f18">?</tspan></text><text x="125" y="207">↳ <tspan class="f13">maxSteps</tspan><tspan font-weight="700" class="f18">?</tspan></text><text x="125" y="226">↳ <tspan class="f13">maxWorldBytes</tspan><tspan font-weight="700" class="f18">?</tspan></text><text x="665" y="147">↳ <tspan class="f13">steps</tspan></text><text x="665" y="166">↳ <tspan class="f13">state_bytes</tspan></text><text x="665" y="185">↳ <tspan class="f13">simulated_ports</tspan></text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="784.5" y="104.7">bool</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="781.5" y="205.7">str[]</text></g>

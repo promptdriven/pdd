@@ -4,7 +4,7 @@
 
 use crate::canvas::{BoxRec, Canvas};
 use crate::metrics::{tw, wrap, StyledRun, TextStyle};
-use crate::model::{FlowGroup, StructuredTable, TableField, TypePill};
+use crate::model::{shows_optional_mark, FlowGroup, StructuredTable, TableField, TypePill};
 
 // Option B structured table visual geometry constants
 const TBL_HDR_H: f64 = 27.0;
@@ -139,7 +139,7 @@ fn single_line_field_w(r: &FlatFieldRow) -> f64 {
         0.0
     };
     let name_w = tw(&r.name, fs, true, bold, 0.0);
-    let q_w = if r.optional {
+    let q_w = if shows_optional_mark(r.depth, r.optional) {
         tw("?", fs, true, true, 0.0)
     } else {
         0.0
@@ -244,7 +244,7 @@ fn plan_table_row(r: &FlatFieldRow, box_w: f64) -> PlannedTableRow {
     } else {
         0.0
     };
-    let q_w = if r.optional {
+    let q_w = if shows_optional_mark(r.depth, r.optional) {
         tw("?", fs, true, true, 0.0)
     } else {
         0.0
@@ -481,7 +481,7 @@ fn draw_table_row_content(
             text: ln.clone(),
             style: TextStyle::new(fs, true, bold, name_fill),
         });
-        if is_last && row.optional {
+        if is_last && shows_optional_mark(row.depth, row.optional) {
             runs.push(StyledRun {
                 x: 0.0,
                 text: "?".to_string(),

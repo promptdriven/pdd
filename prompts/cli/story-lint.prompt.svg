@@ -97,7 +97,7 @@
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="280.5" y="104.7">str</text><text x="280.5" y="173.7">str</text><text x="280.5" y="327.7">str</text><text x="788.5" y="216.2">str</text><text x="782.5" y="349.7">str[]</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="116" y="105">path</text><text x="116" y="174">text</text><text x="116" y="196">criteria_hygiene</text><text x="116" y="218">has_paired_scenario</text><text x="116" y="328">story_path</text><text x="116" y="350">criteria</text><text x="116" y="372">scenarios</text><text x="642" y="105">lintable</text><text x="642" y="194.5">ok</text><text x="642" y="216.5">path</text><text x="642" y="238.5">problems</text><text x="642" y="328">ok</text><text x="642" y="350">uncovered</text><text x="642" y="372">problems</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="277.5" y="195.7">bool</text><text x="277.5" y="217.7">bool</text><text x="785.5" y="104.7">bool</text><text x="785.5" y="194.2">bool</text><text x="785.5" y="327.7">bool</text></g>
-<g font-size="10.3" class="f1c"><text x="116" y="259">path<tspan font-weight="700" class="f18">?</tspan></text></g>
+<g font-size="10.3" class="f1c"><text x="116" y="259">path</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="757" y="238.2">LintFinding[]</text><text x="757" y="371.7">LintFinding[]</text></g>
 <g font-size="11.5" class="f5"><text x="339.3" y="451">ScenarioSpec</text><text x="491.62" y="451">LintFinding</text></g>
 </g>

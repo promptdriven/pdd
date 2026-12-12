@@ -90,7 +90,7 @@
 <g font-size="12" font-weight="700" class="f19"><text x="312" y="137.5">plan_agent_mcp</text><text x="312" y="302.5">setup_agent_mcp</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="81" y="105">env</text><text x="81" y="127">update_only</text><text x="81" y="259">env</text><text x="81" y="281">interactive</text><text x="81" y="303">yes</text><text x="81" y="325">update_only</text><text x="617" y="125.5">registrations</text><text x="617" y="147.5">warnings</text><text x="617" y="169.5">errors</text><text x="617" y="312.5">exit_code</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="208.5" y="126.7">bool</text><text x="208.5" y="280.7">bool</text><text x="208.5" y="302.7">bool</text><text x="208.5" y="324.7">bool</text></g>
-<g font-size="10.3" class="f1c"><text x="81" y="168">package_root<tspan font-weight="700" class="f18">?</tspan></text><text x="81" y="190">current_exe<tspan font-weight="700" class="f18">?</tspan></text><text x="81" y="366">package_root<tspan font-weight="700" class="f18">?</tspan></text></g>
+<g font-size="10.3" class="f1c"><text x="81" y="168">package_root</text><text x="81" y="190">current_exe</text><text x="81" y="366">package_root</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="779.5" y="125.2">McpRegistration[]</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="817.5" y="147.2">str[]</text><text x="817.5" y="169.2">str[]</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="823.5" y="312.2">int</text></g>

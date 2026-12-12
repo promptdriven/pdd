@@ -93,7 +93,7 @@
 <g font-size="10" class="fh"><text x="370.4" y="206">skills-install</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="248.9" y="125.2">str</text><text x="248.9" y="279.2">str</text><text x="786.1" y="123.7">str</text><text x="786.1" y="145.7">str</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="118.4" y="125.5">root</text><text x="118.4" y="279.5">cwd</text><text x="118.4" y="301.5">env</text><text x="636.4" y="317">root</text><text x="636.4" y="339">in_git</text><text x="636.4" y="361">file</text><text x="636.4" y="383">files</text><text x="636.4" y="405">updated_files</text><text x="636.4" y="427">changed</text></g>
-<g font-size="10.3" class="f1c"><text x="636.4" y="124">language<tspan font-weight="700" class="f18">?</tspan></text><text x="636.4" y="146">test_command<tspan font-weight="700" class="f18">?</tspan></text><text x="636.4" y="468">language<tspan font-weight="700" class="f18">?</tspan></text><text x="636.4" y="490">test_command<tspan font-weight="700" class="f18">?</tspan></text></g>
+<g font-size="10.3" class="f1c"><text x="636.4" y="124">language</text><text x="636.4" y="146">test_command</text><text x="636.4" y="468">language</text><text x="636.4" y="490">test_command</text></g>
 <g font-size="11.5" class="f5"><text x="653.4" y="198">SetupPlan</text><text x="653.4" y="249">RepoInstructionBlock</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="783.1" y="338.7">bool</text><text x="783.1" y="426.7">bool</text></g>
 <g font-size="11.5" class="fb"><text x="361.23" y="569">git.root</text><text x="490.95" y="569">fs.read</text><text x="620.68" y="569">fs.write</text></g>

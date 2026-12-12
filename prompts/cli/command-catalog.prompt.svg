@@ -96,7 +96,7 @@
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="243.5" y="104.7">str[]</text><text x="249.5" y="214.7">str</text><text x="243.5" y="236.7">str[]</text><text x="243.5" y="326.2">str[]</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="119" y="105">prefix</text><text x="119" y="174">show_all</text><text x="119" y="326.5">words</text><text x="655" y="306">removed</text><text x="655" y="416">test</text><text x="655" y="438">lint</text><text x="655" y="460">run</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="246.5" y="173.7">bool</text><text x="782.5" y="305.7">bool</text></g>
-<g font-size="10.3" class="f1c"><text x="119" y="215">topic<tspan font-weight="700" class="f18">?</tspan></text><text x="119" y="237">prefix<tspan font-weight="700" class="f18">?</tspan></text><text x="655" y="347">message<tspan font-weight="700" class="f18">?</tspan></text></g>
+<g font-size="10.3" class="f1c"><text x="119" y="215">topic</text><text x="119" y="237">prefix</text><text x="655" y="347">message</text></g>
 <g font-size="11.5" class="f13"><text x="119" y="427.5">{}</text></g>
 <g font-size="11.5" class="f5"><text x="672" y="94.5">CliCommandSpec</text><text x="672" y="195">HelpTopic</text><text x="351.82" y="539">CliConfig</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="776" y="415.7">&quot;test&quot;</text><text x="776" y="437.7">&quot;lint&quot;</text><text x="779.5" y="459.7">&quot;run&quot;</text></g>

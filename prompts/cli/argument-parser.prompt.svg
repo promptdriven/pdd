@@ -53,6 +53,6 @@
 <g font-size="11.5" class="f5"><text x="155.16" y="181">CliInvocation</text><text x="394.14" y="357">CliCommandSpec</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="635.84" y="105">commandId</text><text x="635.84" y="127">local</text><text x="635.84" y="149">operands</text><text x="635.84" y="171">options</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="760.34" y="148.7">str[]</text></g>
-<g font-size="10.3" class="f1c"><text x="635.84" y="212">helpPrefix<tspan font-weight="700" class="f18">?</tspan></text><text x="635.84" y="234">topic<tspan font-weight="700" class="f18">?</tspan></text><text x="635.84" y="256">all<tspan font-weight="700" class="f18">?</tspan></text><text x="635.84" y="278">showAll<tspan font-weight="700" class="f18">?</tspan></text></g>
+<g font-size="10.3" class="f1c"><text x="635.84" y="212">helpPrefix</text><text x="635.84" y="234">topic</text><text x="635.84" y="256">all</text><text x="635.84" y="278">showAll</text></g>
 </g>
 </svg>
