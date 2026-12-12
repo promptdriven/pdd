@@ -140,6 +140,7 @@ Distinguishes short burst throttling from true quota exhaustion using error `tex
 - True quota exhaustion or a window at `100%` classifies as `"quota_exhausted"`.
 - Non-rate-limit failures classify as `"none"`.
 - Explicit upstream reauth codes (`token_revoked`, `invalid_grant`, `refresh_token_reused`, `oauth_not_allowed_for_organization`, `reauth_required`) mark the seat `reauth_required` in non-secret `accounts-state.json` and skip it, whereas borrower `gateway_grant_revoked` or `share_revoked` rotates cleanly without tainting the seat.
+- A reauth code still counts with a provider prefix joined by `_`, such as `agy_oauth_invalid_grant` or `codex_invalid_grant`. A code glued to other letters does not count: `myinvalid_grant` and `invalid_grants` are not reauth codes.
 
 For example: Codex hits HTTP `429` while its 5-hour window is `35%` and its 7-day window is `60%`. `classify_rate_limit_failure` returns `{ classification: "burst_rate_limit" }` so the session stays on the same seat.
 

@@ -316,10 +316,36 @@ fn iso_re() -> Regex {
     Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}").unwrap()
 }
 
+/// The `--json` payload without the clock-dependent check-age fields, which must all be present.
+fn without_check_ages(mut payload: Value) -> Value {
+    for account in payload["accounts"].as_array_mut().unwrap() {
+        let obj = account.as_object_mut().unwrap();
+        for key in [
+            "quota_checked_at",
+            "quota_age_seconds",
+            "signin_verified_at",
+            "signin_age_seconds",
+            "stale",
+        ] {
+            assert!(obj.remove(key).is_some(), "{key}");
+        }
+    }
+    payload
+}
+
+/// A table row without its trailing `CHECKED` cell.
+fn before_checked(line: &str) -> &str {
+    line.rsplit_once("  quota ")
+        .map_or(line, |(head, _)| head)
+        .trim_end()
+}
+
+/// The row for `label`, without its trailing `CHECKED` cell.
 fn row<'a>(lines: &[&'a str], label: &str) -> &'a str {
     lines
         .iter()
         .find(|l| l.trim_start().starts_with(label))
+        .map(|l| before_checked(l))
         .unwrap_or_else(|| panic!("no row for {label}"))
 }
 
@@ -474,7 +500,10 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
     assert_match(claude, r"^ {4}Claude/GPT\s+27%\s+64%\s+Mon 12/14 16:49$");
     let main = row(&lines, "seat-a");
     assert_match(main, r"^  seat-a\s+you\s+ready$");
-    let index = lines.iter().position(|line| *line == main).unwrap();
+    let index = lines
+        .iter()
+        .position(|line| line.starts_with(main))
+        .unwrap();
     assert_eq!(&lines[index + 1..index + 3], &[gemini, claude]);
     let columns: Vec<_> = lines[0].match_indices("WEEK").map(|(i, _)| i).collect();
     for line in [gemini, claude] {
@@ -495,6 +524,11 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
 
     let json_text = fx.invoke(&["accounts", "list", "--json"], &[]);
     let payload: Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(
+        payload["accounts"][0]["quota_checked_at"],
+        "2026-12-08T03:00:00.000Z"
+    );
+    let payload = without_check_ages(payload);
     let mut expected = record;
     expected["interpreter_enabled"] = json!(false);
     expected["access_token_expires_at"] = json!("[redacted]");
@@ -629,6 +663,108 @@ fn accounts_table_distinguishes_unknown_and_observed_quota() {
 }
 
 #[test]
+fn accounts_list_shows_check_ages_and_known_sign_in_problems() {
+    use pdd_accounts::core::types::{iso_from_epoch_ms, now_epoch_ms};
+    let now = now_epoch_ms();
+    let ago = |mins: i64| iso_from_epoch_ms(now - mins * 60_000);
+    let fx = TableFixture::new(vec![
+        seat(
+            "maya-agy",
+            json!({ "provider": "agy", "state": "cooling", "quota_as_of": ago(20),
+            "last_refresh_at": ago(120), "access_token_expires_at": ago(60) }),
+        ),
+        seat(
+            "fresh-agy",
+            json!({ "provider": "agy", "quota_as_of": ago(3),
+            "last_refresh_at": ago(120), "access_token_expires_at": ago(-60) }),
+        ),
+        seat(
+            "revoked-agy",
+            json!({ "provider": "agy", "state": "cooling", "last_refresh_error": "agy_oauth_invalid_grant" }),
+        ),
+        seat(
+            "marked-agy",
+            json!({ "provider": "agy", "state": "cooling", "last_refresh_at": ago(120) }),
+        ),
+        seat(
+            "renewed-agy",
+            json!({ "provider": "agy", "state": "cooling", "last_refresh_at": ago(15) }),
+        ),
+        seat("blank-cx", json!({})),
+    ]);
+    // This machine marked two seats for sign-in 30 minutes ago.
+    let state_dir = PathBuf::from(&fx.env["PDD_STATE_DIR"]);
+    let mark = json!({ "marked_at": ago(30) });
+    fs::write(
+        state_dir.join("accounts-state.json"),
+        json!({
+            "version": 1, "enrolled": true, "providers": ["codex", "claude", "agy"], "active": {},
+            "reauth": { "marked-agy": mark, "renewed-agy": mark },
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let table = fx.invoke(&["accounts"], &[]);
+    let lines: Vec<_> = table.lines().collect();
+    assert!(lines[0].ends_with("  CHECKED"), "{table}");
+    let full = |label: &str| *lines.iter().find(|l| l.contains(label)).unwrap();
+    for (label, status, checked) in [
+        ("maya-agy", "cooling", "quota 20m old · sign-in 2h old"),
+        ("fresh-agy", "ready", "quota 3m · sign-in 2h"),
+        ("revoked-agy", "sign in", "quota unknown · sign-in unknown"),
+        ("marked-agy", "sign in", "quota unknown · sign-in 2h"),
+        ("renewed-agy", "cooling", "quota unknown · sign-in 15m"),
+        ("blank-cx", "off", "quota unknown · sign-in unknown"),
+    ] {
+        assert!(
+            full(label).ends_with(&format!("  {checked}")),
+            "{label}:\n{table}"
+        );
+        assert!(row(&lines, label).ends_with(status), "{label}:\n{table}");
+    }
+    assert!(!table.contains("stale"));
+    assert!(!iso_re().is_match(&table));
+
+    let payload: Value = serde_json::from_str(&fx.invoke(&["accounts", "--json"], &[])).unwrap();
+    assert_eq!(payload["list_source"], "live");
+    let seat_json = |label: &str| {
+        payload["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["label"] == label)
+            .unwrap()
+            .clone()
+    };
+    let maya = seat_json("maya-agy");
+    assert_eq!(maya["state"], "cooling");
+    assert_eq!(maya["quota_checked_at"], json!(ago(20)));
+    assert_eq!(maya["signin_verified_at"], json!(ago(120)));
+    let age = maya["quota_age_seconds"].as_i64().unwrap();
+    assert!((1200..1260).contains(&age), "{age}");
+    let age = maya["signin_age_seconds"].as_i64().unwrap();
+    assert!((7200..7260).contains(&age), "{age}");
+    assert_eq!(maya["stale"], true);
+    assert_eq!(maya["access_token_expires_at"], "[redacted]");
+    assert_eq!(seat_json("fresh-agy")["stale"], false);
+    assert_eq!(seat_json("revoked-agy")["state"], "reauth_required");
+    assert_eq!(seat_json("marked-agy")["state"], "reauth_required");
+    assert_eq!(seat_json("renewed-agy")["state"], "cooling");
+    let blank = seat_json("blank-cx");
+    for key in [
+        "quota_checked_at",
+        "quota_age_seconds",
+        "signin_verified_at",
+        "signin_age_seconds",
+    ] {
+        assert_eq!(blank[key], Value::Null, "{key}");
+    }
+    assert_eq!(blank["stale"], false);
+    fx.assert_only_refresh_gets(2);
+}
+
+#[test]
 fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
     let records = default_seats();
     let fx = TableFixture::new(records.clone());
@@ -649,7 +785,11 @@ fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
     let payload: Value = serde_json::from_str(&json_text).unwrap();
     let mut keys: Vec<&String> = payload.as_object().unwrap().keys().collect();
     keys.sort();
-    assert_eq!(keys, ["accounts", "active", "pending_invites"]);
+    assert_eq!(
+        keys,
+        ["accounts", "active", "list_source", "pending_invites"]
+    );
+    assert_eq!(payload["list_source"], "live");
     let left: [(Option<i64>, Option<i64>); 15] = [
         (None, None),
         (None, None),
@@ -682,10 +822,19 @@ fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
             r
         })
         .collect();
+    // The check-age fields depend on the clock: check them, then compare the rest.
+    let sign_in = &payload["accounts"][2];
+    assert_eq!(sign_in["signin_verified_at"], "2001-01-01T12:34:56.000Z");
+    assert_eq!(sign_in["stale"], true);
+    assert_eq!(payload["accounts"][0]["quota_checked_at"], Value::Null);
+    assert_eq!(payload["accounts"][0]["stale"], false);
+    let payload = without_check_ages(payload);
     assert_eq!(payload["accounts"], Value::Array(expected));
     assert_eq!(payload["pending_invites"], pending_invites());
     assert_eq!(payload["active"]["codex"]["account_id"], "default-cx");
-    assert_eq!(json_text, fx.invoke(&["accounts", "list", "--json"], &[]));
+    let again: Value =
+        serde_json::from_str(&fx.invoke(&["accounts", "list", "--json"], &[])).unwrap();
+    assert_eq!(payload, without_check_ages(again));
 
     let colored = run_on_pty(&["accounts"], &fx.cwd, &fx.env);
     for (value, color) in [
@@ -1586,7 +1735,7 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         listing
             .stdout
             .lines()
-            .any(|l| l.contains("work-codex") && l.ends_with("  on")),
+            .any(|l| l.contains("work-codex") && before_checked(l).ends_with("  on")),
         "{}",
         listing.stdout
     );
@@ -1594,7 +1743,7 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         listing
             .stdout
             .lines()
-            .any(|l| l.contains("other-codex") && l.ends_with("  off")),
+            .any(|l| l.contains("other-codex") && before_checked(l).ends_with("  off")),
         "{}",
         listing.stdout
     );
@@ -1605,7 +1754,10 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         .nth(1)
         .expect("CLAUDE section");
     let claude_row = claude_section.lines().next().expect("CLAUDE row");
-    assert!(claude_row.ends_with("ready"), "{claude_row}");
+    assert!(
+        before_checked(claude_row).ends_with("ready"),
+        "{claude_row}"
+    );
     assert!(!listing.stdout.contains("Prompt Interpreter on:"));
     assert!(!listing.stdout.contains("Prompt Interpreter:"));
     assert!(!listing.stdout.contains("Private Prompt Interpreter"));
@@ -1636,7 +1788,7 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         listed
             .stdout
             .lines()
-            .any(|l| l.contains("work-codex") && l.ends_with("  off")),
+            .any(|l| l.contains("work-codex") && before_checked(l).ends_with("  off")),
         "{}",
         listed.stdout
     );

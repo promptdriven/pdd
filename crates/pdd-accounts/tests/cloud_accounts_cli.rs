@@ -23,6 +23,13 @@ use std::sync::{
 };
 use std::thread;
 use std::time::Duration;
+
+/// A table row without its trailing `CHECKED` cell.
+fn before_checked(line: &str) -> &str {
+    line.rsplit_once("  quota ")
+        .map_or(line, |(head, _)| head)
+        .trim_end()
+}
 use tempfile::tempdir;
 
 #[derive(Debug, Clone)]
@@ -1356,7 +1363,7 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
         .is_some_and(|h| h.contains("RC EXPIRES") && h.contains("INTERPRETER")));
     assert!(list_msg1
         .lines()
-        .any(|l| l.contains("demo") && l.ends_with("  on")));
+        .any(|l| l.contains("demo") && before_checked(l).ends_with("  on")));
     assert!(!list_msg1.contains("Prompt Interpreter on:"));
     assert!(!list_msg1.contains("Prompt Interpreter:"));
     assert!(!list_msg1.contains("Private Prompt Interpreter"));
@@ -1387,12 +1394,12 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
     // With mixed ON/OFF Codex accounts, each row shows its INTERPRETER state (on / off).
     let (list_code2, list_msg2) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
     assert_eq!(list_code2, 0);
+    assert!(list_msg2.lines().any(|l| l.contains("demo")
+        && !l.contains("demo2")
+        && before_checked(l).ends_with("  on")));
     assert!(list_msg2
         .lines()
-        .any(|l| l.contains("demo") && !l.contains("demo2") && l.ends_with("  on")));
-    assert!(list_msg2
-        .lines()
-        .any(|l| l.contains("demo2") && l.ends_with("  off")));
+        .any(|l| l.contains("demo2") && before_checked(l).ends_with("  off")));
     assert!(!list_msg2.contains("Prompt Interpreter on:"));
     assert!(!list_msg2.contains("Prompt Interpreter:"));
     assert!(!list_msg2.contains("Private Prompt Interpreter"));

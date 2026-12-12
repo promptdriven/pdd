@@ -28,7 +28,7 @@ use enroll::{
 use format::{
     account_display_state, account_email_metadata, account_provider_email,
     format_account_quota_summary, format_agy_select_hint, quote_shell_arg_portable, sanitize_label,
-    sanitize_status_text, with_left_percent_active_map, with_left_percent_fields,
+    sanitize_status_text, with_left_percent_active_map, with_left_percent_fields, SeatCheckAges,
 };
 use policy::{run_policy_command, PolicyCommandInput};
 use pty_rotate::run_interactive_codex_with_auto_rotate;
@@ -928,7 +928,11 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
         .and_then(Value::as_bool)
         .unwrap_or(false);
     account["interpreter_enabled"] = Value::Bool(interpreter_enabled);
+    let checked = SeatCheckAges::of(account, now_epoch_ms());
     if opt_flag(input.options, "--json") {
+        if let Some(obj) = account.as_object_mut() {
+            checked.insert_json_fields(obj);
+        }
         let payload = serde_json::to_string_pretty(&redact_json_value(&details, &[]))
             .unwrap_or_else(|_| "{}".to_string());
         return Ok(AccountsCliResult::new(0, payload));
@@ -963,6 +967,7 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
         let interpreter_state = if interpreter_enabled { "on" } else { "off" };
         message.push_str(&format!("\nInterpreter:   {interpreter_state}"));
     }
+    message.push_str(&format!("\nChecked:       {}", checked.text()));
     if email.is_none() && owned {
         message
             .push_str("\nThe next successful sign-in fills it in when the provider supplies it.");
@@ -1050,8 +1055,10 @@ fn dispatch_accounts_inner(
     match sub {
         "interpreter" => handle_interpreter(input),
         "list" => {
-            let now_ms = now_epoch_ms();
             let (listed, stale) = fetch_accounts_list_or_saved(input.cwd, input.env)?;
+            // Read the clock after the fetch so fresh checks do not look like they are in the future.
+            let now_ms = now_epoch_ms();
+            let json_output = opt_flag(input.options, "--json");
             let (accounts, pending_invites) = listed.into_parts();
             let current = read_cloud_accounts_state(input.env);
             let (accessible, updated) =
@@ -1080,10 +1087,12 @@ fn dispatch_accounts_inner(
                         "interpreter_enabled".to_string(),
                         Value::Bool(interpreter_enabled),
                     );
+                    if json_output {
+                        SeatCheckAges::of(acc, now_ms).insert_json_fields(&mut obj);
+                    }
                     with_left_percent_fields(&Value::Object(obj))
                 })
                 .collect();
-            let json_output = opt_flag(input.options, "--json");
             if stale && json_output {
                 eprintln!("{STALE_LIST_NOTE}");
             }
@@ -1092,6 +1101,7 @@ fn dispatch_accounts_inner(
                     "accounts": normalized_accounts,
                     "pending_invites": pending_invites,
                     "active": with_left_percent_active_map(updated.active(), &normalized_accounts),
+                    "list_source": if stale { "saved" } else { "live" },
                 });
                 serde_json::to_string_pretty(&redact_json_value(&payload, &[]))
                     .unwrap_or_else(|_| "{}".to_string())
