@@ -95,6 +95,8 @@ test('the browser handoff label is only the story name and the web origin must b
   });
   assert.equal(trusted, 'https://promptdriven.ai/account?tab=interpreter#s=tok_abc123&label=greet');
   assert.equal(allowedWebOrigin('https://pdd.dev'), '');
+  assert.equal(allowedWebOrigin('https://promptdriven.ai:8443'), '');
+  assert.equal(allowedWebOrigin('https://promptdriven.ai:443'), 'https://promptdriven.ai');
   assert.equal(allowedWebOrigin('https://staging.promptdriven.ai/'), 'https://staging.promptdriven.ai');
   assert.equal(allowedWebOrigin('http://127.0.0.1:3000'), 'http://127.0.0.1:3000');
   assert.equal(allowedWebOrigin('http://promptdriven.ai'), '');

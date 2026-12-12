@@ -73,7 +73,8 @@ export function allowedWebOrigin(raw) {
   if (u.username || u.password || u.search || u.hash || (u.pathname && u.pathname !== '/')) return '';
   const host = u.hostname.toLowerCase();
   const loopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
-  const trusted = u.protocol === 'https:'
+  // Only the default HTTPS port: another port is another origin and may be another service.
+  const trusted = u.protocol === 'https:' && u.port === ''
     && (host === 'promptdriven.ai' || host.endsWith('.promptdriven.ai'));
   if (!trusted && !(loopback && (u.protocol === 'http:' || u.protocol === 'https:'))) return '';
   return u.origin;
