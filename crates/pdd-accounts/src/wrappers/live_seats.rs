@@ -9,14 +9,26 @@ use super::claude::{
     SHARED_CLAUDE_RUNTIME_VERSION,
 };
 use super::session::{
-    is_safe_readable_dir, read_live_agy_runtime_leases_in, read_live_runtime_leases_in,
-    resolve_codex_runtime_root, shared_codex_runtime_dir_path,
+    build_runtime_lease_snapshot, is_safe_readable_dir, read_live_agy_runtime_leases_in,
+    read_live_runtime_leases_in, read_safe_json_regular_file, resolve_codex_runtime_root,
+    shared_codex_runtime_dir_path,
 };
 use crate::core::types::parse_iso_to_epoch_ms;
 use crate::wrappers::session::default_is_pid_alive;
 use pdd_infra::fs_safe::{current_uid, resolve_absolute, resolve_pdd_state_base};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+fn read_live_claude_v2_lease(runtime: &Path, uid: Option<u32>) -> Option<Value> {
+    let meta = read_safe_json_regular_file(&runtime.join("lease.json"), uid)?;
+    let lease_id = meta.get("lease_id")?.as_str().filter(|id| !id.is_empty())?;
+    let live_sessions = live_claude_holders(&runtime.join("pids"), false)
+        .values()
+        .filter(|holder| holder.get("lease_id").and_then(Value::as_str) == Some(lease_id))
+        .count();
+    (live_sessions > 0).then(|| build_runtime_lease_snapshot(&meta, "shared", false, live_sessions))
+}
 
 /// Read-only: per provider, the account IDs of live, unexpired `pdd-codex`,
 /// `pdd-claude`, and `pdd-agy` session leases. Each runtime `lease.json`
@@ -43,15 +55,7 @@ pub fn live_session_seats(
             .into_iter()
             .all(|dir| is_safe_readable_dir(dir, uid))
         {
-            let holders = live_claude_holders(&current.join("pids"), false);
-            leases.extend(read_live_runtime_leases_in(
-                &legacy,
-                &current,
-                "pdd-claude-pin-",
-                uid,
-                &|pid| holders.contains_key(&pid),
-                true,
-            ));
+            leases.extend(read_live_claude_v2_lease(&current, uid));
         }
         leases
     };

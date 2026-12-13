@@ -1905,3 +1905,25 @@ fn replacement_matches_an_owned_seat_with_mixed_label_casing() {
     assert!(cloud.posts_to("/v1/accounts").is_empty());
     assert_eq!(cloud.accounts()[0]["label"], "FiXtUrE-MiXeD");
 }
+
+#[test]
+fn claude_logout_releases_the_current_lease_when_legacy_cleanup_fails() {
+    use pdd_accounts::wrappers::claude::logout_shared_claude_runtime;
+
+    let cloud = FakeCloud::start(Vec::new());
+    let sb = Sandbox::new(&cloud);
+    let legacy = shared_claude_runtime_dir(&sb.env, None);
+    let current = legacy.join("v2/lease.json");
+    write_json(&current, &json!({"lease_id":"fixture-current"}));
+    fs::create_dir(legacy.join("lease.json")).unwrap();
+
+    assert!(logout_shared_claude_runtime(&sb.root, &sb.env).is_err());
+    assert!(!current.exists());
+    assert!(legacy.join("lease.json").is_dir());
+    assert_eq!(
+        cloud
+            .posts_to("/v1/accounts/leases/fixture-current/release")
+            .len(),
+        1
+    );
+}

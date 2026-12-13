@@ -719,6 +719,27 @@ struct LoopState {
 }
 
 impl LoopState {
+    fn remember_uploaded_account(&mut self, account: &Value, deleted_existing_id: Option<&str>) {
+        if let Some(deleted) = deleted_existing_id {
+            self.known_accounts
+                .retain(|seat| seat["account_id"].as_str() != Some(deleted));
+            self.seen_account_ids.remove(deleted);
+        }
+        let Some(id) = account["account_id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if let Some(known) = self
+            .known_accounts
+            .iter_mut()
+            .find(|seat| seat["account_id"].as_str() == Some(id))
+        {
+            *known = account.clone();
+        } else {
+            self.known_accounts.push(account.clone());
+        }
+        self.seen_account_ids.insert(id.to_owned());
+    }
+
     fn peek_next_numbered_label(&mut self) -> String {
         while !self.replace
             && self
@@ -951,36 +972,39 @@ fn enroll_single_iteration(
                 env,
             })?;
 
-            let (created, replaced_in_place, eff_shares, upload_invites) = match upload {
-                UploadOutcome::Skipped {
-                    candidate_label: cl,
-                    message,
-                } => {
-                    return Ok(IterationOutcome {
-                        exit_code: 0,
-                        aborted: false,
-                        skipped: true,
-                        duplicate: false,
-                        label: cl,
+            let (created, replaced_in_place, deleted_existing_id, eff_shares, upload_invites) =
+                match upload {
+                    UploadOutcome::Skipped {
+                        candidate_label: cl,
                         message,
-                    });
-                }
-                UploadOutcome::Created {
-                    created,
-                    replaced_in_place,
-                    candidate_label: cl,
-                    effective_share_payloads,
-                    pending_invites,
-                } => {
-                    candidate_label = cl;
-                    (
+                    } => {
+                        return Ok(IterationOutcome {
+                            exit_code: 0,
+                            aborted: false,
+                            skipped: true,
+                            duplicate: false,
+                            label: cl,
+                            message,
+                        });
+                    }
+                    UploadOutcome::Created {
                         created,
                         replaced_in_place,
+                        deleted_existing_id,
+                        candidate_label: cl,
                         effective_share_payloads,
                         pending_invites,
-                    )
-                }
-            };
+                    } => {
+                        candidate_label = cl;
+                        (
+                            created,
+                            replaced_in_place,
+                            deleted_existing_id,
+                            effective_share_payloads,
+                            pending_invites,
+                        )
+                    }
+                };
 
             let mut acc = created.get("account").cloned().unwrap_or_else(|| {
                 json!({
@@ -1004,6 +1028,9 @@ fn enroll_single_iteration(
                     !acc_id_str.is_empty() && ls.seen_account_ids.contains(&acc_id_str)
                 });
 
+            if let Some(ref mut ls) = loop_state {
+                ls.remember_uploaded_account(&acc, deleted_existing_id.as_deref());
+            }
             acc = probe_initial_codex_usage_if_unpopulated(acc, auth_json, cwd, env);
             remove_temp_private_dir(temp_login_dir.as_deref());
             temp_login_dir = None;
@@ -1050,9 +1077,6 @@ fn enroll_single_iteration(
             if let Some(ref mut ls) = loop_state {
                 if !subject_acc_id.is_empty() {
                     ls.by_subject_id.insert(subject_acc_id, final_label.clone());
-                }
-                if !acc_id_str.is_empty() {
-                    ls.seen_account_ids.insert(acc_id_str);
                 }
                 let advance = ls.has_explicit_prefix || email_base.is_empty();
                 ls.commit_iteration_label(
@@ -1316,7 +1340,14 @@ fn enroll_single_iteration(
         env,
     })?;
 
-    let (created, replaced_in_place, resolved_label, eff_shares, upload_invites) = match upload {
+    let (
+        created,
+        replaced_in_place,
+        deleted_existing_id,
+        resolved_label,
+        eff_shares,
+        upload_invites,
+    ) = match upload {
         UploadOutcome::Skipped {
             candidate_label: cl,
             message,
@@ -1333,12 +1364,14 @@ fn enroll_single_iteration(
         UploadOutcome::Created {
             created,
             replaced_in_place,
+            deleted_existing_id,
             candidate_label: cl,
             effective_share_payloads,
             pending_invites,
         } => (
             created,
             replaced_in_place,
+            deleted_existing_id,
             cl,
             effective_share_payloads,
             pending_invites,
@@ -1377,9 +1410,7 @@ fn enroll_single_iteration(
         if let Some(key) = login_key {
             ls.by_subject_id.insert(key, final_label.clone());
         }
-        if !acc_id_str.is_empty() {
-            ls.seen_account_ids.insert(acc_id_str);
-        }
+        ls.remember_uploaded_account(&acc, deleted_existing_id.as_deref());
         ls.commit_iteration_label(
             &resolved_label,
             &final_label,

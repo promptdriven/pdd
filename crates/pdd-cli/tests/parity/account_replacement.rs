@@ -276,6 +276,29 @@ fn agy_in_place_replacement_retries_setup_approval_and_clears_local_reauth() {
         .contains_key("fixture-agy"));
 }
 
+fn install_repeating_claude_login(cwd: &Path, env: &mut BTreeMap<String, String>) {
+    let binary = cwd.join("claude-fixture");
+    write_exec(
+        &binary,
+        r#"#!/bin/sh
+count=0
+if [ -f "$FIXTURE_COUNTER" ]; then read -r count < "$FIXTURE_COUNTER"; fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$FIXTURE_COUNTER"
+if [ "$count" -lt 3 ]; then
+    printf '%s\n' 'Your OAuth token:' 'sk-ant-oat01-syntheticFixtureFirstLogin'
+else
+    printf '%s\n' 'Your OAuth token:' 'sk-ant-oat01-syntheticFixtureSecondLogin'
+fi
+"#,
+    );
+    env.insert("PDD_CLAUDE_BIN".into(), binary.display().to_string());
+    env.insert(
+        "FIXTURE_COUNTER".into(),
+        cwd.join("count").display().to_string(),
+    );
+}
+
 #[test]
 fn claude_loop_replace_advances_after_first_replacement_and_keeps_repeat_login_on_its_seat() {
     let first = seat("fixture-1", json!({"provider":"claude"}));
@@ -297,26 +320,7 @@ fn claude_loop_replace_advances_after_first_replacement_and_keeps_repeat_login_o
     );
     let tmp = tempdir().unwrap();
     let mut env = replacement_test_env(tmp.path(), &cloud);
-    let binary = tmp.path().join("claude-fixture");
-    write_exec(
-        &binary,
-        r#"#!/bin/sh
-count=0
-if [ -f "$FIXTURE_COUNTER" ]; then read -r count < "$FIXTURE_COUNTER"; fi
-count=$((count + 1))
-printf '%s\n' "$count" > "$FIXTURE_COUNTER"
-if [ "$count" -lt 3 ]; then
-    printf '%s\n' 'Your OAuth token:' 'sk-ant-oat01-syntheticFixtureFirstLogin'
-else
-    printf '%s\n' 'Your OAuth token:' 'sk-ant-oat01-syntheticFixtureSecondLogin'
-fi
-"#,
-    );
-    env.insert("PDD_CLAUDE_BIN".into(), binary.display().to_string());
-    env.insert(
-        "FIXTURE_COUNTER".into(),
-        tmp.path().join("count").display().to_string(),
-    );
+    install_repeating_claude_login(tmp.path(), &mut env);
     let args = [
         "accounts",
         "add",
@@ -491,4 +495,96 @@ fn legacy_agy_recreation_always_reports_the_deleted_seat_after_setup_decisions()
             1
         );
     }
+}
+
+#[test]
+fn claude_loop_replace_reuses_the_recreated_account_id_on_legacy_servers() {
+    use std::sync::Mutex;
+
+    let account = Mutex::new(Some(seat(
+        "fixture-1",
+        json!({"provider":"claude", "account_id":"fixture-old"}),
+    )));
+    let recreated = seat(
+        "fixture-1",
+        json!({"provider":"claude", "account_id":"fixture-recreated"}),
+    );
+    let cloud = FakeCloud::start(move |req, _| {
+        let mut current = account.lock().unwrap();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts") => (
+                200,
+                json!({
+                    "accounts": current.iter().collect::<Vec<_>>(), "pending_invites": [],
+                }),
+            ),
+            (
+                "POST",
+                "/v1/accounts/fixture-old/credentials"
+                | "/v1/accounts/fixture-recreated/credentials",
+            ) => (405, json!({"detail":"Method Not Allowed"})),
+            ("DELETE", path)
+                if current.as_ref().is_some_and(|row| {
+                    path.strip_prefix("/v1/accounts/") == row["account_id"].as_str()
+                }) =>
+            {
+                *current = None;
+                (200, json!({}))
+            }
+            ("POST", "/v1/accounts") if current.is_none() => {
+                *current = Some(recreated.clone());
+                (201, json!({"account":recreated}))
+            }
+            ("POST", "/v1/accounts/lease") => (200, json!({"state":"all_cooling"})),
+            _ => (
+                404,
+                json!({"detail":{"code":"account_not_found","message":"Account not found"}}),
+            ),
+        }
+    });
+    let tmp = tempdir().unwrap();
+    let mut env = replacement_test_env(tmp.path(), &cloud);
+    install_repeating_claude_login(tmp.path(), &mut env);
+    let args = [
+        "accounts",
+        "add",
+        "--provider",
+        "claude",
+        "--label",
+        "fixture",
+        "--loop",
+        "--replace",
+    ]
+    .map(String::from);
+    run_accounts_pty_dialog(
+        &args,
+        tmp.path(),
+        &env,
+        &[
+            ("Enroll another claude account?", b"y\n"),
+            ("Enroll another claude account?", b"n\n"),
+        ],
+        0,
+    );
+    let requests = cloud.requests();
+    let mutations: Vec<_> = requests
+        .iter()
+        .filter(|req| {
+            req.method == "DELETE"
+                || req.path.ends_with("/credentials")
+                || req.method == "POST" && req.path == "/v1/accounts"
+        })
+        .map(|req| (req.method.as_str(), req.path.as_str()))
+        .collect();
+    assert_eq!(
+        mutations,
+        [
+            ("POST", "/v1/accounts/fixture-old/credentials"),
+            ("DELETE", "/v1/accounts/fixture-old"),
+            ("POST", "/v1/accounts"),
+            ("POST", "/v1/accounts/fixture-recreated/credentials"),
+            ("DELETE", "/v1/accounts/fixture-recreated"),
+            ("POST", "/v1/accounts"),
+        ]
+    );
 }

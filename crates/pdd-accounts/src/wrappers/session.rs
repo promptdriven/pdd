@@ -1114,7 +1114,7 @@ fn list_live_pids_read_only(
     seen.into_iter().collect()
 }
 
-fn build_runtime_lease_snapshot(
+pub(crate) fn build_runtime_lease_snapshot(
     meta: &Map<String, Value>,
     mode: &str,
     pinned: bool,

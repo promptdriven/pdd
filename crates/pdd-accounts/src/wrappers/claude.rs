@@ -826,17 +826,19 @@ pub fn logout_shared_claude_runtime(
                     continue;
                 }
                 let lease_path = dir.join("lease.json");
-                if let Some(id) = read_safe_json_regular_file(&lease_path, Some(current_uid()))
+                let lease_id = read_safe_json_regular_file(&lease_path, Some(current_uid()))
                     .and_then(|meta| {
                         meta.get("lease_id")
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                     })
-                    .filter(|id| !id.is_empty() && !revoked.contains(id))
-                {
+                    .filter(|id| !id.is_empty() && !revoked.contains(id));
+                unlink_shared_lease(&lease_path)?;
+                if let Some(id) = lease_id {
+                    // Release a cleared generation before inspecting the next generation.
+                    let _ = release_cloud_lease(&id, cwd, env, 2500);
                     revoked.push(id);
                 }
-                unlink_shared_lease(&lease_path)?;
                 let sessions = dir.join("sessions");
                 if existing_runtime_dir(&sessions)? {
                     if let Ok(entries) = fs::read_dir(sessions) {
@@ -845,9 +847,6 @@ pub fn logout_shared_claude_runtime(
                         }
                     }
                 }
-            }
-            for id in &revoked {
-                let _ = release_cloud_lease(id, cwd, env, 2500);
             }
             Ok(())
         })?;

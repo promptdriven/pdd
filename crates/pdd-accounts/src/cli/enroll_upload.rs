@@ -176,6 +176,7 @@ pub(super) enum UploadOutcome {
     Created {
         created: Value,
         replaced_in_place: bool,
+        deleted_existing_id: Option<String>,
         candidate_label: String,
         effective_share_payloads: Vec<SharePayload>,
         pending_invites: Vec<Value>,
@@ -317,6 +318,7 @@ pub(super) fn upload_account_with_conflict_and_retry(
                 return Ok(UploadOutcome::Created {
                     created,
                     replaced_in_place: replacement_id.is_some(),
+                    deleted_existing_id: deleted_backup.map(|backup| backup.account_id),
                     candidate_label,
                     effective_share_payloads,
                     pending_invites: p.known_pending_invites,
