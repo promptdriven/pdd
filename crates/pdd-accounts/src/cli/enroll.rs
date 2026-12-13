@@ -719,12 +719,21 @@ struct LoopState {
 }
 
 impl LoopState {
-    fn remember_uploaded_account(&mut self, account: &Value, deleted_existing_id: Option<&str>) {
-        if let Some(deleted) = deleted_existing_id {
+    fn forget_deleted_account(&mut self, deleted_existing_id: Option<&str>) {
+        if let Some(id) = deleted_existing_id {
             self.known_accounts
-                .retain(|seat| seat["account_id"].as_str() != Some(deleted));
-            self.seen_account_ids.remove(deleted);
+                .retain(|seat| seat["account_id"].as_str() != Some(id));
+            self.known_pending_invites
+                .retain(|invite| invite["account_id"].as_str() != Some(id));
+            self.seen_account_ids.remove(id);
+            let share_prefix = format!("{id}:");
+            self.shared_keys
+                .retain(|key| !key.starts_with(&share_prefix));
         }
+    }
+
+    fn remember_uploaded_account(&mut self, account: &Value, deleted_existing_id: Option<&str>) {
+        self.forget_deleted_account(deleted_existing_id);
         let Some(id) = account["account_id"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
@@ -738,6 +747,31 @@ impl LoopState {
             self.known_accounts.push(account.clone());
         }
         self.seen_account_ids.insert(id.to_owned());
+    }
+
+    fn refresh_after_legacy_recreation(
+        &mut self,
+        account_id: &str,
+        confirmed_shares: &[SharePayload],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+    ) {
+        if let Ok(listed) = fetch_accounts_list(cwd, env, false) {
+            (self.known_accounts, self.known_pending_invites) = listed.into_parts();
+        } else if !confirmed_shares.is_empty() {
+            if let Some(row) = self
+                .known_accounts
+                .iter_mut()
+                .find(|row| row["account_id"].as_str() == Some(account_id))
+            {
+                if !row["shares"].is_array() {
+                    row["shares"] = json!([]);
+                }
+                if let Some(shares) = row["shares"].as_array_mut() {
+                    shares.extend(confirmed_shares.iter().map(|share| share.body().clone()));
+                }
+            }
+        }
     }
 
     fn peek_next_numbered_label(&mut self) -> String {
@@ -977,7 +1011,11 @@ fn enroll_single_iteration(
                     UploadOutcome::Skipped {
                         candidate_label: cl,
                         message,
+                        deleted_existing_id,
                     } => {
+                        if let Some(ls) = loop_state {
+                            ls.forget_deleted_account(deleted_existing_id.as_deref());
+                        }
                         return Ok(IterationOutcome {
                             exit_code: 0,
                             aborted: false,
@@ -1097,9 +1135,12 @@ fn enroll_single_iteration(
                     cwd,
                     env,
                     &upload_invites,
-                    loop_state.map(|ls| &mut ls.shared_keys),
+                    loop_state.as_deref_mut().map(|ls| &mut ls.shared_keys),
                 )?
             };
+            if let (Some(ls), Some(_)) = (loop_state, deleted_existing_id) {
+                ls.refresh_after_legacy_recreation(&acc_id_str, &eff_shares, cwd, env);
+            }
             let share_suffix = format_share_suffix(&share_notes);
             let effective_interpreter = acc
                 .get("interpreter_enabled")
@@ -1351,7 +1392,11 @@ fn enroll_single_iteration(
         UploadOutcome::Skipped {
             candidate_label: cl,
             message,
+            deleted_existing_id,
         } => {
+            if let Some(ls) = loop_state {
+                ls.forget_deleted_account(deleted_existing_id.as_deref());
+            }
             return Ok(IterationOutcome {
                 exit_code: 0,
                 aborted: false,
@@ -1429,9 +1474,12 @@ fn enroll_single_iteration(
             cwd,
             env,
             &upload_invites,
-            loop_state.map(|ls| &mut ls.shared_keys),
+            loop_state.as_deref_mut().map(|ls| &mut ls.shared_keys),
         )?
     };
+    if let (Some(ls), Some(_)) = (loop_state, deleted_existing_id) {
+        ls.refresh_after_legacy_recreation(&acc_id_str, &eff_shares, cwd, env);
+    }
     let share_suffix = format_share_suffix(&share_notes);
 
     let message = if is_duplicate {

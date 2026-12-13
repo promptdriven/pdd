@@ -172,6 +172,7 @@ pub(super) enum UploadOutcome {
     Skipped {
         candidate_label: String,
         message: String,
+        deleted_existing_id: Option<String>,
     },
     Created {
         created: Value,
@@ -353,6 +354,7 @@ pub(super) fn upload_account_with_conflict_and_retry(
                     return Ok(UploadOutcome::Skipped {
                         candidate_label,
                         message,
+                        deleted_existing_id: deleted_backup.map(|backup| backup.account_id),
                     });
                 }
                 if approve_setup && err.code() == "agy_setup_pending" {
@@ -380,6 +382,7 @@ pub(super) fn upload_account_with_conflict_and_retry(
                                 }
                             ),
                             candidate_label,
+                            deleted_existing_id: deleted_backup.map(|backup| backup.account_id),
                         });
                     }
                     continue;
@@ -419,6 +422,8 @@ pub(super) fn upload_account_with_conflict_and_retry(
                     if let Some(accounts) = p.known_accounts.as_mut() {
                         accounts.retain(|account| account["account_id"].as_str() != Some(id));
                     }
+                    p.known_pending_invites
+                        .retain(|invite| invite["account_id"].as_str() != Some(id));
                     replacement = None;
                     setup_approval = approve_setup;
                     continue;
@@ -500,6 +505,7 @@ pub(super) fn upload_account_with_conflict_and_retry(
                                     p.provider
                                 ),
                                 candidate_label,
+                                deleted_existing_id: None,
                             });
                         }
                         let custom = sanitize_label(&norm, "");

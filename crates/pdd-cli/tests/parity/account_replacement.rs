@@ -588,3 +588,193 @@ fn claude_loop_replace_reuses_the_recreated_account_id_on_legacy_servers() {
         ]
     );
 }
+
+#[test]
+fn claude_loop_replace_preserves_restored_legacy_shares_on_repeat_login() {
+    use std::sync::Mutex;
+
+    for list_refresh_fails in [false, true] {
+        let current = Mutex::new((
+            "fixture-old",
+            vec![
+                json!({"org":"fixture-org"}),
+                json!({
+                    "github_login":"fixture-user", "github_user_id":123,
+                }),
+            ],
+        ));
+        let cloud = FakeCloud::start(move |req, _| {
+            let mut current = current.lock().unwrap();
+            let (id, shares) = &mut *current;
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/accounts") if list_refresh_fails && *id != "fixture-old" => {
+                    (403, json!({"detail":"Fixture list unavailable"}))
+                }
+                ("GET", "/v1/accounts") => {
+                    let org_shares: Vec<_> = shares
+                        .iter()
+                        .filter(|share| share["org"].is_string())
+                        .collect();
+                    let pending_invites: Vec<_> = shares
+                        .iter()
+                        .filter(|share| share["github_login"].is_string())
+                        .map(|share| {
+                            json!({
+                                "account_id": id, "github_login": share["github_login"],
+                                "github_user_id": share["github_user_id"],
+                            })
+                        })
+                        .collect();
+                    let account = seat(
+                        "fixture-1",
+                        json!({
+                            "provider":"claude", "account_id":id, "shares":org_shares,
+                        }),
+                    );
+                    (
+                        200,
+                        json!({"accounts":[account],"pending_invites":pending_invites}),
+                    )
+                }
+                ("POST", path) if path == format!("/v1/accounts/{id}/credentials") => {
+                    (405, json!({"detail":"Method Not Allowed"}))
+                }
+                ("DELETE", path) if path == format!("/v1/accounts/{id}") => {
+                    shares.clear();
+                    (200, json!({}))
+                }
+                ("POST", "/v1/accounts") => {
+                    *id = if *id == "fixture-old" {
+                        "fixture-first"
+                    } else {
+                        "fixture-second"
+                    };
+                    let account = seat("fixture-1", json!({"provider":"claude", "account_id":id}));
+                    (201, json!({"account":account}))
+                }
+                ("POST", path) if path == format!("/v1/accounts/{id}/share") => {
+                    shares.push(req.body.clone());
+                    (200, json!({"invite_id":"fixture-invite"}))
+                }
+                ("POST", "/v1/accounts/lease") => (200, json!({"state":"all_cooling"})),
+                _ => (404, json!({"detail":"Account not found"})),
+            }
+        });
+
+        run_legacy_claude_loop(
+            &cloud,
+            &[
+                ("Enroll another claude account?", b"y\n"),
+                ("Enroll another claude account?", b"n\n"),
+            ],
+        );
+        let requests = cloud.requests();
+        for id in ["fixture-first", "fixture-second"] {
+            let share_path = format!("/v1/accounts/{id}/share");
+            let bodies: Vec<_> = requests
+                .iter()
+                .filter(|req| req.path == share_path)
+                .map(|req| req.body.clone())
+                .collect();
+            assert_eq!(
+                bodies,
+                [
+                    json!({"org":"fixture-org"}),
+                    json!({"github_login":"fixture-user","github_user_id":123}),
+                ],
+                "share restoration for {id}, refresh fails: {list_refresh_fails}"
+            );
+        }
+        let (first_share_end, second_replacement) = (
+            requests
+                .iter()
+                .rposition(|req| req.path == "/v1/accounts/fixture-first/share")
+                .unwrap(),
+            requests
+                .iter()
+                .position(|req| req.path == "/v1/accounts/fixture-first/credentials")
+                .unwrap(),
+        );
+        assert!(requests[first_share_end + 1..second_replacement]
+            .iter()
+            .any(|req| req.method == "GET" && req.path == "/v1/accounts"));
+    }
+}
+
+#[test]
+fn claude_loop_replace_forgets_the_deleted_legacy_account_after_skip() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let uploads = AtomicUsize::new(0);
+    let cloud = FakeCloud::start(
+        move |req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts") => (
+                200,
+                json!({"accounts":[seat("fixture-1", json!({
+                "provider":"claude", "account_id":"fixture-old",
+            }))],"pending_invites":[]}),
+            ),
+            ("POST", "/v1/accounts/fixture-old/credentials") => {
+                (405, json!({"detail":"Method Not Allowed"}))
+            }
+            ("DELETE", "/v1/accounts/fixture-old") if uploads.load(Ordering::Relaxed) == 0 => {
+                (200, json!({}))
+            }
+            ("POST", "/v1/accounts") if uploads.fetch_add(1, Ordering::Relaxed) == 0 => {
+                (500, json!({"detail":"Fixture create failure"}))
+            }
+            ("POST", "/v1/accounts") => (
+                201,
+                json!({"account":seat("fixture-1", json!({
+                    "provider":"claude", "account_id":"fixture-recovered",
+                }))}),
+            ),
+            ("POST", "/v1/accounts/lease") => (200, json!({"state":"all_cooling"})),
+            _ => (404, json!({"detail":"Account not found"})),
+        },
+    );
+
+    let output = run_legacy_claude_loop(
+        &cloud,
+        &[
+            ("[R/s]", b"s\n"),
+            ("Enroll another claude account?", b"y\n"),
+            ("Enroll another claude account?", b"n\n"),
+        ],
+    );
+    assert!(output.contains("was removed"), "{output}");
+    assert!(
+        output.contains("Enrolled Claude account \"fixture-1\""),
+        "{output}"
+    );
+    let requests = cloud.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|req| req.path == "/v1/accounts/fixture-old/credentials")
+            .count(),
+        1,
+    );
+    assert_eq!(
+        requests.iter().filter(|req| req.method == "DELETE").count(),
+        1
+    );
+}
+
+fn run_legacy_claude_loop(cloud: &FakeCloud, replies: &[(&str, &[u8])]) -> String {
+    let tmp = tempdir().unwrap();
+    let mut env = replacement_test_env(tmp.path(), cloud);
+    install_repeating_claude_login(tmp.path(), &mut env);
+    let args = [
+        "accounts",
+        "add",
+        "--provider",
+        "claude",
+        "--label",
+        "fixture",
+        "--loop",
+        "--replace",
+    ]
+    .map(String::from);
+    run_accounts_pty_dialog(&args, tmp.path(), &env, replies, 0)
+}
