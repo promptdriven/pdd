@@ -3,7 +3,9 @@
 //! Local `accounts-state.json` persistence, managed/user path resolution,
 //! scrypt Claude token fingerprinting, and Codex auth bundle sanitization.
 
-use super::classify::{is_local_reauth_unresolved, is_reauth_required_account};
+use super::classify::{
+    account_reauth_recovered, is_account_reauth_unresolved, is_reauth_required_account,
+};
 use crate::core::types::{
     base64url_decode, iso_from_epoch_ms, now_epoch_ms, scrypt_derive, CLOUD_PROVIDERS,
 };
@@ -727,19 +729,61 @@ pub fn write_cloud_accounts_state(
     Ok(state)
 }
 
+impl CloudAccountsState {
+    pub(crate) fn resolve_account_reauth(&mut self, account: &Value) {
+        let Some(id) = account["account_id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if self
+            .reauth
+            .get(id)
+            .is_some_and(|mark| account_reauth_recovered(Some(account), None, mark))
+        {
+            self.clear_account_reauth(id, account);
+        }
+    }
+
+    fn clear_account_reauth(&mut self, account_id: &str, account: &Value) -> bool {
+        let removed_mark = self.reauth.remove(account_id).is_some();
+        if is_reauth_required_account(account) {
+            return removed_mark;
+        }
+        let mut changed = removed_mark;
+        let cloud_state = account["state"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        for entry in self.active.values_mut() {
+            if entry["account_id"].as_str() != Some(account_id) {
+                continue;
+            }
+            let was_revoked = entry["state"] == "reauth_required";
+            if removed_mark || was_revoked {
+                entry["materialized_local"] = Value::Bool(false);
+            }
+            if was_revoked {
+                entry["state"] = json!(cloud_state.unwrap_or("ready"));
+                if cloud_state.is_some_and(|state| state != "cooling") {
+                    entry["pinned_while_cooling"] = Value::Null;
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 pub(crate) fn record_account_sign_in(account: &Value, env: &BTreeMap<String, String>, now_ms: i64) {
-    let Some(account_id) = account["account_id"].as_str() else {
+    let Some(account_id) = account["account_id"].as_str().filter(|id| !id.is_empty()) else {
         return;
     };
-    let current = read_cloud_accounts_state(env);
-    let mut reauth = current.reauth.clone();
-    let cleared = reauth.remove(account_id).is_some();
-    let mut active = current.active.clone();
+    let mut current = read_cloud_accounts_state(env);
+    let cleared = current.clear_account_reauth(account_id, account);
     let mut email_changed = false;
     if let (Some(entry), Some(email)) = (
         account["provider"]
             .as_str()
-            .and_then(|provider| active.get_mut(provider)),
+            .and_then(|provider| current.active.get_mut(provider)),
         account_email_metadata(account),
     ) {
         if entry["account_id"].as_str() == Some(account_id)
@@ -757,9 +801,9 @@ pub(crate) fn record_account_sign_in(account: &Value, env: &BTreeMap<String, Str
             &StateUpdate {
                 enrolled: current.enrolled,
                 providers: current.providers,
-                active,
+                active: current.active,
                 cooling: current.cooling,
-                reauth: Some(reauth),
+                reauth: Some(current.reauth),
                 managed_claude_token_hashes: Some(current.managed_claude_token_hashes),
             },
             env,
@@ -1003,7 +1047,8 @@ pub fn save_active_lease_metadata(
     env: &BTreeMap<String, String>,
     opts: &SaveLeaseMetadataOptions,
 ) -> Option<CloudAccountsState> {
-    let acc = lease_reply.get("account")?.as_object()?;
+    let account = lease_reply.get("account")?;
+    let acc = account.as_object()?;
     let lease = lease_reply.get("lease")?.as_object()?;
     let provider = acc.get("provider")?.as_str()?;
     let account_id = acc.get("account_id")?.as_str()?;
@@ -1011,16 +1056,18 @@ pub fn save_active_lease_metadata(
     let prev = current.active_for(provider);
     let now_iso = iso_from_epoch_ms(opts.now_ms.unwrap_or_else(now_epoch_ms));
 
-    let explicit_refresh_at = acc
+    let lease_refresh_at = lease
         .get("last_refresh_at")
-        .or_else(|| acc.get("refreshed_at"))
-        .or_else(|| lease.get("last_refresh_at"))
         .or_else(|| {
             lease
                 .get("codex_auth_json")
                 .and_then(|v| v.get("last_refresh"))
         })
         .and_then(Value::as_str);
+    let explicit_refresh_at = account["last_refresh_at"]
+        .as_str()
+        .or_else(|| account["refreshed_at"].as_str())
+        .or(lease_refresh_at);
 
     let last_refresh_at = explicit_refresh_at
         .or_else(|| {
@@ -1042,28 +1089,31 @@ pub fn save_active_lease_metadata(
             extract_jwt_expires_at_iso(tok)
         });
 
-    let still_locally_revoked =
-        is_local_reauth_unresolved(Some(account_id), explicit_refresh_at, Some(&current.reauth));
+    let still_locally_revoked = is_account_reauth_unresolved(
+        account_id,
+        Some(account),
+        lease_refresh_at,
+        Some(&current.reauth),
+    );
     let reply_state = acc
         .get("state")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let state_from_reply = reply_state.is_some();
-    let account_state =
-        if is_reauth_required_account(&Value::Object(acc.clone())) || still_locally_revoked {
-            "reauth_required".to_string()
-        } else {
-            reply_state
-                .or_else(|| {
-                    opts.selection_state
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or("ready")
-                .to_string()
-        };
+    let account_state = if is_reauth_required_account(account) || still_locally_revoked {
+        "reauth_required".to_string()
+    } else {
+        reply_state
+            .or_else(|| {
+                opts.selection_state
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("ready")
+            .to_string()
+    };
 
     let lease_id_str = lease.get("lease_id").and_then(Value::as_str);
     let is_materialized = opts.materialized_local.unwrap_or_else(|| {
@@ -1121,6 +1171,8 @@ pub fn save_active_lease_metadata(
     // reply does not confirm the same seat is still cooling.
     let pinned_while_cooling = if opts.explicit_pin {
         Some(true)
+    } else if reply_state == Some("cooling") && account_state == "reauth_required" {
+        prev_same_account.and_then(|p| p.get("pinned_while_cooling").and_then(Value::as_bool))
     } else if account_state == "cooling" {
         if let Some(pin) = opts.cooling_pin {
             Some(pin)

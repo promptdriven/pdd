@@ -125,21 +125,51 @@ pub fn is_local_reauth_unresolved(
     let Some(acc_id) = account_id.filter(|s| !s.is_empty()) else {
         return false;
     };
-    let Some(mark) = reauth_map
-        .and_then(|m| m.get(acc_id))
-        .and_then(Value::as_object)
-    else {
+    is_account_reauth_unresolved(acc_id, None, refreshed_at_iso, reauth_map)
+}
+
+pub(crate) fn is_account_reauth_unresolved(
+    account_id: &str,
+    account: Option<&Value>,
+    lease_refresh_at: Option<&str>,
+    reauth_map: Option<&Map<String, Value>>,
+) -> bool {
+    reauth_map
+        .and_then(|marks| marks.get(account_id))
+        .filter(|mark| mark.is_object())
+        .is_some_and(|mark| !account_reauth_recovered(account, lease_refresh_at, mark))
+}
+
+pub(crate) fn account_reauth_recovered(
+    account: Option<&Value>,
+    lease_refresh_at: Option<&str>,
+    mark: &Value,
+) -> bool {
+    let Some(marked_ms) = mark["marked_at"].as_str().and_then(parse_iso_to_epoch_ms) else {
         return false;
     };
-    let marked_ms = mark
-        .get("marked_at")
-        .and_then(Value::as_str)
-        .and_then(parse_iso_to_epoch_ms);
-    let refreshed_ms = refreshed_at_iso.and_then(parse_iso_to_epoch_ms);
-    match (marked_ms, refreshed_ms) {
-        (Some(m), Some(r)) => r <= m,
-        _ => true,
+    if account.is_some_and(|account| {
+        is_reauth_required_account(account)
+            || account.get("last_refresh_error").is_some_and(|error| {
+                !error.is_null() && !error.as_str().is_some_and(|text| text.trim().is_empty())
+            })
+    }) {
+        return false;
     }
+    let refreshed_at = account
+        .and_then(|account| {
+            account["last_refresh_at"]
+                .as_str()
+                .filter(|time| !time.trim().is_empty())
+                .or_else(|| account["refreshed_at"].as_str())
+        })
+        .or(lease_refresh_at);
+    let quota_at = account.and_then(|account| account["quota_as_of"].as_str());
+    [refreshed_at, quota_at]
+        .into_iter()
+        .flatten()
+        .filter_map(parse_iso_to_epoch_ms)
+        .any(|checked_ms| checked_ms > marked_ms)
 }
 
 fn is_gateway_grant_revoked_text(text: &str) -> bool {

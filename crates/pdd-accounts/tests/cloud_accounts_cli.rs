@@ -221,7 +221,9 @@ fn route_mock_cloud(
             }) {
                 if st.allow_reenrollment {
                     existing["provider_email"] = b["bundle"]["provider_email"].clone();
-                    existing["state"] = json!("ready");
+                    if existing["state"] != "cooling" {
+                        existing["state"] = json!("ready");
+                    }
                     if let Some(enabled) = b.get("interpreter_enabled").and_then(Value::as_bool) {
                         existing["interpreter_enabled"] = json!(enabled);
                     }
@@ -1181,6 +1183,91 @@ fn accounts_use_and_next_for_agy_emit_quoted_pdd_agy_command_without_leasing_or_
     for req in &reqs {
         assert_eq!(req.method, "GET");
         assert_eq!(req.path, "/v1/accounts");
+    }
+}
+
+#[test]
+fn codex_and_claude_add_replace_clear_the_mark_and_keep_the_cooling_pin() {
+    let cloud = MockCloudServer::start();
+    {
+        let mut mock = cloud.state.lock().unwrap();
+        mock.allow_reenrollment = true;
+        mock.fail_lease_status = Some(403);
+        for provider in ["codex", "claude"] {
+            mock.accounts.push(json!({
+                "account_id": provider, "provider": provider, "label": "demo",
+                "is_owner": true, "state": "cooling",
+                "last_refresh_at": "2026-12-12T10:00:00Z"
+            }));
+        }
+    }
+    let root = tempdir().unwrap();
+    let fake_codex = root.path().join("codex");
+    fs::write(
+        &fake_codex,
+        r#"#!/bin/sh
+[ "$1" = login ] || exit 0
+cp "$FIXTURE_AUTH" "$CODEX_HOME/auth.json"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let auth = root.path().join("fixture-auth.json");
+    write_fake_codex_auth(&auth, "", "fixture-subject", "fixture-refresh");
+    let env = BTreeMap::from([
+        ("HOME".into(), root.path().display().to_string()),
+        ("PDD_STATE_DIR".into(), root.path().display().to_string()),
+        ("PDD_ACCOUNTS_URL".into(), cloud.origin.clone()),
+        ("PDD_TOKEN".into(), "fixture-cloud-bearer".into()),
+        ("PDD_CODEX_BIN".into(), fake_codex.display().to_string()),
+        ("FIXTURE_AUTH".into(), auth.display().to_string()),
+        ("PATH".into(), "/usr/bin:/bin".into()),
+    ]);
+    let state = root.path().join("accounts-state.json");
+    let mark = json!({ "marked_at": "2026-12-12T11:30:00Z" });
+    fs::write(
+        &state,
+        json!({
+            "enrolled": true, "providers": ["codex", "claude"],
+            "active": {
+                "codex": { "account_id": "codex", "state": "reauth_required",
+                    "auto_rotate": false, "pinned_while_cooling": true },
+                "claude": { "account_id": "claude", "state": "reauth_required",
+                    "auto_rotate": false, "pinned_while_cooling": true }
+            },
+            "reauth": { "codex": mark, "claude": mark, "other": mark }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for (provider, stdin) in [
+        ("codex", None),
+        (
+            "claude",
+            Some("sk-ant-oat01-syntheticFixtureTokenForReenrollment00000"),
+        ),
+    ] {
+        let (code, message) = run_cmd(
+            "accounts.add",
+            &[],
+            vec![
+                ("--provider", AccountsOptionValue::Text(provider.into())),
+                ("--label", AccountsOptionValue::Text("demo".into())),
+                ("--replace", AccountsOptionValue::Flag(true)),
+            ],
+            root.path(),
+            &env,
+            stdin,
+        );
+        assert_eq!(code, 0, "{provider} add failed");
+        assert!(message.contains("refreshed credentials"));
+        let saved: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        assert!(saved["reauth"].get(provider).is_none());
+        assert_eq!(saved["reauth"]["other"], mark);
+        assert_eq!(saved["active"][provider]["state"], "cooling");
+        assert_eq!(saved["active"][provider]["auto_rotate"], false);
+        assert_eq!(saved["active"][provider]["pinned_while_cooling"], true);
     }
 }
 

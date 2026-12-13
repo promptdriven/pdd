@@ -17,7 +17,7 @@ use super::reset_advisory::{
 };
 use super::share::fetch_accounts_list;
 use crate::cloud::classify::{
-    extract_error_account_id, is_local_reauth_unresolved, is_reauth_required_account,
+    extract_error_account_id, is_account_reauth_unresolved, is_reauth_required_account,
     is_reauth_required_error,
 };
 use crate::cloud::state::{
@@ -400,14 +400,7 @@ pub fn reconcile_listed_state(
         let acc = accessible
             .iter()
             .find(|a| a.get("account_id").and_then(Value::as_str) == Some(acc_id.as_str()));
-        let refreshed_iso = acc.and_then(|a| {
-            a.get("last_refresh_at")
-                .or_else(|| a.get("refreshed_at"))
-                .and_then(Value::as_str)
-        });
-        if acc.is_none_or(is_reauth_required_account)
-            || is_local_reauth_unresolved(Some(acc_id), refreshed_iso, Some(current.reauth()))
-        {
+        if is_account_reauth_unresolved(acc_id, acc, None, Some(current.reauth())) {
             next_reauth.insert(acc_id.clone(), meta.clone());
         }
     }
@@ -449,13 +442,14 @@ pub fn reconcile_listed_state(
                 .and_then(Value::as_str)
                 .unwrap_or(eid);
             merged.insert("label".to_string(), Value::String(label.to_string()));
-            let was_cooling = entry.get("state").and_then(Value::as_str) == Some("cooling");
             let display_state =
                 account_display_state(live, Some(&effective_entry), Some(&next_reauth));
-            if display_state != "cooling" && was_cooling {
-                // A cooling pin only applies while the seat is cooling; drop it
-                // when Cloud reports the seat ready again so it cannot re-pin
-                // the next time the seat cools down.
+            if matches!(entry["state"].as_str(), Some("cooling" | "reauth_required"))
+                && live["state"].as_str().is_some_and(|state| {
+                    let state = state.trim();
+                    !state.is_empty() && state != "cooling"
+                })
+            {
                 merged.remove("pinned_while_cooling");
             }
             merged.insert("state".to_string(), Value::String(display_state));

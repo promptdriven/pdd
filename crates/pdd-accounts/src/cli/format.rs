@@ -3,7 +3,7 @@
 //! Quota and status formatting, account display state, JWT decoding, and label helpers
 //! matching `src/accounts/cli-format.mjs`.
 
-use crate::cloud::classify::{is_local_reauth_unresolved, is_reauth_required_account};
+use crate::cloud::classify::{is_account_reauth_unresolved, is_reauth_required_account};
 pub(crate) use crate::cloud::state::{account_provider_email, normalize_provider_email};
 use crate::core::types::{base64url_decode, iso_from_epoch_ms, parse_iso_to_epoch_ms};
 use regex::Regex;
@@ -130,7 +130,7 @@ pub fn has_unresolved_local_reauth(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .or_else(|| acc.get("refreshed_at").and_then(Value::as_str));
-    if is_local_reauth_unresolved(Some(acc_id), refreshed_iso, local_reauth) {
+    if is_account_reauth_unresolved(acc_id, Some(acc), None, local_reauth) {
         return true;
     }
     if local_reauth.is_some_and(|m| m.get(acc_id).is_some_and(Value::is_object)) {
@@ -943,6 +943,44 @@ mod tests {
                     "stale": false,
                 })
             );
+        }
+
+        #[test]
+        fn cloud_recovery_requires_a_newer_check_without_a_refresh_error() {
+            let marks = Map::from_iter([(
+                "seat".into(),
+                json!({ "marked_at": "2026-12-12T11:30:00Z" }),
+            )]);
+            let older = "2026-12-12T10:00:00Z";
+            let newer = "2026-12-12T11:45:00Z";
+            for (renewal, quota, error, expected) in [
+                (older, newer, Value::Null, "cooling"),
+                (newer, older, Value::Null, "cooling"),
+                (older, newer, json!(" "), "cooling"),
+                (
+                    older,
+                    "2026-12-12T11:30:00Z",
+                    Value::Null,
+                    "reauth_required",
+                ),
+                (older, "unknown", Value::Null, "reauth_required"),
+                (newer, newer, json!("refresh_timeout"), "reauth_required"),
+                (
+                    newer,
+                    newer,
+                    json!("agy_oauth_invalid_grant"),
+                    "reauth_required",
+                ),
+            ] {
+                let account = json!({
+                    "account_id": "seat", "state": "cooling", "last_refresh_at": renewal,
+                    "quota_as_of": quota, "last_refresh_error": error
+                });
+                assert_eq!(
+                    account_display_state(&account, None, Some(&marks)),
+                    expected
+                );
+            }
         }
 
         #[test]

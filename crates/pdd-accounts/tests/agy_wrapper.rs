@@ -273,18 +273,20 @@ fn handle_http(
     } else if path == "/v1/accounts/invites/inv_pool_b/accept" {
         let mut cloud = captured.lock().unwrap();
         cloud.accepts += 1;
-        let account = pool_account("acc_b", "pool-b");
+        let mut account = pool_account("acc_b", "pool-b");
+        account["quota_as_of"] = json!("2026-12-12T11:45:00Z");
         cloud.pool.as_mut().unwrap().push(account.clone());
         respond_json(socket, json!({"account":account}));
     } else if path == "/v1/accounts" && !body.is_empty() {
-        captured
-            .lock()
-            .unwrap()
-            .enrollments
-            .push(serde_json::from_slice(&body).unwrap());
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let replace = request["label"] == "test-agy";
+        captured.lock().unwrap().enrollments.push(request);
         respond_json(
             socket,
-            json!({"account":{"account_id":"test-agy","provider":"agy","label":"fake@example.invalid"}}),
+            json!({"already_enrolled": replace, "account":{
+                "account_id":"test-agy","provider":"agy","label":"fake@example.invalid",
+                "state": if replace { "cooling" } else { "ready" }
+            }}),
         );
     } else {
         let cloud = captured.lock().unwrap();
@@ -1233,6 +1235,16 @@ fn accepting_an_agy_invite_releases_only_the_local_shared_pointer() {
     cloud.captured.lock().unwrap().pool = Some(vec![pool_account("acc_a", "pool-a")]);
     let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
     assert!(shared_path(&env).is_file());
+    let state_path = Path::new(&env["PDD_STATE_DIR"]).join("accounts-state.json");
+    fs::write(
+        &state_path,
+        json!({
+            "enrolled": true, "providers": ["agy"],
+            "reauth": { "acc_b": { "marked_at": "2026-12-12T11:30:00Z" } }
+        })
+        .to_string(),
+    )
+    .unwrap();
     let outcome = run_accounts_cli(&AccountsCliInput {
         command_id: "accounts.accept",
         operands: &["inv_pool_b".into()],
@@ -1244,6 +1256,7 @@ fn accepting_an_agy_invite_releases_only_the_local_shared_pointer() {
         stdin_text: None,
     });
     assert_eq!(outcome.exit_code(), 0);
+    assert!(read_record(&state_path)["reauth"].get("acc_b").is_none());
     assert_eq!(cloud.captured.lock().unwrap().accepts, 1);
     assert!(!shared_path(&env).exists());
     assert_eq!(first.lease()["invalidated"], false);
@@ -1345,11 +1358,35 @@ echo "$HOME" > "$AGY_TEST_LOGIN_HOME""#
     fs::write(abandoned.join(TOKEN_PATH), &plaintext).unwrap();
     fs::create_dir(&live).unwrap();
     fs::set_permissions(&enrollment, fs::Permissions::from_mode(0o700)).unwrap();
-    let options = BTreeMap::from([(
-        "--provider".to_string(),
-        AccountsOptionValue::Text("agy".into()),
-    )]);
+    let options = BTreeMap::from([
+        ("--provider".into(), AccountsOptionValue::Text("agy".into())),
+        (
+            "--label".into(),
+            AccountsOptionValue::Text("test-agy".into()),
+        ),
+        ("--replace".into(), AccountsOptionValue::Flag(true)),
+    ]);
+    let state_path = Path::new(&env["PDD_STATE_DIR"]).join("accounts-state.json");
+    let mut enrollment_states = BTreeMap::new();
     for subcommand in ["accounts.import", "accounts.add", "accounts.status"] {
+        if subcommand != "accounts.status" {
+            fs::write(
+                &state_path,
+                json!({
+                    "enrolled": true, "providers": ["agy"],
+                    "active": { "agy": {
+                        "account_id": "test-agy", "state": "reauth_required",
+                        "auto_rotate": false, "pinned_while_cooling": true
+                    }},
+                    "reauth": {
+                        "test-agy": { "marked_at": "2026-12-12T11:30:00Z" },
+                        "other-seat": { "marked_at": "2026-12-12T11:30:00Z" }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
         let outcome = run_accounts_cli(&AccountsCliInput {
             command_id: subcommand,
             operands: &[],
@@ -1364,6 +1401,20 @@ echo "$HOME" > "$AGY_TEST_LOGIN_HOME""#
         assert!(outcome.message().contains("fake@example.invalid"));
         assert!(!outcome.message().contains("fake-actual-refresh"));
         assert_eq!(abandoned.exists(), subcommand == "accounts.import");
+        if subcommand != "accounts.status" {
+            assert!(outcome.message().contains("refreshed credentials"));
+            enrollment_states.insert(subcommand, read_record(&state_path));
+        }
+    }
+    for subcommand in ["accounts.add", "accounts.import"] {
+        let saved = &enrollment_states[subcommand];
+        assert!(
+            saved["reauth"].get("test-agy").is_none(),
+            "{subcommand} kept the mark"
+        );
+        assert!(saved["reauth"].get("other-seat").is_some());
+        assert_eq!(saved["active"]["agy"]["state"], "cooling");
+        assert_eq!(saved["active"]["agy"]["pinned_while_cooling"], true);
     }
     assert!(!abandoned.exists());
     assert!(live.is_dir());

@@ -67,6 +67,8 @@ A person runs one `pdd accounts` command to enroll, inspect, choose, sync, share
 - `reset` and sharing (`share`, `unshare`, `accept`, `leave`, `remove`, `log`): `reset` is Codex-only, requires terminal confirmation unless `--yes` is passed, supports `--dry-run`, blocks real resets during automated agent steps when policy forbids them, and updates `accounts-state.json` on success. Sharing commands manage invites, access, removal, and audit logs.
 - `auto off` and `auto status`: check or remove old shell auto-switch blocks through `cleanup_installed_auto_switch_blocks`.
 
+When Cloud accepts credentials from `add`, `add --replace`, or `import`, this machine clears the sign-in mark for that seat. The next list uses the Cloud state even if the renewal time did not advance. Accepting a share gives the borrower access to the seat. The same Cloud recovery evidence used by `list` determines whether a sign-in mark still applies to that seat.
+
 For example: Maya runs `pdd accounts import --from ~/.claude/.credentials.json` with a Claude token that expires in 45 seconds. Because 45 seconds is within the 60-second safety margin, it says no with `expired_local_login` and uploads nothing.
 
 It says no when:
@@ -86,7 +88,7 @@ Rows are grouped as Codex, Claude, Antigravity (`agy`), then any remaining provi
 
 For example: Maya has two ready Codex seats, one resetting Tuesday with 40% left and one resetting Thursday with 90% left. The Tuesday seat appears first because its weekly quota resets sooner.
 
-**A known sign-in problem always shows as `sign in`, even when PDD Cloud still says `cooling` or `paused`.** A seat needs sign-in when Cloud says `reauth_required`, or when its last refresh error names a rejected login. Provider-prefixed codes count: `agy_oauth_invalid_grant` and `codex_invalid_grant` mean the same as `invalid_grant`. A sign-in mark this machine saved also wins over `cooling` and `paused`, as long as Cloud has not renewed the sign-in since the mark (its last renewal is not newer than the mark). For example: Cloud reports Maya's Antigravity seat as `cooling` with last refresh error `agy_oauth_invalid_grant`; the table shows `sign in`, not `cooling`.
+**A known sign-in problem always shows as `sign in`, even when PDD Cloud still says `cooling` or `paused`.** A seat needs sign-in when Cloud says `reauth_required`, or when its last refresh error names a rejected login. Provider-prefixed codes such as `agy_oauth_invalid_grant` count as `invalid_grant`. An unresolved local sign-in mark also wins over `ready`, `cooling`, and `paused`. When Cloud shows recovery, the list uses the Cloud state and removes the mark the next time it saves local state. For example, a mark from 11:30 clears when a cooling seat has no refresh error and `quota_as_of` is 11:45, even if its last sign-in renewal is still 10:00. A cooling pin stays saved while the same seat is still cooling in Cloud. The seat's `*` is hidden during `sign in` and returns when the mark clears and the pinned seat is still cooling.
 
 ### How old each seat check is
 

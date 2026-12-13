@@ -44,7 +44,7 @@ use status_sync::{
 use why::render_accounts_why;
 
 use crate::cloud::classify::{
-    extract_error_account_id, is_local_reauth_unresolved, is_reauth_required_account,
+    extract_error_account_id, is_account_reauth_unresolved, is_reauth_required_account,
     is_reauth_required_error,
 };
 use crate::cloud::client::{
@@ -186,7 +186,8 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
                 ),
             ));
         }
-        let current = read_cloud_accounts_state(input.env);
+        let mut current = read_cloud_accounts_state(input.env);
+        current.resolve_account_reauth(account);
         let mut next_active = current.active().clone();
         let mut entry = serde_json::Map::new();
         entry.insert("account_id".to_string(), Value::String(acc_id.to_string()));
@@ -315,24 +316,17 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
 
     let current_before = read_cloud_accounts_state(input.env);
     let reply_acc = reply.get("account");
-    let reply_refresh = reply_acc
-        .and_then(|a| {
-            a.get("last_refresh_at")
-                .or_else(|| a.get("refreshed_at"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| {
-            reply
-                .pointer("/lease/last_refresh_at")
-                .and_then(Value::as_str)
-        });
+    let lease_refresh = reply
+        .pointer("/lease/last_refresh_at")
+        .and_then(Value::as_str);
     let reply_acc_id = reply_acc
         .and_then(|a| a.get("account_id").and_then(Value::as_str))
         .unwrap_or(acc_id);
     if reply_acc.is_some_and(is_reauth_required_account)
-        || is_local_reauth_unresolved(
-            Some(reply_acc_id),
-            reply_refresh,
+        || is_account_reauth_unresolved(
+            reply_acc_id,
+            reply_acc,
+            lease_refresh,
             Some(current_before.reauth()),
         )
     {
@@ -719,8 +713,8 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
         },
     )?;
 
-    let current = read_cloud_accounts_state(input.env);
     let accepted_acc = res.get("account").filter(|v| v.is_object());
+    let current = read_cloud_accounts_state(input.env);
     let provider = accepted_acc
         .and_then(|a| a.get("provider").and_then(Value::as_str))
         .or_else(|| res.get("provider").and_then(Value::as_str))
@@ -751,13 +745,17 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
         }
     }
 
+    let mut reconciled = current.clone();
+    if let Some(account) = accepted_acc {
+        reconciled.resolve_account_reauth(account);
+    }
     let _ = write_cloud_accounts_state(
         &StateUpdate {
             enrolled: true,
             providers: next_providers.clone(),
-            active: current.active().clone(),
+            active: reconciled.active().clone(),
             cooling: current.cooling().clone(),
-            reauth: Some(current.reauth().clone()),
+            reauth: Some(reconciled.reauth().clone()),
             managed_claude_token_hashes: Some(current.managed_claude_token_hashes().to_vec()),
         },
         input.env,

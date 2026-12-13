@@ -3,6 +3,9 @@
 //! `test/pdd-agy.test.mjs`, and the `accounts codex` part of `test/cli-surface-e2e.test.mjs`).
 //! Every test uses a loopback fake PDD Cloud and fake tool scripts; never the real cloud.
 
+#[path = "parity/accounts_reauth.rs"]
+mod accounts_reauth;
+
 #[path = "parity/mock_lint.rs"]
 mod mock_lint;
 
@@ -256,6 +259,10 @@ impl TableFixture {
                 (501, json!({}))
             }
         });
+        Self::with_cloud(cloud)
+    }
+
+    fn with_cloud(cloud: FakeCloud) -> Self {
         let root = tempdir().unwrap();
         let state = root.path().join("state");
         fs::create_dir_all(&state).unwrap();
@@ -690,16 +697,21 @@ fn accounts_list_shows_check_ages_and_known_sign_in_problems() {
             "renewed-agy",
             json!({ "provider": "agy", "state": "cooling", "last_refresh_at": ago(15) }),
         ),
+        seat(
+            "quota-recovered",
+            json!({ "provider": "agy", "state": "cooling", "last_refresh_error": null,
+                "last_refresh_at": ago(120), "quota_as_of": ago(3) }),
+        ),
         seat("blank-cx", json!({})),
     ]);
-    // This machine marked two seats for sign-in 30 minutes ago.
+    // This machine marked these seats for sign-in 30 minutes ago.
     let state_dir = PathBuf::from(&fx.env["PDD_STATE_DIR"]);
     let mark = json!({ "marked_at": ago(30) });
     fs::write(
         state_dir.join("accounts-state.json"),
         json!({
             "version": 1, "enrolled": true, "providers": ["codex", "claude", "agy"], "active": {},
-            "reauth": { "marked-agy": mark, "renewed-agy": mark },
+            "reauth": { "marked-agy": mark, "renewed-agy": mark, "quota-recovered": mark },
         })
         .to_string(),
     )
@@ -715,6 +727,7 @@ fn accounts_list_shows_check_ages_and_known_sign_in_problems() {
         ("revoked-agy", "sign in", "quota unknown · sign-in unknown"),
         ("marked-agy", "sign in", "quota unknown · sign-in 2h"),
         ("renewed-agy", "cooling", "quota unknown · sign-in 15m"),
+        ("quota-recovered", "cooling", "quota 3m · sign-in 2h"),
         ("blank-cx", "off", "quota unknown · sign-in unknown"),
     ] {
         assert!(
@@ -751,6 +764,10 @@ fn accounts_list_shows_check_ages_and_known_sign_in_problems() {
     assert_eq!(seat_json("revoked-agy")["state"], "reauth_required");
     assert_eq!(seat_json("marked-agy")["state"], "reauth_required");
     assert_eq!(seat_json("renewed-agy")["state"], "cooling");
+    assert_eq!(seat_json("quota-recovered")["state"], "cooling");
+    let saved: Value =
+        serde_json::from_slice(&fs::read(state_dir.join("accounts-state.json")).unwrap()).unwrap();
+    assert!(saved["reauth"].get("quota-recovered").is_none());
     let blank = seat_json("blank-cx");
     for key in [
         "quota_checked_at",

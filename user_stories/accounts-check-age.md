@@ -4,12 +4,12 @@ As a developer who enrolled an Antigravity seat and later revoked its Google acc
 
 ## Acceptance criteria
 
-1. At 12:00 Maya runs `pdd accounts`. Her seat "maya-agy" has a quota check from 11:40, a sign-in renewal from 10:00 and an access token that expired at 11:00. Its row ends with "quota 20m old · sign-in 2h old", and STATUS still shows the state PDD Cloud sent.
-2. A seat with a quota check from 11:57 and a sign-in renewal from 10:00 whose token expires at 13:00 shows "quota 3m · sign-in 2h" with no "old". A seat with neither time shows "quota unknown · sign-in unknown".
-3. PDD Cloud reports "maya-agy" as "cooling" with last refresh error "agy_oauth_invalid_grant". The table shows "sign in" for that seat, not "cooling".
-4. This machine saved a sign-in mark for "maya-agy" at 11:30, after its last sign-in renewal at 10:00, and Cloud reports it as "cooling". The table shows "sign in". After Cloud renews its sign-in at 11:45, the mark no longer applies and the table shows "cooling".
-5. `pdd accounts --json` gives each seat "quota_checked_at", "quota_age_seconds", "signin_verified_at", "signin_age_seconds" and "stale", and the top level gives "list_source": "live". When the live refresh fails and PDD shows the last saved list, "list_source" is "saved" and stdout stays plain JSON.
-6. Existing JSON fields keep their names and values, and the top level still has "accounts", "pending_invites" and "active".
+1. At 12:00 Maya runs `pdd accounts`. A quota check from 11:40 and a sign-in renewal from 10:00 with a token that expired at 11:00 show "quota 20m old · sign-in 2h old". With a quota check from 11:57 and a token expiring at 13:00, the row shows "quota 3m · sign-in 2h". With neither check time it shows "quota unknown · sign-in unknown".
+2. PDD Cloud reports "maya-agy" as "cooling" with last refresh error "agy_oauth_invalid_grant". The table shows "sign in" for that seat.
+3. This machine marked the cooling seat for sign-in at 11:30, after its last renewal at 10:00. The table shows "sign in" until Cloud reports a renewal at 11:45 or a quota check at 11:45 with no refresh error, and then shows "cooling". If the seat was pinned while cooling, its selection marker returns.
+4. Maya successfully re-adds "maya-agy" with `pdd accounts add --provider agy --label maya-agy --replace`. The next `pdd accounts` shows "cooling" when Cloud reports "cooling" with no refresh error, even if both check times are still from before the mark.
+5. `pdd accounts --json` gives each seat "quota_checked_at", "quota_age_seconds", "signin_verified_at", and "stale" alongside "signin_age_seconds" and the existing fields. The top level contains "accounts", "pending_invites", "active" and "list_source": "live".
+6. When the live refresh fails and PDD shows the last saved list, "list_source" is "saved" and stdout stays plain JSON.
 
 ## Rules to check
 
