@@ -21,11 +21,12 @@ Editing personal Claude config files breaks existing chats, plugins, and hooks, 
 | `parse_pdd_claude_args` | `{ argv: text[], subcommand_mode: bool }` | [AgentWrapperConfig](../../contracts/accounts.md#agentwrapperconfig) | `invalid_args`, `detached_unsupported` | — |
 | `acquire_shared_claude_session` | `{ env, user_settings?, now?, cached_lease?, live_lease_ids?, selected_account_id?, revoked_account_ids?, allow_paid_credits? }` | [SeatLease](../../contracts/accounts.md#seatlease) | `unsafe_runtime_dir`, `symlink_refused`, `all_cooling`, `reauth_required` | `login-pool.lease_cloud_account`, `fs.lock`, `fs.read_shared_lease`, `fs.unlink`, `fs.write_shared_lease`, `fs.write` |
 | `acquire_pinned_claude_session` | `{ env, preferred_account, user_settings?, allow_paid_credits? }` | [SeatLease](../../contracts/accounts.md#seatlease) | `unsafe_runtime_dir`, `symlink_refused`, `all_cooling`, `reauth_required` | `login-pool.lease_cloud_account`, `fs.write` |
-| `release_shared_claude_session` | `{ env, lease_id, cached_lease?, live_lease_ids? }` | Released lease ID or `null` | `unsafe_runtime_dir`, `symlink_refused` | `fs.lock`, `fs.read_shared_lease`, `fs.unlink` |
+| `release_shared_claude_session` | `{ env, lease_id, cached_lease?, live_lease_ids? }` | Lease ID sent for release or `null` | `unsafe_runtime_dir`, `symlink_refused` | `fs.lock`, `fs.read_shared_lease`, `fs.unlink`, `cloud.release_lease` |
 | `run_pdd_claude` | `{ argv: text[], cwd, env }` | `{ exit_code: int }` | `claude_not_found`, `invalid_settings` | `login-pool.lease_cloud_account`, `secret-redaction.redactSecrets`, `process.spawn` |
 
 ## External ports
 
+- `cloud.release_lease` — `{ lease_id }` → `{ ok: bool }`
 - `fs.lock`
 - `fs.read`
 - `fs.read_shared_lease` — `{ provider }` → `{ value: SeatLease | null }`
@@ -78,7 +79,7 @@ It says no when:
 
 **An unpinned launch asks PDD Cloud for a fresh lease unless a live Claude wrapper still holds a usable shared lease.**
 
-Unpinned runs share `<stateDir>/claude-runtime/pdd-claude-<uid>` or its configured runtime override. The launcher uses the same Claude runtime lock for checking, removing, and replacing `lease.json`. The runtime directories must be private and user-owned. Symlinked paths are refused before the launcher reads or changes the cache. When these effects are simulated, the injected snapshot supplies the UTC time as `now`, each verified holder's lease ID in `live_lease_ids`, the saved choice in `selected_account_id`, and known unusable account IDs in `revoked_account_ids`. A supplied `cached_lease` is a snapshot of the shared file. When omitted, the launcher reads the file through the shared-lease port. The cached lease's `selected_account_id` records the saved choice at the time of acquisition.
+Unpinned runs share `v2/lease.json` under `<stateDir>/claude-runtime/pdd-claude-<uid>` or its configured runtime override. The parent Claude runtime lock protects both generations. A wrapper already open during an upgrade can only update its legacy `lease.json`. Its session settings stay in its original directory. Each current holder has a readable PID record and a separate sibling lock marker for the lifetime of that holder. This keeps the record readable while its lock is held, including on Windows. The runtime directories must be private and user-owned. Symlinked paths are refused before the launcher reads or changes the cache. When these effects are simulated, the injected snapshot supplies the UTC time as `now`, each verified holder's lease ID in `live_lease_ids`, the saved choice in `selected_account_id`, and known unusable account IDs in `revoked_account_ids`. A supplied `cached_lease` is a snapshot of the shared file. When omitted, the launcher reads the file through the shared-lease port. The cached lease's `selected_account_id` records the saved choice at the time of acquisition.
 
 | What the launcher finds | What the next unpinned launch does |
 |---|---|
@@ -106,7 +107,7 @@ It says no when:
 
 ### `release_shared_claude_session`
 
-**Each exiting wrapper drops its own reference and private settings.** It returns the lease ID when it releases the shared lease for its last holder. It returns `null` when another holder remains or the cache holds a different lease. In those cases the shared `lease.json` is kept. The same safe-path rules apply.
+**Each exiting wrapper in the current runtime drops its own reference and private settings.** If another holder of the same lease remains, the launcher returns `null` and keeps that lease. When the last holder exits, the launcher sends a best-effort release request for that holder's Cloud lease ID and returns that ID even if the cache already holds a different lease. It only unlinks the shared cache when its lease ID matches the exiting holder's lease ID. For example, when `fixture-lease-a` exits after `fixture-lease-b` took over the cache, Cloud receives a release for `fixture-lease-a` and `fixture-lease-b` stays available to its live holders. The same safe-path rules apply.
 
 ### `run_pdd_claude`
 

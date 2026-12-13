@@ -152,6 +152,22 @@ fn format_deleted_recovery(
     )
 }
 
+fn with_deleted_recovery(
+    err: CloudAccountsError,
+    backup: Option<&DeletedBackup>,
+    provider: &str,
+    source_hint: Option<&Path>,
+) -> CloudAccountsError {
+    if backup.is_none() {
+        return err;
+    }
+    let recovery = format_deleted_recovery(backup, provider, source_hint);
+    CloudAccountsError::new(format!("{}{recovery}", err.message()), err.code())
+        .with_status(err.status())
+        .with_exit_code(err.exit_code())
+        .with_payload(err.payload().cloned())
+}
+
 pub(super) enum UploadOutcome {
     Skipped {
         candidate_label: String,
@@ -159,6 +175,7 @@ pub(super) enum UploadOutcome {
     },
     Created {
         created: Value,
+        replaced_in_place: bool,
         candidate_label: String,
         effective_share_payloads: Vec<SharePayload>,
         pending_invites: Vec<Value>,
@@ -250,7 +267,10 @@ pub(super) fn upload_account_with_conflict_and_retry(
             }
             "/v1/accounts".to_string()
         };
-        if let Some(enabled) = p.interpreter_enabled {
+        let interpreter_enabled = p
+            .interpreter_enabled
+            .or_else(|| (p.provider == "codex" && replacement_id.is_none()).then_some(true));
+        if let Some(enabled) = interpreter_enabled {
             body["interpreter_enabled"] = json!(enabled);
         }
         let approve_setup = std::mem::take(&mut setup_approval);
@@ -270,7 +290,7 @@ pub(super) fn upload_account_with_conflict_and_retry(
             },
         );
         match req_res {
-            Ok(created) => {
+            Ok(mut created) => {
                 let effective_share_payloads = if let Some(id) = replacement_id {
                     let account = &created["account"];
                     if created["replaced"] != true || account["account_id"].as_str() != Some(id) {
@@ -281,6 +301,14 @@ pub(super) fn upload_account_with_conflict_and_retry(
                         ));
                     }
                     record_account_sign_in(account, p.env, now_epoch_ms());
+                    if p.provider == "codex" && account["interpreter_enabled"].is_null() {
+                        let previous = replacement
+                            .as_ref()
+                            .and_then(|seat| seat["interpreter_enabled"].as_bool());
+                        if let Some(enabled) = p.interpreter_enabled.or(previous) {
+                            created["account"]["interpreter_enabled"] = json!(enabled);
+                        }
+                    }
                     p.share_payloads.to_vec()
                 } else {
                     merge_share_payloads(&inherited_shares, p.share_payloads)
@@ -288,15 +316,19 @@ pub(super) fn upload_account_with_conflict_and_retry(
                 super::invalidate_seat_runtime(p.provider, p.env);
                 return Ok(UploadOutcome::Created {
                     created,
+                    replaced_in_place: replacement_id.is_some(),
                     candidate_label,
                     effective_share_payloads,
                     pending_invites: p.known_pending_invites,
                 });
             }
             Err(err) => {
+                let recovery_error = |err| {
+                    with_deleted_recovery(err, deleted_backup.as_ref(), p.provider, p.source_hint)
+                };
                 if p.provider == "agy" && err.code() == "agy_setup_required" {
                     if !p.interactive || setup_offered {
-                        return Err(err);
+                        return Err(recovery_error(err));
                     }
                     setup_offered = true;
                     let answer = ask_prompt_raw(
@@ -308,14 +340,49 @@ pub(super) fn upload_account_with_conflict_and_retry(
                         setup_approval = true;
                         continue;
                     }
+                    let message = if deleted_backup.is_some() {
+                        format!(
+                            "Skipped Antigravity account setup. {}",
+                            recovery_error(err).message()
+                        )
+                    } else {
+                        "Skipped Antigravity account setup.".to_string()
+                    };
                     return Ok(UploadOutcome::Skipped {
                         candidate_label,
-                        message: "Skipped Antigravity account setup.".to_string(),
+                        message,
                     });
                 }
                 if approve_setup && err.code() == "agy_setup_pending" {
-                    return Err(err);
+                    return Err(recovery_error(err));
                 }
+                if p.interactive && is_transient_upload_error(&err) {
+                    let prompt = format!(
+                        "Upload failed ({}). [R]etry upload without signing in again, or [s]kip? [R/s] ",
+                        err.message()
+                    );
+                    let ans = ask_prompt_raw(&prompt);
+                    let norm = ans
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_else(|| "s".to_string());
+                    if matches!(norm.as_str(), "s" | "skip" | "n" | "no") {
+                        return Ok(UploadOutcome::Skipped {
+                            message: format!(
+                                "Skipped {} account \"{candidate_label}\" after upload failure.{}",
+                                p.provider,
+                                if deleted_backup.is_some() {
+                                    format!(" {}", recovery_error(err).message())
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                            candidate_label,
+                        });
+                    }
+                    continue;
+                }
+
                 if let Some(id) = replacement_id {
                     if !credentials_route_unavailable(&err) {
                         return Err(err);
@@ -338,7 +405,10 @@ pub(super) fn upload_account_with_conflict_and_retry(
                     super::invalidate_seat_runtime(p.provider, p.env);
                     deleted_backup = Some(DeletedBackup {
                         account_id: id.to_string(),
-                        label: candidate_label.clone(),
+                        label: existing["label"]
+                            .as_str()
+                            .unwrap_or(&candidate_label)
+                            .to_string(),
                         shares: inherited_shares
                             .iter()
                             .map(|share| share.display().to_string())
@@ -348,7 +418,11 @@ pub(super) fn upload_account_with_conflict_and_retry(
                         accounts.retain(|account| account["account_id"].as_str() != Some(id));
                     }
                     replacement = None;
+                    setup_approval = approve_setup;
                     continue;
+                }
+                if deleted_backup.is_some() {
+                    return Err(recovery_error(err));
                 }
                 if is_duplicate_label_conflict_error(&err) {
                     if p.known_accounts.is_none() || (p.replace && deleted_backup.is_none()) {
@@ -461,54 +535,7 @@ pub(super) fn upload_account_with_conflict_and_retry(
                     return Err(out_err);
                 }
 
-                if p.interactive && is_transient_upload_error(&err) {
-                    let prompt = format!(
-                        "Upload failed ({}). [R]etry upload without signing in again, or [s]kip? [R/s] ",
-                        err.message()
-                    );
-                    let ans = ask_prompt_raw(&prompt);
-                    let norm = ans
-                        .as_deref()
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .unwrap_or_else(|| "s".to_string());
-                    if matches!(norm.as_str(), "s" | "skip" | "n" | "no") {
-                        return Ok(UploadOutcome::Skipped {
-                            message: format!(
-                                "Skipped {} account \"{candidate_label}\" after upload failure.{}",
-                                p.provider,
-                                format_deleted_recovery(
-                                    deleted_backup.as_ref(),
-                                    p.provider,
-                                    p.source_hint
-                                )
-                            ),
-                            candidate_label,
-                        });
-                    }
-                    continue;
-                }
-
-                if deleted_backup.is_some() {
-                    let mut out_err = CloudAccountsError::new(
-                        format!(
-                            "{}{}",
-                            err.message(),
-                            format_deleted_recovery(
-                                deleted_backup.as_ref(),
-                                p.provider,
-                                p.source_hint
-                            )
-                        ),
-                        err.code(),
-                    )
-                    .with_status(err.status())
-                    .with_exit_code(err.exit_code());
-                    if let Some(pl) = err.payload() {
-                        out_err = out_err.with_payload(Some(pl.clone()));
-                    }
-                    return Err(out_err);
-                }
-                return Err(err);
+                return Err(recovery_error(err));
             }
         }
     }

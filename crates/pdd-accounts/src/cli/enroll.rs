@@ -25,9 +25,10 @@ use crate::cloud::classify::is_reauth_required_account;
 use crate::cloud::client::report_cloud_account_usage;
 use crate::cloud::codex_limits::read_codex_usage_windows;
 use crate::cloud::state::{
-    managed_claude_settings_path, managed_codex_auth_path, managed_codex_config_path,
-    mark_local_account_reauth_required, pdd_managed_codex_home, read_cloud_accounts_state,
-    save_active_lease_metadata, write_cloud_accounts_state, SaveLeaseMetadataOptions, StateUpdate,
+    claude_token_fingerprint, managed_claude_settings_path, managed_codex_auth_path,
+    managed_codex_config_path, mark_local_account_reauth_required, pdd_managed_codex_home,
+    read_cloud_accounts_state, save_active_lease_metadata, write_cloud_accounts_state,
+    SaveLeaseMetadataOptions, StateUpdate,
 };
 use crate::config::claude_gateway::materialize_local_claude_auth;
 use crate::config::codex_gateway::{materialize_local_codex_auth, stop_codex_app_server_daemon};
@@ -742,6 +743,26 @@ impl LoopState {
             self.counter += 1;
         }
     }
+
+    fn commit_iteration_label(
+        &mut self,
+        candidate: &str,
+        actual: &str,
+        advance_counter: bool,
+        duplicate: bool,
+        replaced_in_place: bool,
+    ) {
+        let first_replacement = replaced_in_place
+            && !self
+                .session_enrolled_labels
+                .contains(&candidate.to_ascii_lowercase())
+            && !self
+                .session_enrolled_labels
+                .contains(&actual.to_ascii_lowercase());
+        if !duplicate || first_replacement {
+            self.commit_candidate_label(candidate, actual, advance_counter);
+        }
+    }
 }
 
 struct IterationOutcome {
@@ -918,7 +939,7 @@ fn enroll_single_iteration(
                 label_was_explicit,
                 replace,
                 plan: &plan,
-                interpreter_enabled: Some(!no_interpreter),
+                interpreter_enabled: no_interpreter.then_some(false),
                 bundle,
                 share_payloads,
                 source_hint: import_source_path.as_deref(),
@@ -930,7 +951,7 @@ fn enroll_single_iteration(
                 env,
             })?;
 
-            let (created, eff_shares, upload_invites) = match upload {
+            let (created, replaced_in_place, eff_shares, upload_invites) = match upload {
                 UploadOutcome::Skipped {
                     candidate_label: cl,
                     message,
@@ -946,12 +967,18 @@ fn enroll_single_iteration(
                 }
                 UploadOutcome::Created {
                     created,
+                    replaced_in_place,
                     candidate_label: cl,
                     effective_share_payloads,
                     pending_invites,
                 } => {
                     candidate_label = cl;
-                    (created, effective_share_payloads, pending_invites)
+                    (
+                        created,
+                        replaced_in_place,
+                        effective_share_payloads,
+                        pending_invites,
+                    )
                 }
             };
 
@@ -970,8 +997,8 @@ fn enroll_single_iteration(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let is_duplicate = created.get("already_enrolled").and_then(Value::as_bool)
-                == Some(true)
+            let is_duplicate = replaced_in_place
+                || created.get("already_enrolled").and_then(Value::as_bool) == Some(true)
                 || seen_label.is_some()
                 || loop_state.as_deref().is_some_and(|ls| {
                     !acc_id_str.is_empty() && ls.seen_account_ids.contains(&acc_id_str)
@@ -1027,10 +1054,14 @@ fn enroll_single_iteration(
                 if !acc_id_str.is_empty() {
                     ls.seen_account_ids.insert(acc_id_str);
                 }
-                if !is_duplicate {
-                    let advance = ls.has_explicit_prefix || email_base.is_empty();
-                    ls.commit_candidate_label(&candidate_label, &final_label, advance);
-                }
+                let advance = ls.has_explicit_prefix || email_base.is_empty();
+                ls.commit_iteration_label(
+                    &candidate_label,
+                    &final_label,
+                    advance,
+                    is_duplicate,
+                    replaced_in_place,
+                );
             }
 
             let share_notes = if eff_shares.is_empty() {
@@ -1212,7 +1243,32 @@ fn enroll_single_iteration(
         || loop_state
             .as_deref()
             .is_some_and(|ls| ls.has_explicit_prefix);
-    let candidate_label = if let Some(ref mut ls) = loop_state {
+    let login_key = loop_state.as_deref().filter(|ls| ls.replace).and_then(|_| {
+        if provider == "agy" {
+            bundle["id_token_email"]
+                .as_str()
+                .map(str::trim)
+                .filter(|email| !email.is_empty())
+                .map(str::to_ascii_lowercase)
+                .or_else(|| {
+                    bundle
+                        .pointer("/token/refresh_token")
+                        .and_then(Value::as_str)
+                        .map(claude_token_fingerprint)
+                })
+        } else {
+            bundle["oauth_token"].as_str().map(claude_token_fingerprint)
+        }
+    });
+    let seen_label = login_key.as_ref().and_then(|key| {
+        loop_state
+            .as_deref()
+            .and_then(|ls| ls.by_subject_id.get(key))
+            .cloned()
+    });
+    let candidate_label = if let Some(label) = seen_label.as_ref() {
+        label.clone()
+    } else if let Some(ref mut ls) = loop_state {
         ls.peek_next_numbered_label()
     } else if let Some(req_lbl) = requested_label.filter(|s| !s.trim().is_empty()) {
         sanitize_label(req_lbl, "")
@@ -1260,7 +1316,7 @@ fn enroll_single_iteration(
         env,
     })?;
 
-    let (created, resolved_label, eff_shares, upload_invites) = match upload {
+    let (created, replaced_in_place, resolved_label, eff_shares, upload_invites) = match upload {
         UploadOutcome::Skipped {
             candidate_label: cl,
             message,
@@ -1276,10 +1332,17 @@ fn enroll_single_iteration(
         }
         UploadOutcome::Created {
             created,
+            replaced_in_place,
             candidate_label: cl,
             effective_share_payloads,
             pending_invites,
-        } => (created, cl, effective_share_payloads, pending_invites),
+        } => (
+            created,
+            replaced_in_place,
+            cl,
+            effective_share_payloads,
+            pending_invites,
+        ),
     };
 
     let acc = created.get("account").cloned().unwrap_or_else(|| {
@@ -1294,7 +1357,9 @@ fn enroll_single_iteration(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let is_duplicate = created.get("already_enrolled").and_then(Value::as_bool) == Some(true)
+    let is_duplicate = replaced_in_place
+        || seen_label.is_some()
+        || created.get("already_enrolled").and_then(Value::as_bool) == Some(true)
         || loop_state
             .as_deref()
             .is_some_and(|ls| !acc_id_str.is_empty() && ls.seen_account_ids.contains(&acc_id_str));
@@ -1309,12 +1374,19 @@ fn enroll_single_iteration(
         .to_string();
 
     if let Some(ref mut ls) = loop_state {
+        if let Some(key) = login_key {
+            ls.by_subject_id.insert(key, final_label.clone());
+        }
         if !acc_id_str.is_empty() {
             ls.seen_account_ids.insert(acc_id_str);
         }
-        if !is_duplicate {
-            ls.commit_candidate_label(&resolved_label, &final_label, true);
-        }
+        ls.commit_iteration_label(
+            &resolved_label,
+            &final_label,
+            true,
+            is_duplicate,
+            replaced_in_place,
+        );
     }
 
     let share_notes = if eff_shares.is_empty() {

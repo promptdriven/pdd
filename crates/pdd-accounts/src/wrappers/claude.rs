@@ -11,10 +11,10 @@ use super::claude_args::{
     parse_claude_args, ExtractedClaudeSettings,
 };
 use super::session::{
-    assert_safe_runtime_dir, is_auto_fail_open_lease_error, metadata_uid,
+    assert_safe_runtime_dir, is_auto_fail_open_lease_error, is_safe_readable_dir, metadata_uid,
     read_safe_json_regular_file, spawn_wrapped_binary, spawn_wrapped_binary_with_stdout,
-    strip_pdd_env, sweep_live_pids, HeartbeatConfig, HeartbeatHandle, WrapperInvocation,
-    WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
+    strip_pdd_env, HeartbeatConfig, HeartbeatHandle, WrapperInvocation, WrapperSignalGuard,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::classify::{is_local_reauth_unresolved, is_reauth_required_account};
 use crate::cloud::client::release_cloud_lease;
@@ -31,20 +31,21 @@ use crate::leases::{
     format_preferred_unavailable_fallback_notice, is_paid_credits_lease_reply, lease_cloud_account,
     LeaseRequest, PreferredUnavailableFallback,
 };
-use crate::wrappers::session::{default_is_pid_alive, signal_to_exit_code};
+use crate::wrappers::session::signal_to_exit_code;
 use pdd_infra::fs_safe::{
-    create_private_dir_atomic, current_uid, open_options_nofollow, read_json_object_quiet,
-    resolve_absolute, resolve_pdd_state_base, unlink_quiet, write_atomic_private,
+    create_private_dir_atomic, current_uid, open_options_nofollow, resolve_absolute,
+    resolve_pdd_state_base, unlink_quiet, write_atomic_private,
 };
 use pdd_infra::redact::{redact_secrets, remember_secret};
-use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use uuid::Uuid;
+
+pub(crate) const SHARED_CLAUDE_RUNTIME_VERSION: &str = "v2";
 
 const STRIPPED_CLAUDE_ENV_VARS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -134,58 +135,107 @@ fn unlink_shared_lease(path: &Path) -> Result<(), CloudAccountsError> {
     Ok(())
 }
 
+fn existing_runtime_dir(path: &Path) -> Result<bool, CloudAccountsError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => assert_safe_runtime_dir(path, true, None, "pdd-claude runtime").map(|_| true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CloudAccountsError::new(err.to_string(), "io_error")),
+    }
+}
+
 pub(crate) fn invalidate_shared_claude_lease(
     env: &BTreeMap<String, String>,
 ) -> Result<(), CloudAccountsError> {
-    let runtime_root = resolve_claude_runtime_root(env);
-    let runtime_dir = shared_claude_runtime_dir(env, None);
-    for dir in [&runtime_root, &runtime_dir] {
-        match fs::symlink_metadata(dir) {
-            Ok(_) => {
-                assert_safe_runtime_dir(dir, true, None, "pdd-claude runtime")?;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(CloudAccountsError::new(err.to_string(), "io_error")),
-        }
+    let shared = shared_claude_runtime_dir(env, None);
+    if !existing_runtime_dir(&resolve_claude_runtime_root(env))? || !existing_runtime_dir(&shared)?
+    {
+        return Ok(());
     }
-    with_claude_runtime_lock(&runtime_dir, || {
-        unlink_shared_lease(&runtime_dir.join("lease.json"))
+    with_claude_runtime_lock(&shared, || {
+        let current = shared.join(SHARED_CLAUDE_RUNTIME_VERSION);
+        let legacy_result = unlink_shared_lease(&shared.join("lease.json"));
+        let current_result = existing_runtime_dir(&current).and_then(|exists| {
+            if exists {
+                unlink_shared_lease(&current.join("lease.json"))
+            } else {
+                Ok(())
+            }
+        });
+        legacy_result.and(current_result)
     })
 }
 
-fn open_pid_reference(path: &Path) -> std::io::Result<File> {
+fn open_holder_lock(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     open_options_nofollow(&mut options).open(path)
 }
 
-fn has_live_claude_holder(pids_dir: &Path, live_pids: &[u32], lease_id: &str) -> bool {
-    live_pids.iter().any(|pid| {
-        let path = pids_dir.join(pid.to_string());
-        read_safe_json_regular_file(&path, Some(current_uid())).is_some_and(|entry| {
-            entry.get("lease_id").and_then(Value::as_str) == Some(lease_id)
-                && open_pid_reference(&path)
-                    .is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
-        })
-    })
+fn holder_lock_is_held(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && metadata_uid(&meta) == current_uid())
+        && open_holder_lock(path)
+            .is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
 }
 
-fn sweep_stale_session_files(sessions_dir: &Path, live_pids: &[u32]) {
-    static NAME_RE: OnceLock<Regex> = OnceLock::new();
-    let re = NAME_RE.get_or_init(|| Regex::new(r"^settings-(\d+)-[a-f0-9]+\.json$").expect("re"));
-    let live_set: BTreeSet<u32> = live_pids.iter().copied().collect();
+pub(crate) fn live_claude_holders(
+    pids_dir: &Path,
+    sweep: bool,
+) -> BTreeMap<u32, Map<String, Value>> {
+    let uid = Some(current_uid());
+    if !is_safe_readable_dir(pids_dir, uid) {
+        return BTreeMap::new();
+    }
+    let Ok(entries) = fs::read_dir(pids_dir) else {
+        return BTreeMap::new();
+    };
+    let pids: BTreeSet<u32> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let number = name.strip_suffix(".lock").unwrap_or(name);
+            let pid = number.parse::<u32>().ok()?;
+            (pid > 0 && pid.to_string() == number).then_some(pid)
+        })
+        .collect();
+    let mut holders = BTreeMap::new();
+    for pid in pids {
+        let record = pids_dir.join(pid.to_string());
+        let lock = record.with_extension("lock");
+        if let Some(meta) =
+            read_safe_json_regular_file(&record, uid).filter(|_| holder_lock_is_held(&lock))
+        {
+            holders.insert(pid, meta);
+        } else if sweep {
+            unlink_quiet(&record);
+            unlink_quiet(&lock);
+        }
+    }
+    holders
+}
+
+fn has_live_claude_holder(holders: &BTreeMap<u32, Map<String, Value>>, lease_id: &str) -> bool {
+    holders
+        .values()
+        .any(|entry| entry.get("lease_id").and_then(Value::as_str) == Some(lease_id))
+}
+
+fn sweep_stale_session_files(sessions_dir: &Path, holders: &BTreeMap<u32, Map<String, Value>>) {
+    let files: BTreeSet<_> = holders
+        .values()
+        .filter_map(|entry| entry.get("settings_file").and_then(Value::as_str))
+        .collect();
     let Ok(entries) = fs::read_dir(sessions_dir) else {
         return;
     };
-    for ent in entries.flatten() {
-        let name = ent.file_name().to_string_lossy().into_owned();
-        let keep = re
-            .captures(&name)
-            .and_then(|c| c.get(1))
-            .and_then(|m| m.as_str().parse::<u32>().ok())
-            .is_some_and(|pid| live_set.contains(&pid));
-        if !keep {
-            unlink_quiet(&sessions_dir.join(&name));
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| files.contains(name))
+        {
+            unlink_quiet(&entry.path());
         }
     }
 }
@@ -305,6 +355,16 @@ fn assert_claude_account_not_reauth(
     .with_exit_code(1))
 }
 
+#[derive(Debug)]
+struct ClaudeHolderLock(File);
+
+impl Drop for ClaudeHolderLock {
+    fn drop(&mut self) {
+        // Unlock on an orderly drop even if a concurrent Unix fork briefly inherited the handle.
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ClaudeRuntimeSession {
     pinned: bool,
@@ -318,7 +378,7 @@ pub struct ClaudeRuntimeSession {
     is_paid_credits: bool,
     preferred_unavailable_fallback: Option<PreferredUnavailableFallback>,
     // The OS drops the lock even on SIGKILL. A reused PID cannot inherit it.
-    _pid_reference: Option<Arc<File>>,
+    holder_lock: Option<Arc<ClaudeHolderLock>>,
 }
 
 impl ClaudeRuntimeSession {
@@ -374,18 +434,20 @@ fn acquire_shared_claude_session_with_options(
     let now_ms = now_epoch_ms();
     let runtime_root = resolve_claude_runtime_root(env);
     assert_safe_runtime_dir(&runtime_root, true, None, "pdd-claude runtime")?;
-    let runtime_dir = shared_claude_runtime_dir(env, None);
+    let shared = shared_claude_runtime_dir(env, None);
+    let runtime_dir = shared.join(SHARED_CLAUDE_RUNTIME_VERSION);
     let pids_dir = runtime_dir.join("pids");
     let sessions_dir = runtime_dir.join("sessions");
     let lease_path = runtime_dir.join("lease.json");
 
     let _ = restore_local_claude_gateway_config(env, None, false);
 
-    with_claude_runtime_lock(&runtime_dir, || {
+    with_claude_runtime_lock(&shared, || {
+        assert_safe_runtime_dir(&runtime_dir, false, None, "pdd-claude runtime")?;
         assert_safe_runtime_dir(&pids_dir, false, None, "pdd-claude pids")?;
         assert_safe_runtime_dir(&sessions_dir, false, None, "pdd-claude sessions")?;
-        let live_pids = sweep_live_pids(&pids_dir, false, &default_is_pid_alive);
-        sweep_stale_session_files(&sessions_dir, &live_pids);
+        let holders = live_claude_holders(&pids_dir, true);
+        sweep_stale_session_files(&sessions_dir, &holders);
 
         let exists = check_shared_lease_file(&lease_path)?;
         let existing = read_safe_json_regular_file(&lease_path, Some(current_uid()));
@@ -419,7 +481,7 @@ fn acquire_shared_claude_session_with_options(
             selection_changed
                 || selected_seat_unusable
                 || is_local_reauth_unresolved(Some(account_id), refreshed_at, Some(saved.reauth()))
-                || !has_live_claude_holder(&pids_dir, &live_pids, lease_id)
+                || !has_live_claude_holder(&holders, lease_id)
         });
         if exists && stale {
             unlink_shared_lease(&lease_path)?;
@@ -442,7 +504,7 @@ fn acquire_shared_claude_session_with_options(
             }
             _ => {
                 let mut req = LeaseRequest::for_provider("claude");
-                req.holder_id = "pdd-claude-shared";
+                req.holder_id = "pdd-claude-shared-v2";
                 req.auto_rotate = Some(true);
                 req.allow_paid_credits = allow_paid_credits;
                 req.update_state = false;
@@ -495,22 +557,36 @@ fn acquire_shared_claude_session_with_options(
             }
         };
 
+        let settings_path =
+            write_session_settings_file(&sessions_dir, pid, &lease_val, env, user_settings)?;
         let pid_path = pids_dir.join(pid.to_string());
+        let lock_path = pid_path.with_extension("lock");
         let pid_text = format!(
             "{}\n",
-            json!({ "pid": pid, "startedAt": now_ms, "lease_id": lease_val["lease_id"] })
-        );
-        write_atomic_private(&pid_path, pid_text.as_bytes(), 0o700, 0o600)
-            .map_err(|e| CloudAccountsError::new(e, "io_error"))?;
-        let pid_reference = open_pid_reference(&pid_path)
-            .and_then(|file| {
-                file.lock()?;
-                Ok(file)
+            json!({
+                "pid": pid,
+                "startedAt": now_ms,
+                "lease_id": lease_val["lease_id"],
+                "settings_file": settings_path.file_name().and_then(|name| name.to_str()),
             })
-            .map_err(|err| CloudAccountsError::new(err.to_string(), "io_error"))?;
-        let settings_path =
-            write_session_settings_file(&sessions_dir, pid, &lease_val, env, user_settings)
-                .inspect_err(|_| unlink_quiet(&pid_path))?;
+        );
+        let holder_lock = (|| {
+            write_atomic_private(&lock_path, b"", 0o700, 0o600)
+                .map_err(|err| CloudAccountsError::new(err, "io_error"))?;
+            let lock = open_holder_lock(&lock_path)
+                .and_then(|file| {
+                    file.lock()?;
+                    Ok(file)
+                })
+                .map_err(|err| CloudAccountsError::new(err.to_string(), "io_error"))?;
+            write_atomic_private(&pid_path, pid_text.as_bytes(), 0o700, 0o600)
+                .map_err(|err| CloudAccountsError::new(err, "io_error"))?;
+            Ok::<_, CloudAccountsError>(lock)
+        })()
+        .inspect_err(|_| {
+            unlink_quiet(&settings_path);
+            unlink_quiet(&lock_path);
+        })?;
 
         Ok(ClaudeRuntimeSession {
             pinned: false,
@@ -531,7 +607,7 @@ fn acquire_shared_claude_session_with_options(
             is_paid_credits: lease_val.get("billing_mode").and_then(Value::as_str)
                 == Some("paid_credits"),
             preferred_unavailable_fallback,
-            _pid_reference: Some(Arc::new(pid_reference)),
+            holder_lock: Some(Arc::new(ClaudeHolderLock(holder_lock))),
         })
     })
 }
@@ -544,34 +620,46 @@ pub fn release_shared_claude_session(
     // SEC-7: Always unlink the 0600 session settings token file FIRST before any directory check
     // or lock acquisition so a failed safety check can never leave token material on disk.
     unlink_quiet(&session.settings_path);
-    if let Some(parent) = session.runtime_dir.parent() {
-        assert_safe_runtime_dir(parent, true, None, "pdd-claude runtime")?;
-    }
+    let shared = session
+        .runtime_dir
+        .parent()
+        .expect("shared Claude runtime parent");
+    let root = shared.parent().expect("Claude runtime root");
+    assert_safe_runtime_dir(root, true, None, "pdd-claude runtime")?;
     let pids_dir = session.runtime_dir.join("pids");
     let sessions_dir = session.runtime_dir.join("sessions");
-    let lease_path = session.runtime_dir.join("lease.json");
+    let lease_path = &session.lease_path;
 
-    with_claude_runtime_lock(&session.runtime_dir, || {
+    with_claude_runtime_lock(shared, || {
+        assert_safe_runtime_dir(&session.runtime_dir, false, None, "pdd-claude runtime")?;
         assert_safe_runtime_dir(&pids_dir, false, None, "pdd-claude pids")?;
         assert_safe_runtime_dir(&sessions_dir, false, None, "pdd-claude sessions")?;
+        let pid_path = pids_dir.join(session.pid.to_string());
+        if read_safe_json_regular_file(&pid_path, Some(current_uid())).is_some_and(|entry| {
+            entry.get("settings_file").and_then(Value::as_str)
+                == session
+                    .settings_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+        }) {
+            if let Some(lock) = &session.holder_lock {
+                let _ = lock.0.unlock();
+            }
+            unlink_quiet(&pid_path);
+            unlink_quiet(&pid_path.with_extension("lock"));
+        }
+        let remaining = live_claude_holders(&pids_dir, true);
+        sweep_stale_session_files(&sessions_dir, &remaining);
         let Some(lease_id) = session.lease_id.as_deref() else {
             return Ok(None);
         };
-        let pid_path = pids_dir.join(session.pid.to_string());
-        if read_safe_json_regular_file(&pid_path, Some(current_uid()))
-            .is_some_and(|entry| entry.get("lease_id").and_then(Value::as_str) == Some(lease_id))
-        {
-            unlink_quiet(&pid_path);
-        }
-        let remaining = sweep_live_pids(&pids_dir, false, &default_is_pid_alive);
-        sweep_stale_session_files(&sessions_dir, &remaining);
-        if has_live_claude_holder(&pids_dir, &remaining, lease_id) {
+        if has_live_claude_holder(&remaining, lease_id) {
             return Ok(None);
         }
-        if read_safe_json_regular_file(&lease_path, Some(current_uid()))
+        if read_safe_json_regular_file(lease_path, Some(current_uid()))
             .is_some_and(|meta| meta.get("lease_id").and_then(Value::as_str) == Some(lease_id))
         {
-            unlink_shared_lease(&lease_path)?;
+            unlink_shared_lease(lease_path)?;
         }
         let _ = release_cloud_lease(lease_id, cwd, env, 2500);
         Ok(Some(lease_id.to_string()))
@@ -695,7 +783,7 @@ fn acquire_pinned_claude_session_with_options(
             is_paid_credits: lease_meta.get("billing_mode").and_then(Value::as_str)
                 == Some("paid_credits"),
             preferred_unavailable_fallback: extract_preferred_unavailable_fallback(&reply),
-            _pid_reference: None,
+            holder_lock: None,
         })
     })();
 
@@ -729,51 +817,43 @@ pub fn logout_shared_claude_runtime(
     env: &BTreeMap<String, String>,
 ) -> Result<Option<String>, CloudAccountsError> {
     let runtime_root = resolve_claude_runtime_root(env);
-    let runtime_dir = shared_claude_runtime_dir(env, None);
-    let lease_path = runtime_dir.join("lease.json");
-    let sessions_dir = runtime_dir.join("sessions");
-
-    let mut revoked_lease_id: Option<String> = None;
-    let root_exists = match fs::symlink_metadata(&runtime_root) {
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => {
-            return Err(CloudAccountsError::new(
-                format!("lstat {}: {e}", runtime_root.display()),
-                "io_error",
-            ));
-        }
-    };
-    if root_exists {
-        assert_safe_runtime_dir(&runtime_root, true, None, "pdd-claude runtime")?;
-        if runtime_dir.exists() {
-            with_claude_runtime_lock(&runtime_dir, || {
-                if let Some(meta) = read_json_object_quiet(&lease_path) {
-                    if let Some(lid) = meta
-                        .get("lease_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        revoked_lease_id = Some(lid.to_string());
+    let shared = shared_claude_runtime_dir(env, None);
+    let mut revoked = Vec::new();
+    if existing_runtime_dir(&runtime_root)? && existing_runtime_dir(&shared)? {
+        with_claude_runtime_lock(&shared, || {
+            for dir in [shared.join(SHARED_CLAUDE_RUNTIME_VERSION), shared.clone()] {
+                if !existing_runtime_dir(&dir)? {
+                    continue;
+                }
+                let lease_path = dir.join("lease.json");
+                if let Some(id) = read_safe_json_regular_file(&lease_path, Some(current_uid()))
+                    .and_then(|meta| {
+                        meta.get("lease_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .filter(|id| !id.is_empty() && !revoked.contains(id))
+                {
+                    revoked.push(id);
+                }
+                unlink_shared_lease(&lease_path)?;
+                let sessions = dir.join("sessions");
+                if existing_runtime_dir(&sessions)? {
+                    if let Ok(entries) = fs::read_dir(sessions) {
+                        for entry in entries.flatten() {
+                            unlink_quiet(&entry.path());
+                        }
                     }
                 }
-                unlink_quiet(&lease_path);
-                if let Ok(entries) = fs::read_dir(&sessions_dir) {
-                    for ent in entries.flatten() {
-                        unlink_quiet(&ent.path());
-                    }
-                }
-                Ok(())
-            })?;
-        }
-    }
-
-    if let Some(ref lid) = revoked_lease_id {
-        let _ = release_cloud_lease(lid, cwd, env, 2500);
+            }
+            for id in &revoked {
+                let _ = release_cloud_lease(id, cwd, env, 2500);
+            }
+            Ok(())
+        })?;
     }
     let _ = restore_local_claude_gateway_config(env, None, true);
-    Ok(revoked_lease_id)
+    Ok(revoked.into_iter().next())
 }
 
 fn start_claude_heartbeat(
@@ -793,7 +873,15 @@ fn start_claude_heartbeat(
         HeartbeatConfig {
             initial_lease_id: lease_id.clone(),
             lease_path: session.lease_path.clone(),
-            runtime_dir: session.runtime_dir.clone(),
+            runtime_dir: if session.pinned {
+                session.runtime_dir.clone()
+            } else {
+                session
+                    .runtime_dir
+                    .parent()
+                    .expect("shared Claude runtime parent")
+                    .to_path_buf()
+            },
             shared: !session.pinned,
             lock_name: ".lock".to_string(),
             lock_label: "pdd-claude runtime".to_string(),
@@ -1197,8 +1285,34 @@ fn run_claude(
 
 #[cfg(test)]
 mod tests {
-    use super::{claude_heartbeat_record, write_claude_effort_json};
+    use super::{
+        claude_heartbeat_record, has_live_claude_holder, live_claude_holders, open_holder_lock,
+        write_claude_effort_json,
+    };
     use serde_json::{json, Value};
+
+    #[test]
+    fn claude_holder_record_stays_readable_while_the_sibling_lock_is_held() {
+        let pids = tempfile::tempdir().unwrap();
+        let record = pids.path().join("42");
+        let lock_path = record.with_extension("lock");
+        std::fs::write(&record, r#"{"pid":42,"lease_id":"fixture-live"}"#).unwrap();
+        std::fs::write(&lock_path, "").unwrap();
+        let lock = open_holder_lock(&lock_path).unwrap();
+        lock.lock().unwrap();
+
+        let holders = live_claude_holders(pids.path(), true);
+        assert!(has_live_claude_holder(&holders, "fixture-live"));
+        assert_eq!(holders[&42]["pid"], 42);
+        assert!(std::fs::read_to_string(&record)
+            .unwrap()
+            .contains("fixture-live"));
+
+        drop(lock);
+        assert!(live_claude_holders(pids.path(), true).is_empty());
+        assert!(!record.exists());
+        assert!(!lock_path.exists());
+    }
 
     #[test]
     fn claude_late_heartbeat_cannot_refresh_or_invalidate_a_replacement() {

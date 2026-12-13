@@ -222,10 +222,16 @@ impl FakeCloud {
                     .find(|a| a["account_id"] == *id)
                     .unwrap();
                 acc["bundle"] = req.body["bundle"].clone();
+                if let Some(enabled) = req.body.get("interpreter_enabled") {
+                    acc["interpreter_enabled"] = enabled.clone();
+                }
                 acc["state"] = json!("ready");
                 (200, json!({ "account": acc, "replaced": true }))
             }
-            ("POST", ["", _, "leave"]) => (200, json!({ "left": true })),
+            ("POST", ["", id, "leave"]) => {
+                st.accounts.retain(|a| a["account_id"] != *id);
+                (200, json!({ "left": true }))
+            }
             ("POST", ["", "invites", "inv_fixture", "accept"]) => {
                 (200, json!({ "account": st.accounts[0] }))
             }
@@ -1440,7 +1446,11 @@ fn claude_seat_mutations_invalidate_only_the_shared_lease() {
         ("accept", &["inv_unknown"][..]),
         ("policy", &["fixture-a"][..]),
     ] {
-        let cloud = FakeCloud::start(vec![claude_seat("fixture-a"), claude_seat("fixture-b")]);
+        let mut first = claude_seat("fixture-a");
+        if command == "leave" {
+            first["is_owner"] = json!(false);
+        }
+        let cloud = FakeCloud::start(vec![first, claude_seat("fixture-b")]);
         let sb = Sandbox::new(&cloud);
         select_claude(&sb, "fixture-a");
         let session =
@@ -1468,7 +1478,7 @@ fn claude_seat_mutations_invalidate_only_the_shared_lease() {
             agy_settings.exists(),
             "{command} removed another provider's settings"
         );
-        if matches!(command, "pause" | "use" | "next" | "remove") {
+        if matches!(command, "pause" | "use" | "next" | "remove" | "leave") {
             let next =
                 acquire_shared_claude_session(&sb.root, &sb.env, std::process::id(), None).unwrap();
             assert_eq!(next.label(), Some("fixture-b"), "{command}");
@@ -1518,13 +1528,36 @@ fn claude_live_fallback_is_shared_until_preference_or_sign_in_changes() {
     assert!(concurrent.reused());
     assert_eq!(old.lease_id(), concurrent.lease_id());
     assert_eq!(cloud.posts_to("/v1/accounts/lease").len(), 1);
-    release_shared_claude_session(&concurrent, &sb.root, &sb.env).unwrap();
+    assert_eq!(
+        release_shared_claude_session(&concurrent, &sb.root, &sb.env).unwrap(),
+        None
+    );
+    assert!(!cloud
+        .requests()
+        .iter()
+        .any(|req| req.path.ends_with("/release")));
 
     mark_local_account_reauth_required("fixture-b", &sb.env, None).unwrap();
     let renewed = acquire_shared_claude_session(&sb.root, &sb.env, pid, None).unwrap();
     assert_eq!(renewed.label(), Some("fixture-c"));
     let renewed_id = renewed.lease_id().unwrap().to_string();
-    release_shared_claude_session(&old, &sb.root, &sb.env).unwrap();
+    let old_id = old.lease_id().unwrap();
+    assert_eq!(
+        release_shared_claude_session(&old, &sb.root, &sb.env)
+            .unwrap()
+            .as_deref(),
+        Some(old_id)
+    );
+    let releases: Vec<_> = cloud
+        .requests()
+        .into_iter()
+        .filter(|req| req.path.ends_with("/release"))
+        .map(|req| req.path)
+        .collect();
+    assert_eq!(
+        releases,
+        vec![format!("/v1/accounts/leases/{old_id}/release")]
+    );
     assert_eq!(
         serde_json::from_slice::<Value>(
             &fs::read(renewed.runtime_dir().join("lease.json")).unwrap()
@@ -1590,6 +1623,7 @@ fn claude_credential_replacement_and_route_only_legacy_fallback() {
         (405, json!({"detail":"Method Not Allowed"}), true),
         (404, json!({"detail":"Not Found"}), true),
         (404, json!("404 Not Found"), true),
+        (404, json!("Not Found"), true),
         (
             404,
             json!({"detail":{"code":"account_not_found","message":"Not Found"}}),
@@ -1609,7 +1643,7 @@ fn claude_credential_replacement_and_route_only_legacy_fallback() {
             cloud.state.lock().unwrap().replacement_error = Some((status, body));
         }
         mark_local_account_reauth_required("fixture-a", &sb.env, None).unwrap();
-        let cache = shared_claude_runtime_dir(&sb.env, None).join("lease.json");
+        let cache = shared_claude_runtime_dir(&sb.env, None).join("v2/lease.json");
         write_json(&cache, &json!({"lease_id":"fixture-stale"}));
         let (code, msg) = sb.cli_tty(
             "accounts.add",
@@ -1675,30 +1709,37 @@ fn claude_credential_replacement_and_route_only_legacy_fallback() {
 
 #[test]
 fn claude_legacy_recreation_failure_still_clears_the_deleted_seat_cache() {
-    let cloud = FakeCloud::start(vec![claude_seat("fixture-a")]);
-    {
-        let mut state = cloud.state.lock().unwrap();
-        state.replacement_error = Some((405, json!({"detail":"Method Not Allowed"})));
-        state.enrollment_error = Some((400, json!({"detail":"Invalid replacement"})));
+    for (status, detail) in [(400, "Invalid replacement"), (409, "Duplicate label")] {
+        let cloud = FakeCloud::start(vec![claude_seat("fixture-a")]);
+        {
+            let mut state = cloud.state.lock().unwrap();
+            state.replacement_error = Some((405, json!({"detail":"Method Not Allowed"})));
+            state.enrollment_error = Some((status, json!({"detail":detail})));
+        }
+        let sb = Sandbox::new(&cloud);
+        let cache = shared_claude_runtime_dir(&sb.env, None).join("v2/lease.json");
+        write_json(&cache, &json!({"lease_id":"fixture-old"}));
+        let (code, msg) = sb.cli_tty(
+            "accounts.add",
+            &[],
+            &[
+                ("--provider", "claude"),
+                ("--label", "fixture-a"),
+                ("--replace", ""),
+            ],
+            false,
+            Some("sk-ant-oat01-syntheticFixtureToken4151"),
+        );
+        assert_eq!(code, 1, "{msg}");
+        assert!(msg.contains("was removed"), "{msg}");
+        assert!(msg.contains("fixture-a"), "{msg}");
+        assert!(msg.contains(detail), "{msg}");
+        if status == 409 {
+            assert!(!msg.contains("Pass --replace"), "{msg}");
+        }
+        assert!(cloud.accounts().is_empty());
+        assert!(!cache.exists());
     }
-    let sb = Sandbox::new(&cloud);
-    let cache = shared_claude_runtime_dir(&sb.env, None).join("lease.json");
-    write_json(&cache, &json!({"lease_id":"fixture-old"}));
-    let (code, msg) = sb.cli_tty(
-        "accounts.add",
-        &[],
-        &[
-            ("--provider", "claude"),
-            ("--label", "fixture-a"),
-            ("--replace", ""),
-        ],
-        false,
-        Some("sk-ant-oat01-syntheticFixtureToken4151"),
-    );
-    assert_eq!(code, 1, "{msg}");
-    assert!(msg.contains("was removed"), "{msg}");
-    assert!(cloud.accounts().is_empty());
-    assert!(!cache.exists());
 }
 
 #[test]
@@ -1734,11 +1775,133 @@ fn claude_process_killed_without_cleanup_leaves_an_orphan_that_gets_replaced() {
     fs::write(stop_child, "").unwrap();
     assert!(child_ready.exists());
 
-    let cache = shared_claude_runtime_dir(&sb.env, None).join("lease.json");
+    let cache = shared_claude_runtime_dir(&sb.env, None).join("v2/lease.json");
     let orphan: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
     let fresh = acquire_shared_claude_session(&sb.root, &sb.env, std::process::id(), None).unwrap();
     assert!(!fresh.reused());
     assert_ne!(fresh.lease_id(), orphan["lease_id"].as_str());
     assert_eq!(cloud.posts_to("/v1/accounts/lease").len(), 2);
     release_shared_claude_session(&fresh, &sb.root, &sb.env).unwrap();
+}
+
+#[test]
+fn legacy_claude_heartbeat_cannot_follow_a_replacement_in_the_versioned_runtime() {
+    use pdd_accounts::wrappers::claude::with_claude_runtime_lock;
+    use std::sync::mpsc;
+
+    let cloud = FakeCloud::start(vec![claude_seat("fixture-a"), claude_seat("fixture-b")]);
+    let sb = Sandbox::new(&cloud);
+    let legacy = shared_claude_runtime_dir(&sb.env, None);
+    let legacy_file = legacy.join("lease.json");
+    let legacy_settings = legacy.join("sessions/settings-fixture.json");
+    write_json(&legacy_file, &json!({"lease_id": "fixture-legacy"}));
+    write_json(&legacy_settings, &json!({"env": {"fixture": "legacy"}}));
+    let (wake, signal) = mpsc::channel();
+    let old_heartbeat = {
+        let legacy = legacy.clone();
+        let legacy_file = legacy_file.clone();
+        thread::spawn(move || {
+            signal.recv().unwrap();
+            with_claude_runtime_lock(&legacy, || {
+                // The old heartbeat follows whichever ID occupies the legacy path and can
+                // discard that record on an auth error. The new pointer must be out of reach.
+                if legacy_file.exists() {
+                    fs::remove_file(&legacy_file).unwrap();
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+            .unwrap()
+        })
+    };
+
+    let pid = std::process::id();
+    let before = acquire_shared_claude_session(&sb.root, &sb.env, pid, None).unwrap();
+    let current_file = before.runtime_dir().join("lease.json");
+    assert_ne!(legacy_file, current_file);
+    let (code, msg) = sb.cli("accounts.use", &["fixture-b"], &[("--provider", "claude")]);
+    assert_eq!(code, 0, "{msg}");
+    assert!(!legacy_file.exists());
+    assert!(!current_file.exists());
+
+    let replacement = acquire_shared_claude_session(&sb.root, &sb.env, pid, None).unwrap();
+    let published = fs::read(&current_file).unwrap();
+    wake.send(()).unwrap();
+    assert!(!old_heartbeat.join().unwrap());
+    assert_eq!(fs::read(&current_file).unwrap(), published);
+    assert!(legacy_settings.exists());
+
+    let second = Command::new("sleep").arg("2").spawn().unwrap();
+    let joined = acquire_shared_claude_session(&sb.root, &sb.env, second.id(), None).unwrap();
+    assert!(joined.reused());
+    assert_eq!(joined.lease_id(), replacement.lease_id());
+    let releases: Vec<_> = cloud
+        .requests()
+        .into_iter()
+        .filter(|req| req.path.ends_with("/release"))
+        .collect();
+    assert!(releases.is_empty());
+    let mut second = second;
+    second.kill().unwrap();
+    second.wait().unwrap();
+}
+
+#[test]
+fn codex_replacement_with_omitted_interpreter_flag_preserves_the_disabled_setting() {
+    let cloud = FakeCloud::start(vec![json!({
+        "account_id": "fixture-codex",
+        "label": "fixture-codex",
+        "provider": "codex",
+        "state": "ready",
+        "is_owner": true,
+        "interpreter_enabled": false,
+    })]);
+    let sb = Sandbox::new(&cloud);
+    write_json(
+        &sb.root.join("auth.json"),
+        &codex_auth("fixture-subject", None),
+    );
+    let (code, msg) = sb.cli(
+        "accounts.import",
+        &[],
+        &[
+            ("--provider", "codex"),
+            ("--label", "fixture-codex"),
+            ("--from", "auth.json"),
+            ("--replace", ""),
+        ],
+    );
+    assert_eq!(code, 0, "{msg}");
+    let uploads = cloud.posts_to("/v1/accounts/fixture-codex/credentials");
+    assert_eq!(uploads.len(), 1);
+    assert!(uploads[0].get("interpreter_enabled").is_none());
+    assert_eq!(cloud.accounts()[0]["interpreter_enabled"], false);
+}
+
+#[test]
+fn replacement_matches_an_owned_seat_with_mixed_label_casing() {
+    let mut existing = claude_seat("fixture-mixed-id");
+    existing["label"] = json!("FiXtUrE-MiXeD");
+    let cloud = FakeCloud::start(vec![existing]);
+    let sb = Sandbox::new(&cloud);
+    let (code, msg) = sb.cli_tty(
+        "accounts.add",
+        &[],
+        &[
+            ("--provider", "claude"),
+            ("--label", "fixture-mixed"),
+            ("--replace", ""),
+        ],
+        false,
+        Some("sk-ant-oat01-syntheticFixtureToken4151"),
+    );
+    assert_eq!(code, 0, "{msg}");
+    assert_eq!(
+        cloud
+            .posts_to("/v1/accounts/fixture-mixed-id/credentials")
+            .len(),
+        1
+    );
+    assert!(cloud.posts_to("/v1/accounts").is_empty());
+    assert_eq!(cloud.accounts()[0]["label"], "FiXtUrE-MiXeD");
 }

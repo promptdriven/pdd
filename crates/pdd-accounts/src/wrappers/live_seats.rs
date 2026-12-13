@@ -4,10 +4,13 @@
 //! sessions on this machine use now. It sits above `session` and `claude` so
 //! neither depends on the other through it.
 
-use super::claude::{resolve_claude_runtime_root, shared_claude_runtime_dir};
+use super::claude::{
+    live_claude_holders, resolve_claude_runtime_root, shared_claude_runtime_dir,
+    SHARED_CLAUDE_RUNTIME_VERSION,
+};
 use super::session::{
-    read_live_agy_runtime_leases_in, read_live_runtime_leases_in, resolve_codex_runtime_root,
-    shared_codex_runtime_dir_path,
+    is_safe_readable_dir, read_live_agy_runtime_leases_in, read_live_runtime_leases_in,
+    resolve_codex_runtime_root, shared_codex_runtime_dir_path,
 };
 use crate::core::types::parse_iso_to_epoch_ms;
 use crate::wrappers::session::default_is_pid_alive;
@@ -32,8 +35,25 @@ pub fn live_session_seats(
     };
     let claude = {
         let root = resolve_claude_runtime_root(env);
-        let shared = shared_claude_runtime_dir(env, None);
-        read_live_runtime_leases_in(&root, &shared, "pdd-claude-pin-", uid, alive, true)
+        let legacy = shared_claude_runtime_dir(env, None);
+        let current = legacy.join(SHARED_CLAUDE_RUNTIME_VERSION);
+        let mut leases =
+            read_live_runtime_leases_in(&root, &legacy, "pdd-claude-pin-", uid, alive, true);
+        if [&root, &legacy, &current]
+            .into_iter()
+            .all(|dir| is_safe_readable_dir(dir, uid))
+        {
+            let holders = live_claude_holders(&current.join("pids"), false);
+            leases.extend(read_live_runtime_leases_in(
+                &legacy,
+                &current,
+                "pdd-claude-pin-",
+                uid,
+                &|pid| holders.contains_key(&pid),
+                true,
+            ));
+        }
+        leases
     };
     let agy = {
         let root = resolve_absolute(&resolve_pdd_state_base(env).join("agy-runtime"));

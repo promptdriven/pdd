@@ -1,4 +1,4 @@
-use super::{env_map, pdd, run, seat, FakeCloud};
+use super::{env_map, pdd, run, seat, write_exec, FakeCloud};
 use pdd_accounts::core::pty::PtyHandle;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -75,17 +75,40 @@ fn respond_on_accounts_pty(
     prompt: &str,
     response: &[u8],
 ) {
+    run_accounts_pty_dialog(args, cwd, env, &[(prompt, response)], 0);
+}
+
+fn run_accounts_pty_dialog(
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    replies: &[(&str, &[u8])],
+    expected_exit: i32,
+) -> String {
     let mut pty = PtyHandle::spawn(pdd(), args, cwd, env, 40, 100).unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut output = Vec::new();
-    let mut replied = false;
+    let mut reply_index = 0;
+    let mut search_start = 0;
     loop {
         output.extend(pty.read_available(100).unwrap_or_default());
-        if !replied && String::from_utf8_lossy(&output).contains(prompt) {
-            pty.write_all(response).unwrap();
-            replied = true;
+        if let Some((prompt, response)) = replies.get(reply_index) {
+            if let Some(position) = output[search_start..]
+                .windows(prompt.len())
+                .position(|window| window == prompt.as_bytes())
+            {
+                pty.write_all(response).unwrap();
+                search_start += position + prompt.len();
+                reply_index += 1;
+            }
         }
         if pty.try_wait().unwrap().is_some() {
+            while let Ok(rest) = pty.read_available(50) {
+                if rest.is_empty() {
+                    break;
+                }
+                output.extend(rest);
+            }
             break;
         }
         assert!(
@@ -94,13 +117,10 @@ fn respond_on_accounts_pty(
             String::from_utf8_lossy(&output)
         );
     }
-    assert!(replied, "{}", String::from_utf8_lossy(&output));
-    assert_eq!(
-        pty.wait_exit().unwrap(),
-        0,
-        "{}",
-        String::from_utf8_lossy(&output)
-    );
+    let output = String::from_utf8_lossy(&output).into_owned();
+    assert_eq!(reply_index, replies.len(), "{output}");
+    assert_eq!(pty.wait_exit().unwrap(), expected_exit, "{output}");
+    output
 }
 
 #[test]
@@ -137,7 +157,7 @@ fn interactive_replace_refreshes_the_existing_seat_and_only_sends_new_invites() 
     )
     .unwrap();
     let cache =
-        pdd_accounts::wrappers::claude::shared_claude_runtime_dir(&env, None).join("lease.json");
+        pdd_accounts::wrappers::claude::shared_claude_runtime_dir(&env, None).join("v2/lease.json");
     fs::create_dir_all(cache.parent().unwrap()).unwrap();
     fs::write(&cache, "{}").unwrap();
     pdd_accounts::cloud::state::mark_local_account_reauth_required("fixture-claude", &env, None)
@@ -254,4 +274,221 @@ fn agy_in_place_replacement_retries_setup_approval_and_clears_local_reauth() {
     assert!(!pdd_accounts::cloud::state::read_cloud_accounts_state(&env)
         .reauth()
         .contains_key("fixture-agy"));
+}
+
+#[test]
+fn claude_loop_replace_advances_after_first_replacement_and_keeps_repeat_login_on_its_seat() {
+    let first = seat("fixture-1", json!({"provider":"claude"}));
+    let second = seat("fixture-2", json!({"provider":"claude"}));
+    let cloud = FakeCloud::start(
+        move |req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts") => {
+                (200, json!({"accounts":[first,second],"pending_invites":[]}))
+            }
+            ("POST", "/v1/accounts/fixture-1/credentials") => {
+                (200, json!({"account":first,"replaced":true}))
+            }
+            ("POST", "/v1/accounts/fixture-2/credentials") => {
+                (200, json!({"account":second,"replaced":true}))
+            }
+            ("POST", "/v1/accounts/lease") => (200, json!({"state":"all_cooling"})),
+            _ => (404, json!({"detail":"Not Found"})),
+        },
+    );
+    let tmp = tempdir().unwrap();
+    let mut env = replacement_test_env(tmp.path(), &cloud);
+    let binary = tmp.path().join("claude-fixture");
+    write_exec(
+        &binary,
+        r#"#!/bin/sh
+count=0
+if [ -f "$FIXTURE_COUNTER" ]; then read -r count < "$FIXTURE_COUNTER"; fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$FIXTURE_COUNTER"
+if [ "$count" -lt 3 ]; then
+    printf '%s\n' 'Your OAuth token:' 'sk-ant-oat01-syntheticFixtureFirstLogin'
+else
+    printf '%s\n' 'Your OAuth token:' 'sk-ant-oat01-syntheticFixtureSecondLogin'
+fi
+"#,
+    );
+    env.insert("PDD_CLAUDE_BIN".into(), binary.display().to_string());
+    env.insert(
+        "FIXTURE_COUNTER".into(),
+        tmp.path().join("count").display().to_string(),
+    );
+    let args = [
+        "accounts",
+        "add",
+        "--provider",
+        "claude",
+        "--label",
+        "fixture",
+        "--loop",
+        "--replace",
+    ]
+    .map(String::from);
+    let output = run_accounts_pty_dialog(
+        &args,
+        tmp.path(),
+        &env,
+        &[
+            ("Enroll another claude account?", b"y\n"),
+            ("Enroll another claude account?", b"y\n"),
+            ("Enroll another claude account?", b"n\n"),
+        ],
+        0,
+    );
+    assert!(
+        output.contains("refreshed 2 existing (fixture-1, fixture-2)"),
+        "{output}"
+    );
+    let requests = cloud.requests();
+    let replacements: Vec<_> = requests
+        .iter()
+        .filter(|req| req.path.ends_with("/credentials"))
+        .map(|req| req.path.as_str())
+        .collect();
+    assert_eq!(
+        replacements,
+        [
+            "/v1/accounts/fixture-1/credentials",
+            "/v1/accounts/fixture-1/credentials",
+            "/v1/accounts/fixture-2/credentials",
+        ]
+    );
+    assert!(!requests.iter().any(|req| req.method == "DELETE"));
+}
+
+fn agy_bundle(email: Option<&str>) -> serde_json::Value {
+    let mut bundle = json!({
+        "auth_method": "consumer",
+        "token": {
+            "access_token": "synthetic-fixture-access",
+            "refresh_token": "synthetic-fixture-refresh",
+            "token_type": "Bearer",
+            "expiry": "2099-01-01T00:00:00Z"
+        }
+    });
+    if let Some(email) = email {
+        bundle["id_token_email"] = json!(email);
+    }
+    bundle
+}
+
+#[test]
+fn agy_add_replace_uses_id_token_email_without_an_explicit_label() {
+    let email = ["fixture-agy", "example.invalid"].join("@");
+    let account = seat(
+        &email,
+        json!({"provider":"agy","account_id":"fixture-agy-id"}),
+    );
+    let cloud = FakeCloud::start(
+        move |req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts") => (200, json!({"accounts":[account],"pending_invites":[]})),
+            ("POST", "/v1/accounts/fixture-agy-id/credentials") => {
+                (200, json!({"account":account,"replaced":true}))
+            }
+            _ => (404, json!({"detail":"Not Found"})),
+        },
+    );
+    let tmp = tempdir().unwrap();
+    let mut env = replacement_test_env(tmp.path(), &cloud);
+    let binary = tmp.path().join("agy-fixture");
+    let source = tmp.path().join("agy-token");
+    let bundle = agy_bundle(Some(&email));
+    fs::write(&source, bundle.to_string()).unwrap();
+    write_exec(
+        &binary,
+        r#"#!/bin/sh
+/bin/mkdir -p "$HOME/.gemini/antigravity-cli"
+/bin/cp "$FIXTURE_BUNDLE" "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+"#,
+    );
+    env.insert("PDD_AGY_BIN".into(), binary.display().to_string());
+    env.insert("FIXTURE_BUNDLE".into(), source.display().to_string());
+    let out = run(
+        &["accounts", "add", "--provider", "agy", "--replace"],
+        tmp.path(),
+        &env,
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let calls = cloud.requests();
+    let update = calls
+        .iter()
+        .find(|req| req.path.ends_with("/credentials"))
+        .unwrap();
+    assert_eq!(update.body["bundle"], bundle);
+    assert!(update.body.get("label").is_none());
+    assert!(!calls
+        .iter()
+        .any(|req| req.method == "DELETE" || req.method == "POST" && req.path == "/v1/accounts"));
+}
+
+#[test]
+fn legacy_agy_recreation_always_reports_the_deleted_seat_after_setup_decisions() {
+    for (answer, expected_code, expected_detail) in [
+        (&b"n\n"[..], 0, "Setup approval required"),
+        (&b"y\n"[..], 1, "Setup still pending"),
+    ] {
+        let account = seat("fixture-agy", json!({"provider":"agy"}));
+        let cloud = FakeCloud::start(move |req, _| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/accounts") => {
+                    (200, json!({"accounts":[account],"pending_invites":[]}))
+                }
+                ("POST", "/v1/accounts/fixture-agy/credentials") => {
+                    (405, json!({"detail":"Method Not Allowed"}))
+                }
+                ("DELETE", "/v1/accounts/fixture-agy") => (200, json!({})),
+                ("POST", "/v1/accounts") if req.body["approve_agy_setup"] == true => (
+                    400,
+                    json!({"detail":{"code":"agy_setup_pending","message":"Setup still pending"}}),
+                ),
+                ("POST", "/v1/accounts") => (
+                    400,
+                    json!({"detail":{"code":"agy_setup_required","message":"Setup approval required"}}),
+                ),
+                _ => (404, json!({"detail":"Not Found"})),
+            }
+        });
+        let tmp = tempdir().unwrap();
+        let env = replacement_test_env(tmp.path(), &cloud);
+        let source = tmp.path().join("agy-token.json");
+        fs::write(&source, agy_bundle(None).to_string()).unwrap();
+        let cache = tmp.path().join("state/agy-runtime/shared.json");
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::write(&cache, "{}").unwrap();
+        let args = [
+            "accounts",
+            "import",
+            "--provider",
+            "agy",
+            "--from",
+            source.to_str().unwrap(),
+            "--label",
+            "fixture-agy",
+            "--replace",
+        ]
+        .map(String::from);
+        let output = run_accounts_pty_dialog(
+            &args,
+            tmp.path(),
+            &env,
+            &[("Let Google finish setting up Antigravity", answer)],
+            expected_code,
+        );
+        assert!(output.contains("was removed"), "{output}");
+        assert!(output.contains("fixture-agy"), "{output}");
+        assert!(output.contains(expected_detail), "{output}");
+        assert!(!cache.exists());
+        assert_eq!(
+            cloud
+                .requests()
+                .iter()
+                .filter(|req| req.method == "DELETE")
+                .count(),
+            1
+        );
+    }
 }

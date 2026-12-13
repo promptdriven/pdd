@@ -1,6 +1,7 @@
 {
   "entry_path": "prompts/cli/accounts-cli.prompt.md",
   "initial_world": {
+    "released_leases": [],
     "lease_requests": [],
     "shared_leases": {
       "claude": {
@@ -28,6 +29,7 @@
     "spawn_calls": []
   },
   "simulation": {
+    "cloud.release_lease": {"action": "port.write", "world_pointer": "/released_leases", "result_template": {"ok": true}},
     "http.accounts_request": {
       "action": "fixture.lookup",
       "cases": [
@@ -241,7 +243,9 @@
       "input": {"env": {}, "lease_id": "fixture-lease-a", "live_lease_ids": ["fixture-lease-b"]},
       "checks": {
         "1": [
-          ["result", "", "=", null],
+          ["result", "", "=", "fixture-lease-a"],
+          ["calls", "cloud.release_lease", "=", 1],
+          ["world", "/released_leases/0/lease_id", "=", "fixture-lease-a"],
           ["world", "/shared_leases/claude/lease_id", "=", "fixture-lease-b"]
         ]
       }
