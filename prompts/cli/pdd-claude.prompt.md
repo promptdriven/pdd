@@ -19,13 +19,19 @@ Editing personal Claude config files breaks existing chats, plugins, and hooks, 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `parse_pdd_claude_args` | `{ argv: text[], subcommand_mode: bool }` | [AgentWrapperConfig](../../contracts/accounts.md#agentwrapperconfig) | `invalid_args`, `detached_unsupported` | — |
-| `acquire_shared_claude_session` | `{ env, user_settings? }` | [SeatLease](../../contracts/accounts.md#seatlease) | `unsafe_runtime_dir`, `symlink_refused`, `all_cooling`, `reauth_required` | `login-pool.lease_cloud_account`, `fs.lock`, `fs.write` |
+| `acquire_shared_claude_session` | `{ env, user_settings?, now?, cached_lease?, live_lease_ids?, selected_account_id?, revoked_account_ids?, allow_paid_credits? }` | [SeatLease](../../contracts/accounts.md#seatlease) | `unsafe_runtime_dir`, `symlink_refused`, `all_cooling`, `reauth_required` | `login-pool.lease_cloud_account`, `fs.lock`, `fs.read_shared_lease`, `fs.unlink`, `fs.write_shared_lease`, `fs.write` |
+| `acquire_pinned_claude_session` | `{ env, preferred_account, user_settings?, allow_paid_credits? }` | [SeatLease](../../contracts/accounts.md#seatlease) | `unsafe_runtime_dir`, `symlink_refused`, `all_cooling`, `reauth_required` | `login-pool.lease_cloud_account`, `fs.write` |
+| `release_shared_claude_session` | `{ env, lease_id, cached_lease?, live_lease_ids? }` | Released lease ID or `null` | `unsafe_runtime_dir`, `symlink_refused` | `fs.lock`, `fs.read_shared_lease`, `fs.unlink` |
 | `run_pdd_claude` | `{ argv: text[], cwd, env }` | `{ exit_code: int }` | `claude_not_found`, `invalid_settings` | `login-pool.lease_cloud_account`, `secret-redaction.redactSecrets`, `process.spawn` |
 
 ## External ports
 
 - `fs.lock`
+- `fs.read`
+- `fs.read_shared_lease` — `{ provider }` → `{ value: SeatLease | null }`
+- `fs.unlink` — `{ path }` → `{ ok: bool }`
 - `fs.write`
+- `fs.write_shared_lease` — `{ provider, value: SeatLease }` → `{ ok: bool }`
 - `process.spawn`
 
 ## Dependencies
@@ -70,11 +76,22 @@ It says no when:
 
 ### `acquire_shared_claude_session`
 
-**Acquires or reuses a user-owned `0700` runtime lease folder with PID reference counting, or creates an isolated pinned folder for `--account LABEL`.**
+**An unpinned launch asks PDD Cloud for a fresh lease unless a live Claude wrapper still holds a usable shared lease.**
 
-Unpinned runs share `<stateDir>/claude-runtime/pdd-claude-<uid>`, checked for symlinks and guarded by an atomic directory lock with `pids/<pid>` reference counting and a jittered background heartbeat. When the last live PID exits, the launcher unlinks `lease.json` and releases the Cloud lease. Pinned `--account LABEL` runs use an isolated `0700` `pdd-claude-pin-*` folder with `auto_rotate: false` that is revoked and removed on exit.
+Unpinned runs share `<stateDir>/claude-runtime/pdd-claude-<uid>` or its configured runtime override. The launcher uses the same Claude runtime lock for checking, removing, and replacing `lease.json`. The runtime directories must be private and user-owned. Symlinked paths are refused before the launcher reads or changes the cache. When these effects are simulated, the injected snapshot supplies the UTC time as `now`, each verified holder's lease ID in `live_lease_ids`, the saved choice in `selected_account_id`, and known unusable account IDs in `revoked_account_ids`. A supplied `cached_lease` is a snapshot of the shared file. When omitted, the launcher reads the file through the shared-lease port. The cached lease's `selected_account_id` records the saved choice at the time of acquisition.
 
-For example: if Priya starts a second unpinned `pdd claude` while the first is still open, both share `pdd-claude-<uid>` and the Cloud lease stays active until both exit.
+| What the launcher finds | What the next unpinned launch does |
+|---|---|
+| The PID sweep finds no live `pdd claude` or `pdd-claude` process holding the cached lease. A recycled PID or a process holding an older lease is insufficient. | Removes the orphaned `lease.json` before requesting a fresh Cloud lease, even when its expiry is still in the future. Sweeps abandoned session files and preserves settings for live sessions. |
+| A live process holds the cached lease, but the seat is known to have been removed, left, paused, replaced, or revoked. The same applies when saved state shows the Claude selection has changed since the lease was acquired, or the cached `account_id` has an unresolved local sign-in mark. | Unlinks the existing shared `lease.json` through `fs.unlink` before sending the fresh Cloud lease request. The old file stays absent if that request fails. A missing saved selection or a different saved preference that Cloud already fell back from does not by itself invalidate a live lease. |
+| A live process holds the cached lease and the seat is still usable. The lease has `auto_rotate: true`, a nonblank `lease_id` and gateway token, and strictly more than `5` minutes before expiry. | Reuses the shared lease without a new lease request, except that `--no-credits` requires a fresh request with `allow_paid_credits: false` when Cloud leased the cached seat as `paid_credits` in `billing_mode` or `funding.tier`. |
+| The cache is missing, unreadable, or otherwise ineligible for reuse. | Requests a fresh Cloud lease using the existing selection and credits rules. If Cloud cannot lease a seat, the launch follows the existing error handling. |
+
+For example, Priya closes her last Claude window abruptly and leaves behind a lease with `20` minutes remaining. Her next `pdd claude` asks Cloud for a fresh lease. If the first window is still running and its lease is usable, a second window can share it.
+
+A fresh shared request uses the current seat selection and the existing Cloud rotation rules. Reuse relies on locally known seat state and existing heartbeat results. A transient service or list-fetch error alone does not establish revocation.
+
+Cache invalidation leaves each live session's private settings in place. A heartbeat or exit from an older lease cannot recreate that cached lease or change its replacement. When the last live holder exits normally, the launcher unlinks its cached lease and releases the Cloud lease. Pinned `pdd claude --account LABEL` requests a fresh lease for `LABEL` without reading or writing the shared cache. Its isolated `0700` `pdd-claude-pin-*` folder still uses `auto_rotate: false` and is removed on exit when the pinned lease is released.
 
 It says no when:
 
@@ -82,6 +99,14 @@ It says no when:
 - any runtime directory or target file is a symlink → `symlink_refused`
 - every enrolled Claude seat is cooling → `all_cooling`
 - the leased seat requires re-authentication → `reauth_required`
+
+### `acquire_pinned_claude_session`
+
+**A person who passes `--account LABEL` gets a fresh Cloud lease for that label in a private pinned runtime.** The request sets `preferred_label` to the requested label and `auto_rotate` to `false`. It keeps any explicit credits setting and uses the same safety and Cloud refusal rules as shared acquisition. The shared lease is untouched.
+
+### `release_shared_claude_session`
+
+**Each exiting wrapper drops its own reference and private settings.** It returns the lease ID when it releases the shared lease for its last holder. It returns `null` when another holder remains or the cache holds a different lease. In those cases the shared `lease.json` is kept. The same safe-path rules apply.
 
 ### `run_pdd_claude`
 

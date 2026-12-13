@@ -10,8 +10,8 @@ use super::share::{
     merge_share_payloads, SharePayload,
 };
 use crate::cloud::client::{cloud_accounts_request, encode_path_segment, CloudRequestOptions};
-use crate::core::types::CloudAccountsError;
-use crate::wrappers::agy::invalidate_shared_agy_lease_if_agy;
+use crate::cloud::state::record_account_sign_in;
+use crate::core::types::{now_epoch_ms, CloudAccountsError};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +40,41 @@ fn is_duplicate_label_conflict_error(err: &CloudAccountsError) -> bool {
             .expect("re")
     });
     re.is_match(&format!("{} {}", err.code(), err.message()))
+}
+
+fn credentials_route_unavailable(err: &CloudAccountsError) -> bool {
+    if err.status() == 405 {
+        return true;
+    }
+    if err.status() != 404 {
+        return false;
+    }
+
+    // The HTTP client supplies http_404 when there is no application error code.
+    // A domain-level 404 must never authorize a destructive retry.
+    let detail = err.payload().and_then(|payload| {
+        payload
+            .as_str()
+            .or_else(|| payload["detail"].as_str())
+            .or_else(|| payload.pointer("/detail/message").and_then(Value::as_str))
+            .or_else(|| payload["message"].as_str())
+            .map(str::trim)
+    });
+    let generic_detail = detail.is_some_and(|detail| {
+        [
+            "not found",
+            "404 not found",
+            "route not found",
+            "endpoint not found",
+        ]
+        .iter()
+        .any(|generic| detail.eq_ignore_ascii_case(generic))
+    });
+    match err.code() {
+        "route_not_found" | "endpoint_not_found" => detail.is_none() || generic_detail,
+        "http_404" => generic_detail,
+        _ => false,
+    }
 }
 
 fn is_transient_upload_error(err: &CloudAccountsError) -> bool {
@@ -155,7 +190,6 @@ pub(super) fn upload_account_with_conflict_and_retry(
     assert_valid_upload_bundle(p.provider, p.bundle)?;
     let mut candidate_label = p.initial_label.to_string();
     let mut inherited_shares: Vec<SharePayload> = Vec::new();
-    let mut deleted_existing_id: Option<String> = None;
     let mut deleted_backup: Option<DeletedBackup> = None;
 
     let find_existing =
@@ -174,32 +208,50 @@ pub(super) fn upload_account_with_conflict_and_retry(
                 .cloned()
         };
 
-    if p.replace {
-        if let Some(prior) = find_existing(&p.known_accounts, p.provider, &candidate_label) {
-            inherited_shares =
-                extract_share_payloads_from_account(&prior, &p.known_pending_invites);
-        }
+    if p.replace && p.known_accounts.is_none() {
+        let (accounts, invites) = fetch_accounts_list(p.cwd, p.env, false)?.into_parts();
+        p.known_accounts = Some(accounts);
+        p.known_pending_invites = invites;
     }
+
+    let mut replacement = if p.replace {
+        find_existing(&p.known_accounts, p.provider, &candidate_label)
+    } else {
+        None
+    };
 
     let mut setup_approval = false;
     let mut setup_offered = false;
     for _attempt in 0..12 {
         let mut body = json!({
-            "label": candidate_label,
             "provider": p.provider,
             "plan": p.plan,
             "bundle": p.bundle,
         });
+        let replacement_id = replacement
+            .as_ref()
+            .map(|account| {
+                account["account_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        CloudAccountsError::new("Cloud account has no ID.", "invalid_account")
+                    })
+            })
+            .transpose()?;
+        let path = if let Some(id) = replacement_id {
+            format!("/v1/accounts/{}/credentials", encode_path_segment(id))
+        } else {
+            if p.provider != "agy"
+                || p.label_was_explicit
+                || p.bundle["id_token_email"].as_str() != Some(candidate_label.as_str())
+            {
+                body["label"] = json!(candidate_label);
+            }
+            "/v1/accounts".to_string()
+        };
         if let Some(enabled) = p.interpreter_enabled {
             body["interpreter_enabled"] = json!(enabled);
-        }
-        if p.provider == "agy"
-            && !p.label_was_explicit
-            && p.bundle["id_token_email"].as_str() == Some(candidate_label.as_str())
-        {
-            body.as_object_mut()
-                .expect("enrollment request object")
-                .remove("label");
         }
         let approve_setup = std::mem::take(&mut setup_approval);
         if approve_setup {
@@ -207,7 +259,7 @@ pub(super) fn upload_account_with_conflict_and_retry(
         }
         let req_res = cloud_accounts_request(
             "POST",
-            "/v1/accounts",
+            &path,
             &CloudRequestOptions {
                 body: Some(&body),
                 cwd: p.cwd,
@@ -219,68 +271,25 @@ pub(super) fn upload_account_with_conflict_and_retry(
         );
         match req_res {
             Ok(created) => {
-                if p.replace
-                    && created.get("already_enrolled").and_then(Value::as_bool) != Some(true)
-                {
-                    if p.known_accounts.is_none() {
-                        if let Ok(fetched) = fetch_accounts_list(p.cwd, p.env, false) {
-                            let (accs, invs) = fetched.into_parts();
-                            p.known_accounts = Some(accs);
-                            p.known_pending_invites = invs;
-                        } else {
-                            p.known_accounts = Some(Vec::new());
-                        }
+                let effective_share_payloads = if let Some(id) = replacement_id {
+                    let account = &created["account"];
+                    if created["replaced"] != true || account["account_id"].as_str() != Some(id) {
+                        super::invalidate_seat_runtime(p.provider, p.env);
+                        return Err(CloudAccountsError::new(
+                            "PDD Cloud returned an invalid credential replacement response.",
+                            "invalid_account",
+                        ));
                     }
-                    if let Some(prior) =
-                        find_existing(&p.known_accounts, p.provider, &candidate_label)
-                    {
-                        let prior_id = prior
-                            .get("account_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let created_id = created
-                            .pointer("/account/account_id")
-                            .or_else(|| created.get("account_id"))
-                            .and_then(Value::as_str);
-                        if !prior_id.is_empty()
-                            && deleted_existing_id.as_deref() != Some(prior_id)
-                            && created_id != Some(prior_id)
-                        {
-                            inherited_shares = merge_share_payloads(
-                                &inherited_shares,
-                                &extract_share_payloads_from_account(
-                                    &prior,
-                                    &p.known_pending_invites,
-                                ),
-                            );
-                            let _ = cloud_accounts_request(
-                                "DELETE",
-                                &format!("/v1/accounts/{}", encode_path_segment(prior_id)),
-                                &CloudRequestOptions {
-                                    body: None,
-                                    cwd: p.cwd,
-                                    env: p.env,
-                                    timeout_ms: 20_000,
-                                    max_retries: None,
-                                    deadline_ms: None,
-                                },
-                            );
-                            if let Some(ref mut accs) = p.known_accounts {
-                                accs.retain(|a| {
-                                    a.get("account_id").and_then(Value::as_str) != Some(prior_id)
-                                });
-                            }
-                        }
-                    }
-                }
-                invalidate_shared_agy_lease_if_agy(p.provider, p.env);
+                    record_account_sign_in(account, p.env, now_epoch_ms());
+                    p.share_payloads.to_vec()
+                } else {
+                    merge_share_payloads(&inherited_shares, p.share_payloads)
+                };
+                super::invalidate_seat_runtime(p.provider, p.env);
                 return Ok(UploadOutcome::Created {
                     created,
                     candidate_label,
-                    effective_share_payloads: merge_share_payloads(
-                        &inherited_shares,
-                        p.share_payloads,
-                    ),
+                    effective_share_payloads,
                     pending_invites: p.known_pending_invites,
                 });
             }
@@ -307,8 +316,42 @@ pub(super) fn upload_account_with_conflict_and_retry(
                 if approve_setup && err.code() == "agy_setup_pending" {
                     return Err(err);
                 }
+                if let Some(id) = replacement_id {
+                    if !credentials_route_unavailable(&err) {
+                        return Err(err);
+                    }
+                    let existing = replacement.as_ref().expect("replacement account");
+                    inherited_shares =
+                        extract_share_payloads_from_account(existing, &p.known_pending_invites);
+                    cloud_accounts_request(
+                        "DELETE",
+                        &format!("/v1/accounts/{}", encode_path_segment(id)),
+                        &CloudRequestOptions {
+                            body: None,
+                            cwd: p.cwd,
+                            env: p.env,
+                            timeout_ms: 20_000,
+                            max_retries: None,
+                            deadline_ms: None,
+                        },
+                    )?;
+                    super::invalidate_seat_runtime(p.provider, p.env);
+                    deleted_backup = Some(DeletedBackup {
+                        account_id: id.to_string(),
+                        label: candidate_label.clone(),
+                        shares: inherited_shares
+                            .iter()
+                            .map(|share| share.display().to_string())
+                            .collect(),
+                    });
+                    if let Some(accounts) = p.known_accounts.as_mut() {
+                        accounts.retain(|account| account["account_id"].as_str() != Some(id));
+                    }
+                    replacement = None;
+                    continue;
+                }
                 if is_duplicate_label_conflict_error(&err) {
-                    if p.known_accounts.is_none() {
+                    if p.known_accounts.is_none() || (p.replace && deleted_backup.is_none()) {
                         if let Ok(fetched) = fetch_accounts_list(p.cwd, p.env, false) {
                             let (accs, invs) = fetched.into_parts();
                             p.known_accounts = Some(accs);
@@ -332,68 +375,9 @@ pub(super) fn upload_account_with_conflict_and_retry(
                     let existing_owned =
                         find_existing(&p.known_accounts, p.provider, &candidate_label);
 
-                    let delete_existing = |existing: &Value,
-                                           inherited: &mut Vec<SharePayload>,
-                                           del_id: &mut Option<String>,
-                                           backup: &mut Option<DeletedBackup>,
-                                           accs: &mut Option<Vec<Value>>|
-                     -> Result<(), CloudAccountsError> {
-                        let aid = existing
-                            .get("account_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        *inherited = merge_share_payloads(
-                            inherited,
-                            &extract_share_payloads_from_account(
-                                existing,
-                                &p.known_pending_invites,
-                            ),
-                        );
-                        cloud_accounts_request(
-                            "DELETE",
-                            &format!("/v1/accounts/{}", encode_path_segment(aid)),
-                            &CloudRequestOptions {
-                                body: None,
-                                cwd: p.cwd,
-                                env: p.env,
-                                timeout_ms: 20_000,
-                                max_retries: None,
-                                deadline_ms: None,
-                            },
-                        )?;
-                        invalidate_shared_agy_lease_if_agy(p.provider, p.env);
-                        *del_id = Some(aid.to_string());
-                        *backup = Some(DeletedBackup {
-                            account_id: aid.to_string(),
-                            label: existing
-                                .get("label")
-                                .and_then(Value::as_str)
-                                .unwrap_or(&candidate_label)
-                                .to_string(),
-                            shares: inherited.iter().map(|s| s.display().to_string()).collect(),
-                        });
-                        if let Some(ref mut list) = accs {
-                            list.retain(|a| {
-                                a.get("account_id").and_then(Value::as_str) != Some(aid)
-                            });
-                        }
-                        Ok(())
-                    };
-
-                    if p.replace {
-                        if let Some(ref ex) = existing_owned {
-                            let aid = ex.get("account_id").and_then(Value::as_str);
-                            if aid != deleted_existing_id.as_deref() {
-                                delete_existing(
-                                    ex,
-                                    &mut inherited_shares,
-                                    &mut deleted_existing_id,
-                                    &mut deleted_backup,
-                                    &mut p.known_accounts,
-                                )?;
-                                continue;
-                            }
-                        }
+                    if p.replace && deleted_backup.is_none() && existing_owned.is_some() {
+                        replacement = existing_owned;
+                        continue;
                     }
 
                     if !p.label_was_explicit {
@@ -422,21 +406,12 @@ pub(super) fn upload_account_with_conflict_and_retry(
                             .as_deref()
                             .map(|s| s.trim().to_ascii_lowercase())
                             .unwrap_or_else(|| "s".to_string());
-                        if norm == "r" || norm == "replace" {
-                            if let Some(ref ex) = existing_owned {
-                                if ex.get("account_id").and_then(Value::as_str)
-                                    != deleted_existing_id.as_deref()
-                                {
-                                    delete_existing(
-                                        ex,
-                                        &mut inherited_shares,
-                                        &mut deleted_existing_id,
-                                        &mut deleted_backup,
-                                        &mut p.known_accounts,
-                                    )?;
-                                    continue;
-                                }
-                            }
+                        if matches!(norm.as_str(), "r" | "replace")
+                            && deleted_backup.is_none()
+                            && existing_owned.is_some()
+                        {
+                            replacement = existing_owned;
+                            continue;
                         }
                         if matches!(norm.as_str(), "2" | "d" | "n" | "new" | "y" | "yes" | "") {
                             candidate_label = disambig;

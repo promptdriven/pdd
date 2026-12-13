@@ -12,7 +12,10 @@ use pdd_accounts::cloud::classify::{
     classify_lease_failure_text, classify_rate_limit_failure, is_reauth_required_account,
     is_reauth_required_error, is_reauth_required_text, LeaseFailureKind,
 };
-use pdd_accounts::cloud::state::read_cloud_accounts_state;
+use pdd_accounts::cloud::state::{
+    mark_local_account_reauth_required, read_cloud_accounts_state, write_cloud_accounts_state,
+    StateUpdate,
+};
 use pdd_accounts::config::codex_gateway::{
     build_codex_gateway_cli_args, resolve_effective_sqlite_home, sync_managed_codex_home_links,
     CodexGatewayCliArgsInput,
@@ -22,7 +25,8 @@ use pdd_accounts::config::local_pool::{load_login_pool, resolve_pool_path};
 use pdd_accounts::core::types::{base64url_encode, CloudAccountsError};
 use pdd_accounts::leases::{exhaust_cloud_pool_login, ExhaustCloudPoolOptions};
 use pdd_accounts::wrappers::claude::{
-    acquire_shared_claude_session, release_shared_claude_session,
+    acquire_shared_claude_session, release_shared_claude_session, run_pdd_claude_cli,
+    shared_claude_runtime_dir,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,6 +57,9 @@ struct CloudState {
     accounts: Vec<Value>,
     requests: Vec<Req>,
     next_id: usize,
+    replacement_error: Option<(u16, Value)>,
+    enrollment_error: Option<(u16, Value)>,
+    paid: bool,
 }
 
 #[derive(Clone)]
@@ -110,10 +117,13 @@ impl FakeCloud {
             body: serde_json::from_slice(&buf).unwrap_or(Value::Null),
         };
         let (status, payload) = self.route(&req);
-        let text = payload.to_string();
+        let (text, content_type) = match payload.as_str() {
+            Some(text) => (text.to_string(), "text/plain"),
+            None => (payload.to_string(), "application/json"),
+        };
         let _ = write!(
             stream,
-            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+            "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
             text.len()
         );
     }
@@ -129,6 +139,9 @@ impl FakeCloud {
                 json!({ "accounts": st.accounts, "pending_invites": [] }),
             ),
             ("POST", [""]) => {
+                if let Some(error) = st.enrollment_error.clone() {
+                    return error;
+                }
                 let (provider, label) = (&req.body["provider"], &req.body["label"]);
                 let taken = st
                     .accounts
@@ -153,19 +166,35 @@ impl FakeCloud {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                let pick = st.accounts.iter().find(|a| {
+                let ready = st.accounts.iter().filter(|a| {
                     a["provider"] == req.body["provider"]
                         && a["state"] == "ready"
                         && !skip.contains(&a["account_id"])
                 });
+                let pick = ready
+                    .clone()
+                    .find(|a| {
+                        a["label"] == req.body["preferred_label"]
+                            || a["account_id"] == req.body["current_account_id"]
+                    })
+                    .or_else(|| ready.into_iter().next());
                 let origin = &self.origin;
                 match pick {
                     Some(acc) => {
-                        let id = format!("lse_{}", acc["account_id"].as_str().unwrap());
+                        let id = format!(
+                            "lse_{}_{}",
+                            acc["account_id"].as_str().unwrap(),
+                            st.requests.len()
+                        );
+                        let billing = if st.paid && req.body["allow_paid_credits"] != false {
+                            "paid_credits"
+                        } else {
+                            "included"
+                        };
                         (
                             200,
                             json!({
-                                "state": "leased", "account": acc,
+                                "state": "leased", "account": acc, "billing_mode": billing,
                                 "lease": {
                                     "lease_id": id, "expires_at": "2099-01-01T00:00:00Z",
                                     "delivery_mode": "gateway_grant", "gateway_bearer_token": "pddg_synthetic_fixture",
@@ -183,6 +212,24 @@ impl FakeCloud {
                 st.accounts.retain(|a| a["account_id"] != *id);
                 (200, json!({ "deleted": true }))
             }
+            ("POST", ["", id, "credentials"]) => {
+                if let Some(error) = st.replacement_error.clone() {
+                    return error;
+                }
+                let acc = st
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a["account_id"] == *id)
+                    .unwrap();
+                acc["bundle"] = req.body["bundle"].clone();
+                acc["state"] = json!("ready");
+                (200, json!({ "account": acc, "replaced": true }))
+            }
+            ("POST", ["", _, "leave"]) => (200, json!({ "left": true })),
+            ("POST", ["", "invites", "inv_fixture", "accept"]) => {
+                (200, json!({ "account": st.accounts[0] }))
+            }
+            ("POST", ["", "invites", "inv_unknown", "accept"]) => (200, json!({})),
             ("POST", ["", id, action @ ("pause" | "unpause")]) => {
                 let new_state = if *action == "pause" {
                     "paused"
@@ -734,7 +781,7 @@ fn codex_add_labels_device_auth_replace_and_loop_guard() {
     assert_eq!(next_disambiguated_label("glt", &used, 2), "glt-3");
     assert_eq!(next_disambiguated_label("new", &used, 2), "new");
 
-    // --replace swaps the owned row for a new login instead of failing on the taken label.
+    // --replace refreshes the owned row in place.
     let replacement = sb.root.join("replacement.json");
     write_json(
         &replacement,
@@ -747,6 +794,8 @@ fn codex_add_labels_device_auth_replace_and_loop_guard() {
         .unwrap()["account_id"]
         .clone();
     let rep = replacement.display().to_string();
+    mark_local_account_reauth_required(old_id.as_str().unwrap(), &sb.env, None).unwrap();
+    let before = cloud.requests().len();
     let (code, _) = sb.cli(
         "accounts.import",
         &[],
@@ -755,6 +804,7 @@ fn codex_add_labels_device_auth_replace_and_loop_guard() {
             ("--from", &rep),
             ("--label", "glt"),
             ("--replace", ""),
+            ("--no-interpreter", ""),
         ],
     );
     assert_eq!(code, 0, "replace Codex account glt with accounts.import");
@@ -764,11 +814,24 @@ fn codex_add_labels_device_auth_replace_and_loop_guard() {
         .filter(|a| a["provider"] == "codex" && a["label"] == "glt")
         .collect();
     assert_eq!(glt.len(), 1);
-    assert_ne!(glt[0]["account_id"], old_id);
+    assert_eq!(glt[0]["account_id"], old_id);
     assert_eq!(
         glt[0]["bundle"]["auth_json"]["tokens"]["account_id"],
         "acct_glt_replaced_999"
     );
+    let requests = cloud.requests();
+    let replacement_requests = &requests[before..];
+    let update = replacement_requests
+        .iter()
+        .find(|req| req.path.ends_with("/credentials"))
+        .unwrap();
+    assert_eq!(update.body["interpreter_enabled"], false);
+    assert!(!replacement_requests
+        .iter()
+        .any(|req| req.method == "DELETE"));
+    assert!(!read_cloud_accounts_state(&sb.env)
+        .reauth()
+        .contains_key(old_id.as_str().unwrap()));
 }
 
 #[test]
@@ -1339,4 +1402,343 @@ fn wrappers_exit_127_when_the_tool_is_missing() {
         assert_eq!(out.status.code(), Some(127), "{bin}: {stderr}");
         assert!(stderr.contains("no-such-tool"), "{stderr}");
     }
+}
+
+fn claude_seat(id: &str) -> Value {
+    json!({ "account_id": id, "label": id, "provider": "claude", "state": "ready", "is_owner": true })
+}
+
+fn select_claude(sb: &Sandbox, account_id: &str) {
+    let state = read_cloud_accounts_state(&sb.env);
+    let mut active = state.active().clone();
+    active.insert("claude".into(), claude_seat(account_id));
+    write_cloud_accounts_state(
+        &StateUpdate {
+            enrolled: true,
+            providers: vec!["claude".into()],
+            active,
+            cooling: state.cooling().clone(),
+            reauth: Some(state.reauth().clone()),
+            managed_claude_token_hashes: Some(state.managed_claude_token_hashes().to_vec()),
+        },
+        &sb.env,
+        None,
+    )
+    .unwrap();
+}
+
+#[test]
+fn claude_seat_mutations_invalidate_only_the_shared_lease() {
+    for (command, operands) in [
+        ("use", &["fixture-b"][..]),
+        ("next", &[][..]),
+        ("pause", &["fixture-a"][..]),
+        ("unpause", &["fixture-a"][..]),
+        ("leave", &["fixture-a"][..]),
+        ("remove", &["fixture-a"][..]),
+        ("accept", &["inv_fixture"][..]),
+        ("accept", &["inv_unknown"][..]),
+        ("policy", &["fixture-a"][..]),
+    ] {
+        let cloud = FakeCloud::start(vec![claude_seat("fixture-a"), claude_seat("fixture-b")]);
+        let sb = Sandbox::new(&cloud);
+        select_claude(&sb, "fixture-a");
+        let session =
+            acquire_shared_claude_session(&sb.root, &sb.env, std::process::id(), None).unwrap();
+        let lease_path = session.runtime_dir().join("lease.json");
+        let agy_settings = sb
+            .root
+            .join("state/agy-runtime/session-fixture/settings.json");
+        write_json(&agy_settings, &json!({"fixture": true}));
+        let mut flags = vec![("--provider", "claude")];
+        if command == "policy" {
+            flags.push(("--extra-credits", "off"));
+        }
+        let (code, msg) = sb.cli(&format!("accounts.{command}"), operands, &flags);
+        assert_eq!(code, 0, "{command}: {msg}");
+        assert!(
+            !lease_path.exists(),
+            "{command} left an obsolete shared lease"
+        );
+        assert!(
+            session.settings_path().exists(),
+            "{command} removed live Claude settings"
+        );
+        assert!(
+            agy_settings.exists(),
+            "{command} removed another provider's settings"
+        );
+        if matches!(command, "pause" | "use" | "next" | "remove") {
+            let next =
+                acquire_shared_claude_session(&sb.root, &sb.env, std::process::id(), None).unwrap();
+            assert_eq!(next.label(), Some("fixture-b"), "{command}");
+            assert!(!next.reused(), "{command}");
+        }
+    }
+}
+
+#[test]
+fn claude_orphaned_or_unowned_pid_reference_cannot_reuse_a_lease() {
+    let cloud = FakeCloud::start(vec![claude_seat("fixture-a")]);
+    let sb = Sandbox::new(&cloud);
+    let pid = std::process::id();
+    for orphan in [true, false] {
+        let old = acquire_shared_claude_session(&sb.root, &sb.env, pid, None).unwrap();
+        let reference = old.runtime_dir().join("pids").join(pid.to_string());
+        if orphan {
+            fs::remove_file(reference).unwrap();
+        }
+        let last_lease = old.lease_id().unwrap().to_string();
+        drop(old);
+        let fresh = acquire_shared_claude_session(&sb.root, &sb.env, pid, None).unwrap();
+        assert!(!fresh.reused());
+        assert_ne!(fresh.lease_id(), Some(last_lease.as_str()));
+        release_shared_claude_session(&fresh, &sb.root, &sb.env).unwrap();
+    }
+    assert_eq!(cloud.posts_to("/v1/accounts/lease").len(), 4);
+}
+
+#[test]
+fn claude_live_fallback_is_shared_until_preference_or_sign_in_changes() {
+    let mut cooling = claude_seat("fixture-a");
+    cooling["state"] = json!("cooling");
+    let cloud = FakeCloud::start(vec![
+        cooling,
+        claude_seat("fixture-b"),
+        claude_seat("fixture-c"),
+    ]);
+    let sb = Sandbox::new(&cloud);
+    select_claude(&sb, "fixture-a");
+
+    let mut process = Command::new("sleep").arg("15").spawn().unwrap();
+    let old = acquire_shared_claude_session(&sb.root, &sb.env, process.id(), None).unwrap();
+    let pid = std::process::id();
+    let concurrent = acquire_shared_claude_session(&sb.root, &sb.env, pid, None).unwrap();
+    assert_eq!(old.label(), Some("fixture-b"));
+    assert!(concurrent.reused());
+    assert_eq!(old.lease_id(), concurrent.lease_id());
+    assert_eq!(cloud.posts_to("/v1/accounts/lease").len(), 1);
+    release_shared_claude_session(&concurrent, &sb.root, &sb.env).unwrap();
+
+    mark_local_account_reauth_required("fixture-b", &sb.env, None).unwrap();
+    let renewed = acquire_shared_claude_session(&sb.root, &sb.env, pid, None).unwrap();
+    assert_eq!(renewed.label(), Some("fixture-c"));
+    let renewed_id = renewed.lease_id().unwrap().to_string();
+    release_shared_claude_session(&old, &sb.root, &sb.env).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(
+            &fs::read(renewed.runtime_dir().join("lease.json")).unwrap()
+        )
+        .unwrap()["lease_id"],
+        renewed_id
+    );
+    assert!(renewed.settings_path().exists());
+    process.kill().unwrap();
+    process.wait().unwrap();
+
+    cloud.state.lock().unwrap().accounts[0]["state"] = json!("ready");
+    select_claude(&sb, "fixture-a");
+    // Change the saved selection while the cached holder is live.
+    select_claude(&sb, "fixture-c");
+    let changed =
+        acquire_shared_claude_session(&sb.root, &sb.env, std::process::id(), None).unwrap();
+    assert!(!changed.reused());
+    assert_eq!(changed.label(), Some("fixture-c"));
+    assert_ne!(changed.lease_id(), Some(renewed_id.as_str()));
+    assert_eq!(cloud.posts_to("/v1/accounts/lease").len(), 3);
+}
+
+#[test]
+fn claude_pin_and_credit_veto_bypass_a_live_paid_cache() {
+    let cloud = FakeCloud::start(vec![claude_seat("fixture-a"), claude_seat("fixture-b")]);
+    cloud.state.lock().unwrap().paid = true;
+    let mut sb = Sandbox::new(&cloud);
+    let tool = sb.bin("claude", "#!/bin/sh\nexit 0\n");
+    sb.env
+        .insert("PDD_CLAUDE_BIN".into(), tool.display().to_string());
+    let mut holder = Command::new("sleep").arg("15").spawn().unwrap();
+    let paid = acquire_shared_claude_session(&sb.root, &sb.env, holder.id(), None).unwrap();
+    assert!(paid.is_paid_credits());
+    let shared = paid.runtime_dir().join("lease.json");
+    let original = fs::read(&shared).unwrap();
+    let run = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let mut stderr = Vec::new();
+        let code = run_pdd_claude_cli(&args, &sb.root, &sb.env, &mut Vec::new(), &mut stderr);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+        stderr
+    };
+    run(&["--account", "fixture-b"]);
+    assert_eq!(fs::read(&shared).unwrap(), original);
+    let notices = run(&["--no-credits"]);
+    assert!(!String::from_utf8_lossy(&notices).contains("Using extra credits"));
+    let leases = cloud.posts_to("/v1/accounts/lease");
+    assert_eq!(leases.len(), 3);
+    assert_eq!(leases[1]["preferred_label"], "fixture-b");
+    assert_eq!(leases[1]["auto_rotate"], false);
+    assert_eq!(leases[2]["allow_paid_credits"], false);
+    release_shared_claude_session(&paid, &sb.root, &sb.env).unwrap();
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+}
+
+#[test]
+fn claude_credential_replacement_and_route_only_legacy_fallback() {
+    let oauth = "sk-ant-oat01-syntheticFixtureToken4151";
+    for (status, body, fallback) in [
+        (200, json!(null), false),
+        (405, json!({"detail":"Method Not Allowed"}), true),
+        (404, json!({"detail":"Not Found"}), true),
+        (404, json!("404 Not Found"), true),
+        (
+            404,
+            json!({"detail":{"code":"account_not_found","message":"Not Found"}}),
+            false,
+        ),
+        (404, json!({"detail":"Account not found"}), false),
+        (404, json!("Account not found"), false),
+        (400, json!({"detail":"Invalid replacement"}), false),
+        (403, json!({"detail":"Replacement forbidden"}), false),
+        (409, json!({"detail":"Replacement conflict"}), false),
+    ] {
+        let mut seat = claude_seat("fixture-a");
+        seat["org_shares"] = json!(["fixture-existing-org"]);
+        let cloud = FakeCloud::start(vec![seat]);
+        let sb = Sandbox::new(&cloud);
+        if status != 200 {
+            cloud.state.lock().unwrap().replacement_error = Some((status, body));
+        }
+        mark_local_account_reauth_required("fixture-a", &sb.env, None).unwrap();
+        let cache = shared_claude_runtime_dir(&sb.env, None).join("lease.json");
+        write_json(&cache, &json!({"lease_id":"fixture-stale"}));
+        let (code, msg) = sb.cli_tty(
+            "accounts.add",
+            &[],
+            &[
+                ("--provider", "claude"),
+                ("--label", "fixture-a"),
+                ("--replace", ""),
+                ("--with", "fixture-org/fixture-team"),
+            ],
+            false,
+            Some(oauth),
+        );
+        let mutations: Vec<_> = cloud
+            .requests()
+            .into_iter()
+            .filter(|req| {
+                req.method == "DELETE"
+                    || req.path == "/v1/accounts" && req.method == "POST"
+                    || req.path.ends_with("/credentials")
+                    || req.path.ends_with("/share")
+            })
+            .collect();
+        assert_eq!(mutations[0].path, "/v1/accounts/fixture-a/credentials");
+        assert_eq!(mutations[0].body["provider"], "claude");
+        assert!(mutations[0].body["plan"].is_string());
+        assert_eq!(mutations[0].body["bundle"]["oauth_token"], oauth);
+        assert!(mutations[0].body.get("label").is_none());
+        if status == 200 {
+            assert_eq!(code, 0, "{msg}");
+            assert_eq!(cloud.accounts()[0]["account_id"], "fixture-a");
+            assert_eq!(
+                cloud.accounts()[0]["org_shares"],
+                json!(["fixture-existing-org"])
+            );
+            assert_eq!(mutations.len(), 2);
+            assert_eq!(
+                mutations[1].body,
+                json!({"org":"fixture-org","team":"fixture-team"})
+            );
+            assert!(!cache.exists());
+            assert!(!read_cloud_accounts_state(&sb.env)
+                .reauth()
+                .contains_key("fixture-a"));
+        } else if fallback {
+            assert_eq!(code, 0, "{msg}");
+            assert_eq!(mutations[1].method, "DELETE");
+            assert_eq!(mutations[1].path, "/v1/accounts/fixture-a");
+            assert_eq!(mutations[2].method, "POST");
+            assert_eq!(mutations[2].path, "/v1/accounts");
+            assert!(!cache.exists());
+        } else {
+            assert_eq!(code, 1, "{status}: {msg}");
+            assert_eq!(mutations.len(), 1, "{status}: destructive fallback");
+            assert_eq!(cloud.accounts()[0]["account_id"], "fixture-a");
+            assert!(cache.exists());
+            assert!(read_cloud_accounts_state(&sb.env)
+                .reauth()
+                .contains_key("fixture-a"));
+        }
+    }
+}
+
+#[test]
+fn claude_legacy_recreation_failure_still_clears_the_deleted_seat_cache() {
+    let cloud = FakeCloud::start(vec![claude_seat("fixture-a")]);
+    {
+        let mut state = cloud.state.lock().unwrap();
+        state.replacement_error = Some((405, json!({"detail":"Method Not Allowed"})));
+        state.enrollment_error = Some((400, json!({"detail":"Invalid replacement"})));
+    }
+    let sb = Sandbox::new(&cloud);
+    let cache = shared_claude_runtime_dir(&sb.env, None).join("lease.json");
+    write_json(&cache, &json!({"lease_id":"fixture-old"}));
+    let (code, msg) = sb.cli_tty(
+        "accounts.add",
+        &[],
+        &[
+            ("--provider", "claude"),
+            ("--label", "fixture-a"),
+            ("--replace", ""),
+        ],
+        false,
+        Some("sk-ant-oat01-syntheticFixtureToken4151"),
+    );
+    assert_eq!(code, 1, "{msg}");
+    assert!(msg.contains("was removed"), "{msg}");
+    assert!(cloud.accounts().is_empty());
+    assert!(!cache.exists());
+}
+
+#[test]
+fn claude_process_killed_without_cleanup_leaves_an_orphan_that_gets_replaced() {
+    let cloud = FakeCloud::start(vec![claude_seat("fixture-a")]);
+    let mut sb = Sandbox::new(&cloud);
+    let child_ready = sb.root.join("child-ready");
+    let stop_child = sb.root.join("stop-child");
+    let tool = sb.bin(
+        "claude",
+        "#!/bin/sh\ntouch \"$FIXTURE_READY\"\nwhile [ ! -e \"$FIXTURE_STOP\" ]; do sleep .05; done\n",
+    );
+    sb.env
+        .insert("PDD_CLAUDE_BIN".into(), tool.display().to_string());
+    sb.env
+        .insert("FIXTURE_READY".into(), child_ready.display().to_string());
+    sb.env
+        .insert("FIXTURE_STOP".into(), stop_child.display().to_string());
+    let mut wrapper = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
+        .env_clear()
+        .envs(&sb.env)
+        .current_dir(&sb.root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while !child_ready.exists() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    wrapper.kill().unwrap();
+    wrapper.wait().unwrap();
+    fs::write(stop_child, "").unwrap();
+    assert!(child_ready.exists());
+
+    let cache = shared_claude_runtime_dir(&sb.env, None).join("lease.json");
+    let orphan: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+    let fresh = acquire_shared_claude_session(&sb.root, &sb.env, std::process::id(), None).unwrap();
+    assert!(!fresh.reused());
+    assert_ne!(fresh.lease_id(), orphan["lease_id"].as_str());
+    assert_eq!(cloud.posts_to("/v1/accounts/lease").len(), 2);
+    release_shared_claude_session(&fresh, &sb.root, &sb.env).unwrap();
 }

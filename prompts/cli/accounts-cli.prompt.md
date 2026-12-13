@@ -18,20 +18,26 @@ Developers often rotate across several coding-agent seats on one machine. Mixing
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `run_accounts_cli` | `{ command_id, operands: text[], options, cwd, env }` | `{ exit_code: int, message: text }` | `invalid_args`, `provider_ambiguous`, `symlink_refused`, `expired_local_login` | `login-pool.cloud_accounts_request`, `login-pool.lease_cloud_account`, `codex-seat-visibility.summarizeCodexRuntimeStatus`, `secret-redaction.redactSecrets` |
+| `run_accounts_cli` | `{ command_id, operands: text[], options, cwd, env, stdin_text?, stdin_is_tty? }` | `{ exit_code: int, message: text, stderr: text }` | `invalid_args`, `provider_ambiguous`, `symlink_refused`, `expired_local_login` | `http.accounts_request`, `login-pool.lease_cloud_account`, `codex-seat-visibility.summarizeCodexRuntimeStatus`, `secret-redaction.redactSecrets`, `credentials.read_bundle`, `fs.lock`, `fs.unlink_shared_lease`, `fs.clear_reauth` |
 | `render_accounts_table` | `{ accounts, pending_invites, active, live_seats, color: bool }` | `{ text: text }` | — | `secret-redaction.redactSecrets` |
 | `summarize_accounts_reset_status` | `{ accounts, now_ms: int }` | `{ reset_credits, billing_issues, expiry_alerts, recommended_next_reset? }` | — | — |
 | `cleanup_installed_auto_switch_blocks` | `{ env }` | `{ removed_paths: text[] }` | — | `fs.read`, `fs.write` |
 
 ## External ports
 
+- `credentials.read_bundle` — `{ provider }` → `{ bundle }`
+- `fs.lock`
 - `fs.read`
 - `fs.write`
+- `fs.unlink_shared_lease` — `{ provider, value: null }` → `{ ok: bool }`
+- `fs.clear_reauth` — `{ account_id, value: null }` → `{ ok: bool }`
+- `http.accounts_request` — `{ method, path, body?, env }` → `{ status, data }` via the login pool's `cloud_accounts_request`
 - `process.spawn`
 
 ## Dependencies
 
 - [Cloud accounts and login pool](login-pool.prompt.md)
+- [Claude launcher shared lease](pdd-claude.prompt.md#acquire_shared_claude_session)
 - [Codex active seat visibility](codex-seat-visibility.prompt.md)
 - [Shared secret redaction](secret-redaction.prompt.md)
 - [AccountPool](../../contracts/accounts.md#accountpool)
@@ -56,7 +62,7 @@ When a label exists on more than one provider and `--provider` is omitted, any s
 
 ### `run_accounts_cli`
 
-A person runs one `pdd accounts` command to enroll, inspect, choose, sync, share, or reset Cloud seats, or to clean up old shell hooks. The answer is `{ exit_code, message }`, and `stdout` stays empty when `message` is empty (such as during `sync --quiet`).
+A person runs one `pdd accounts` command to enroll, inspect, choose, sync, share, or reset Cloud seats, or to clean up old shell hooks. The answer includes `{ exit_code, message, stderr }`. `stdout` stays empty when `message` is empty (such as during `sync --quiet`). The enrollment source supplies the validated credential bundle. The Cloud request carries the HTTP method, path, optional body, and environment. Interactive duplicate resolution reads the choice from the terminal input.
 
 **Single-use refresh tokens and usage-reset credits stay protected at every step.**
 
@@ -66,6 +72,14 @@ A person runs one `pdd accounts` command to enroll, inspect, choose, sync, share
 - `use`, `next`, `sync`, `policy`, and `interpreter`: `use LABEL [--provider codex|claude|agy] [--pin]` sets a soft preference (`auto_rotate: true`) on a ready seat so future launches auto-rotate if it cools, while refusing `paused` and `reauth_required` seats. Passing `--pin` or selecting an already-cooling seat hard-pins it (`auto_rotate: false` and `pinned_while_cooling: true`, completing omitted reply state from the validated account list). A cooling pin clears when Cloud reports the seat ready again or when switching or removing seats; legacy `auto_rotate: false` entries without a boolean `pinned_while_cooling: true` marker never invent a pin. `next` switches to the next ready Codex or Claude seat; asking for `next` on Antigravity exits `2` and points to `pdd agy --account LABEL`. `sync --quiet` returns immediately with zero network calls when inactive or when the cached ready lease has more than 15 minutes left and intact files. `policy LABEL [--provider codex|claude|agy] [--extra-credits on|off] [--shared-extra-credits on|off] [--reset-credits auto|expiring|manual] [--daily-cap AMOUNT] [--balance-floor AMOUNT] [--json]` displays current policy when no flags are given or sends `PATCH /v1/accounts/{account_id}/policy` (mapping `expiring` to `expiring_only`) when flags are provided. The body nests `--extra-credits`, `--shared-extra-credits`, `--daily-cap`, and `--balance-floor` inside `paid_credits_policy` as `enabled`, `allow_shared_overage`, `max_daily_spend_delta`, and `min_balance_floor`, and puts the mode at the top level as `reset_credits_mode`; Cloud rejects any other top-level field. `interpreter` turns Codex interpreter access `on` or `off` for a seat.
 - `reset` and sharing (`share`, `unshare`, `accept`, `leave`, `remove`, `log`): `reset` is Codex-only, requires terminal confirmation unless `--yes` is passed, supports `--dry-run`, blocks real resets during automated agent steps when policy forbids them, and updates `accounts-state.json` on success. Sharing commands manage invites, access, removal, and audit logs.
 - `auto off` and `auto status`: check or remove old shell auto-switch blocks through `cleanup_installed_auto_switch_blocks`.
+
+When an account change takes effect for Claude, the next bare `pdd claude` asks Cloud for a fresh lease. `use`, `next`, `pause`, `unpause`, `leave`, `remove`, `add`, `add --replace`, `import`, and `accept` clear the shared Claude `lease.json` when they affect Claude. The same rule covers other changes to Claude seat eligibility or credit eligibility for this user. A replacement that deletes the old seat clears its cached lease even when the new upload fails. If an accepted invite's provider cannot be resolved, clear the Claude cache as a precaution. An unsuccessful command that made no seat change leaves the cache alone.
+
+The account command uses the Claude runtime lock and the launcher's safe-path rules. Once invalidation succeeds, a later launch sees the updated seat selection and cannot reuse the invalidated record. When a seat change succeeds but local cache cleanup fails, the command exits with `0` and prints `Warning: could not clear the shared <provider> lease cache.\n` to `stderr`, substituting `claude` or `agy` and omitting paths and underlying error text. Cache invalidation preserves pinned Claude leases, live session settings files for all providers, and personal settings. Antigravity invalidation still applies independently.
+
+`add --replace`, `import --replace`, and interactive `[r]eplace` update an existing owned seat of the same provider in place. The command identifies the owned seat before uploading a replacement. It sends `POST /v1/accounts/{account_id}/credentials` with `{ provider, bundle, plan }`, plus `interpreter_enabled` when supplied and `approve_agy_setup: true` on an approved Antigravity setup retry. An HTTP `200` with `{ account, replaced: true }` keeps the same account ID and existing shares. The command sends invitations only for newly requested recipients, clears the local sign-in mark for that account ID, and invalidates the provider's shared runtime lease where applicable.
+
+The command uses the older `DELETE` and `POST /v1/accounts` replacement flow only for HTTP `405` or a route-level HTTP `404` indicating the credentials route is unavailable. A plain `Not Found` route response can trigger fallback. An account error such as `account_not_found` takes precedence over generic `Not Found` text. An account-level HTTP `404`, including `Account not found`, leaves the seat untouched and exits with `1`. HTTP `400`, `403`, and `409` also exit with `1` without deleting or recreating the seat. These failures preserve the server's original error detail in the redacted message. For example, the detail `Not Found` stays `Not Found` in the message when the server gives that text with the `account_not_found` code. The older flow retains its existing share recovery behavior. If it deletes the old seat and recreation fails, the command reports that the seat was removed and still clears its shared cache.
 
 For example: Maya runs `pdd accounts import --from ~/.claude/.credentials.json` with a Claude token that expires in 45 seconds. Because 45 seconds is within the 60-second safety margin, it says no with `expired_local_login` and uploads nothing.
 

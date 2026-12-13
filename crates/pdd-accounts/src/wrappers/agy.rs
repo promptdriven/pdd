@@ -69,23 +69,23 @@ fn root(env: &BTreeMap<String, String>) -> PathBuf {
     resolve_absolute(&resolve_pdd_state_base(env).join("agy-runtime"))
 }
 
-pub(crate) fn invalidate_shared_agy_lease(env: &BTreeMap<String, String>) {
+pub(crate) fn invalidate_shared_agy_lease(
+    env: &BTreeMap<String, String>,
+) -> Result<(), CloudAccountsError> {
     let root = root(env);
     // A launch holding the lock may still be waiting to publish the pointer.
-    if fs::symlink_metadata(&root).is_ok()
-        && assert_safe_runtime_dir(&root, true, None, LOCK_LABEL).is_ok()
-    {
-        let _ = locked(&root, || {
-            unlink_quiet(&root.join("shared.json"));
-            Ok(())
-        });
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {
+            assert_safe_runtime_dir(&root, true, None, LOCK_LABEL)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(io_error(err)),
     }
-}
-
-pub(crate) fn invalidate_shared_agy_lease_if_agy(provider: &str, env: &BTreeMap<String, String>) {
-    if provider == "agy" {
-        invalidate_shared_agy_lease(env);
-    }
+    locked(&root, || match fs::remove_file(root.join("shared.json")) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_error(err)),
+    })
 }
 
 fn locked<T>(

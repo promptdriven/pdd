@@ -289,6 +289,31 @@ impl HeartbeatHandle {
         FRef: Fn(&str, &Value) + Send + 'static,
         FInv: Fn(&str) + Send + 'static,
     {
+        Self::start_inner(cfg, true, on_refresh, on_invalidated)
+    }
+
+    pub(crate) fn start_for_current_lease<FRef, FInv>(
+        cfg: HeartbeatConfig,
+        on_refresh: FRef,
+        on_invalidated: FInv,
+    ) -> Self
+    where
+        FRef: Fn(&str, &Value) + Send + 'static,
+        FInv: Fn(&str) + Send + 'static,
+    {
+        Self::start_inner(cfg, false, on_refresh, on_invalidated)
+    }
+
+    fn start_inner<FRef, FInv>(
+        cfg: HeartbeatConfig,
+        follow_replacements: bool,
+        on_refresh: FRef,
+        on_invalidated: FInv,
+    ) -> Self
+    where
+        FRef: Fn(&str, &Value) + Send + 'static,
+        FInv: Fn(&str) + Send + 'static,
+    {
         if cfg.initial_lease_id.is_empty() || cfg.interval_ms == 0 {
             return Self::noop();
         }
@@ -340,6 +365,9 @@ impl HeartbeatHandle {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
+                        if !follow_replacements && lid != cfg.initial_lease_id {
+                            break;
+                        }
                         target_lease_id = lid.to_string();
                         if let Some(last_beat_ms) = meta
                             .get("last_heartbeat_at")
@@ -1308,5 +1336,50 @@ pub(crate) fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
     {
         let _ = meta;
         0
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::{HeartbeatConfig, HeartbeatHandle};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn fixed_heartbeat_stops_when_the_shared_lease_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lease.json");
+        fs::write(&path, r#"{"lease_id":"fixture-replacement"}"#).unwrap();
+        let worker = HeartbeatHandle::start_for_current_lease(
+            HeartbeatConfig {
+                initial_lease_id: "fixture-original".to_string(),
+                lease_path: path,
+                runtime_dir: temp.path().to_owned(),
+                shared: true,
+                lock_name: ".lock".to_string(),
+                lock_label: "fixture".to_string(),
+                timeout_code: "runtime_lock_timeout".to_string(),
+                interval_ms: 10,
+                min_spacing_ratio: 0.0,
+                jitter_cap_ms: 0,
+                jitter_ratio: 0.0,
+                heartbeat_timeout_ms: 100,
+                cwd: temp.path().to_owned(),
+                env: BTreeMap::from([("PDD_ACCOUNTS_URL".to_string(), "invalid-url".to_string())]),
+            },
+            |_, _| {},
+            |_| {},
+        );
+        let thread = worker.thread.as_ref().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !thread.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            thread.is_finished(),
+            "older holder kept heartbeating the shared runtime"
+        );
     }
 }
