@@ -173,6 +173,7 @@ pub(super) enum UploadOutcome {
         candidate_label: String,
         message: String,
         deleted_existing_id: Option<String>,
+        inherited_shares: Vec<SharePayload>,
     },
     Created {
         created: Value,
@@ -355,6 +356,7 @@ pub(super) fn upload_account_with_conflict_and_retry(
                         candidate_label,
                         message,
                         deleted_existing_id: deleted_backup.map(|backup| backup.account_id),
+                        inherited_shares,
                     });
                 }
                 if approve_setup && err.code() == "agy_setup_pending" {
@@ -383,6 +385,7 @@ pub(super) fn upload_account_with_conflict_and_retry(
                             ),
                             candidate_label,
                             deleted_existing_id: deleted_backup.map(|backup| backup.account_id),
+                            inherited_shares,
                         });
                     }
                     continue;
@@ -506,6 +509,7 @@ pub(super) fn upload_account_with_conflict_and_retry(
                                 ),
                                 candidate_label,
                                 deleted_existing_id: None,
+                                inherited_shares: Vec::new(),
                             });
                         }
                         let custom = sanitize_label(&norm, "");

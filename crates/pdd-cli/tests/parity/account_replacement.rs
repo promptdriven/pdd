@@ -712,6 +712,7 @@ fn claude_loop_replace_forgets_the_deleted_legacy_account_after_skip() {
                 200,
                 json!({"accounts":[seat("fixture-1", json!({
                 "provider":"claude", "account_id":"fixture-old",
+                    "org_shares":["fixture-org"],
             }))],"pending_invites":[]}),
             ),
             ("POST", "/v1/accounts/fixture-old/credentials") => {
@@ -729,6 +730,7 @@ fn claude_loop_replace_forgets_the_deleted_legacy_account_after_skip() {
                     "provider":"claude", "account_id":"fixture-recovered",
                 }))}),
             ),
+            ("POST", "/v1/accounts/fixture-recovered/share") => (200, json!({})),
             ("POST", "/v1/accounts/lease") => (200, json!({"state":"all_cooling"})),
             _ => (404, json!({"detail":"Account not found"})),
         },
@@ -748,6 +750,12 @@ fn claude_loop_replace_forgets_the_deleted_legacy_account_after_skip() {
         "{output}"
     );
     let requests = cloud.requests();
+    let restored_shares: Vec<_> = requests
+        .iter()
+        .filter(|req| req.method == "POST" && req.path == "/v1/accounts/fixture-recovered/share")
+        .map(|req| &req.body)
+        .collect();
+    assert_eq!(restored_shares, [&json!({"org":"fixture-org"})]);
     assert_eq!(
         requests
             .iter()

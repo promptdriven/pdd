@@ -18,8 +18,8 @@ use super::import_auth::{
     resolve_codex_import_source, scrub_imported_codex_source_refresh_token,
 };
 use super::share::{
-    apply_share_payloads_to_accounts, fetch_accounts_list, format_share_suffix, parse_with_targets,
-    resolve_share_payloads, SharePayload,
+    apply_share_payloads_to_accounts, fetch_accounts_list, format_share_suffix,
+    merge_share_payloads, parse_with_targets, resolve_share_payloads, SharePayload,
 };
 use crate::cloud::classify::is_reauth_required_account;
 use crate::cloud::client::report_cloud_account_usage;
@@ -716,9 +716,43 @@ struct LoopState {
     by_subject_id: BTreeMap<String, String>,
     seen_account_ids: BTreeSet<String>,
     shared_keys: BTreeSet<String>,
+    skipped_shares: BTreeMap<(String, String), Vec<SharePayload>>,
 }
 
 impl LoopState {
+    fn remember_skipped_recreation(
+        &mut self,
+        provider: &str,
+        label: &str,
+        deleted_existing_id: Option<&str>,
+        inherited_shares: Vec<SharePayload>,
+    ) {
+        self.forget_deleted_account(deleted_existing_id);
+        if deleted_existing_id.is_some() && !inherited_shares.is_empty() {
+            let saved = self
+                .skipped_shares
+                .entry((provider.to_owned(), label.to_ascii_lowercase()))
+                .or_default();
+            *saved = merge_share_payloads(saved, &inherited_shares);
+        }
+    }
+
+    fn recover_skipped_shares(
+        &mut self,
+        provider: &str,
+        label: &str,
+        shares: &mut Vec<SharePayload>,
+    ) -> bool {
+        let Some(saved) = self
+            .skipped_shares
+            .remove(&(provider.to_owned(), label.to_ascii_lowercase()))
+        else {
+            return false;
+        };
+        *shares = merge_share_payloads(&saved, shares);
+        true
+    }
+
     fn forget_deleted_account(&mut self, deleted_existing_id: Option<&str>) {
         if let Some(id) = deleted_existing_id {
             self.known_accounts
@@ -1006,15 +1040,21 @@ fn enroll_single_iteration(
                 env,
             })?;
 
-            let (created, replaced_in_place, deleted_existing_id, eff_shares, upload_invites) =
+            let (created, replaced_in_place, deleted_existing_id, mut eff_shares, upload_invites) =
                 match upload {
                     UploadOutcome::Skipped {
                         candidate_label: cl,
                         message,
                         deleted_existing_id,
+                        inherited_shares,
                     } => {
                         if let Some(ls) = loop_state {
-                            ls.forget_deleted_account(deleted_existing_id.as_deref());
+                            ls.remember_skipped_recreation(
+                                provider,
+                                &cl,
+                                deleted_existing_id.as_deref(),
+                                inherited_shares,
+                            );
                         }
                         return Ok(IterationOutcome {
                             exit_code: 0,
@@ -1126,6 +1166,9 @@ fn enroll_single_iteration(
                 );
             }
 
+            let recovered_shares = loop_state.as_deref_mut().is_some_and(|ls| {
+                ls.recover_skipped_shares(provider, &final_label, &mut eff_shares)
+            });
             let share_notes = if eff_shares.is_empty() {
                 Vec::new()
             } else {
@@ -1138,7 +1181,9 @@ fn enroll_single_iteration(
                     loop_state.as_deref_mut().map(|ls| &mut ls.shared_keys),
                 )?
             };
-            if let (Some(ls), Some(_)) = (loop_state, deleted_existing_id) {
+            if let Some(ls) =
+                loop_state.filter(|_| deleted_existing_id.is_some() || recovered_shares)
+            {
                 ls.refresh_after_legacy_recreation(&acc_id_str, &eff_shares, cwd, env);
             }
             let share_suffix = format_share_suffix(&share_notes);
@@ -1386,16 +1431,22 @@ fn enroll_single_iteration(
         replaced_in_place,
         deleted_existing_id,
         resolved_label,
-        eff_shares,
+        mut eff_shares,
         upload_invites,
     ) = match upload {
         UploadOutcome::Skipped {
             candidate_label: cl,
             message,
             deleted_existing_id,
+            inherited_shares,
         } => {
             if let Some(ls) = loop_state {
-                ls.forget_deleted_account(deleted_existing_id.as_deref());
+                ls.remember_skipped_recreation(
+                    provider,
+                    &cl,
+                    deleted_existing_id.as_deref(),
+                    inherited_shares,
+                );
             }
             return Ok(IterationOutcome {
                 exit_code: 0,
@@ -1465,6 +1516,9 @@ fn enroll_single_iteration(
         );
     }
 
+    let recovered_shares = loop_state
+        .as_deref_mut()
+        .is_some_and(|ls| ls.recover_skipped_shares(provider, &final_label, &mut eff_shares));
     let share_notes = if eff_shares.is_empty() {
         Vec::new()
     } else {
@@ -1477,7 +1531,7 @@ fn enroll_single_iteration(
             loop_state.as_deref_mut().map(|ls| &mut ls.shared_keys),
         )?
     };
-    if let (Some(ls), Some(_)) = (loop_state, deleted_existing_id) {
+    if let Some(ls) = loop_state.filter(|_| deleted_existing_id.is_some() || recovered_shares) {
         ls.refresh_after_legacy_recreation(&acc_id_str, &eff_shares, cwd, env);
     }
     let share_suffix = format_share_suffix(&share_notes);
@@ -1604,6 +1658,7 @@ pub fn enroll_or_import_account(
         by_subject_id: BTreeMap::new(),
         seen_account_ids,
         shared_keys: BTreeSet::new(),
+        skipped_shares: BTreeMap::new(),
     };
 
     let mut enrolled_labels: Vec<String> = Vec::new();
