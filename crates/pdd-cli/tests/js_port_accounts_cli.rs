@@ -1336,6 +1336,89 @@ fn accounts_use_agy_emits_shell_quoted_command_and_help_surfaces_agy_selection()
 }
 
 #[test]
+fn accounts_cli_reports_label_collisions_on_stderr() {
+    let home = tempdir().unwrap();
+    for (args, reverse, owned_label, shared_provider) in [
+        (
+            &["accounts", "leave", "example-seat", "--provider", "codex"][..],
+            false,
+            "example-seat",
+            "codex",
+        ),
+        (
+            &["accounts", "remove", "example-seat", "--provider", "codex"][..],
+            true,
+            "example-seat",
+            "codex",
+        ),
+        (
+            &["accounts", "show", "EXAMPLE-SEAT"][..],
+            false,
+            "Example-Seat",
+            "codex",
+        ),
+        (
+            &["accounts", "leave", "example-seat"][..],
+            false,
+            "example-seat",
+            "claude",
+        ),
+    ] {
+        let mut accounts = [
+            seat(
+                owned_label,
+                json!({"account_id": "acc_owned", "is_owner": true}),
+            ),
+            seat(
+                "example-seat",
+                json!({"account_id": "acc_shared", "provider": shared_provider, "is_owner": false, "owner_login": "owner-b"}),
+            ),
+        ];
+        if reverse {
+            accounts.reverse();
+        }
+        let cloud = FakeCloud::start(move |req, _| {
+            if req.method == "GET" && req.path == "/v1/accounts" {
+                (200, json!({"accounts": accounts}))
+            } else {
+                (200, json!({"account": accounts[0]}))
+            }
+        });
+        let env = env_map(&[
+            ("HOME", home.path().display().to_string()),
+            ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+            ("PDD_TOKEN", "fixture-bearer".into()),
+            ("PDD_NO_UPDATE_CHECK", "1".into()),
+        ]);
+        let out = run(args, home.path(), &env);
+        assert_eq!(out.code, 2, "pdd {args:?}: {} {}", out.stdout, out.stderr);
+        assert!(out.stdout.is_empty(), "{}", out.stdout);
+        if shared_provider == "codex" {
+            assert!(out.stderr.contains("you (acc_owned)"), "{}", out.stderr);
+            assert!(
+                out.stderr.contains("owner-b (acc_shared)"),
+                "{}",
+                out.stderr
+            );
+            assert!(
+                out.stderr
+                    .ends_with(". Re-run with the intended account_id.\n"),
+                "{}",
+                out.stderr
+            );
+        } else {
+            assert_eq!(out.stderr, "Account label \"example-seat\" exists for multiple providers (codex, claude). Pass --provider codex or --provider claude.\n");
+        }
+        let requests = cloud.requests();
+        let routes: Vec<_> = requests
+            .iter()
+            .map(|req| (req.method.as_str(), req.path.as_str()))
+            .collect();
+        assert_eq!(routes, [("GET", "/v1/accounts")]);
+    }
+}
+
+#[test]
 fn accounts_show_and_list_keep_owner_email_visible_when_sign_in_is_required() {
     let active = seat(
         "custom-active",

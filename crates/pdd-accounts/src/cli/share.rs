@@ -839,7 +839,33 @@ pub fn resolve_account(
                 )
                 .with_exit_code(2));
             }
-            return Ok(Some(matches[0].clone()));
+            let provider = provider
+                .or_else(|| provs.first().copied())
+                .unwrap_or("unknown");
+            let seats: Vec<_> = matches
+                .iter()
+                .map(|account| {
+                    let owner = if is_owned_account(account) {
+                        "you"
+                    } else {
+                        account["owner_login"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|login| !login.is_empty())
+                            .unwrap_or("unknown owner")
+                    };
+                    let id = account["account_id"].as_str().unwrap_or("unknown ID");
+                    format!("{owner} ({id})")
+                })
+                .collect();
+            return Err(CloudAccountsError::new(
+                format!(
+                    "Account label \"{target}\" matches multiple seats for provider \"{provider}\": {}. Re-run with the intended account_id.",
+                    seats.join(", ")
+                ),
+                "ambiguous_account",
+            )
+            .with_exit_code(2));
         }
         Ok(None)
     };

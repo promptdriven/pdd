@@ -4,6 +4,7 @@
 
 use pdd_accounts::cli::auto_switch::{AUTO_BEGIN, AUTO_END};
 use pdd_accounts::cli::import_auth::extract_claude_token;
+use pdd_accounts::cli::share::resolve_account;
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
 use pdd_accounts::cloud::state::{
     managed_codex_auth_path, managed_codex_config_path, read_cloud_accounts_state,
@@ -503,6 +504,155 @@ fn run_cmd(
         stdin_text,
     });
     (res.exit_code(), res.message().to_string())
+}
+
+fn example_seats() -> Vec<Value> {
+    vec![
+        json!({"account_id": "acc_owned", "label": "example-seat", "provider": "codex", "is_owner": true}),
+        json!({"account_id": "acc_shared", "label": "example-seat", "provider": "codex", "is_owner": false, "owner_login": "  owner-b  "}),
+    ]
+}
+
+fn account_lookup_env(server: &MockCloudServer, home: &Path) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("HOME".into(), home.display().to_string()),
+        ("PDD_ACCOUNTS_URL".into(), server.origin.clone()),
+        ("PDD_TOKEN".into(), "fixture-bearer".into()),
+    ])
+}
+
+fn assert_account_requests(server: &MockCloudServer, expected: &[(&str, &str)]) {
+    let state = server.state.lock().unwrap();
+    let actual: Vec<_> = state
+        .requests
+        .iter()
+        .map(|req| (req.method.as_str(), req.path.as_str()))
+        .collect();
+    assert_eq!(actual, expected, "unexpected account request sequence");
+}
+
+#[test]
+fn ambiguous_seat_label_blocks_leave_in_both_orders() {
+    assert_ambiguous_mutation_blocked("accounts.leave");
+}
+
+#[test]
+fn ambiguous_seat_label_blocks_remove_in_both_orders() {
+    assert_ambiguous_mutation_blocked("accounts.remove");
+}
+
+fn assert_ambiguous_mutation_blocked(command: &str) {
+    let home = tempdir().unwrap();
+    for reverse in [false, true] {
+        let server = MockCloudServer::start();
+        let mut accounts = example_seats();
+        if reverse {
+            accounts.reverse();
+        }
+        server.state.lock().unwrap().accounts = accounts;
+        let env = account_lookup_env(&server, home.path());
+        let (code, message) = run_cmd(
+            command,
+            &["example-seat"],
+            vec![("--provider", AccountsOptionValue::Text("codex".into()))],
+            home.path(),
+            &env,
+            None,
+        );
+
+        assert_account_requests(&server, &[("GET", "/v1/accounts")]);
+        assert_eq!(code, 2, "{command} with reverse={reverse}: {message}");
+        assert!(
+            message.starts_with(
+                "Account label \"example-seat\" matches multiple seats for provider \"codex\": "
+            ),
+            "{message}"
+        );
+        assert!(message.contains("you (acc_owned)"), "{message}");
+        assert!(message.contains("owner-b (acc_shared)"), "{message}");
+        assert!(
+            message.ends_with(". Re-run with the intended account_id."),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn seat_lookup_accepts_ids_and_a_unique_label_beside_a_revoked_seat() {
+    let home = tempdir().unwrap();
+    for (command, target, method, path, message) in [
+        (
+            "accounts.leave",
+            "acc_shared",
+            "POST",
+            "/v1/accounts/acc_shared/leave",
+            "Left shared account \"example-seat\".",
+        ),
+        (
+            "accounts.remove",
+            "acc_owned",
+            "DELETE",
+            "/v1/accounts/acc_owned",
+            "Removed account \"example-seat\".",
+        ),
+        (
+            "accounts.leave",
+            "SOLO-SEAT",
+            "POST",
+            "/v1/accounts/acc_shared/leave",
+            "Left shared account \"solo-seat\".",
+        ),
+    ] {
+        let server = MockCloudServer::start();
+        let mut accounts = example_seats();
+        if target == "SOLO-SEAT" {
+            accounts[0]["label"] = json!("solo-seat");
+            accounts[0]["revoked"] = json!(true);
+            accounts[1]["label"] = json!("solo-seat");
+        }
+        server.state.lock().unwrap().accounts = accounts;
+        let env = account_lookup_env(&server, home.path());
+        assert_eq!(
+            run_cmd(
+                command,
+                &[target],
+                vec![("--provider", AccountsOptionValue::Text("codex".into()))],
+                home.path(),
+                &env,
+                None
+            ),
+            (0, message.to_string())
+        );
+        assert_account_requests(&server, &[("GET", "/v1/accounts"), (method, path)]);
+    }
+}
+
+#[test]
+fn seat_lookup_distinguishes_provider_and_case_insensitive_collisions() {
+    let home = tempdir().unwrap();
+    let server = MockCloudServer::start();
+    let env = account_lookup_env(&server, home.path());
+    let mut accounts = example_seats();
+    accounts[1]["provider"] = json!("claude");
+    server.state.lock().unwrap().accounts = accounts;
+    let err = resolve_account(Some("example-seat"), home.path(), &env, None)
+        .err()
+        .expect("cross-provider label should be ambiguous");
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(err.code(), "ambiguous_provider");
+    assert_eq!(err.message(), "Account label \"example-seat\" exists for multiple providers (codex, claude). Pass --provider codex or --provider claude.");
+
+    let mut accounts = example_seats();
+    accounts[0]["label"] = json!("Example-Seat");
+    accounts[1].as_object_mut().unwrap().remove("owner_login");
+    server.state.lock().unwrap().accounts = accounts;
+    let err = resolve_account(Some("EXAMPLE-SEAT"), home.path(), &env, None)
+        .err()
+        .expect("case-insensitive label should be ambiguous");
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(err.code(), "ambiguous_account");
+    assert_eq!(err.message(), "Account label \"EXAMPLE-SEAT\" matches multiple seats for provider \"codex\": you (acc_owned), unknown owner (acc_shared). Re-run with the intended account_id.");
+    assert_account_requests(&server, &[("GET", "/v1/accounts"), ("GET", "/v1/accounts")]);
 }
 
 #[test]

@@ -1,0 +1,246 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": { "account_request_count": 0, "local_calls": [] },
+  "simulation": {
+    "fs.read": "port.write(/local_calls)",
+    "fs.write": "port.write(/local_calls)",
+    "process.spawn": "port.write(/local_calls)",
+    "login-pool.cloud_accounts_request": {
+      "action": "fixture.lookup",
+      "world_pointer": "/account_request_count",
+      "result_template": { "status": 200, "data": {} },
+      "result_value_pointer": "/data",
+      "cases": [
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "call_index": 1,
+          "result": {
+            "accounts": [
+              {"account_id": "acc_owned", "label": "example-seat", "provider": "codex", "is_owner": true, "revoked": false},
+              {"account_id": "acc_shared", "label": "example-seat", "provider": "codex", "is_owner": false, "owner_login": "owner-b", "revoked": false}
+            ],
+            "pending_invites": []
+          }
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "call_index": 2,
+          "result": {
+            "accounts": [
+              {"account_id": "acc_shared", "label": "example-seat", "provider": "codex", "is_owner": false, "owner_login": "owner-b", "revoked": false},
+              {"account_id": "acc_owned", "label": "example-seat", "provider": "codex", "is_owner": true, "revoked": false}
+            ],
+            "pending_invites": []
+          }
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "call_index": 3,
+          "result": {
+            "accounts": [
+              {"account_id": "acc_owned", "label": "example-seat", "provider": "codex", "is_owner": true, "revoked": false},
+              {"account_id": "acc_shared", "label": "example-seat", "provider": "codex", "is_owner": false, "owner_login": "owner-b", "revoked": false}
+            ],
+            "pending_invites": []
+          }
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/acc_shared/leave", "body": {}, "timeout_ms": 20000, "env": {}},
+          "call_index": 4,
+          "result": {}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "call_index": 5,
+          "result": {
+            "accounts": [
+              {"account_id": "acc_owned", "label": "example-seat", "provider": "codex", "is_owner": true, "revoked": false},
+              {"account_id": "acc_shared", "label": "example-seat", "provider": "codex", "is_owner": false, "owner_login": "owner-b", "revoked": false}
+            ],
+            "pending_invites": []
+          }
+        },
+        {
+          "args": {"method": "DELETE", "path": "/v1/accounts/acc_owned", "timeout_ms": 20000, "env": {}},
+          "call_index": 6,
+          "result": {}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "call_index": 7,
+          "result": {
+            "accounts": [
+              {"account_id": "acc_solo", "label": "solo-seat", "provider": "codex", "is_owner": false, "owner_login": "owner-b", "revoked": false},
+              {"account_id": "acc_revoked", "label": "solo-seat", "provider": "codex", "is_owner": true, "revoked": true}
+            ],
+            "pending_invites": []
+          }
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/acc_solo/leave", "body": {}, "timeout_ms": 20000, "env": {}},
+          "call_index": 8,
+          "result": {}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "call_index": 9,
+          "result": {
+            "accounts": [
+              {"account_id": "acc_owned", "label": "example-seat", "provider": "codex", "is_owner": true, "revoked": false},
+              {"account_id": "acc_claude", "label": "example-seat", "provider": "claude", "is_owner": true, "revoked": false}
+            ],
+            "pending_invites": []
+          }
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "call_index": 10,
+          "result": {
+            "accounts": [
+              {"account_id": "acc_owned", "label": "Example-Seat", "provider": "codex", "is_owner": true, "revoked": false},
+              {"account_id": "acc_shared", "label": "example-seat", "provider": "codex", "is_owner": false, "owner_login": "owner-b", "revoked": false}
+            ],
+            "pending_invites": []
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "ambiguous-leave",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.leave",
+        "operands": ["example-seat"],
+        "options": {"--provider": "codex"},
+        "cwd": "/example",
+        "env": {}
+      },
+      "checks": {
+        "1": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/message", "contains", "Account label \"example-seat\" matches multiple seats for provider \"codex\""],
+          ["result", "/message", "contains", "you (acc_owned)"],
+          ["result", "/message", "contains", "owner-b (acc_shared)"],
+          ["result", "/message", "contains", "Re-run with the intended account_id."],
+          ["calls", "login-pool.cloud_accounts_request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "ambiguous-remove-reversed",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.remove",
+        "operands": ["example-seat"],
+        "options": {"--provider": "codex"},
+        "cwd": "/example",
+        "env": {}
+      },
+      "checks": {
+        "2": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/message", "contains", "Account label \"example-seat\" matches multiple seats for provider \"codex\""],
+          ["result", "/message", "contains", "you (acc_owned)"],
+          ["result", "/message", "contains", "owner-b (acc_shared)"],
+          ["result", "/message", "contains", "Re-run with the intended account_id."],
+          ["calls", "login-pool.cloud_accounts_request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "leave-by-id",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.leave",
+        "operands": ["acc_shared"],
+        "options": {"--provider": "codex"},
+        "cwd": "/example",
+        "env": {}
+      },
+      "checks": {
+        "3": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "=", "Left shared account \"example-seat\"."],
+          ["calls", "login-pool.cloud_accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "remove-by-id",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.remove",
+        "operands": ["acc_owned"],
+        "options": {"--provider": "codex"},
+        "cwd": "/example",
+        "env": {}
+      },
+      "checks": {
+        "3": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "=", "Removed account \"example-seat\"."],
+          ["calls", "login-pool.cloud_accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "unique-label",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.leave",
+        "operands": ["SOLO-SEAT"],
+        "options": {"--provider": "codex"},
+        "cwd": "/example",
+        "env": {}
+      },
+      "checks": {
+        "4": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "=", "Left shared account \"solo-seat\"."],
+          ["calls", "login-pool.cloud_accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "cross-provider-ambiguity",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.leave",
+        "operands": ["example-seat"],
+        "options": {},
+        "cwd": "/example",
+        "env": {}
+      },
+      "checks": {
+        "5": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/message", "=", "Account label \"example-seat\" exists for multiple providers (codex, claude). Pass --provider codex or --provider claude."],
+          ["calls", "login-pool.cloud_accounts_request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "case-insensitive-ambiguity",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.show",
+        "operands": ["EXAMPLE-SEAT"],
+        "options": {},
+        "cwd": "/example",
+        "env": {}
+      },
+      "checks": {
+        "6": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/message", "contains", "Account label \"EXAMPLE-SEAT\" matches multiple seats for provider \"codex\""],
+          ["result", "/message", "contains", "you (acc_owned)"],
+          ["result", "/message", "contains", "owner-b (acc_shared)"],
+          ["result", "/message", "contains", "Re-run with the intended account_id."],
+          ["calls", "login-pool.cloud_accounts_request", "=", 1]
+        ]
+      }
+    }
+  ]
+}
