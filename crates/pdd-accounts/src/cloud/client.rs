@@ -18,7 +18,6 @@ const URI_COMPONENT_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'\'')
     .remove(b'(')
     .remove(b')');
-use reqwest::blocking::Client;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -495,7 +494,7 @@ pub fn cloud_accounts_request(
             remaining_ms.max(1) as u64
         };
 
-        let client = Client::builder()
+        let client = pdd_infra::http::no_redirect_client_builder()
             .timeout(Duration::from_millis(attempt_limit))
             .no_proxy()
             .build()
@@ -517,6 +516,13 @@ pub fn cloud_accounts_request(
         let (status, body, retry_after, failure, error) = match req.send() {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                if resp.status().is_redirection() {
+                    return Err(CloudAccountsError::new(
+                        format!("Cloud Accounts {upper_method} {path} failed (HTTP {status})"),
+                        "http_error",
+                    )
+                    .with_status(status));
+                }
                 let ok = resp.status().is_success();
                 let retry_after = resp
                     .headers()

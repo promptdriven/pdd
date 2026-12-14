@@ -24,6 +24,7 @@ import {
   resolveRuntimeClientLocation,
   stripExcludedPromptSvgsFromCapture,
 } from '../runtime-jit/runtime-runner.mjs';
+import { createClientJitHost } from '../runtime-jit/bridge.mjs';
 import { runShim } from '../runtime-jit/try-doors.mjs';
 import { captureRepository, dependencyLinks } from '../runtime-jit/operations.mjs';
 
@@ -169,17 +170,21 @@ test('refreshManagedRuntimeClient fails open offline without breaking existing m
   const managedHome = join(work, 'managed');
   const existing = join(managedHome, 'current', 'node_modules', '@promptdriven', 'runtime-client');
   writeFakeClient(existing, '2.3.0');
+  const packageRoot = join(work, 'package');
+  writeFakeClient(join(packageRoot, 'node_modules', '@promptdriven', 'runtime-client'), '2.2.0');
 
   const failingNpm = join(work, 'fail-npm');
   writeFileSync(failingNpm, '#!/bin/sh\necho "ENOTFOUND registry.npmjs.org" >&2\nexit 1\n');
   chmodSync(failingNpm, 0o755);
 
-  const outcome = refreshManagedRuntimeClient({
-    env: { ...process.env, PDD_RUNTIME_CLIENT_HOME: managedHome, PDD_NPM_BIN: failingNpm },
-  });
+  const env = {
+    ...process.env, PDD_PACKAGE_ROOT: packageRoot,
+    PDD_RUNTIME_CLIENT_HOME: managedHome, PDD_NPM_BIN: failingNpm,
+  };
+  const outcome = refreshManagedRuntimeClient({ env });
   assert.equal(outcome.ok, false);
   assert.equal(outcome.active?.version, '2.3.0');
-  assert.equal(resolveRuntimeClientLocation({ PDD_RUNTIME_CLIENT_HOME: managedHome })?.version, '2.3.0');
+  assert.equal(resolveRuntimeClientLocation(env)?.version, '2.3.0');
 });
 
 test('installCompiledScenarioOverlay serves compiled v1 JSON read-only and restores fs cleanly', t => {
@@ -1173,4 +1178,48 @@ exit 0
   await majorFetch('https://runtime.promptdriven.ai/v1/capacity');
   await new Promise(r => setTimeout(r, 150));
   assert.equal(existsSync(majorMarker), false, '3.0.0 hint must not spawn background refresh');
+});
+
+test('Client JIT filters the environment of a real compiler child', async t => {
+  const home = makeTmp(t);
+  const fixture = join(home, 'claude');
+  const log = join(home, 'child-env.json');
+  writeFileSync(fixture, [
+    '#!' + process.execPath,
+    "const fs = require('node:fs');",
+    "process.stdin.resume();",
+    "process.stdin.on('end', () => {",
+    '  fs.writeFileSync(' + JSON.stringify(log) + ', JSON.stringify(process.env));',
+    '  process.stdout.write(JSON.stringify(' + JSON.stringify({
+      schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1',
+      classification: 'compilable', operations: { op: { mode: 'ast', entry_fn: 'op' } },
+      python_source: 'def op(inp):\n    return 1\n',
+    }) + '));',
+    '});',
+  ].join('\n'));
+  chmodSync(fixture, 0o755);
+  const allowed = { HOME: home, PATH: home, LANG: 'C', TZ: 'UTC' };
+  const blocked = [
+    'aws_access_key_id', 'AWS_SESSION_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY',
+    'GEMINI_API_KEY', 'SSH_AUTH_SOCK', 'BASH_ENV', 'ENV', 'FIXTURE_TOKEN',
+    'fixture_secret', 'FIXTURE_PASSWORD', 'fixture_API_key', 'CODEX_THREAD_ID',
+    'CLAUDECODE', 'PDD_RUNTIME_URL', 'PDD_COMPILED_SCENARIOS_FILE',
+  ];
+  const env = { ...allowed, ...Object.fromEntries(blocked.map(name => [name, 'synthetic-value'])) };
+  const host = await createClientJitHost({
+    root: home, stateDir: home, provider: 'claude', env,
+    runtime: { inventory: { createArtifactInventory: () => ({}) } },
+  });
+  t.after(host.close);
+  const artifact = await host.moduleHost.generate({
+    project_id: 'fixture',
+    target: { path: 'prompts/op.prompt.md', operation: 'op', semantic_digest: 'a'.repeat(64) },
+    compiler_id: 'fixture', toolchain_id: 'fixture', execution_abi: 'fixture',
+    platform: process.platform, prompt: '# Op\n\nReturn one.', sources: [], interfaces: [], declared_ports: [],
+  });
+  assert.equal(JSON.parse(Buffer.from(artifact)).operations.op.entry_fn, 'op');
+  const child = JSON.parse(readFileSync(log, 'utf8'));
+  for (const [name, value] of Object.entries(allowed)) assert.equal(child[name], value, name);
+  for (const name of blocked) assert.equal(child[name], undefined, name);
+  assert.equal(env.FIXTURE_TOKEN, 'synthetic-value');
 });

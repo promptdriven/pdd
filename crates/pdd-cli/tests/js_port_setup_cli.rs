@@ -1114,3 +1114,66 @@ fn p0_3_derive_package_root_resolves_platform_package_and_handoff_runs_on_common
         "handoff must remove retired pdd-autopilot"
     );
 }
+
+#[test]
+fn doctor_counts_providers_from_local_accounts_state() {
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(
+        state.join("accounts-state.json"),
+        json!({
+            "version": 1,
+            "enrolled": true,
+            "providers": ["codex", "codex", "unsupported"],
+            "active": {
+                "codex": {"account_id": "fixture-codex"},
+                "claude": {"account_id": "fixture-claude"},
+                "agy": {"account_id": ""}
+            },
+            "cooling": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let env = [
+        ("HOME".into(), s(home.path())),
+        ("PDD_STATE_DIR".into(), s(&state)),
+        ("PATH".into(), s(home.path())),
+        ("PDD_NO_UPDATE_CHECK".into(), "1".into()),
+    ]
+    .into();
+    let output = pdd(home.path(), &env, &["doctor", "--json"]);
+    let report: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(report["checks"]["cloud_access"]["enrolled_accounts"], 2);
+}
+
+#[test]
+fn uninstall_recognizes_the_embedded_runner_bundle() {
+    let home = tempfile::tempdir().unwrap();
+    let env = [("HOME".into(), home.path().display().to_string())].into();
+    let runner = pdd_runtime::runners::materialize_embedded_runner(&env, "hosted-context.mjs")
+        .expect("materialize the actual runner bundle");
+    let bundle = runner.parent().unwrap();
+    let foreign = bundle.join("notes.txt");
+    fs::write(&foreign, "keep").unwrap();
+    let managed = fs::read_dir(bundle)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path != &foreign)
+        .collect::<Vec<_>>();
+    assert!(managed.contains(&runner));
+
+    let output = pdd(home.path(), &env, &["uninstall", "--yes"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(&foreign).unwrap(), "keep");
+    for path in managed {
+        assert!(!path.exists(), "retained managed runner {}", path.display());
+    }
+}

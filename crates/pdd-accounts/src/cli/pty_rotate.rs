@@ -863,16 +863,33 @@ fn build_codex_execution_env(
             "CODEX_HOME".to_string(),
             managed_home.to_string_lossy().into_owned(),
         );
-        for key in [
-            "OPENAI_API_KEY",
-            "CODEX_API_KEY",
-            "CODEX_ACCESS_TOKEN",
-            "OPENAI_BASE_URL",
-        ] {
+        for &key in pdd_infra::redact::CODEX_CHILD_ENV_KEYS {
             out.remove(key);
         }
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn managed_pty_uses_the_shared_codex_credential_filter() {
+    let env = BTreeMap::from([
+        (
+            "CODEX_CONNECTORS_TOKEN".into(),
+            "synthetic-connectors".into(),
+        ),
+        ("PDD_CODEX_GATEWAY_GRANT".into(), "synthetic-grant".into()),
+        ("PATH".into(), "/test/bin".into()),
+    ]);
+    let filtered = build_codex_execution_env(&env, Path::new("managed"));
+    assert_eq!(
+        filtered,
+        BTreeMap::from([
+            ("CODEX_HOME".into(), "managed".into()),
+            ("PATH".into(), "/test/bin".into()),
+        ])
+    );
+    assert_eq!(build_codex_execution_env(&env, Path::new("")), env);
 }
 
 fn run_plain_codex_once(

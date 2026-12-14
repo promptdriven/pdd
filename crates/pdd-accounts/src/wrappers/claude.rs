@@ -704,13 +704,9 @@ fn acquire_pinned_claude_session_with_options(
 
     let res = (|| -> Result<ClaudeRuntimeSession, CloudAccountsError> {
         let holder = format!("pdd-claude-pin-{pid}");
-        let mut req = LeaseRequest::for_provider("claude");
-        req.preferred_label = Some(preferred_account);
-        req.current_account_id = Some(None);
+        let mut req = LeaseRequest::pinned("claude", preferred_account);
         req.holder_id = &holder;
-        req.auto_rotate = Some(false);
         req.allow_paid_credits = allow_paid_credits;
-        req.update_state = false;
         req.now_ms = Some(now_ms);
         let reply = lease_cloud_account(&req, cwd, env)?;
 
@@ -894,30 +890,13 @@ fn start_claude_heartbeat(
             env: env.clone(),
         },
         move |target_id, beat| {
-            if let Some(mut latest) =
-                claude_heartbeat_record(&lease_ref, &refresh_lease_id, target_id)
-            {
-                if let Some(exp) = beat.get("expires_at").cloned() {
-                    if !exp.is_null() {
-                        latest.insert("expires_at".to_string(), exp);
-                    }
-                }
-                if let Some(acc_id) = beat.get("account_id").cloned() {
-                    if !acc_id.is_null() {
-                        latest.insert("account_id".to_string(), acc_id);
-                    }
-                }
-                latest.insert(
-                    "last_heartbeat_at".to_string(),
-                    Value::String(iso_from_epoch_ms(now_epoch_ms())),
-                );
-                let txt = format!(
-                    "{}\n",
-                    serde_json::to_string_pretty(&Value::Object(latest))
-                        .unwrap_or_else(|_| "{}".to_string())
-                );
-                let _ = write_atomic_private(&lease_ref, txt.as_bytes(), 0o700, 0o600);
-            }
+            apply_claude_heartbeat_refresh(
+                &lease_ref,
+                &refresh_lease_id,
+                target_id,
+                beat,
+                now_epoch_ms(),
+            );
         },
         move |failed_id| {
             if claude_heartbeat_record(&lease_inv, &invalidate_lease_id, failed_id).is_some() {
@@ -925,6 +904,35 @@ fn start_claude_heartbeat(
             }
         },
     )
+}
+
+pub(super) fn apply_claude_heartbeat_refresh(
+    path: &Path,
+    holder_id: &str,
+    target_id: &str,
+    beat: &Value,
+    now_ms: i64,
+) {
+    let Some(mut latest) = claude_heartbeat_record(path, holder_id, target_id) else {
+        return;
+    };
+    if let Some(exp) = beat.get("expires_at").filter(|exp| !exp.is_null()) {
+        latest.insert("expires_at".into(), exp.clone());
+    }
+    let updates = super::session::heartbeat_seat_updates(
+        latest.get("account_id").and_then(Value::as_str),
+        beat,
+    );
+    latest.extend(updates);
+    latest.insert(
+        "last_heartbeat_at".into(),
+        Value::String(iso_from_epoch_ms(now_ms)),
+    );
+    let txt = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Object(latest)).unwrap_or_else(|_| "{}".to_string())
+    );
+    let _ = write_atomic_private(path, txt.as_bytes(), 0o700, 0o600);
 }
 
 fn claude_heartbeat_record(
@@ -1206,7 +1214,9 @@ fn run_claude(
 
     let pid = std::process::id();
     let allow_paid_credits = parsed.allow_paid_credits();
-    let session_res = match parsed.preferred_account() {
+    let pinned_label =
+        super::session::resolve_launch_pin("claude", parsed.preferred_account(), env);
+    let session_res = match pinned_label.as_deref() {
         Some(label) => acquire_pinned_claude_session_with_options(
             label,
             cwd,

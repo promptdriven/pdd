@@ -26,12 +26,14 @@ const MODULES = {
   protocol: 'client-jit.mjs', root: 'client-jit-root.mjs',
 };
 const DAY_MS = 86_400_000;
-// Sign-in and server settings never reach a local agent or the sandbox.
+// Keep private bridge settings out of the hosted Check adapter's environment.
 const PRIVATE_ENV = [
   'PDD_RUNTIME_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'PDD_AUTH_TOKEN', 'PDD_RUNTIME_URL', 'PDD_JIT_MODE',
   'PDD_COMPILED_SCENARIOS_FILE', 'PDD_COMPILED_SCENARIOS',
 ];
-export const agentEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) => !PRIVATE_ENV.includes(name)));
+const hostedCheckEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) => !PRIVATE_ENV.includes(name)));
+const CHILD_ENV_PATTERN = new RegExp(readFileSync(new URL('./child-env-pattern.txt', import.meta.url), 'utf8').trim(), 'i');
+export const agentEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) => !CHILD_ENV_PATTERN.test(name)));
 
 function clientRoot(dir) {
   return dir && existsSync(join(dir, 'src', 'runtime', MODULES.entrypoints)) ? dir : null;
@@ -432,12 +434,12 @@ export async function hostedCheck(host, { root, stories = [], env, stateDir, ori
   let output = '';
   const exitCode = await runHostedCheck({ words: stories, cwd: root, options: { '--json': true } }, {
     ...extraPorts,
-    env: { ...agentEnv(env), PDD_RUNTIME_URL: origin, PDD_STATE_DIR: stateDir },
+    env: { ...hostedCheckEnv(env), PDD_RUNTIME_URL: origin, PDD_STATE_DIR: stateDir },
     clientJit: host.config,
     stdout: { write: chunk => { output += chunk; return true; } },
     stderr: { write: chunk => stderr.write(redact(chunk)) },
     gh: args => args[0] === 'auth' && args[1] === 'token' ? { status: 0, stdout: token + '\n', stderr: '' }
-      : gh ? spawnSync(gh, args, { encoding: 'utf8', env: { ...agentEnv(env), GH_TOKEN: token } })
+      : gh ? spawnSync(gh, args, { encoding: 'utf8', env: { ...hostedCheckEnv(env), GH_TOKEN: token } })
         : { status: 1, stdout: '', stderr: 'gh is not on PATH' },
   });
   // runCheck returns after the compile that a hint from this Check started, so status shows it at once.
