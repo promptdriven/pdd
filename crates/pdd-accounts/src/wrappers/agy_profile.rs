@@ -510,6 +510,19 @@ impl Profile {
         is_windows: bool,
     ) -> BTreeMap<String, String> {
         let mut child = isolated_agy_env(env, &self.isolated, false);
+        let gzip_key = "AGY_GZIP_REQUEST_MIN_BYTES";
+        let gzip_threshold = if is_windows {
+            lookup_env_ci(&child, gzip_key)
+        } else {
+            child.get(gzip_key).map(String::as_str)
+        };
+        if gzip_threshold.is_none_or(|value| value.trim().is_empty()) {
+            if is_windows {
+                child.retain(|name, _| !name.eq_ignore_ascii_case(gzip_key));
+            }
+            child.insert(gzip_key.into(), "1000000000".into());
+        }
+
         for (key, folder) in XDG_HOME_DIRS {
             let value = if is_windows {
                 lookup_env_ci(&child, key)
@@ -698,6 +711,36 @@ mod tests {
         let child = profile.child_env(&env);
         for (key, value) in env {
             assert_eq!(child[&key], value, "{key}");
+        }
+    }
+
+    #[test]
+    fn request_gzip_threshold_matches_the_platforms_environment_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile =
+            Profile::stage(&temp.path().join("personal"), &temp.path().join("session")).unwrap();
+        let key = "AGY_GZIP_REQUEST_MIN_BYTES";
+        let mixed_case = "Agy_Gzip_Request_Min_Bytes";
+
+        for (value, expected) in [
+            ("", "1000000000"),
+            (" \t", "1000000000"),
+            (" 4096 ", " 4096 "),
+        ] {
+            let env = BTreeMap::from([(mixed_case.into(), value.into())]);
+            let windows = profile.child_env_for_platform(&env, true);
+            assert_eq!(lookup_env_ci(&windows, key), Some(expected));
+            assert_eq!(
+                windows
+                    .keys()
+                    .filter(|name| name.eq_ignore_ascii_case(key))
+                    .count(),
+                1
+            );
+
+            let unix = profile.child_env_for_platform(&env, false);
+            assert_eq!(unix[key], "1000000000");
+            assert_eq!(unix[mixed_case], value);
         }
     }
 

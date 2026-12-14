@@ -72,6 +72,10 @@ Each default applies when the caller's value is missing, empty, or all whitespac
 
 Git uses the caller's `GIT_CONFIG_GLOBAL` when supplied. Otherwise, when exactly one global configuration file exists, Git gets its original path so relative includes resolve from the file's original location. The candidates are `<personal_home>/.gitconfig` and `git/config` under the child's absolute `XDG_CONFIG_HOME`. With both or neither file present, or with a relative `XDG_CONFIG_HOME`, Git keeps its usual lookup and precedence.
 
+## Request compression
+
+**The launcher sets `AGY_GZIP_REQUEST_MIN_BYTES` to `1000000000` in the child environment when the caller's value is missing, empty, or all whitespace.** This raises the size threshold for gzip request compression by default. The child receives every other caller value verbatim. Windows matches the variable name case-insensitively. Other platforms match it case-sensitively. For example, an explicit value of `0` reaches the child as `0`.
+
 ## Seat choice, shared leases, and stream invalidation
 
 **A seat with quota at or below `1%` in either its 5-hour or weekly window counts as depleted for that model group.**
@@ -112,3 +116,4 @@ For example: Sam runs `pdd agy --model claude-sonnet` when seat `a` has `90%` Ge
 5. Session folders have mode `0700`, token and `session.json` files have mode `0600`, and no token string appears in `stderr` on error.
 6. Killing the launcher mid-session still triggers the cleanup worker to remove the session directory and release the lease; restarting sweeps dead `session-*` and zero-PID `lease-*` directories without touching live sessions or symlinks.
 7. With the XDG variables missing or blank, the child receives the four personal defaults and uses its session `.gemini` directory. With explicit non-blank values, the child receives those values verbatim. Git can still read relative includes from a single global configuration and keeps its usual precedence when both files exist.
+8. Launch `pdd agy` with `AGY_GZIP_REQUEST_MIN_BYTES` unset, empty, or whitespace-only and check that the child receives `1000000000`. Set it to `0` or ` 4096 ` and check that the child receives the exact value. On Windows, repeat with `Agy_Gzip_Request_Min_Bytes` and check that it behaves the same as the uppercase name.

@@ -512,6 +512,30 @@ test "$(cat "$HOME/other file")" = 'session replacement'"#,
 }
 
 #[test]
+fn request_gzip_threshold_defaults_and_preserves_overrides() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let fixture = fake_script(tmp.path(), r#"printf '%s' "$AGY_GZIP_REQUEST_MIN_BYTES""#);
+
+    for (value, expected) in [
+        (None, "1000000000"),
+        (Some(""), "1000000000"),
+        (Some(" \t"), "1000000000"),
+        (Some("0"), "0"),
+        (Some(" 4096 "), " 4096 "),
+    ] {
+        let mut command = run_wrapper(&env, &fixture);
+        if let Some(value) = value {
+            command.env("AGY_GZIP_REQUEST_MIN_BYTES", value);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{value:?}: {output:?}");
+        assert_eq!(output.stdout, expected.as_bytes(), "{value:?}");
+    }
+}
+
+#[test]
 fn relative_xdg_config_keeps_both_git_global_files_visible() {
     let tmp = tempdir().unwrap();
     let cloud = FakeCloud::start(None);
