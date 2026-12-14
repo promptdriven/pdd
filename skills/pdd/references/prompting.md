@@ -126,10 +126,9 @@ Everything below `</details>` is yours: headings, order, paragraphs, lists and t
 
 ### When to draw a Mermaid diagram
 
-- **At most one diagram per prompt — state diagram OR flowchart, not both.**
-  - **3+ states → `stateDiagram-v2`:** Put one at the start of the state section showing every transition (operation + condition). Do **not** add flowcharts for transitions it already shows. *(Only add a second for a separate state record.)*
-  - **Fallback/routing or 4+ ordered checks (non-UI, no state diagram) → one 4–10-box `flowchart TD`:** Put it after the bold sentence; group simple checks (`"Request valid?"`).
-- **No codes, numbers or field names in boxes** (state names are fine). Use short IDs (`A`, `B`, `N1`, never `end`), quote punctuation, omit styles/`classDef`.
+- **Use one clean `flowchart TD` (4–10 boxes) — at most one diagram per prompt.** Prefer `flowchart TD` over `stateDiagram-v2` (state diagrams crowd labels and cross arrows on GitHub).
+- **When to draw it (non-UI prompts only):** draw one `flowchart TD` when the module manages **3+ states**, has **fallback/multi-tier routing**, or has **4+ ordered checks**. Put it right after the main operation'''s bold sentence, showing the main decision path with crisp diamonds, short 1–2 word arrow labels (`Yes`/`No`), and grouped simple checks (`"Request valid?"`).
+- **No codes, numbers or field names in boxes** (plain words and state names are fine). Use short IDs (`A`, `B`, `N1`, never `end`), quote punctuation, omit styles/`classDef`.
 - **Skip UI screens (`.ui.svg`) and simple helpers** (< 3 states and < 4 ordered checks, even with 2 refusals).
 
 ### Four tests before you finish
