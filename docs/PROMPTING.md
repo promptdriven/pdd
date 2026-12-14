@@ -141,7 +141,18 @@ When an operation says no, it saves nothing. It answers `ok: false` with one cod
 
 ### `place_order`
 
-**A barista sends a new order with a customer name and 1 to 10 items.** The order is saved as `Ordered` and comes back with `ok: true`. The limit of 10 keeps the kitchen queue short.
+**A barista sends a new order with a customer name and 1 to 10 items, and it is saved as `Ordered`.**
+
+```mermaid
+flowchart TD
+  A["A barista sends an order"] --> B{"Customer name given?"}
+  B -- No --> N1["Refuse a blank name"]
+  B -- Yes --> C{"Item count allowed?"}
+  C -- No --> N2["Refuse the item count"]
+  C -- Yes --> D{"Order identifier in use?"}
+  D -- Yes --> N3["Refuse a repeated order"]
+  D -- No --> E["Save the order"]
+```
 
 It says no in the first of these cases that is true:
 
@@ -149,7 +160,7 @@ It says no in the first of these cases that is true:
 2. there are no items, or more than 10 → `invalid_items`
 3. the `id` is already taken → `duplicate_order`
 
-For example: Sam sends order `ord-43` for Riley with 11 drinks. The answer is no, with `invalid_items`, and nothing is saved.
+The saved order comes back with `ok: true`. The limit of 10 keeps the kitchen queue short. Sam sends order `ord-43` for Riley with 11 drinks and gets `invalid_items`.
 
 ### `mark_ready`
 
@@ -213,11 +224,18 @@ Everything below `</details>` is yours to shape around the module: a lifecycle t
 - **Say what, never how.** Keep imperative load-and-save plumbing, pseudocode, `===`, `&&`, helper names, and port signatures out of domain prompts.
 - **Give the reason for any surprising rule** in one short sentence next to the rule.
 
+### When to draw a Mermaid diagram
+
+- **Draw each record the module changes that has 3 or more states.** Start the section naming the states with one small `stateDiagram-v2`. Show every transition and label it with its operation and condition.
+- **Draw non-UI operations with 3 or more distinct outcomes or fallback tiers, or 4 or more checks in a required order.** Put one 4–10-box `flowchart TD` right after the bold takeaway sentence, before the refusal list or table. Group simple field checks in one box (`"Request valid?"`).
+- **Keep exact error codes, numbers and field names in text or tables.** State names are fine. On GitHub, use short IDs (`A`, `B`, `N1`), avoid `end`, double-quote labels with punctuation and omit colors, styles and `classDef`.
+- **Skip Mermaid for UI screens.** Use their `.ui.svg` mockups. Also skip it for simple helpers and short CRUD prompts with fewer than 3 states and simple refusals.
+
 ### Four tests before you finish
 
 Run every prompt through these four checks:
 
-1. **The 30-second test:** Read only the headings, the bold takeaway sentences, and the first sentence of each section. Do you know what the module does and what it never does? Cut any paragraph a reader would not miss.
+1. **The 30-second test.** Read only headings, bold sentences, diagrams, and the first sentence of each section. Do you know what the module does and what it never does? Cut any paragraph a reader would not miss.
 2. **The stranger test:** Can a new teammate understand every sentence on first read without opening `<details>` or reading code? Any sentence that reads like field-assignment plumbing fails.
 3. **The test-writer test:** Can someone write the exact expected value of every Story check from this page and its linked contract sections alone? `"Handles bad input"` fails — name the case and the exact answer.
 4. **The twin test:** Delete any sentence that repeats `<details>`, a contract, or the sentence before it unless a person needs it to follow a rule. If sections all share the same mechanical skeleton, merge small sections and give space to the hard rules.
