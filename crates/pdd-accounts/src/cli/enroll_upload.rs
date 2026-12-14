@@ -50,17 +50,11 @@ fn credentials_route_unavailable(err: &CloudAccountsError) -> bool {
         return false;
     }
 
-    let route_code = |code| {
-        matches!(
-            code,
-            "route_not_found" | "endpoint_not_found" | "http_404" | "not_found"
-        )
-    };
-    if !route_code(err.code()) {
+    let Some(payload) = err.payload() else {
         return false;
-    }
+    };
 
-    let generic_message = |message: &str| {
+    let generic_text = |message: &str| {
         [
             "not found",
             "404 not found",
@@ -74,48 +68,37 @@ fn credentials_route_unavailable(err: &CloudAccountsError) -> bool {
         .message()
         .split_once(" failed (404): ")
         .map_or(err.message(), |(_, message)| message);
-    let mut generic_detail = generic_message(message);
     // The client uses HTTP 404 as the display message when the response has none.
-    if !generic_detail && message != "HTTP 404" {
+    if !generic_text(message) && message != "HTTP 404" {
         return false;
     }
 
-    if let Some(payload) = err.payload() {
-        let detail = payload.get("detail");
-        if detail.is_some_and(|value| !(value.is_string() || value.is_object() || value.is_null()))
-        {
-            return false;
+    // A 404 can authorize DELETE only when the entire payload matches a known route miss.
+    match (err.code(), payload) {
+        ("http_404", Value::String(detail)) => generic_text(detail),
+        ("http_404", Value::Object(fields)) if fields.len() == 1 => fields
+            .get("detail")
+            .and_then(Value::as_str)
+            .is_some_and(generic_text),
+        ("not_found", payload) => {
+            *payload
+                == json!({
+                    "detail": {"error": "not_found", "message": "Not Found"},
+                    "error": {"code": "not_found", "message": "Not Found"},
+                    "code": "not_found",
+                    "message": "Not Found",
+                })
         }
-        for envelope in [Some(payload), detail].into_iter().flatten() {
-            let error = envelope.get("error");
-            for code in [
-                envelope.get("code"),
-                error.and_then(|value| value.get("code")),
-                error.filter(|value| value.is_string()),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if !code.as_str().is_some_and(route_code) {
-                    return false;
-                }
-            }
-            for message in [
-                Some(envelope).filter(|value| value.is_string()),
-                envelope.get("message"),
-                error.and_then(|value| value.get("message")),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if !message.as_str().is_some_and(generic_message) {
-                    return false;
-                }
-                generic_detail = true;
-            }
+        (code @ ("route_not_found" | "endpoint_not_found"), Value::Object(fields)) => {
+            fields.get("code").and_then(Value::as_str) == Some(code)
+                && fields.iter().all(|(key, value)| match key.as_str() {
+                    "code" => true,
+                    "detail" | "message" => value.as_str().is_some_and(generic_text),
+                    _ => false,
+                })
         }
+        _ => false,
     }
-    generic_detail || matches!(err.code(), "route_not_found" | "endpoint_not_found")
 }
 
 fn is_transient_upload_error(err: &CloudAccountsError) -> bool {

@@ -1649,6 +1649,45 @@ fn claude_credential_replacement_and_route_only_legacy_fallback() {
         (404, json!({"code":"route_not_found"}), true),
         (
             404,
+            json!({"code":"endpoint_not_found", "detail":"Endpoint not found"}),
+            true,
+        ),
+        (
+            404,
+            json!({
+                "detail": "Not Found",
+                "code": "not_found",
+                "message": "Not Found",
+                "error": [{"code":"account_not_found", "message":"Account not found"}],
+            }),
+            false,
+        ),
+        (
+            404,
+            json!({
+                "detail": "Not Found",
+                "code": "not_found",
+                "message": "Not Found",
+                "error": {
+                    "code": "not_found",
+                    "message": "Not Found",
+                    "detail": {"code":"account_not_found", "message":"Account not found"},
+                },
+            }),
+            false,
+        ),
+        (
+            404,
+            json!({"detail":"Not Found", "code":"not_found", "message":"Not Found"}),
+            false,
+        ),
+        (
+            404,
+            json!({"code":"route_not_found", "detail":"Not Found", "error":{}}),
+            false,
+        ),
+        (
+            404,
             json!({
                 "detail": {"error": "not_found", "message": "Not Found"},
                 "error": {"code": "not_found", "message": "Account \"acc_1\" was not found."},
@@ -1736,6 +1775,16 @@ fn claude_credential_replacement_and_route_only_legacy_fallback() {
             assert_eq!(mutations[2].path, "/v1/accounts");
             assert!(!cache.exists());
         } else {
+            assert!(
+                mutations.iter().all(|req| req.method != "DELETE"),
+                "{status}: unexpected DELETE",
+            );
+            assert!(
+                mutations
+                    .iter()
+                    .all(|req| req.method != "POST" || req.path != "/v1/accounts"),
+                "{status}: unexpected create",
+            );
             assert_eq!(code, 1, "{status}: {msg}");
             assert_eq!(mutations.len(), 1, "{status}: destructive fallback");
             assert_eq!(cloud.accounts()[0]["account_id"], "fixture-a");
