@@ -4,9 +4,13 @@
 //! sessions on this machine use now. It sits above `session` and `claude` so
 //! neither depends on the other through it.
 
-use super::claude::{resolve_claude_runtime_root, shared_claude_runtime_dir};
+use super::claude::{
+    live_claude_holders, resolve_claude_runtime_root, shared_claude_runtime_dir,
+    SHARED_CLAUDE_RUNTIME_VERSION,
+};
 use super::session::{
-    read_live_agy_runtime_leases_in, read_live_runtime_leases_in, resolve_codex_runtime_root,
+    build_runtime_lease_snapshot, is_safe_readable_dir, read_live_agy_runtime_leases_in,
+    read_live_runtime_leases_in, read_safe_json_regular_file, resolve_codex_runtime_root,
     shared_codex_runtime_dir_path,
 };
 use crate::core::types::parse_iso_to_epoch_ms;
@@ -14,6 +18,17 @@ use crate::wrappers::session::default_is_pid_alive;
 use pdd_infra::fs_safe::{current_uid, resolve_absolute, resolve_pdd_state_base};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+fn read_live_claude_v2_lease(runtime: &Path, uid: Option<u32>) -> Option<Value> {
+    let meta = read_safe_json_regular_file(&runtime.join("lease.json"), uid)?;
+    let lease_id = meta.get("lease_id")?.as_str().filter(|id| !id.is_empty())?;
+    let live_sessions = live_claude_holders(&runtime.join("pids"), false)
+        .values()
+        .filter(|holder| holder.get("lease_id").and_then(Value::as_str) == Some(lease_id))
+        .count();
+    (live_sessions > 0).then(|| build_runtime_lease_snapshot(&meta, "shared", false, live_sessions))
+}
 
 /// Read-only: per provider, the account IDs of live, unexpired `pdd-codex`,
 /// `pdd-claude`, and `pdd-agy` session leases. Each runtime `lease.json`
@@ -32,8 +47,17 @@ pub fn live_session_seats(
     };
     let claude = {
         let root = resolve_claude_runtime_root(env);
-        let shared = shared_claude_runtime_dir(env, None);
-        read_live_runtime_leases_in(&root, &shared, "pdd-claude-pin-", uid, alive, true)
+        let legacy = shared_claude_runtime_dir(env, None);
+        let current = legacy.join(SHARED_CLAUDE_RUNTIME_VERSION);
+        let mut leases =
+            read_live_runtime_leases_in(&root, &legacy, "pdd-claude-pin-", uid, alive, true);
+        if [&root, &legacy, &current]
+            .into_iter()
+            .all(|dir| is_safe_readable_dir(dir, uid))
+        {
+            leases.extend(read_live_claude_v2_lease(&current, uid));
+        }
+        leases
     };
     let agy = {
         let root = resolve_absolute(&resolve_pdd_state_base(env).join("agy-runtime"));
