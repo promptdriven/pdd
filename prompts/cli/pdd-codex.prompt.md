@@ -19,14 +19,20 @@ Sharing Codex seats across a team must never overwrite personal sign-in files or
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `parse_pdd_codex_args` | `{ argv: text[], subcommand_mode: bool }` | [AgentWrapperConfig](../../contracts/accounts.md#agentwrapperconfig) | `invalid_args` | — |
-| `acquire_shared_runtime_session` | `{ env, cwd, skip_account_ids?, force_fresh? }` | [SeatLease](../../contracts/accounts.md#seatlease) | `unsafe_runtime_dir`, `symlink_refused`, `all_cooling`, `reauth_required` | `login-pool.lease_cloud_account`, `login-pool.materialize_local_codex_auth`, `fs.lock` |
+| `acquire_shared_runtime_session` | `{ env, cwd, skip_account_ids?, force_fresh?, now?, cached_lease?, live_lease_ids?, selected_account_id?, revoked_account_ids?, allow_paid_credits? }` | [SeatLease](../../contracts/accounts.md#seatlease) | `unsafe_runtime_dir`, `symlink_refused`, `all_cooling`, `reauth_required` | `login-pool.lease_cloud_account`, `login-pool.materialize_local_codex_auth`, `fs.lock`, `fs.read_shared_lease`, `fs.unlink`, `fs.write_shared_lease`, `fs.write` |
+| `release_shared_runtime_session` | `{ env, lease_id, cached_lease?, live_lease_ids? }` | Lease ID sent for release or `null` | `unsafe_runtime_dir`, `symlink_refused` | `fs.lock`, `fs.read_shared_lease`, `fs.unlink`, `cloud.release_lease` |
 | `read_live_codex_runtime_leases` | `{ env }` | `{ leases: SeatLease[] }` | — | `fs.read` |
 | `run_pdd_codex` | `{ argv: text[], cwd, env, is_tty: bool }` | `{ exit_code: int }` | `codex_not_found`, `invalid_args` | `codex-seat-visibility.resolveCodexSeatNotice`, `login-pool.lease_cloud_account`, `secret-redaction.redactSecrets`, `process.spawn` |
 
 ## External ports
 
+- `cloud.release_lease` — `{ lease_id }` → `{ ok: bool }`
 - `fs.lock`
 - `fs.read`
+- `fs.read_shared_lease` — `{ provider }` → `{ value: SeatLease | null }`
+- `fs.unlink` — `{ path }` → `{ ok: bool }`
+- `fs.write`
+- `fs.write_shared_lease` — `{ provider, value: SeatLease }` → `{ ok: bool }`
 - `process.spawn`
 
 ## Dependencies
@@ -68,11 +74,18 @@ It says no when:
 
 Acquires or reuses a PID-ref-counted `0700` shared runtime folder under `<stateDir>/codex-runtime/pdd-codex-<uid>` (never `/tmp`), or creates an isolated pinned folder.
 
-For unpinned launches, an atomic lock directory serializes access with dead-owner and `30`-second stale recovery. It ensures baseline `~/.codex` folders exist, mirrors safe entries, and atomically symlinks `<runtime>/config.toml` to `~/.codex/config.toml`. **It reuses an existing `auto_rotate: true` lease only while another live PID exists in `pids/`, more than `5` minutes remain, and the lease is neither invalidated nor `reauth_required`.** When the last live PID exits, it unlinks `<runtime>/auth.json` and `lease.json`, stops any runtime app-server daemon, and releases the Cloud lease.
+**An unpinned launch asks PDD Cloud for a fresh lease unless another live Codex wrapper still holds a usable shared lease.** For unpinned launches, an atomic lock directory serializes access with dead-owner and `30`-second stale recovery. It ensures baseline `~/.codex` folders exist, mirrors safe entries, and atomically symlinks `<runtime>/config.toml` to `~/.codex/config.toml`. Each holder writes a PID record under `pids/` that records the `lease_id` it holds, and every newly written shared `lease.json` records `selected_account_id` from the saved Codex selection at acquisition time. Runtime directories and target files must be private and user-owned; symlinks are refused before reading or changing the cache. When these effects are simulated, the injected snapshot supplies the UTC time as `now`, each verified sibling holder's lease ID in `live_lease_ids`, the saved Codex choice in `selected_account_id`, and known unusable account IDs in `revoked_account_ids`. A supplied `cached_lease` is a snapshot of the shared file; when omitted, the launcher reads the file through `fs.read_shared_lease`.
 
-Pinned launches (`--account LABEL`, or an unpinned launch when `accounts-state.json` records `state: "cooling"`, `auto_rotate: false`, boolean `pinned_while_cooling: true`, and a non-empty label) run in an isolated `0700` `pdd-codex-pin-*` folder with `auto_rotate: false` and `allow_cooling: true` that is revoked and removed on exit. An explicit `--account LABEL` always wins over a saved pin, and a cooling seat without boolean `pinned_while_cooling: true` uses normal ready-account selection.
+| What the launcher finds | What the next unpinned launch does |
+|---|---|
+| No other live `pdd codex` or `pdd-codex` holder holds the cached `lease_id`, or `force_fresh` is `true`. A sibling holding a different `lease_id` is insufficient. | Unlinks the stale shared `lease.json` through `fs.unlink` (and clears `auth.json` when no live sibling remains or `force_fresh` is set) before requesting a fresh Cloud lease, even when expiry is still in the future. |
+| A live sibling holds the cached lease, but the lease is marked `invalidated`, the seat is in `skip_account_ids` or known to have been paused, left, removed, or revoked, saved state shows the Codex selection changed since acquisition, or the cached `account_id` has an unresolved local sign-in mark. | Unlinks the stale shared `lease.json` through `fs.unlink` before requesting a fresh Cloud lease, while preserving `auth.json` for a running sibling until the fresh lease atomically replaces it. The old `lease.json` stays absent if the fresh request fails. A missing saved selection or a saved preference that Cloud already fell back from does not by itself invalidate a live lease. |
+| A live sibling holds the cached lease and the seat is still usable. The lease has `auto_rotate: true`, a nonblank `lease_id` and `pddg_` gateway grant, and strictly more than `5` minutes before expiry. | Reuses the shared lease without a new lease request, except that `--no-credits` requires a fresh request with `allow_paid_credits: false` when Cloud leased the cached seat as `paid_credits` in `billing_mode` or `funding.tier`. |
+| The cache is missing, unreadable, or otherwise ineligible for reuse. | Requests a fresh Cloud lease using the current selection and credits rules, writes `auth.json` and `lease.json` atomically through `fs.write_shared_lease`, and records the holder PID with the new `lease_id`. |
 
-For example: if one terminal already holds a shared lease with `22` minutes left, a second unpinned `pdd codex` reuses that lease; if only `3` minutes remain, it acquires a fresh lease instead.
+Reuse relies on locally known seat state and existing heartbeat results. Pinned launches (`--account LABEL`, or an unpinned launch when `accounts-state.json` records `state: "cooling"`, `auto_rotate: false`, boolean `pinned_while_cooling: true`, and a non-empty label) run in an isolated `0700` `pdd-codex-pin-*` folder with `auto_rotate: false` and `allow_cooling: true` that is revoked and removed on exit without reading or writing the shared cache. An explicit `--account LABEL` always wins over a saved pin, and a cooling seat without boolean `pinned_while_cooling: true` uses normal ready-account selection.
+
+For example: if one terminal already holds a usable shared lease with `22` minutes left, a second unpinned `pdd codex` reuses that lease; if `pdd accounts pause` cleared the cache or only `3` minutes remain, it acquires a fresh lease instead.
 
 It says no when:
 
@@ -80,6 +93,17 @@ It says no when:
 - an unsafe symlink is found in the runtime folder → `symlink_refused`
 - every enrolled Codex seat is cooling → `all_cooling`
 - the leased seat requires re-authentication → `reauth_required`
+
+### `release_shared_runtime_session`
+
+**Each exiting wrapper drops its own PID reference and releases its Cloud lease only when no other live holder uses that same `lease_id`.**
+
+If another live holder still holds the same `lease_id`, the launcher returns `null` and leaves `lease.json`, `auth.json`, and the Cloud lease untouched. When the last holder of that `lease_id` exits, the launcher sends a best-effort release request for its Cloud `lease_id` and returns that ID even if `lease.json` already holds a newer replacement lease. It unlinks `lease.json` only when the file's `lease_id` matches the exiting holder's `lease_id`, and it unlinks `auth.json` and stops the runtime app-server daemon only when no live holder remains at all. For example, when `fixture-lease-a` exits after `fixture-lease-b` took over the shared cache, Cloud receives a release for `fixture-lease-a`, while `fixture-lease-b` and the shared `auth.json` stay intact for `fixture-lease-b`'s live holders. The same safe-path rules apply.
+
+It says no when:
+
+- the runtime folder is foreign-owned or fails permission checks → `unsafe_runtime_dir`
+- an unsafe symlink is found in the runtime folder → `symlink_refused`
 
 ### `read_live_codex_runtime_leases`
 
@@ -93,7 +117,7 @@ Inspects shared and pinned `lease.json` files strictly read-only and returns eve
 
 **Orchestrates argument parsing, leasing, startup seat visibility, gateway routing, heartbeat, non-interactive `exec` failover, and guaranteed cleanup even on `SIGINT`, `SIGTERM`, or `SIGHUP`.**
 
-After acquiring a lease, if the server returned `preferred_unavailable_fallback` (`{ label, reason }`), it writes a redacted one-line rotation notice to `stderr`; if the lease uses `paid_credits` (`billing_mode` or `funding.tier`), it writes a redacted one-line extra-credits notice to `stderr`; and it calls `resolveCodexSeatNotice` and writes its redacted single line to `stderr` when `shouldPrint` is `true`. It strips `PDD_*` and ambient OpenAI or Codex tokens from the child environment, sets `CODEX_HOME=<runtimeDir>`, passes the revocable `pddg_*` grant via `CODEX_CONNECTORS_TOKEN`, passes verified gateway, mirror, and subshell-exclude `-c` flags, normalizes saved runtime paths back to `~/.codex` on exit, and runs a jittered background heartbeat that invalidates the lease on HTTP `401`, `403`, or `404`. `~/.codex/auth.json` is never modified.
+After acquiring a lease, if the server returned `preferred_unavailable_fallback` (`{ label, reason }`), it writes a redacted one-line rotation notice to `stderr`; if the lease uses `paid_credits` (`billing_mode` or `funding.tier`), it writes a redacted one-line extra-credits notice to `stderr`; and it calls `resolveCodexSeatNotice` and writes its redacted single line to `stderr` when `shouldPrint` is `true`. It strips `PDD_*` and ambient OpenAI or Codex tokens from the child environment, sets `CODEX_HOME=<runtimeDir>`, passes the revocable `pddg_*` grant via `CODEX_CONNECTORS_TOKEN`, passes verified gateway, mirror, and subshell-exclude `-c` flags, normalizes saved runtime paths back to `~/.codex` on exit, and runs a jittered background heartbeat bound to the holder's own `lease_id`. The heartbeat stops without touching a newer replacement lease if `lease.json` changes or disappears; on HTTP `401`, `403`, or `404` for its own `lease_id`, it unlinks `lease.json` (and clears `auth.json` and stops the runtime app-server daemon for a shared session only when no other live sibling remains) and stops without minting an unowned replacement lease. For pinned sessions, HTTP `401`, `403`, or `404` unlinks only the pinned `lease.json` metadata file without touching `auth.json`. `~/.codex/auth.json` is never modified.
 
 - Auto fail-open: when `PDD_CODEX_AUTO_FAIL_OPEN=1` is set and no `--account` pin was requested, strip all `PDD_*` variables and fall back to stock `codex` only on transient or unavailable lease errors (network, timeout, `all_cooling`, `not_enrolled`, `offline`, `5xx`), never on security, validation, or reauth errors (`symlink_refused`, `unsafe_runtime_dir`, `invalid_lease`, `reauth_required`).
 - Non-interactive `exec` or `e` failover: stream stdout and stderr live, and classify non-zero seat failures in exact priority order:
