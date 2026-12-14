@@ -175,4 +175,4 @@ jobs:
           name: pdd-native-${{ matrix.platform_key }}
           path: dist/native/${{ matrix.platform_key }}
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ github.ref == 'refs/heads/main' && 7 || 1 }}
