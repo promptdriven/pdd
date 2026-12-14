@@ -1650,6 +1650,209 @@ fn migrate_keeps_the_list_and_leaves_files_untouched_after_validation_errors() {
     }
 }
 
+#[test]
+fn migrate_preserves_long_v1_context_and_interleaved_checks() {
+    let path = "tests/orders.json";
+    let original = json!({
+        "schema_version": "prompt-runtime.program-scenario.v1",
+        "story_path": "user_stories/orders.md",
+        "criteria": [
+            {"id": "AC1", "text": "Return the order status."},
+            {"id": "AC2", "text": "Store the order total."}
+        ],
+        "initial_world": {"orders": {}, "clock": {"now": "2030-01-01T00:00:00Z"}},
+        "simulation": {"clock.now": {"action": "clock.now", "result_template": {"now": null}, "result_value_pointer": "/now"}},
+        "context": ["notes/menu.md"],
+        "steps": [
+            {
+                "step_id": "first-order", "entry_path": "prompts/orders.prompt.md", "operation": "place",
+                "input": {"id": 1, "total": 7},
+                "checks": [
+                    {"criterion_id": "AC1", "target": "result", "path": "/status", "op": "equals", "value": "placed"},
+                    {"criterion_id": "AC2", "target": "world", "path": "/orders/1/total", "op": "equals", "value": 7},
+                    {"criterion_id": "AC1", "target": "result", "path": "/message", "op": "equals", "value": "Order 1, placed."},
+                    {"criterion_id": "AC2", "target": "calls", "path": "/resources/orders-clock-now", "op": "equals", "value": 1}
+                ]
+            },
+            {
+                "step_id": "second-order", "entry_path": "prompts/orders.prompt.md", "operation": "place",
+                "input": {"id": 2, "total": 9},
+                "checks": [
+                    {"criterion_id": "AC2", "target": "world", "path": "/orders/2/total", "op": "equals", "value": 9}
+                ]
+            }
+        ]
+    });
+    let repo = Repo::new(&[
+        ("prompts/orders.prompt.md", "# Orders\n\n## Operations\n\n- `place`: Places an order.\n"),
+        ("user_stories/orders.md", "# Orders\n\nAs a cook, I want incoming orders tracked, so that I can prepare them.\n\n## Acceptance criteria\n\n1. Return the order status.\n2. Store the order total.\n"),
+        ("notes/menu.md", "# Menu\n"),
+        (path, &original.to_string()),
+    ]);
+    let (code, out, err) = repo.pdd(&["lint", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let (code, out, err) = repo.pdd(&["migrate"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let text = fs::read_to_string(repo.path(path)).unwrap();
+    let converted: Value = serde_json::from_str(&text).unwrap();
+    for key in ["context", "initial_world", "simulation"] {
+        assert_eq!(converted[key], original[key], "{key}");
+    }
+    for key in ["schema_version", "story_path", "criteria"] {
+        assert!(converted.get(key).is_none(), "{key}");
+    }
+    let before = original["steps"].as_array().unwrap();
+    let after = converted["steps"].as_array().unwrap();
+    assert_eq!(before.len(), after.len());
+    for (before, after) in before.iter().zip(after) {
+        for key in ["step_id", "entry_path", "operation", "input"] {
+            assert_eq!(after[key], before[key], "{key}");
+        }
+    }
+    assert_eq!(
+        after[0]["checks"],
+        json!({
+            "return-the-order": [
+                ["result", "/status", "=", "placed"],
+                ["result", "/message", "=", "Order 1, placed."]
+            ],
+            "store-the-order": [
+                ["world", "/orders/1/total", "=", 7],
+                {"target": "calls", "path": "/resources/orders-clock-now", "op": "equals", "value": 1}
+            ]
+        })
+    );
+    assert!(
+        text.contains(r#"["result", "/message", "=", "Order 1, placed."]"#),
+        "{text}"
+    );
+    let (code, out, err) = repo.pdd(&["lint", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    repo.commit("migrated");
+    assert_eq!(repo.code(&["migrate"]), 0);
+    assert!(repo.git(&["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn migrate_names_unfinished_stories_and_converts_their_valid_tests() {
+    let draft_story = "user_stories/draft.md";
+    let ready_story = "user_stories/ready.md";
+    let draft_test = "tests/draft.json";
+    let ready_test = "tests/ready.json";
+    let repo = Repo::new(&[
+        ("prompts/tickets.prompt.md", "# Tickets\n\n## Operations\n\n- `print`: Prints a ticket.\n"),
+        (draft_story, "# Draft ticket\n\nAs a clerk, I want a draft ticket, so that I can check its details.\n\n## Acceptance criteria\n\n1. Print the title.\n2. Print the date.\n3. Print the total.\n"),
+        (ready_story, "# Ready ticket\n\nAs a clerk, I want a ready ticket, so that I can send it.\n\n## Acceptance criteria\n\n1. Print the ticket.\n"),
+        (draft_test, r#"{"entry_path":"prompts/tickets.prompt.md","steps":[{"op":"print","checks":{"1":[["result","/title","=","Draft"]]}}]}"#),
+        (ready_test, r#"{"entry_path":"prompts/tickets.prompt.md","steps":[{"op":"print","checks":{"1":[["result","/title","=","Ready"]]}}]}"#),
+    ]);
+    let (code, out, err) = repo.pdd(&["migrate"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let draft = fs::read_to_string(repo.path(draft_story)).unwrap();
+    for line in [
+        "1. **print-the-title** Print the title.",
+        "2. **print-the-date** Print the date.",
+        "3. **print-the-total** Print the total.",
+    ] {
+        assert!(draft.contains(line), "{draft}");
+    }
+    assert!(fs::read_to_string(repo.path(ready_story))
+        .unwrap()
+        .contains("1. **print-the-ticket** Print the ticket."));
+    for (path, name) in [
+        (draft_test, "print-the-title"),
+        (ready_test, "print-the-ticket"),
+    ] {
+        let doc: Value =
+            serde_json::from_str(&fs::read_to_string(repo.path(path)).unwrap()).unwrap();
+        let checks = doc["steps"][0]["checks"].as_object().unwrap();
+        assert_eq!(
+            checks.keys().map(String::as_str).collect::<Vec<_>>(),
+            [name]
+        );
+    }
+    let (code, out, err) = repo.pdd(&["lint", "--json"]);
+    assert_eq!(code, 1, "{out}{err}");
+    let lint: Value = serde_json::from_str(&out).unwrap();
+    let findings = lint["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{out}");
+    assert_eq!(findings[0]["code"], "unchecked-criteria");
+    assert_eq!(findings[0]["path"], draft_story);
+    repo.commit("migrated");
+    assert_eq!(repo.code(&["migrate"]), 0);
+    assert!(repo.git(&["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn migrate_validates_named_companions_when_finishing_a_partially_named_story() {
+    let story = "user_stories/tickets.md";
+    let test = "tests/tickets.json";
+    let valid_test = r#"{"entry_path":"prompts/tickets.prompt.md","steps":[{"op":"print","checks":{"print-title":[["result","/title","=","Draft"]]}}]}"#;
+    let original_story = "# Ticket\n\nAs a clerk, I want a printed ticket, so that I can send it.\n\n## Acceptance criteria\n\n1. **print-title** Print the title.\n2. Print the date.\n";
+    let repo = Repo::new(&[
+        (
+            "prompts/tickets.prompt.md",
+            "# Tickets\n\n## Operations\n\n- `print`: Prints a ticket.\n",
+        ),
+        (story, original_story),
+        (test, valid_test),
+        (
+            "tests/tickets.date.json",
+            r#"{"entry_path":"prompts/tickets.prompt.md","check_exemptions":[{"criterion_id":"AC1","reason":"Verified manually."}],"steps":[{"op":"print","checks":{"2":[["result","/date","=","2030-01-01"]]}}]}"#,
+        ),
+    ]);
+    for (source, diagnostic) in [
+        ("{".to_string(), "invalid JSON"),
+        (
+            valid_test.replace("print-title", "stale-name"),
+            "no criterion named \"stale-name\"",
+        ),
+        (
+            valid_test.replace("print-title", "print-the-date"),
+            "a name the Story did not declare",
+        ),
+    ] {
+        repo.write(test, &source);
+        let (code, out, err) = repo.pdd(&["migrate"]);
+        assert_eq!(code, 2, "{out}{err}");
+        assert!(err.contains(diagnostic), "{err}");
+        assert_eq!(
+            fs::read_to_string(repo.path(story)).unwrap(),
+            original_story
+        );
+        assert_eq!(fs::read_to_string(repo.path(test)).unwrap(), source);
+    }
+    repo.write(test, valid_test);
+    let (code, out, err) = repo.pdd(&["migrate"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(fs::read_to_string(repo.path(story))
+        .unwrap()
+        .contains("2. **print-the-date** Print the date."));
+    assert_eq!(fs::read_to_string(repo.path(test)).unwrap(), valid_test);
+    let (code, out, err) = repo.pdd(&["lint", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+}
+
+#[test]
+fn migrate_refuses_to_remove_coverage_provided_only_by_a_legacy_exemption() {
+    let story = "user_stories/tickets.md";
+    let test = "tests/tickets.json";
+    let scenario = json!({
+        "entry_path": "prompts/tickets.prompt.md",
+        "check_exemptions": [{"criterion_id": "AC2", "reason": "Verified manually."}],
+        "steps": [{"op": "print", "checks": {"1": [["result", "/title", "=", "Draft"]]}}]
+    });
+    let repo = Repo::new(&[
+        ("prompts/tickets.prompt.md", "# Tickets\n\n## Operations\n\n- `print`: Prints a ticket.\n"),
+        (story, "# Ticket\n\nAs a clerk, I want a printed ticket, so that I can send it.\n\n## Acceptance criteria\n\n1. Print the title.\n2. Print the date.\n3. Print the total.\n"),
+        (test, &scenario.to_string()),
+    ]);
+    let (code, out, err) = repo.pdd(&["migrate"]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(err.contains("has uncovered criteria: AC2."), "{err}");
+    assert!(repo.git(&["status", "--porcelain"]).is_empty());
+}
+
 fn migration_list_with(second_module: &str) -> String {
     json!({
         "schema_version": "pdd.bindings.v1",

@@ -338,19 +338,32 @@ impl StoryCoverage {
     }
 
     pub fn unchecked(&self, story_path: &str) -> Option<PreflightProblem> {
-        self.unchecked_with(story_path, &self.covered)
+        self.unchecked_with(story_path, self.covered.iter().copied())
     }
 
     pub fn missing_exact(&self, story_path: &str) -> Option<PreflightProblem> {
-        self.unchecked_with(story_path, &self.exact)
+        self.unchecked_with(story_path, self.exact.iter().copied())
     }
 
-    fn unchecked_with(&self, story_path: &str, coverage: &[bool]) -> Option<PreflightProblem> {
+    pub(crate) fn lost_exemption_coverage(&self, story_path: &str) -> Option<PreflightProblem> {
+        let preserved = self
+            .covered
+            .iter()
+            .zip(&self.exact)
+            .map(|(&covered, &exact)| !covered || exact);
+        self.unchecked_with(story_path, preserved)
+    }
+
+    fn unchecked_with(
+        &self,
+        story_path: &str,
+        coverage: impl Iterator<Item = bool>,
+    ) -> Option<PreflightProblem> {
         let missing: Vec<_> = self
             .names
             .iter()
             .map(String::as_str)
-            .zip(coverage.iter().copied())
+            .zip(coverage)
             .filter_map(|(name, covered)| (!covered).then_some(name))
             .collect();
         if missing.is_empty() {

@@ -1,20 +1,22 @@
 // Prompt: prompts/cli/owner-migrate.prompt.md
 
-use super::discover_project;
+use super::preflight::PreflightCache;
 use super::story_plan::{plan, PlanOptions, PlannedFile};
+use super::{discover_project, ClosureMemo};
 use crate::ownership::migrate::MigrationError;
 use crate::scenario::exact_json::{
-    parse_scenario_exact_json, stringify_scenario_exact_json, to_serde_value, ExactJson, ExactObj,
+    parse_scenario_exact_json, stringify_scenario_exact_json, ExactJson, ExactObj,
 };
 use crate::scenario::story_criteria::name_story_criteria;
 use crate::scenario::{
     compile_scenario_text, criterion_content_id, criterion_name, extract_story_criteria,
 };
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tempfile::NamedTempFile;
 
 struct Edit {
@@ -57,24 +59,52 @@ pub fn prepare(root: &Path) -> Result<StoryMigration, MigrationError> {
         if let Some(story) = story {
             let old_items = extract_story_criteria(Some(source));
             let new_items = extract_story_criteria(Some(&updated));
-            let needs_migration = updated != source.as_ref()
+            let story_changed = updated != source.as_ref();
+            let needs_migration = story_changed
                 || story
                     .members
                     .iter()
                     .any(|member| plan.files[member].legacy());
             if needs_migration {
-                if let Some(problem) = plan.migration_coverage_problem(path) {
-                    return Err(invalid(path, problem.message()));
-                }
+                let mut coverage = story.coverage.clone();
                 for member in &story.members {
                     let file = &plan.files[member];
-                    if !file.legacy() {
-                        continue;
-                    }
-                    if let Some(problem) = file.inspection.refusals().first() {
+                    // An already named companion can compile once all Story items have names.
+                    let rechecked = (story_changed
+                        && !file.legacy()
+                        && !file.inspection.refusals().is_empty())
+                    .then(|| {
+                        found.inspect_test_streaming_with_cache(
+                            file.test,
+                            &mut HashMap::from([(path.clone(), Some(Arc::from(updated.as_str())))]),
+                            &mut ClosureMemo::default(),
+                            &mut PreflightCache::default(),
+                            true,
+                        )
+                    });
+                    let inspection = rechecked.as_ref().unwrap_or(&file.inspection);
+                    if let Some(problem) = inspection.refusals().first() {
                         return Err(invalid(member, problem.message()));
                     }
-                    edits.push(convert(file, path, &updated, &old_items, &new_items)?);
+                    if let Some(rechecked) = rechecked {
+                        if let Some((_, compiled)) = &rechecked.documents {
+                            validate_existing_links(member, path, compiled, &old_items)?;
+                        }
+                        if let Some(additional) = rechecked.coverage() {
+                            match &mut coverage {
+                                Some(coverage) => coverage.include(additional),
+                                None => coverage = Some(additional.clone()),
+                            }
+                        }
+                    }
+                    if file.legacy() {
+                        edits.push(convert(file, path, &updated, &old_items, &new_items)?);
+                    }
+                }
+                if let Some(problem) =
+                    coverage.and_then(|coverage| coverage.lost_exemption_coverage(path))
+                {
+                    return Err(invalid(path, problem.message()));
                 }
             }
         }
@@ -94,6 +124,44 @@ pub fn prepare(root: &Path) -> Result<StoryMigration, MigrationError> {
 
 fn invalid(path: &str, message: &str) -> MigrationError {
     MigrationError::Invalid(format!("Cannot migrate {path}: {message}"))
+}
+
+fn validate_existing_links(
+    test: &str,
+    story: &str,
+    compiled: &str,
+    old_items: &[String],
+) -> Result<(), MigrationError> {
+    let ids: BTreeSet<_> = old_items
+        .iter()
+        .filter(|item| criterion_name(item).is_some())
+        .map(|item| criterion_content_id(item, story))
+        .collect();
+    let doc = parse_scenario_exact_json(compiled).map_err(|message| invalid(test, &message))?;
+    for step in doc
+        .get("steps")
+        .and_then(ExactJson::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for key in ["checks", "simulation_overrides"] {
+            for row in step
+                .get(key)
+                .and_then(ExactJson::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let id = row.get("criterion_id").and_then(ExactJson::as_str);
+                if !id.is_some_and(|id| ids.contains(id)) {
+                    return Err(invalid(
+                        test,
+                        "a check or override refers to a name the Story did not declare.",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn convert(
@@ -197,8 +265,15 @@ fn format_named_scenario(doc: &ExactJson) -> String {
             continue;
         };
         for group in groups.values().filter_map(ExactJson::as_array) {
-            for tuple in group.iter().filter(|item| item.as_array().is_some()) {
-                let short = stringify_scenario_exact_json(tuple, None);
+            for (tuple, items) in group
+                .iter()
+                .filter_map(|item| item.as_array().map(|items| (item, items)))
+            {
+                let elements: Vec<_> = items
+                    .iter()
+                    .map(|item| stringify_scenario_exact_json(item, None))
+                    .collect();
+                let short = format!("[{}]", elements.join(", "));
                 if short.len() <= 160 {
                     let pretty =
                         stringify_scenario_exact_json(tuple, Some(2)).replace('\n', indentation);
@@ -356,28 +431,34 @@ fn take_name(object: &mut ExactObj, names: &BTreeMap<String, String>) -> Result<
         })
 }
 
-fn comparable(
-    mut document: ExactJson,
-    names: &BTreeMap<String, String>,
-) -> Option<serde_json::Value> {
-    let document = document.as_object_mut()?;
+fn comparable(mut document: ExactJson, names: &BTreeMap<String, String>) -> Option<ExactJson> {
+    let fields = document.as_object_mut()?;
     for key in ["criteria", "criteria_scope", "check_exemptions"] {
-        document.remove(key);
+        fields.remove(key);
     }
-    let steps = document.get_mut("steps")?.as_array_mut()?;
+    let steps = fields.get_mut("steps")?.as_array_mut()?;
     for step in steps {
         let step = step.as_object_mut()?;
         for key in ["checks", "simulation_overrides"] {
             if let Some(items) = step.get_mut(key).and_then(ExactJson::as_array_mut) {
-                for item in items {
+                for item in items.iter_mut() {
                     let object = item.as_object_mut()?;
                     let name = take_name(object, names).ok()?;
                     object.insert("criterion_id".into(), ExactJson::Str(name));
                 }
+                if key == "checks" {
+                    // Named groups can reorder interleaved checks across criteria.
+                    // Stable sorting keeps the order of checks within each criterion.
+                    items.sort_by(|left, right| {
+                        left.get("criterion_id")
+                            .and_then(ExactJson::as_str)
+                            .cmp(&right.get("criterion_id").and_then(ExactJson::as_str))
+                    });
+                }
             }
         }
     }
-    Some(to_serde_value(&ExactJson::Object(document.clone())))
+    Some(document)
 }
 
 impl StoryMigration {
