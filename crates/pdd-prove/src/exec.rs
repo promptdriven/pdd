@@ -5,6 +5,7 @@
 //! classification (zero `/proc`, `/bin/ps`, idle timers, or repeat-line heuristics).
 
 use pdd_infra::redact::{cause_text, known_secret_values, redact_secrets, scrub_child_env};
+use pdd_infra::subprocess::write_stderr_safe;
 #[cfg(unix)]
 use pdd_infra::subprocess::{signal_process_group, spawn_shell_isolated};
 use regex::Regex;
@@ -24,6 +25,7 @@ pub const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 pub const TAIL_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 pub const KILL_GRACE_MS: u64 = 2_000;
 pub const TAIL_REPORT_LINES: usize = 15;
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct ExecConfig {
@@ -517,6 +519,16 @@ pub fn exec_shell(
     env: &BTreeMap<String, String>,
     cfg: &ExecConfig,
 ) -> CommandResult {
+    exec_shell_with_label(command, cwd, env, cfg, "command")
+}
+
+pub(crate) fn exec_shell_with_label(
+    command: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    cfg: &ExecConfig,
+    label: &'static str,
+) -> CommandResult {
     let started = Instant::now();
     let secrets = known_secret_values(env, &[]);
     let eff_env = if cfg.pre_scrubbed {
@@ -564,17 +576,27 @@ pub fn exec_shell(
         err_eof.store(true, Ordering::Release);
     }
     let deadline = started + Duration::from_millis(cfg.timeout_ms);
+    let mut next_progress = started + PROGRESS_INTERVAL;
 
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     timed_out = true;
                     break terminate_process_group(&mut child, &guard, &out_eof, &err_eof);
                 }
-                let rem = deadline.saturating_duration_since(Instant::now());
+                if now >= next_progress {
+                    // Static step labels avoid exposing shell arguments or partial child output.
+                    write_stderr_safe(&format!(
+                        "pdd prove: {label} still running ({}s elapsed)\n",
+                        (now - started).as_secs()
+                    ));
+                    next_progress = now + PROGRESS_INTERVAL;
+                }
+                let rem = deadline - now;
                 thread::sleep(rem.min(Duration::from_millis(15)));
             }
             Err(_) => break None,

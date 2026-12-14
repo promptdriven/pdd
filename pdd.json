@@ -1,14 +1,7 @@
 {
   "verify": {
     "test": "cargo test --locked --workspace",
-    "paths": [
-      {
-        "id": "rust-workspace",
-        "name": "Rust workspace library tests",
-        "when": ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"],
-        "needs": ["cargo"],
-        "run": "cargo test --locked --workspace --lib"
-      },
+    "checks": [
       {
         "id": "pdd-accounts-wrappers",
         "name": "pdd-accounts wrapper and formal integration tests",
@@ -28,6 +21,7 @@
           "scripts/prove-client-jit.mjs"
         ],
         "needs": ["node", "python3"],
+        "tier": "local-live",
         "run": "node --test test/client-jit-host.test.mjs test/client-jit-host.formal.test.mjs"
       },
       {

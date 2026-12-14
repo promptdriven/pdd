@@ -1,20 +1,6 @@
 // Prompt: prompts/cli/prove.prompt.md
 
-//! Clean, predictable `pdd prove` verification runner (`pdd.prove.v2`).
-//!
-//! - Tracked-only `git diff` by default (`--include-untracked` opt-in; `--require-clean` aborts
-//!   immediately before executing any recipe or test).
-//! - Unified diff-scoped offline `pdd lint` gate (identical to `pdd lint`, including Story
-//!   coverage `unchecked-criteria` and runtime preflight refusals).
-//! - Unified `pdd-core::verify_paths` config reader supporting `verify.checks[]` (alias
-//!   `verify.paths[]`), `verify.test`, `verify.test_paths`, `verify.formal_command`, and
-//!   `verify.trust_files[]`.
-//! - Clean `--focused` (skip repo-wide test when checks cover changed code/tests) and
-//!   `--focused <cmd>` execution with changed-test evidence enforcement.
-//! - Merge-base trust by default (`--trust-base` accepted as an explicit alias): enforces
-//!   `<base_sha>:pdd.json` `verify`, `verify.trust_files[]`, and base lint overrides.
-//!   `--trust-worktree` opts out for local iteration while still refusing `Proved` when
-//!   working-tree `verify` differs from merge-base or `verify.trust_files[]` changed.
+//! Diff-scoped branch verification and proof receipts.
 
 use crate::contrast::run_bug_contrast;
 pub use crate::detect::{
@@ -22,6 +8,8 @@ pub use crate::detect::{
     detect_repo_test_command_with_probe, resolve_local_venv_pytest,
 };
 use crate::exec::{exec_shell, format_tail_snippet, CommandResult, ExecConfig};
+use crate::gates::{shadow_binary_errors, untrusted_lint_config_reason};
+use crate::lock::WorktreeLock;
 use crate::types::{
     format_require_clean_reason, inspect_worktree_status, list_untracked_files, resolve_timeout_ms,
 };
@@ -29,12 +17,12 @@ pub use crate::types::{
     ProveOptions, ProveOutput, ProveRequest, EXIT_FAILED, EXIT_NOT_PROVED, EXIT_PROVED, EXIT_USAGE,
     OUTCOME_FAILED, OUTCOME_NOT_PROVED, OUTCOME_PROVED,
 };
+use crate::worktree::{execution_env, ProofWorktrees};
 use pdd_core::cli_version::{check_repo_cli_version, current_cli_version};
-use pdd_core::ownership::is_test_owned_path;
+use pdd_core::test_runner::is_test_runner_input;
 use pdd_core::verify_paths::{
-    check_command_covers_test_file, classify_verify_path_tier, detect_host_capabilities,
-    format_proof_tiers_line, load_verify_config, summarize_proof_tiers, ProofTierPathInput,
-    ProofTierTestInput, VerifyLoadStatus, VerifyPathRecipe,
+    classify_verify_path_tier, detect_host_capabilities, load_verify_config, summarize_proof_tiers,
+    ProofTierPathInput, ProofTierTestInput, VerifyLoadStatus, VerifyPathRecipe,
 };
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{
@@ -44,10 +32,11 @@ use pdd_infra::git::{
 use pdd_infra::path::is_canonical_repo_path;
 use pdd_infra::redact::{cause_text, format_teaching_detail, scrub_child_env};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
-use pdd_infra::test_paths::{is_colocated_test_path, is_test_target_file, NON_SCENARIO_TEST_DIRS};
-use pdd_lint::rules::diff_spotlight::{
-    analyze_diff_entries, detect_shadow_binaries, format_shadow_binary_error, DiffSpotlightEntry,
+use pdd_infra::test_paths::{
+    is_candidate_scenario_json_path, is_pdd_scenario_json_file, looks_like_pdd_scenario_text,
+    DEFAULT_SCENARIO_SNIFF_BYTES,
 };
+use pdd_lint::rules::diff_spotlight::{analyze_diff_entries, DiffSpotlightEntry};
 use pdd_lint::rules::scope::{resolve_lint_scope, DiffEntryLite, LintScopeRequest};
 use pdd_lint::runner::run_offline_lint_gate;
 use serde::Serialize;
@@ -56,13 +45,37 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-const NON_EXECUTABLE_EXTENSIONS: &[&str] = &[
-    ".json", ".jsonl", ".md", ".mdx", ".txt", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".snap",
-    ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".csv", ".tsv", ".xml", ".html",
-    ".css", ".lock", ".sql",
-];
+const PROMPT_ONLY_SUMMARY: &str = "Lint clean · no code files changed";
+const LIVE_RUNBOOK: &str = ".pdd/live-test.md";
 
-const HELPER_DIR_NAMES: &[&str] = &["common", "helpers", "helper", "support"];
+fn is_prompt_space_file(root: &Path, base_sha: &str, path: &str, deleted: bool) -> bool {
+    if path.ends_with(".md")
+        || path.ends_with(".mdx")
+        || path.ends_with(".prompt.svg")
+        || path.ends_with(".ui.svg")
+    {
+        return true;
+    }
+    if !is_candidate_scenario_json_path(path, false) {
+        return false;
+    }
+    if deleted {
+        let blob = format!("{base_sha}:{path}");
+        let size = git_exec(root, &["cat-file", "-s", &blob]);
+        if size.ok()
+            && size
+                .stdout_utf8()
+                .trim()
+                .parse::<usize>()
+                .is_ok_and(|bytes| bytes <= DEFAULT_SCENARIO_SNIFF_BYTES)
+        {
+            let previous = git_exec(root, &["show", &blob]);
+            return previous.ok() && looks_like_pdd_scenario_text(&previous.stdout_utf8());
+        }
+        return false;
+    }
+    is_pdd_scenario_json_file(root, path, DEFAULT_SCENARIO_SNIFF_BYTES)
+}
 
 #[derive(Debug, Serialize)]
 struct CheckRunResult {
@@ -100,72 +113,6 @@ struct CheckRunResult {
     summary: Option<String>,
     #[serde(rename = "tailLines", skip_serializing_if = "Option::is_none")]
     tail_lines: Option<Vec<String>>,
-}
-
-fn is_changed_test_file(path: &str) -> bool {
-    if !is_canonical_repo_path(path) {
-        return false;
-    }
-    let lower = path.to_ascii_lowercase();
-    if NON_EXECUTABLE_EXTENSIONS
-        .iter()
-        .any(|ext| lower.ends_with(ext))
-    {
-        return false;
-    }
-    let parts: Vec<&str> = lower.split('/').collect();
-    if parts.len() > 1 {
-        let dirs = &parts[..parts.len() - 1];
-        if dirs
-            .iter()
-            .any(|seg| NON_SCENARIO_TEST_DIRS.contains(seg) || HELPER_DIR_NAMES.contains(seg))
-        {
-            return false;
-        }
-    }
-    if is_test_target_file(path) || is_colocated_test_path(path) {
-        return true;
-    }
-    if is_test_owned_path(path) {
-        let base = parts.last().copied().unwrap_or("");
-        if lower.ends_with(".rs") {
-            return !matches!(base, "mod.rs" | "lib.rs" | "main.rs");
-        }
-        return base.ends_with(".py")
-            || base.ends_with(".js")
-            || base.ends_with(".mjs")
-            || base.ends_with(".cjs")
-            || base.ends_with(".ts")
-            || base.ends_with(".tsx")
-            || base.ends_with(".jsx")
-            || base.ends_with(".go")
-            || base.ends_with(".rb")
-            || base.ends_with(".sh")
-            || base.ends_with(".java")
-            || base.ends_with(".kt")
-            || base.ends_with(".swift");
-    }
-    false
-}
-
-/// Returns true when `path` is a code or executable test file (excludes docs, prompts,
-/// contracts, CI workflows, verify helper scripts, and static assets).
-fn is_code_or_test_file(path: &str) -> bool {
-    if is_changed_test_file(path) {
-        return true;
-    }
-    let lower = path.to_ascii_lowercase();
-    !(lower.starts_with("docs/")
-        || lower.starts_with("prompts/")
-        || lower.starts_with("user_stories/")
-        || lower.starts_with("contracts/")
-        || lower.starts_with("product/")
-        || lower.starts_with("skills/")
-        || lower.starts_with(".github/")
-        || lower.starts_with("verify/")
-        || NON_EXECUTABLE_EXTENSIONS
-            .iter()
-            .any(|ext| lower.ends_with(ext)))
 }
 
 fn format_dirty_worktree_warning(dirty_files: &[String]) -> String {
@@ -286,6 +233,7 @@ fn collect_diff(
             if seen_new.contains(&rel) {
                 continue;
             }
+            deleted.remove(&rel);
             touched.insert(rel.clone());
             let after = read_safe_utf8(root, &rel, DEFAULT_MAX_FILE_BYTES).unwrap_or_default();
             lite_entries.push(DiffEntryLite::new("A", "", rel.clone()));
@@ -409,9 +357,34 @@ pub fn run_prove(req: &ProveRequest<'_>) -> ProveOutput {
 }
 
 pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> ProveOutput {
+    let contrast = opts.contrast
+        || req.test.is_some()
+        || req.expect.is_some()
+        || req.setup.is_some()
+        || req.overlay.is_some()
+        || opts.exact_base
+        || opts.no_overlay
+        || opts.expect_match.is_some();
+    if contrast
+        && (opts.focused
+            || opts.focused_command.is_some()
+            || opts.trust_base
+            || opts.trust_worktree
+            || opts.isolated
+            || opts.verbose)
+    {
+        write_stderr_safe(
+            "pdd prove contrast cannot combine contrast and branch verification flags.\n",
+        );
+        return ProveOutput {
+            exit_code: EXIT_USAGE,
+            outcome: OUTCOME_FAILED.to_string(),
+            receipt: None,
+        };
+    }
     if opts.trust_base && opts.trust_worktree {
         write_stderr_safe(
-            "pdd prove cannot combine --trust-base and --trust-worktree.\nFix: omit both for default merge-base trust, or pass only --trust-worktree for local iteration.\n",
+            "pdd prove cannot combine --trust-base and --trust-worktree.\nFix: omit both for local worktree trust, or pass only --trust-base for merge-base trust.\n",
         );
         return ProveOutput {
             exit_code: EXIT_USAGE,
@@ -432,21 +405,19 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     };
     let root = fs::canonicalize(&raw_root).unwrap_or(raw_root);
 
-    if req.test.is_some()
-        || req.expect.is_some()
-        || opts.exact_base
-        || opts.no_overlay
-        || opts.expect_match.is_some()
-    {
+    let live_runbook = root.join(LIVE_RUNBOOK).is_file();
+    if live_runbook {
+        write_stderr_safe(&format!("Live-test runbook: {LIVE_RUNBOOK}\n"));
+    }
+    if contrast {
         return run_bug_contrast(&root, req, opts);
     }
+    if let Err(out) = resolve_timeout_ms(req.timeout_minutes, opts) {
+        return out;
+    }
 
-    let (timeout_ms, timeout_label_mins) = match resolve_timeout_ms(req.timeout_minutes, opts) {
-        Ok(v) => v,
-        Err(out) => return out,
-    };
-
-    let trust_base = !opts.trust_worktree;
+    let trust_base = opts.trust_base;
+    let trust_mode = if trust_base { "base" } else { "worktree" };
     let head_sha = resolve_commit(&root, "HEAD");
     let base_ref = req
         .base
@@ -473,6 +444,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             "baseSha": Value::Null,
             "headSha": head_sha,
             "trustBase": trust_base,
+            "trustMode": trust_mode,
             "trustWorktree": opts.trust_worktree,
             "includeUntracked": opts.include_untracked,
             "configSource": Value::Null,
@@ -503,6 +475,36 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         };
     };
 
+    let _lock = if opts.isolated {
+        None
+    } else {
+        match WorktreeLock::acquire(&root) {
+            Ok(lock) => Some(lock),
+            Err(reason) => {
+                let reason = format!("[worktree-lock] {reason}");
+                let receipt = json!({
+                    "schema_version": "pdd.prove.v2",
+                    "mode": "verify",
+                    "outcome": OUTCOME_NOT_PROVED,
+                    "exit_code": EXIT_NOT_PROVED,
+                    "baseRef": base_ref, "baseSha": base_sha, "headSha": head_sha,
+                    "trustMode": trust_mode,
+                    "notProvedReasons": [reason],
+                });
+                if req.json {
+                    let _ = write_stdout_epipe_safe(&format!("{receipt}\n"));
+                } else {
+                    let _ = write_stdout_epipe_safe(&format!("Not proved. {reason}\n"));
+                }
+                return ProveOutput {
+                    exit_code: EXIT_NOT_PROVED,
+                    outcome: OUTCOME_NOT_PROVED.to_string(),
+                    receipt: Some(receipt),
+                };
+            }
+        }
+    };
+
     // 0. Check worktree cleanliness FIRST so `--require-clean` aborts immediately before
     // executing any check or test recipe on an uncommitted working tree.
     let (status_failed, dirty, dirty_files, proof_scope) = inspect_worktree_status(&root);
@@ -517,6 +519,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         rec.insert("baseSha".into(), json!(base_sha));
         rec.insert("headSha".into(), json!(head_sha));
         rec.insert("trustBase".into(), json!(trust_base));
+        rec.insert("trustMode".into(), json!(trust_mode));
         rec.insert("trustWorktree".into(), json!(opts.trust_worktree));
         rec.insert("includeUntracked".into(), json!(opts.include_untracked));
         rec.insert("dirty".into(), json!(dirty));
@@ -640,136 +643,79 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         .filter(|p| !deleted_set.contains(p.as_str()))
         .cloned()
         .collect();
-    let shadow_bins = detect_shadow_binaries(Some(&root), &active_touched, Some(&base_sha));
     let mut diff_errors: Vec<String> = diff
         .errors()
         .iter()
         .map(|e| e.formatted().to_string())
         .collect();
-    for hit in &shadow_bins {
-        if !diff
-            .errors()
-            .iter()
-            .any(|e| e.code() == "diff-shadow-bin" && e.path() == hit.path())
-        {
-            diff_errors.push(
-                format_shadow_binary_error(hit.path(), Some(hit.source()), "pdd prove")
-                    .formatted()
-                    .to_string(),
-            );
-        }
-    }
+    diff_errors.extend(shadow_binary_errors(&root, &active_touched, &base_sha));
     let diff_ok = diff_errors.is_empty();
     completed_phases.push(json!({
         "phase": "diff",
         "status": if diff_ok { "ok" } else { "failed" }
     }));
 
-    // 3. Load verify config via unified `pdd_core::verify_paths::load_verify_config`
-    // (merge-base enforced by default; `--trust-worktree` opts out for local iteration
-    // while still refusing `Proved` when working-tree `verify` differs from merge-base
-    // or `verify.trust_files[]` changed).
     let base_verify = load_verify_config(&root, Some(&base_sha));
     let wt_verify = load_verify_config(&root, None);
     let base_raw = read_pdd_json_raw(&root, Some(&base_sha));
     let wt_raw = read_pdd_json_raw(&root, None);
     let base_fp = raw_verify_fingerprint(base_raw.as_deref());
     let wt_fp = raw_verify_fingerprint(wt_raw.as_deref());
-    let wt_unreadable_or_invalid = matches!(
-        wt_verify.load_status(),
-        VerifyLoadStatus::Unreadable | VerifyLoadStatus::Invalid
-    );
-    let untrusted_files: Vec<String>;
-    let mut trust_base_blocked = false;
+    let mut untrusted_files = Vec::new();
     let active_verify = if trust_base {
         if matches!(
             base_verify.load_status(),
             VerifyLoadStatus::Unreadable | VerifyLoadStatus::Invalid
-        ) {
-            trust_base_blocked = true;
-            let state = if *base_verify.load_status() == VerifyLoadStatus::Unreadable {
-                "unreadable"
-            } else {
-                "invalid"
-            };
-            not_proved_reasons.push(format!(
-                "[trust-base-verify-config] Merge-base pdd.json verify config is {state}; refusing to execute repository commands."
-            ));
-        } else if !base_verify.is_configured()
-            && (wt_verify.is_configured() || wt_unreadable_or_invalid)
+        ) || *wt_verify.load_status() == VerifyLoadStatus::Unreadable
+            || wt_fp != base_fp
         {
             not_proved_reasons.push(
-                "[trust-base-verify-config] verify config in pdd.json exists only in the working tree/branch and is not yet trusted on merge base; human review required."
-                    .to_string(),
-            );
-        } else if base_verify.is_configured() && (wt_unreadable_or_invalid || wt_fp != base_fp) {
-            not_proved_reasons.push(
-                "[trust-base-verify-config] Working-tree/branch edits to \"verify\" in pdd.json are not yet trusted on merge base; executed merge-base checks only."
-                    .to_string(),
+                "[trust-base-verify-config] Verification config is invalid, unreadable, or differs from base; commands withheld.".to_string()
             );
         }
-        if !untrusted_lint_overrides.is_empty() {
-            not_proved_reasons.push(format!(
-                "[trust-base-lint-config] Working-tree/branch lint overrides ({}) are not yet trusted on merge base; human review required.",
-                untrusted_lint_overrides.join(", ")
-            ));
+        if let Some(reason) = untrusted_lint_config_reason(
+            base_raw.as_deref(),
+            wt_raw.as_deref(),
+            &untrusted_lint_overrides,
+        ) {
+            not_proved_reasons.push(reason);
         }
-        untrusted_files = base_verify.matched_trust_files(&collected.touched_files);
+        let mut protected_candidates = collected.touched_files.clone();
+        if !base_verify.trust_files().is_empty() && !opts.include_untracked {
+            match list_untracked_files(&root) {
+                Ok(files) => protected_candidates.extend(files),
+                Err(error) => not_proved_reasons.push(format!("[trust-base-files] {error}")),
+            }
+        }
+        untrusted_files = base_verify.matched_trust_files(&protected_candidates);
         if !untrusted_files.is_empty() {
             not_proved_reasons.push(format!(
-                "[trust-base-files] Working-tree/branch edits to verify.trust_files ({}) require human review before execution.",
+                "[trust-base-files] Edits to protected files ({}) require human review; commands withheld.",
                 untrusted_files.join(", ")
             ));
         }
         if opts.focused_command.is_some() {
-            trust_base_blocked = true;
             not_proved_reasons.push(
-                "[trust-base-focused-command] Custom --focused CMD overrides are disallowed under merge-base trust; run merge-base checks, full verify.test, or pass --trust-worktree for local iteration."
-                    .to_string(),
+                "[trust-base-focused-command] Custom --focused CMD overrides are disallowed under merge-base trust.".to_string(),
             );
         }
         base_verify
     } else {
-        if matches!(
-            base_verify.load_status(),
-            VerifyLoadStatus::Unreadable | VerifyLoadStatus::Invalid
-        ) {
-            let state = if *base_verify.load_status() == VerifyLoadStatus::Unreadable {
-                "unreadable"
-            } else {
-                "invalid"
-            };
-            not_proved_reasons.push(format!(
-                "[trust-worktree-verify-config] --trust-worktree used working-tree pdd.json while merge-base pdd.json verify config is {state}; merge-base trust is required for Proved."
-            ));
-        } else if !base_verify.is_configured()
-            && (wt_verify.is_configured() || wt_unreadable_or_invalid)
-        {
-            not_proved_reasons.push(
-                "[trust-worktree-verify-config] --trust-worktree used untrusted working-tree \"verify\" config in pdd.json that does not exist on merge base; human review required before Proved."
-                    .to_string(),
-            );
-        } else if base_verify.is_configured() && (wt_unreadable_or_invalid || wt_fp != base_fp) {
-            not_proved_reasons.push(
-                "[trust-worktree-verify-config] --trust-worktree used untrusted working-tree \"verify\" config in pdd.json that differs from merge base; human review required before Proved."
-                    .to_string(),
-            );
-        }
-        let mut trust_file_set: BTreeSet<String> = base_verify
-            .matched_trust_files(&collected.touched_files)
-            .into_iter()
-            .collect();
-        for f in wt_verify.matched_trust_files(&collected.touched_files) {
-            trust_file_set.insert(f);
-        }
-        untrusted_files = trust_file_set.into_iter().collect();
-        if !untrusted_files.is_empty() {
-            not_proved_reasons.push(format!(
-                "[trust-worktree-files] --trust-worktree executed with working-tree edits to verify.trust_files ({}); human review required before Proved.",
-                untrusted_files.join(", ")
-            ));
+        if wt_fp != base_fp {
+            write_stderr_safe("Note: using working-tree pdd.json (verify differs from base)\n");
         }
         wt_verify
+    };
+    let trust_base_blocked = trust_base && !not_proved_reasons.is_empty();
+
+    let (timeout_ms, timeout_label_mins) = match resolve_timeout_ms(
+        active_verify
+            .timeout_minutes()
+            .unwrap_or(req.timeout_minutes),
+        opts,
+    ) {
+        Ok(value) => value,
+        Err(out) => return out,
     };
 
     let mut config_errors: Vec<String> = active_verify.errors().to_vec();
@@ -794,6 +740,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     let matched_checks: Vec<(&VerifyPathRecipe, Vec<String>)> = active_verify
         .checks()
         .iter()
+        .filter(|_| opts.focused_command.is_none())
         .filter_map(|chk| {
             let files: Vec<String> = collected
                 .touched_files
@@ -805,48 +752,46 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         })
         .collect();
 
-    let changed_test_files: Vec<String> = active_touched
-        .iter()
-        .filter(|p| is_changed_test_file(p))
-        .cloned()
-        .collect();
-    let deleted_test_files: Vec<String> = collected
-        .spotlight_entries
-        .iter()
-        .filter_map(|e| {
-            let deleted_test = (e.status == "D" && is_changed_test_file(&e.old_path))
-                || (e.status.starts_with('R')
-                    && is_changed_test_file(&e.old_path)
-                    && !is_changed_test_file(&e.new_path));
-            deleted_test.then(|| e.old_path.clone())
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let changed_code_files: Vec<String> = collected
-        .touched_files
-        .iter()
-        .filter(|p| is_code_or_test_file(p) && !is_changed_test_file(p))
-        .cloned()
-        .collect();
-
+    let skip_by_test_paths = !active_verify.matches_test_paths(&collected.touched_files);
+    let explicit_test_selected =
+        !opts.focused && !skip_by_test_paths && active_verify.test_cmd().is_some();
+    let prompt_only = !collected.touched_files.is_empty()
+        && matched_checks.is_empty()
+        && !explicit_test_selected
+        && opts.focused_command.is_none()
+        && active_verify.formal_command().is_none()
+        && collected.touched_files.iter().all(|path| {
+            is_prompt_space_file(&root, &base_sha, path, deleted_set.contains(path.as_str()))
+        });
+    let test_selected = !opts.focused && !skip_by_test_paths && !prompt_only;
     let scrubbed_env = scrub_child_env(req.env);
     let exec_cfg = ExecConfig::with_timeout_ms(timeout_ms, true);
-    let cap_env_hash: HashMap<String, String> = req
-        .env
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let all_needs: Vec<String> = matched_checks
-        .iter()
-        .flat_map(|(c, _)| c.needs().iter().cloned())
-        .collect();
-    let cap_state = detect_host_capabilities(&all_needs, Some(&cap_env_hash));
-
-    let commands_blocked = !shadow_bins.is_empty()
-        || (trust_base && !untrusted_files.is_empty())
-        || trust_base_blocked
-        || config_blocked;
+    let mut commands_blocked = !lint_ok || !diff_ok || trust_base_blocked || config_blocked;
+    let mut proof_worktrees = None;
+    let mut execution_path = root.clone();
+    let mut isolation_env = None;
+    if !commands_blocked && opts.isolated && !prompt_only {
+        let path = ProofWorktrees::new(&root).and_then(|mut worktrees| {
+            let path = worktrees.isolated_head(
+                head_sha.as_deref().unwrap_or("HEAD"),
+                &base_sha,
+                opts.include_untracked,
+            )?;
+            proof_worktrees = Some(worktrees);
+            Ok(path)
+        });
+        match path {
+            Ok(path) => {
+                isolation_env = Some(execution_env(&root, &path, &scrubbed_env));
+                execution_path = path;
+            }
+            Err(error) => {
+                not_proved_reasons.push(format!("[worktree-isolation] {error}"));
+                commands_blocked = true;
+            }
+        }
+    }
+    let command_env = isolation_env.as_ref().unwrap_or(&scrubbed_env);
     let mut check_results: Vec<CheckRunResult> = Vec::new();
     let mut test_result: Option<Value> = None;
     let mut test_tier_meta: Option<(String, bool, bool)> = None;
@@ -854,22 +799,59 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     let mut test_skipped_reason: Option<String> = None;
     let mut formal_result: Option<Value> = None;
     let mut formal_failed_msg: Option<String> = None;
-    let mut full_test_ran = false;
-    let mut focused_cmd_ran = false;
-    let mut unverified_changed_tests: Vec<String> = Vec::new();
-    let mut uncovered_focused_files: Vec<String> = Vec::new();
-    let mut uncovered_changed_files: Vec<String> = Vec::new();
-
-    let default_test_cmd = if config_blocked {
-        None
-    } else {
-        active_verify
-            .test_cmd()
-            .map(String::from)
-            .or_else(|| detect_repo_test_command_with_env(&root, req.env))
-    };
+    let mut default_test_cmd = active_verify.test_cmd().map(String::from);
+    if !commands_blocked && test_selected && default_test_cmd.is_none() {
+        if trust_base {
+            let base_tree = match proof_worktrees.as_mut() {
+                Some(worktrees) => worktrees.add("base", &base_sha),
+                None => ProofWorktrees::new(&root).and_then(|mut worktrees| {
+                    let path = worktrees.add("base", &base_sha)?;
+                    proof_worktrees = Some(worktrees);
+                    Ok(path)
+                }),
+            };
+            match base_tree {
+                Ok(path) => {
+                    let detect_env = execution_env(&root, &path, &scrubbed_env);
+                    default_test_cmd = detect_repo_test_command_with_env(&path, &detect_env);
+                    if default_test_cmd.is_some()
+                        && collected
+                            .touched_files
+                            .iter()
+                            .any(|path| is_test_runner_input(path))
+                    {
+                        commands_blocked = true;
+                        not_proved_reasons.push(
+                            "[trust-base-test-discovery] Automatic runner inputs changed; review the changes or declare verify.test on the base branch.".to_string(),
+                        );
+                    }
+                }
+                Err(error) => {
+                    commands_blocked = true;
+                    not_proved_reasons.push(format!("[trust-base-test-discovery] {error}"));
+                }
+            }
+        } else {
+            default_test_cmd = detect_repo_test_command_with_env(&execution_path, command_env);
+        }
+    }
+    if active_verify.formal_command().is_some() {
+        write_stderr_safe("Move verify.formal_command into verify.checks[]\n");
+    }
 
     if !commands_blocked {
+        let mut cap_env_hash: HashMap<String, String> = command_env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Some(overrides) = req.env.get("PDD_CAPABILITIES") {
+            cap_env_hash.insert("PDD_CAPABILITIES".to_string(), overrides.clone());
+        }
+        let all_needs: Vec<String> = matched_checks
+            .iter()
+            .flat_map(|(check, _)| check.needs().iter().cloned())
+            .collect();
+        let cap_state = detect_host_capabilities(&all_needs, Some(&cap_env_hash));
         // 4a. Run matched `verify.checks[]` / `verify.paths[]`.
         for (chk, matched_files) in &matched_checks {
             let tier = classify_verify_path_tier(chk.tier(), chk.scope()).to_string();
@@ -904,7 +886,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                 });
                 continue;
             }
-            let r = exec_shell(chk.run(), &root, &scrubbed_env, &exec_cfg);
+            let r = exec_shell(chk.run(), &execution_path, command_env, &exec_cfg);
             let status = if r.timed_out {
                 not_proved_reasons.push(format!(
                     "Check \"{}\" timed out after {timeout_label_mins} min (`{}`); rerun with --timeout MIN. Log tail: {}",
@@ -988,29 +970,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             completed_phases.push(json!({ "phase": "checks", "status": status_str }));
         }
 
-        // 4b. Run focused command OR scoped `verify.test` / auto-detected runner.
-        let is_test_covered_by_passed_check = |test_file: &str| {
-            check_results.iter().any(|c| {
-                c.status == "proved"
-                    && c.matched_files.iter().any(|m| m == test_file)
-                    && check_command_covers_test_file(&c.run, test_file)
-            })
-        };
-        let all_changed_tests_covered_by_checks = deleted_test_files.is_empty()
-            && changed_test_files
-                .iter()
-                .all(|t| is_test_covered_by_passed_check(t));
-
-        // Never skip `verify.test` via `verify.test_paths` when a changed or deleted test
-        // file lacks passing test-executing check coverage.
-        let skip_by_test_paths = !opts.focused
-            && !active_verify.test_paths().is_empty()
-            && !active_verify.matches_test_paths(&collected.touched_files)
-            && all_changed_tests_covered_by_checks;
-
+        // Run the requested or selected repository command.
         if let Some(ref focused_cmd) = opts.focused_command {
-            focused_cmd_ran = true;
-            let r = exec_shell(focused_cmd, &root, &scrubbed_env, &exec_cfg);
+            let r = exec_shell(focused_cmd, &execution_path, command_env, &exec_cfg);
             let test_np = r.timed_out || r.signal_terminated || r.missing_runner;
             record_test_outcome(
                 focused_cmd,
@@ -1022,7 +984,14 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             );
             test_result = Some(command_result_json(focused_cmd, &r, true));
             test_tier_meta = Some((focused_cmd.clone(), r.ok, test_np));
+        } else if prompt_only {
+            test_skipped_reason = Some(PROMPT_ONLY_SUMMARY.to_string());
         } else if opts.focused {
+            if matched_checks.is_empty() && active_verify.formal_command().is_none() {
+                not_proved_reasons.push(
+                    "[focused-no-checks-matched] No declared check matched this diff.".to_string(),
+                );
+            }
             test_skipped_reason = Some("--focused skipped repo-wide verify.test".to_string());
             completed_phases.push(json!({
                 "phase": "test",
@@ -1037,8 +1006,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                 "reason": "test_paths"
             }));
         } else if let Some(ref tc) = default_test_cmd {
-            full_test_ran = true;
-            let r = exec_shell(tc, &root, &scrubbed_env, &exec_cfg);
+            let r = exec_shell(tc, &execution_path, command_env, &exec_cfg);
             let test_np = r.timed_out || r.signal_terminated || r.missing_runner;
             record_test_outcome(
                 tc,
@@ -1059,7 +1027,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
 
         // 4b-formal. Execute configured `verify.formal_command` (never silently skip it).
         if let Some(formal_cmd) = active_verify.formal_command() {
-            let r = exec_shell(formal_cmd, &root, &scrubbed_env, &exec_cfg);
+            let r = exec_shell(formal_cmd, &execution_path, command_env, &exec_cfg);
             record_formal_outcome(
                 formal_cmd,
                 &r,
@@ -1069,73 +1037,6 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                 &mut completed_phases,
             );
             formal_result = Some(command_result_json(formal_cmd, &r, false));
-        }
-
-        // 4c. Require execution evidence for changed/deleted test files and uncovered code edits.
-        if !full_test_ran && !focused_cmd_ran {
-            let mut unverified_set: BTreeSet<String> = changed_test_files
-                .iter()
-                .filter(|t| !is_test_covered_by_passed_check(t))
-                .cloned()
-                .collect();
-            for dt in &deleted_test_files {
-                unverified_set.insert(dt.clone());
-            }
-            unverified_changed_tests = unverified_set.into_iter().collect();
-            if !unverified_changed_tests.is_empty() {
-                let detail = format_teaching_detail(
-                    &format!(
-                        "Changed or deleted test file(s) were not verified because repo-wide verify.test was skipped and no passing test-executing verify.checks/verify.paths entry covers them: {}",
-                        unverified_changed_tests.join(", ")
-                    ),
-                    "Add a test-executing verify.checks/verify.paths entry matching these test file(s), pass --trust-worktree --focused CMD for local iteration, or rerun without --focused",
-                    "pdd prove",
-                );
-                not_proved_reasons.push(format!("[unverified-changed-tests] {detail}"));
-            }
-            let matched_check_files: HashSet<&str> = matched_checks
-                .iter()
-                .flat_map(|(_, files)| files.iter().map(String::as_str))
-                .collect();
-            let uncovered_code_files: Vec<String> = changed_code_files
-                .iter()
-                .filter(|f| !matched_check_files.contains(f.as_str()))
-                .cloned()
-                .collect();
-            if opts.focused {
-                uncovered_focused_files = uncovered_code_files;
-                if matched_checks.is_empty() && !changed_code_files.is_empty() {
-                    let detail = format_teaching_detail(
-                        "--focused skipped repo-wide verify.test, but no verify.checks/verify.paths entry matched the changed code/test files",
-                        "Add a matching verify.checks/verify.paths entry, pass --focused CMD, or rerun without --focused to run verify.test",
-                        "pdd prove",
-                    );
-                    not_proved_reasons.push(format!("[focused-no-checks-matched] {detail}"));
-                } else if !uncovered_focused_files.is_empty() {
-                    let detail = format_teaching_detail(
-                        &format!(
-                            "--focused skipped repo-wide verify.test, but changed code file(s) have no matching verify.checks/verify.paths entry: {}",
-                            uncovered_focused_files.join(", ")
-                        ),
-                        "Add matching verify.checks/verify.paths entries for all changed code files, pass --focused CMD, or rerun without --focused to run verify.test",
-                        "pdd prove",
-                    );
-                    not_proved_reasons.push(format!("[focused-uncovered-files] {detail}"));
-                }
-            } else if !uncovered_code_files.is_empty() {
-                uncovered_changed_files = uncovered_code_files;
-                let reason_prefix = if skip_by_test_paths {
-                    "Changed code file(s) fell outside verify.test_paths and had no matching verify.checks/verify.paths entry"
-                } else {
-                    "Changed code file(s) were not covered by verify.test or any matching verify.checks/verify.paths entry"
-                };
-                let detail = format_teaching_detail(
-                    &format!("{reason_prefix}: {}", uncovered_changed_files.join(", ")),
-                    "Expand verify.test_paths or add matching verify.checks/verify.paths entries in pdd.json so every changed code file is verified",
-                    "pdd prove",
-                );
-                not_proved_reasons.push(format!("[uncovered-changed-files] {detail}"));
-            }
         }
     }
 
@@ -1161,7 +1062,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         ));
     }
 
-    let (outcome, exit_code) = if !failed_errors.is_empty() {
+    let (outcome, exit_code) = if trust_base_blocked && !config_blocked {
+        (OUTCOME_NOT_PROVED, EXIT_NOT_PROVED)
+    } else if !failed_errors.is_empty() {
         (OUTCOME_FAILED, EXIT_FAILED)
     } else if !not_proved_reasons.is_empty() {
         (OUTCOME_NOT_PROVED, EXIT_NOT_PROVED)
@@ -1187,7 +1090,6 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         })
         .collect();
     let proof_tiers = summarize_proof_tiers(test_tier_input.as_ref(), &check_tier_inputs);
-    let proof_tiers_line = format_proof_tiers_line(&proof_tiers);
 
     let config_source: Option<String> = if active_verify.is_configured() || config_blocked {
         active_verify.source().map(String::from)
@@ -1222,23 +1124,14 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     if !untrusted_files.is_empty() {
         rec.insert("untrustedFiles".into(), json!(untrusted_files));
     }
-    if !unverified_changed_tests.is_empty() {
-        rec.insert(
-            "unverifiedChangedTests".into(),
-            json!(unverified_changed_tests),
-        );
+    rec.insert("trustMode".into(), json!(trust_mode));
+    rec.insert("timeoutMinutes".into(), json!(timeout_label_mins));
+    rec.insert("isolated".into(), json!(isolation_env.is_some()));
+    if live_runbook {
+        rec.insert("liveTestRunbook".into(), json!(LIVE_RUNBOOK));
     }
-    if !uncovered_focused_files.is_empty() {
-        rec.insert(
-            "uncoveredFocusedFiles".into(),
-            json!(uncovered_focused_files),
-        );
-    }
-    if !uncovered_changed_files.is_empty() {
-        rec.insert(
-            "uncoveredChangedFiles".into(),
-            json!(uncovered_changed_files),
-        );
+    if prompt_only && exit_code == EXIT_PROVED {
+        rec.insert("summary".into(), json!(PROMPT_ONLY_SUMMARY));
     }
     rec.insert("touchedFiles".into(), json!(collected.touched_files));
     rec.insert("completedPhases".into(), json!(completed_phases));
@@ -1308,7 +1201,12 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     )];
     step_lines.extend(cli_version_check.warning_lines("  ⚠ CLI version: ", "    fix: "));
     if lint_ok {
-        step_lines.push("  ✓ Lint clean".to_string());
+        let label = if prompt_only && exit_code == EXIT_PROVED {
+            PROMPT_ONLY_SUMMARY
+        } else {
+            "Lint clean"
+        };
+        step_lines.push(format!("  ✓ {label}"));
     } else {
         let n = lint_errors.len();
         step_lines.push(format!(
@@ -1325,40 +1223,34 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         } else {
             step_lines.push(format!("  ✗ Tests {cmd} failed"));
         }
-    } else if let Some(ref skip_reason) = test_skipped_reason {
+    } else if let Some(skip_reason) = test_skipped_reason.as_ref().filter(|_| !prompt_only) {
         step_lines.push(format!("  – Tests skipped ({skip_reason})"));
     } else if commands_blocked {
         step_lines.push("  – Tests withheld".to_string());
     } else if default_test_cmd.is_some() {
         step_lines.push("  – Tests not run".to_string());
-    } else {
+    } else if !prompt_only {
         step_lines.push("  – Tests none detected".to_string());
     }
 
-    if check_results.is_empty() {
-        step_lines.push("  – Checks none matched".to_string());
-    } else {
-        let ok_n = check_results
-            .iter()
-            .filter(|c| c.status == "proved")
-            .count();
-        let fail_n = check_results
-            .iter()
-            .filter(|c| c.status == "failed")
-            .count();
-        let total = check_results.len();
-        if fail_n > 0 {
-            step_lines.push(format!(
-                "  ✗ Checks {ok_n}/{total} passed ({fail_n} failed)"
-            ));
-        } else if ok_n == total {
-            step_lines.push(format!(
-                "  ✓ Checks {total} check{} passed",
-                if total == 1 { "" } else { "s" }
-            ));
-        } else {
-            step_lines.push(format!("  – Checks {ok_n}/{total} passed"));
-        }
+    for check in &check_results {
+        let marker = match check.status.as_str() {
+            "proved" => "✓",
+            "failed" => "✗",
+            _ => "–",
+        };
+        let duration = check
+            .duration_ms
+            .map(|ms| format!(" {:.1}s", ms as f64 / 1000.0))
+            .unwrap_or_default();
+        let exit = check
+            .exit_code
+            .map(|code| format!(", exit {code}"))
+            .unwrap_or_default();
+        step_lines.push(format!(
+            "  {marker} {} [{}]{duration} ({:?}{exit})",
+            check.id, check.tier, check.run
+        ));
     }
     if let Some(fr) = receipt.get("formal").filter(|v| v.is_object()) {
         let cmd = fr.get("command").and_then(Value::as_str).unwrap_or("");
@@ -1371,10 +1263,6 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         }
     } else if commands_blocked && active_verify.formal_command().is_some() {
         step_lines.push("  – Formal withheld".to_string());
-    }
-
-    if opts.verbose {
-        step_lines.push(proof_tiers_line);
     }
 
     emit_verify_outcome_text(

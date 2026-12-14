@@ -4,9 +4,7 @@ use pdd_lint::ai_lint::{
     AdaptiveAiLintRequest, AiLintModelRunner, AiLintTarget, VerifierDecision, MAX_AI_LINT_FINDINGS,
     REVIEW_CHECKLISTS,
 };
-use pdd_lint::rules::diff_spotlight::{
-    detect_shadow_binaries, format_shadow_binary_error, match_shadow_bin_path, run_diff_spotlight,
-};
+use pdd_lint::rules::diff_spotlight::run_diff_spotlight;
 use pdd_lint::rules::prompt_rules::{
     collect_markdown_integrity_findings, collect_prompt_dependency_findings_with_root,
 };
@@ -201,31 +199,7 @@ fn pr3765_local_lint_refuses_step_ref_inside_scenario_checks() {
 }
 
 #[test]
-fn pr3761_diff_shadow_bin_labels_untracked_venv_honestly() {
-    let m = match_shadow_bin_path(".venv/bin/pytest").expect("match");
-    assert_eq!(m.kind(), "venv");
-    assert_eq!(m.ignore_dir(), ".venv/");
-    assert_eq!(m.prefix(), ".venv/bin/");
-
-    let untracked_err =
-        format_shadow_binary_error(".venv/bin/pytest", Some("untracked"), "pdd prove");
-    assert!(untracked_err
-        .formatted()
-        .contains("Untracked shadow binary"));
-    assert!(untracked_err
-        .formatted()
-        .contains("Add \".venv/\" to .gitignore"));
-    assert!(!untracked_err.formatted().contains("Git-tracked"));
-
-    let tracked_err = format_shadow_binary_error(".venv/bin/pytest", Some("tracked"), "pdd prove");
-    assert!(tracked_err
-        .formatted()
-        .contains("Git-tracked shadow binary"));
-    assert!(tracked_err
-        .formatted()
-        .contains("git rm -r --cached .venv/"));
-
-    // End-to-end git repo with untracked .venv/bin/python
+fn diff_lint_leaves_shadow_bin_check_to_prove() {
     let dir = tempdir().expect("tempdir");
     let root = dir.path();
     git(root, &["init", "-q", "-b", "main"]);
@@ -236,21 +210,7 @@ fn pr3761_diff_shadow_bin_labels_untracked_venv_honestly() {
     fs::create_dir_all(root.join(".venv/bin")).unwrap();
     fs::write(root.join(".venv/bin/python"), "#!/bin/sh\necho fake\n").unwrap();
 
-    let hits = detect_shadow_binaries(Some(root), &[], Some("HEAD"));
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].path(), ".venv/bin/python");
-    assert_eq!(hits[0].source(), "untracked");
-
-    let diff_res = run_diff_spotlight(root, Some("HEAD"), None);
-    assert!(
-        diff_res.ok(),
-        "shadow-bin checks run in prove/verify-gate, not diff_spotlight"
-    );
-
-    // Unit check for match_shadow_bin_path on nested venv path
-    let nested =
-        match_shadow_bin_path("services/api/.venv/bin/pytest").expect("nested venv shadow bin");
-    assert_eq!(nested.kind(), "venv");
+    assert!(run_diff_spotlight(root, Some("HEAD"), None).ok());
 }
 
 struct MockAiRunner {

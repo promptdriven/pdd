@@ -187,11 +187,11 @@ Zero network, zero AI, native compiled Rust:
 |---|---|
 | `pdd lint` | Runs fast offline structural, SVG, and scenario checks (`--ai` adds advisory AI review). |
 | `pdd draw` | Renders `<stem>.prompt.svg` cards offline (`--check` verifies freshness). |
-| `pdd status` | Shows prompts, Stories, tests, ownership, and `verify.paths` offline. |
+| `pdd status` | Shows prompts, Stories, tests, ownership, and `verify.checks` offline. |
 | `pdd owner` | Shows which prompt owns each code file from its top-of-file owner line. |
 | `pdd migrate` | Moves owners from `pdd-bindings.json` into file comments and removes the list. |
 | `pdd doctor` | Checks Node.js >= 22.16.0, installs, skills, MCP configs, and local `gh` sign-in. |
-| `pdd prove` | Runs offline diff lint, merge-base trusted real-path checks, and repo tests on your code. |
+| `pdd prove` | Runs offline diff lint, matched real-path checks, and repository tests using your working-tree configuration. |
 | `pdd init` | Adds the four-line Prompt Space block to `AGENTS.md`/`CLAUDE.md` and `.prompt.svg` rules to `.gitattributes`. |
 | `pdd autopilot` | Prints a quick offline Autopilot setup and runner guide. |
 | `pdd help` | Shows CLI help (`pdd help all` lists every command). |

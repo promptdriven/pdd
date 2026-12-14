@@ -34,6 +34,8 @@ pub struct ProveRequest<'a> {
 
 #[derive(Debug, Clone, Default)]
 pub struct ProveOptions {
+    pub contrast: bool,
+    pub isolated: bool,
     /// Bare `--focused` skips repo-wide `verify.test` and runs matched checks.
     /// Combined with `focused_command`, runs that focused command directly.
     pub focused: bool,

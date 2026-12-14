@@ -64,6 +64,8 @@ For example: if a prompt links `../../contracts/cli.md#missing` on line `22`, li
 
 For example: when `pdd prove` runs with `enforce_base_trust: true`, disabling a rule in the working tree's `pdd.json` cannot weaken the merge-base rule set.
 
+The proof runner owns enforcement against lint overrides changed on a branch and shadow binaries. The lint loader supplies the selected config and validation errors.
+
 It says no when:
 
 - `pdd.json` contains malformed JSON or unknown/invalid lint rule settings → `lint-config-invalid`

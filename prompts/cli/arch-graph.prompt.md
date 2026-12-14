@@ -20,7 +20,7 @@ Offline lint, AI review, and human reviewers all need the same ground-truth map 
 |---|---|---|---|---|
 | `derive_arch_graph` | `{ files: text[], read, read_head }` | [ArchGraphSnapshot](../../contracts/lint-and-prove.md#archgraphsnapshot) | — | `file-owner.header_entries` |
 | `format_arch_graph` | `{ graph: ArchGraphSnapshot }` | `{ json: text }` | — | — |
-| `run_arch_graph` | `{ cwd: text, no_git: bool }` | `{ exit_code: int, stdout, stderr }` | `list_files_failed` | `derive_arch_graph`, `format_arch_graph`, `git.files`, `fs.read` |
+| `run_arch_graph` | `{ cwd: text, no_git: bool }` | `{ exit_code: int, stdout, stderr }` | `list_files_failed` | `git.files`, `fs.read` |
 
 ## External ports
 

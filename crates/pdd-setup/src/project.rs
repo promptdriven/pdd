@@ -1,7 +1,7 @@
 // Prompt: prompts/cli/project-setup.prompt.md
 
+use pdd_core::test_runner::detect_repo_test_command;
 use pdd_infra::fs_safe::open_options_mode;
-use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::git::git_root;
 use pdd_infra::subprocess::lookup_env_ci;
 use std::collections::{BTreeMap, HashSet};
@@ -61,92 +61,28 @@ pub fn detect_project_stack(root: &Path) -> ProjectStack {
     }
     let has = |name: &str| root.join(name).exists();
 
-    if has("package.json") {
-        let pkg = read_json_object_quiet(&root.join("package.json"));
-        let raw_test = pkg
-            .as_ref()
-            .and_then(|o| o.get("scripts"))
-            .and_then(|s| s.as_object())
-            .and_then(|s| s.get("test"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        let has_real_test =
-            !raw_test.is_empty() && !raw_test.to_ascii_lowercase().contains("no test specified");
-        let pm = if has("pnpm-lock.yaml") {
-            "pnpm"
-        } else if has("yarn.lock") {
-            "yarn"
-        } else if has("bun.lock") || has("bun.lockb") {
-            "bun"
-        } else {
-            "npm"
-        };
-        let language = if has("tsconfig.json") {
+    let language = if has("package.json") {
+        Some(if has("tsconfig.json") {
             "typescript"
         } else {
             "javascript"
-        };
-        return ProjectStack {
-            language: Some(language.to_string()),
-            test_command: has_real_test.then(|| format!("{pm} test")),
-        };
-    }
-
-    if has("pyproject.toml") || has("pytest.ini") || has("setup.py") {
-        let cmd = if has("uv.lock") {
-            "uv run pytest"
-        } else {
-            "pytest"
-        };
-        return ProjectStack {
-            language: Some("python".to_string()),
-            test_command: Some(cmd.to_string()),
-        };
-    }
-    if has("go.mod") {
-        return ProjectStack {
-            language: Some("go".to_string()),
-            test_command: Some("go test ./...".to_string()),
-        };
-    }
-    if has("Cargo.toml") {
-        return ProjectStack {
-            language: Some("rust".to_string()),
-            test_command: Some("cargo test".to_string()),
-        };
-    }
-    if has("Gemfile") {
-        let cmd = if has(".rspec") {
-            "bundle exec rspec"
-        } else {
-            "bundle exec rake test"
-        };
-        return ProjectStack {
-            language: Some("ruby".to_string()),
-            test_command: Some(cmd.to_string()),
-        };
-    }
-    if has("pom.xml") {
-        return ProjectStack {
-            language: Some("java".to_string()),
-            test_command: Some("mvn test".to_string()),
-        };
-    }
-    if has("build.gradle") || has("build.gradle.kts") {
-        let cmd = if has("gradlew") {
-            "./gradlew test"
-        } else {
-            "gradle test"
-        };
-        return ProjectStack {
-            language: Some("java".to_string()),
-            test_command: Some(cmd.to_string()),
-        };
-    }
+        })
+    } else if has("pyproject.toml") || has("pytest.ini") || has("setup.py") {
+        Some("python")
+    } else if has("go.mod") {
+        Some("go")
+    } else if has("Cargo.toml") {
+        Some("rust")
+    } else if has("Gemfile") {
+        Some("ruby")
+    } else if has("pom.xml") || has("build.gradle") || has("build.gradle.kts") {
+        Some("java")
+    } else {
+        None
+    };
     ProjectStack {
-        language: None,
-        test_command: None,
+        language: language.map(String::from),
+        test_command: detect_repo_test_command(root),
     }
 }
 

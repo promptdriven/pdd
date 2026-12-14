@@ -33,6 +33,13 @@ Give a fresh challenger only the prompt, Stories, linked contracts, and cited so
 
 For non-trivial Code Space changes, give a strictly read-only reviewer only clean file paths (`git diff`, owning prompts/Stories, harness outputs, and the Fresh Verifier's Deliberate-Break Probe result — zero Builder chat history). The reviewer never edits files; it inspects every changed Story in full (flagging leaked implementation code or internal plumbing while allowing exact user-visible values and short examples), verifies AC1 exercises the real user surface with 1-to-1 criterion coverage, and checks whether an empty stub or weakened test could pass.
 
+### Production entrypoint reachability
+
+- Trace each new module from a real production caller. A module exercised solely by tests needs production wiring or removal.
+- Follow optional dependencies through the production constructor. Check that defaults such as `None` and fallback paths leave the feature reachable.
+- Follow the native adapter on a real host. An emulator stub or Robolectric bypass cannot supply evidence for an OS boundary.
+- Trace telemetry fields back to runtime measurements or events. A hardcoded value cannot demonstrate that the feature ran.
+
 ## 5. Brownfield convergence guardrails
 
 Applies when auditing prompts for an existing codebase whose code is not regenerated yet:

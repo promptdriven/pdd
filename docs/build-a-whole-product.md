@@ -97,7 +97,7 @@ Under `## Dependencies` inside each prompt's `<details>` spine, link only the ex
      pdd test --journeys J1
      ```
 
-   - Wire real persistence, auth/CSRF/clock perimeters, and startup commands through `kind: native-only` boundary specs, add at least one unmocked cross-part journey recipe to `pdd.json` `verify.paths`, and verify the real built system with:
+   - Wire real persistence, auth/CSRF/clock perimeters, and startup commands through `kind: native-only` boundary specs, add at least one unmocked cross-part journey recipe to `pdd.json` `verify.checks`, and verify the real built system with:
 
      ```sh
      pdd prove --base origin/main

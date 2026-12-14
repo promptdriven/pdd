@@ -10,7 +10,7 @@ PDD provides two bundled skills installed globally by `pdd setup`:
 | Mode | Use it for |
 |---|---|
 | `product` | Plan a multi-part product with `product/map.md`, `product/plan.md`, `product/architecture.md`, shared topic contracts in `contracts/`, and cross-part journeys (`pdd test --journeys`). |
-| `bug` | Broken behavior: reproduce first with a failing test, check ownership, fix the owning prompt (when needed) and code, and prove base-vs-head contrast with `pdd prove`. |
+| `bug` | Broken behavior: reproduce first with a failing test, check ownership, fix the owning prompt (when needed) and code, and prove base-vs-head contrast with `pdd prove contrast`. |
 | `feature` | New or changed behavior: author or update the owning prompt, `.prompt.svg` card, `.ui.svg` mockup (for UI), Story, tests, and implementation. |
 | `small-change` | Non-product paths only (docs, guides, config, CI, lockfiles, or test maintenance — `0` owned or product files touched). |
 
@@ -24,7 +24,7 @@ Open **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** in your repo
 /pdd Update the README installation steps.
 ```
 
-1. **Orient offline:** The agent runs `pdd status --json` (and `pdd owner <file...>` for planned files) to inspect prompts, Stories, tests, ownership headers, and `pdd.json` `verify.paths`.
+1. **Orient offline:** The agent runs `pdd status --json` (and `pdd owner <file...>` for planned files) to inspect prompts, Stories, tests, ownership headers, and `pdd.json` `verify.checks`.
 2. **Load only the needed references on demand:**
    - [`skills/pdd/references/prompting.md`](../skills/pdd/references/prompting.md): module ownership, `<details>` spine, `// Prompt:` headers, ports/CLI, and `kind: native-only`.
    - [`skills/pdd/references/stories.md`](../skills/pdd/references/stories.md): Stories (`user_stories/*.md`), compact scenario JSON (`tests/*.json`), simulation bindings, and `--live-local`.
@@ -43,9 +43,15 @@ Open **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** in your repo
    - Share the 1-screen Story/cases summary and real check/live results in chat or GitHub PR review, then wait for the person's approval before Code Space. Never invent a person's decision.
 6. **Build, prove, and review:**
    - Implement code from the approved prompts and keep top-of-file owner lines current (`pdd status --changed --check`).
-   - Run `pdd prove --base origin/main` to verify offline diff lint, diff hygiene, merge-base trusted `verify.checks` (alias `verify.paths`) recipes, and native repository tests. Merge-base trust is enforced by default (`--trust-worktree` opts out while editing local verification recipes; `--trust-base` is an explicit alias), and every command runs under a 10-minute default wall-clock `--timeout` (accepting `1`–`120` minutes) with clean process-group teardown on timeout or interruption. For bug fixes, prove base-vs-head contrast with `pdd prove --base origin/main --test "CMD" --expect "DEFECT_TEXT"`.
+   - Run `pdd prove --base origin/main` for offline diff lint, diff hygiene, matched `verify.checks`, and native repository tests. Use `--isolated` to run in a disposable Git worktree. CI and Autopilot can enforce merge-base config with `--trust-base`. For bug fixes, run `pdd prove contrast --base origin/main --test "CMD" --expect "DEFECT_TEXT"`.
    - On non-trivial changes, run a writable Fresh Verifier (with a Deliberate-Break Probe) plus a Blind Read-Only Reviewer using clean file paths only.
    - Open one PR when ready (or a staged prompt PR when `product/plan.md` sets `Through: prompt-pr`); merge only on an explicit human request under [Prompting guide §5](../skills/pdd/references/prompting.md#5-expected-values-approvals-and-merges).
+
+## Live testing
+
+1. Put safe local live tests in `verify.checks` or the native suite. Use localhost and temporary state or `HOME` so they can run unattended without personal credentials or external spend.
+2. Run heavy emulators and OS matrices in CI. For a check that also runs on a capable local host, declare its `needs` in `verify.checks`. A matched check with a missing capability reports `Not proved`.
+3. Use a repository-authored `.pdd/live-test.md` for credentialed, staging, or paid tests. Document isolated state and test accounts, read-only smoke commands, a `## Do not run` section, and steps that need human approval. When that file exists, `pdd prove` prints a reminder and leaves execution to the person or agent following the runbook.
 
 ## Two ways to run PDD
 
@@ -141,7 +147,7 @@ flowchart LR
 - The phone and barista board dial the server; the server never dials devices.
 ````
 
-Cross-part journeys live in `user_stories/journeys/J1-<slug>.md` with paired `tests/J1.json` and are checked with `pdd test --journeys [J1]` in Prompt Space and unmocked `verify.paths` recipes via `pdd prove` in Code Space. See [Build a whole product](build-a-whole-product.md) and the [product reference](../skills/pdd/references/product.md).
+Cross-part journeys live in `user_stories/journeys/J1-<slug>.md` with paired `tests/J1.json` and are checked with `pdd test --journeys [J1]` in Prompt Space and unmocked `verify.checks` recipes via `pdd prove` in Code Space. See [Build a whole product](build-a-whole-product.md) and the [product reference](../skills/pdd/references/product.md).
 
 ## Where skills live
 

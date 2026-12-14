@@ -981,6 +981,7 @@ dependencies = [
  "chrono",
  "dirs",
  "hex",
+ "pdd-core",
  "pdd-infra",
  "regex",
  "reqwest",

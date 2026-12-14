@@ -1335,7 +1335,7 @@ fn proof_lint_retains_base_ignores_and_denials_and_accepts_stronger_denials() {
         trusted.untrusted_config_overrides(),
         ["lint.ignore_paths:tests/**"]
     );
-    assert!(trusted
+    assert!(!trusted
         .findings()
         .iter()
         .any(|f| f.code() == "lint-config-untrusted"));

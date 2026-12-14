@@ -2,12 +2,12 @@
 
 Verifies a Git branch offline using diff-scoped lint, configured project checks, repository tests, and isolated base-vs-head bug-contrast proofs.
 
-Passing tests on a branch mean little if the branch weakened its own checks, broke because a tool was missing, or never failed before a fix. Separating `Proved`, `Failed`, and `Not proved` while trusting merge-base configuration by default keeps every green result honest.
+Passing tests on a branch mean little if the branch weakened its own checks, broke because a tool was missing, or never failed before a fix. Separating `Proved`, `Failed`, and `Not proved` with explicit merge-base trust for CI keeps every green result honest.
 
 **In short**
-- Starts when a person or check runs `pdd prove` for branch verification, or `pdd prove --test CMD --expect TEXT` for a bug-contrast proof.
+- Starts when a person or check runs `pdd prove` for branch verification, or `pdd prove contrast --test CMD --expect TEXT` for a bug-contrast proof.
 - Limits: up to `100` configured checks, `10`-minute default per-step wall-clock timeout (`--timeout` accepts `1` to `120` whole minutes), and tracked files only unless `--include-untracked` is passed.
-- When it says no: bad flags or a non-Git folder exit `2`; lint, diff, or test failures exit `1` (`Failed`); missing runners, signals, timeouts, missing capabilities, dirty worktrees under `--require-clean`, or untrusted edits exit `3` (`Not proved`).
+- When proof stops, the terminal explains the cause. Usage errors exit `2`, failures exit `1`, and incomplete proof exits `3`.
 
 ![Inputs, outputs and dependencies of cli/prove](prove.prompt.svg)
 
@@ -18,12 +18,12 @@ Passing tests on a branch mean little if the branch weakened its own checks, bro
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `parse_verify_config` | `{ raw, source_path: text }` | `{ configured, test, test_paths, trust_files, checks: [VerifyPath](../../contracts/lint-and-prove.md#verifypath)[], errors }` | — | — |
-| `load_verify_config` | `{ root: text, git_ref?: text }` | `{ config, load_status }` | — | `git.show`, `fs.read_file`, `parse_verify_config` |
+| `parse_verify_config` | `{ raw, source_path: text }` | `{ configured, test, test_paths, timeout_minutes, trust_files, formal_command, checks: [VerifyPath](../../contracts/lint-and-prove.md#verifypath)[], errors }` | — | — |
+| `load_verify_config` | `{ root: text, git_ref?: text }` | `{ config, load_status }` | — | `git.show`, `fs.read_file` |
 | `detect_host_capabilities` | `{ required_needs: text[] }` | `{ available, checked }` | — | `host.probe_capability` |
 | `detect_repo_test_command` | `{ root: text, env }` | `text \| null` | — | `fs.read_file`, `host.probe_capability` |
 | `summarize_output` | `{ stdout: text, stderr: text, setup_error: text, timed_out: bool }` | `text` | — | — |
-| `run_prove` | `{ cwd, base?, focused?, trust_worktree?, trust_base?, require_clean?, timeout_minutes?, test?, expect?, json? }` | `{ exit_code: int, outcome: text, receipt?: [ProveReceipt](../../contracts/lint-and-prove.md#provereceipt) }` | `invalid_args`, `not_git_repo` | `repo-hygiene-lint.run_offline_lint`, `git.exec`, `process.spawn` |
+| `run_prove` | `{ cwd, base?, focused?, trust_worktree?, trust_base?, require_clean?, isolated?, timeout_minutes?, contrast?, test?, expect?, json? }` | `{ exit_code: int, outcome: text, receipt?: [ProveReceipt](../../contracts/lint-and-prove.md#provereceipt) }` | `invalid_args`, `not_git_repo` | `repo-hygiene-lint.run_offline_lint`, `git.exec`, `fs.read_file`, `process.spawn` |
 
 ## External ports
 
@@ -45,7 +45,7 @@ Passing tests on a branch mean little if the branch weakened its own checks, bro
 
 ## Sam proves a feature branch
 
-Sam edits `src/billing.rs` on her feature branch and runs `pdd prove`. The verifier finds her local merge base against `main` (`a1b2c3d`) offline and reads `pdd.json` from that merge base. It runs diff-scoped offline lint and diff hygiene checks first. Next it matches `src/billing.rs` to the `billing-unit` check in merge-base `pdd.json`, runs that check, and runs `cargo test`. Every step finishes within the `10`-minute wall-clock limit. It prints `Compared with main (a1b2c3d):` followed by `Proved.` and exits `0`.
+Sam edits `src/billing.rs` on her feature branch and runs `pdd prove`. The verifier finds her local merge base against `main` (`a1b2c3d`) offline and reads her working-tree `pdd.json`. It runs diff-scoped offline lint and diff hygiene checks first. Next it matches `src/billing.rs` to the `billing-unit` check in her `pdd.json`, runs that check, and runs `cargo test`. Every step finishes within the `10`-minute wall-clock limit. It prints `Compared with main (a1b2c3d):` followed by `Proved.` and exits `0`.
 
 ## Three honest outcomes
 
@@ -55,7 +55,7 @@ Sam edits `src/billing.rs` on her feature branch and runs `pdd prove`. The verif
 |---|---|---|
 | Bad flags (`--timeout` outside `1..120`, invalid `--expect-match`, incomplete `--test` and `--expect`, `--overlay` with `--exact-base` or `--no-overlay`, or outside a Git repository) | `Failed` | `2` |
 | Lint error, diff hygiene error (conflict markers, focus markers, or shadow binaries), invalid verify config, or a failing check or test | `Failed` | `1` |
-| Unresolved local base ref, dirty or unknown worktree under `--require-clean`, missing runner (`126`, `127`, or missing-runner output), signal stop (`SIGINT`/`130`, `SIGTERM`/`143`, or exit `129..192`), wall-clock timeout, missing host capability, unverified changed or deleted test files, uncovered code files under `--focused`, unreadable config, or untrusted merge-base edits | `Not proved` | `3` |
+| Unresolved local base ref, dirty or unknown worktree under `--require-clean`, missing runner (`126`, `127`, or missing-runner output), signal stop (`SIGINT`/`130`, `SIGTERM`/`143`, or exit `129..192`), wall-clock timeout, missing host capability, lock or isolation failure, a required test runner with no command, unreadable config, or untrusted merge-base edits | `Not proved` | `3` |
 | Lint, diff hygiene, matched checks, and tests all pass | `Proved` | `0` |
 
 For example: if `pytest` is missing (`exit 127`) during `pdd prove`, the outcome is `Not proved` with `[test-runner-unavailable]` and exit `3`, not `Failed` (`exit 1`).
@@ -64,11 +64,13 @@ For example: if `pytest` is missing (`exit 127`) during `pdd prove`, the outcome
 
 ### `parse_verify_config`
 
-Reads the `verify` section of `pdd.json` into structured test, path-scope, trust-file, and check entries, collecting schema errors instead of throwing.
+Reads the `verify` section of `pdd.json` into structured test, path-scope, timeout, trust-file, and check entries, collecting schema errors instead of throwing.
 
 **Every invalid check entry is recorded in `errors` so broken configuration never silently falls back to auto-detected tests.**
 
-The `verify` object accepts `test` (a nonblank command), `test_paths` (globs deciding when `verify.test` must run), `trust_files` (globs guarding sensitive files under merge-base trust), and `checks` (alias `paths`, up to `100` unique IDs with non-empty `when` globs, nonblank `run`, and optional `needs`, `scope`, and `tier` in `simulated`, `real-host`, or `adversarial`).
+The `verify` object accepts `test` (a nonblank command), `test_paths` (globs deciding when `verify.test` must run), `timeout_minutes` (an integer from `1` through `120`), `trust_files` (globs guarding sensitive files under merge-base trust), and `checks` (alias `paths`, up to `100` unique IDs with non-empty `when` globs, nonblank `run`, and optional `needs`, `scope`, and `tier` in `simulated`, `local-live`, `real-host`, or `adversarial`). The `paths` alias is silent. The compatibility key `formal_command` still runs and prints `Move verify.formal_command into verify.checks[]` as a non-blocking hint. Unrecognized keys in `verify` record schema errors.
+
+For example, the command `echo coffee` on the `coffee` check matches a change to `src/coffee.rs` when that path is in `when`. A `timeout_minutes` value of `25` is accepted and a value of `0` records one error. `verify.paths` selects the same check, and `echo formal` remains an accepted `formal_command`.
 
 For example: declaring `101` items under `verify.checks` records a validation error in `errors` and blocks execution.
 
@@ -122,17 +124,25 @@ For example: when a passing suite prints `=== 12 passed in 0.42s ===` followed b
 
 Runs either the diff-scoped verification pipeline or isolated base-vs-head bug-contrast mode and returns `{ exit_code, outcome, receipt }` in schema `pdd.prove.v2`.
 
-**By default `pdd prove` enforces merge-base trust (`--trust-base` is an explicit alias), and `--trust-worktree` opts into local working-tree config for developer iteration.**
+**Local runs use working-tree configuration and CI can explicitly enforce merge-base trust with `--trust-base`.**
 
-- Merge-base trust: by default (and with `--trust-base`), `pdd prove` reads `verify` config and lint overrides strictly from `git show <base_sha>:pdd.json`, rejects custom `--focused CMD` (`[trust-base-focused-command]`), flags branch edits to `pdd.json` `verify` (`[trust-base-verify-config]`) or lint overrides (`[trust-base-lint-config]`), and withholds commands when touched files match `verify.trust_files` (`[trust-base-files]`). Passing `--trust-worktree` runs against working-tree `pdd.json` and allows custom `--focused CMD`.
-- Worktree scope: compares tracked files against the local merge base (opting untracked files in with `--include-untracked`). Records `proofScope` as `commit`, `working-tree`, or `unknown`. Passing `--require-clean` stops before running any command with `[dirty-worktree]` and exit `3` when uncommitted changes exist; otherwise a green run on a dirty tree warns on `stderr`.
-- Pipeline and focused runs: runs diff-scoped offline lint, diff hygiene (blocking shadow binaries with `[diff-shadow-bin]` before commands run), matched `verify.checks` (alias `verify.paths`), and then `verify.test` (or auto-detected tests). Passing `--focused` skips repo-wide `verify.test`, and `--focused CMD` runs `CMD` directly. Whenever repo-wide tests are skipped, any changed or deleted test file lacking a passing covering check reports `[unverified-changed-tests]`, and uncovered code files under `--focused` report `[focused-no-checks-matched]` or `[focused-uncovered-files]`. `verify.test_paths` skips `verify.test` only when no touched file matches `test_paths` and every changed test file is already covered by a passing check. Default human output leads with `Compared with <base> (<7-char sha>):` and hides `Proof tiers:` unless `--verbose` is passed; `--json` prints the `pdd.prove.v2` receipt.
-- Timeouts, signals, and teardown: every shell command runs in an isolated process group with scrubbed credentials and a `10`-minute default wall-clock timeout (`--timeout` accepts `1` to `120` whole minutes). On timeout, it sends `SIGTERM` to the process group, waits `2` seconds for pipes to close, then sends `SIGKILL` (or terminates the Windows Job Object) so silent grandchildren cannot survive, and returns `Not proved` (`exit 3`) with the recent output tail. External signals (`SIGINT`/`130`, `SIGTERM`/`143`, or exit `129..192`) report `[test-interrupted]` or `[check-interrupted]`, and missing runners (`126`, `127`, or missing-runner output) report `[test-runner-unavailable]` or `[check-runner-unavailable]`.
-- Bug-contrast mode (`--test CMD --expect TEXT`): checks out disposable detached base and head worktrees, mirrors tracked changes plus changed tests and optional `--overlay GLOB` files (unless `--exact-base` or `--no-overlay` is passed), safely symlinks unchanged local dependency folders (`node_modules`, `.venv`, `venv`) when `--setup` and `--exact-base` are omitted, runs `--test` on both worktrees, and always cleans up both worktrees. Matches base failure against `--expect` using `--expect-match` (`substring` default, `regex`, or `exit-nonzero`), returning `Proved` (`exit 0`) only when base fails with the expected match and head passes.
+- Worktree trust is the default and `--trust-worktree` is its compatibility alias. Both accept changes to `verify` and print `Note: using working-tree pdd.json (verify differs from base)` on stderr when its `verify` section differs from the merge base. The receipt records `trustMode: "worktree"`.
+- `--trust-base` reads `verify` and lint overrides strictly from the merge base. It withholds commands on changes to `verify` (`[trust-base-verify-config]`), lint overrides (`[lint-config-untrusted]`), or protected files (`[trust-base-files]`), and rejects a custom `--focused CMD` (`[trust-base-focused-command]`). The receipt records `trustMode: "base"`. A trusted command still tests the branch's code. Protect its runner manifests and scripts with `trust_files`. Auto-detection under base trust selects a command from the merge-base snapshot and withholds it if a root runner input, such as `package.json`, changed.
+- Worktree scope compares tracked files against the local merge base. `--include-untracked` also includes non-ignored untracked files. `proofScope` is `commit`, `working-tree`, or `unknown`. `--require-clean` stops before executing commands with `[dirty-worktree]` and exit `3` on dirty or unknown state. Other green runs warn on stderr when the worktree is dirty.
+- An advisory lock at the current worktree's Git metadata path `pdd-prove.lock` serializes in-place verification. When held, print one waiting message with the holder PID and command and return `Not proved` if the lock is still held after `10` seconds. The operating system releases the lock when its holder exits.
+- `--isolated` runs all proof commands in a disposable detached worktree. It includes tracked edits and deletions, plus non-ignored untracked files with `--include-untracked`. Reuse the contrast worktree machinery. Any reused local dependencies have private writable copies and use the same manifest and lockfile checks as contrast. Clean up even on failure. The receipt records `isolated: true`. The caller's build directories are outside the proof worktree.
+- Run diff-scoped offline lint and diff hygiene first, including `[diff-shadow-bin]`. Run matched checks and then `verify.test` or the detected command when selected. `verify.test_paths` selects full tests by changed path. Bare `--focused` skips full tests and runs matched checks. If there are code edits and no command to run, it reports `Not proved`. `--focused CMD` runs the requested command directly. Receipts report what actually ran, including each command, duration, and exit code.
+- When only prompt, card, Story, contract, documentation, or paired scenario JSON files changed and no repository command was selected by the config or flags, run diff-scoped lint and report `Lint clean · no code files changed` as the receipt `summary` with `Proved` and exit `0` when the gates pass. Use the known file types and discovered scenarios for this shortcut. Shell commands and repository directory names do not imply coverage.
+- Human output leads with `Compared with <base> (<7-char sha>):` and shows each matched check with its status, declared tag, and duration. Do not print tier summaries for unconfigured tiers. Report ongoing commands on stderr with periodic elapsed time. `--json` reserves stdout for one `pdd.prove.v2` receipt.
+- If `.pdd/live-test.md` exists, print `Live-test runbook: .pdd/live-test.md` on stderr and set `liveTestRunbook` in the receipt to `.pdd/live-test.md`. The verifier does not execute the runbook.
+- Timeouts, signals, and teardown: every shell command runs in an isolated process group with scrubbed credentials and a per-step wall-clock timeout selected in order from `--timeout`, `verify.timeout_minutes` in branch verification, and `10` minutes. Explicit and configured values accept `1` to `120` whole minutes. On timeout, it sends `SIGTERM` to the process group, waits `2` seconds for pipes to close, then sends `SIGKILL` (or terminates the Windows Job Object) so descendants in the process group or Job Object cannot survive the timeout, and returns `Not proved` (`exit 3`) with the recent output tail. External signals (`SIGINT`/`130`, `SIGTERM`/`143`, or exit `129..192`) report `[test-interrupted]` or `[check-interrupted]`, and missing runners (`126`, `127`, or missing-runner output) report `[test-runner-unavailable]` or `[check-runner-unavailable]`.
+- Bug-contrast mode (`pdd prove contrast --test CMD --expect TEXT`): checks out disposable detached base and head worktrees, mirrors tracked working-tree changes into head and changed tests plus optional `--overlay GLOB` files into base (unless `--exact-base` or `--no-overlay` is passed), safely symlinks unchanged local dependency folders (`node_modules`, `.venv`, `venv`) when `--setup` and `--exact-base` are omitted, runs `--test` on both worktrees, and always cleans up both worktrees. Matches base failure against `--expect` using `--expect-match` (`substring` default, `regex`, or `exit-nonzero`), returning `Proved` (`exit 0`) only when the base test fails with the expected match and head passes. A setup error, missing runner, interruption, or timeout cannot satisfy any matcher.
+
+The legacy `pdd prove --test CMD --expect TEXT` form is accepted for one release. Both contrast forms reject verify-only flags (`--focused`, `--trust-base`, `--trust-worktree`, `--isolated`, and `--verbose`) with exit `2`.
 
 For example: running `pdd prove --timeout 180` says no with `invalid_args` and exit `2` before inspecting any files.
 
 It says no when:
 
-- `--timeout` is outside `1..120`, `--expect-match` is invalid, `--test` and `--expect` are incomplete, or `--overlay` is paired with `--exact-base` or `--no-overlay` → `invalid_args`
+- `--timeout` is outside `1..120`, `--expect-match` is invalid, `--test` and `--expect` are incomplete, `--overlay` is paired with `--exact-base` or `--no-overlay`, or verify-only flags are passed in contrast mode → `invalid_args`
 - the working directory is not inside a Git repository → `not_git_repo`

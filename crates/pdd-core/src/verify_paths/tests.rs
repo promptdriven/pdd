@@ -454,3 +454,26 @@ fn detect_host_capabilities_probes_bare_cli_tools_on_path_case_insensitively() {
     let negated = detect_host_capabilities(&["cargo".to_string()], Some(&negated_env));
     assert_eq!(negated.checked().get("cargo"), Some(&false));
 }
+
+#[test]
+fn validates_timeout_and_compatibility_in_project_config() {
+    let config = validate_verify_config(
+        &serde_json::json!({"verify": {"timeout_minutes": 25, "paths": [
+            {"id": "legacy", "when": ["src/**"], "run": "echo legacy", "tier": "local-live"}
+        ], "formal_command": "echo formal"}}),
+        "pdd.json",
+    );
+    assert!(config.errors().is_empty());
+    assert_eq!(config.timeout_minutes(), Some(25));
+    assert_eq!(config.formal_command(), Some("echo formal"));
+    assert_eq!(config.checks()[0].tier(), Some("local-live"));
+
+    for timeout in [0, 121] {
+        let config = validate_verify_config(
+            &serde_json::json!({"verify": {"timeout_minutes": timeout}}),
+            "pdd.json",
+        );
+        assert_eq!(config.load_status(), &VerifyLoadStatus::Invalid);
+        assert!(config.errors()[0].contains("verify.timeout_minutes"));
+    }
+}
