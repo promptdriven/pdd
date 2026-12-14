@@ -3,6 +3,9 @@
 //! `test/pdd-agy.test.mjs`, and the `accounts codex` part of `test/cli-surface-e2e.test.mjs`).
 //! Every test uses a loopback fake PDD Cloud and fake tool scripts; never the real cloud.
 
+#[path = "parity/account_replacement.rs"]
+mod account_replacement;
+
 #[path = "parity/accounts_reauth.rs"]
 mod accounts_reauth;
 
@@ -666,122 +669,6 @@ fn accounts_table_distinguishes_unknown_and_observed_quota() {
     let json: Value = serde_json::from_str(&fx.invoke(&["accounts", "--json"], &[])).unwrap();
     assert_eq!(json["accounts"][0]["weekly_left_percent"], 100);
     assert_eq!(json["accounts"][2]["quota_as_of"], observed);
-    fx.assert_only_refresh_gets(2);
-}
-
-#[test]
-fn accounts_list_shows_check_ages_and_known_sign_in_problems() {
-    use pdd_accounts::core::types::{iso_from_epoch_ms, now_epoch_ms};
-    let now = now_epoch_ms();
-    let ago = |mins: i64| iso_from_epoch_ms(now - mins * 60_000);
-    let fx = TableFixture::new(vec![
-        seat(
-            "maya-agy",
-            json!({ "provider": "agy", "state": "cooling", "quota_as_of": ago(20),
-            "last_refresh_at": ago(120), "access_token_expires_at": ago(60) }),
-        ),
-        seat(
-            "fresh-agy",
-            json!({ "provider": "agy", "quota_as_of": ago(3),
-            "last_refresh_at": ago(120), "access_token_expires_at": ago(-60) }),
-        ),
-        seat(
-            "revoked-agy",
-            json!({ "provider": "agy", "state": "cooling", "last_refresh_error": "agy_oauth_invalid_grant" }),
-        ),
-        seat(
-            "marked-agy",
-            json!({ "provider": "agy", "state": "cooling", "last_refresh_at": ago(120) }),
-        ),
-        seat(
-            "renewed-agy",
-            json!({ "provider": "agy", "state": "cooling", "last_refresh_at": ago(15) }),
-        ),
-        seat(
-            "quota-only",
-            json!({ "provider": "agy", "state": "cooling", "last_refresh_error": null,
-                "last_refresh_at": ago(120), "quota_as_of": ago(3) }),
-        ),
-        seat("blank-cx", json!({})),
-    ]);
-    // This machine marked these seats for sign-in 30 minutes ago.
-    let state_dir = PathBuf::from(&fx.env["PDD_STATE_DIR"]);
-    let mark = json!({ "marked_at": ago(30) });
-    fs::write(
-        state_dir.join("accounts-state.json"),
-        json!({
-            "version": 1, "enrolled": true, "providers": ["codex", "claude", "agy"], "active": {},
-            "reauth": { "marked-agy": mark, "renewed-agy": mark, "quota-only": mark },
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let table = fx.invoke(&["accounts"], &[]);
-    let table_elapsed_ms = now_epoch_ms().saturating_sub(now);
-    let lines: Vec<_> = table.lines().collect();
-    assert!(lines[0].ends_with("  CHECKED"), "{table}");
-    let full = |label: &str| *lines.iter().find(|l| l.contains(label)).unwrap();
-    for (label, status, checked) in [
-        ("maya-agy", "cooling", "quota 20m old · sign-in 2h old"),
-        ("fresh-agy", "ready", "quota 3m · sign-in 2h"),
-        ("revoked-agy", "sign in", "quota unknown · sign-in unknown"),
-        ("marked-agy", "sign in", "quota unknown · sign-in 2h"),
-        ("renewed-agy", "cooling", "quota unknown · sign-in 15m"),
-        ("quota-only", "sign in", "quota 3m · sign-in 2h"),
-        ("blank-cx", "off", "quota unknown · sign-in unknown"),
-    ] {
-        if table_elapsed_ms < 60_000 {
-            assert!(
-                full(label).ends_with(&format!("  {checked}")),
-                "{label}:\n{table}"
-            );
-        }
-        assert!(row(&lines, label).ends_with(status), "{label}:\n{table}");
-    }
-    assert!(!table.contains("stale"));
-    assert!(!iso_re().is_match(&table));
-
-    let payload: Value = serde_json::from_str(&fx.invoke(&["accounts", "--json"], &[])).unwrap();
-    let elapsed_seconds = now_epoch_ms().saturating_sub(now) / 1000;
-    assert_eq!(payload["list_source"], "live");
-    let seat_json = |label: &str| {
-        payload["accounts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|a| a["label"] == label)
-            .unwrap()
-            .clone()
-    };
-    let maya = seat_json("maya-agy");
-    assert_eq!(maya["state"], "cooling");
-    assert_eq!(maya["quota_checked_at"], json!(ago(20)));
-    assert_eq!(maya["signin_verified_at"], json!(ago(120)));
-    let age = maya["quota_age_seconds"].as_i64().unwrap();
-    assert!((1200..=1200 + elapsed_seconds).contains(&age), "{age}");
-    let age = maya["signin_age_seconds"].as_i64().unwrap();
-    assert!((7200..=7200 + elapsed_seconds).contains(&age), "{age}");
-    assert_eq!(maya["stale"], true);
-    assert_eq!(maya["access_token_expires_at"], "[redacted]");
-    assert_eq!(seat_json("fresh-agy")["stale"], false);
-    assert_eq!(seat_json("revoked-agy")["state"], "reauth_required");
-    assert_eq!(seat_json("marked-agy")["state"], "reauth_required");
-    assert_eq!(seat_json("renewed-agy")["state"], "cooling");
-    assert_eq!(seat_json("quota-only")["state"], "reauth_required");
-    let saved: Value =
-        serde_json::from_slice(&fs::read(state_dir.join("accounts-state.json")).unwrap()).unwrap();
-    assert!(saved["reauth"].get("quota-only").is_some());
-    let blank = seat_json("blank-cx");
-    for key in [
-        "quota_checked_at",
-        "quota_age_seconds",
-        "signin_verified_at",
-        "signin_age_seconds",
-    ] {
-        assert_eq!(blank[key], Value::Null, "{key}");
-    }
-    assert_eq!(blank["stale"], false);
     fx.assert_only_refresh_gets(2);
 }
 
@@ -1503,6 +1390,89 @@ fn accounts_use_agy_emits_shell_quoted_command_and_help_surfaces_agy_selection()
     assert_eq!(leases[1]["auto_rotate"], true);
     tool_fx.wait_for_releases(2);
     assert_eq!(tool_fx.releases(), 2);
+}
+
+#[test]
+fn accounts_cli_reports_label_collisions_on_stderr() {
+    let home = tempdir().unwrap();
+    for (args, reverse, owned_label, shared_provider) in [
+        (
+            &["accounts", "leave", "example-seat", "--provider", "codex"][..],
+            false,
+            "example-seat",
+            "codex",
+        ),
+        (
+            &["accounts", "remove", "example-seat", "--provider", "codex"][..],
+            true,
+            "example-seat",
+            "codex",
+        ),
+        (
+            &["accounts", "show", "EXAMPLE-SEAT"][..],
+            false,
+            "Example-Seat",
+            "codex",
+        ),
+        (
+            &["accounts", "leave", "example-seat"][..],
+            false,
+            "example-seat",
+            "claude",
+        ),
+    ] {
+        let mut accounts = [
+            seat(
+                owned_label,
+                json!({"account_id": "acc_owned", "is_owner": true}),
+            ),
+            seat(
+                "example-seat",
+                json!({"account_id": "acc_shared", "provider": shared_provider, "is_owner": false, "owner_login": "owner-b"}),
+            ),
+        ];
+        if reverse {
+            accounts.reverse();
+        }
+        let cloud = FakeCloud::start(move |req, _| {
+            if req.method == "GET" && req.path == "/v1/accounts" {
+                (200, json!({"accounts": accounts}))
+            } else {
+                (200, json!({"account": accounts[0]}))
+            }
+        });
+        let env = env_map(&[
+            ("HOME", home.path().display().to_string()),
+            ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+            ("PDD_TOKEN", "fixture-bearer".into()),
+            ("PDD_NO_UPDATE_CHECK", "1".into()),
+        ]);
+        let out = run(args, home.path(), &env);
+        assert_eq!(out.code, 2, "pdd {args:?}: {} {}", out.stdout, out.stderr);
+        assert!(out.stdout.is_empty(), "{}", out.stdout);
+        if shared_provider == "codex" {
+            assert!(out.stderr.contains("you (acc_owned)"), "{}", out.stderr);
+            assert!(
+                out.stderr.contains("owner-b (acc_shared)"),
+                "{}",
+                out.stderr
+            );
+            assert!(
+                out.stderr
+                    .ends_with(". Re-run with the intended account_id.\n"),
+                "{}",
+                out.stderr
+            );
+        } else {
+            assert_eq!(out.stderr, "Account label \"example-seat\" exists for multiple providers (codex, claude). Pass --provider codex or --provider claude.\n");
+        }
+        let requests = cloud.requests();
+        let routes: Vec<_> = requests
+            .iter()
+            .map(|req| (req.method.as_str(), req.path.as_str()))
+            .collect();
+        assert_eq!(routes, [("GET", "/v1/accounts")]);
+    }
 }
 
 #[test]

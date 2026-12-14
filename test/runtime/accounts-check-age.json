@@ -7,6 +7,8 @@
     "processes": [],
     "accounts_state": {"version": 1, "enrolled": true, "providers": ["agy"], "active": {"agy": {"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "auto_rotate": false, "pinned_while_cooling": true}}, "reauth": {"agy-maya": {"marked_at": "2026-12-14T11:30:00Z", "last_refresh_at": "2026-12-14T10:00:00Z"}}},
     "upload_events": [],
+    "lock_calls": [],
+    "lease_invalidations": [],
     "unexpected_fs_reads": [],
     "unexpected_fs_writes": []
   },
@@ -19,6 +21,11 @@
     "accounts_state.read": "world.read(/accounts_state, result=/state)",
     "accounts_state.write": "world.write(/accounts_state, value=/state, result=/state)",
     "accounts_cloud.upload": {"action": "port.write", "world_pointer": "/upload_events", "result_template": {"status": 200, "account": {"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:45:00Z", "last_refresh_at": "2026-12-14T11:45:00Z", "access_token_expires_at": "2026-12-14T13:00:00Z", "last_refresh_error": null}, "already_enrolled": true}},
+    "credentials.read_bundle": {"action": "fixture.lookup", "cases": [{"args": {"provider": "agy"}, "result": {"bundle": {"auth_method": "consumer", "token": {"access_token": "fixture-access", "refresh_token": "fixture-refresh", "token_type": "Bearer", "expiry": "2099-01-01T00:00:00Z"}}}}]},
+    "http.accounts_request": {"action": "fixture.lookup", "cases": [{"args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state", "NO_COLOR": "1", "TZ": "UTC"}}, "result": {"status": 200, "data": {"accounts": [{"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:45:00Z", "last_refresh_at": "2026-12-14T11:45:00Z", "access_token_expires_at": "2026-12-14T13:00:00Z", "last_refresh_error": "refresh_token_invalidated"}], "pending_invites": []}}}, {"args": {"method": "POST", "path": "/v1/accounts/agy-maya/credentials", "env": {"PDD_STATE_DIR": "/state", "NO_COLOR": "1", "TZ": "UTC"}, "body": {"provider": "agy", "bundle": {"auth_method": "consumer", "token": {"access_token": "fixture-access", "refresh_token": "fixture-refresh", "token_type": "Bearer", "expiry": "2099-01-01T00:00:00Z"}}, "plan": "unknown"}}, "result": {"status": 200, "data": {"account": {"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:45:00Z", "last_refresh_at": "2026-12-14T11:45:00Z", "access_token_expires_at": "2026-12-14T13:00:00Z", "last_refresh_error": null}, "replaced": true}}}]},
+    "fs.clear_reauth": "kv.put(/accounts_state/reauth, key=/account_id, value=/value)",
+    "fs.unlink_shared_lease": {"action": "port.write", "world_pointer": "/lease_invalidations", "result_template": {"ok": true}},
+    "fs.lock": "port.write(/lock_calls)",
     "accounts_cloud.list": {
       "action": "fixture.lookup",
       "world_pointer": "/cloud_calls",

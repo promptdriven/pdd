@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::time::{Duration, Instant};
 
+const SETUP_ACCESS_TIMEOUT: Duration = Duration::from_secs(20);
+const SETUP_ACCESS_ATTEMPTS: usize = 3;
 const ENDPOINT: &str = "/v1/accounts/request-access";
 const TERMS_URL: &str = "https://promptdriven.ai/terms-of-service";
 const PRIVACY_URL: &str = "https://promptdriven.ai/privacy-policy";
@@ -166,7 +168,21 @@ fn service_error(error: CloudAccountsError, status_only: bool) -> i32 {
     fail(&service_error_message(&error, status_only), 1)
 }
 
-fn setup_error_message(error: &CloudAccountsError) -> String {
+fn is_connection_error(error: &CloudAccountsError) -> bool {
+    error.status() == 0 && matches!(error.code(), "network_error" | "timeout")
+}
+
+fn check_setup_access(opts: &RunCliOptions<'_>) -> Result<Value, CloudAccountsError> {
+    for _ in 1..SETUP_ACCESS_ATTEMPTS {
+        match send(opts, "GET", None, SETUP_ACCESS_TIMEOUT) {
+            Err(error) if is_connection_error(&error) => {}
+            result => return result,
+        }
+    }
+    send(opts, "GET", None, SETUP_ACCESS_TIMEOUT)
+}
+
+fn setup_error_message(error: &CloudAccountsError, checking: bool) -> String {
     match (error.status(), error.code()) {
         (401, _) | (_, "missing_auth_token") => {
             "  • Run `gh auth login`, then `pdd request-access` to enable Prompt Interpreter access."
@@ -179,8 +195,15 @@ fn setup_error_message(error: &CloudAccountsError) -> String {
             "  • Prompt Interpreter service returned an unexpected response. Request access later with `pdd request-access`."
                 .to_owned()
         }
+        _ if checking && is_connection_error(error) => {
+            "  • Couldn't check your access (no connection). Run `pdd request-access --status`."
+                .to_owned()
+        }
+        _ if checking => {
+            "  • Couldn't check your access. Run `pdd request-access --status`.".to_owned()
+        }
         _ => {
-            "  • Could not reach Prompt Interpreter service. Request access later with `pdd request-access`."
+            "  • Could not submit your access request. Check with `pdd request-access --status`."
                 .to_owned()
         }
     }
@@ -360,7 +383,13 @@ fn offer_io<R: BufRead, W: Write>(
         );
         return Ok(CloudAccessStatus::Skipped);
     }
-    let snapshot = send(opts, "GET", None, Duration::from_secs(15))?;
+    let snapshot = match check_setup_access(opts) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let _ = writeln!(stdout, "{}", setup_error_message(&error, true));
+            return Ok(CloudAccessStatus::Offline);
+        }
+    };
     let current_status = snapshot["status"].as_str().unwrap_or("");
     if yes {
         // `--yes` only reads the status: requesting access accepts the Terms for a person.
@@ -428,9 +457,8 @@ fn offer_io<R: BufRead, W: Write>(
         body["invite_code"] = json!(code);
     }
     let result = send(opts, "POST", Some(&body), Duration::from_secs(65))?;
-    if result["status"] == "approved" {
-        let _ = writeln!(stdout, "  ✓ Prompt Interpreter access active.");
-        Ok(CloudAccessStatus::Approved)
+    if matches!(result["status"].as_str(), Some("approved" | "rejected")) {
+        Ok(setup_status_only(&result, stdout))
     } else {
         for text in JOINED {
             let _ = writeln!(stdout, "{text}");
@@ -452,7 +480,7 @@ pub(super) fn offer_from_setup_io<R: BufRead, W: Write>(
     match offer_io(opts, interactive, yes, stdin, stdout) {
         Ok(status) => status,
         Err(error) => {
-            let _ = writeln!(stdout, "{}", setup_error_message(&error));
+            let _ = writeln!(stdout, "{}", setup_error_message(&error, false));
             CloudAccessStatus::Offline
         }
     }
@@ -638,6 +666,70 @@ mod tests {
     }
 
     #[test]
+    fn setup_retries_connection_failures_before_reporting_approval() {
+        use std::io::{Cursor, Read};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut requests = Vec::new();
+            while requests.len() < 3 && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut buffer = [0; 4096];
+                let count = stream.read(&mut buffer).unwrap();
+                let request = String::from_utf8_lossy(&buffer[..count]);
+                requests.push(request.lines().next().unwrap_or_default().to_owned());
+                if requests.len() == 3 {
+                    let body = r#"{"status":"approved","current_terms_version":"2026-01"}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            }
+            requests
+        });
+
+        let env = BTreeMap::from([
+            ("PDD_ACCOUNTS_URL".to_owned(), format!("http://{address}")),
+            ("GH_TOKEN".to_owned(), "gho_test_retry".to_owned()),
+        ]);
+        let opts = RunCliOptions {
+            cwd: std::path::Path::new("."),
+            env: &env,
+            package_root: None,
+            current_bin: None,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stderr_is_tty: false,
+        };
+        let mut stdout = Vec::new();
+        let status = offer_from_setup_io(&opts, false, true, &mut Cursor::new([]), &mut stdout);
+        let requests = server.join().unwrap();
+        assert_eq!(requests, ["GET /v1/accounts/request-access HTTP/1.1"; 3]);
+        assert_eq!(status, CloudAccessStatus::Approved);
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            "  ✓ Prompt Interpreter access active.\n"
+        );
+    }
+
+    #[test]
     fn setup_offer_reports_http_status_separately_from_network_errors() {
         use std::io::{Cursor, Read, Write};
         use std::net::TcpListener;
@@ -685,7 +777,7 @@ mod tests {
                 "expected {expected_status} in: {out}"
             );
             assert!(
-                !out.contains("Could not reach Prompt Interpreter service"),
+                !out.contains("Couldn't check your access (no connection)."),
                 "must not claim unreachable on {expected_status}: {out}"
             );
         }
@@ -716,7 +808,7 @@ mod tests {
         let out = String::from_utf8_lossy(&stdout);
         assert_eq!(status, CloudAccessStatus::Offline);
         assert!(
-            out.contains("Could not reach Prompt Interpreter service"),
+            out.contains("Couldn't check your access (no connection)."),
             "expected unreachable message on network error: {out}"
         );
     }
@@ -758,6 +850,6 @@ mod tests {
         // Auth errors keep the gh auth login guidance regardless of --status.
         let auth_401 = CloudAccountsError::new("Unauthorized", "unauthorized").with_status(401);
         assert!(service_error_message(&auth_401, true).contains("gh auth login"));
-        assert!(setup_error_message(&auth_401).contains("gh auth login"));
+        assert!(setup_error_message(&auth_401, true).contains("gh auth login"));
     }
 }

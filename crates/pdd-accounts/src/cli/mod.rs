@@ -62,6 +62,7 @@ use crate::config::codex_gateway::restore_local_codex_gateway_config;
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
 use crate::leases::{lease_cloud_account, LeaseRequest};
 use crate::wrappers::agy::invalidate_shared_agy_lease;
+use crate::wrappers::claude::invalidate_shared_claude_lease;
 use pdd_infra::redact::{redact_json_value, redact_secrets};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -127,6 +128,17 @@ impl AccountsCliResult {
 
 fn opt_flag(options: &BTreeMap<String, AccountsOptionValue>, key: &str) -> bool {
     options.get(key).is_some_and(AccountsOptionValue::is_true)
+}
+
+fn invalidate_seat_runtime(provider: &str, env: &BTreeMap<String, String>) {
+    let result = match provider {
+        "agy" => invalidate_shared_agy_lease(env),
+        "claude" => invalidate_shared_claude_lease(env),
+        _ => return,
+    };
+    if result.is_err() {
+        eprintln!("Warning: could not clear the shared {provider} lease cache.");
+    }
 }
 
 fn opt_str<'a>(options: &'a BTreeMap<String, AccountsOptionValue>, key: &str) -> Option<&'a str> {
@@ -254,7 +266,7 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
             input.env,
             None,
         );
-        invalidate_shared_agy_lease(input.env);
+        invalidate_seat_runtime("agy", input.env);
         let cooling_note = if acc_state == "cooling" {
             " (pinned while cooling)"
         } else if explicit_pin {
@@ -388,6 +400,7 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
         None,
     );
 
+    invalidate_seat_runtime(acc_provider, input.env);
     let final_acc = normalized_reply.get("account").unwrap_or(account);
     let final_label = final_acc
         .get("label")
@@ -542,6 +555,7 @@ fn handle_next(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudA
     }
 
     apply_materialized_lease(&rep, input.env, None)?;
+    invalidate_seat_runtime(&provider, input.env);
     let acc_val = rep_acc.unwrap_or(&Value::Null);
     let label = acc_val
         .get("label")
@@ -721,11 +735,8 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
     let provider = accepted_acc
         .and_then(|a| a.get("provider").and_then(Value::as_str))
         .or_else(|| res.get("provider").and_then(Value::as_str))
+        .filter(|p| matches!(*p, "codex" | "claude" | "agy"))
         .map(String::from);
-    if matches!(provider.as_deref(), None | Some("agy")) {
-        invalidate_shared_agy_lease(input.env);
-    }
-
     let listed = if provider.is_none() {
         fetch_accounts_list(input.cwd, input.env, false).ok()
     } else {
@@ -882,6 +893,12 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
         }
     }
 
+    if let Some(provider) = provider.as_deref() {
+        invalidate_seat_runtime(provider, input.env);
+    } else {
+        invalidate_seat_runtime("agy", input.env);
+        invalidate_seat_runtime("claude", input.env);
+    }
     let desc = match accepted_acc.and_then(|a| a.get("label").and_then(Value::as_str)) {
         Some(lbl) => format!(" \"{lbl}\""),
         None => format!(" invite {invite_id}"),
@@ -1331,9 +1348,6 @@ fn dispatch_accounts_inner(
                     deadline_ms: None,
                 },
             )?;
-            if prov == "agy" {
-                invalidate_shared_agy_lease(input.env);
-            }
             let saved = read_cloud_accounts_state(input.env);
             if !prov.is_empty()
                 && saved
@@ -1373,6 +1387,7 @@ fn dispatch_accounts_inner(
             } else if prov == "claude" {
                 let _ = restore_local_claude_gateway_config(input.env, None, false);
             }
+            invalidate_seat_runtime(prov, input.env);
             Ok(AccountsCliResult::new(
                 0,
                 format!("Paused account \"{lbl}\"."),
@@ -1408,6 +1423,7 @@ fn dispatch_accounts_inner(
                     deadline_ms: None,
                 },
             )?;
+            invalidate_seat_runtime(account["provider"].as_str().unwrap_or(""), input.env);
             Ok(AccountsCliResult::new(
                 0,
                 format!("Unpaused account \"{lbl}\"."),
@@ -1543,10 +1559,8 @@ fn dispatch_accounts_inner(
                     deadline_ms: None,
                 },
             )?;
-            if account["provider"] == "agy" {
-                invalidate_shared_agy_lease(input.env);
-            }
             sync_state_after_account_removal(account, resolved.accounts(), input.env);
+            invalidate_seat_runtime(account["provider"].as_str().unwrap_or(""), input.env);
             Ok(AccountsCliResult::new(
                 0,
                 format!("Left shared account \"{lbl}\"."),
@@ -1581,10 +1595,8 @@ fn dispatch_accounts_inner(
                     deadline_ms: None,
                 },
             )?;
-            if account["provider"] == "agy" {
-                invalidate_shared_agy_lease(input.env);
-            }
             sync_state_after_account_removal(account, resolved.accounts(), input.env);
+            invalidate_seat_runtime(account["provider"].as_str().unwrap_or(""), input.env);
             Ok(AccountsCliResult::new(
                 0,
                 format!("Removed account \"{lbl}\"."),

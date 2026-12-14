@@ -1,7 +1,7 @@
-use super::{before_checked, seat, write_exec, FakeCloud, TableFixture};
+use super::{before_checked, iso_re, row, seat, write_exec, FakeCloud, TableFixture};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -98,8 +98,8 @@ fn a_saved_rejection_after_replacement_cannot_recreate_the_mark() {
     let simulate_offline = Arc::clone(&offline);
     let fx = TableFixture::with_cloud(FakeCloud::start(move |req, _| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("POST", "/v1/accounts") => {
-                (200, json!({ "already_enrolled": true, "account": healthy }))
+            ("POST", "/v1/accounts/replace-seat/credentials") => {
+                (200, json!({ "replaced": true, "account": healthy }))
             }
             ("GET", "/v1/accounts?refresh=true") if simulate_offline.load(Ordering::Relaxed) => {
                 (503, json!({"error": "unavailable"}))
@@ -240,8 +240,9 @@ fn a_delayed_live_rejection_cannot_undo_same_id_credential_replacement() {
     rejected["last_refresh_error"] = json!("agy_oauth_invalid_grant");
     let fx = TableFixture::with_cloud(FakeCloud::start(move |req, _| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("POST", "/v1/accounts") => {
-                (200, json!({"already_enrolled": true, "account": healthy}))
+            ("GET", "/v1/accounts") => (200, json!({"accounts": [rejected]})),
+            ("POST", "/v1/accounts/replace-seat/credentials") => {
+                (200, json!({"replaced": true, "account": healthy}))
             }
             ("GET", "/v1/accounts?refresh=true") => match polls.fetch_add(1, Ordering::SeqCst) {
                 0 => {
@@ -336,4 +337,120 @@ fn unusable_cloud_baselines_do_not_block_a_confirmed_shared_seat_renewal() {
         assert_eq!(account["state"], "ready", "{}", account["account_id"]);
     }
     assert!(state().get("reauth").is_none());
+}
+
+#[test]
+fn accounts_list_shows_check_ages_and_known_sign_in_problems() {
+    use pdd_accounts::core::types::{iso_from_epoch_ms, now_epoch_ms};
+    let now = now_epoch_ms();
+    let ago = |mins: i64| iso_from_epoch_ms(now - mins * 60_000);
+    let fx = TableFixture::new(vec![
+        seat(
+            "maya-agy",
+            json!({ "provider": "agy", "state": "cooling", "quota_as_of": ago(20),
+            "last_refresh_at": ago(120), "access_token_expires_at": ago(60) }),
+        ),
+        seat(
+            "fresh-agy",
+            json!({ "provider": "agy", "quota_as_of": ago(3),
+            "last_refresh_at": ago(120), "access_token_expires_at": ago(-60) }),
+        ),
+        seat(
+            "revoked-agy",
+            json!({ "provider": "agy", "state": "cooling", "last_refresh_error": "agy_oauth_invalid_grant" }),
+        ),
+        seat(
+            "marked-agy",
+            json!({ "provider": "agy", "state": "cooling", "last_refresh_at": ago(120) }),
+        ),
+        seat(
+            "renewed-agy",
+            json!({ "provider": "agy", "state": "cooling", "last_refresh_at": ago(15) }),
+        ),
+        seat(
+            "quota-only",
+            json!({ "provider": "agy", "state": "cooling", "last_refresh_error": null,
+                "last_refresh_at": ago(120), "quota_as_of": ago(3) }),
+        ),
+        seat("blank-cx", json!({})),
+    ]);
+    // This machine marked these seats for sign-in 30 minutes ago.
+    let state_dir = PathBuf::from(&fx.env["PDD_STATE_DIR"]);
+    let mark = json!({ "marked_at": ago(30) });
+    fs::write(
+        state_dir.join("accounts-state.json"),
+        json!({
+            "version": 1, "enrolled": true, "providers": ["codex", "claude", "agy"], "active": {},
+            "reauth": { "marked-agy": mark, "renewed-agy": mark, "quota-only": mark },
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let table = fx.invoke(&["accounts"], &[]);
+    let table_elapsed_ms = now_epoch_ms().saturating_sub(now);
+    let lines: Vec<_> = table.lines().collect();
+    assert!(lines[0].ends_with("  CHECKED"), "{table}");
+    let full = |label: &str| *lines.iter().find(|l| l.contains(label)).unwrap();
+    for (label, status, checked) in [
+        ("maya-agy", "cooling", "quota 20m old · sign-in 2h old"),
+        ("fresh-agy", "ready", "quota 3m · sign-in 2h"),
+        ("revoked-agy", "sign in", "quota unknown · sign-in unknown"),
+        ("marked-agy", "sign in", "quota unknown · sign-in 2h"),
+        ("renewed-agy", "cooling", "quota unknown · sign-in 15m"),
+        ("quota-only", "sign in", "quota 3m · sign-in 2h"),
+        ("blank-cx", "off", "quota unknown · sign-in unknown"),
+    ] {
+        if table_elapsed_ms < 60_000 {
+            assert!(
+                full(label).ends_with(&format!("  {checked}")),
+                "{label}:\n{table}"
+            );
+        }
+        assert!(row(&lines, label).ends_with(status), "{label}:\n{table}");
+    }
+    assert!(!table.contains("stale"));
+    assert!(!iso_re().is_match(&table));
+
+    let payload: Value = serde_json::from_str(&fx.invoke(&["accounts", "--json"], &[])).unwrap();
+    let elapsed_seconds = now_epoch_ms().saturating_sub(now) / 1000;
+    assert_eq!(payload["list_source"], "live");
+    let seat_json = |label: &str| {
+        payload["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["label"] == label)
+            .unwrap()
+            .clone()
+    };
+    let maya = seat_json("maya-agy");
+    assert_eq!(maya["state"], "cooling");
+    assert_eq!(maya["quota_checked_at"], json!(ago(20)));
+    assert_eq!(maya["signin_verified_at"], json!(ago(120)));
+    let age = maya["quota_age_seconds"].as_i64().unwrap();
+    assert!((1200..=1200 + elapsed_seconds).contains(&age), "{age}");
+    let age = maya["signin_age_seconds"].as_i64().unwrap();
+    assert!((7200..=7200 + elapsed_seconds).contains(&age), "{age}");
+    assert_eq!(maya["stale"], true);
+    assert_eq!(maya["access_token_expires_at"], "[redacted]");
+    assert_eq!(seat_json("fresh-agy")["stale"], false);
+    assert_eq!(seat_json("revoked-agy")["state"], "reauth_required");
+    assert_eq!(seat_json("marked-agy")["state"], "reauth_required");
+    assert_eq!(seat_json("renewed-agy")["state"], "cooling");
+    assert_eq!(seat_json("quota-only")["state"], "reauth_required");
+    let saved: Value =
+        serde_json::from_slice(&fs::read(state_dir.join("accounts-state.json")).unwrap()).unwrap();
+    assert!(saved["reauth"].get("quota-only").is_some());
+    let blank = seat_json("blank-cx");
+    for key in [
+        "quota_checked_at",
+        "quota_age_seconds",
+        "signin_verified_at",
+        "signin_age_seconds",
+    ] {
+        assert_eq!(blank[key], Value::Null, "{key}");
+    }
+    assert_eq!(blank["stale"], false);
+    fx.assert_only_refresh_gets(2);
 }

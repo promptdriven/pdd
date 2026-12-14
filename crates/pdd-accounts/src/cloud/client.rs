@@ -524,10 +524,20 @@ pub fn cloud_accounts_request(
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
                 let raw_text = resp.text().unwrap_or_default();
-                let parsed: Option<Value> = if raw_text.trim().is_empty() {
+                let detail = raw_text.trim();
+                let credentials_route_404 = status == 404
+                    && upper_method == "POST"
+                    && pathname_only.ends_with("/credentials");
+                let parsed: Option<Value> = if detail.is_empty() {
                     None
                 } else {
-                    serde_json::from_str(&raw_text).ok()
+                    serde_json::from_str(&raw_text).ok().or_else(|| {
+                        // Older gateways may return a plain-text 404 for the credentials route.
+                        (credentials_route_404
+                            && detail.len() <= 256
+                            && !detail.chars().any(char::is_control))
+                        .then(|| json!({"detail": detail}))
+                    })
                 };
                 if let Some(ref p) = parsed {
                     remember_lease_secrets(p);
@@ -548,7 +558,12 @@ pub fn cloud_accounts_request(
                 };
                 let error = CloudAccountsError::new(full_message, code)
                     .with_status(status)
-                    .with_payload(payload);
+                    // Flattening detail can hide conflicting top-level error fields.
+                    .with_payload(if credentials_route_404 {
+                        parsed.clone()
+                    } else {
+                        payload
+                    });
                 (Some(status), parsed, retry_after, None, error)
             }
             Err(err) => {
