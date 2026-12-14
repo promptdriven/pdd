@@ -126,10 +126,11 @@ Everything below `</details>` is yours: headings, order, paragraphs, lists and t
 
 ### When to draw a Mermaid diagram
 
-- **Draw each record the module changes that has 3 or more states.** Start the section naming the states with one small `stateDiagram-v2`. Show every transition and label it with its operation and condition.
-- **Draw non-UI operations with 3 or more distinct outcomes or fallback tiers, or 4 or more checks in a required order.** Put one 4–10-box `flowchart TD` right after the bold takeaway sentence, before the refusal list or table. Group simple field checks in one box (`"Request valid?"`).
+- **Keep at most one Mermaid diagram per prompt — choose a state diagram OR a flowchart, not both.**
+  - **3 or more states → `stateDiagram-v2`:** Start the section naming the states with one small `stateDiagram-v2` showing every transition (label each arrow with its operation and condition). Do **not** add extra flowcharts for individual transitions when the state diagram already covers them. *(Add a second state diagram only if the prompt owns two separate state records.)*
+  - **Fallback / multi-tier routing or 4+ ordered checks (non-UI, no state diagram) → one 4–10-box `flowchart TD`:** Put it right after the bold takeaway sentence, before the refusal list or table. Group simple field checks in one box (`"Request valid?"`).
 - **Keep exact error codes, numbers and field names in text or tables.** State names are fine. On GitHub, use short IDs (`A`, `B`, `N1`), avoid `end`, double-quote labels with punctuation and omit colors, styles and `classDef`.
-- **Skip Mermaid for UI screens.** Use their `.ui.svg` mockups. Also skip it for simple helpers and short CRUD prompts with fewer than 3 states and simple refusals.
+- **Skip Mermaid for UI screens and simple helpers.** UI screens use `.ui.svg` mockups. Skip Mermaid on small helpers or short CRUD prompts with fewer than 3 states and fewer than 4 ordered checks (even if a helper has 2 input refusals).
 
 ### Four tests before you finish
 
