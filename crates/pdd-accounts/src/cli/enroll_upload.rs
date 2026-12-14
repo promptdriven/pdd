@@ -50,17 +50,17 @@ fn credentials_route_unavailable(err: &CloudAccountsError) -> bool {
         return false;
     }
 
-    // The HTTP client supplies http_404 when there is no application error code.
-    // A domain-level 404 must never authorize a destructive retry.
-    let detail = err.payload().and_then(|payload| {
-        payload
-            .as_str()
-            .or_else(|| payload["detail"].as_str())
-            .or_else(|| payload.pointer("/detail/message").and_then(Value::as_str))
-            .or_else(|| payload["message"].as_str())
-            .map(str::trim)
-    });
-    let generic_detail = detail.is_some_and(|detail| {
+    let route_code = |code| {
+        matches!(
+            code,
+            "route_not_found" | "endpoint_not_found" | "http_404" | "not_found"
+        )
+    };
+    if !route_code(err.code()) {
+        return false;
+    }
+
+    let generic_message = |message: &str| {
         [
             "not found",
             "404 not found",
@@ -68,13 +68,54 @@ fn credentials_route_unavailable(err: &CloudAccountsError) -> bool {
             "endpoint not found",
         ]
         .iter()
-        .any(|generic| detail.eq_ignore_ascii_case(generic))
-    });
-    match err.code() {
-        "route_not_found" | "endpoint_not_found" => detail.is_none() || generic_detail,
-        "http_404" => generic_detail,
-        _ => false,
+        .any(|generic| message.trim().eq_ignore_ascii_case(generic))
+    };
+    let message = err
+        .message()
+        .split_once(" failed (404): ")
+        .map_or(err.message(), |(_, message)| message);
+    let mut generic_detail = generic_message(message);
+    // The client uses HTTP 404 as the display message when the response has none.
+    if !generic_detail && message != "HTTP 404" {
+        return false;
     }
+
+    if let Some(payload) = err.payload() {
+        let detail = payload.get("detail");
+        if detail.is_some_and(|value| !(value.is_string() || value.is_object() || value.is_null()))
+        {
+            return false;
+        }
+        for envelope in [Some(payload), detail].into_iter().flatten() {
+            let error = envelope.get("error");
+            for code in [
+                envelope.get("code"),
+                error.and_then(|value| value.get("code")),
+                error.filter(|value| value.is_string()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !code.as_str().is_some_and(route_code) {
+                    return false;
+                }
+            }
+            for message in [
+                Some(envelope).filter(|value| value.is_string()),
+                envelope.get("message"),
+                error.and_then(|value| value.get("message")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !message.as_str().is_some_and(generic_message) {
+                    return false;
+                }
+                generic_detail = true;
+            }
+        }
+    }
+    generic_detail || matches!(err.code(), "route_not_found" | "endpoint_not_found")
 }
 
 fn is_transient_upload_error(err: &CloudAccountsError) -> bool {

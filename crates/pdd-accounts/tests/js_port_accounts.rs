@@ -1626,7 +1626,47 @@ fn claude_credential_replacement_and_route_only_legacy_fallback() {
         (404, json!("Not Found"), true),
         (
             404,
+            json!({
+                "detail": {"error": "not_found", "message": "Not Found"},
+                "error": {"code": "not_found", "message": "Not Found"},
+                "code": "not_found",
+                "message": "Not Found",
+            }),
+            true,
+        ),
+        (
+            404,
             json!({"detail":{"code":"account_not_found","message":"Not Found"}}),
+            false,
+        ),
+        (
+            404,
+            json!({"code":"not_found", "message":"Account acc_1 was not found"}),
+            false,
+        ),
+        (404, json!({"code":"not_found"}), false),
+        (404, json!({"code":"not_found", "message":""}), false),
+        (404, json!({"code":"route_not_found"}), true),
+        (
+            404,
+            json!({
+                "detail": {"error": "not_found", "message": "Not Found"},
+                "error": {"code": "not_found", "message": "Account \"acc_1\" was not found."},
+            }),
+            false,
+        ),
+        (
+            404,
+            json!({
+                "detail": {"code": "not_found", "message": "Not Found"},
+                "code": "account_not_found",
+                "message": "Not Found",
+            }),
+            false,
+        ),
+        (
+            404,
+            json!({"detail":"Not Found", "message":"Account not found"}),
             false,
         ),
         (404, json!({"detail":"Account not found"}), false),
