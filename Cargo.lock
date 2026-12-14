@@ -984,6 +984,7 @@ dependencies = [
  "pdd-infra",
  "regex",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

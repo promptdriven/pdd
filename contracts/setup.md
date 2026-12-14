@@ -85,7 +85,7 @@ Writer: prompts/cli/agent-mcp-setup.prompt.md. Per-agent stdio MCP server entry 
 | tools | array | yes | `try_open`, `try_state`, `try_run`, `try_observe`, `try_check`, `try_save_case`. |
 
 ### RepoInstructionBlock
-Writer: prompts/cli/project-setup.prompt.md. Four instruction lines shared with machine-wide setup between `<!-- pdd:start -->` and `<!-- pdd:end -->` in repository instructions (never edits root `.gitignore`).
+Writer: prompts/cli/project-setup.prompt.md. Four instruction lines shared with machine-wide setup between `<!-- pdd:start -->` and `<!-- pdd:end -->`. The shared block directs agents to stop and report failed or unavailable Prompt Interpreter checks, proceed past that blocker only with the person’s explicit opt-out, and help the person finish access when the Interpreter is unavailable. Repository setup leaves the root `.gitignore` alone.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
@@ -103,7 +103,7 @@ Returned by machine-wide Prompt Space setup for detected agents.
 |---|---|---|---|
 | updated_files | array | yes | Configured instruction paths that were written, including preserved symlinks whose resolved files were updated. |
 | unchanged_files | array | yes | Configured instruction paths already carrying the same block. |
-| errors | array | yes | Ordered `{ path, reason, fix }` records for failed files. Each record names the configured instruction path. A failed file is omitted from both success lists. |
+| errors | array | yes | Ordered `{ path, reason, fix }` records for failed files. Each record names the configured instruction path. A failed file is omitted from both success lists. A replacement file is preserved. Setup reports a failure when it detects that the target moved or its contents changed. |
 
 ### InstallState
 Writer: prompts/cli/install-kind.prompt.md. Machine-level PDD installation metadata under `~/.local/state/pdd/` for once-per-version auto-sync, custom roots, and release cache.

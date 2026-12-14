@@ -7,7 +7,7 @@ A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prom
 **In short**
 - Starts when a person or an agent runs `pdd setup` to configure the machine, `pdd doctor` to inspect host health, or `pdd uninstall` to preview or remove PDD-managed files.
 - Limits: `pdd setup` runs 6 steps, `--yes` answers every machine setup question with or without a terminal, and setup never touches uninstalled agents; every `pdd doctor` probe finishes within 1,500 ms and writes zero files.
-- When it fails: `pdd setup` ends with a `Next` block of exact commands, which tells an AI agent to run them with the person, and the line `Setup incomplete: N steps left.`, and exits `1` only on config or I/O errors; `pdd doctor` lists the same steps, exits `1` for actionable issues and `0` for advisories only; `pdd uninstall` returns `io_error` if cleanup cannot write or delete a managed path.
+- When it fails: `pdd setup` ends with a `Next` block of exact commands, which tells an AI agent to run them with the person, and the line `Setup incomplete: N steps left.`, and exits `1` only on config or I/O errors; `pdd doctor` reports the steps it can determine offline, exits `1` for actionable issues and `0` for advisories only; `pdd uninstall` returns `io_error` if cleanup cannot write or delete a managed path.
 
 ![Inputs, outputs and dependencies of cli/doctor](doctor.prompt.svg)
 
@@ -137,15 +137,15 @@ The flags keep each command free of terminal questions: `--web` makes `gh` print
 
 The access request accepts the Terms of Service, so the person must agree before anyone runs it. Its step prints `<what>` alone, with no command on that line. Two lines follow, lined up with `<what>`: `Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.` and `Only after they say yes, run: pdd request-access --accept-terms --use-case personal`. The block never shows that command before the question.
 
-Every numbered step counts, the recommended ones too, because a fully set up machine has Prompt Interpreter access, Codex and Claude Code, a PDD Cloud account for each installed provider, and the Prompt Space default. The last line is `Setup incomplete: N steps left.` (`1 step left.` for one step).
+Every numbered step counts, the recommended ones too, because a fully set up machine has Prompt Interpreter access, Codex and Claude Code, a PDD Cloud account for each installed provider, and the Prompt Space default. When a numbered step remains, the last line is `Setup incomplete: N steps left.` (`1 step left.` for one step).
 
 For example: after `pdd setup --yes --agent codex` on a blank machine, the block lists `1. Install Claude Code (recommended): pdd setup --yes --agent claude`, the GitHub sign-in, the access request, and `4. Add a PDD Cloud account for pdd codex (recommended, after approval): pdd accounts add --provider codex --device-auth`, then ends with `Setup incomplete: 4 steps left.`
 
-When no step is left, setup prints `Step 6/6 — Ready!`, the `Start:` line (adding `pdd codex`, `pdd claude`, or `pdd agy` for PDD Cloud accounts), `Describe what you want to build — your agent will build and run it live in Prompt Space first.`, a pointer to `pdd init` and `pdd help`, and the last line `Setup complete.`
+When no step is left, the notes were applied, and no file operation failed, setup prints `Step 6/6 — Ready!`, the `Start:` line (adding `pdd codex`, `pdd claude`, or `pdd agy` for PDD Cloud accounts), `Describe what you want to build — your agent will build and run it live in Prompt Space first.`, a pointer to `pdd init` and `pdd help`, and the last line `Setup complete.`
 
-The `Next` block omits `Start agents in Prompt Space (after access is approved)`.
+The `Next` block omits `Start agents in Prompt Space (after access is approved)`. When the person skips the notes and no numbered step remains, the last line is `Setup incomplete: Prompt Space notes were skipped.` Setup omits the ready message and the promise to start in Prompt Space.
 
-Setup exits `0` when it finished its own work, even with steps left for the person. An agent reads the last line to tell `Setup complete.` from `Setup incomplete: N steps left.`
+Setup exits `0` when it finished its own work, even with steps left for the person. An agent reads the last line to tell `Setup complete.` from a status beginning with `Setup incomplete:`.
 
 It says no when:
 
@@ -157,7 +157,7 @@ For example: Alex runs `pdd setup` on a clean Linux container with only `codex` 
 
 Runs all six read-only host checks and returns a structured `pdd.doctor.v1` [DoctorReport](../../contracts/setup.md#doctorreport). **The report sets `ok: true` and `exit_code: 0` whenever `summary.issues` is `0`, even if advisories exist.**
 
-When GitHub is signed in and cloud access is unverified, the cloud access advisory points to `pdd request-access --status`. Instruction files do not determine access status.
+When GitHub is signed in and cloud access is unverified, the cloud access advisory points to `pdd request-access --status`. The advisory sits outside the numbered Next steps. Setup can put the same command in Next after a live check fails or reports a pending request.
 
 Populates `ok`, `exit_code`, `summary: { issues, advisories }`, `checks`, `findings`, deduplicated `remediations`, and `next_steps`.
 

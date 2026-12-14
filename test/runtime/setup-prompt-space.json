@@ -58,7 +58,8 @@
       "checks": {
         "1": [
           ["result", "/exit_code", "=", 0],
-          ["result", "/stdout", "contains", "Updated Prompt Space instructions in ~/.codex/AGENTS.md."]
+          ["result", "/stdout", "contains", "Updated Prompt Space instructions in ~/.codex/AGENTS.md."],
+          ["world", "/files/~1home~1sam~1dotfiles~1AGENTS.md/content", "contains", "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker."]
         ],
         "3": [
           ["result", "/stdout", "contains", "Couldn't check your access (no connection)."],
@@ -66,7 +67,7 @@
           ["result", "/stdout", "not_contains", "Prompt Interpreter access: not approved."]
         ],
         "6": [
-          ["result", "/stdout", "not_contains", "Start agents in Prompt Space (after access is approved)"]
+          ["result", "/stdout", "not_contains", ": pdd setup --prompt-space"]
         ]
       }
     },
@@ -79,7 +80,8 @@
         "1": [
           ["result", "/exit_code", "=", 0],
           ["result", "/stdout", "contains", "Start in Prompt Space by default in Codex? [Y/n]"],
-          ["result", "/stdout", "contains", "Updated Prompt Space instructions in ~/.codex/AGENTS.md."]
+          ["result", "/stdout", "contains", "Updated Prompt Space instructions in ~/.codex/AGENTS.md."],
+          ["world", "/files/~1home~1kai~1.codex~1AGENTS.md/content", "contains", "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker."]
         ]
       }
     },
@@ -129,7 +131,7 @@
       "input": {"home": "/home/sam", "env": {}, "detected_agents": ["codex", "claude"]},
       "checks": {
         "2": [
-          ["world", "/files/~1home~1sam~1dotfiles~1AGENTS.md/content", "contains", "If the Prompt Interpreter is unavailable, tell the person and help them check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed. Wait to write code until Prompt Space works."],
+          ["world", "/files/~1home~1sam~1dotfiles~1AGENTS.md/content", "contains", "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed."],
           ["result", "/errors", "=", []]
         ],
         "4": [
@@ -146,7 +148,7 @@
       "checks": {
         "2": [
           ["result", "/changed", "=", true],
-          ["world", "/files/~1repo~1AGENTS.md/content", "contains", "If the Prompt Interpreter is unavailable, tell the person and help them check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed. Wait to write code until Prompt Space works."]
+          ["world", "/files/~1repo~1AGENTS.md/content", "contains", "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed."]
         ]
       }
     },
@@ -170,7 +172,7 @@
       "checks": {
         "6": [
           ["result", "/exit_code", "one_of", [0, 1]],
-          ["result", "/output", "not_contains", "Start agents in Prompt Space (after access is approved)"]
+          ["result", "/output", "not_contains", ": pdd setup --prompt-space"]
         ]
       }
     }

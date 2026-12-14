@@ -1006,6 +1006,7 @@ where
         mcp_skipped = true;
     }
     drop(mcp_tee);
+    let mut notes_skipped = false;
     if !opts.update {
         if let Some(ref mut hook) = hooks.stage_runtime_client {
             if !hook(node_supported, stdout) {
@@ -1039,6 +1040,7 @@ where
                 );
                 false
             };
+            notes_skipped = !write;
             if write {
                 let outcome = apply_global_prompt_space_default(
                     &setup_home,
@@ -1137,7 +1139,7 @@ where
         }
         steps.append(&mut next.accounts);
 
-        if code == 0 && steps.is_empty() {
+        if code == 0 && steps.is_empty() && !notes_skipped {
             let _ = writeln!(stdout, "\nStep 6/6 — Ready!");
             let _ = writeln!(stdout, "{}", start_line(&detected_agents, true));
             let _ = writeln!(
@@ -1167,9 +1169,11 @@ where
                     "  ⚠ Some files could not be written; see the errors above."
                 );
             }
-            let _ = writeln!(stdout, "  `pdd doctor` checks the same list anytime.");
-            if steps.is_empty() {
+            let _ = writeln!(stdout, "  `pdd doctor` checks local setup anytime.");
+            if steps.is_empty() && code != 0 {
                 let _ = writeln!(stdout, "Setup incomplete: fix the errors above.");
+            } else if steps.is_empty() {
+                let _ = writeln!(stdout, "Setup incomplete: Prompt Space notes were skipped.");
             } else {
                 let _ = writeln!(stdout, "{}", steps_left_line(steps.len()));
             }

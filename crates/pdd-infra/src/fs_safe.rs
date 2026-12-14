@@ -45,7 +45,7 @@ fn set_file_unix_mode(file: &File, mode: u32) -> std::io::Result<()> {
     }
 }
 
-pub fn open_options_nofollow_nonblock(opts: &mut OpenOptions) -> &mut OpenOptions {
+fn open_options_nofollow_nonblock(opts: &mut OpenOptions) -> &mut OpenOptions {
     #[cfg(unix)]
     {
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

@@ -500,7 +500,7 @@ fn incomplete_setup_ends_with_start_line_ordered_steps_and_the_same_steps_as_doc
        Only after they say yes, run: pdd request-access --accept-terms --use-case personal
     4. Add a PDD Cloud account for pdd codex (recommended, after approval): pdd accounts add --provider codex --device-auth
        Needs a terminal: open https://auth.openai.com/codex/device and enter the code it prints.
-  `pdd doctor` checks the same list anytime.
+  `pdd doctor` checks local setup anytime.
 Setup incomplete: 4 steps left.
 "
     );
@@ -686,6 +686,31 @@ fn next_steps_offer_the_missing_agent_and_accounts_that_local_state_lacks_and_fi
     // Access active, both agents installed, both accounts connected: setup is complete.
     let mut signed_in = env.clone();
     signed_in.insert("GH_TOKEN".to_string(), "gho_test".to_string());
+    let declined = run(
+        &m,
+        &signed_in,
+        Ask {
+            yes: false,
+            interactive: true,
+            agents: &["codex", "claude"],
+            access: Some(CloudAccessStatus::Approved),
+            accounts: &["codex", "claude"],
+            replies: "n\nn\n",
+            ..Default::default()
+        },
+        installs_succeed,
+    );
+    assert_eq!(declined.code, 0, "{}", declined.out);
+    assert_eq!(
+        last_line(&declined.out),
+        "Setup incomplete: Prompt Space notes were skipped.",
+        "{}",
+        declined.out
+    );
+    assert!(!declined
+        .out
+        .contains("will build and run it live in Prompt Space first"));
+
     let done = run(
         &m,
         &signed_in,
@@ -704,6 +729,8 @@ fn next_steps_offer_the_missing_agent_and_accounts_that_local_state_lacks_and_fi
 #[cfg(unix)]
 #[test]
 fn setup_offline_updates_owned_dotfile_symlinks() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
     let _serial = serial();
     let m = Machine::new();
     m.ready_prereqs();
@@ -715,6 +742,8 @@ fn setup_offline_updates_owned_dotfile_symlinks() {
     fs::create_dir_all(configured.parent().unwrap()).unwrap();
     fs::create_dir_all(resolved.parent().unwrap()).unwrap();
     fs::write(&resolved, "# My dotfile instructions\n").unwrap();
+    fs::set_permissions(&resolved, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = fs::metadata(&resolved).unwrap();
     std::os::unix::fs::symlink("../dotfiles/AGENTS.md", &configured).unwrap();
 
     let result = run(
@@ -727,6 +756,11 @@ fn setup_offline_updates_owned_dotfile_symlinks() {
         installs_succeed,
     );
     assert_eq!(result.code, 0, "{}", result.out);
+    let after = fs::metadata(&resolved).unwrap();
+    assert_eq!(
+        (after.dev(), after.ino(), after.mode()),
+        (before.dev(), before.ino(), before.mode())
+    );
     assert_eq!(
         fs::read_link(&configured).unwrap(),
         Path::new("../dotfiles/AGENTS.md")

@@ -5,7 +5,7 @@ As a developer setting up coding agents on my laptop, I want the Prompt Space no
 ## Acceptance criteria
 
 1. `pdd setup --yes` writes the Prompt Space notes for a detected Codex while access is unavailable. Interactive setup accepts Enter at the same offer.
-2. The notes tell my agent to check `pdd request-access --status`, help me finish access, and wait to write code until Prompt Space works. `pdd init` uses the same block.
+2. The notes tell my agent to check `pdd request-access --status`, help me finish access, and stop and report failed or unavailable checks unless I explicitly opt out. `pdd init` uses the same block.
 3. After three failed connections, setup prints "Couldn't check your access (no connection)." and lists `pdd request-access --status` under Next. A reply rejecting my request prints "Prompt Interpreter access: not approved."
 4. Setup writes through my `~/.codex/AGENTS.md` symlink to my dotfiles, preserving the link and my existing instructions.
 5. If that symlink is dangling, setup names it and tells me how to repair it. Setup still writes the notes for my detected Claude Code.

@@ -53,7 +53,7 @@ The canonical instruction block (`PDD_BLOCK`, shared between `pdd init` and the 
 1. `<!-- pdd:start -->`
 2. `Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.`
 3. `Author or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.`
-4. `If the Prompt Interpreter is unavailable, tell the person and help them check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed. Wait to write code until Prompt Space works.`
+4. `If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.`
 5. `Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).`
 6. `<!-- pdd:end -->`
 
@@ -113,7 +113,7 @@ Inserts or updates `PDD_BLOCK` in every file that `global_prompt_space_targets` 
 
 **Existing user text in global instruction files is preserved byte for byte outside the `<!-- pdd:start -->` to `<!-- pdd:end -->` span, and files for undetected agents are never created.**
 
-When an instruction file is a symlink to a regular file the current user owns, setup updates the resolved file and preserves the link, including links to a separate dotfiles directory. Parent directories are created only for detected agents. Running setup twice changes nothing when the bytes already match. Reads for global targets report the resolved path and file type, including ownership and contents for regular files. Writes use the resolved path and preserve the existing mode.
+When an instruction file is a symlink to a regular file the current user owns, setup updates the resolved file and preserves the link, including links to a separate dotfiles directory. Parent directories are created only for detected agents. Running setup twice changes nothing when the bytes already match. Reads for global targets report the resolved path and file type, including ownership and contents for regular files. The update preserves the validated file, its permissions, and its access controls. If setup detects that the path points to a different file or that the contents have changed, report the drift and ask the person to retry. Setup never overwrites a replacement file with instructions derived from the original. If a missing instruction file appears before setup creates it, preserve that file and tell the person to retry.
 
 Each failed target is reported in `errors` with its configured path and its own fix. Setup continues with every other target.
 
@@ -123,6 +123,7 @@ Each failed target is reported in `errors` with its configured path and its own 
 | The path resolves to a directory or another non-regular file | `target is not a regular file` | `Use a regular instruction file you own.` |
 | The resolved file belongs to another user | `target file is not owned by the current user` | `Use an instruction file you own.` |
 | Managed markers are unpaired, nested, or duplicated | `malformed_markers` | Repair the markers in the named file. |
+| A file or its path changes after validation | `instruction file changed during setup` | Close other writers for this file and retry. |
 | The file cannot be read or written | `io_error` | Fix the reported directory, path, or permissions. |
 
 The global diagnostic reports the exact configured path with the reason and fix. It directs the person back to `pdd setup --prompt-space`.

@@ -1220,7 +1220,8 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
     }
 }
 
-/// The `pdd setup` `Next` steps that a read-only, offline check can see.
+/// Numbered steps based on local state. The cloud advisory reports when an
+/// authenticated caller should check live access status.
 fn doctor_next_steps(
     env: &BTreeMap<String, String>,
     home: &Path,

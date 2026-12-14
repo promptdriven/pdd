@@ -1,13 +1,15 @@
 // Prompt: prompts/cli/project-setup.prompt.md
 
+use pdd_infra::fs_safe::open_options_mode;
 use pdd_infra::fs_safe::read_json_object_quiet;
-use pdd_infra::fs_safe::{open_options_mode, open_options_nofollow_nonblock};
 use pdd_infra::git::git_root;
 use pdd_infra::subprocess::lookup_env_ci;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+mod global_file;
 
 const START: &str = "<!-- pdd:start -->";
 const END: &str = "<!-- pdd:end -->";
@@ -18,7 +20,7 @@ pub const PDD_BLOCK: &str = concat!(
     "<!-- pdd:start -->\n",
     "Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.\n",
     "Author or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\n",
-    "If the Prompt Interpreter is unavailable, tell the person and help them check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed. Wait to write code until Prompt Space works.\n",
+    "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\n",
     "Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).\n",
     "<!-- pdd:end -->",
 );
@@ -683,7 +685,7 @@ pub fn apply_global_prompt_space_default(
         errors: Vec::new(),
     };
     for path in global_prompt_space_targets(home, env, detected_agents) {
-        match update_global_instruction(&path) {
+        match global_file::update(&path) {
             Ok(true) => outcome.updated_files.push(path),
             Ok(false) => outcome.unchanged_files.push(path),
             Err((reason, fix)) => outcome
@@ -692,145 +694,4 @@ pub fn apply_global_prompt_space_default(
         }
     }
     outcome
-}
-
-fn update_global_instruction(path: &Path) -> Result<bool, (String, &'static str)> {
-    const REGULAR_FILE_FIX: &str = "Use a regular instruction file you own.";
-    const SYMLINK_FIX: &str = "Repair the symbolic link to point to a regular file you own.";
-    const ACCESS_FIX: &str = "Check permissions on the instruction file and its directory.";
-
-    let entry = match fs::symlink_metadata(path) {
-        Ok(entry) => Some(entry),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err((format!("cannot inspect target: {error}"), ACCESS_FIX)),
-    };
-    let resolved;
-    let target = if entry.as_ref().is_some_and(fs::Metadata::is_symlink) {
-        resolved = fs::canonicalize(path).map_err(|error| {
-            let reason = if error.kind() == io::ErrorKind::NotFound {
-                "dangling symbolic link".to_owned()
-            } else {
-                format!("cannot resolve symbolic link: {error}")
-            };
-            (reason, SYMLINK_FIX)
-        })?;
-        resolved.as_path()
-    } else {
-        path
-    };
-
-    let mut old = Vec::new();
-    let mut mode = 0o644;
-    if entry.is_some() {
-        let metadata = fs::symlink_metadata(target)
-            .map_err(|error| (format!("cannot inspect target: {error}"), ACCESS_FIX))?;
-        if !metadata.is_file() {
-            return Err(("target is not a regular file".to_owned(), REGULAR_FILE_FIX));
-        }
-        let mut options = OpenOptions::new();
-        let mut file = open_options_nofollow_nonblock(options.read(true))
-            .open(target)
-            .map_err(|error| (format!("cannot open target: {error}"), ACCESS_FIX))?;
-        let metadata = file
-            .metadata()
-            .map_err(|error| (format!("cannot inspect open target: {error}"), ACCESS_FIX))?;
-        if !metadata.is_file() {
-            return Err(("target is not a regular file".to_owned(), REGULAR_FILE_FIX));
-        }
-        if !global_instruction_owned_by_user(&file, &metadata)
-            .map_err(|error| (format!("cannot check target owner: {error}"), ACCESS_FIX))?
-        {
-            return Err((
-                "target file is not owned by the current user".to_owned(),
-                "Use an instruction file you own.",
-            ));
-        }
-        file.read_to_end(&mut old)
-            .map_err(|error| (format!("cannot read target: {error}"), ACCESS_FIX))?;
-        mode = metadata_mode(&metadata);
-    }
-    let content = instruction_content(&old).ok_or_else(|| {
-        (
-            format!(
-                "malformed_markers: expected exactly one {START} line followed by one {END} line"
-            ),
-            "Repair the marker pair or remove all managed marker lines.",
-        )
-    })?;
-    if old == content {
-        return Ok(false);
-    }
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            (
-                format!("cannot create directory {}: {error}", parent.display()),
-                "Make the instruction directory writable.",
-            )
-        })?;
-    }
-    write_atomic_regular(target, &content, mode).map_err(|error| (error, ACCESS_FIX))?;
-    Ok(true)
-}
-
-#[cfg(unix)]
-fn global_instruction_owned_by_user(_: &fs::File, metadata: &fs::Metadata) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(metadata.uid() == pdd_infra::fs_safe::current_uid())
-}
-
-#[cfg(windows)]
-fn global_instruction_owned_by_user(file: &fs::File, _: &fs::Metadata) -> io::Result<bool> {
-    use std::mem::size_of;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
-    use windows_sys::Win32::Security::{
-        EqualSid, GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION,
-        SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    let mut token = null_mut();
-    // The token is owned by this function and the descriptor is freed after comparing the SIDs.
-    unsafe {
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let token = OwnedHandle::from_raw_handle(token);
-        let words =
-            (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>());
-        let mut storage = vec![0usize; words];
-        let mut length = 0;
-        if GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            storage.as_mut_ptr().cast(),
-            (words * size_of::<usize>()) as u32,
-            &mut length,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-
-        let mut owner = null_mut();
-        let mut descriptor = null_mut();
-        let status = GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            &mut owner,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            &mut descriptor,
-        );
-        if status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(status as i32));
-        }
-        let user = &*storage.as_ptr().cast::<TOKEN_USER>();
-        let owned = !owner.is_null() && EqualSid(owner, user.User.Sid) != 0;
-        LocalFree(descriptor);
-        Ok(owned)
-    }
 }

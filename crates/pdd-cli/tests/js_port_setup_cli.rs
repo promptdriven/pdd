@@ -803,8 +803,9 @@ fn setup_terminal_consent_covers_only_the_previewed_worktree_changes() {
                 "pdd test",
                 "pdd <PROMPT.md|STORY>",
                 "write zero implementation code until the user asks to move to Code Space",
-                "If the Prompt Interpreter is unavailable",
-                "Wait to write code until Prompt Space works.",
+                "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker.",
+                "unless the person explicitly opts out",
+                "If the Interpreter is unavailable, help the person check",
                 "pdd request-access --status",
                 "Code Space",
                 "repo checks",
@@ -960,7 +961,7 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
         "Steps left, in order:",
         "Sign in to GitHub: gh auth login",
         "Request Prompt Interpreter access\n       Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.\n       Only after they say yes, run: pdd request-access --accept-terms --use-case personal\n",
-        "`pdd doctor` checks the same list anytime.",
+        "`pdd doctor` checks local setup anytime.",
     ] {
         assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
     }
