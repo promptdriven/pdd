@@ -13,7 +13,7 @@ A **Story** states one cohesive standalone user loop (`<= 35` lines, `1–6` cri
 
 1. `# Title`: the user loop in plain words.
 2. One role line: `As a <specific role>, I want <action>, so that <reason>.`
-3. `## Acceptance criteria`: `1` to `6` numbered items starting at `1.` (the only numbered list in the file), one item per line, straight quotes (`"`). AC1 names the real user-facing surface.
+3. `## Acceptance criteria`: `1` to `6` numbered items starting at `1.` (the only numbered list in the file), one item per line, straight quotes (`"`). Start each item with a short bold name in lowercase kebab case. The first item names the real user-facing surface.
 4. Optional bullet (`-`) sections: `## What must not change` and `## Rules to check` (user-visible forbidden outcomes only).
 
 ```markdown
@@ -23,9 +23,9 @@ As a person who keeps a to-do list in the terminal, I want to mark a task as don
 
 ## Acceptance criteria
 
-1. `todo done 4` prints "Done #4: Call mom", exits with code 0 and saves task #4 as done.
-2. Task #1 stays not done.
-3. `todo done 9` prints "todo: no task #9" to stderr, exits with code 1 and saves nothing.
+1. **done-task** `todo done 4` prints "Done #4: Call mom", exits with code 0 and saves task #4 as done.
+2. **other-task** Task #1 stays not done.
+3. **missing-task** `todo done 9` prints "todo: no task #9" to stderr, exits with code 1 and saves nothing.
 
 ## Rules to check
 
@@ -36,10 +36,14 @@ As a person who keeps a to-do list in the terminal, I want to mark a task as don
 
 ## 3. Compact scenario JSON (`tests/<slug>.json`)
 
-Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native tests live in `tests/`). Omit `schema_version`, `story_path`, and `criteria` — PDD binds `user_stories/<slug>.md` automatically.
+Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native tests live in `tests/`). PDD finds `user_stories/<slug>.md` from the filename. Group each step’s checks by the criterion names in that Story. Omit `schema_version`, `story_path`, `criteria`, `criteria_scope`, and `check_exemptions` from the test.
+
+- **Splitting cases:** Add `<slug>.<variant>.json` for another set of steps. Exact checks across all siblings cover the Story together. Each file gets its own starting world. Selecting one file runs just that file and can pass while the Story is partial.
+- **Editing a promise:** Keep the name when you move, renumber, or clarify the same outcome. Give a changed outcome a new name and update its checks. Names match literally within one Story.
+- **Older repositories:** Run `pdd migrate` to give existing criteria names and update their tests.
 
 - **Let fast offline `pdd lint` catch schema issues:** Run `pdd lint` right after editing to verify pointers, operators, simulation mocks, and criterion coverage with zero network or AI calls.
-- **Setup steps & checks:** Omit `"checks"` on setup/steering steps; cover every Story criterion with `>= 1` exact check across the file (`result`, `error`, `world`, `calls`, `html_exists`, `html_text`, `html_attr`, `html_count`; use `/body#json:/field` to inspect JSON-encoded HTTP bodies; exact operators `=`, `!=`, `<`, `<=`, `>`, `>=`, `not_contains`, `one_of`, `count`, `all_in`, `integer_relation`, with `calls` allowing `=`/`!=`/`one_of`/`count` and `error` using `=`/`!=`/`one_of` such as `["error", "/code", "=", "not_found"]`; supplemental `contains`/`exists` must pair with an exact check).
+- **Setup steps & checks:** Omit `"checks"` on setup/steering steps; cover every Story criterion with `>= 1` exact check across the Story’s files (`result`, `error`, `world`, `calls`, `html_exists`, `html_text`, `html_attr`, `html_count`; use `/body#json:/field` to inspect JSON-encoded HTTP bodies; exact operators `=`, `!=`, `<`, `<=`, `>`, `>=`, `not_contains`, `one_of`, `count`, `all_in`, `integer_relation`, with `calls` allowing `=`/`!=`/`one_of`/`count` and `error` using `=`/`!=`/`one_of` such as `["error", "/code", "=", "not_found"]`; supplemental `contains`/`exists` must pair with an exact check).
 - **Chaining, seeds & size:** Chain prior outputs in `"input"` via `{"$step": "step-id#/field"}` (never in `"checks"` — write expected values literally). Reuse shared worlds via `"initial_world": {"$seed": "contracts/seed-world.json", "set": {...}}`. Stay lean (`5–8` steps typical, cap `15`, `<= 16 KiB` world/seeds, omit `"model"`).
 
 ### Template A: Backend / API logic & multi-port mock
@@ -61,7 +65,7 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
       "op": "handle_request",
       "input": {"method": "POST", "path": "/orders", "body": {"sku": "sku-1", "qty": 1}},
       "checks": {
-        "1": [["result", "/status", "=", 201], ["result", "/body#json:/status", "=", "reserved"], ["world", "/kv/stock/sku-1", "=", 0], ["calls", "audit.emit", "=", 1]]
+        "reserve-stock": [["result", "/status", "=", 201], ["result", "/body#json:/status", "=", "reserved"], ["world", "/kv/stock/sku-1", "=", 0], ["calls", "audit.emit", "=", 1]]
       }
     },
     {
@@ -69,7 +73,7 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
       "op": "handle_request",
       "input": {"method": "POST", "path": "/orders", "body": {"sku": "sku-1", "qty": 1}},
       "checks": {
-        "2": [["result", "/status", "=", 409], ["result", "/body#json:/code", "=", "out_of_stock"], ["calls", "stock.put", "=", 0]]
+        "reject-overbook": [["result", "/status", "=", 409], ["result", "/body#json:/code", "=", "out_of_stock"], ["calls", "stock.put", "=", 0]]
       }
     }
   ]
@@ -93,8 +97,8 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
       "op": "main",
       "input": {"argv": ["done", "4"]},
       "checks": {
-        "1": [["result", "/stdout", "=", "Done #4: Call mom\n"], ["result", "/exit_code", "=", 0], ["world", "/kv/tasks/1/done", "=", true]],
-        "2": [["world", "/kv/tasks/0/done", "=", false]]
+        "done-task": [["result", "/stdout", "=", "Done #4: Call mom\n"], ["result", "/exit_code", "=", 0], ["world", "/kv/tasks/1/done", "=", true]],
+        "other-task": [["world", "/kv/tasks/0/done", "=", false]]
       }
     },
     {
@@ -102,7 +106,7 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
       "op": "main",
       "input": {"argv": ["done", "9"]},
       "checks": {
-        "3": [["result", "/stderr", "=", "todo: no task #9\n"], ["result", "/exit_code", "=", 1], ["calls", "world_store.put", "=", 0]]
+        "missing-task": [["result", "/stderr", "=", "todo: no task #9\n"], ["result", "/exit_code", "=", 1], ["calls", "world_store.put", "=", 0]]
       }
     }
   ]
@@ -122,7 +126,7 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
       "op": "render",
       "input": {"state": {}},
       "checks": {
-        "1": [["html_exists", "button#start"], ["html_text", "span#score", "=", "0"], ["html_count", "button", "=", 2]]
+        "render-controls": [["html_exists", "button#start"], ["html_text", "span#score", "=", "0"], ["html_count", "button", "=", 2]]
       }
     },
     {"id": "start", "op": "handle_event", "input": {"state": {"$step": "open#/state"}, "event": {"kind": "button", "target": "start", "value": "start"}}},
@@ -131,7 +135,7 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
       "op": "handle_event",
       "input": {"state": {"$step": "start#/state"}, "event": {"kind": "key", "target": "board", "value": "ArrowUp"}},
       "checks": {
-        "2": [["result", "/state/running", "=", true], ["result", "/state/score", "=", 1]]
+        "score-move": [["result", "/state/running", "=", true], ["result", "/state/score", "=", 1]]
       }
     }
   ]
@@ -154,6 +158,6 @@ Omitted `null` pointers auto-fill; run fast offline `pdd lint` to validate every
 | Peer / adapter prompt | `"fake.prompt(prompts/svc.prompt.md#op)"`, `"http.prompt(target#op)"`, `"port.prompt(target#op)"` | Optional `, max_calls=10` (target under `## Dependencies`; full object form supports `request_mapping`/`response_mapping`) |
 | Deterministic hash | `compute` (`compute.hash_utf8`, `compute.hash_json`) | Built-in `compute.*` ops are auto-bound *(keep keyed crypto/HMAC native)* |
 
-- **Peers & per-step faults:** Assert peer calls with `["calls", "internal:<peer>", "=", 1]`; inject single-step faults via step-level `"simulation_overrides": [{"operation": "<port.op>", "criterion_id": "1", "failure_quote": "<exact prompt quote>", "reason": "<why>", "binding": ...}]` (exact 5 keys; `binding` accepts any simulation shorthand or object).
+- **Peers & per-step faults:** Assert peer calls with `["calls", "internal:<peer>", "=", 1]`; inject single-step faults via step-level `"simulation_overrides": [{"operation": "<port.op>", "criterion_id": "score-move", "failure_quote": "<exact prompt quote>", "reason": "<why>", "binding": ...}]` (exact 5 keys; `binding` accepts any simulation shorthand or object).
 - **Owner-local commands (`--live-local`):** Run against allow-listed local commands via `pdd test <STORY> --live-local --command-manifest <path>` (manifest outside Git; add `--allow-live-writes` for confirmed writes; see `pdd test --help --all`).
 - **Dates, money & gate:** Use integer minor units ([prompting.md §4](prompting.md#4-behavioral-preservation-and-numerical-meaning)) and ISO-8601 strings with injected clocks. Follow the Prompt-Space gate (`pdd lint`, `pdd test --jit`, `pdd test --read --details`) in [SKILL.md](../SKILL.md) Step 3.

@@ -1232,7 +1232,7 @@ fn prove_cli_failed_git_status_reports_unknown_scope() {
     prove_put(
         fake.path(),
         "git",
-        &format!("#!/bin/sh\nif [ \"$1\" = status ]; then echo 'fatal: index corrupt' >&2; exit 128; fi\nexec {real_git} \"$@\"\n"),
+        &format!("#!/bin/sh\nif [ \"$1\" = -c ] && [ \"$3\" = -c ]; then is_status=$5; else is_status=$1; fi\nif [ \"$is_status\" = status ]; then echo 'fatal: index corrupt' >&2; exit 128; fi\nexec {real_git} \"$@\"\n"),
     );
     fs::set_permissions(fake.path().join("git"), fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!(

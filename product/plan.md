@@ -55,7 +55,8 @@ Never crosses: Client JIT never executes a `runtime-jit/` folder inside the targ
 - `prompts/cli/owner-migrate.prompt.md` — `pdd migrate` moves prompt owners into file comments
 - `prompts/cli/changed-map.prompt.md` — changed-file ownership and symbol map
 - `prompts/cli/scenario-compile.prompt.md` — Short JSON (`pdd.scenario.short.v1`) to `program-scenario.v1` compiler
-- `prompts/cli/scenario-hygiene.prompt.md` — scenario step-count and size hygiene checks
+- `prompts/cli/lint-exit-status.prompt.md` — offline lint warning limits and exit status
+- `prompts/cli/scenario-hygiene.prompt.md` — offline scenario admission checks
 - `prompts/cli/test-selection.prompt.md` — Story and affected dependency-graph test selection
 - `prompts/cli/test-ergonomics.prompt.md` — `--lf`, batch recovery, and single-scenario targeting rules
 

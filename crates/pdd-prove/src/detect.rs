@@ -104,8 +104,8 @@ pub(crate) fn copy_local_dependency_dirs(
         match copy_private_tree(&root, &worktree, &src, &src, &dst) {
             Ok(()) => (),
             Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                // An optional installation with a link outside the snapshot cannot
-                // be safely reused. Discard the partial copy.
+                // An optional installation with a link that cannot be recreated
+                // cannot be safely reused. Discard the partial copy.
                 fs::remove_dir_all(&dst).map_err(|err| err.to_string())?;
             }
             Err(err) => {
@@ -170,7 +170,7 @@ fn copy_private_link(
             return Err(io::ErrorKind::Unsupported.into());
         }
     }
-    if target.is_dir() {
+    let result = if target.is_dir() {
         symlink_dir(&relocated, dst)
     } else {
         #[cfg(unix)]
@@ -181,5 +181,42 @@ fn copy_private_link(
         {
             std::os::windows::fs::symlink_file(&relocated, dst)
         }
+    };
+    result.map_err(|error| optional_symlink_error(error, cfg!(windows)))
+}
+
+fn optional_symlink_error(error: io::Error, windows: bool) -> io::Error {
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+    if windows
+        && (error.kind() == io::ErrorKind::PermissionDenied
+            || error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD))
+    {
+        return io::Error::new(io::ErrorKind::Unsupported, error);
+    }
+    error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_symlink_permission_errors_allow_skipping_optional_dependencies() {
+        for error in [
+            io::Error::from_raw_os_error(1314),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        ] {
+            assert_eq!(
+                optional_symlink_error(error, true).kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+        let denied = io::ErrorKind::PermissionDenied;
+        assert_eq!(optional_symlink_error(denied.into(), false).kind(), denied);
+        let not_found = io::ErrorKind::NotFound;
+        assert_eq!(
+            optional_symlink_error(not_found.into(), true).kind(),
+            not_found
+        );
     }
 }

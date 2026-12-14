@@ -29,7 +29,7 @@ fn strict_trust_blocks_commands_when_lint_overrides_change() {
     .ok());
     fs::write(
         root.join("pdd.json"),
-        r#"{"verify":{"test":"echo executed > ran.txt"},"lint":{"disable":["truncated-markdown-table"]}}"#,
+        r#"{"verify":{"test":"echo executed > ran.txt"},"lint":{"disable":["broken-relative-link"]}}"#,
     )
     .unwrap();
     fs::write(root.join("app.sh"), "echo changed\n").unwrap();

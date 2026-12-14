@@ -256,10 +256,9 @@ mod tests {
 
     #[test]
     fn strict_trust_compares_lint_settings_with_or_without_ignored_overrides() {
-        let base =
-            Some(r#"{"lint":{"deny":["truncated-markdown-table"]},"verify":{"test":"true"}}"#);
+        let base = Some(r#"{"lint":{"deny":["broken-relative-link"]},"verify":{"test":"true"}}"#);
         let verify_edit =
-            Some(r#"{"verify":{"test":"false"}, "lint": {"deny": ["truncated-markdown-table"]}}"#);
+            Some(r#"{"verify":{"test":"false"}, "lint": {"deny": ["broken-relative-link"]}}"#);
         assert!(untrusted_lint_config_reason(base, verify_edit, &[]).is_none());
 
         let removed = Some(r#"{"verify":{"test":"true"}}"#);
@@ -267,8 +266,8 @@ mod tests {
             .unwrap()
             .contains("[lint-config-untrusted]"));
 
-        let overrides = ["lint.disable:truncated-markdown-table".to_string()];
-        let changed = Some(r#"{"lint":{"disable":["truncated-markdown-table"]}}"#);
+        let overrides = ["lint.disable:broken-relative-link".to_string()];
+        let changed = Some(r#"{"lint":{"disable":["broken-relative-link"]}}"#);
         assert!(untrusted_lint_config_reason(base, changed, &overrides)
             .unwrap()
             .contains(&overrides[0]));

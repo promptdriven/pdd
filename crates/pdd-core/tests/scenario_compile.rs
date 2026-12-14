@@ -3,10 +3,11 @@
 //! and `test/issue869-relational-checks.test.mjs`).
 
 use pdd_core::scenario::criteria::{
-    bind_scenario_criteria_text, classify_explicit_criteria_binding, CriteriaBindingClassification,
+    classify_explicit_criteria_binding, CriteriaBindingClassification,
 };
 use pdd_core::scenario::{
-    compile_scenario_text, extract_story_criteria, needs_scenario_compile, V1_SCENARIO_SCHEMA,
+    compile_scenario_text, criterion_content_id, extract_story_criteria, needs_scenario_compile,
+    V1_SCENARIO_SCHEMA,
 };
 use serde_json::{json, Value};
 
@@ -21,6 +22,36 @@ As a user, I want to add numbers accurately.
 2. Large 64-bit integer 9007199254740993 is preserved exactly.
 3. Fee stays at most the input cap.
 ";
+
+#[test]
+fn grouped_named_criteria_keep_their_checks_after_reordering() {
+    let scenario = r#"{
+        "entry_path": "prompts/echo.prompt.md",
+        "steps": [{"op": "echo", "input": {"label": "red"},
+            "checks": {"return-red": [["result", "/label", "=", "red"]]}}]
+    }"#;
+    let compile = |story| {
+        compile_scenario_text(
+            scenario,
+            "tests/echo.json",
+            Some("user_stories/echo.md"),
+            Some(story),
+        )
+        .unwrap()
+    };
+    let before = compile("## Acceptance criteria\n\n1. **return-red** Return red.\n2. **return-blue** Return blue.\n");
+    let after = compile("## Acceptance criteria\n\n1. **return-blue** Return blue.\n3. **return-red** Return red.\n");
+    assert!(before.refusal().is_none() && after.refusal().is_none());
+    assert_eq!(before.doc()["steps"], after.doc()["steps"]);
+    let duplicate = compile(
+        "## Acceptance criteria\n\n1. **return-red** Return red.\n2. **return-red** Return blue.\n",
+    );
+    assert_eq!(duplicate.refusal().unwrap().code(), "duplicate-criterion");
+    let renamed = compile(
+        "## Acceptance criteria\n\n1. **new-red** Return red.\n2. **return-blue** Return blue.\n",
+    );
+    assert_eq!(renamed.refusal().unwrap().code(), "unknown-criterion");
+}
 
 #[test]
 fn compiles_short_json_with_symbol_alias_macros_and_exact_64bit_int() {
@@ -165,56 +196,20 @@ fn emits_rfc7396_patch_null_warning() {
 }
 
 #[test]
-fn binds_criteria_with_content_hashes_and_detects_stale_story_edits() {
-    let v1 = json!({
+fn detects_stale_legacy_criteria_after_story_edits() {
+    let text = "Adding 2 and 3 returns 5.";
+    let story = "## Acceptance criteria\n\n1. Adding 2 and 3 returns 5.\n";
+    let bound_doc = json!({
         "schema_version": V1_SCENARIO_SCHEMA,
         "story_path": "user_stories/calc.md",
-        "criteria": [
-            { "id": "AC1", "text": "Adding 2 and 3 returns 5." },
-            { "id": "AC2", "text": "Large 64-bit integer 9007199254740993 is preserved exactly." },
-            { "id": "AC3", "text": "Fee stays at most the input cap." }
-        ],
-        "initial_world": {},
-        "steps": [
-            {
-                "step_id": "s1",
-                "entry_path": "prompts/calc.prompt.md",
-                "operation": "add",
-                "input": { "a": 2, "b": 3 },
-                "checks": [
-                    { "criterion_id": "AC1", "target": "result", "path": "/sum", "op": "equals", "value": 5 },
-                    { "criterion_id": "AC2", "target": "result", "path": "/big", "op": "equals", "value": 9_007_199_254_740_993u64 },
-                    { "criterion_id": "AC3", "target": "result", "path": "/fee", "op": "at_most", "value": 500 }
-                ]
-            }
-        ]
+        "criteria": [{"id": criterion_content_id(text, "user_stories/calc.md"), "text": text}]
     });
-
-    let bound = bind_scenario_criteria_text(
-        &serde_json::to_string_pretty(&v1).unwrap(),
-        "tests/calc.json",
-        Some("user_stories/calc.md"),
-        Some(SAMPLE_STORY),
-    );
-    assert!(bound.refusal().is_none(), "refusal: {:?}", bound.refusal());
-    assert!(bound.changed());
-
-    let bound_doc: Value = serde_json::from_str(bound.text()).unwrap();
-    let first_id = bound_doc["criteria"][0]["id"].as_str().unwrap();
-    assert!(
-        first_id.starts_with("ac-sha256-"),
-        "expected content-hashed criterion ID, got {first_id}"
-    );
-    assert_eq!(
-        bound_doc["steps"][0]["checks"][0]["criterion_id"].as_str(),
-        Some(first_id)
-    );
 
     // Matching story passes binding classification.
     let ok_cls = classify_explicit_criteria_binding(
         &bound_doc,
         Some("user_stories/calc.md"),
-        Some(SAMPLE_STORY),
+        Some(story),
         false,
     );
     assert!(matches!(
@@ -223,7 +218,7 @@ fn binds_criteria_with_content_hashes_and_detects_stale_story_edits() {
     ));
 
     // Edited story triggers StaleContentId detection.
-    let edited_story = SAMPLE_STORY.replace("returns 5.", "returns 6.");
+    let edited_story = story.replace("returns 5.", "returns 6.");
     let stale_cls = classify_explicit_criteria_binding(
         &bound_doc,
         Some("user_stories/calc.md"),

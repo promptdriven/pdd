@@ -13,7 +13,7 @@
 <circle cx="463" cy="422.5" r="6" class="fd"/>
 <rect x="453" y="435.5" width="127" height="18" rx="9" class="fe sf"/>
 <circle cx="463" cy="444.5" r="6" class="fd"/>
-<rect x="453" y="457.5" width="133.4" height="18" rx="9" class="fe sf"/>
+<rect x="453" y="457.5" width="127" height="18" rx="9" class="fe sf"/>
 <circle cx="463" cy="466.5" r="6" class="fd"/>
 <rect x="453" y="479.5" width="139.8" height="18" rx="9" class="fe sf"/>
 <circle cx="463" cy="488.5" r="6" class="fd"/>
@@ -131,7 +131,7 @@
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
 <g font-size="13.5" font-weight="700" class="f11"><text x="433" y="43">cli/runtime-seam</text></g>
 <g font-size="12" font-weight="700" class="f19"><text x="453" y="137.5">resolve_runtime_client</text><text x="453" y="280.5">resolve_runtime_runner</text><text x="453" y="361.5">run_runtime_command</text><text x="453" y="558">runtime_origin</text></g>
-<g font-size="10" class="fh"><text x="474" y="382">command-catalog</text><text x="474" y="404">secret-redaction</text><text x="474" y="426">test-selection</text><text x="474" y="448">test-ergonomics</text><text x="474" y="470">scenario-compile</text><text x="474" y="492">agent-timing-sync</text></g>
+<g font-size="10" class="fh"><text x="474" y="382">command-catalog</text><text x="474" y="404">secret-redaction</text><text x="474" y="426">test-selection</text><text x="474" y="448">test-ergonomics</text><text x="474" y="470">story-test-plan</text><text x="474" y="492">agent-timing-sync</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="42" y="105">env</text><text x="42" y="127">offline</text><text x="42" y="259">env</text><text x="42" y="406.5">command</text><text x="42" y="428.5">args</text><text x="42" y="450.5">cwd</text><text x="42" y="472.5">env</text><text x="42" y="568">env</text><text x="732" y="279.5">runner_path</text><text x="732" y="301.5">materialized</text><text x="732" y="439.5">exit_code</text><text x="732" y="557">valid</text><text x="732" y="579">origin</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="349.5" y="126.7">bool</text><text x="859.5" y="301.2">bool</text><text x="859.5" y="556.7">bool</text></g>
 <g font-size="10.3" class="f1c"><text x="42" y="168">package_root</text><text x="42" y="190">current_exe</text><text x="42" y="300">package_root</text><text x="42" y="322">current_exe</text></g>

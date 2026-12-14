@@ -3,8 +3,11 @@
 pub mod checks;
 pub mod criteria;
 pub mod exact_json;
+mod html_selector;
+pub use html_selector::validate_html_selector;
 mod macros;
 pub mod simulation;
+pub(crate) mod story_criteria;
 
 use checks::{
     apply_pointer_set_in_place, expand_tuple_checks, is_numeric_or_labeled_id,
@@ -12,10 +15,7 @@ use checks::{
     parse_criterion_spec, positional_index, validate_integer_relation_exact, PatchNullWarning,
     ScenarioRefusal,
 };
-pub use checks::{
-    extract_story_criteria, has_acceptance_heading, normalize_line_endings,
-    numbered_story_criteria, validate_integer_relation_value, validate_scenario_integer_relations,
-};
+pub use checks::{validate_integer_relation_value, validate_scenario_integer_relations};
 use exact_json::{
     from_serde_value, parse_scenario_exact_json as parse_exact_json,
     stringify_scenario_exact_json as stringify_exact_json, to_serde_value, ExactJson, ExactObj,
@@ -32,6 +32,10 @@ use simulation::{
     simulation_needs_normalization_exact, simulation_needs_normalization_val,
 };
 use std::collections::{HashMap, HashSet};
+pub use story_criteria::{
+    criterion_name, extract_story_criteria, has_acceptance_heading, legacy_criteria,
+    normalize_line_endings, numbered_story_criteria,
+};
 
 pub const V1_SCENARIO_SCHEMA: &str = "prompt-runtime.program-scenario.v1";
 pub const SHORT_SCENARIO_SCHEMA: &str = "pdd.scenario.short.v1";
@@ -50,7 +54,6 @@ const ALLOWED_TOP_KEYS: &[&str] = &[
     "context_byte_budget",
     "criteria_scope",
     "prompt_mappings",
-    "app_maps",
     "seeds",
     "entry_path",
 ];
@@ -95,10 +98,6 @@ impl CompileResult {
 
     pub fn warnings(&self) -> &[PatchNullWarning] {
         &self.warnings
-    }
-
-    pub(crate) fn into_doc_and_warnings(self) -> (Value, Vec<PatchNullWarning>) {
-        (self.doc, self.warnings)
     }
 }
 
@@ -1049,6 +1048,7 @@ fn compile_short_scenario_inner(
     let mut ctx = MacroCtx::new(path, raw_seeds, raw_has_dollar);
 
     let story_items = extract_story_criteria(story_source);
+    let named_ids = story_criteria::named_criterion_ids(obj, &story_items, effective_story_path)?;
     let had_explicit_criteria = obj.contains_key("criteria");
     let mut compiled_criteria: Option<Vec<ExactJson>> = None;
     let mut position_id_overrides: HashMap<usize, String> = HashMap::new();
@@ -1221,6 +1221,9 @@ fn compile_short_scenario_inner(
 
     let resolve_criterion_ref =
         |raw: &ExactJson, section: &str, step: Option<usize>| -> Result<String, ScenarioRefusal> {
+            if let Some(ids) = &named_ids {
+                return story_criteria::resolve_name(ids, raw, section, step);
+            }
             let spec = parse_criterion_spec(raw, &story_items, section, step)?;
             if spec.index > 0 {
                 if let Some(mapped) = position_id_overrides.get(&spec.index) {
@@ -1305,7 +1308,7 @@ fn compile_short_scenario_inner(
                 .collect();
             let msg = if has_prompt_path {
                 format!(
-                    "Step has unknown keys: {}. Did you mean \"entry_path\"? (\"prompt_path\" is only for app-map.json.)",
+                    "Step has unknown keys: {}. Did you mean \"entry_path\"?",
                     quoted.join(", ")
                 )
             } else {
@@ -1558,7 +1561,20 @@ fn compile_short_scenario_inner(
                     step_num,
                 ));
             };
-            let norm_cid = resolve_criterion_ref(raw_cid, check_sec, step_num)?;
+            let norm_cid = if named_ids.is_some() {
+                if c_obj.contains_key("criterion_id") || criterion_id.is_none() {
+                    return Err(ScenarioRefusal::new(
+                        "invalid-check",
+                        check_sec,
+                        "Named check objects take their criterion from the group.",
+                        None,
+                        step_num,
+                    ));
+                }
+                criterion_id.expect("grouped name").to_string()
+            } else {
+                resolve_criterion_ref(raw_cid, check_sec, step_num)?
+            };
             let expanded = check_value(ctx, item, check_sec)?;
             let mut out_check = expanded.as_object().cloned().unwrap_or_default();
             out_check.insert("criterion_id".into(), ExactJson::Str(norm_cid));
@@ -1647,7 +1663,7 @@ fn compile_short_scenario_inner(
                         }
                     }
                 }
-            } else if let Some(checks_arr) = checks_raw.as_array() {
+            } else if let Some(checks_arr) = checks_raw.as_array().filter(|_| named_ids.is_none()) {
                 for (c_idx, item) in checks_arr.iter().enumerate() {
                     let check_sec = format!("{section}.checks[{c_idx}]");
                     if let Some(tuple) = item.as_array() {
@@ -1844,6 +1860,70 @@ fn compile_short_scenario_inner(
     out_doc.insert("steps".into(), ExactJson::Array(compiled_steps));
 
     Ok((ExactJson::Object(out_doc), ctx.into_warnings()))
+}
+
+/// Bind compatibility rows for transport without changing their authored file.
+pub(crate) fn bind_legacy_wire_ids(text: &str, story: &str) -> Option<String> {
+    let mut doc = parse_exact_json(text).ok()?;
+    let doc = doc.as_object_mut()?;
+    let criteria = doc.get_mut("criteria")?.as_array_mut()?;
+    let mut mapping = HashMap::new();
+    for row in criteria {
+        let row = row.as_object_mut()?;
+        let id = row.get("id")?.as_str()?.to_string();
+        let words = row.get("text")?.as_str()?;
+        if !id.starts_with("ac-sha256-") {
+            let wire = criterion_content_id(words, story);
+            mapping.insert(id, wire.clone());
+            row.insert("id".into(), ExactJson::Str(wire));
+        }
+    }
+    if mapping.is_empty() {
+        return None;
+    }
+    let replace = |value: &mut ExactJson| {
+        if let Some(bound) = value.as_str().and_then(|id| mapping.get(id)) {
+            *value = ExactJson::Str(bound.clone());
+        }
+    };
+    let rewrite_objects = |items: Option<&mut ExactJson>| {
+        for row in items
+            .and_then(ExactJson::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(reference) = row
+                .as_object_mut()
+                .and_then(|obj| obj.get_mut("criterion_id"))
+            {
+                replace(reference);
+            }
+        }
+    };
+    for item in doc
+        .get_mut("criteria_scope")
+        .and_then(ExactJson::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        replace(item);
+    }
+    rewrite_objects(doc.get_mut("check_exemptions"));
+    for step in doc
+        .get_mut("steps")
+        .and_then(ExactJson::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(step) = step.as_object_mut() {
+            rewrite_objects(step.get_mut("checks"));
+            rewrite_objects(step.get_mut("simulation_overrides"));
+        }
+    }
+    Some(format!(
+        "{}\n",
+        stringify_exact_json(&ExactJson::Object(doc.clone()), Some(2))
+    ))
 }
 
 pub fn compile_scenario_text(

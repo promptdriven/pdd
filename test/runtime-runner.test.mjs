@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -14,10 +15,14 @@ import {
   createHintAwareFetch,
   extractServerHintFromHeaders,
   extractServerHintFromJson,
+  groupedSavedCase,
   installCompiledScenarioOverlay,
   isExcludedPromptSvgPath,
   isHigherSemver,
   isWithinSemverCeiling,
+  namedCaseFiles,
+  namedCaseInput,
+  namedCriterionOutput,
   parseSemver,
   refreshManagedRuntimeClient,
   resolveRefreshSpec,
@@ -167,19 +172,20 @@ exit 0
 test('refreshManagedRuntimeClient fails open offline without breaking existing managed copy', t => {
   const work = makeTmp(t);
   const managedHome = join(work, 'managed');
+  const packageRoot = join(work, 'package');
   const existing = join(managedHome, 'current', 'node_modules', '@promptdriven', 'runtime-client');
   writeFakeClient(existing, '2.3.0');
+  writeFakeClient(join(packageRoot, 'node_modules', '@promptdriven', 'runtime-client'), '2.2.0');
 
   const failingNpm = join(work, 'fail-npm');
   writeFileSync(failingNpm, '#!/bin/sh\necho "ENOTFOUND registry.npmjs.org" >&2\nexit 1\n');
   chmodSync(failingNpm, 0o755);
 
-  const outcome = refreshManagedRuntimeClient({
-    env: { ...process.env, PDD_RUNTIME_CLIENT_HOME: managedHome, PDD_NPM_BIN: failingNpm },
-  });
+  const env = { PDD_RUNTIME_CLIENT_HOME: managedHome, PDD_PACKAGE_ROOT: packageRoot };
+  const outcome = refreshManagedRuntimeClient({ env: { ...process.env, ...env, PDD_NPM_BIN: failingNpm } });
   assert.equal(outcome.ok, false);
   assert.equal(outcome.active?.version, '2.3.0');
-  assert.equal(resolveRuntimeClientLocation({ PDD_RUNTIME_CLIENT_HOME: managedHome })?.version, '2.3.0');
+  assert.equal(resolveRuntimeClientLocation(env)?.version, '2.3.0');
 });
 
 test('installCompiledScenarioOverlay serves compiled v1 JSON read-only and restores fs cleanly', t => {
@@ -199,6 +205,15 @@ test('installCompiledScenarioOverlay serves compiled v1 JSON read-only and resto
     const seen = JSON.parse(readFileSync(scenarioPath, 'utf8'));
     assert.equal(seen.schema_version, 'prompt-runtime.program-scenario.v1');
     assert.equal(seen.criteria.length, 1);
+    const fd = openSync(scenarioPath, 'r');
+    try {
+      const bytes = Buffer.alloc(Number(fstatSync(fd, { bigint: true }).size));
+      assert.equal(readSync(fd, bytes, 0, bytes.length, 0), bytes.length);
+      assert.equal(bytes.toString(), compiledV1);
+    } finally {
+      closeSync(fd);
+    }
+    assert.deepEqual(Object.keys(seen), ['schema_version', 'criteria', 'initial_world', 'steps']);
   } finally {
     restore();
   }
@@ -206,6 +221,141 @@ test('installCompiledScenarioOverlay serves compiled v1 JSON read-only and resto
   // Original Short-JSON file on disk is untouched and reads return rawShort again.
   assert.equal(readFileSync(scenarioPath, 'utf8'), rawShort);
 });
+test('compiled scenarios serve the same bytes through a symlink and its target', t => {
+  const work = makeTmp(t);
+  const targetDir = join(work, 'scenarios');
+  const aliasDir = join(work, 'alias');
+  mkdirSync(targetDir);
+  const target = join(targetDir, 'echo.json');
+  const alias = process.platform === 'win32' ? join(aliasDir, 'echo.json') : join(work, 'echo.json');
+  writeFileSync(target, '{}');
+  if (process.platform === 'win32') symlinkSync(targetDir, aliasDir, 'junction');
+  else symlinkSync(target, alias, 'file');
+
+  for (const [registered, requested] of [[target, alias], [alias, target]]) {
+    const restore = installCompiledScenarioOverlay({ [registered]: '{"compiled":true}' });
+    try {
+      assert.equal(readFileSync(requested, 'utf8'), '{"compiled":true}');
+      if (process.platform !== 'win32' && constants.O_NOFOLLOW) {
+        const options = { encoding: 'utf8', flag: constants.O_RDONLY | constants.O_NOFOLLOW };
+        assert.throws(() => readFileSync(alias, options), { code: 'ELOOP' });
+        assert.equal(readFileSync(target, options), '{"compiled":true}');
+      }
+      const fd = openSync(requested, 'r');
+      try {
+        assert.equal(readFileSync(fd, 'utf8'), '{"compiled":true}');
+      } finally {
+        closeSync(fd);
+      }
+    } finally {
+      restore();
+    }
+  }
+});
+
+test('a Windows verbatim scenario key matches regular path reads', t => {
+  const path = join(makeTmp(t), 'echo.json');
+  writeFileSync(path, '{}');
+  const restore = installCompiledScenarioOverlay({ ['\\\\?\\' + path]: '{"compiled":true}' });
+  try {
+    assert.equal(readFileSync(path, 'utf8'), '{"compiled":true}');
+  } finally {
+    restore();
+  }
+});
+
+test('Save as Test uses the selected named criterion without copied metadata', () => {
+  const wire = {
+    schema_version: 'prompt-runtime.program-scenario.v1',
+    story_path: 'user_stories/echo.md',
+    criteria: [{ id: 'red-id', text: '**return-red** Return red.' }],
+    steps: [{
+      step_id: 'confirmed-red', entry_path: 'prompts/echo.prompt.md', operation: 'echo',
+      input: { label: 'red' },
+      checks: [{ criterion_id: 'red-id', target: 'result', path: '/label', op: 'equals', value: 'red' }],
+    }],
+  };
+  const runtime = { parseScenarioJson: JSON.parse, stringifyScenarioJson: (value, indent) => JSON.stringify(value, null, indent) };
+  assert.deepEqual(JSON.parse(groupedSavedCase(runtime, JSON.stringify(wire))), {
+    steps: [{
+      step_id: 'confirmed-red', entry_path: 'prompts/echo.prompt.md', operation: 'echo',
+      input: { label: 'red' },
+      checks: { 'return-red': [{ target: 'result', path: '/label', op: 'equals', value: 'red' }] },
+    }],
+  });
+});
+
+function checkNamedCaseRecovery(t, directory) {
+  const root = makeTmp(t);
+  const tests = join(root, directory);
+  mkdirSync(tests, { recursive: true });
+  const target = join(tests, 'echo.try-1.json');
+  const stage = join(tests, '.pdd-case-test.tmp');
+  const journal = join(root, 'sample.transaction.json');
+  const runtime = { parseScenarioJson: JSON.parse, stringifyScenarioJson: (value, indent) => JSON.stringify(value, null, indent) };
+  const after = JSON.stringify({
+    schema_version: 'prompt-runtime.program-scenario.v1',
+    story_path: 'user_stories/echo.md',
+    criteria: [{ id: 'red-id', text: '**return-red** Return red.' }],
+    steps: [{ operation: 'echo', checks: [{ criterion_id: 'red-id', target: 'result', path: '/label', op: 'equals', value: 'red' }] }],
+  });
+  const files = namedCaseFiles(runtime, root);
+  const write = (path, content) => {
+    const fd = files.open(path, 'wx');
+    try { files.write(fd, content); } finally { files.close(fd); }
+  };
+  write(journal + '.journal.tmp', JSON.stringify({ path: directory + '/echo.try-1.json', isolated: true, after }));
+  files.rename(journal + '.journal.tmp', journal);
+  write(stage, after);
+  files.link(stage, target);
+  assert.equal(JSON.parse(readFileSync(target, 'utf8')).steps[0].checks['return-red'][0].value, 'red');
+  const reopened = namedCaseFiles(runtime, root);
+  const read = path => {
+    const fd = reopened.open(path, 'r');
+    try { return reopened.read(fd, 'utf8'); } finally { reopened.close(fd); }
+  };
+  assert.equal(JSON.parse(read(journal)).after, after);
+  assert.equal(read(target), after);
+  for (const malformed of ['{', 'null']) {
+    writeFileSync(journal, malformed);
+    assert.equal(read(journal), malformed);
+  }
+}
+
+test('Save as Test reconciles the private journal in every Story test directory', async t => {
+  for (const directory of ['tests', 'test', 'tests/runtime', 'test/runtime']) {
+    await t.test(directory, subtest => checkNamedCaseRecovery(subtest, directory));
+  }
+});
+
+test('Save as Test resolves scenario selectors with Windows separators', async () => {
+  const compiled = {
+    [String.raw`C:\repo\tests\echo.json`]: JSON.stringify({
+      story_path: 'user_stories/echo.md',
+      criteria: [{ id: 'red-id', text: '**return-red** Return red.' }],
+    }),
+  };
+  const selectors = [String.raw`tests\echo.json`, 'tests/echo.json', String.raw`user_stories\echo.md`];
+  const input = Readable.from(selectors.map(story => Buffer.from(JSON.stringify({
+    method: 'tools/call',
+    params: { name: 'try_save_case', arguments: { story, criterion_id: 'return-red' } },
+  }) + '\n')));
+  let text = '';
+  for await (const chunk of namedCaseInput({ parseScenarioJson: JSON.parse }, compiled, input)) text += chunk;
+  const forwarded = text.trimEnd().split('\n').map(line => JSON.parse(line).params.arguments);
+  assert.deepEqual(forwarded, selectors.map(story => ({ story, criterion_id: 'red-id' })));
+});
+
+test('text reports show named criteria before line breaks and at the end of output', () => {
+  const id = 'ac-sha256-' + 'a'.repeat(48);
+  let rendered = '';
+  const output = namedCriterionOutput({}, { [id]: 'return-red' }, false, {
+    write(chunk) { rendered += chunk; },
+  });
+  output.write('Failed criterion ' + id + '\nMissing criterion ' + id);
+  assert.equal(rendered, 'Failed criterion return-red\nMissing criterion return-red');
+});
+
 const RUNNER_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime-jit', 'runtime-runner.mjs');
 
 function writeLargePayloadFakeClient(dir) {

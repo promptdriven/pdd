@@ -183,9 +183,9 @@ pub fn analyze_diff_entries(entries: &[DiffSpotlightEntry]) -> DiffSpotlightResu
                 errors.push(DiffErrorItem {
                     path: hit.path().to_string(),
                     line: hit.line(),
-                    code: "diff-conflict-marker".to_string(),
+                    code: "conflict-marker".to_string(),
                     formatted: format!(
-                        "Error: diff gate: {}:{} [diff-conflict-marker] {detail}",
+                        "Error: diff gate: {}:{} [conflict-marker] {detail}",
                         hit.path(),
                         hit.line()
                     ),

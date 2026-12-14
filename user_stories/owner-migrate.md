@@ -1,6 +1,6 @@
 # Move a repository’s prompt owners into its files
 
-As the maintainer of a checkout with an owner list, I want to run a one-time migration so contributors can see the owner when they open an owned file.
+As the maintainer of a checkout with older owner and test formats, I want to convert both formats in one run so contributors can find owners and keep tests attached to the same promises.
 
 ## Acceptance criteria
 
@@ -8,3 +8,4 @@ As the maintainer of a checkout with an owner list, I want to run a one-time mig
 2. The same run prints "Unowned: settings.json" and preserves the contents of `settings.json`.
 3. Running `pdd migrate` again prints "No pdd-bindings.json found.", exits 0, and makes no changes.
 4. When `pdd-bindings.json` is malformed, `pdd migrate` prints "Invalid owner list: pdd-bindings.json." to stderr, exits 2, and makes no changes.
+5. In a checkout without `pdd-bindings.json`, `pdd migrate` still names the Story promise "Return red.", changes its old check group from "1" to "return-red", and exits 0. A second run makes no changes.

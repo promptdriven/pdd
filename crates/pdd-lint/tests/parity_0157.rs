@@ -100,11 +100,10 @@ fn pr3752_tier0_structural_lint_deletes_legacy_heuristics_and_catches_real_defec
 
     let trunc_table = "# Table\n\n| Col A | Col B |\n| --- | --- |\n| ok | missing_pipe\n";
     let tbl_findings = collect_markdown_integrity_findings(trunc_table, "prompts/tbl.prompt.md");
-    assert_eq!(tbl_findings.len(), 1);
-    assert_eq!(tbl_findings[0].code(), "truncated-markdown-table");
+    assert!(tbl_findings.is_empty());
 
     // 3. Relative link check catches broken-relative-link outside ## Dependencies & inverted-native-only-dependency
-    let inverted = "# Checkable\n\nSee [Missing](nope.md).\n\n## Dependencies\n\n- [Adapter](adapter.prompt.md)\n";
+    let inverted = "# Checkable\n\nSee [Missing](nope.prompt.md).\n\n## Dependencies\n\n- [Adapter](adapter.prompt.md)\n";
     fs::write(root.join("prompts/checkable.prompt.md"), inverted).unwrap();
     let visible = vec![
         "prompts/adapter.prompt.md".to_string(),
@@ -180,10 +179,7 @@ fn pr3765_local_lint_refuses_step_ref_inside_scenario_checks() {
             json: false,
             diff: None,
             base_ref: None,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
         &mut out,
         &mut err,

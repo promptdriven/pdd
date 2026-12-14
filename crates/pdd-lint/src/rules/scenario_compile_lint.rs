@@ -2,26 +2,20 @@
 
 use crate::rules::scope::is_fixture_dir;
 use crate::rules::RawFinding;
-use crate::story::is_lintable_story_path;
 use pdd_core::discovery::markdown_refs::markdown_context_paths;
 use pdd_core::discovery::preflight::extract_prose_operations;
-use pdd_core::scenario::criteria::{
-    classify_explicit_criteria_binding, CriteriaBindingClassification,
+use pdd_core::discovery::story_plan::PlannedFile;
+use pdd_core::scenario::simulation::{
+    is_valid_rfc6901_pointer, validate_scenario_simulation_with_context,
 };
-use pdd_core::scenario::simulation::validate_scenario_simulation_with_context;
 use pdd_core::scenario::{
-    compile_scenario, criterion_content_id, needs_scenario_compile, numbered_story_criteria,
-    validate_scenario_integer_relations, SHORT_SCENARIO_SCHEMA, V1_SCENARIO_SCHEMA,
+    validate_html_selector, validate_scenario_integer_relations, V1_SCENARIO_SCHEMA,
 };
 use pdd_infra::path::{
-    is_canonical_repo_path, join_posix, normalize_posix_path, posix_basename, posix_dirname,
-    strip_suffix_ascii_ci,
+    is_canonical_repo_path, is_secret_path, join_posix, normalize_posix_path, posix_dirname,
 };
-use pdd_infra::test_paths::is_candidate_scenario_json_path;
-use regex::Regex;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::OnceLock;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 fn push_entry_seed(seeds: &mut Vec<String>, raw: &str) {
     let trimmed = raw.trim();
@@ -120,6 +114,45 @@ fn push_simulation_findings<F>(
 ) where
     F: FnMut(&str) -> Option<String>,
 {
+    let resolved_doc;
+    let doc = if let Some(world) = doc
+        .get("initial_world")
+        .filter(|world| world.get("$seed").is_some())
+    {
+        match resolve_initial_world(world.clone(), |raw| {
+            if is_secret_path(raw)
+                || (!visible_set.is_empty() && !is_fixture_dir(raw) && !visible_set.contains(raw))
+            {
+                return None;
+            }
+            read_file(raw)
+        }) {
+            Ok(world) => {
+                let mut resolved = doc.clone();
+                resolved["initial_world"] = world;
+                resolved_doc = resolved;
+                &resolved_doc
+            }
+            Err((code, detail)) => {
+                findings.push(
+                    RawFinding::new(
+                        rel_path,
+                        1,
+                        10,
+                        code,
+                        "scenario",
+                        "error",
+                        format!("(initial_world.$seed) {detail}"),
+                        Some("Provide a readable seed object and valid set overrides.".into()),
+                    )
+                    .with_rerun("pdd lint"),
+                );
+                doc
+            }
+        }
+    } else {
+        doc
+    };
     let declared_deps = if visible_set.is_empty() {
         None
     } else {
@@ -159,63 +192,12 @@ fn push_simulation_findings<F>(
     }
 }
 
-fn has_explicit_criteria_objects(doc: &Value) -> bool {
-    doc.get("criteria")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            !arr.is_empty()
-                && arr.iter().any(|item| {
-                    item.as_object().is_some_and(|o| {
-                        o.get("id").is_some_and(Value::is_string)
-                            && o.get("text").is_some_and(Value::is_string)
-                    })
-                })
-        })
-}
-
-fn find_unbound_step_check_ids(
-    doc: &Value,
-    valid_story_ids: &HashSet<String>,
-) -> Vec<(String, String)> {
-    let mut unbound = Vec::new();
-    let Some(steps) = doc.get("steps").and_then(Value::as_array) else {
-        return unbound;
-    };
-    for (step_idx, step) in steps.iter().enumerate() {
-        let Some(checks) = step.get("checks").and_then(Value::as_array) else {
-            continue;
-        };
-        for (chk_idx, chk) in checks.iter().enumerate() {
-            let Some(c_obj) = chk.as_object() else {
-                continue;
-            };
-            for field in ["criterion_id", "criterion"] {
-                let Some(val) = c_obj.get(field) else {
-                    continue;
-                };
-                let is_bound = val.as_str().is_some_and(|s| valid_story_ids.contains(s));
-                if !is_bound {
-                    let display = val
-                        .as_str()
-                        .map(|s| serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")))
-                        .unwrap_or_else(|| val.to_string());
-                    unbound.push((
-                        format!("steps[{step_idx}].checks[{chk_idx}].{field}"),
-                        display,
-                    ));
-                }
-            }
-        }
-    }
-    unbound
-}
-
-fn resolve_seed_repo_path<F>(
+fn read_seed_repo_file<F>(
     scenario_path: &str,
     raw_seed: &str,
     visible_set: &HashSet<String>,
     read_file: &mut F,
-) -> Option<String>
+) -> Option<(String, String)>
 where
     F: FnMut(&str) -> Option<String>,
 {
@@ -232,14 +214,14 @@ where
     if is_canonical_repo_path(&rel_norm) && !candidates.contains(&rel_norm) {
         candidates.push(rel_norm);
     }
-    for cand in candidates {
-        let present = if visible_set.is_empty() || is_fixture_dir(&cand) {
-            read_file(&cand).is_some()
-        } else {
-            visible_set.contains(&cand) && read_file(&cand).is_some()
-        };
-        if present {
-            return Some(cand);
+    for path in candidates {
+        if is_secret_path(&path)
+            || (!visible_set.is_empty() && !is_fixture_dir(&path) && !visible_set.contains(&path))
+        {
+            continue;
+        }
+        if let Some(text) = read_file(&path) {
+            return Some((path, text));
         }
     }
     None
@@ -305,13 +287,16 @@ fn push_file_seed_findings<F>(
     }
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for (section, raw_opt) in refs {
+        if section == "initial_world.$seed" {
+            continue;
+        }
         let Some(raw_seed) = raw_opt else {
             findings.push(
                 RawFinding::new(
                     rel_path,
                     1,
                     10,
-                    "contract-missing",
+                    "seed-file-missing",
                     "scenario",
                     "error",
                     format!("({section}) $seed must be a repository file path string."),
@@ -323,7 +308,7 @@ fn push_file_seed_findings<F>(
             );
             continue;
         };
-        if resolve_seed_repo_path(rel_path, &raw_seed, visible_set, read_file).is_some() {
+        if read_seed_repo_file(rel_path, &raw_seed, visible_set, read_file).is_some() {
             continue;
         }
         if !seen.insert((section.clone(), raw_seed.clone())) {
@@ -334,7 +319,7 @@ fn push_file_seed_findings<F>(
                 rel_path,
                 1,
                 10,
-                "contract-missing",
+                "seed-file-missing",
                 "scenario",
                 "error",
                 format!(
@@ -349,100 +334,139 @@ fn push_file_seed_findings<F>(
     }
 }
 
-fn validate_single_element_html_selector(raw: &str) -> Result<(), String> {
-    static TAG_RE: OnceLock<Regex> = OnceLock::new();
-    static ID_RE: OnceLock<Regex> = OnceLock::new();
-    static CLS_RE: OnceLock<Regex> = OnceLock::new();
-    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
-
-    let mut rest = raw.trim();
-    if rest.is_empty() {
-        return Err(
-            "HTML selector must be a tag string (such as \"button\" or \"button#start\")."
-                .to_string(),
-        );
-    }
-    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"^([a-zA-Z][a-zA-Z0-9-]*)").expect("valid"));
-    let Some(tag_cap) = tag_re.captures(rest) else {
-        let example = if raw.starts_with('#') {
-            format!("button{raw}")
-        } else if raw.starts_with('.') {
-            format!("div{raw}")
-        } else {
-            "button#id".to_string()
+fn resolve_initial_world(
+    mut world: Value,
+    mut read_seed: impl FnMut(&str) -> Option<String>,
+) -> Result<Value, (&'static str, String)> {
+    let mut visited = HashSet::new();
+    let mut overrides = Vec::new();
+    while let Some(raw) = world.get("$seed") {
+        // Hosted seed wrappers accept a file reference and pointer replacements.
+        if world
+            .as_object()
+            .is_some_and(|fields| fields.keys().any(|key| key != "$seed" && key != "set"))
+        {
+            return Err((
+                "invalid-document",
+                "An external seed wrapper accepts only $seed and set.".into(),
+            ));
+        }
+        let Some(raw) = raw.as_str() else {
+            return Err((
+                "seed-file-missing",
+                "$seed must name a repository JSON file.".into(),
+            ));
         };
-        return Err(format!(
-            "HTML selector \"{raw}\" needs a tag name, such as \"{example}\"."
-        ));
-    };
-    rest = &rest[tag_cap[0].len()..];
-
-    let id_re = ID_RE.get_or_init(|| Regex::new(r"^#([A-Za-z0-9_:-]+)").expect("valid"));
-    let cls_re = CLS_RE.get_or_init(|| Regex::new(r"^\.([A-Za-z0-9_:-]+)").expect("valid"));
-    let attr_re = ATTR_RE.get_or_init(|| {
-        Regex::new(r#"^\[([a-zA-Z_:][a-zA-Z0-9_.:-]*)=("([^"]*)"|'([^']*)'|([^\]]*))\]"#)
-            .expect("valid")
-    });
-
-    while !rest.is_empty() {
-        if rest.starts_with('#') {
-            let Some(cap) = id_re.captures(rest) else {
-                return Err(format!("Invalid #id in HTML selector \"{raw}\"."));
-            };
-            rest = &rest[cap[0].len()..];
-            continue;
+        if !is_canonical_repo_path(raw)
+            || !raw.ends_with(".json")
+            || raw.starts_with('~')
+            || raw.contains('#')
+            || raw
+                .split('/')
+                .next()
+                .is_some_and(|segment| segment.contains(':'))
+        {
+            return Err((
+                "seed-file-missing",
+                format!("Use a repository-root JSON path without a fragment for $seed, found \"{raw}\"."),
+            ));
         }
-        if rest.starts_with('.') {
-            let Some(cap) = cls_re.captures(rest) else {
-                return Err(format!("Invalid .class in HTML selector \"{raw}\"."));
-            };
-            rest = &rest[cap[0].len()..];
-            continue;
+        let path = raw.to_owned();
+        let Some(text) = read_seed(&path) else {
+            return Err((
+                "seed-file-missing",
+                format!("Referenced $seed file \"{path}\" does not exist in this repository."),
+            ));
+        };
+        if !visited.insert(path.clone()) {
+            return Err((
+                "invalid-document",
+                format!("Seed \"{path}\" contains a reference cycle."),
+            ));
         }
-        if rest.starts_with('[') {
-            let Some(cap) = attr_re.captures(rest) else {
-                return Err(format!("Invalid [attr=value] in HTML selector \"{raw}\"."));
+        if let Some(set) = world.get("set") {
+            let Some(set) = set.as_object() else {
+                return Err((
+                    "invalid-document",
+                    format!("Seed set overrides for \"{path}\" must be a JSON object."),
+                ));
             };
-            rest = &rest[cap[0].len()..];
-            continue;
+            overrides.push(set.clone());
         }
-        return Err(format!(
-            "Unsupported HTML selector syntax \"{rest}\" in \"{raw}\". Selectors match one element only (tag, tag#id, tag.class, or tag[attr=val] — no CSS combinators like >, spaces, or :not())."
-        ));
+        world = serde_json::from_str(&text).map_err(|err| {
+            (
+                "invalid-document",
+                format!("Seed file \"{path}\" contains invalid JSON: {err}."),
+            )
+        })?;
+        if !world.is_object() {
+            return Err((
+                "invalid-document",
+                format!("Seed file \"{path}\" must contain a JSON object."),
+            ));
+        }
     }
-    Ok(())
+    for set in overrides.into_iter().rev() {
+        for (pointer, value) in set {
+            if set_seed_pointer(&mut world, &pointer, value).is_none() {
+                return Err((
+                    "invalid-pointer",
+                    format!("Invalid seed override pointer \"{pointer}\"."),
+                ));
+            }
+        }
+    }
+    Ok(world)
 }
 
-fn push_html_selector_findings(doc: &Value, rel_path: &str, findings: &mut Vec<RawFinding>) {
+fn set_seed_pointer(world: &mut Value, pointer: &str, replacement: Value) -> Option<()> {
+    if !is_valid_rfc6901_pointer(pointer) {
+        return None;
+    }
+    if pointer.is_empty() {
+        if !replacement.is_object() {
+            return None;
+        }
+        *world = replacement;
+        return Some(());
+    }
+    let (parent, token) = pointer.rsplit_once('/')?;
+    let target = world.pointer_mut(parent)?;
+    if let Some(object) = target.as_object_mut() {
+        object.insert(token.replace("~1", "/").replace("~0", "~"), replacement);
+    } else {
+        *target.pointer_mut(&pointer[parent.len()..])? = replacement;
+    }
+    Some(())
+}
+
+fn push_compiled_html_selector_findings(
+    doc: &Value,
+    rel_path: &str,
+    findings: &mut Vec<RawFinding>,
+) {
     let Some(steps) = doc.get("steps").and_then(Value::as_array) else {
         return;
     };
-    for (step_idx, step) in steps.iter().enumerate() {
-        let Some(checks) = step.get("checks").and_then(Value::as_array) else {
+    for (step, value) in steps.iter().enumerate() {
+        let Some(checks) = value.get("checks").and_then(Value::as_array) else {
             continue;
         };
-        for (chk_idx, chk) in checks.iter().enumerate() {
-            let Some(selector) = chk
-                .get("html")
-                .and_then(|h| h.get("selector"))
-                .and_then(Value::as_str)
-            else {
+        for (index, check) in checks.iter().enumerate() {
+            let Some(selector) = check.get("html").and_then(|html| html.get("selector")) else {
                 continue;
             };
-            if let Err(msg) = validate_single_element_html_selector(selector) {
-                let loc = format!("(steps[{step_idx}].checks[{chk_idx}]) ");
+            if let Err(detail) = validate_html_selector(selector) {
                 findings.push(
                     RawFinding::new(
                         rel_path,
                         1,
                         10,
-                        "compact-scenario-compile",
+                        "invalid-check",
                         "scenario",
                         "error",
-                        format!("{loc}compact scenario compile failed [invalid-check]: {msg}"),
-                        Some(format!(
-                            "Use a single-element tag-prefixed selector (such as \"button\", \"span#score\", or \"div.card\") in {rel_path}."
-                        )),
+                        format!("(steps[{step}].checks[{index}].html.selector) {detail}"),
+                        Some("Use a tag-prefixed HTML selector such as button#ready.".into()),
                     )
                     .with_rerun("pdd lint"),
                 );
@@ -451,494 +475,128 @@ fn push_html_selector_findings(doc: &Value, rel_path: &str, findings: &mut Vec<R
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_compiled_criteria_binding_findings(
-    raw_doc: &Value,
-    effective_doc: &Value,
-    rel_path: &str,
-    explicit_story: Option<&str>,
-    paired_story: Option<&str>,
-    story_source: Option<&str>,
-    warn_only_legacy_unbound: bool,
-    findings: &mut Vec<RawFinding>,
-) {
-    let raw_is_v1 =
-        raw_doc.get("schema_version").and_then(Value::as_str) == Some(V1_SCENARIO_SCHEMA);
-    let raw_has_explicit_criteria = has_explicit_criteria_objects(raw_doc);
-    let raw_needs_compile = needs_scenario_compile(raw_doc);
-
-    // Let runtime preflight report canonical `pdd-no-story` / `pdd-story-mismatch`.
-    if raw_is_v1 && explicit_story.is_none() {
-        return;
-    }
-    if let (Some(exp), Some(paired)) = (explicit_story, paired_story) {
-        if exp != paired {
-            return;
-        }
-    }
-    let story_path = if !raw_needs_compile {
-        let Some(sp) = explicit_story else {
-            return;
-        };
-        sp
-    } else {
-        let Some(sp) = effective_doc
-            .get("story_path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(explicit_story)
-            .or(paired_story)
-        else {
-            return;
-        };
-        sp
-    };
-    let Some(story_src) = story_source else {
-        return;
-    };
-    let story_items = numbered_story_criteria(Some(story_src), true);
-    if story_items.is_empty() {
-        return;
-    }
-    let valid_story_ids: HashSet<String> = story_items
-        .iter()
-        .map(|text| criterion_content_id(text, story_path))
-        .collect();
-
-    match classify_explicit_criteria_binding(effective_doc, Some(story_path), Some(story_src), true)
-    {
-        CriteriaBindingClassification::LegacyUnbound {
-            story_path: sp,
-            legacy_ids,
-            ..
-        } => {
-            let ids = legacy_ids
-                .iter()
-                .map(|id| serde_json::to_string(id).unwrap_or_else(|_| format!("\"{id}\"")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let severity = if warn_only_legacy_unbound {
-                "warn"
-            } else {
-                "error"
-            };
-            findings.push(
-                RawFinding::new(
-                    rel_path,
-                    1,
-                    10,
-                    "story-criterion-mismatch",
-                    "scenario",
-                    severity,
-                    format!(
-                        "(criteria) Compiled scenario uses unbound legacy criterion ID(s) {ids} instead of content-bound ac-sha256-* IDs for {sp}."
-                    ),
-                    Some(format!(
-                        "Run `pdd test --bind-criteria {rel_path}` to bind content-hashed ac-sha256-* IDs, or rewrite {rel_path} as compact Short JSON (omitting schema_version and criteria)."
-                    )),
-                )
-                .with_rerun("pdd lint"),
-            );
-            return;
-        }
-        CriteriaBindingClassification::StaleContentId {
-            criterion_id,
-            story_path: sp,
-            ..
-        } => {
-            let id_json = serde_json::to_string(&criterion_id)
-                .unwrap_or_else(|_| format!("\"{criterion_id}\""));
-            findings.push(
-                RawFinding::new(
-                    rel_path,
-                    1,
-                    10,
-                    "story-criterion-mismatch",
-                    "scenario",
-                    "error",
-                    format!(
-                        "(criteria) Criterion {id_json} has a stale content-bound ID after {sp} changed."
-                    ),
-                    Some(format!(
-                        "Review {sp} and update {rel_path}'s criteria and checks, then run `pdd test --bind-criteria {rel_path}`."
-                    )),
-                )
-                .with_rerun("pdd lint"),
-            );
-            return;
-        }
-        CriteriaBindingClassification::TextMismatch { .. }
-        | CriteriaBindingClassification::DuplicateCriterion { .. }
-        | CriteriaBindingClassification::NoStoryCriteria { .. } => {
-            return;
-        }
-        CriteriaBindingClassification::AlreadyBound { .. }
-        | CriteriaBindingClassification::NotExplicit => {}
-    }
-
-    let check_doc = if raw_is_v1 && raw_has_explicit_criteria {
-        raw_doc
-    } else {
-        effective_doc
-    };
-    let unbound = find_unbound_step_check_ids(check_doc, &valid_story_ids);
-    if !unbound.is_empty() {
-        let preview = unbound
-            .iter()
-            .take(4)
-            .map(|(sec, id)| format!("{sec}={id}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let suffix = if unbound.len() > 4 {
-            format!(" (+{} more)", unbound.len() - 4)
-        } else {
-            String::new()
-        };
-        findings.push(
-            RawFinding::new(
-                rel_path,
-                1,
-                10,
-                "story-criterion-mismatch",
-                "scenario",
-                "error",
-                format!(
-                    "Step check references unbound criterion ID(s) ({preview}{suffix}) that do not match any content-bound ac-sha256-* ID in {story_path}."
-                ),
-                Some(format!(
-                    "Run `pdd test --bind-criteria {rel_path}` to bind content-hashed ac-sha256-* IDs, or rewrite {rel_path} as compact Short JSON."
-                )),
-            )
-            .with_rerun("pdd lint"),
-        );
-    }
-}
-
-pub fn collect_scenario_compile_findings<F>(
-    scenario_paths: &[String],
-    scoped_files: &[String],
-    read_file: F,
-) -> Vec<RawFinding>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    collect_scenario_compile_findings_with_diff_scope(scenario_paths, scoped_files, None, read_file)
-}
-
-pub fn collect_scenario_compile_findings_with_diff_scope<F>(
-    scenario_paths: &[String],
-    scoped_files: &[String],
-    diff_direct_files: Option<&HashSet<String>>,
-    mut read_file: F,
-) -> Vec<RawFinding>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    if scenario_paths.is_empty() {
-        return Vec::new();
-    }
-    let visible_set: HashSet<String> = scoped_files.iter().cloned().collect();
-    let mut story_by_stem: HashMap<String, String> = HashMap::new();
-    for rel in scoped_files {
-        if !is_lintable_story_path(rel) {
-            continue;
-        }
-        let base = posix_basename(rel);
-        let stem = strip_suffix_ascii_ci(base, ".md").unwrap_or(base);
-        story_by_stem
-            .entry(stem.to_string())
-            .or_insert_with(|| rel.clone());
-    }
-
-    let unique_paths: BTreeSet<&String> = scenario_paths.iter().collect();
+pub(crate) fn collect_planned_scenario_findings(
+    file: &PlannedFile<'_>,
+    visible: &HashSet<String>,
+    mut read_file: impl FnMut(&str) -> Option<String>,
+) -> Vec<RawFinding> {
+    let path = file.test.path();
     let mut findings = Vec::new();
-
-    for rel_path in unique_paths {
-        if is_fixture_dir(rel_path) || !is_candidate_scenario_json_path(rel_path, true) {
-            continue;
-        }
-        let Some(raw) = read_file(rel_path) else {
-            continue;
-        };
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
-            // Syntax errors are reported once under unified `invalid-json`.
-            continue;
-        };
-        let Some(obj) = doc.as_object() else {
-            continue;
-        };
-        let base = posix_basename(rel_path);
-        let base_stem = base.strip_suffix(".json").unwrap_or(base);
-        let primary_stem = base_stem.split('.').next().unwrap_or(base_stem);
-        let is_native_cases = base_stem == "cases"
-            || base_stem.ends_with("-cases")
-            || obj.get("cases").is_some_and(Value::is_array)
-            || obj
-                .get("schema_version")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.starts_with("pdd.native-cases."));
-        if is_native_cases {
-            continue;
-        }
-
-        let parent_tests_prefix: Option<String> = rel_path
-            .find("/tests/")
-            .or_else(|| rel_path.find("/test/"))
-            .map(|idx| format!("{}/", &rel_path[..idx]));
-        let sibling_story_owned: Option<String> = parent_tests_prefix.as_ref().and_then(|pfx| {
-            [base_stem, primary_stem]
-                .into_iter()
-                .flat_map(|s| {
-                    [
-                        format!("{pfx}user_stories/journeys/{s}.md"),
-                        format!("{pfx}user_stories/{s}.md"),
-                    ]
-                })
-                .find(|cand| visible_set.contains(cand.as_str()))
-        });
-        let paired_story = sibling_story_owned.as_deref().or_else(|| {
-            story_by_stem
-                .get(base_stem)
-                .or_else(|| story_by_stem.get(primary_stem))
-                .map(String::as_str)
-        });
-        let is_candidate_short = paired_story.is_some()
-            || obj.get("story_path").is_some_and(Value::is_string)
-            || obj.get("schema_version").and_then(Value::as_str) == Some(SHORT_SCENARIO_SCHEMA)
-            || obj.get("schema_version").and_then(Value::as_str) == Some(V1_SCENARIO_SCHEMA)
-            || obj.get("entry_path").is_some_and(Value::is_string)
-            || obj.get("entry_paths").is_some_and(|v| {
-                v.is_string()
-                    || v.as_array().is_some_and(|arr| {
-                        arr.iter()
-                            .any(|item| item.as_str().is_some_and(|s| !s.is_empty()))
-                    })
-            })
-            || obj
-                .get("steps")
-                .and_then(Value::as_array)
-                .is_some_and(|steps| {
-                    steps.iter().any(|s| {
-                        s.as_object().is_some_and(|so| {
-                            so.get("entry_path").is_some_and(Value::is_string)
-                                || so.get("op").is_some_and(Value::is_string)
-                                || so.get("operation").is_some_and(Value::is_string)
-                                || so.get("call").is_some_and(Value::is_string)
-                                || so.get("checks").is_some_and(|c| !c.is_null())
-                        })
-                    })
-                });
-        if !is_candidate_short {
-            continue;
-        }
-        let explicit_story = obj
-            .get("story_path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.strip_prefix("./").unwrap_or(s));
-        let target_story = explicit_story.or(paired_story);
-        let story_source = target_story.and_then(|sp| {
-            if visible_set.is_empty() || visible_set.contains(sp) {
-                read_file(sp)
-            } else {
-                None
-            }
-        });
-
-        let raw_is_v1 =
-            obj.get("schema_version").and_then(Value::as_str) == Some(V1_SCENARIO_SCHEMA);
-        let raw_is_full_v1 = raw_is_v1 && has_explicit_criteria_objects(&doc);
-        let warn_only_legacy_unbound =
-            diff_direct_files.is_some_and(|direct| !direct.contains(rel_path.as_str()));
-
-        if raw_is_v1 && obj.contains_key("entry_path") {
-            findings.push(
-                RawFinding::new(
-                    rel_path,
-                    1,
-                    10,
-                    "invalid-document",
-                    "scenario",
-                    "error",
-                    format!(
-                        "(scenario) Top-level \"entry_path\" is a compact Short JSON field and is not valid in \"{V1_SCENARIO_SCHEMA}\" scenarios."
-                    ),
-                    Some(format!(
-                        "Remove top-level \"entry_path\" from {rel_path} (keep \"entry_path\" on each step or use \"entry_paths\"), or omit \"schema_version\" to write compact Short JSON."
-                    )),
-                )
-                .with_rerun("pdd lint"),
-            );
-        }
-
-        if !needs_scenario_compile(&doc) {
-            if let Some(r) = validate_scenario_integer_relations(&doc) {
-                let loc = if r.section().is_empty() {
-                    String::new()
-                } else {
-                    format!("({}) ", r.section())
-                };
-                let fix = if !r.hint().is_empty() {
-                    r.hint().to_string()
-                } else {
-                    format!("Fix the integer_relation expression in {rel_path} (use {{\"field\": \"/ptr\"}} with leading \"/\" and string {{\"integer\": \"123\"}})")
-                };
-                findings.push(
-                    RawFinding::new(
-                        rel_path,
-                        1,
-                        10,
-                        "compact-scenario-compile",
-                        "scenario",
-                        "error",
-                        format!(
-                            "{loc}compact scenario compile failed [{}]: {}",
-                            r.code(),
-                            r.message()
-                        ),
-                        Some(fix),
-                    )
-                    .with_rerun("pdd lint"),
-                );
-            }
-            push_compiled_criteria_binding_findings(
-                &doc,
-                &doc,
-                rel_path,
-                explicit_story,
-                paired_story,
-                story_source.as_deref(),
-                warn_only_legacy_unbound,
-                &mut findings,
-            );
-            push_file_seed_findings(&doc, rel_path, &visible_set, &mut read_file, &mut findings);
-            push_simulation_findings(&doc, rel_path, &visible_set, &mut read_file, &mut findings);
-            push_html_selector_findings(&doc, rel_path, &mut findings);
-            continue;
-        }
-
-        if raw_is_full_v1 {
-            push_compiled_criteria_binding_findings(
-                &doc,
-                &doc,
-                rel_path,
-                explicit_story,
-                paired_story,
-                story_source.as_deref(),
-                warn_only_legacy_unbound,
-                &mut findings,
-            );
-        }
-
-        let compiled = compile_scenario(&doc, rel_path, paired_story, story_source.as_deref());
-        if let Some(r) = compiled.refusal() {
-            let loc = if r.section().is_empty() {
-                String::new()
-            } else {
-                format!("({}) ", r.section())
-            };
-            let is_sim_code = matches!(
-                r.code(),
-                "invalid-simulation-binding"
-                    | "invalid-pointer"
-                    | "impossible-result-value-pointer"
-                    | "scalar-input"
-            );
-            let finding_code = if is_sim_code {
-                r.code()
-            } else {
-                "compact-scenario-compile"
-            };
-            let detail = if is_sim_code {
-                format!("{loc}{}", r.message())
-            } else {
-                format!(
-                    "{loc}compact scenario compile failed [{}]: {}",
-                    r.code(),
-                    r.message()
-                )
-            };
-            let fix = if !r.hint().is_empty() {
-                r.hint().to_string()
-            } else {
-                format!(
-                    "Fix the compact scenario structure or operator in {rel_path} (see stories.md in the pdd skill or run `pdd help prompting`)"
-                )
-            };
-            findings.push(
-                RawFinding::new(
-                    rel_path,
-                    1,
-                    10,
-                    finding_code,
-                    "scenario",
-                    "error",
-                    detail,
-                    Some(fix),
-                )
-                .with_rerun("pdd lint"),
-            );
-        } else {
-            for w in compiled.warnings() {
-                let raw_msg = w.message();
-                let msg = raw_msg
-                    .strip_prefix("Warning:")
-                    .or_else(|| raw_msg.strip_prefix("warning:"))
-                    .unwrap_or(raw_msg)
-                    .trim();
-                if msg.is_empty() {
-                    continue;
-                }
-                let code = if w.code().is_empty() {
-                    "compact-scenario-warning"
-                } else {
-                    w.code()
-                };
-                findings.push(RawFinding::new(
-                    rel_path, 1, 11, code, "scenario", "warn", msg, None,
-                ));
-            }
-            if !raw_is_full_v1 {
-                push_compiled_criteria_binding_findings(
-                    &doc,
-                    compiled.doc(),
-                    rel_path,
-                    explicit_story,
-                    paired_story,
-                    story_source.as_deref(),
-                    warn_only_legacy_unbound,
-                    &mut findings,
-                );
-            }
-            push_file_seed_findings(
-                compiled.doc(),
-                rel_path,
-                &visible_set,
-                &mut read_file,
-                &mut findings,
-            );
-            push_simulation_findings(
-                compiled.doc(),
-                rel_path,
-                &visible_set,
-                &mut read_file,
-                &mut findings,
-            );
-            push_html_selector_findings(compiled.doc(), rel_path, &mut findings);
+    for warning in file.inspection.patch_warnings() {
+        let detail = warning.message().trim_start_matches("Warning: ");
+        findings.push(RawFinding::new(
+            path,
+            1,
+            11,
+            warning.code(),
+            "scenario",
+            "warn",
+            detail,
+            None,
+        ));
+    }
+    if let Some(doc) = file
+        .authored
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+    {
+        if doc["schema_version"] == V1_SCENARIO_SCHEMA && doc.get("entry_path").is_some() {
+            findings.push(RawFinding::with_fix(
+                path, 1, 10, "invalid-document", "scenario", "error",
+                format!("Top-level \"entry_path\" is a compact Short JSON field and is not valid in \"{V1_SCENARIO_SCHEMA}\" scenarios."),
+                "Move the entry path into each step or use entry_paths.",
+            ).with_rerun("pdd lint"));
         }
     }
-
+    if let Some(doc) = file
+        .compiled
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+    {
+        if let Some(refusal) = validate_scenario_integer_relations(&doc) {
+            findings.push(
+                RawFinding::with_fix(
+                    path,
+                    1,
+                    10,
+                    refusal.code(),
+                    "scenario",
+                    "error",
+                    format!("({}) {}", refusal.section(), refusal.message()),
+                    refusal.hint(),
+                )
+                .with_rerun("pdd lint"),
+            );
+        }
+        push_file_seed_findings(&doc, path, visible, &mut read_file, &mut findings);
+        push_simulation_findings(&doc, path, visible, &mut read_file, &mut findings);
+        push_compiled_html_selector_findings(&doc, path, &mut findings);
+    }
     findings
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collect_scenario_compile_findings(
+        scenarios: &[String],
+        files: &[String],
+        mut read_file: impl FnMut(&str) -> Option<String>,
+    ) -> Vec<RawFinding> {
+        use pdd_core::discovery::{
+            discover_project_with_files,
+            story_plan::{plan_for_lint, PlanOptions},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for path in files {
+            if let Some(text) = read_file(path) {
+                let absolute = dir.path().join(path);
+                std::fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+                std::fs::write(absolute, text).unwrap();
+            }
+        }
+        let found = discover_project_with_files(dir.path(), Some(files), true).unwrap();
+        let selected: Vec<_> = found
+            .tests()
+            .iter()
+            .filter(|test| scenarios.iter().any(|path| path == test.path()))
+            .collect();
+        let plan = plan_for_lint(
+            &found,
+            &selected,
+            PlanOptions {
+                include_documents: true,
+                ..PlanOptions::default()
+            },
+        );
+        assert_eq!(plan.files.len(), scenarios.len());
+        plan.files
+            .values()
+            .flat_map(|file| {
+                let mut findings =
+                    collect_planned_scenario_findings(file, found.visible_set(), &mut read_file);
+                for problem in file
+                    .inspection
+                    .refusals()
+                    .iter()
+                    .filter(|p| p.code() == "invalid-check")
+                {
+                    findings.push(RawFinding::new(
+                        file.test.path(),
+                        1,
+                        10,
+                        problem.code(),
+                        "scenario",
+                        "error",
+                        problem.message(),
+                        None,
+                    ));
+                }
+                findings
+            })
+            .collect()
+    }
 
     #[test]
     fn nested_short_json_compiles_with_inferred_story_path() {
@@ -1055,8 +713,7 @@ mod tests {
             assert!(
                 bad_findings
                     .iter()
-                    .any(|f| f.code == "compact-scenario-compile"
-                        && f.detail.contains("invalid-check")),
+                    .any(|f| f.code == "invalid-check" && f.detail.contains("HTML selector")),
                 "selector {bad_sel:?} must be rejected: {bad_findings:?}"
             );
         }
@@ -1093,10 +750,10 @@ mod tests {
         );
         assert!(
             findings.is_empty(),
-            "existing fixtures/$seed must not trigger contract-missing: {findings:?}"
+            "existing fixtures/$seed must not trigger seed-file-missing: {findings:?}"
         );
 
-        // Missing fixture seed still triggers contract-missing.
+        // Missing fixture seed still triggers seed-file-missing.
         let missing = collect_scenario_compile_findings(
             &["tests/flow.json".to_string()],
             &[
@@ -1110,8 +767,8 @@ mod tests {
             },
         );
         assert!(
-            missing.iter().any(|f| f.code == "contract-missing"),
-            "missing fixtures/$seed must report contract-missing: {missing:?}"
+            missing.iter().any(|f| f.code == "seed-file-missing"),
+            "missing fixtures/$seed must report seed-file-missing: {missing:?}"
         );
     }
 }

@@ -47,16 +47,17 @@ Eli edits `prompts/orders.prompt.md` and runs `pdd lint --ai`. Offline lint pass
 
 ## Advisory exit codes, providers, and caching
 
-**AI findings or an unavailable AI provider never cause a non-zero exit when offline checks pass.** Exit `1` happens only when offline structural lint finds errors, and exit `2` happens on bad arguments, unknown mode or provider, invalid `--diff REF`, unmatched targets, or a non-Git folder. Valid modes are `adaptive` (default), `single`, and `single-verify`.
+**AI findings or an unavailable AI provider never cause a non-zero exit when offline checks pass.** Exit `1` happens when offline structural lint finds errors or exceeds the requested offline warning limit, and exit `2` happens on bad arguments, unknown mode or provider, invalid `--diff REF`, unmatched targets, or a non-Git folder. Valid modes are `adaptive` (default), `single`, and `single-verify`.
 
-Provider resolution picks from `auto` (default), personal CLIs (`codex`, `claude`, `gemini`, setting `PDD_CLOUD_STEP_ISOLATED=1` so Cloud pools never hijack personal logins), PDD Cloud pools (`pdd-codex`, `pdd-claude`, reporting `unavailable` visibly if unenrolled), and custom `~/.config/pdd/agents.json` entries. In `auto` mode, read this precedence from top to bottom:
+Provider resolution picks from `auto` (default), personal CLIs (`codex`, `claude`, `gemini`, `agy`, setting `PDD_CLOUD_STEP_ISOLATED=1` so Cloud pools never hijack personal logins), PDD Cloud pools (`pdd-codex`, `pdd-claude`, reporting `unavailable` visibly if unenrolled), and custom `~/.config/pdd/agents.json` entries. In `auto` mode, read this precedence from top to bottom:
 
 1. Explicit `--provider` flag.
 2. `PDD_AI_LINT_PROVIDER`, then `PDD_LINT_AGENT`.
 3. Active host session affinity (`CLAUDECODE`, `CODEX_THREAD_ID`, `GEMINI_CLI_SESSION*`).
-4. Enrolled Cloud pool (`pdd-codex`, `pdd-claude`).
-5. Installed personal CLI (`codex`, `claude`, `gemini`).
-6. Friendly `unavailable` advisory with exit `0`.
+4. Installed personal CLI (`codex`, `claude`, `gemini`).
+5. Friendly `unavailable` advisory with exit `0`.
+
+Select `agy` or a Cloud provider explicitly.
 
 Reviewers run in the real repository root with read-only tools (`Read`, `Glob`, `Grep` for Claude; `--sandbox read-only` for Codex; plan mode for Gemini) and scrubbed child environments, unwrapping provider envelopes cleanly. Cache files live strictly outside user repos in the first available folder of `PDD_CACHE_DIR/lint`, `XDG_CACHE_HOME/pdd/lint`, `PDD_STATE_DIR/cache/lint`, or `~/.cache/pdd/lint` (`0700` dir, `0600` files, pruned past 30 days or 500 entries, keyed on the rendered Pass-1 prompt, provider, mode, model, and linked file hashes). Hidden host-plumbing modes (`--ai-emit-pack`, `--ai-emit-verify`, `--ai-apply`) remain supported.
 

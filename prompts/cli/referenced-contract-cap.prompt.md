@@ -5,7 +5,7 @@ Enforces the 65,536-byte per-prompt referenced contract budget offline during li
 Unbounded contract links bloat every Prompt Interpreter turn, slow down tests, and hide which records a module actually relies on. Measuring referenced bytes offline stops oversized contracts locally before any network request or model call begins.
 
 **In short**
-- Starts when offline lint or test preflight checks the referenced contract closure of a checkable prompt.
+- Starts when offline lint or test preflight checks the referenced contract closure of a checkable prompt. Offline lint includes standalone prompts.
 - Limits: at most `65,536` UTF-8 bytes (`64 KiB`, inclusive) per checkable prompt; `kind: native-only` prompts bypass this check.
 - When it says no: it returns a `referenced-contract-cap-exceeded` finding reporting total bytes, omitted paths, and guidance to link `#section` anchors or split oversized contracts.
 

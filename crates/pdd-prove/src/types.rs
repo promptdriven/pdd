@@ -43,17 +43,14 @@ pub struct ProveOptions {
     pub focused_command: Option<String>,
     /// Opt-in to include untracked files in diff/check matching (default: tracked-only).
     pub include_untracked: bool,
-    /// Explicit alias for the default merge-base trust mode: enforces merge-base `pdd.json`
-    /// `verify`, `verify.trust_files[]`, and base lint overrides. Cannot be combined with
-    /// `trust_worktree`.
+    /// Enforce merge-base verification config, protected files, and lint overrides.
+    /// Cannot be combined with `trust_worktree`.
     pub trust_base: bool,
-    /// Opt-out of default merge-base trust for local iteration: executes working-tree
-    /// `pdd.json` `verify` config, but still reports `Not proved` (exit 3) whenever
-    /// working-tree `verify` differs from merge-base or `verify.trust_files[]` changed.
+    /// Compatibility alias for the default working-tree trust mode.
     pub trust_worktree: bool,
     /// Fail closed (exit 3) when the worktree has uncommitted changes.
     pub require_clean: bool,
-    /// Show proof-tier summary and dirty file preview in human output.
+    /// Show the dirty file preview in human output.
     pub verbose: bool,
     /// Bug-contrast only: run exact `--base` commit without overlays or caller dep symlinks.
     pub exact_base: bool,

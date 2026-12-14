@@ -78,6 +78,8 @@ If `workspace.allows_path` is not bound, it says no → `unbound_port`. Otherwis
 
 For example: a repository with `7` untested Stories prints the first `5` lines followed by `…and 2 more`.
 
+When offline lint checks a selected test, scenario preflight checks declared prompt calls using `## Interface (Calls)`. A Calls table can name a declared operation in the same prompt by its bare name. Peer, Child, or Prompt call headings may include a suffix such as `from dispatch`. These headings use module-qualified peer targets and lint checks their targets even without a scenario. It validates Story coverage with `story-missing-criteria`, `unchecked-criteria`, and `criterion-needs-exact-check`. For the last code, the fix names the exact operators accepted for coverage. A missing prompt dependency reports `source-missing`. A missing or unreadable paired Story reports `story-missing`.
+
 ## Choosing affected native tests from a diff
 
 ### `selectAffectedTests`

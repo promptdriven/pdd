@@ -149,8 +149,8 @@ Default mode prints each affected prompt's status (`current`, `reconciled`, `cha
 
 Configure repository-specific lint rules, CLI version pin, code targets, and real-path verification recipes in root `pdd.json`:
 
-- `"cli_version"`: optional minimum/pinned PDD CLI version verified by `pdd doctor`, `pdd lint`, and `pdd prove`.
-- `"lint"`: tune built-in structural rules (`"off" | "warn" | "error"`), set `"scenario"` size limits, or configure merge-base trusted `"commands"` enforced by `pdd lint`.
+- `"cli_version"`: optional minimum/pinned PDD CLI version checked by `pdd doctor` and `pdd prove`.
+- `"lint"`: tune built-in structural rules (`"off" | "warn" | "error"`) and ignore paths. Offline lint validates `lint` and `verify` settings.
 - `"verify": { "test": "...", "test_paths": [...], "timeout_minutes": 10, "trust_files": [...], "checks": [...] }` configures repository tests, path-scoped test selection, the per-step time limit, protected harness paths, and glob-matched verification checks. `paths` is an alias for `checks`. Move any `verify.formal_command` into a `verify.checks` entry.
 
 `pdd prove` loads local `verify` config by default. `--trust-worktree` is an alias for that behavior. Pass `--trust-base` in CI or Autopilot to read `verify`, protected harness globs in `verify.trust_files`, and lint overrides from the merge base. A step uses the explicit `--timeout`, the configured `verify.timeout_minutes`, or 10 minutes, in that order. Both timeout settings accept `1`–`120` whole minutes. On timeout or interruption, the runner tears down the process group.
@@ -276,14 +276,17 @@ After the summary table, `pdd test` prints one `Prompt tests` line per Story sui
 
 ### Lint rules and screen checks
 
-Offline `pdd lint` (`crates/pdd-lint`, 0 AI, 0 network, read-only) validates:
+Offline `pdd lint` checks repository files with zero AI or network calls.
 
-- `.ui.svg` drawings: well-formed XML, safe allowlist (`svg-unsafe-content`), explicit numeric `viewBox` (`svg-invalid-viewbox`), and 64 KiB combined view budget.
-- JSON syntax (`invalid-json`) for `pdd.json`, `pdd-bindings.json`, and scenario JSON files.
-- Compact scenario compilation (`compact-scenario-compile`), JSON Pointers, operators, simulation bindings, and criterion coverage.
-- Structural prompt & Story rules: UTF-8 validity (`file-not-utf8`), conflict markers (`conflict-marker`), `// Prompt:` header links (`broken-prompt-header`), exact-case relative and dependency links (`broken-dependency-link`, `broken-relative-link`), contract anchor existence (`contract-anchor-missing`) and 64 KiB contract cap (`referenced-contract-cap-exceeded`), unclosed Markdown fences/tables, Story criteria (`story-missing-criteria`, `story-no-criteria`, `story-unbound-criteria`), inverted `kind: native-only` dependencies (`inverted-native-only-dependency`), prompt dependency cycles (`prompt-dependency-cycle`), duplicate owners (`duplicate-owner`), misplaced test prompts (`misplaced-test-prompt`), missing prompt titles (`prompt-missing-title`), and `--diff` structural checks (`diff-focus-only`, `diff-conflict-marker`).
+- Prompts and Stories need valid UTF-8 and closed Markdown fences. Lint checks conflicts, exact-case dependencies, relative links to PDD artifacts, and owner headers in the first 4 KiB.
+- All selected prompts get frontmatter checks and checkable prompts get the 64 KiB referenced contract check. Lint also checks contract anchors, dependency cycles, dependency direction, and declared Calls.
+- Lint checks `pdd.json` syntax and configuration, Story pairing and exact criterion coverage, JSON Pointers, HTML selectors, simulation bindings, and seed world types.
+- Linked and standalone `.ui.svg` drawings get XML and safety checks. Missing or invalid `viewBox` values produce warnings.
+- Multi-part plans get boundary and prompt inventory checks. `--diff` also checks conflict markers in changed files, focused tests, and whether the Git base is available.
 
-Recommended advisory semantic review runs via `pdd lint --ai [TARGET...] [--diff [BASE]]` using six compiled checklists (`contract`, `interfaces`, `trace`, `abuse`, `design`, `architecture`), storing its cache strictly outside the repository (`PDD_CACHE_DIR/lint`, `XDG_CACHE_HOME/pdd/lint`, `PDD_STATE_DIR/cache/lint`, or `~/.cache/pdd/lint`). `pdd lint --ai` exits `0` on AI warnings or when no AI provider is available, and `1` only on offline structural errors.
+Use `--fail-on-warning` to fail on any offline warning or `--max-warnings <N>` to fail above the specified count. Warnings keep their severity. Both flags also apply to the offline checks before `pdd lint --ai`.
+
+Advisory semantic review uses six checklists (`contract`, `interfaces`, `trace`, `abuse`, `design`, `architecture`) and verifies quoted evidence against disk. Use `pdd lint --ai [TARGET...] [--diff [BASE]]` with an installed provider such as `agy`. The review cache lives outside the repository (`PDD_CACHE_DIR/lint`, `XDG_CACHE_HOME/pdd/lint`, `PDD_STATE_DIR/cache/lint`, or `~/.cache/pdd/lint`). AI findings are advisory.
 
 For a built UI screen, serve the app in the state matching its `.ui.svg` drawing and compare in headless Chrome/Chromium:
 

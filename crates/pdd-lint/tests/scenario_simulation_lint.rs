@@ -674,7 +674,7 @@ fn offline_lint_accepts_valid_sql_schema_path_in_transitive_prompt_dependencies(
 }
 
 #[test]
-fn offline_lint_flags_legacy_unbound_criteria_in_compiled_v1_and_allows_bound_and_compact() {
+fn offline_lint_accepts_legacy_v1_and_rejects_broken_references() {
     use pdd_core::scenario::criterion_content_id;
 
     let story_path = "user_stories/orders.md";
@@ -687,7 +687,7 @@ fn offline_lint_flags_legacy_unbound_criteria_in_compiled_v1_and_allows_bound_an
     let ac1_bound = criterion_content_id(ac1_text, story_path);
     let ac2_bound = criterion_content_id(ac2_text, story_path);
 
-    // (a) Full compiled v1 scenario with legacy "AC1"/"AC2" fails offline lint with `story-criterion-mismatch`.
+    // (a) Full compiled v1 scenario with legacy "AC1"/"AC2" gets one migration warning.
     let legacy_dir = tempdir().unwrap();
     write(legacy_dir.path(), "prompts/orders.prompt.md", prompt_md);
     write(legacy_dir.path(), story_path, &story_md);
@@ -722,18 +722,28 @@ fn offline_lint_flags_legacy_unbound_criteria_in_compiled_v1_and_allows_bound_an
         &serde_json::to_string_pretty(&legacy_v1).unwrap(),
     );
     let (legacy_code, legacy_doc) = lint_json(legacy_dir.path());
+    assert_eq!(legacy_code, 0, "{legacy_doc}");
     assert_eq!(
-        legacy_code, 1,
-        "expected exit 1 on legacy AC1/AC2: {legacy_doc}"
+        legacy_doc["warnings"],
+        json!(["Warning: Run pdd migrate to switch to named criteria"])
     );
-    assert!(
-        legacy_doc["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["code"] == "story-criterion-mismatch" && f["severity"] == "error"),
-        "expected story-criterion-mismatch error on legacy AC1/AC2: {legacy_doc}"
+    let mut refused_v1 = legacy_v1.clone();
+    refused_v1["steps"][0]["checks"][0]["criterion_id"] = json!("missing");
+    write(
+        legacy_dir.path(),
+        "tests/orders.bad.json",
+        &serde_json::to_string_pretty(&refused_v1).unwrap(),
     );
+    let (mixed_code, mixed_doc) = lint_json(legacy_dir.path());
+    assert_eq!(mixed_code, 1, "{mixed_doc}");
+    let warnings: Vec<_> = mixed_doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["code"] == "legacy-criteria")
+        .map(|finding| &finding["path"])
+        .collect();
+    assert_eq!(warnings, vec![&json!("tests/orders.json")], "{mixed_doc}");
 
     // (a2) Full compiled v1 scenario with bound criteria but unbound step check ("1" / "AC1" / `criterion`) fails with `story-criterion-mismatch`.
     let bad_step_dir = tempdir().unwrap();
@@ -779,8 +789,8 @@ fn offline_lint_flags_legacy_unbound_criteria_in_compiled_v1_and_allows_bound_an
             .as_array()
             .unwrap()
             .iter()
-            .any(|f| f["code"] == "story-criterion-mismatch" && f["severity"] == "error"),
-        "expected story-criterion-mismatch on unbound step check: {bad_step_doc}"
+            .any(|f| f["severity"] == "error"),
+        "expected an error on invalid check reference: {bad_step_doc}"
     );
 
     // (a3) Full compiled v1 scenario with stale `ac-sha256-*` hash fails with `story-criterion-mismatch`.
@@ -987,66 +997,25 @@ fn diff_lint_warns_untouched_legacy_unbound_scenario_and_errors_when_edited() {
     git_run(root, &["add", "-A"]);
     git_run(root, &["commit", "-q", "-m", "base"]);
 
-    // 1. Edit ONLY the prompt; untouched legacy scenario is pulled into --diff scope as a warning.
     write(
         root,
         "prompts/orders.prompt.md",
         "# Orders\n\nTracks active shop orders.\n\n## Operations\n\n- `place`: places an order.\n- `ready`: marks an order ready.\n",
     );
     let (diff_rc, diff_doc) = lint_diff_json(root, "main");
-    assert_eq!(
-        diff_rc, 0,
-        "untouched legacy AC1/AC2 scenario under --diff must warn rather than fail: {diff_doc}"
-    );
+    assert_eq!(diff_rc, 0, "{diff_doc}");
     assert_eq!(diff_doc["problems"], json!([]), "{diff_doc}");
-    assert!(
-        diff_doc["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["path"] == "tests/orders.json"
-                && f["code"] == "story-criterion-mismatch"
-                && f["severity"] == "warn"),
-        "expected story-criterion-mismatch warning for untouched legacy scenario: {diff_doc}"
+    assert_eq!(
+        diff_doc["warnings"],
+        json!(["Warning: Run pdd migrate to switch to named criteria"])
     );
-    assert!(
-        diff_doc["warnings"]
-            .to_string()
-            .contains("pdd test --bind-criteria"),
-        "expected bind-criteria hint in warning: {diff_doc}"
-    );
-
-    // 2. Full-repo lint (non-diff) still reports error on the legacy scenario.
     let (full_rc, full_doc) = lint_json(root);
-    assert_eq!(full_rc, 1, "full-repo lint must still error: {full_doc}");
-    assert!(
-        full_doc["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["path"] == "tests/orders.json"
-                && f["code"] == "story-criterion-mismatch"
-                && f["severity"] == "error"),
-        "expected error in full-repo lint: {full_doc}"
-    );
-
-    // 3. Explicitly editing the legacy scenario under --diff reports error.
+    assert_eq!(full_rc, 0, "{full_doc}");
+    assert_eq!(full_doc["warnings"], diff_doc["warnings"]);
     write(root, "tests/orders.json", &format!("{legacy_text}\n"));
     let (edited_rc, edited_doc) = lint_diff_json(root, "main");
-    assert_eq!(
-        edited_rc, 1,
-        "explicitly edited legacy AC1/AC2 scenario under --diff must error: {edited_doc}"
-    );
-    assert!(
-        edited_doc["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["path"] == "tests/orders.json"
-                && f["code"] == "story-criterion-mismatch"
-                && f["severity"] == "error"),
-        "expected story-criterion-mismatch error for edited legacy scenario: {edited_doc}"
-    );
+    assert_eq!(edited_rc, 0, "{edited_doc}");
+    assert_eq!(edited_doc["warnings"], diff_doc["warnings"]);
 }
 
 #[test]
@@ -1059,7 +1028,7 @@ fn offline_lint_validates_file_seed_paths_and_rejects_v1_top_level_entry_path() 
     let prompt_md = "# Orders\n\n## Operations\n\n- `place`: places an order.\n";
     let ac1_bound = criterion_content_id(ac1_text, story_path);
 
-    // 1. Missing initial_world.$seed, nested seed, and escaping path emit `contract-missing` error.
+    // 1. Missing initial_world.$seed, nested seed, and escaping path emit `seed-file-missing` error.
     let missing_seed_dir = tempdir().unwrap();
     write(
         missing_seed_dir.path(),
@@ -1072,15 +1041,14 @@ fn offline_lint_validates_file_seed_paths_and_rejects_v1_top_level_entry_path() 
         "tests/orders.json",
         &serde_json::to_string_pretty(&json!({
             "entry_path": "prompts/orders.prompt.md",
-            "initial_world": {
-                "$seed": "contracts/missing.json",
-                "nested": {"$seed": "../contracts/also-missing.json"},
-                "escape": {"$seed": "../../outside.json"}
-            },
+            "initial_world": {"$seed": "contracts/missing.json"},
             "steps": [{
                 "id": "place",
                 "op": "place",
-                "input": {},
+                "input": {
+                    "nested": {"$seed": "../contracts/also-missing.json"},
+                    "escape": {"$seed": "../../outside.json"}
+                },
                 "checks": {"1": [["result", "/status", "=", "Ordered"]]}
             }]
         }))
@@ -1092,7 +1060,7 @@ fn offline_lint_validates_file_seed_paths_and_rejects_v1_top_level_entry_path() 
         .as_array()
         .unwrap()
         .iter()
-        .filter(|f| f["code"] == "contract-missing" && f["severity"] == "error")
+        .filter(|f| f["code"] == "seed-file-missing" && f["severity"] == "error")
         .filter_map(|f| f["message"].as_str())
         .collect();
     for needle in [
@@ -1102,7 +1070,7 @@ fn offline_lint_validates_file_seed_paths_and_rejects_v1_top_level_entry_path() 
     ] {
         assert!(
             missing_findings.iter().any(|m| m.contains(needle)),
-            "expected contract-missing for {needle}: {missing_doc}"
+            "expected seed-file-missing for {needle}: {missing_doc}"
         );
     }
 
@@ -1120,14 +1088,11 @@ fn offline_lint_validates_file_seed_paths_and_rejects_v1_top_level_entry_path() 
         "tests/orders.json",
         &serde_json::to_string_pretty(&json!({
             "entry_path": "prompts/orders.prompt.md",
-            "initial_world": {
-                "$seed": "contracts/seed-world.json",
-                "rel": {"$seed": "../contracts/seed-world.json"}
-            },
+            "initial_world": {"$seed": "contracts/seed-world.json"},
             "steps": [{
                 "id": "place",
                 "op": "place",
-                "input": {},
+                "input": {"rel": {"$seed": "../contracts/seed-world.json"}},
                 "checks": {"1": [["result", "/status", "=", "Ordered"]]}
             }]
         }))

@@ -2,7 +2,9 @@
 
 //! Adaptive AI lint dispatch, provider selection, and host plumbing.
 
-use super::readonly_agent::{build_readonly_agent_args, extract_json_object, scrub_readonly_env};
+use super::readonly_agent::{
+    build_readonly_agent_args, extract_json_object, scrub_readonly_env, READONLY_PROVIDERS,
+};
 use super::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::discovery::discover_project;
@@ -23,7 +25,7 @@ use pdd_lint::ai_lint::{
     MAX_AI_LINT_FINDINGS,
 };
 use pdd_lint::rules::diff_spotlight::run_diff_spotlight_with_options;
-use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
+use pdd_lint::runner::{run_local_lint_buffered_with_warning_limit, LocalLintRequest};
 use pdd_setup::mcp::{load_agent_definitions, AgentDefinition};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -226,13 +228,12 @@ fn resolve_ai_provider(
     let chosen_raw = provider_raw.trim();
     let chosen_lower = chosen_raw.to_ascii_lowercase();
 
-    // 1. Personal built-in CLIs: codex | claude | gemini
-    if let Some(kind) = match chosen_lower.as_str() {
-        "codex" => Some("codex"),
-        "claude" => Some("claude"),
-        "gemini" => Some("gemini"),
-        _ => None,
-    } {
+    // 1. Personal built-in CLIs
+    if let Some(kind) = READONLY_PROVIDERS
+        .iter()
+        .copied()
+        .find(|kind| *kind == chosen_lower)
+    {
         let mut extra_env = BTreeMap::new();
         extra_env.insert("PDD_CLOUD_STEP_ISOLATED".to_string(), "1".to_string());
         if !has_bin(kind) {
@@ -327,20 +328,17 @@ fn resolve_ai_provider(
             provider_mode: None,
             extra_env: BTreeMap::new(),
             unavailable_reason: Some(
-                "No supported AI CLI provider (codex, claude, gemini) found on PATH; offline checks passed (advisory exit 0)."
-                    .to_string(),
+                "No supported AI CLI provider (codex, claude, gemini) found on PATH; offline checks passed (advisory exit 0).".to_string()
             ),
         });
     }
 
     // 4. Custom entry from ~/.config/pdd/agents.json
     if let Some(custom) = lookup_custom_ai_agent(chosen_raw, env) {
-        let supported_kind = match custom.kind.as_str() {
-            "codex" => Some("codex"),
-            "claude" => Some("claude"),
-            "gemini" => Some("gemini"),
-            _ => None,
-        };
+        let supported_kind = READONLY_PROVIDERS
+            .iter()
+            .copied()
+            .find(|kind| *kind == custom.kind);
         let Some(kind) = supported_kind else {
             return Ok(ResolvedAiProvider {
                 available: false,
@@ -350,8 +348,8 @@ fn resolve_ai_provider(
                 provider_mode: Some("personal"),
                 extra_env: BTreeMap::new(),
                 unavailable_reason: Some(format!(
-                    "Configured agent \"{}\" uses kind \"{}\", which is not supported for read-only AI lint (supported: codex, claude, gemini).",
-                    custom.name, custom.kind
+                    "Configured agent \"{}\" uses kind \"{}\", which is not supported for read-only AI lint (supported: {}).",
+                    custom.name, custom.kind, READONLY_PROVIDERS.join(", ")
                 )),
             });
         };
@@ -385,7 +383,8 @@ fn resolve_ai_provider(
     }
 
     Err(format!(
-        "Unsupported --provider value \"{provider_raw}\". Choose one of: auto, codex, claude, gemini, pdd-codex, pdd-claude, or an entry from ~/.config/pdd/agents.json."
+        "Unsupported --provider value \"{provider_raw}\". Choose one of: auto, {}, pdd-codex, pdd-claude, or an entry from ~/.config/pdd/agents.json.",
+        READONLY_PROVIDERS.join(", ")
     ))
 }
 
@@ -555,7 +554,11 @@ fn emit_adaptive_ai_lint_output(
     0
 }
 
-pub(super) fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+pub(super) fn dispatch_adaptive_ai_lint(
+    plan: &ParsedPlan,
+    opts: &RunCliOptions<'_>,
+    max_warnings: Option<usize>,
+) -> i32 {
     let has_flag = |key| plan.options.get(key).is_some_and(OptionValue::is_flag);
     let opt_str = |key| plan.options.get(key).and_then(OptionValue::as_str);
     let raw_mode = env_nonempty(opts.env, "PDD_AI_LINT_MODE").unwrap_or("adaptive");
@@ -603,7 +606,7 @@ pub(super) fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<
     let no_cache = env_nonempty(opts.env, "PDD_AI_LINT_NO_CACHE")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
-    // Always run offline Tier-0 structural lint first (errors exit 1; invalid args exit 2).
+    // Run offline structural lint before any AI review.
     let raw_diff_opt: Option<Option<&str>> = plan.options.get("--diff").map(|v| match v {
         OptionValue::Text(s) => Some(s.as_str()),
         _ => None,
@@ -627,18 +630,16 @@ pub(super) fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<
         raw_diff_opt.or_else(|| plan.options.contains_key("--base").then_some(None));
     let mut off_out = String::new();
     let mut off_err = String::new();
-    let offline_rc = run_local_lint_buffered(
+    let offline_rc = run_local_lint_buffered_with_warning_limit(
         &LocalLintRequest {
             cwd: opts.cwd,
             words: &plan.operands,
             json: as_json,
             diff: diff_opt,
             base_ref,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
+        max_warnings,
         &mut off_out,
         &mut off_err,
     );

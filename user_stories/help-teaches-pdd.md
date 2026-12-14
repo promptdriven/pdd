@@ -6,7 +6,7 @@ As a developer learning PDD in the terminal, I want `pdd help` and `pdd help pro
 
 1. `pdd`, `pdd --help`, `pdd -h`, and `pdd help` each list the core workflow (`pdd lint`, `pdd draw`, `pdd test`, `pdd run`, `pdd prove`, `pdd update`), name `pdd help prompting` and `pdd help all` without dumping raw local install paths in root help, print nothing to stderr, and exit with code 0.
 2. `pdd help prompting` shows how to write a prompt file, `prompts/NAME.prompt.md`, with its `## Dependencies` section, prints nothing to stderr, and exits with code 0.
-3. `pdd help prompting` shows how to write a Story file, `user_stories/STORY.md`, with its `Acceptance criteria`, and the Story's test file, `tests/STORY.json`, and exits with code 0.
+3. `pdd help prompting` shows how to write a Story file, `user_stories/STORY.md`, with its `Acceptance criteria`, and the Story's test file, `tests/STORY.json`, gives a matching example using `**done-task**` and `"done-task"`, and exits with code 0.
 4. `pdd help prompting` names the current workflow commands `pdd lint`, `pdd lint --ai`, `pdd test`, `pdd run`, and `pdd prove`, and exits with code 0.
 5. `pdd help prompting` names the full paths of the installed `skills/pdd/SKILL.md` and `skills/pdd/references/prompting.md`, and exits with code 0.
 6. `pdd prompting` is an unknown command: it prints nothing to stdout, prints one line to stderr that says "Unknown command" and names `prompting`, and exits with code 2.

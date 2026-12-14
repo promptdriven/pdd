@@ -75,17 +75,19 @@ Writer: prompts/cli/prompt-draw.prompt.md. Parsed structural spine of one `.prom
 | ports | array | yes | `<port>.<op>` names from `## External ports` and `## Port bindings`. |
 
 ### ScenarioSpec
-Writer: prompts/cli/scenario-compile.prompt.md. Authored Short JSON (`pdd.scenario.short.v1`) or compiled v1 (`prompt-runtime.program-scenario.v1`) scenario under `tests/` or `test/runtime/`.
+Writer: prompts/cli/scenario-compile.prompt.md. Authored grouped Short JSON under `tests/` or `test/runtime/`, with an in-memory `prompt-runtime.program-scenario.v1` representation for execution.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
-| schema_version | text | yes | `pdd.scenario.short.v1` or `prompt-runtime.program-scenario.v1`. |
-| story_path | text | no | Repo-relative Story path when not inferred from filename stem. |
+| schema_version | text | wire only | `prompt-runtime.program-scenario.v1`. Compatibility reads also accept the legacy `pdd.scenario.short.v1` header. |
+| story_path | text | wire only | Repository-relative Story path resolved by filename. |
 | entry_path | text | no | Default [PromptSpine](#promptspine) entry for steps omitting `entry_path`. |
 | initial_world | object | yes | Starting world object, optional `$seed` file, and `set` pointer overrides. |
 | simulation | object | no | Port bindings (`fixture.lookup`, `key-value.put`, `collection.merge`, `blob.write`, `port.write`); world writes must target keys in `contracts/world.md` or `initial_world`. |
 | steps | array | yes | Ordered `{ id, entry_path, op, input, checks, expected_error }` steps (warn above 15). |
-| criteria | object | no | Acceptance criteria map aligned verbatim with the paired Story. |
+| criteria | array | wire only | Criterion ID and text pairs from the paired Story for the checks in this document. |
+
+An authored step groups its check tuples or check objects by the exact bold name from its Story. Setup steps may omit checks. Each scenario has its own starting world. Sibling files supply exact coverage together.
 
 ### VerifyPath
 Writer: prompts/cli/prove.prompt.md. One verification recipe under `verify.checks` (alias `verify.paths`) in `pdd.json`.
@@ -133,9 +135,9 @@ Emitted by offline `pdd lint` and advisory `pdd lint --ai` for one violation wit
 |---|---|---|---|
 | path | text | yes | Canonical repo-relative file path (prompt, Story, [ScenarioSpec](#scenariospec), contract, drawing, or code). |
 | line | integer | yes | 1-based line number. |
-| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `world-key-undeclared`, `broken-prompt-header`, `prompt-dependency-cycle`). |
-| category | text | yes | `prompt dependency`, `product boundary`, `prompt ownership`, `world key`, `Story hygiene`, `svg layout`, `markdown integrity`, or `ai-lint`. |
-| severity | text | yes | `error`, `warn`, or `info`; offline errors exit `1`, AI findings stay advisory (exit `0`). |
+| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `pdd-config-invalid`, `broken-prompt-header`, `prompt-dependency-cycle`). |
+| category | text | yes | `prompt dependency`, `product boundary`, `prompt ownership`, `Story hygiene`, `svg layout`, `markdown integrity`, or `ai-lint`. |
+| severity | text | yes | `error`, `warn`, or `info`; Offline errors exit `1`. Offline warnings exit `1` when the count exceeds the requested limit. AI findings stay advisory. |
 | message | text | yes | Violation detail, invariant, and fix; AI findings require verified file:line quotes. |
 | rerun | text | no | Suggested command (`pdd lint`, `pdd prove`). |
 
@@ -174,7 +176,7 @@ Returned by `pdd lint --graph [--no-git]` as deterministic JSON (`pdd.arch-graph
 | schema_version | text | yes | `pdd.arch-graph.v1`. |
 | parts | array | yes | Declared parts from `product/map.md ## Parts`. |
 | architecture_docs | array | yes | Present architecture docs (`product/architecture.md`). |
-| nodes | array | yes | Sorted nodes (`prompt`, `contract`, `drawing`, `story`, `scenario`, `app_map`, `code`) with [PromptSpine](#promptspine) metadata and `build_module`. |
-| edges | array | yes | Sorted edges (`depends_prompt`, `uses_contract`, `uses_drawing`, `owns_code`, `tests_scenario`, `verifies_story`, `maps`, `world_writer`). |
-| boundaries | array | yes | Parsed `product/plan.md ## Boundaries` rows (`from`, `to`, `what_crosses`, `contract`, `line`). |
+| nodes | array | yes | Sorted nodes (`prompt`, `contract`, `drawing`, `story`, `scenario`, `code`) with [PromptSpine](#promptspine) metadata and `build_module`. |
+| edges | array | yes | Sorted edges (`depends_prompt`, `uses_contract`, `uses_drawing`, `owns_code`, `tests_scenario`, `verifies_story`, `world_writer`). |
+| boundaries | array | yes | Parsed `product/plan.md ## Boundaries` rows (`from`, `to`, `what_crosses`, `contract`, `line`). A row with multiple distinct destinations includes `contracts` in cell order. `contract` is the first destination. |
 | world_writers | array | yes | Single-writer `{ key, writer, source, line }` rows from `contracts/world.md`. |

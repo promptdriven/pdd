@@ -249,3 +249,24 @@ fn boundary_rows_list_their_parts_and_keep_what_crosses_as_written() {
     assert_eq!(row.contract.as_deref(), Some("contracts/a.md"));
     assert_eq!(row.source, "product/plan.md");
 }
+
+#[test]
+fn boundary_contracts_keep_order_anchors_and_plan_relative_links() {
+    use pdd_core::graph::product::parse_boundaries;
+
+    let plan = "# Plan\n\n## Boundaries\n| From | To | Contract |\n|---|---|---|\n| buyer | store | See [order](contracts/order.md#record) and [status](../contracts/status.md#ready). |\n| buyer | store | `contracts/legacy.md` |\n";
+    let rows = parse_boundaries(plan);
+    assert_eq!(
+        rows[0].contract.as_deref(),
+        Some("product/contracts/order.md#record")
+    );
+    assert_eq!(
+        rows[0].contracts,
+        [
+            "product/contracts/order.md#record",
+            "contracts/status.md#ready"
+        ]
+    );
+    assert_eq!(rows[1].contract.as_deref(), Some("contracts/legacy.md"));
+    assert!(rows[1].contracts.is_empty());
+}

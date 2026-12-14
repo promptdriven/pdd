@@ -5,7 +5,8 @@
 //! these tables. Lint and `pdd product` are the ones that check them.
 
 use crate::markdown::{
-    csv, find_section_lines, is_separator_row, normalize_repo_path, table_cells,
+    csv, find_section_lines, is_separator_row, normalize_boundary_contract_path,
+    normalize_repo_path, scan_markdown_links_linear, table_cells,
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +32,8 @@ pub struct ArchBoundary {
     pub what_crosses: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contract: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contracts: Vec<String>,
     pub source: String,
     pub line: usize,
 }
@@ -100,6 +103,23 @@ fn cell_path(raw: &str) -> Option<String> {
     normalize_repo_path(target)
 }
 
+fn boundary_contracts(cell: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    scan_markdown_links_linear(cell, |_, _, _, target| {
+        if let Some(path) = normalize_boundary_contract_path(target, Some("product")) {
+            if !links.contains(&path) {
+                links.push(path);
+            }
+        }
+    });
+    if links.is_empty() {
+        let root = cell.trim().trim_matches('`');
+        let base = (root.starts_with("../") || root.starts_with("./")).then_some("product");
+        links.extend(normalize_boundary_contract_path(root, base));
+    }
+    links
+}
+
 /// `## Parts` in `product/map.md`: `Part`, optional `Folder` and `What it is`.
 pub fn parse_parts(map_text: &str) -> Vec<ArchPart> {
     let rows = section_table(map_text, "Parts");
@@ -144,11 +164,18 @@ pub fn parse_boundaries(plan_text: &str) -> Vec<ArchBoundary> {
     rows.iter()
         .skip(1)
         .filter_map(|(line, row)| {
+            let mut contracts =
+                cell(row, contract_col).map_or_else(Vec::new, |c| boundary_contracts(&c));
+            let contract = contracts.first().cloned();
+            if contracts.len() == 1 {
+                contracts.clear();
+            }
             Some(ArchBoundary {
                 from: csv(&cell(row, Some(from_col))?),
                 to: csv(&cell(row, Some(to_col))?),
                 what_crosses: cell(row, what_col).unwrap_or_default(),
-                contract: cell(row, contract_col).and_then(|c| cell_path(&c)),
+                contract,
+                contracts,
                 source: PLAN_PATH.to_string(),
                 line: *line,
             })

@@ -257,7 +257,7 @@ fn lint_diff_conflict_marker_ignores_lint_commands_and_bad_ref_exits_2() {
     );
     let r = s.run(&["lint", "--diff", "main"]);
     assert_eq!(r.code, 1, "{r:?}");
-    assert!(r.stderr.contains("[diff-conflict-marker]"), "{r:?}");
+    assert!(r.stderr.contains("[conflict-marker]"), "{r:?}");
     assert!(r.stderr.contains("Rerun: `pdd lint --diff`"), "{r:?}");
 
     s.write("test/price.test.mjs", "test('clean', () => {});\n");
@@ -436,7 +436,7 @@ fn lint_counts_nested_drawings_and_fails_unsafe_svg() {
 
 // test/core/lint/agnostic-matrix.test.mjs (Matrix 3)
 #[test]
-fn lint_unicode_crlf_fenced_conflicts_eof_table_and_utf16() {
+fn lint_unicode_crlf_fenced_conflicts_and_utf16() {
     let s = Sandbox::new();
     s.write("prompts/café.prompt.md", "# Café\r\n\r\nSee [Guide](<my guide.prompt.md>) and [PR](../../pull/12) and [Issue](../../issues/5).\r\n\r\n```diff\r\n<<<<<<< HEAD\r\na\r\n=======\r\nb\r\n>>>>>>> main\r\n```\r\n");
     s.write(
@@ -482,11 +482,7 @@ fn lint_unicode_crlf_fenced_conflicts_eof_table_and_utf16() {
     );
     let r = s.run(&["lint", "--json"]);
     assert_eq!(r.code, 0, "{r:?}");
-    assert!(r.json()["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|f| f["code"] == "truncated-markdown-table" && f["severity"] == "warn"));
+    assert_eq!(r.json()["warnings"], json!([]), "{r:?}");
     s.write("prompts/my guide.prompt.md", "# My Guide\n\nClean.\n");
 
     s.write(
@@ -589,7 +585,7 @@ fn lint_harmless_edit_invariance_fault_control_and_help_forms() {
         help.stdout.contains("pdd lint --ai [TARGET...]"),
         "{help:?}"
     );
-    for hidden in ["--remote", "--codex", "--emit-v1", "--bind-criteria"] {
+    for hidden in ["--remote", "--codex", "--emit-v1"] {
         assert!(!help.stdout.contains(hidden), "{hidden}: {help:?}");
     }
     let all = s.run(&["lint", "--help", "--all"]);
@@ -603,7 +599,11 @@ fn lint_config_disables_promotes_and_refuses_invalid_rules() {
     let s = Sandbox::new();
     s.write(
         "prompts/calc.prompt.md",
-        "# Calc\n\nOwn `src/calc.mjs`. Compute tax in cents.\n\n## Dependencies\n- [Other](other.prompt.md)\n\n| A | B |\n|---|---|\n| 1 | 2\n",
+        "# Calc\n\nCompute tax in cents.\n\n![Screen](calc.ui.svg)\n\n## Dependencies\n- [Other](other.prompt.md)\n",
+    );
+    s.write(
+        "prompts/calc.ui.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 0 1\" />\n",
     );
     s.write(
         "prompts/other.prompt.md",
@@ -620,15 +620,15 @@ fn lint_config_disables_promotes_and_refuses_invalid_rules() {
     assert_eq!(r.code, 0, "{r:?}");
     let warnings = strs(&r.json()["warnings"]);
     assert!(warnings.iter().any(|w| w.starts_with("Warning:")
-        && w.contains("prompts/calc.prompt.md:")
-        && w.contains("[truncated-markdown-table]")));
+        && w.contains("prompts/calc.ui.svg:")
+        && w.contains("[svg-invalid-viewbox]")));
     assert!(warnings
         .iter()
         .any(|w| w.contains("[prompt-dependency-cycle]")));
 
     s.write_json(
         "pdd.json",
-        &json!({"lint": {"disable": ["prompt-dependency-cycle"], "rules": {"truncated-markdown-table": "error"}}}),
+        &json!({"lint": {"disable": ["prompt-dependency-cycle"], "rules": {"svg-invalid-viewbox": "error"}}}),
     );
     let r = s.run(&["lint", "--local", "--json"]);
     assert_eq!(r.code, 1, "{r:?}");
@@ -639,19 +639,29 @@ fn lint_config_disables_promotes_and_refuses_invalid_rules() {
     );
     assert!(strs(&doc["problems"])
         .iter()
-        .any(|p| p.starts_with("Error:") && p.contains("[truncated-markdown-table]")));
+        .any(|p| p.starts_with("Error:") && p.contains("[svg-invalid-viewbox]")));
     assert!(!strs(&doc["warnings"])
         .iter()
         .any(|w| w.contains("[prompt-dependency-cycle]")));
     let r = s.run(&["lint", "--local"]);
     assert_eq!(r.code, 1, "{r:?}");
-    assert!(r.stderr.contains("[truncated-markdown-table]") && r.stderr.contains("Error:"));
+    assert!(r.stderr.contains("[svg-invalid-viewbox]") && r.stderr.contains("Error:"));
 
-    let bad = json!({"lint": {"rules": {"truncated-markdown-table": "bogus"}}});
+    let bad = json!({"lint": {"rules": {"svg-invalid-viewbox": "bogus"}}});
     s.write_json("pdd.json", &bad);
     let r = s.run(&["lint"]);
     assert_eq!(r.code, 1, "{bad}: {r:?}");
-    assert!(r.stderr.contains("[lint-config-invalid]"), "{r:?}");
+    assert!(r.stderr.contains("[pdd-config-invalid]"), "{r:?}");
+
+    s.write_json("pdd.json", &json!({"verify": {"checks": true, "paths": 1}}));
+    let r = s.run(&["lint", "--json"]);
+    assert_eq!(r.code, 1, "{r:?}");
+    let doc = r.json();
+    assert!(has_finding(&doc, "pdd-config-invalid", "pdd.json"), "{r:?}");
+    assert!(
+        r.stdout.contains("verify.checks") && r.stdout.contains("verify.paths"),
+        "{r:?}"
+    );
 
     s.write_json("pdd.json", &json!({"lint": {"scenario": {"max_steps": 0}}}));
     let r = s.run(&["lint"]);
@@ -667,7 +677,7 @@ fn lint_config_disables_promotes_and_refuses_invalid_rules() {
     assert!(has_finding(&r.json(), "invalid-json", "pdd.json"), "{r:?}");
 }
 
-// test/repo-hygiene-lint.test.mjs (3453, bind-criteria, 3574) + test/cli.test.mjs (3578)
+// test/repo-hygiene-lint.test.mjs (3453, 3574) + test/cli.test.mjs (3578)
 #[test]
 fn lint_local_advisory_warnings_story_scope_and_removed_flags() {
     let s = Sandbox::new();
@@ -687,8 +697,12 @@ fn lint_local_advisory_warnings_story_scope_and_removed_flags() {
         ),
     );
     s.write(
-        "prompts/trunc-table.prompt.md",
-        "# Trunc\n\n| A | B |\n|---|---|\n| 1 | 2\n",
+        "prompts/screen.prompt.md",
+        "# Screen\n\n![Screen](screen.ui.svg)\n",
+    );
+    s.write(
+        "prompts/screen.ui.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 0 1\" />\n",
     );
     s.write("user_stories/bad.md", "# Bad story\n\nAs a shopper, I want a fence.\n\n## Acceptance criteria\n\n1. Check 1 returns 1.\n\n```json\n{\"cut\": true\n");
     s.write_json(
@@ -707,7 +721,7 @@ fn lint_local_advisory_warnings_story_scope_and_removed_flags() {
     assert_eq!(r.code, 0, "{r:?}");
     assert!(!strs(&r.json()["warnings"])
         .iter()
-        .any(|w| w.contains("trunc-table") || w.contains("bad.md")));
+        .any(|w| w.contains("screen.ui.svg") || w.contains("bad.md")));
 
     let r = s.run(&["lint", "--local", "user_stories/bad.md"]);
     assert_eq!(r.code, 1, "{r:?}");
@@ -720,22 +734,17 @@ fn lint_local_advisory_warnings_story_scope_and_removed_flags() {
     assert!(strs(&doc["warnings"])
         .iter()
         .any(|w| w.starts_with("Warning:")
-            && w.contains("prompts/trunc-table.prompt.md:")
-            && w.contains("[truncated-markdown-table]")));
+            && w.contains("prompts/screen.ui.svg:")
+            && w.contains("[svg-invalid-viewbox]")));
 
-    for removed in [
-        &["lint", "--codex"][..],
-        &["lint", "--emit-v1"][..],
-        &["lint", "--bind-criteria", "calc"][..],
-    ] {
+    for removed in [&["lint", "--codex"][..], &["lint", "--emit-v1"][..]] {
         let r = s.run(removed);
         assert_eq!(r.code, 2, "{removed:?}: {r:?}");
     }
 }
 
-// test/repo-hygiene-lint.test.mjs: `pdd test --bind-criteria` binds offline; lint stays read-only.
 #[test]
-fn test_bind_criteria_binds_offline_while_lint_stays_read_only() {
+fn migrate_names_numbered_checks_while_lint_stays_read_only() {
     let s = Sandbox::new();
     s.write("prompts/calc.prompt.md", "# Calc\n\nAdd two integers.\n");
     s.write("user_stories/calc.md", "# Calc\n\nAs a user, I want sums computed.\n\n## Acceptance criteria\n\n1. Adding 2 and 3 returns 5.\n");
@@ -752,14 +761,25 @@ fn test_bind_criteria_binds_offline_while_lint_stays_read_only() {
     s.commit("init");
     let before = fs::read_to_string(s.repo.join("tests/calc.json")).unwrap();
     let r = s.run(&["lint"]);
-    assert!(r.code == 0 || r.code == 1, "{r:?}");
+    assert_eq!(r.code, 0, "{r:?}");
     assert_eq!(
         fs::read_to_string(s.repo.join("tests/calc.json")).unwrap(),
         before
     );
-    let r = s.run(&["test", "--bind-criteria", "calc", "--json"]);
+    let r = s.run(&["migrate"]);
     assert_eq!(r.code, 0, "{r:?}");
-    assert_eq!(r.json()["ok"], true, "{r:?}");
+    let converted = fs::read_to_string(s.repo.join("tests/calc.json")).unwrap();
+    let doc: Value = serde_json::from_str(&converted).unwrap();
+    assert!(doc.get("schema_version").is_none());
+    assert_eq!(
+        doc["steps"][0]["checks"]["adding-2-and"],
+        json!([["result", "/sum", "=", 5]])
+    );
+    assert_eq!(s.run(&["migrate"]).code, 0);
+    assert_eq!(
+        fs::read_to_string(s.repo.join("tests/calc.json")).unwrap(),
+        converted
+    );
 }
 
 // test/core/lint/prompt-hygiene.test.mjs + tier0-structural-lint.test.mjs + test/cli.test.mjs (3578)
@@ -817,7 +837,7 @@ fn lint_structural_headers_dependency_links_cycles_and_story_criteria() {
             "steps": [{"id": "s1", "op": "checkout", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]
         }),
     );
-    s.write("prompts/delivery.prompt.md", "# Reply delivery\n\n## Operations\n\n| Operation | Input | Output | Error codes | Calls |\n|---|---|---|---|---|\n| `label` | `status` | `control` | None (unknown inputs fail closed) | None (pure lookup) |\n");
+    s.write("prompts/delivery.prompt.md", "# Reply delivery\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `status` | `control` | None (unknown inputs fail closed) | — |\n");
     s.init("main");
     s.commit("init");
 
@@ -879,7 +899,7 @@ fn lint_structural_headers_dependency_links_cycles_and_story_criteria() {
 
 // test/core/lint/tier0-structural-lint.test.mjs (Improvement 5, Wave 2 Check 1)
 #[test]
-fn lint_summary_counts_drawings_and_invalid_app_map_fails_closed() {
+fn lint_summary_counts_drawings_and_ignores_ordinary_json() {
     let s = Sandbox::new();
     s.write(
         "prompts/app.prompt.md",
@@ -896,17 +916,14 @@ fn lint_summary_counts_drawings_and_invalid_app_map_fails_closed() {
             "Renders app.",
         ),
     );
-    s.write_json(
-        "app-map.json",
-        &json!({"schema_version": "prompt-runtime.app-map.v1", "name": "App", "screens": [{"id": "home", "prompt_path": "prompts/app.prompt.md"}]}),
-    );
+    s.write("app-map.json", "{ \"name\": \"App\", malformed }\n");
     s.init("main");
     s.commit("init");
     let r = s.run(&["lint"]);
     assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{r:?}");
     assert_eq!(
         r.stdout,
-        "Lint OK: 1 prompt, 1 Story, 1 test, 1 drawing (0 errors, 0 warnings)\n"
+        "Warning: Run pdd migrate to switch to named criteria\nLint OK: 1 prompt, 1 Story, 1 test, 1 drawing (0 errors, 1 warning)\n"
     );
 
     s.write(
@@ -918,15 +935,9 @@ fn lint_summary_counts_drawings_and_invalid_app_map_fails_closed() {
     assert!(r.stderr.contains("[truncated-markdown-fence]"));
     assert!(
         r.stdout
-            .contains("Lint FAILED: 1 prompt, 1 Story, 1 test (1 error, 0 warnings)"),
+            .contains("Lint FAILED: 1 prompt, 1 Story, 1 test, 1 drawing (1 error, 1 warning)"),
         "{r:?}"
     );
-
-    s.write("prompts/app.prompt.md", "# App\n\n## Dependencies\nNone.\n");
-    s.write("app-map.json", "{ \"name\": \"Snake\", broken }\n");
-    let r = s.run(&["lint"]);
-    assert_eq!(r.code, 1, "{r:?}");
-    assert!(r.stderr.contains("app-map.json:1 [invalid-json]"), "{r:?}");
 }
 
 // test/core/lint/story-lint-scope-3642.test.mjs (Tests A and B)
@@ -987,7 +998,10 @@ fn story_lint_domain_story_clean_and_criteria_warn_vs_error() {
     let r = s.run(&["lint", "--local", "--json"]);
     assert_eq!(r.code, 0, "{r:?}");
     assert_eq!(r.json()["problems"], json!([]));
-    assert_eq!(r.json()["warnings"], json!([]));
+    assert_eq!(
+        r.json()["warnings"],
+        json!(["Warning: Run pdd migrate to switch to named criteria"])
+    );
 }
 
 // test/core/lint/story-lint-scope-3642.test.mjs (Test C)
@@ -1016,19 +1030,10 @@ fn duplicate_owner_ignores_prose_mentions_and_flags_explicit_owners() {
         );
     }
     s.write("src/foo.py", "# Prompt: prompts/worker-1.prompt.md\n# Prompt: prompts/worker-2.prompt.md\n\ndef foo():\n    return 1\n");
-    s.write_json(
-        "pdd-bindings.json",
-        &json!({"schema_version": "pdd.bindings.v1", "modules": [
-            {"module": "model-manifest.json", "stories": [], "prompt": "prompts/worker-1.prompt.md"},
-            {"module": "model-manifest.json", "stories": [], "prompt": "prompts/worker-2.prompt.md"}
-        ]}),
-    );
     s.commit("dup owners");
     let r = s.run(&["lint", "--local", "--json"]);
     assert_eq!(r.code, 0, "{r:?}");
-    let mut dup = codes_at(&r.json(), "duplicate-owner");
-    dup.sort();
-    assert_eq!(dup, vec!["model-manifest.json", "src/foo.py"]);
+    assert_eq!(codes_at(&r.json(), "duplicate-owner"), ["src/foo.py"]);
 }
 
 // test/core/lint/story-lint-scope-3642.test.mjs (Test D)
@@ -1061,7 +1066,6 @@ fn lint_target_and_diff_scope_isolate_untouched_files_and_catch_delete_rename_ca
         "src/old.mjs",
         "// Prompt: prompts/never-existed.prompt.md\nexport const old = () => 0;\n",
     );
-    s.write("app-map.json", "{ \"broken\": json }\n");
     s.init("main");
     s.commit("base");
 
@@ -1086,7 +1090,6 @@ fn lint_target_and_diff_scope_isolate_untouched_files_and_catch_delete_rename_ca
     assert_eq!(r.code, 1, "{r:?}");
     assert!(!r.stdout.contains("[story-no-criteria]"));
     assert!(r.stderr.contains("src/old.mjs") && r.stderr.contains("[broken-prompt-header]"));
-    assert!(r.stderr.contains("app-map.json") && r.stderr.contains("[invalid-json]"));
 
     s.write(
         "user_stories/clean.md",
@@ -1104,7 +1107,7 @@ fn lint_target_and_diff_scope_isolate_untouched_files_and_catch_delete_rename_ca
         "lookup index keeps unchanged deps: {r:?}"
     );
 
-    let untouched = ["src/old.mjs", "user_stories/broken.md", "app-map.json"];
+    let untouched = ["src/old.mjs", "user_stories/broken.md"];
     s.git(&["rm", "-q", "prompts/target.prompt.md"]);
     s.commit("delete target");
     let r = s.run(&["lint", "--diff", "HEAD~1"]);
@@ -1393,77 +1396,8 @@ fn lint_native_only_inversion_svg_reference_delete_and_rename_replacement() {
     assert!(!r.stderr.contains("[broken-prompt-header]"), "{r:?}");
 }
 
-fn ledger_repo(
-    steps: usize,
-    world: Value,
-    extra: Option<(&str, Value)>,
-    pdd_json: Option<Value>,
-) -> Sandbox {
-    let s = Sandbox::new();
-    s.write("prompts/ledger.prompt.md", "# Ledger\n\nApply one `step({ n })` transition and return `{ ok: true }`.\n\n## Dependencies\n\nNone.\n");
-    s.write("user_stories/ledger.md", "# Run ledger step\n\nAs a ledger operator, I want each step to return ok, so that balances stay consistent.\n\n## Acceptance criteria\n\n1. Calling step returns ok true.\n");
-    let steps: Vec<Value> = (1..=steps)
-        .map(|i| json!({"id": format!("s{i}"), "op": "step", "input": {"n": i}, "checks": {"1": [["result", "/ok", "=", true]]}}))
-        .collect();
-    let mut doc =
-        json!({"entry_path": "prompts/ledger.prompt.md", "initial_world": world, "steps": steps});
-    if let Some((k, v)) = extra {
-        doc[k] = v;
-    }
-    s.write_json("tests/ledger.json", &doc);
-    if let Some(cfg) = pdd_json {
-        s.write_json("pdd.json", &cfg);
-    }
-    s.init("main");
-    s.commit("init");
-    s
-}
+mod warning_limits;
 
-// Oversized Story warnings now come from runtime preflight; retired lint.scenario is ignored.
-#[test]
-fn scenario_oversized_warns_via_runtime_preflight_and_ignores_retired_lint_scenario_config() {
-    let over = ledger_repo(16, json!({"balance": 100}), None, None);
-    for args in [&["lint"][..], &["lint", "--local"][..]] {
-        let r = over.run(args);
-        let want_err = if args.contains(&"--local") {
-            "Note: --local is deprecated; plain 'pdd lint' is offline by default.\n"
-        } else {
-            ""
-        };
-        assert_eq!((r.code, r.stderr.as_str()), (0, want_err), "{r:?}");
-        assert!(
-            r.stdout.contains("[runtime-warning]")
-                && r.stdout.contains("16 scenario steps (limit: 15)"),
-            "{r:?}"
-        );
-    }
-    let healthy = ledger_repo(15, json!({"balance": 100, "note": "small"}), None, None);
-    let r = healthy.run(&["lint"]);
-    assert_eq!(r.code, 0, "{r:?}");
-    assert!(!r.all().contains("oversized Story"));
-    assert!(
-        r.stdout
-            .contains("Lint OK: 1 prompt, 1 Story, 1 test (0 errors, 0 warnings)"),
-        "{r:?}"
-    );
-
-    // Everyday `pdd lint --diff` honors working-tree pdd.json edits (no base-trust warning).
-    let fx = ledger_repo(
-        12,
-        json!({"balance": 100}),
-        None,
-        Some(json!({"lint": {"rules": {"truncated-markdown-table": "error"}}})),
-    );
-    fx.write_json(
-        "pdd.json",
-        &json!({"lint": {"rules": {"truncated-markdown-table": "warn"}}}),
-    );
-    let r = fx.run(&["lint", "--diff", "main"]);
-    assert_eq!(r.code, 0, "{r:?}");
-    assert!(!r.all().contains("[lint-config-untrusted]"));
-}
-
-// test/lint-compact-and-hints.test.mjs
 #[test]
 fn compact_scenario_refusal_lists_operators_and_scoped_lint_isolates_siblings() {
     let s = Sandbox::new();
@@ -1905,53 +1839,43 @@ fn lint_checks_authored_companions_and_story_coverage() {
 }
 
 #[test]
-fn cli_lint_diff_warns_on_legacy_prompt_files_in_human_and_json_modes() {
+fn cli_lint_diff_ignores_legacy_prompt_and_uses_worktree_lint_settings() {
     let s = Sandbox::new();
     s.init("main");
-    s.write("prompts/legacy.prompt", "Legacy v1\n");
+    s.write("prompts/legacy.prompt", "Legacy prompt\n");
     s.write(
-        "prompts/modern.prompt.md",
-        "# Modern\n\nOwn `src/modern.mjs`.\n\n## Dependencies\nNone.\n",
+        "prompts/screen.prompt.md",
+        "# Screen\n\n![View](view.ui.svg)\n",
     );
-    s.write("src/other.mjs", "export const v = 1;\n");
+    s.write(
+        "prompts/view.ui.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 0 1\" />\n",
+    );
+    s.write_json(
+        "pdd.json",
+        &json!({"lint":{"rules":{"svg-invalid-viewbox":"error"}}}),
+    );
     s.commit("init");
-    s.git(&["checkout", "-q", "-b", "feat"]);
 
-    s.write("prompts/legacy.prompt", "Legacy v2\n");
-    let human = s.run(&["lint", "--diff", "main"]);
-    assert_eq!(human.code, 0, "{human:?}");
-    assert!(
-        human.stdout.contains("[diff-legacy-prompt]")
-            && human.stdout.contains("prompts/legacy.prompt")
-            && human.stdout.contains(".prompt.md"),
-        "{human:?}"
+    s.write("prompts/legacy.prompt", "Changed legacy prompt\n");
+    let out = s.run(&["lint", "--diff", "main", "--json"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(out.json()["findings"], json!([]), "{out:?}");
+
+    s.write_json(
+        "pdd.json",
+        &json!({"lint":{"rules":{"svg-invalid-viewbox":"warn"}}}),
     );
-    assert!(human.stdout.contains("1 warning"), "{human:?}");
-
-    let json_res = s.run(&["lint", "--diff", "main", "--json"]);
-    assert_eq!(json_res.code, 0, "{json_res:?}");
-    let doc = json_res.json();
-    assert_eq!(doc["ok"], true);
-    assert!(has_finding(
-        &doc,
-        "diff-legacy-prompt",
-        "prompts/legacy.prompt"
-    ));
-    assert!(strs(&doc["warnings"])
-        .iter()
-        .any(|w| w.contains("[diff-legacy-prompt]") && w.contains("prompts/legacy.prompt")));
-
-    // Removing the legacy edit and modifying only modern.prompt.md + src/other.mjs stays quiet.
-    s.git(&["checkout", "--", "prompts/legacy.prompt"]);
     s.write(
-        "prompts/modern.prompt.md",
-        "# Modern\n\nOwn `src/modern.mjs`. Updated.\n\n## Dependencies\nNone.\n",
+        "prompts/view.ui.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 0 2\" />\n",
     );
-    s.write("src/other.mjs", "export const v = 2;\n");
-    let clean = s.run(&["lint", "--diff", "main", "--json"]);
-    assert_eq!(clean.code, 0, "{clean:?}");
-    assert!(
-        codes_at(&clean.json(), "diff-legacy-prompt").is_empty(),
-        "{clean:?}"
-    );
+    let out = s.run(&["lint", "--diff", "main", "--json"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(strs(&out.json()["warnings"]).len(), 1, "{out:?}");
+    assert!(has_finding(
+        &out.json(),
+        "svg-invalid-viewbox",
+        "prompts/view.ui.svg"
+    ));
 }

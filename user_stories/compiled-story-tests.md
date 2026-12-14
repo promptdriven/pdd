@@ -11,8 +11,7 @@ As a developer, I want to run my Story's approved cases on its real command-line
 ## Rules to check
 
 A step with an unsupported input, entry binding, expected error or check never
-passes, and its Story never passes. A Story with an omitted or changed acceptance
-criterion never passes.
+passes, and its Story never passes. An omitted acceptance criterion prevents a full Story pass. When the wording changes under an existing name, review that name’s checks against the new promise.
 
 Directory selections report untested descendant Stories as not run, even if no
 scenario exists there; explicit untested Story names remain command errors.
