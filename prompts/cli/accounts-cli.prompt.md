@@ -53,7 +53,7 @@ Maya enrolls a Codex seat with `pdd accounts add`. PDD runs `codex login` in a p
 
 ### Choosing a seat by label or ID
 
-**A seat label must identify one seat before the command can act on it.** Commands that select a seat by label or ID, including `leave`, `remove`, and `show`, read `GET /v1/accounts` with a `30000` ms timeout. They trim the target, exclude revoked seats, and restrict matches to the supplied `--provider`, when present. An exact `account_id` takes priority. For labels, an exact match takes priority over ASCII case-insensitive matches, followed by the existing fallback for sanitized labels. A single match resolves the seat.
+**The shared seat lookup requires a unique match before a command can act on a visible seat.** It applies to `use`, `share LABEL`, `show`, `interpreter`, `pause`, `unpause`, `unshare LABEL`, `leave`, `remove`, `log`, `policy`, and `reset`. These commands read `GET /v1/accounts` with a `30000` ms timeout. They trim the target, exclude revoked seats, and apply any supplied `--provider` filter. `interpreter` always looks up Codex seats. An exact `account_id` takes priority. For labels, an exact match takes priority over ASCII case-insensitive matches, followed by the existing fallback for sanitized labels. A single match in the best tier resolves the seat. The `share --all` and `unshare --all` forms enumerate owned seats.
 
 The account list, seat detail, and seat mutation requests go through `login-pool.cloud_accounts_request`. It takes `method`, `path`, `timeout_ms`, `env`, and `body` when the request has one. The list response has `status` and `data.accounts`.
 
@@ -61,7 +61,9 @@ If the best matching labels span providers and `--provider` was omitted, the sea
 
 If the best matching labels identify multiple seats that all share one provider, the seat resolver reports `ambiguous_account`, with or without `--provider`. The message is `Account label "<label>" matches multiple seats for provider "<provider>": <matches>. Re-run with the intended account_id.` Each comma-separated match is shown as `<owner> (<account_id>)`. Use `you` for a seat the caller owns, the shared seat's `owner_login` when available, and `unknown owner` when a shared seat has no owner login. For example, the matches can read `you (acc_owned), owner-b (acc_shared)`.
 
-For either resolver error, `run_accounts_cli` returns a normal CLI result with `exit_code: 2` and the text above in `message`, before any mutation or seat detail request. The CLI prints that message to stderr.
+For either resolver error, `run_accounts_cli` returns a normal CLI result with `exit_code: 2` and the text above in `message`, before any mutation or seat detail request. The CLI prints that message to stderr. In these messages, labels, providers, owner logins, and account IDs appear on one line with ANSI CSI sequences removed and whitespace and ASCII control characters collapsed to spaces. Matching uses the original lookup values.
+
+`accept` sends an explicit `inv_` ID directly. For other operands it uses the first pending invite with a matching invite ID, account ID, exact label, or sanitized label. If that match supplies an invite ID, `accept` sends it. Otherwise it sends the trimmed operand. `add --replace` and `import --replace` look for the first owned, non-revoked seat with the enrollment provider and an ASCII case-insensitive label match.
 
 ## Running commands and showing seats
 
@@ -84,8 +86,8 @@ For example: Maya runs `pdd accounts import --from ~/.claude/.credentials.json` 
 It says no when:
 
 - flags, operands, or provider rules are invalid, or `next --provider agy` is asked → `invalid_args`
-- the best label matches span providers and `--provider` is omitted → `ambiguous_provider`
-- the best label matches identify multiple seats within one provider → `ambiguous_account`
+- the shared lookup finds best label matches spanning providers and `--provider` is omitted → `ambiguous_provider`
+- the shared lookup finds multiple best label matches within one provider → `ambiguous_account`
 - `--from` or any parent folder is a symlink (outside verified external dotfile symlinks for `auth.json`) → `symlink_refused`
 - a short-lived Claude token expires within 60 seconds → `expired_local_login`
 

@@ -656,6 +656,56 @@ fn seat_lookup_distinguishes_provider_and_case_insensitive_collisions() {
 }
 
 #[test]
+fn seat_lookup_preserves_id_provider_and_exact_label_precedence() {
+    let home = tempdir().unwrap();
+    for (target, provider, seat, field, value) in [
+        ("acc_shared", None, 0, "label", "acc_shared"),
+        ("example-seat", Some("claude"), 1, "provider", "claude"),
+        ("example-seat", None, 0, "label", "Example-Seat"),
+    ] {
+        let server = MockCloudServer::start();
+        let env = account_lookup_env(&server, home.path());
+        let mut accounts = example_seats();
+        accounts[seat][field] = json!(value);
+        server.state.lock().unwrap().accounts = accounts;
+
+        let resolved = resolve_account(Some(target), home.path(), &env, provider).unwrap();
+        assert_eq!(
+            resolved.account()["account_id"],
+            "acc_shared",
+            "{field}={value}"
+        );
+        assert_account_requests(&server, &[("GET", "/v1/accounts")]);
+    }
+}
+
+#[test]
+fn seat_lookup_displays_ambiguous_values_on_one_line() {
+    let home = tempdir().unwrap();
+    let server = MockCloudServer::start();
+    let env = account_lookup_env(&server, home.path());
+    let mut accounts = example_seats();
+    accounts[0]["provider"] = json!("codex\npool");
+    accounts[1]["provider"] = json!("codex\npool");
+    accounts[1]["owner_login"] = json!("\x1b[31mowner-b\r\nteam\x1b[0m");
+    accounts[1]["account_id"] = json!("acc\nshared");
+    server.state.lock().unwrap().accounts = accounts;
+
+    let err = resolve_account(
+        Some("example\nseat"),
+        home.path(),
+        &env,
+        Some("codex\npool"),
+    )
+    .err()
+    .expect("both raw provider values should match and the label should match after sanitizing");
+    assert_eq!(err.code(), "ambiguous_account");
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(err.message(), "Account label \"example seat\" matches multiple seats for provider \"codex pool\": you (acc_owned), owner-b team (acc shared). Re-run with the intended account_id.");
+    assert_account_requests(&server, &[("GET", "/v1/accounts")]);
+}
+
+#[test]
 fn accounts_cli_full_lifecycle_import_list_status_use_next_sync_share_accept_pause_remove_log() {
     let server = MockCloudServer::start();
     let tmp = tempdir().unwrap();
