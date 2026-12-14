@@ -9,8 +9,8 @@ pub use checks::{
 
 use crate::guided::{
     account_steps, detect_installed_agents, detect_privilege, format_next_steps, prereq_step,
-    prompt_space_missing, step_check_approval, step_gh_login, step_install_agents,
-    step_prompt_space, step_request_access, steps_left_line, NextStep, AGENT_GUIDE,
+    step_gh_login, step_install_agents, step_request_access, steps_left_line, NextStep,
+    AGENT_GUIDE,
 };
 use crate::install::path_diag::{
     clean_diag_text, diagnose_host_installs, resolve_safe_home, shorten_home_path,
@@ -1241,15 +1241,9 @@ fn doctor_next_steps(
     }
     let agents = detect_installed_agents(home, env);
     steps.extend(step_install_agents(&agents, &[]));
-    let ps_missing = !agents.is_empty() && prompt_space_missing(home, env, &agents);
     if !gh.authenticated {
         steps.push(step_gh_login());
         steps.push(step_request_access());
-    } else if ps_missing {
-        steps.push(step_check_approval());
-    }
-    if ps_missing {
-        steps.push(step_prompt_space());
     }
     let with_account = providers_with_local_account(env, home);
     steps.extend(account_steps(&agents, |p| {

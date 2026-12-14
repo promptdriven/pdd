@@ -1,5 +1,5 @@
 use pdd_setup::doctor::{collect_doctor_report, format_doctor_report, DoctorOptions};
-use pdd_setup::guided::{prompt_space_missing, NextStep};
+use pdd_setup::guided::NextStep;
 use pdd_setup::mcp::{setup_agent_mcp, SetupMcpOptions};
 use pdd_setup::project::{apply_global_prompt_space_default, PDD_BLOCK};
 use pdd_setup::{
@@ -106,6 +106,7 @@ impl Default for Ask<'_> {
 struct Run {
     code: i32,
     out: String,
+    err: String,
     ran: Vec<String>,
 }
 
@@ -176,7 +177,12 @@ fn run(
         "stderr={}",
         String::from_utf8_lossy(&stderr)
     );
-    Run { code, out, ran }
+    Run {
+        code,
+        out,
+        err: String::from_utf8(stderr).unwrap(),
+        ran,
+    }
 }
 
 /// Fake installers: apt scripts create the tool, npm creates the agent, sudo checks pass.
@@ -492,16 +498,15 @@ fn incomplete_setup_ends_with_start_line_ordered_steps_and_the_same_steps_as_doc
     3. Request Prompt Interpreter access
        Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.
        Only after they say yes, run: pdd request-access --accept-terms --use-case personal
-    4. Start agents in Prompt Space (after access is approved): pdd setup --prompt-space
-    5. Add a PDD Cloud account for pdd codex (recommended, after approval): pdd accounts add --provider codex --device-auth
+    4. Add a PDD Cloud account for pdd codex (recommended, after approval): pdd accounts add --provider codex --device-auth
        Needs a terminal: open https://auth.openai.com/codex/device and enter the code it prints.
   `pdd doctor` checks the same list anytime.
-Setup incomplete: 5 steps left.
+Setup incomplete: 4 steps left.
 "
     );
     assert!(!r.out.contains("pdd setup again"), "{}", r.out);
 
-    // `pdd doctor` on the same machine lists the same three steps and the same last line.
+    // `pdd doctor` on the same machine lists the same four steps and the same last line.
     let report = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: Some(m.root.join("pdd").as_path()),
@@ -537,10 +542,6 @@ Setup incomplete: 5 steps left.
                 "Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree."
             ),
             NextStep::new(
-                "Start agents in Prompt Space (after access is approved)",
-                "pdd setup --prompt-space"
-            ),
-            NextStep::new(
                 "Add a PDD Cloud account for pdd codex (recommended, after approval)",
                 "pdd accounts add --provider codex --device-auth"
             )
@@ -557,7 +558,7 @@ Setup incomplete: 5 steps left.
     assert_eq!(
         doctor_tail,
         format!(
-            "Next:\n{}Setup incomplete: 5 steps left.\n",
+            "Next:\n{}Setup incomplete: 4 steps left.\n",
             setup_steps.replace("  Steps left, in order:\n", "")
         )
     );
@@ -661,7 +662,6 @@ fn next_steps_offer_the_missing_agent_and_accounts_that_local_state_lacks_and_fi
             "pdd setup --yes --agent codex",
             "gh auth login --web --git-protocol https --hostname github.com",
             "pdd request-access --accept-terms --use-case personal",
-            "pdd setup --prompt-space",
             "pdd accounts add --provider claude",
         ]
     );
@@ -703,7 +703,97 @@ fn next_steps_offer_the_missing_agent_and_accounts_that_local_state_lacks_and_fi
 
 #[cfg(unix)]
 #[test]
-fn prompt_space_default_waits_for_active_access_unless_prompt_space_is_passed() {
+fn setup_offline_updates_owned_dotfile_symlinks() {
+    let _serial = serial();
+    let m = Machine::new();
+    m.ready_prereqs();
+    m.tool("codex", "#!/bin/sh\nexit 0\n");
+    let mut env = m.env();
+    env.insert("GH_TOKEN".to_string(), "gho_test".to_string());
+    let configured = m.home.join(".codex/AGENTS.md");
+    let resolved = m.home.join("dotfiles/AGENTS.md");
+    fs::create_dir_all(configured.parent().unwrap()).unwrap();
+    fs::create_dir_all(resolved.parent().unwrap()).unwrap();
+    fs::write(&resolved, "# My dotfile instructions\n").unwrap();
+    std::os::unix::fs::symlink("../dotfiles/AGENTS.md", &configured).unwrap();
+
+    let result = run(
+        &m,
+        &env,
+        Ask {
+            access: Some(CloudAccessStatus::Offline),
+            ..Default::default()
+        },
+        installs_succeed,
+    );
+    assert_eq!(result.code, 0, "{}", result.out);
+    assert_eq!(
+        fs::read_link(&configured).unwrap(),
+        Path::new("../dotfiles/AGENTS.md")
+    );
+    assert_eq!(
+        fs::read_to_string(&resolved).unwrap(),
+        format!("# My dotfile instructions\n\n{PDD_BLOCK}\n")
+    );
+    assert!(result
+        .out
+        .contains("Updated Prompt Space instructions in ~/.codex/AGENTS.md."));
+    assert!(result
+        .out
+        .contains("Check approval: pdd request-access --status"));
+    assert!(!result
+        .out
+        .contains("Start agents in Prompt Space (after access is approved)"));
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_reports_a_dangling_instruction_link_and_writes_other_agents() {
+    let _serial = serial();
+    let m = Machine::new();
+    m.ready_prereqs();
+    m.tool("codex", "#!/bin/sh\nexit 0\n");
+    m.tool("claude", "#!/bin/sh\nexit 0\n");
+    let broken = m.home.join(".codex/AGENTS.md");
+    fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("missing.md", &broken).unwrap();
+
+    let result = run(
+        &m,
+        &m.env(),
+        Ask {
+            prompt_space: true,
+            ..Default::default()
+        },
+        installs_succeed,
+    );
+    assert_eq!(result.code, 1);
+    assert_eq!(fs::read_link(&broken).unwrap(), Path::new("missing.md"));
+    assert!(!broken.exists());
+    assert!(
+        result
+            .err
+            .contains(&format!("{}: dangling symbolic link", broken.display())),
+        "{}",
+        result.err
+    );
+    assert!(result
+        .err
+        .contains("Repair the symbolic link to point to a regular file you own."));
+    assert!(result.err.contains("pdd setup --prompt-space"));
+    assert!(!result.err.contains("project root") && !result.err.contains("pdd init"));
+    assert_eq!(
+        fs::read_to_string(m.home.join(".claude/CLAUDE.md")).unwrap(),
+        format!("{PDD_BLOCK}\n")
+    );
+    assert!(result
+        .out
+        .contains("Updated Prompt Space instructions in ~/.claude/CLAUDE.md."));
+}
+
+#[cfg(unix)]
+#[test]
+fn prompt_space_default_accepts_enter_with_pending_access_and_can_be_reapplied() {
     let _serial = serial();
     let m = Machine::new();
     m.ready_prereqs();
@@ -712,7 +802,7 @@ fn prompt_space_default_waits_for_active_access_unless_prompt_space_is_passed() 
     env.insert("GH_TOKEN".to_string(), "gho_test".to_string());
     let agents_md = m.home.join(".codex/AGENTS.md");
 
-    // Pending access on a terminal: no default-Y question and no file.
+    // Pending access still offers the normal default-Y question.
     let pending = run(
         &m,
         &env,
@@ -720,19 +810,18 @@ fn prompt_space_default_waits_for_active_access_unless_prompt_space_is_passed() 
             yes: false,
             interactive: true,
             access: Some(CloudAccessStatus::Pending),
-            replies: "n\nn\n",
+            replies: "n\nn\n\n",
             ..Default::default()
         },
         installs_succeed,
     );
     assert!(
-        !pending.out.contains("Start in Prompt Space by default"),
+        pending
+            .out
+            .contains("Start in Prompt Space by default in Codex? [Y/n]"),
         "{}",
         pending.out
     );
-    assert!(pending.out.contains(
-        "  • Prompt Space default not set: Prompt Interpreter access is not active, and the block tells agents to stop without it. Turn it on after approval with `pdd setup --prompt-space`.\n"
-    ), "{}", pending.out);
     assert!(
         pending
             .out
@@ -740,15 +829,24 @@ fn prompt_space_default_waits_for_active_access_unless_prompt_space_is_passed() 
         "{}",
         pending.out
     );
-    assert!(!agents_md.exists());
+    assert!(fs::read_to_string(&agents_md).unwrap().contains(PDD_BLOCK));
+    fs::remove_file(&agents_md).unwrap();
 
-    // `--yes` without a terminal still waits for access.
-    let pending_yes = Ask {
-        access: Some(CloudAccessStatus::Pending),
-        ..Default::default()
-    };
-    let yes_pending = run(&m, &env, pending_yes, installs_succeed);
-    assert!(!agents_md.exists(), "{}", yes_pending.out);
+    let yes_pending = run(
+        &m,
+        &env,
+        Ask {
+            access: Some(CloudAccessStatus::Pending),
+            ..Default::default()
+        },
+        installs_succeed,
+    );
+    assert!(
+        fs::read_to_string(&agents_md).unwrap().contains(PDD_BLOCK),
+        "{}",
+        yes_pending.out
+    );
+    fs::remove_file(&agents_md).unwrap();
 
     // `--prompt-space` writes it even before approval.
     let forced_ask = Ask {
@@ -763,7 +861,6 @@ fn prompt_space_default_waits_for_active_access_unless_prompt_space_is_passed() 
         "{}",
         forced.out
     );
-    assert!(!prompt_space_missing(&m.home, &env, &["codex"]));
     fs::remove_file(&agents_md).unwrap();
 
     // Active access with `--yes` and no terminal writes it and finishes the setup.
@@ -784,10 +881,10 @@ fn prompt_space_default_waits_for_active_access_unless_prompt_space_is_passed() 
     );
 
     // The global default stays idempotent and limited to detected agents.
-    let first = apply_global_prompt_space_default(&m.home, &env, &["codex", "gemini"]).unwrap();
+    let first = apply_global_prompt_space_default(&m.home, &env, &["codex", "gemini"]);
     assert_eq!(first.updated_files.len(), 1);
     assert!(!m.home.join(".claude/CLAUDE.md").exists());
-    let second = apply_global_prompt_space_default(&m.home, &env, &["codex", "gemini"]).unwrap();
+    let second = apply_global_prompt_space_default(&m.home, &env, &["codex", "gemini"]);
     assert!(second.updated_files.is_empty());
     assert_eq!(second.unchanged_files.len(), 2);
 }

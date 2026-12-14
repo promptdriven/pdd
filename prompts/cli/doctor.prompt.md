@@ -18,10 +18,10 @@ A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prom
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `run_setup` | `{ cwd, env, package_root?, current_bin?, yes: bool, update: bool, interactive: bool, skills_dir?, agents: text[], prompt_space: bool }` | `{ exit_code: int, stdout: text }` | `io_error` | `skills-install.setup_skills`, `agent-mcp-setup.setup_agent_mcp`, `project-setup.apply_global_prompt_space_default`, `project-setup.global_prompt_space_targets`, `process.spawn`, `fs.read`, `fs.write` |
-| `collect_doctor_report` | `{ cwd, env, package_root?, home?, probe_timeout_ms? }` | [DoctorReport](../../contracts/setup.md#doctorreport) | — | `install-kind.classify_install_kind`, `path-diagnostic.diagnose_host_installs`, `skills-install.find_skills`, `agent-mcp-setup.plan_agent_mcp`, `project-setup.global_prompt_space_targets`, `fs.read`, `process.spawn` |
+| `run_setup` | `{ cwd, env, package_root?, current_bin?, yes: bool, update: bool, interactive: bool, skills_dir?, agents: text[], prompt_space: bool, stdin?: text }` | `{ exit_code: int, stdout: text }` | `io_error` | `skills-install.setup_skills`, `agent-mcp-setup.setup_agent_mcp`, `project-setup.apply_global_prompt_space_default`, `cloud_access.check`, `process.spawn`, `fs.read`, `fs.write` |
+| `collect_doctor_report` | `{ cwd, env, package_root?, home?, probe_timeout_ms? }` | [DoctorReport](../../contracts/setup.md#doctorreport) | — | `install-kind.classify_install_kind`, `path-diagnostic.diagnose_host_installs`, `skills-install.find_skills`, `agent-mcp-setup.plan_agent_mcp`, `fs.read`, `process.spawn` |
 | `format_doctor_report` | `{ report, home? }` | `{ text: text }` | — | — |
-| `run_doctor` | `{ cwd, env, package_root?, home?, json: bool }` | `{ exit_code: int, report, output: text }` | — | `collect_doctor_report`, `format_doctor_report` |
+| `run_doctor` | `{ cwd, env, package_root?, home?, json: bool }` | `{ exit_code: int, report, output: text }` | — | `doctor.collect_doctor_report`, `doctor.format_doctor_report` |
 | `run_uninstall` | `{ env, dry_run: bool, yes: bool }` | [UninstallPlan](../../contracts/setup.md#uninstallplan) | `io_error` | `fs.read`, `fs.write` |
 
 ## External ports
@@ -29,6 +29,7 @@ A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prom
 - `fs.read`
 - `fs.write`
 - `process.spawn`
+- `cloud_access.check`
 
 ## Dependencies
 
@@ -78,10 +79,10 @@ A person, or an AI agent acting for them, runs `pdd setup` and gets every step t
 How setup asks depends on how it runs:
 
 - On a terminal outside CI without `--yes`, setup asks before each install, offers `gh auth login` and an access request, and asks before the Prompt Space default.
-- `--yes` answers yes to every machine setup question, with or without a terminal and also in CI. It installs missing prerequisites and the agents named with `--agent`, registers MCP, and turns on the Prompt Space default once access is active. The repository offer stays its own question, so `--yes` never edits repository files.
+- `--yes` answers yes to every machine setup question, with or without a terminal and also in CI. It installs missing prerequisites and the agents named with `--agent`, registers MCP, and turns on the Prompt Space default for detected agents even while access is unavailable. The repository offer stays its own question, so `--yes` never edits repository files.
 - Without a terminal and without `--yes`, setup installs nothing, skips MCP writes, and lists the commands instead.
 - `--agent` takes `codex`, `claude`, or `agy`, comma-separated or repeated (`--agent codex,claude`), and installs those agents when missing, in any mode. An unknown name exits `2` before any step runs.
-- `--prompt-space` writes the Prompt Space default for detected agents without asking, even before access is active.
+- `--prompt-space` applies or refreshes the Prompt Space default for detected agents without asking.
 - `PDD_SETUP_NO_INSTALL=1` turns off every package install, and the install commands appear in the `Next` block instead.
 - `--update` skips the wizard and only refreshes managed skills and already-registered stale MCP entries.
 - CI, EOF, and a closed stdin never leave a run waiting for an answer.
@@ -97,19 +98,15 @@ For example: Kai has NodeSource Node in `/usr`, his `sudo` needs a password, and
 The 6 steps run in this order:
 
 1. `Step 1/6 — Prerequisites` probes `git`, `Node.js >= 22.16.0`, and `gh` (`gh` is required for Prompt Interpreter access). On a terminal it asks `Install git now? [Y/n]`, `Install Node.js 22 now? [Y/n]` (`Upgrade to Node.js 22 now? [Y/n]` for an older Node), and `Install GitHub CLI (gh) now? [Y/n]`. `--yes` installs without asking. Setup probes each tool again at once, so later steps see it.
-2. `Step 2/6 — Prompt Interpreter access`: on a terminal, a signed-out `gh` gets `Sign in with gh auth login now? [Y/n]`. A signed-in run checks live access and, when it is not active, offers `Request Prompt Interpreter access now (or enter an invite code)? [Y/n]`. Declining the sign-in prints ``Skipped. Run `gh auth login`, then `pdd request-access`, to enable Prompt Interpreter access.`` With `--yes`, a signed-in run only reads the access status and never submits a request.
+2. `Step 2/6 — Prompt Interpreter access`: on a terminal, a signed-out `gh` gets `Sign in with gh auth login now? [Y/n]`. A signed-in run checks live access through `cloud_access.check`. The check returns the access status and the text for Step 2. When the service confirms that access needs a request, setup offers `Request Prompt Interpreter access now (or enter an invite code)? [Y/n]`. Declining the sign-in prints ``Skipped. Run `gh auth login`, then `pdd request-access`, to enable Prompt Interpreter access.`` With `--yes`, a signed-in run only reads the access status and never submits a request.
 3. `Step 3/6 — Coding agents` runs before skills and MCP. It detects `claude`, `codex`, `agy`, and `gemini` and prints `✓ Found <agents>.`. On a terminal it asks `No coding agent CLI found. Install one now? [Y/n]`, or `Install another coding agent? [y/N]` when one is found, then shows a menu with fixed numbers: `1) Codex`, `2) Claude Code`, `3) Antigravity`, with `(installed)` after installed agents. The answer takes several picks (`1,2`, `1 2`, names such as `codex`, or `all`). Enter skips. Anything else prints the valid choices and asks again. Detected agents refresh before Step 4.
 4. `Step 4/6 — PDD Cloud accounts`: until access is active, it prints one line, `PDD Cloud accounts: available once Prompt Interpreter access is active`. When access is active, it walks only installed providers in `codex`, `claude`, `agy` order. A provider with accounts prints `✓ <Provider>: N account(s) connected (auto-rotate: on)` and offers `Add another <Provider> account? [y/N]`. Others get `1) Add my <Provider> account now`, `2) Accept a team share code`, or `3) Skip for now`. Auto-rotation stays on. Without a terminal, or with `--yes`, it only prints counts and the `pdd accounts add --provider <p>` command.
 5. `Step 5/6 — Skills, MCP & Prompt Space default` first says where the skills go (`Installing /pdd and /autopilot skills to ~/.agents/skills`, plus `~/.claude/skills` only when Claude Code is detected or already owns skills). It then installs them, registers `pdd mcp` only for detected agents, and pre-stages `@promptdriven/runtime-client` when Node >= 22.16.0 is available. Last comes the Prompt Space default for detected agents.
 6. `Step 6/6` ends every normal run, as described below.
 
-The Prompt Space block tells agents to stop when the Prompt Interpreter is unavailable, so setup writes it only when access is active or the person asks. Without active access, setup never writes the Prompt Space default unless `--prompt-space` is passed.
+Setup writes the Prompt Space default for detected agents at any access status, including signed out, rejected, and offline. On a terminal it asks `Start in Prompt Space by default in <Agent(s)>? [Y/n]`. Enter or `y` writes the notes. `--yes` and `--prompt-space` write them without asking. A non-interactive run without either flag prints `Turn on the Prompt Space default with` followed by `pdd setup --prompt-space`.
 
-- Access active: a terminal asks `Start in Prompt Space by default in <Agent(s)>? [Y/n]`, and `--yes` writes it without asking.
-- Access not active: setup prints one line, ``Prompt Space default not set: Prompt Interpreter access is not active, and the block tells agents to stop without it. Turn it on after approval with `pdd setup --prompt-space`.``
-- `--prompt-space`: setup writes it in any case.
-
-Writing inserts or updates the managed `<!-- pdd:start -->...<!-- pdd:end -->` block only for detected agents (`~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`) and keeps the person's own text.
+Writing inserts or updates the managed `<!-- pdd:start -->...<!-- pdd:end -->` block only for detected agents (`~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`) and keeps the person's own text. For example, an offline run with Codex detected prints `Updated Prompt Space instructions in ~/.codex/AGENTS.md.` after writing there. A file error names that file, explains the fix, and sets exit code `1`. Successful writes to the other targets still appear.
 
 Every normal run ends by saying how to start and what is left. Step 6 never dumps CLI subcommands (`pdd draw`, `pdd lint`, `pdd test`, `pdd run`) and never just says to run `pdd setup` again.
 
@@ -128,11 +125,10 @@ Then come `Steps left, in order:` and numbered `<what>: <command>` lines in this
 1. each missing prerequisite with its exact install command, such as `Install git: sudo apt-get update && sudo apt-get install -y git`
 2. coding agents: the failed command, such as `Install Codex: sudo npm i -g @openai/codex`; `Install Codex and Claude Code: pdd setup --yes --agent codex,claude` when no coding agent is installed; or `Install Claude Code (recommended): pdd setup --yes --agent claude` (or `Install Codex (recommended): pdd setup --yes --agent codex`) when only the other one is missing
 3. `Sign in to GitHub: gh auth login --web --git-protocol https --hostname github.com` with the note `Open https://github.com/login/device and enter the code it prints.`
-4. Prompt Interpreter access: `Request Prompt Interpreter access` with the Terms question and the command after it, as described below; or `Check approval: pdd request-access --status` while pending or offline; or `Update your access request` with the same two lines when not approved
+4. Prompt Interpreter access: `Request Prompt Interpreter access` with the Terms question and the command after it, as described below; or `Check approval: pdd request-access --status` while pending or offline, including after `Couldn't check your access (no connection).`; or `Update your access request` with the same two lines when not approved
 5. `Register PDD MCP tools: pdd setup --yes` when a run without a terminal skipped them
 6. `Stage the runtime client: pdd update` when pre-staging failed although Node is ready
-7. `Start agents in Prompt Space (after access is approved): pdd setup --prompt-space` when a detected agent's global instruction file has no PDD block
-8. `Add a PDD Cloud account for pdd <p> (recommended, after approval): <command>` for each installed provider without an account, in `codex`, `claude`, `agy` order:
+7. `Add a PDD Cloud account for pdd <p> (recommended, after approval): <command>` for each installed provider without an account, in `codex`, `claude`, `agy` order:
    - Codex: `pdd accounts add --provider codex --device-auth` with the note `Needs a terminal: open https://auth.openai.com/codex/device and enter the code it prints.`
    - Claude: `pdd accounts add --provider claude` with the note `Needs a terminal: open the link it prints, sign in, and paste the code back.`
    - Antigravity: `pdd accounts add --provider agy`
@@ -143,9 +139,11 @@ The access request accepts the Terms of Service, so the person must agree before
 
 Every numbered step counts, the recommended ones too, because a fully set up machine has Prompt Interpreter access, Codex and Claude Code, a PDD Cloud account for each installed provider, and the Prompt Space default. The last line is `Setup incomplete: N steps left.` (`1 step left.` for one step).
 
-For example: after `pdd setup --yes --agent codex` on a blank machine, the block lists `1. Install Claude Code (recommended): pdd setup --yes --agent claude`, the GitHub sign-in, the access request, the Prompt Space default, and `5. Add a PDD Cloud account for pdd codex (recommended, after approval): pdd accounts add --provider codex --device-auth`, then ends with `Setup incomplete: 5 steps left.`
+For example: after `pdd setup --yes --agent codex` on a blank machine, the block lists `1. Install Claude Code (recommended): pdd setup --yes --agent claude`, the GitHub sign-in, the access request, and `4. Add a PDD Cloud account for pdd codex (recommended, after approval): pdd accounts add --provider codex --device-auth`, then ends with `Setup incomplete: 4 steps left.`
 
 When no step is left, setup prints `Step 6/6 — Ready!`, the `Start:` line (adding `pdd codex`, `pdd claude`, or `pdd agy` for PDD Cloud accounts), `Describe what you want to build — your agent will build and run it live in Prompt Space first.`, a pointer to `pdd init` and `pdd help`, and the last line `Setup complete.`
+
+The `Next` block omits `Start agents in Prompt Space (after access is approved)`.
 
 Setup exits `0` when it finished its own work, even with steps left for the person. An agent reads the last line to tell `Setup complete.` from `Setup incomplete: N steps left.`
 
@@ -159,6 +157,8 @@ For example: Alex runs `pdd setup` on a clean Linux container with only `codex` 
 
 Runs all six read-only host checks and returns a structured `pdd.doctor.v1` [DoctorReport](../../contracts/setup.md#doctorreport). **The report sets `ok: true` and `exit_code: 0` whenever `summary.issues` is `0`, even if advisories exist.**
 
+When GitHub is signed in and cloud access is unverified, the cloud access advisory points to `pdd request-access --status`. Instruction files do not determine access status.
+
 Populates `ok`, `exit_code`, `summary: { issues, advisories }`, `checks`, `findings`, deduplicated `remediations`, and `next_steps`.
 
 `next_steps` uses the same `<what>` and `<command>` text and order as the setup `Next` block, limited to what a read-only, offline check can see:
@@ -166,11 +166,9 @@ Populates `ok`, `exit_code`, `summary: { issues, advisories }`, `checks`, `findi
 1. missing `git`, an old or missing Node.js, and missing `gh`, each with its install command
 2. the coding agent install step, as in setup, when Codex or Claude Code is not detected
 3. the GitHub sign-in and the access request, with their notes, when `gh` is not signed in. The access request has `ask_first: true`, so an agent that reads the JSON also asks the person before it runs the command.
-4. `Check approval: pdd request-access --status` when `gh` is signed in but a detected agent's global instruction file has no PDD block
-5. `Start agents in Prompt Space (after access is approved): pdd setup --prompt-space` when a detected agent's global instruction file has no PDD block
-6. the account step, as in setup, for each installed provider that the local PDD Cloud state (`accounts-state.json`) does not list
+4. the account step, as in setup, for each installed provider that the local PDD Cloud state (`accounts-state.json`) does not list
 
-For example: on a machine with `codex`, Node 22, `git`, and a signed-out `gh`, `next_steps` holds the Claude Code install, `gh auth login --web --git-protocol https --hostname github.com`, `pdd request-access --accept-terms --use-case personal`, `pdd setup --prompt-space`, and the Codex account step, the same five steps `pdd setup` lists.
+For example: on a machine with `codex`, Node 22, `git`, and a signed-out `gh`, `next_steps` holds the Claude Code install, `gh auth login --web --git-protocol https --hostname github.com`, `pdd request-access --accept-terms --use-case personal`, and the Codex account step, the same four steps `pdd setup` lists.
 
 ### `format_doctor_report`
 

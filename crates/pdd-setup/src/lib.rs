@@ -16,10 +16,9 @@ use doctor::{
 };
 use guided::{
     account_steps, agent_display_name, detect_installed_agents, detect_privilege,
-    format_next_steps, host_os, install_step, prereq_step, prompt_space_missing, start_line,
-    step_check_approval, step_gh_login, step_install_agents, step_prompt_space,
-    step_request_access, step_update_access_request, steps_left_line, Installer, AGENT_GUIDE,
-    ANTIGRAVITY_URL, INSTALLABLE_AGENTS, NO_INSTALL_ENV,
+    format_next_steps, host_os, install_step, prereq_step, start_line, step_check_approval,
+    step_gh_login, step_install_agents, step_request_access, step_update_access_request,
+    steps_left_line, Installer, AGENT_GUIDE, ANTIGRAVITY_URL, INSTALLABLE_AGENTS, NO_INSTALL_ENV,
 };
 pub use guided::{
     parse_agent_option, parse_agent_picks, prereq_install_plan, InstallPlan, NextStep,
@@ -297,7 +296,7 @@ pub struct RunSetupOptions<'a> {
     pub skip_host_warnings: bool,
     /// Coding agents to install when missing (`--agent`), in any mode.
     pub agents: &'a [&'a str],
-    /// Write the Prompt Space default without asking, even before access is active.
+    /// Apply the Prompt Space default without asking.
     pub prompt_space: bool,
 }
 
@@ -1018,15 +1017,7 @@ where
                 .iter()
                 .map(|a| agent_display_name(a))
                 .collect();
-            let write = if opts.prompt_space {
-                true
-            } else if !cloud_access_active {
-                let _ = writeln!(
-                    stdout,
-                    "  • Prompt Space default not set: Prompt Interpreter access is not active, and the block tells agents to stop without it. Turn it on after approval with `pdd setup --prompt-space`."
-                );
-                false
-            } else if asker.auto {
+            let write = if opts.prompt_space || asker.auto {
                 true
             } else if guided_interactive {
                 let prompt = format!(
@@ -1049,31 +1040,34 @@ where
                 false
             };
             if write {
-                match apply_global_prompt_space_default(
+                let outcome = apply_global_prompt_space_default(
                     &setup_home,
                     &effective_env,
                     &detected_agents,
-                ) {
-                    Ok(outcome) => {
-                        for path in &outcome.updated_files {
-                            let _ = writeln!(
-                                stdout,
-                                "  ✓ Updated Prompt Space instructions in {}.",
-                                show_path(path)
-                            );
-                        }
-                        for path in &outcome.unchanged_files {
-                            let _ = writeln!(
-                                stdout,
-                                "  ✓ Prompt Space instructions already current in {}.",
-                                show_path(path)
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        let _ = writeln!(stderr, "pdd setup: {err}");
-                        code = 1;
-                    }
+                );
+                for path in &outcome.updated_files {
+                    let _ = writeln!(
+                        stdout,
+                        "  ✓ Updated Prompt Space instructions in {}.",
+                        show_path(path)
+                    );
+                }
+                for path in &outcome.unchanged_files {
+                    let _ = writeln!(
+                        stdout,
+                        "  ✓ Prompt Space instructions already current in {}.",
+                        show_path(path)
+                    );
+                }
+                for error in outcome.errors {
+                    let _ = writeln!(
+                        stderr,
+                        "pdd setup: {}: {}\n  Fix: {}\n  Rerun: pdd setup --prompt-space",
+                        error.path.display(),
+                        error.reason,
+                        error.fix
+                    );
+                    code = 1;
                 }
             }
         }
@@ -1140,11 +1134,6 @@ where
         }
         if prestage_failed && node_supported {
             steps.push(NextStep::new("Stage the runtime client", "pdd update"));
-        }
-        if !detected_agents.is_empty()
-            && prompt_space_missing(&setup_home, &effective_env, &detected_agents)
-        {
-            steps.push(step_prompt_space());
         }
         steps.append(&mut next.accounts);
 

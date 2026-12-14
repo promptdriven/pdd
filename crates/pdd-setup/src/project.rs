@@ -1,12 +1,12 @@
 // Prompt: prompts/cli/project-setup.prompt.md
 
 use pdd_infra::fs_safe::read_json_object_quiet;
-use pdd_infra::fs_safe::{open_options_mode, set_unix_mode};
+use pdd_infra::fs_safe::{open_options_mode, open_options_nofollow_nonblock};
 use pdd_infra::git::git_root;
 use pdd_infra::subprocess::lookup_env_ci;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const START: &str = "<!-- pdd:start -->";
@@ -18,7 +18,7 @@ pub const PDD_BLOCK: &str = concat!(
     "<!-- pdd:start -->\n",
     "Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.\n",
     "Author or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\n",
-    "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker — never skip to writing code unless the user explicitly opts out.\n",
+    "If the Prompt Interpreter is unavailable, tell the person and help them check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed. Wait to write code until Prompt Space works.\n",
     "Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).\n",
     "<!-- pdd:end -->",
 );
@@ -219,7 +219,13 @@ fn write_atomic_regular(file: &Path, content: &[u8], mode: u32) -> Result<(), St
     })?;
     let res = (|| -> std::io::Result<()> {
         f.write_all(content)?;
-        set_unix_mode(&tmp, mode)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
         drop(f);
         fs::rename(&tmp, file)
     })();
@@ -271,6 +277,10 @@ fn metadata_mode(meta: &fs::Metadata) -> u32 {
 }
 
 fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> {
+    instruction_content(old).ok_or_else(|| marker_error(file))
+}
+
+fn instruction_content(old: &[u8]) -> Option<Vec<u8>> {
     let mut start = None;
     let mut end = None;
     let mut offset = 0;
@@ -287,7 +297,7 @@ fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> 
             false
         };
         if duplicate {
-            return Err(marker_error(file));
+            return None;
         }
         offset += raw_line.len();
     }
@@ -320,9 +330,9 @@ fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> 
             text.extend(block.as_bytes());
             text.extend(&old[end..]);
         }
-        _ => return Err(marker_error(file)),
+        _ => return None,
     }
-    Ok(text)
+    Some(text)
 }
 
 fn marker_error(file: &Path) -> String {
@@ -603,6 +613,14 @@ pub fn init_project(cwd: &Path) -> Result<InitProjectOutcome, String> {
 pub struct GlobalPromptSpaceOutcome {
     pub updated_files: Vec<PathBuf>,
     pub unchanged_files: Vec<PathBuf>,
+    pub errors: Vec<GlobalInstructionError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalInstructionError {
+    pub path: PathBuf,
+    pub reason: String,
+    pub fix: &'static str,
 }
 
 /// Resolve the global user-level instruction files strictly for detected coding agents.
@@ -653,68 +671,166 @@ pub fn global_prompt_space_targets(
     targets
 }
 
-/// One planned global instruction write: path, prior metadata, old bytes, new bytes.
-type PlannedWrite = (PathBuf, Option<fs::Metadata>, Vec<u8>, Vec<u8>);
-
-/// Idempotently insert or update `PDD_BLOCK` in the global agent instruction files
-/// strictly for `detected_agents`, preserving any existing user content outside the
-/// `<!-- pdd:start -->`...`<!-- pdd:end -->` span.
+/// Insert or update the block independently for each detected agent.
 pub fn apply_global_prompt_space_default(
     home: &Path,
     env: &BTreeMap<String, String>,
     detected_agents: &[&str],
-) -> Result<GlobalPromptSpaceOutcome, String> {
-    let targets = global_prompt_space_targets(home, env, detected_agents);
-    let mut planned: Vec<PlannedWrite> = Vec::new();
-
-    for path in targets {
-        if let Some(parent) = path.parent() {
-            if let Some(p_meta) = entry_metadata(parent)? {
-                if p_meta.is_symlink() || !p_meta.is_dir() {
-                    return Err(target_error(
-                        &path,
-                        "parent directory is a symlink or not a directory",
-                    ));
-                }
-            }
+) -> GlobalPromptSpaceOutcome {
+    let mut outcome = GlobalPromptSpaceOutcome {
+        updated_files: Vec::new(),
+        unchanged_files: Vec::new(),
+        errors: Vec::new(),
+    };
+    for path in global_prompt_space_targets(home, env, detected_agents) {
+        match update_global_instruction(&path) {
+            Ok(true) => outcome.updated_files.push(path),
+            Ok(false) => outcome.unchanged_files.push(path),
+            Err((reason, fix)) => outcome
+                .errors
+                .push(GlobalInstructionError { path, reason, fix }),
         }
-        let meta = entry_metadata(&path)?;
-        if let Some(ref m) = meta {
-            if m.is_symlink() || !m.is_file() {
-                return Err(target_error(
-                    &path,
-                    "global instruction target must be a regular non-symlink file",
-                ));
-            }
-        }
-        let old = if meta.is_some() {
-            fs::read(&path)
-                .map_err(|err| target_error(&path, &format!("cannot read target: {err}")))?
-        } else {
-            Vec::new()
-        };
-        let content = plan_instruction_content(&path, &old)?;
-        planned.push((path, meta, old, content));
     }
+    outcome
+}
 
-    let mut updated_files = Vec::new();
-    let mut unchanged_files = Vec::new();
-    for (path, meta, old, content) in planned {
-        if old == content {
-            unchanged_files.push(path);
-            continue;
+fn update_global_instruction(path: &Path) -> Result<bool, (String, &'static str)> {
+    const REGULAR_FILE_FIX: &str = "Use a regular instruction file you own.";
+    const SYMLINK_FIX: &str = "Repair the symbolic link to point to a regular file you own.";
+    const ACCESS_FIX: &str = "Check permissions on the instruction file and its directory.";
+
+    let entry = match fs::symlink_metadata(path) {
+        Ok(entry) => Some(entry),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err((format!("cannot inspect target: {error}"), ACCESS_FIX)),
+    };
+    let resolved;
+    let target = if entry.as_ref().is_some_and(fs::Metadata::is_symlink) {
+        resolved = fs::canonicalize(path).map_err(|error| {
+            let reason = if error.kind() == io::ErrorKind::NotFound {
+                "dangling symbolic link".to_owned()
+            } else {
+                format!("cannot resolve symbolic link: {error}")
+            };
+            (reason, SYMLINK_FIX)
+        })?;
+        resolved.as_path()
+    } else {
+        path
+    };
+
+    let mut old = Vec::new();
+    let mut mode = 0o644;
+    if entry.is_some() {
+        let metadata = fs::symlink_metadata(target)
+            .map_err(|error| (format!("cannot inspect target: {error}"), ACCESS_FIX))?;
+        if !metadata.is_file() {
+            return Err(("target is not a regular file".to_owned(), REGULAR_FILE_FIX));
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("{}: cannot create directory: {err}", parent.display()))?;
+        let mut options = OpenOptions::new();
+        let mut file = open_options_nofollow_nonblock(options.read(true))
+            .open(target)
+            .map_err(|error| (format!("cannot open target: {error}"), ACCESS_FIX))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| (format!("cannot inspect open target: {error}"), ACCESS_FIX))?;
+        if !metadata.is_file() {
+            return Err(("target is not a regular file".to_owned(), REGULAR_FILE_FIX));
         }
-        let mode = meta.as_ref().map_or(0o644, metadata_mode);
-        write_atomic_regular(&path, &content, mode)?;
-        updated_files.push(path);
+        if !global_instruction_owned_by_user(&file, &metadata)
+            .map_err(|error| (format!("cannot check target owner: {error}"), ACCESS_FIX))?
+        {
+            return Err((
+                "target file is not owned by the current user".to_owned(),
+                "Use an instruction file you own.",
+            ));
+        }
+        file.read_to_end(&mut old)
+            .map_err(|error| (format!("cannot read target: {error}"), ACCESS_FIX))?;
+        mode = metadata_mode(&metadata);
     }
+    let content = instruction_content(&old).ok_or_else(|| {
+        (
+            format!(
+                "malformed_markers: expected exactly one {START} line followed by one {END} line"
+            ),
+            "Repair the marker pair or remove all managed marker lines.",
+        )
+    })?;
+    if old == content {
+        return Ok(false);
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            (
+                format!("cannot create directory {}: {error}", parent.display()),
+                "Make the instruction directory writable.",
+            )
+        })?;
+    }
+    write_atomic_regular(target, &content, mode).map_err(|error| (error, ACCESS_FIX))?;
+    Ok(true)
+}
 
-    Ok(GlobalPromptSpaceOutcome {
-        updated_files,
-        unchanged_files,
-    })
+#[cfg(unix)]
+fn global_instruction_owned_by_user(_: &fs::File, metadata: &fs::Metadata) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(metadata.uid() == pdd_infra::fs_safe::current_uid())
+}
+
+#[cfg(windows)]
+fn global_instruction_owned_by_user(file: &fs::File, _: &fs::Metadata) -> io::Result<bool> {
+    use std::mem::size_of;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        EqualSid, GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION,
+        SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = null_mut();
+    // The token is owned by this function and the descriptor is freed after comparing the SIDs.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        let words =
+            (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>());
+        let mut storage = vec![0usize; words];
+        let mut length = 0;
+        if GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            storage.as_mut_ptr().cast(),
+            (words * size_of::<usize>()) as u32,
+            &mut length,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut owner = null_mut();
+        let mut descriptor = null_mut();
+        let status = GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let user = &*storage.as_ptr().cast::<TOKEN_USER>();
+        let owned = !owner.is_null() && EqualSid(owner, user.User.Sid) != 0;
+        LocalFree(descriptor);
+        Ok(owned)
+    }
 }
