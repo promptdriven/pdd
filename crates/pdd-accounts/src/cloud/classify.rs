@@ -276,7 +276,7 @@ fn transcript_reauth_json(body: &str) -> Option<bool> {
 fn is_explicit_reauth_code_text(text: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(
-        &format!(r"(?i)^(?:(?:(?:api )?error|code)[:=]\s*|.*\breal error:\s*)?({REAUTH_CODES})(?:\s*$|\s*:)"),
+        &format!(r"(?i)^(?:(?:(?:api |oauth )?error|code)[:=]\s*|.*\breal error:\s*)?({REAUTH_CODES})(?:\s*$|\s*:)"),
     ).expect("provider error line"));
     let Some(body) = transcript_body(text) else {
         return false;

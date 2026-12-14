@@ -3,11 +3,14 @@
 //! `test/pdd-agy.test.mjs`, and the `accounts codex` part of `test/cli-surface-e2e.test.mjs`).
 //! Every test uses a loopback fake PDD Cloud and fake tool scripts; never the real cloud.
 
-#[path = "parity/account_replacement.rs"]
+#[path = "parity/accounts/account_replacement.rs"]
 mod account_replacement;
 
-#[path = "parity/accounts_reauth.rs"]
+#[path = "parity/accounts/accounts_reauth.rs"]
 mod accounts_reauth;
+
+#[path = "parity/codex_import_scrub.rs"]
+mod codex_import_scrub;
 
 #[path = "parity/mock_lint.rs"]
 mod mock_lint;

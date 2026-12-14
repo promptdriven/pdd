@@ -8,8 +8,9 @@ use pdd_accounts::cli::enroll::extract_isolated_claude_setup_token;
 use pdd_accounts::cli::format::{derive_email_base_label, next_disambiguated_label};
 use pdd_accounts::cli::import_auth::{detect_import_provider, read_claude_token_from_path};
 use pdd_accounts::cloud::classify::{
-    classify_lease_failure_text, classify_rate_limit_failure, is_reauth_required_account,
-    is_reauth_required_error, is_reauth_required_text, LeaseFailureKind,
+    classify_codex_exec_failure_stderr, classify_lease_failure_text, classify_rate_limit_failure,
+    is_reauth_required_account, is_reauth_required_error, is_reauth_required_text,
+    LeaseFailureKind,
 };
 use pdd_accounts::cloud::state::{
     mark_local_account_reauth_required, read_cloud_accounts_state, write_cloud_accounts_state,
@@ -749,6 +750,60 @@ fn reauth_revocation_and_quota_messages_are_classified() {
     let revoked =
         CloudAccountsError::new("gateway_grant_revoked", "gateway_grant_revoked").with_status(403);
     assert!(!is_reauth_required_error(&revoked));
+}
+
+#[test]
+fn invalidated_refresh_token_error_code_requires_reauth() {
+    let error =
+        CloudAccountsError::new("OAuth error", "refresh_token_invalidated").with_status(400);
+    assert!(is_reauth_required_error(&error));
+}
+
+#[test]
+fn invalidated_refresh_token_error_text_requires_reauth() {
+    let text = "OAuth error: refresh_token_invalidated";
+    assert!(is_reauth_required_text(text));
+    assert_eq!(
+        classify_lease_failure_text(text),
+        LeaseFailureKind::ExplicitReauth
+    );
+}
+
+#[test]
+fn invalidated_refresh_token_in_codex_exec_stderr_requires_reauth() {
+    let failure = classify_codex_exec_failure_stderr(
+        "Starting Codex\nOAuth error: refresh_token_invalidated\n",
+    );
+    assert_eq!(
+        failure.map(|matched| matched.code()),
+        Some("reauth_required")
+    );
+}
+
+#[test]
+fn invalidated_refresh_token_in_current_cloud_error_fields_requires_reauth() {
+    let error = CloudAccountsError::new("OAuth error", "http_400")
+        .with_status(400)
+        .with_payload(Some(
+            json!({"detail": {"error": {"code": "refresh_token_invalidated"}}}),
+        ));
+    assert!(is_reauth_required_error(&error));
+}
+
+#[test]
+fn unavailable_cloud_error_does_not_require_reauth_for_previous_error() {
+    let error = CloudAccountsError::new("Service temporarily unavailable", "service_unavailable")
+        .with_status(503)
+        .with_payload(Some(json!({"previous_error": "refresh_token_invalidated"})));
+    assert!(!is_reauth_required_error(&error));
+}
+
+#[test]
+fn rate_limited_cloud_error_does_not_require_reauth_for_previous_error() {
+    let error = CloudAccountsError::new("Too many requests", "rate_limit_exceeded")
+        .with_status(429)
+        .with_payload(Some(json!({"previous_error": "refresh_token_invalidated"})));
+    assert!(!is_reauth_required_error(&error));
 }
 
 #[test]
