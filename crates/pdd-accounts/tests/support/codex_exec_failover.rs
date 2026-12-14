@@ -381,6 +381,19 @@ fn unit_codex_exec_classifier_and_arg_helpers() {
     assert_eq!(m4.kind, CodexExecFailureKind::QuotaExhausted);
     assert!(m4.kind.should_report_usage());
 
+    assert!(classify_codex_exec_failure_stderr(
+        "HTTP 503 {\n\"error\": {\"code\": \"agy_oauth_invalid_grant\"}\n}"
+    )
+    .is_none());
+    assert_eq!(
+        classify_codex_exec_failure_stderr(
+            "HTTP 403 {\n\"error\": {\"code\": \"agy_oauth_invalid_grant\"}\n}"
+        )
+        .unwrap()
+        .code(),
+        "reauth_required"
+    );
+
     let m5 = classify_codex_exec_failure_stderr("ERROR: token_revoked\n")
         .expect("should classify explicit reauth");
     assert_eq!(m5.kind, CodexExecFailureKind::AuthFailure);
@@ -817,6 +830,57 @@ exit 1
         })
         .collect();
     assert!(pin_dirs.is_empty(), "pinned runtime dir must be cleaned up");
+}
+
+#[test]
+fn wrapped_codex_exec_keeps_status_and_multiline_rejection_body_together() {
+    use pdd_accounts::cloud::state::read_cloud_accounts_state;
+
+    for (status, explicit_rejection) in [(503, false), (429, false), (403, true)] {
+        let server = MockCloudServer::start(vec![
+            json!({"account_id":"acc_a", "label":"alpha", "provider":"codex", "state":"ready"}),
+        ]);
+        let tmp = tempdir().unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "app-server" ]; then
+    exit 0
+fi
+printf '%s\n' 'HTTP {status}' '{{"error":{{"code":"agy_oauth_invalid_grant"}}}}' >&2
+exit 1
+"#
+        );
+        let fake = write_script(tmp.path(), "fake-codex", &script);
+        let env = setup_env(
+            &tmp.path().join("home"),
+            &tmp.path().join("state"),
+            &tmp.path().join("rt"),
+            &server.origin,
+            &fake,
+        );
+        let run = Command::new(env!("CARGO_BIN_EXE_pdd-codex"))
+            .args(["--account", "alpha", "exec", "hello"])
+            .current_dir(tmp.path())
+            .env_clear()
+            .envs(&env)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(1), "HTTP {status}");
+        let output = String::from_utf8_lossy(&run.stderr);
+        assert!(output.contains(&format!("HTTP {status}\n{{")));
+        assert_eq!(
+            output.contains("pdd-codex: [reauth_required]"),
+            explicit_rejection,
+            "HTTP {status}"
+        );
+        assert_eq!(
+            read_cloud_accounts_state(&env)
+                .reauth()
+                .contains_key("acc_a"),
+            explicit_rejection,
+            "HTTP {status}"
+        );
+    }
 }
 
 #[test]

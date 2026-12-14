@@ -5,6 +5,7 @@
 use super::format::{
     account_provider_email, compute_left_percent, extract_credit_balance,
     extract_extra_credits_display, sanitize_label, sanitize_status_text, ExtraCreditsIndicator,
+    SeatCheckAges,
 };
 use super::reset_advisory::extract_account_reset_credits;
 use super::share::is_owned_account;
@@ -694,6 +695,13 @@ pub fn render_accounts_table(
                     Cell::text(credit_balance),
                     Cell::text(interpreter),
                     Cell::text(format_shared_with(&row.shared_with)),
+                    {
+                        let checked = SeatCheckAges::of(account, now_ms);
+                        Cell {
+                            word: checked.text(),
+                            color: checked.stale().then_some(33),
+                        }
+                    },
                 ];
                 if sign_in && owned {
                     let safe_label = account_text(account, "label")
@@ -753,6 +761,7 @@ pub fn render_accounts_table(
             "CREDITS",
             if show_interpreter { "INTERPRETER" } else { "" },
             if show_shared { "SHARED WITH" } else { "" },
+            "CHECKED",
         ];
         let header = header.into_iter().map(Cell::text).collect::<Vec<_>>();
         let mut widths = header.iter().map(Cell::width).collect::<Vec<_>>();
@@ -859,6 +868,13 @@ mod tests {
     use super::render_accounts_table;
     use serde_json::{json, Map, Value};
     use std::collections::{BTreeMap, BTreeSet};
+
+    /// The row without its trailing `CHECKED` cell.
+    fn before_checked(line: &str) -> &str {
+        line.rsplit_once("  quota ")
+            .map_or(line, |(head, _)| head)
+            .trim_end()
+    }
 
     fn seat(id: &str, state: &str) -> Value {
         json!({ "account_id": id, "label": id, "provider": "codex", "state": state })
@@ -1229,7 +1245,10 @@ mod tests {
             render_accounts_table(&owned_shared, &[], &Map::new(), &BTreeMap::new(), 0, false);
         assert!(compact.lines().next().unwrap().contains("SHARED WITH"));
         let s1 = compact.lines().find(|l| l.contains("  s1")).unwrap();
-        assert!(s1.ends_with("alice, bob, acme/eng +1"), "{s1}");
+        assert!(
+            before_checked(s1).ends_with("alice, bob, acme/eng +1"),
+            "{s1}"
+        );
         assert!(!compact.contains("revoked-user"));
         assert!(!compact.contains("must-not-leak"));
         assert!(!compact.contains("SYNTHETIC_FIXTURE"));
@@ -1276,10 +1295,10 @@ mod tests {
         let cx_off = out.lines().find(|l| l.contains("cx-off")).unwrap();
         let cl_1 = out.lines().find(|l| l.contains("cl-1")).unwrap();
         let ag_1 = out.lines().find(|l| l.contains("ag-1")).unwrap();
-        assert!(cx_on.ends_with("  on"));
-        assert!(cx_off.ends_with("  off"));
-        assert!(cl_1.ends_with("ready"));
-        assert!(ag_1.ends_with("ready"));
+        assert!(before_checked(cx_on).ends_with("  on"));
+        assert!(before_checked(cx_off).ends_with("  off"));
+        assert!(before_checked(cl_1).ends_with("ready"));
+        assert!(before_checked(ag_1).ends_with("ready"));
 
         // Non-Codex tables (Claude / Antigravity only) omit the INTERPRETER column entirely.
         let non_codex =
@@ -1335,7 +1354,10 @@ mod tests {
             cooling_row.contains(&expected_date),
             "cooling row should show cooling_until ({expected_date}), got: {cooling_row}"
         );
-        assert!(cooling_row.ends_with("cooling"), "{cooling_row}");
+        assert!(
+            before_checked(cooling_row).ends_with("cooling"),
+            "{cooling_row}"
+        );
 
         let ready_row = out.lines().find(|l| l.contains("ready-no-reset")).unwrap();
         assert!(
@@ -1713,6 +1735,54 @@ mod tests {
         assert!(line("cx-provider-off").contains("12.50"), "out={out}");
         assert!(line("cx-unlimited").contains("unlimited"), "out={out}");
         // A Claude seat without a balance has an empty CREDITS cell.
-        assert!(line("cl-plain").trim_end().ends_with("ready"), "out={out}");
+        assert!(
+            before_checked(&line("cl-plain")).ends_with("ready"),
+            "out={out}"
+        );
+    }
+
+    #[test]
+    fn checked_column_shows_quota_and_sign_in_ages_with_old_markers() {
+        let now = crate::core::types::parse_iso_to_epoch_ms("2026-12-12T12:00:00Z").unwrap();
+        let accounts = vec![
+            json!({
+                "account_id": "maya-agy", "label": "maya-agy", "provider": "agy",
+                "state": "cooling", "is_owner": true,
+                "quota_as_of": "2026-12-12T11:40:00Z",
+                "last_refresh_at": "2026-12-12T10:00:00Z",
+                "access_token_expires_at": "2026-12-12T11:00:00Z",
+            }),
+            json!({
+                "account_id": "fresh", "label": "fresh", "provider": "agy",
+                "state": "ready", "is_owner": true,
+                "quota_as_of": "2026-12-12T11:57:00Z",
+                "last_refresh_at": "2026-12-12T10:00:00Z",
+                "access_token_expires_at": "2026-12-12T13:00:00Z",
+            }),
+            json!({
+                "account_id": "blank", "label": "blank", "provider": "agy",
+                "state": "ready", "is_owner": true,
+            }),
+        ];
+        let out = render_accounts_table(&accounts, &[], &Map::new(), &BTreeMap::new(), now, false);
+        let header = out.lines().next().unwrap();
+        assert!(header.ends_with("  CHECKED"), "{header}");
+        let line = |label: &str| out.lines().find(|l| l.contains(label)).unwrap();
+        for (label, status, checked) in [
+            ("maya-agy", "cooling", "quota 20m old · sign-in 2h old"),
+            ("fresh", "ready", "quota 3m · sign-in 2h"),
+            ("blank", "ready", "quota unknown · sign-in unknown"),
+        ] {
+            let row = line(label);
+            assert!(row.ends_with(&format!("  {checked}")), "{out}");
+            assert!(before_checked(row).ends_with(status), "{out}");
+        }
+        // The STATUS word stays the Cloud state; only the CHECKED cell turns yellow.
+        let colored =
+            render_accounts_table(&accounts, &[], &Map::new(), &BTreeMap::new(), now, true);
+        assert!(colored.contains("\x1b[33mquota 20m old · sign-in 2h old\x1b[0m"));
+        assert!(colored.contains("quota 3m · sign-in 2h"));
+        assert!(!colored.contains("\x1b[33mquota 3m"));
+        assert!(!out.contains("stale"));
     }
 }

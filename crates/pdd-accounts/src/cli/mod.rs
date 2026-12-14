@@ -26,9 +26,10 @@ use enroll::{
     has_local_materialized_file, EnrollCommandInput,
 };
 use format::{
-    account_display_state, account_email_metadata, account_provider_email,
-    format_account_quota_summary, format_agy_select_hint, quote_shell_arg_portable, sanitize_label,
-    sanitize_status_text, with_left_percent_active_map, with_left_percent_fields,
+    account_display_state, account_display_state_with_saved_marks, account_email_metadata,
+    account_provider_email, format_account_quota_summary, format_agy_select_hint,
+    quote_shell_arg_portable, sanitize_label, sanitize_status_text, with_left_percent_active_map,
+    with_left_percent_fields, SeatCheckAges,
 };
 use policy::{run_policy_command, PolicyCommandInput};
 use pty_rotate::run_interactive_codex_with_auto_rotate;
@@ -38,13 +39,13 @@ use share::{
     is_owned_account, parse_with_targets, resolve_account, resolve_share_payloads,
 };
 use status_sync::{
-    reconcile_listed_state, run_status_command, run_sync_command, sync_state_after_account_removal,
-    SyncCommandInput,
+    accessible_accounts, reconcile_listed_state, run_status_command, run_sync_command,
+    sync_state_after_account_removal, SyncCommandInput,
 };
 use why::render_accounts_why;
 
 use crate::cloud::classify::{
-    extract_error_account_id, is_local_reauth_unresolved, is_reauth_required_account,
+    extract_error_account_id, is_account_reauth_unresolved, is_reauth_required_account,
     is_reauth_required_error,
 };
 use crate::cloud::client::{
@@ -52,8 +53,9 @@ use crate::cloud::client::{
     should_retry_cloud_failure, CloudRequestOptions,
 };
 use crate::cloud::state::{
-    mark_local_account_reauth_required, read_cloud_accounts_state, write_cloud_accounts_state,
-    SaveLeaseMetadataOptions, StateUpdate,
+    lock_cloud_accounts_state, mark_local_account_reauth_required, read_cloud_accounts_state,
+    write_cloud_accounts_state, write_locked_cloud_accounts_state, SaveLeaseMetadataOptions,
+    StateUpdate,
 };
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
@@ -198,7 +200,8 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
                 ),
             ));
         }
-        let current = read_cloud_accounts_state(input.env);
+        let mut current = read_cloud_accounts_state(input.env);
+        current.resolve_account_reauth(account, None);
         let mut next_active = current.active().clone();
         let mut entry = serde_json::Map::new();
         entry.insert("account_id".to_string(), Value::String(acc_id.to_string()));
@@ -327,25 +330,19 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
 
     let current_before = read_cloud_accounts_state(input.env);
     let reply_acc = reply.get("account");
-    let reply_refresh = reply_acc
-        .and_then(|a| {
-            a.get("last_refresh_at")
-                .or_else(|| a.get("refreshed_at"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| {
-            reply
-                .pointer("/lease/last_refresh_at")
-                .and_then(Value::as_str)
-        });
+    let lease_refresh = reply
+        .pointer("/lease/last_refresh_at")
+        .and_then(Value::as_str);
     let reply_acc_id = reply_acc
         .and_then(|a| a.get("account_id").and_then(Value::as_str))
         .unwrap_or(acc_id);
     if reply_acc.is_some_and(is_reauth_required_account)
-        || is_local_reauth_unresolved(
-            Some(reply_acc_id),
-            reply_refresh,
+        || is_account_reauth_unresolved(
+            reply_acc_id,
+            reply_acc,
+            lease_refresh,
             Some(current_before.reauth()),
+            now_epoch_ms(),
         )
     {
         mark_local_account_reauth_required(acc_id, input.env, None);
@@ -716,6 +713,7 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
         }
     }
 
+    let accept_started_ms = now_epoch_ms();
     let empty_body = json!({});
     let res = cloud_accounts_request(
         "POST",
@@ -733,47 +731,66 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
         },
     )?;
 
-    let current = read_cloud_accounts_state(input.env);
     let accepted_acc = res.get("account").filter(|v| v.is_object());
     let provider = accepted_acc
         .and_then(|a| a.get("provider").and_then(Value::as_str))
         .or_else(|| res.get("provider").and_then(Value::as_str))
         .filter(|p| matches!(*p, "codex" | "claude" | "agy"))
         .map(String::from);
-    let mut next_providers = current.providers().to_vec();
-    if let Some(ref p) = provider {
-        if !next_providers.iter().any(|x| x == p) {
-            next_providers.push(p.clone());
-        }
-    } else if let Ok(listed) = fetch_accounts_list(input.cwd, input.env, false) {
-        next_providers.clear();
-        for a in listed.accounts() {
-            if a.get("revoked").and_then(Value::as_bool) != Some(true) {
-                if let Some(p) = a
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    if !next_providers.iter().any(|x| x == p) {
-                        next_providers.push(p.to_string());
+    let listed = if provider.is_none() {
+        fetch_accounts_list(input.cwd, input.env, false).ok()
+    } else {
+        None
+    };
+    let (current, next_providers) = {
+        let lock = lock_cloud_accounts_state(input.env);
+        let current = read_cloud_accounts_state(input.env);
+        let mut next_providers = current.providers().to_vec();
+        if let Some(ref p) = provider {
+            if !next_providers.iter().any(|x| x == p) {
+                next_providers.push(p.clone());
+            }
+        } else if let Some(listed) = listed {
+            next_providers.clear();
+            for a in listed.accounts() {
+                if a.get("revoked").and_then(Value::as_bool) != Some(true) {
+                    if let Some(p) = a
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !next_providers.iter().any(|x| x == p) {
+                            next_providers.push(p.to_string());
+                        }
                     }
                 }
             }
         }
-    }
 
-    let _ = write_cloud_accounts_state(
-        &StateUpdate {
-            enrolled: true,
-            providers: next_providers.clone(),
-            active: current.active().clone(),
-            cooling: current.cooling().clone(),
-            reauth: Some(current.reauth().clone()),
-            managed_claude_token_hashes: Some(current.managed_claude_token_hashes().to_vec()),
-        },
-        input.env,
-        None,
-    );
+        let mut reconciled = current.clone();
+        if let Some(account) = accepted_acc {
+            reconciled.resolve_account_reauth(account, Some(accept_started_ms));
+        }
+        if let Ok(lock) = lock {
+            let _ = write_locked_cloud_accounts_state(
+                &lock,
+                &StateUpdate {
+                    enrolled: true,
+                    providers: next_providers.clone(),
+                    active: reconciled.active().clone(),
+                    cooling: current.cooling().clone(),
+                    reauth: Some(reconciled.reauth().clone()),
+                    managed_claude_token_hashes: Some(
+                        current.managed_claude_token_hashes().to_vec(),
+                    ),
+                },
+                input.env,
+                None,
+                None,
+            );
+        }
+        (current, next_providers)
+    };
 
     let now_ms = now_epoch_ms();
     let mut sync_warning = String::new();
@@ -815,27 +832,31 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
                                 " Warning: initial local sync failed ({reason}) — run {hint}."
                             );
                         } else {
-                            let refreshed = read_cloud_accounts_state(input.env);
-                            let mut merged_provs = refreshed.providers().to_vec();
-                            for p in &next_providers {
-                                if !merged_provs.iter().any(|x| x == p) {
-                                    merged_provs.push(p.clone());
+                            if let Ok(lock) = lock_cloud_accounts_state(input.env) {
+                                let refreshed = read_cloud_accounts_state(input.env);
+                                let mut merged_provs = refreshed.providers().to_vec();
+                                for p in &next_providers {
+                                    if !merged_provs.iter().any(|x| x == p) {
+                                        merged_provs.push(p.clone());
+                                    }
                                 }
+                                let _ = write_locked_cloud_accounts_state(
+                                    &lock,
+                                    &StateUpdate {
+                                        enrolled: true,
+                                        providers: merged_provs,
+                                        active: refreshed.active().clone(),
+                                        cooling: refreshed.cooling().clone(),
+                                        reauth: Some(refreshed.reauth().clone()),
+                                        managed_claude_token_hashes: Some(
+                                            refreshed.managed_claude_token_hashes().to_vec(),
+                                        ),
+                                    },
+                                    input.env,
+                                    None,
+                                    None,
+                                );
                             }
-                            let _ = write_cloud_accounts_state(
-                                &StateUpdate {
-                                    enrolled: true,
-                                    providers: merged_provs,
-                                    active: refreshed.active().clone(),
-                                    cooling: refreshed.cooling().clone(),
-                                    reauth: Some(refreshed.reauth().clone()),
-                                    managed_claude_token_hashes: Some(
-                                        refreshed.managed_claude_token_hashes().to_vec(),
-                                    ),
-                                },
-                                input.env,
-                                None,
-                            );
                         }
                     } else if st == Some("leased") && lacc.is_some_and(is_reauth_required_account) {
                         if let Some(aid) =
@@ -945,7 +966,11 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
         .and_then(Value::as_bool)
         .unwrap_or(false);
     account["interpreter_enabled"] = Value::Bool(interpreter_enabled);
+    let checked = SeatCheckAges::of(account, now_epoch_ms());
     if opt_flag(input.options, "--json") {
+        if let Some(obj) = account.as_object_mut() {
+            checked.insert_json_fields(obj);
+        }
         let payload = serde_json::to_string_pretty(&redact_json_value(&details, &[]))
             .unwrap_or_else(|_| "{}".to_string());
         return Ok(AccountsCliResult::new(0, payload));
@@ -980,6 +1005,7 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
         let interpreter_state = if interpreter_enabled { "on" } else { "off" };
         message.push_str(&format!("\nInterpreter:   {interpreter_state}"));
     }
+    message.push_str(&format!("\nChecked:       {}", checked.text()));
     if email.is_none() && owned {
         message
             .push_str("\nThe next successful sign-in fills it in when the provider supplies it.");
@@ -1067,12 +1093,20 @@ fn dispatch_accounts_inner(
     match sub {
         "interpreter" => handle_interpreter(input),
         "list" => {
-            let now_ms = now_epoch_ms();
+            let fetch_started_ms = now_epoch_ms();
             let (listed, stale) = fetch_accounts_list_or_saved(input.cwd, input.env)?;
+            // Read the clock after the fetch so fresh checks do not look like they are in the future.
+            let now_ms = now_epoch_ms();
+            let json_output = opt_flag(input.options, "--json");
             let (accounts, pending_invites) = listed.into_parts();
-            let current = read_cloud_accounts_state(input.env);
-            let (accessible, updated) =
-                reconcile_listed_state(&accounts, &current, input.env, Some(now_ms));
+            let (accessible, updated) = if stale {
+                (
+                    accessible_accounts(&accounts),
+                    read_cloud_accounts_state(input.env),
+                )
+            } else {
+                reconcile_listed_state(&accounts, input.env, now_ms, Some(fetch_started_ms))
+            };
             let normalized_accounts: Vec<Value> = accessible
                 .iter()
                 .map(|acc| {
@@ -1080,7 +1114,7 @@ fn dispatch_accounts_inner(
                     let mut obj = acc.as_object().cloned().unwrap_or_default();
                     obj.insert(
                         "state".to_string(),
-                        Value::String(account_display_state(
+                        Value::String(account_display_state_with_saved_marks(
                             acc,
                             updated.active_for(prov),
                             Some(updated.reauth()),
@@ -1097,10 +1131,12 @@ fn dispatch_accounts_inner(
                         "interpreter_enabled".to_string(),
                         Value::Bool(interpreter_enabled),
                     );
+                    if json_output {
+                        SeatCheckAges::of(acc, now_ms).insert_json_fields(&mut obj);
+                    }
                     with_left_percent_fields(&Value::Object(obj))
                 })
                 .collect();
-            let json_output = opt_flag(input.options, "--json");
             if stale && json_output {
                 eprintln!("{STALE_LIST_NOTE}");
             }
@@ -1109,6 +1145,7 @@ fn dispatch_accounts_inner(
                     "accounts": normalized_accounts,
                     "pending_invites": pending_invites,
                     "active": with_left_percent_active_map(updated.active(), &normalized_accounts),
+                    "list_source": if stale { "saved" } else { "live" },
                 });
                 serde_json::to_string_pretty(&redact_json_value(&payload, &[]))
                     .unwrap_or_else(|_| "{}".to_string())

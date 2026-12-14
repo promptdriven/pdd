@@ -1,0 +1,171 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {
+    "clock_reads": [],
+    "cloud_calls": 0,
+    "sign_in_events": [],
+    "processes": [],
+    "accounts_state": {"version": 1, "enrolled": true, "providers": ["agy"], "active": {"agy": {"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "auto_rotate": false, "pinned_while_cooling": true}}, "reauth": {"agy-maya": {"marked_at": "2026-12-14T11:30:00Z", "last_refresh_at": "2026-12-14T10:00:00Z"}}},
+    "upload_events": [],
+    "lock_calls": [],
+    "lease_invalidations": [],
+    "unexpected_fs_reads": [],
+    "unexpected_fs_writes": []
+  },
+  "simulation": {
+    "clock.now": {"action": "port.write", "world_pointer": "/clock_reads", "result_template": {"now_ms": 1797249600000}},
+    "fs.read": "port.write(/unexpected_fs_reads)",
+    "fs.write": "port.write(/unexpected_fs_writes)",
+    "process.spawn": {"action": "port.write", "world_pointer": "/processes", "result_template": {"exit_code": 0, "stdout": "", "stderr": ""}},
+    "agy.sign_in": {"action": "port.write", "world_pointer": "/sign_in_events", "result_template": {"bundle": {"auth_method": "consumer", "token": {"access_token": "fixture-access", "refresh_token": "fixture-refresh", "token_type": "Bearer", "expiry": "2099-01-01T00:00:00Z"}}}},
+    "accounts_state.read": "world.read(/accounts_state, result=/state)",
+    "accounts_state.write": "world.write(/accounts_state, value=/state, result=/state)",
+    "accounts_cloud.upload": {"action": "port.write", "world_pointer": "/upload_events", "result_template": {"status": 200, "account": {"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:45:00Z", "last_refresh_at": "2026-12-14T11:45:00Z", "access_token_expires_at": "2026-12-14T13:00:00Z", "last_refresh_error": null}, "already_enrolled": true}},
+    "credentials.read_bundle": {"action": "fixture.lookup", "cases": [{"args": {"provider": "agy"}, "result": {"bundle": {"auth_method": "consumer", "token": {"access_token": "fixture-access", "refresh_token": "fixture-refresh", "token_type": "Bearer", "expiry": "2099-01-01T00:00:00Z"}}}}]},
+    "http.accounts_request": {"action": "fixture.lookup", "cases": [{"args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state", "NO_COLOR": "1", "TZ": "UTC"}}, "result": {"status": 200, "data": {"accounts": [{"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:45:00Z", "last_refresh_at": "2026-12-14T11:45:00Z", "access_token_expires_at": "2026-12-14T13:00:00Z", "last_refresh_error": "refresh_token_invalidated"}], "pending_invites": []}}}, {"args": {"method": "POST", "path": "/v1/accounts/agy-maya/credentials", "env": {"PDD_STATE_DIR": "/state", "NO_COLOR": "1", "TZ": "UTC"}, "body": {"provider": "agy", "bundle": {"auth_method": "consumer", "token": {"access_token": "fixture-access", "refresh_token": "fixture-refresh", "token_type": "Bearer", "expiry": "2099-01-01T00:00:00Z"}}, "plan": "unknown"}}, "result": {"status": 200, "data": {"account": {"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:45:00Z", "last_refresh_at": "2026-12-14T11:45:00Z", "access_token_expires_at": "2026-12-14T13:00:00Z", "last_refresh_error": null}, "replaced": true}}}]},
+    "fs.clear_reauth": "kv.put(/accounts_state/reauth, key=/account_id, value=/value)",
+    "fs.unlink_shared_lease": {"action": "port.write", "world_pointer": "/lease_invalidations", "result_template": {"ok": true}},
+    "fs.lock": "port.write(/lock_calls)",
+    "accounts_cloud.list": {
+      "action": "fixture.lookup",
+      "world_pointer": "/cloud_calls",
+      "cases": [
+        {"args": {"refresh": true}, "call_index": 1, "result": {"status": 200, "accounts": [{"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:40:00Z", "last_refresh_at": "2026-12-14T10:00:00Z", "access_token_expires_at": "2026-12-14T11:00:00Z"}, {"account_id": "agy-fresh", "label": "fresh-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:57:00Z", "last_refresh_at": "2026-12-14T10:00:00Z", "access_token_expires_at": "2026-12-14T13:00:00Z"}, {"account_id": "agy-unknown", "label": "unknown-agy", "provider": "agy", "state": "cooling", "is_owner": true}], "pending_invites": []}},
+        {"args": {"refresh": true}, "call_index": 2, "result": {"status": 200, "accounts": [{"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:40:00Z", "last_refresh_at": "2026-12-14T10:00:00Z", "access_token_expires_at": "2026-12-14T11:00:00Z", "last_refresh_error": "agy_oauth_invalid_grant"}], "pending_invites": []}},
+        {"args": {"refresh": true}, "call_index": 3, "result": {"status": 200, "accounts": [{"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:45:00Z", "last_refresh_at": "2026-12-14T10:00:00Z", "access_token_expires_at": "2026-12-14T11:00:00Z", "last_refresh_error": null}], "pending_invites": []}},
+        {"args": {"refresh": true}, "call_index": 4, "result": {"status": 200, "accounts": [{"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:45:00Z", "last_refresh_at": "2026-12-14T12:03:00Z", "access_token_expires_at": "2026-12-14T11:00:00Z", "last_refresh_error": null}], "pending_invites": []}},
+        {"args": {"refresh": true}, "call_index": 5, "result": {"status": 200, "accounts": [{"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:45:00Z", "last_refresh_at": "2026-12-14T11:45:00Z", "access_token_expires_at": "2026-12-14T13:00:00Z", "last_refresh_error": null}], "pending_invites": []}},
+        {"args": {"refresh": true}, "call_index": 6, "result": {"status": 200, "accounts": [{"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:45:00Z", "last_refresh_at": "2026-12-14T11:45:00Z", "access_token_expires_at": "2026-12-14T13:00:00Z", "last_refresh_error": "refresh_token_invalidated"}], "pending_invites": []}},
+        {"args": {"refresh": true}, "call_index": 7, "result": {"status": 503, "code": "unavailable", "previous_error": "agy_oauth_invalid_grant"}},
+        {"args": {"refresh": false}, "call_index": 8, "result": {"status": 200, "accounts": [{"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:45:00Z", "last_refresh_at": "2026-12-14T11:45:00Z", "access_token_expires_at": "2026-12-14T13:00:00Z", "last_refresh_error": "refresh_token_invalidated"}], "pending_invites": []}},
+        {"args": {"refresh": true}, "call_index": 9, "result": {"status": 200, "accounts": [{"account_id": "agy-maya", "label": "maya-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_as_of": "2026-12-14T11:45:00Z", "last_refresh_at": "2026-12-14T11:45:00Z", "access_token_expires_at": "2026-12-14T13:00:00Z", "last_refresh_error": null}], "pending_invites": []}}
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "show-three-check-ages",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.list", "operands": [], "options": {}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "1": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "quota 20m old · sign-in 2h old"],
+          ["result", "/message", "contains", "quota 3m · sign-in 2h"],
+          ["result", "/message", "contains", "quota unknown · sign-in unknown"]
+        ]
+      }
+    },
+    {
+      "id": "provider-rejects-login",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.list", "operands": [], "options": {}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "2": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "sign in"],
+          ["result", "/message", "not_contains", "* maya-agy"]
+        ]
+      }
+    },
+    {
+      "id": "newer-quota-cannot-prove-renewal",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.list", "operands": [], "options": {"--json": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "3": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/accounts/0/state", "=", "reauth_required"]
+        ]
+      }
+    },
+    {
+      "id": "future-renewal-cannot-clear",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.list", "operands": [], "options": {"--json": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "3": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/accounts/0/state", "=", "reauth_required"]
+        ]
+      }
+    },
+    {
+      "id": "confirmed-renewal-restores-pin",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.list", "operands": [], "options": {}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "3": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "* maya-agy"],
+          ["result", "/message", "contains", "cooling"],
+          ["result", "/message", "not_contains", "sign in"]
+        ]
+      }
+    },
+    {
+      "id": "refresh-token-invalidated",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.list", "operands": [], "options": {"--json": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "2": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/accounts/0/state", "=", "reauth_required"]
+        ]
+      }
+    },
+    {
+      "id": "replace-credentials",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.add", "operands": [], "options": {"--provider": "agy", "--label": "maya-agy", "--replace": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "4": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Already enrolled as maya-agy"],
+          ["result", "/message", "contains", "refreshed credentials"]
+        ]
+      }
+    },
+    {
+      "id": "saved-rejection-is-read-only",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.list", "operands": [], "options": {"--json": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "6": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/list_source", "=", "saved"],
+          ["result", "/message#json:/accounts/0/state", "=", "reauth_required"],
+          ["calls", "accounts_state.write", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "healthy-live-reply-with-same-times",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.list", "operands": [], "options": {"--json": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "4": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/accounts/0/state", "=", "cooling"]
+        ],
+        "5": [
+          ["result", "/message#json:/list_source", "=", "live"],
+          ["result", "/message#json:/accounts/0/account_id", "=", "agy-maya"],
+          ["result", "/message#json:/accounts/0/provider", "=", "agy"],
+          ["result", "/message#json:/accounts/0/label", "=", "maya-agy"],
+          ["result", "/message#json:/accounts/0/quota_checked_at", "=", "2026-12-14T11:45:00.000Z"],
+          ["result", "/message#json:/accounts/0/quota_age_seconds", "=", 900],
+          ["result", "/message#json:/accounts/0/signin_verified_at", "=", "2026-12-14T11:45:00.000Z"],
+          ["result", "/message#json:/accounts/0/signin_age_seconds", "=", 900],
+          ["result", "/message#json:/accounts/0/stale", "=", false],
+          ["result", "/message#json:/accounts/0/access_token_expires_at", "=", "[redacted]"],
+          ["result", "/message#json:/pending_invites", "=", []],
+          ["result", "/message#json:/active/agy/account_id", "=", "agy-maya"]
+        ],
+        "6": [
+          ["result", "/message#json:/accounts/0/state", "=", "cooling"]
+        ]
+      }
+    }
+  ]
+}

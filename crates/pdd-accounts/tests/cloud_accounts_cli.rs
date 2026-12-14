@@ -24,6 +24,13 @@ use std::sync::{
 };
 use std::thread;
 use std::time::Duration;
+
+/// A table row without its trailing `CHECKED` cell.
+fn before_checked(line: &str) -> &str {
+    line.rsplit_once("  quota ")
+        .map_or(line, |(head, _)| head)
+        .trim_end()
+}
 use tempfile::tempdir;
 
 #[derive(Debug, Clone)]
@@ -215,7 +222,9 @@ fn route_mock_cloud(
             }) {
                 if st.allow_reenrollment {
                     existing["provider_email"] = b["bundle"]["provider_email"].clone();
-                    existing["state"] = json!("ready");
+                    if existing["state"] != "cooling" {
+                        existing["state"] = json!("ready");
+                    }
                     if let Some(enabled) = b.get("interpreter_enabled").and_then(Value::as_bool) {
                         existing["interpreter_enabled"] = json!(enabled);
                     }
@@ -245,6 +254,19 @@ fn route_mock_cloud(
             });
             st.accounts.push(acc.clone());
             (201, json!({ "account": acc }))
+        }
+        ("POST", path) if st.allow_reenrollment && path.ends_with("/credentials") => {
+            let id = path
+                .strip_prefix("/v1/accounts/")
+                .and_then(|path| path.strip_suffix("/credentials"));
+            if let Some(existing) = st.accounts.iter().find(|account| {
+                account["account_id"]
+                    .as_str()
+                    .is_some_and(|account_id| Some(account_id) == id)
+            }) {
+                return (200, json!({"account": existing, "replaced": true}));
+            }
+            (404, json!({"detail": {"code": "account_not_found"}}))
         }
         ("POST", "/v1/accounts/lease") => {
             if let Some(code) = st.fail_lease_status {
@@ -1378,6 +1400,91 @@ fn accounts_use_and_next_for_agy_emit_quoted_pdd_agy_command_without_leasing_or_
 }
 
 #[test]
+fn codex_and_claude_add_replace_clear_the_mark_and_keep_the_cooling_pin() {
+    let cloud = MockCloudServer::start();
+    {
+        let mut mock = cloud.state.lock().unwrap();
+        mock.allow_reenrollment = true;
+        mock.fail_lease_status = Some(403);
+        for provider in ["codex", "claude"] {
+            mock.accounts.push(json!({
+                "account_id": provider, "provider": provider, "label": "demo",
+                "is_owner": true, "state": "cooling",
+                "last_refresh_at": "2026-12-12T10:00:00Z"
+            }));
+        }
+    }
+    let root = tempdir().unwrap();
+    let fake_codex = root.path().join("codex");
+    fs::write(
+        &fake_codex,
+        r#"#!/bin/sh
+[ "$1" = login ] || exit 0
+cp "$FIXTURE_AUTH" "$CODEX_HOME/auth.json"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let auth = root.path().join("fixture-auth.json");
+    write_fake_codex_auth(&auth, "", "fixture-subject", "fixture-refresh");
+    let env = BTreeMap::from([
+        ("HOME".into(), root.path().display().to_string()),
+        ("PDD_STATE_DIR".into(), root.path().display().to_string()),
+        ("PDD_ACCOUNTS_URL".into(), cloud.origin.clone()),
+        ("PDD_TOKEN".into(), "fixture-cloud-bearer".into()),
+        ("PDD_CODEX_BIN".into(), fake_codex.display().to_string()),
+        ("FIXTURE_AUTH".into(), auth.display().to_string()),
+        ("PATH".into(), "/usr/bin:/bin".into()),
+    ]);
+    let state = root.path().join("accounts-state.json");
+    let mark = json!({ "marked_at": "2026-12-12T11:30:00Z" });
+    fs::write(
+        &state,
+        json!({
+            "enrolled": true, "providers": ["codex", "claude"],
+            "active": {
+                "codex": { "account_id": "codex", "state": "reauth_required",
+                    "auto_rotate": false, "pinned_while_cooling": true },
+                "claude": { "account_id": "claude", "state": "reauth_required",
+                    "auto_rotate": false, "pinned_while_cooling": true }
+            },
+            "reauth": { "codex": mark, "claude": mark, "other": mark }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for (provider, stdin) in [
+        ("codex", None),
+        (
+            "claude",
+            Some("sk-ant-oat01-syntheticFixtureTokenForReenrollment00000"),
+        ),
+    ] {
+        let (code, message) = run_cmd(
+            "accounts.add",
+            &[],
+            vec![
+                ("--provider", AccountsOptionValue::Text(provider.into())),
+                ("--label", AccountsOptionValue::Text("demo".into())),
+                ("--replace", AccountsOptionValue::Flag(true)),
+            ],
+            root.path(),
+            &env,
+            stdin,
+        );
+        assert_eq!(code, 0, "{provider} add failed");
+        assert!(message.contains("refreshed credentials"));
+        let saved: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        assert!(saved["reauth"].get(provider).is_none());
+        assert_eq!(saved["reauth"]["other"], mark);
+        assert_eq!(saved["active"][provider]["state"], "cooling");
+        assert_eq!(saved["active"][provider]["auto_rotate"], false);
+        assert_eq!(saved["active"][provider]["pinned_while_cooling"], true);
+    }
+}
+
+#[test]
 fn codex_reenrollment_caches_and_displays_email_while_redacting_tokens() {
     use pdd_infra::redact::redact_secrets;
 
@@ -1556,7 +1663,7 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
         .is_some_and(|h| h.contains("RC EXPIRES") && h.contains("INTERPRETER")));
     assert!(list_msg1
         .lines()
-        .any(|l| l.contains("demo") && l.ends_with("  on")));
+        .any(|l| l.contains("demo") && before_checked(l).ends_with("  on")));
     assert!(!list_msg1.contains("Prompt Interpreter on:"));
     assert!(!list_msg1.contains("Prompt Interpreter:"));
     assert!(!list_msg1.contains("Private Prompt Interpreter"));
@@ -1587,12 +1694,12 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
     // With mixed ON/OFF Codex accounts, each row shows its INTERPRETER state (on / off).
     let (list_code2, list_msg2) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
     assert_eq!(list_code2, 0);
+    assert!(list_msg2.lines().any(|l| l.contains("demo")
+        && !l.contains("demo2")
+        && before_checked(l).ends_with("  on")));
     assert!(list_msg2
         .lines()
-        .any(|l| l.contains("demo") && !l.contains("demo2") && l.ends_with("  on")));
-    assert!(list_msg2
-        .lines()
-        .any(|l| l.contains("demo2") && l.ends_with("  off")));
+        .any(|l| l.contains("demo2") && before_checked(l).ends_with("  off")));
     assert!(!list_msg2.contains("Prompt Interpreter on:"));
     assert!(!list_msg2.contains("Prompt Interpreter:"));
     assert!(!list_msg2.contains("Private Prompt Interpreter"));

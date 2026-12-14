@@ -27,8 +27,8 @@ use crate::cloud::codex_limits::read_codex_usage_windows;
 use crate::cloud::state::{
     claude_token_fingerprint, managed_claude_settings_path, managed_codex_auth_path,
     managed_codex_config_path, mark_local_account_reauth_required, pdd_managed_codex_home,
-    read_cloud_accounts_state, save_active_lease_metadata, write_cloud_accounts_state,
-    SaveLeaseMetadataOptions, StateUpdate,
+    read_cloud_accounts_state, record_account_sign_in, save_active_lease_metadata,
+    write_cloud_accounts_state, SaveLeaseMetadataOptions, StateUpdate,
 };
 use crate::config::claude_gateway::materialize_local_claude_auth;
 use crate::config::codex_gateway::{materialize_local_codex_auth, stop_codex_app_server_daemon};
@@ -566,8 +566,6 @@ fn lease_and_sync_after_enroll(
     env: &BTreeMap<String, String>,
     now_ms: i64,
 ) -> bool {
-    crate::cloud::state::record_account_sign_in(acc, env, now_ms);
-
     let mut req = LeaseRequest::for_provider(provider);
     req.preferred_label = acc.get("label").and_then(Value::as_str);
     req.holder_id = "local-cli";
@@ -634,26 +632,34 @@ fn lease_and_sync_after_enroll(
             }
             let mut active = current.active().clone();
             let now_iso = iso_from_epoch_ms(now_ms);
-            active.insert(
-                provider.to_string(),
-                json!({
-                    "account_id": acc.get("account_id").and_then(Value::as_str),
-                    "label": acc.get("label").and_then(Value::as_str).unwrap_or(fallback_label),
-                    "provider": provider,
-                    "provider_email": super::format::account_email_metadata(acc),
-                    "state": account_display_state(acc, None, None),
-                    "lease_id": Value::Null,
-                    "leased_at": now_iso,
-                    "expires_at": iso_from_epoch_ms(now_ms + 5 * 60 * 1000),
-                    "last_refresh_at": acc.get("last_refresh_at").and_then(Value::as_str).unwrap_or(&now_iso),
-                    "materialized_local": false,
-                    "delivery_mode": "gateway_grant",
-                    "five_hour_used_percent": acc.get("five_hour_used_percent").filter(|v| v.is_number()),
-                    "five_hour_reset_at": acc.get("five_hour_reset_at").and_then(Value::as_str),
-                    "weekly_used_percent": acc.get("weekly_used_percent").filter(|v| v.is_number()),
-                    "weekly_reset_at": acc.get("weekly_reset_at").and_then(Value::as_str),
-                }),
-            );
+            let mut pending = json!({
+                "account_id": acc.get("account_id").and_then(Value::as_str),
+                "label": acc.get("label").and_then(Value::as_str).unwrap_or(fallback_label),
+                "provider": provider,
+                "provider_email": super::format::account_email_metadata(acc),
+                "state": account_display_state(acc, None, None),
+                "lease_id": Value::Null,
+                "leased_at": now_iso,
+                "expires_at": iso_from_epoch_ms(now_ms + 5 * 60 * 1000),
+                "last_refresh_at": acc.get("last_refresh_at").and_then(Value::as_str).unwrap_or(&now_iso),
+                "materialized_local": false,
+                "delivery_mode": "gateway_grant",
+                "five_hour_used_percent": acc.get("five_hour_used_percent").filter(|v| v.is_number()),
+                "five_hour_reset_at": acc.get("five_hour_reset_at").and_then(Value::as_str),
+                "weekly_used_percent": acc.get("weekly_used_percent").filter(|v| v.is_number()),
+                "weekly_reset_at": acc.get("weekly_reset_at").and_then(Value::as_str),
+            });
+            if let Some(previous) = current.active_for(provider).filter(|previous| {
+                previous["account_id"] == acc["account_id"]
+                    && acc["state"]
+                        .as_str()
+                        .is_none_or(|state| state.trim() == "cooling")
+                    && previous["pinned_while_cooling"] == true
+            }) {
+                pending["auto_rotate"] = previous["auto_rotate"].clone();
+                pending["pinned_while_cooling"] = Value::Bool(true);
+            }
+            active.insert(provider.to_string(), pending);
             let _ = write_cloud_accounts_state(
                 &StateUpdate {
                     enrolled: true,
@@ -1113,6 +1119,9 @@ fn enroll_single_iteration(
             remove_temp_private_dir(temp_login_dir.as_deref());
             temp_login_dir = None;
 
+            if !replaced_in_place {
+                record_account_sign_in(&acc, env, now_ms);
+            }
             let lease_materialized =
                 lease_and_sync_after_enroll("codex", &acc, &candidate_label, cwd, env, now_ms);
 
@@ -1493,6 +1502,9 @@ fn enroll_single_iteration(
             .as_deref()
             .is_some_and(|ls| !acc_id_str.is_empty() && ls.seen_account_ids.contains(&acc_id_str));
 
+    if !replaced_in_place {
+        record_account_sign_in(&acc, env, now_ms);
+    }
     if provider == "claude" {
         let _ = lease_and_sync_after_enroll(provider, &acc, &resolved_label, cwd, env, now_ms);
     }

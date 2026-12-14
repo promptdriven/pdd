@@ -723,6 +723,23 @@ fn reauth_revocation_and_quota_messages_are_classified() {
         &json!({ "state": "ready", "auth_error": "invalid_grant" })
     ));
     assert!(!is_reauth_required_account(&json!({ "state": "ready" })));
+    // Provider-prefixed codes such as `agy_oauth_invalid_grant` still mean a rejected login.
+    for (code, reauth) in [
+        ("agy_oauth_invalid_grant", true),
+        ("codex_invalid_grant", true),
+        ("AGY_OAUTH_TOKEN_REVOKED", true),
+        ("claude_refresh_token_reused", true),
+        ("myinvalid_grant", false),
+        ("invalid_grants", false),
+        ("invalid_grant_type_hint", false),
+    ] {
+        assert_eq!(
+            is_reauth_required_account(&json!({ "state": "cooling", "last_refresh_error": code })),
+            reauth,
+            "{code}"
+        );
+        assert_eq!(is_reauth_required_text(code), reauth, "{code}");
+    }
     let org_err = CloudAccountsError::new(
         "Your organization has disabled Claude subscription access for Claude Code",
         "upstream",

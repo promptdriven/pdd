@@ -6,10 +6,10 @@
 use super::auto_switch::{has_auto_switch_block, shell_profile_entries};
 use super::enroll::{apply_materialized_lease, has_local_materialized_file};
 use super::format::{
-    account_display_state, account_email_metadata, extract_extra_credits_display,
-    extract_reset_credits_mode, format_expiry_remaining, format_seat_access, format_status_quota,
-    format_utc_timestamp, sanitize_status_text, with_left_percent_active_map,
-    with_left_percent_fields, ExtraCreditsIndicator,
+    account_display_state, account_display_state_with_saved_marks, account_email_metadata,
+    extract_extra_credits_display, extract_reset_credits_mode, format_expiry_remaining,
+    format_seat_access, format_status_quota, format_utc_timestamp, sanitize_status_text,
+    with_left_percent_active_map, with_left_percent_fields, ExtraCreditsIndicator,
 };
 use super::reset_advisory::{
     extract_account_billing_status, extract_account_reset_credits, summarize_accounts_reset_status,
@@ -17,13 +17,14 @@ use super::reset_advisory::{
 };
 use super::share::fetch_accounts_list;
 use crate::cloud::classify::{
-    extract_error_account_id, is_local_reauth_unresolved, is_reauth_required_account,
-    is_reauth_required_error,
+    cloud_renewal_at, extract_error_account_id, is_account_reauth_unresolved,
+    is_reauth_required_account, is_reauth_required_error, plausible_renewal_ms,
 };
 use crate::cloud::state::{
-    is_cloud_accounts_active, managed_codex_auth_path, managed_codex_config_path,
-    mark_local_account_reauth_required, pdd_managed_codex_home, read_cloud_accounts_state,
-    write_cloud_accounts_state, CloudAccountsState, StateUpdate,
+    is_cloud_accounts_active, lock_cloud_accounts_state, managed_codex_auth_path,
+    managed_codex_config_path, mark_local_account_reauth_required, pdd_managed_codex_home,
+    read_cloud_accounts_state, reauth_recorded_since, write_cloud_accounts_state,
+    write_locked_cloud_accounts_state, CloudAccountsState, StateUpdate,
 };
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
@@ -361,19 +362,45 @@ fn copy_optional_status_cache_fields(
     }
 }
 
-pub fn reconcile_listed_state(
-    accounts: &[Value],
-    current: &CloudAccountsState,
-    env: &BTreeMap<String, String>,
-    now_ms: Option<i64>,
-) -> (Vec<Value>, CloudAccountsState) {
-    let now = now_ms.unwrap_or_else(now_epoch_ms);
-    let now_iso = iso_from_epoch_ms(now);
-    let accessible: Vec<Value> = accounts
+pub(crate) fn accessible_accounts(accounts: &[Value]) -> Vec<Value> {
+    accounts
         .iter()
         .filter(|a| a.get("revoked").and_then(Value::as_bool) != Some(true))
         .cloned()
-        .collect();
+        .collect()
+}
+
+pub fn reconcile_listed_state(
+    accounts: &[Value],
+    env: &BTreeMap<String, String>,
+    now: i64,
+    fetch_started_ms: Option<i64>,
+) -> (Vec<Value>, CloudAccountsState) {
+    let mut accessible = accessible_accounts(accounts);
+    let lock = lock_cloud_accounts_state(env);
+    let current = read_cloud_accounts_state(env);
+    let Ok(lock) = lock else {
+        return (accessible, current);
+    };
+    let now_iso = iso_from_epoch_ms(now);
+    let arrived_during_fetch =
+        |mark: &Value| fetch_started_ms.is_some_and(|started| reauth_recorded_since(mark, started));
+    if let Some(started) = fetch_started_ms {
+        for account in &mut accessible {
+            let Some(id) = account["account_id"].as_str() else {
+                continue;
+            };
+            if current.sign_in_supersedes_fetch(id, started) && is_reauth_required_account(account)
+            {
+                let selected_state = current.active().values().find_map(|active| {
+                    (active["account_id"].as_str() == Some(id))
+                        .then(|| active["state"].as_str())
+                        .flatten()
+                });
+                discard_superseded_rejection(account, selected_state);
+            }
+        }
+    }
     let valid_ids: BTreeSet<&str> = accessible
         .iter()
         .filter_map(|a| a.get("account_id").and_then(Value::as_str))
@@ -394,27 +421,35 @@ pub fn reconcile_listed_state(
 
     let mut next_reauth = Map::new();
     for (acc_id, meta) in current.reauth() {
-        if !valid_ids.contains(acc_id.as_str()) {
-            continue;
-        }
         let acc = accessible
             .iter()
-            .find(|a| a.get("account_id").and_then(Value::as_str) == Some(acc_id.as_str()));
-        let refreshed_iso = acc.and_then(|a| {
-            a.get("last_refresh_at")
-                .or_else(|| a.get("refreshed_at"))
-                .and_then(Value::as_str)
-        });
-        if acc.is_none_or(is_reauth_required_account)
-            || is_local_reauth_unresolved(Some(acc_id), refreshed_iso, Some(current.reauth()))
+            .find(|a| a["account_id"].as_str() == Some(acc_id.as_str()));
+        if arrived_during_fetch(meta)
+            || (acc.is_some()
+                && is_account_reauth_unresolved(acc_id, acc, None, Some(current.reauth()), now))
         {
             next_reauth.insert(acc_id.clone(), meta.clone());
         }
     }
     for acc in &accessible {
-        if let Some(aid) = acc.get("account_id").and_then(Value::as_str) {
-            if is_reauth_required_account(acc) && !next_reauth.contains_key(aid) {
-                next_reauth.insert(aid.to_string(), json!({ "marked_at": now_iso }));
+        let Some(id) = acc["account_id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if !is_reauth_required_account(acc) {
+            continue;
+        }
+        let mark = next_reauth
+            .entry(id.to_string())
+            .or_insert_with(|| json!({ "marked_at": now_iso }));
+        if current.reauth().get(id).is_some_and(arrived_during_fetch) {
+            continue;
+        }
+        if let Some(renewal) = cloud_renewal_at(acc, now) {
+            let old = mark["last_refresh_at"]
+                .as_str()
+                .and_then(|time| plausible_renewal_ms(time, now));
+            if old.is_none_or(|old| parse_iso_to_epoch_ms(renewal).is_some_and(|ms| ms > old)) {
+                mark["last_refresh_at"] = json!(renewal);
             }
         }
     }
@@ -428,6 +463,9 @@ pub fn reconcile_listed_state(
             continue;
         };
         if !valid_ids.contains(eid) {
+            if current.reauth().get(eid).is_some_and(arrived_during_fetch) {
+                next_active.insert(prov.clone(), entry_val.clone());
+            }
             continue;
         }
         let acc = accessible
@@ -449,13 +487,21 @@ pub fn reconcile_listed_state(
                 .and_then(Value::as_str)
                 .unwrap_or(eid);
             merged.insert("label".to_string(), Value::String(label.to_string()));
-            let was_cooling = entry.get("state").and_then(Value::as_str) == Some("cooling");
-            let display_state =
-                account_display_state(live, Some(&effective_entry), Some(&next_reauth));
-            if display_state != "cooling" && was_cooling {
-                // A cooling pin only applies while the seat is cooling; drop it
-                // when Cloud reports the seat ready again so it cannot re-pin
-                // the next time the seat cools down.
+            let display_state = if next_reauth.contains_key(eid) {
+                account_display_state_with_saved_marks(
+                    live,
+                    Some(&effective_entry),
+                    Some(&next_reauth),
+                )
+            } else {
+                account_display_state(live, Some(&effective_entry), None)
+            };
+            if matches!(entry["state"].as_str(), Some("cooling" | "reauth_required"))
+                && live["state"].as_str().is_some_and(|state| {
+                    let state = state.trim();
+                    !state.is_empty() && state != "cooling"
+                })
+            {
                 merged.remove("pinned_while_cooling");
             }
             merged.insert("state".to_string(), Value::String(display_state));
@@ -532,7 +578,8 @@ pub fn reconcile_listed_state(
         }
     }
 
-    let updated = write_cloud_accounts_state(
+    let updated = write_locked_cloud_accounts_state(
+        &lock,
         &StateUpdate {
             enrolled: !accessible.is_empty(),
             providers: next_providers,
@@ -543,10 +590,43 @@ pub fn reconcile_listed_state(
         },
         env,
         Some(now),
+        None,
     )
     .unwrap_or_else(|_| current.clone());
 
     (accessible, updated)
+}
+
+fn discard_superseded_rejection(account: &mut Value, selected_state: Option<&str>) {
+    let Some(fields) = account.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "needs_reauth",
+        "last_refresh_error",
+        "auth_error",
+        "error_code",
+        "reason",
+        "code",
+        "type",
+        "error",
+        "detail",
+    ] {
+        fields.remove(key);
+    }
+    if fields
+        .get("state")
+        .and_then(Value::as_str)
+        .is_some_and(|state| {
+            state.trim().eq_ignore_ascii_case("reauth_required")
+                || state.trim().eq_ignore_ascii_case("needs_reauth")
+        })
+    {
+        let state = selected_state
+            .filter(|state| *state != "reauth_required")
+            .unwrap_or("ready");
+        fields.insert("state".to_string(), json!(state));
+    }
 }
 
 struct StatusRenderContext<'a> {
@@ -822,7 +902,7 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
             if label.is_empty() {
                 return None;
             }
-            let raw_state = account_display_state(
+            let raw_state = account_display_state_with_saved_marks(
                 account,
                 ctx.current.active_for("agy"),
                 Some(ctx.current.reauth()),
@@ -888,7 +968,11 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
                         .find(|a| a.get("account_id").and_then(Value::as_str) == Some(id))
                 });
                 let raw_state = match live_acc {
-                    Some(la) => account_display_state(la, Some(entry), Some(ctx.current.reauth())),
+                    Some(la) => account_display_state_with_saved_marks(
+                        la,
+                        Some(entry),
+                        Some(ctx.current.reauth()),
+                    ),
                     None => entry
                         .get("state")
                         .and_then(Value::as_str)
@@ -1194,20 +1278,18 @@ pub fn run_status_command(
 }
 
 pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32, String) {
+    let fetch_started_ms = now_epoch_ms();
+    let listed = fetch_accounts_list(opts.cwd, opts.env, true);
     let now = opts.now_ms.unwrap_or_else(now_epoch_ms);
-    let mut current = read_cloud_accounts_state(opts.env);
-    let mut accessible: Vec<Value> = Vec::new();
-    let mut pending_invites: Vec<Value> = Vec::new();
-    let cloud_reachable = match fetch_accounts_list(opts.cwd, opts.env, true) {
+    let cloud_reachable = listed.is_ok();
+    let (accessible, pending_invites, current) = match listed {
         Ok(listed) => {
-            let (accs, invs) = listed.into_parts();
-            pending_invites = invs;
-            let (rec_acc, rec_state) = reconcile_listed_state(&accs, &current, opts.env, Some(now));
-            accessible = rec_acc;
-            current = rec_state;
-            true
+            let (accounts, invites) = listed.into_parts();
+            let (accessible, current) =
+                reconcile_listed_state(&accounts, opts.env, now, Some(fetch_started_ms));
+            (accessible, invites, current)
         }
-        Err(_) => false,
+        Err(_) => (Vec::new(), Vec::new(), read_cloud_accounts_state(opts.env)),
     };
 
     let codex_home_path = pdd_managed_codex_home(opts.env);
@@ -1238,8 +1320,11 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
     let mut reauth_required: Vec<Value> = Vec::new();
     for acc in &accessible {
         let prov = acc.get("provider").and_then(Value::as_str).unwrap_or("");
-        if account_display_state(acc, current.active_for(prov), Some(current.reauth()))
-            == "reauth_required"
+        if account_display_state_with_saved_marks(
+            acc,
+            current.active_for(prov),
+            Some(current.reauth()),
+        ) == "reauth_required"
         {
             let aid = acc.get("account_id").and_then(Value::as_str).unwrap_or("");
             let lbl = acc.get("label").and_then(Value::as_str).unwrap_or(aid);
@@ -1278,8 +1363,11 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
         .iter()
         .map(|acc| {
             let prov = acc.get("provider").and_then(Value::as_str).unwrap_or("");
-            let disp_state =
-                account_display_state(acc, current.active_for(prov), Some(current.reauth()));
+            let disp_state = account_display_state_with_saved_marks(
+                acc,
+                current.active_for(prov),
+                Some(current.reauth()),
+            );
             let credits = extract_account_reset_credits(acc, now);
             let billing = extract_account_billing_status(acc);
             let mut obj = acc.as_object().cloned().unwrap_or_default();

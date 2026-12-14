@@ -570,13 +570,8 @@ fn reconcile_clears_cooling_pin_once_seat_is_ready_again() {
         }),
     );
 
-    let current = read_cloud_accounts_state(&env);
-    let (_, updated) = reconcile_listed_state(
-        &[account("cool-1", "ready")],
-        &current,
-        &env,
-        Some(1_800_000_000_000),
-    );
+    let (_, updated) =
+        reconcile_listed_state(&[account("cool-1", "ready")], &env, 1_800_000_000_000, None);
     let active = updated.active_for("codex").expect("active codex");
     assert_eq!(active.get("state").and_then(Value::as_str), Some("ready"));
     assert_eq!(
@@ -739,12 +734,11 @@ fn reconcile_keeps_cooling_pin_while_seat_still_cools() {
             "state": "cooling", "auto_rotate": false, "pinned_while_cooling": true,
         }),
     );
-    let current = read_cloud_accounts_state(&env);
     let (_, updated) = reconcile_listed_state(
         &[account("cool-1", "cooling")],
-        &current,
         &env,
-        Some(1_800_000_000_000),
+        1_800_000_000_000,
+        None,
     );
     let active = updated.active_for("codex").expect("active codex");
     assert_eq!(
@@ -766,12 +760,11 @@ fn reconcile_ready_to_cooling_does_not_create_a_pin() {
             "state": "ready", "auto_rotate": false,
         }),
     );
-    let current = read_cloud_accounts_state(&env);
     let (_, updated) = reconcile_listed_state(
         &[account("ready-2", "cooling")],
-        &current,
         &env,
-        Some(1_800_000_000_000),
+        1_800_000_000_000,
+        None,
     );
     let active = updated.active_for("codex").expect("active codex");
     assert_eq!(active.get("state").and_then(Value::as_str), Some("cooling"));
@@ -795,8 +788,7 @@ fn reconcile_drops_entry_when_account_is_removed() {
             "state": "cooling", "auto_rotate": false, "pinned_while_cooling": true,
         }),
     );
-    let current = read_cloud_accounts_state(&env);
-    let (_, updated) = reconcile_listed_state(&[], &current, &env, Some(1_800_000_000_000));
+    let (_, updated) = reconcile_listed_state(&[], &env, 1_800_000_000_000, None);
     assert!(updated.active_for("codex").is_none());
 }
 

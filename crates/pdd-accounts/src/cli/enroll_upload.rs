@@ -4,7 +4,7 @@
 //! for `pdd accounts add` and `pdd accounts import`.
 
 use super::agy_auth::validate_agy_bundle;
-use super::format::{next_disambiguated_label, sanitize_label};
+use super::format::{extract_codex_email, next_disambiguated_label, sanitize_label};
 use super::share::{
     extract_share_payloads_from_account, fetch_accounts_list, is_owned_account,
     merge_share_payloads, SharePayload,
@@ -327,8 +327,15 @@ pub(super) fn upload_account_with_conflict_and_retry(
                             "invalid_account",
                         ));
                     }
-                    record_account_sign_in(account, p.env, now_epoch_ms());
-                    if p.provider == "codex" && account["interpreter_enabled"].is_null() {
+                    if p.provider == "codex" && account.get("provider_email").is_none() {
+                        let email = extract_codex_email(&p.bundle["auth_json"]);
+                        if !email.is_empty() {
+                            created["account"]["provider_email"] = json!(email);
+                        }
+                    }
+                    record_account_sign_in(&created["account"], p.env, now_epoch_ms());
+                    if p.provider == "codex" && created["account"]["interpreter_enabled"].is_null()
+                    {
                         let previous = replacement
                             .as_ref()
                             .and_then(|seat| seat["interpreter_enabled"].as_bool());
