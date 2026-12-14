@@ -1,6 +1,6 @@
 //! Ports of JS lint tests (test/core/lint/*, test/svg-layout, test/screen-label-ownership.*,
 //! test/story-quality-lint, test/ai-lint-engine) that exercise the pdd-lint public API.
-//! CLI-level behavior lives in crates/pdd-cli/tests/js_port_lint_cli.rs.
+//! CLI-level behavior lives in crates/pdd-cli/tests/js_port_lint_cli/.
 
 use pdd_lint::ai_lint::{load_base_trusted_review_scope, verify_candidate_findings};
 use pdd_lint::rules::config::{load_project_lint_config, load_project_lint_config_from_value};

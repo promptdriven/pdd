@@ -94,6 +94,8 @@
           ["result", "/stdout", "contains", "user_stories/STORY.md"],
           ["result", "/stdout", "contains", "Acceptance criteria"],
           ["result", "/stdout", "contains", "tests/STORY.json"],
+          ["result", "/stdout", "contains", "**done-task**"],
+          ["result", "/stdout", "contains", "\"done-task\""],
           ["result", "/exit_code", "=", 0]
         ],
         "4": [

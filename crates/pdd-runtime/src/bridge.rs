@@ -16,9 +16,10 @@ use crate::manager::{
 use crate::runners::{
     collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_RUNTIME_RUNNER,
 };
+use pdd_core::discovery::story_plan::{summarize, ReportingPlan, RunResults, Verdict};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::redact_secrets;
-use pdd_infra::subprocess::{lookup_env_ci, lookup_path_env};
+use pdd_infra::subprocess::{lookup_env_ci, lookup_path_env, write_stdout_epipe_safe};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -44,7 +45,6 @@ pub struct CheckOptions {
     pub lint_only: bool,
     pub local_only: bool,
     pub remote: bool,
-    pub bind_criteria: bool,
     pub affected: bool,
     pub journeys: Option<Option<String>>,
     pub files: bool,
@@ -263,6 +263,7 @@ struct BridgeEnv {
     node: PathBuf,
     runner: PathBuf,
     child_env: BTreeMap<String, String>,
+    report_plan: Option<ReportingPlan>,
 }
 
 fn collect_compiled_scenarios(cwd: &Path) -> Map<String, Value> {
@@ -346,6 +347,7 @@ fn prepare_bridge(
         node,
         runner,
         child_env,
+        report_plan: None,
     })
 }
 
@@ -372,9 +374,6 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     }
     if o.remote {
         map.insert("--remote".to_string(), Value::Bool(true));
-    }
-    if o.bind_criteria {
-        map.insert("--bind-criteria".to_string(), Value::Bool(true));
     }
     if o.affected {
         map.insert("--affected".to_string(), Value::Bool(true));
@@ -641,6 +640,27 @@ fn attach_payload_env(cmd: &mut Command, payload_str: String) -> Option<PayloadT
     None
 }
 
+#[cfg(unix)]
+fn attach_payload_pipe(cmd: &mut Command) -> io::Result<(io::PipeReader, io::PipeWriter)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let (reader, writer) = io::pipe()?;
+    let source = reader.as_raw_fd();
+    let target = if source == 63 { 62 } else { 63 };
+    cmd.env("PDD_RUNTIME_PAYLOAD_FD", target.to_string());
+    // The reader stays open in the parent until spawn completes. The child
+    // inherits just the duplicate and closes it after consuming the snapshot.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(source, target) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok((reader, writer))
+}
+
 fn spawn_runner(
     bridge: &BridgeEnv,
     subcommand: &str,
@@ -657,27 +677,50 @@ fn spawn_runner(
         .env_clear()
         .envs(&bridge.child_env)
         .current_dir(cwd);
-    let _payload_guard = attach_payload_env(&mut cmd, payload_str);
+    let input_payload = subcommand == "check";
+    #[cfg(unix)]
+    let (payload_reader, payload_writer) = if !input_payload
+        && payload["compiled_scenarios"]
+            .as_object()
+            .is_some_and(|files| !files.is_empty())
+    {
+        match attach_payload_pipe(&mut cmd) {
+            Ok((reader, writer)) => (Some(reader), Some(writer)),
+            Err(err) => {
+                write_err(&format!(
+                    "Could not allocate hosted scenario transport: {err}\n"
+                ));
+                return 5;
+            }
+        }
+    } else {
+        (None, None)
+    };
+    #[cfg(not(unix))]
+    let (payload_reader, payload_writer): (Option<io::PipeReader>, Option<io::PipeWriter>) =
+        (None, None);
+    let _payload_guard = if input_payload {
+        cmd.env("PDD_RUNTIME_PAYLOAD_STDIN", "1");
+        None
+    } else if payload_writer.is_none() {
+        attach_payload_env(&mut cmd, payload_str.clone())
+    } else {
+        None
+    };
 
     if inherit_all_stdio {
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        return match cmd.status() {
-            Ok(st) => st.code().unwrap_or(1),
-            Err(err) => {
-                write_err(&format!(
-                    "Could not start PDD runtime bridge: {}\n",
-                    redact_secrets(&err.to_string(), &[])
-                ));
-                5
-            }
-        };
-    }
-
-    cmd.stdin(Stdio::inherit())
+    } else {
+        cmd.stdin(if input_payload {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -689,32 +732,220 @@ fn spawn_runner(
         }
     };
 
+    drop(payload_reader);
+    if let Some(mut pipe) = payload_writer {
+        let _ = pipe.write_all(payload_str.as_bytes());
+    }
+    if inherit_all_stdio {
+        return child
+            .wait()
+            .ok()
+            .and_then(|status| status.code())
+            .unwrap_or(1);
+    }
+
     let stderr = child.stderr.take().expect("piped stderr");
-    let stderr_thread = thread::spawn(move || forward_lines(stderr, io::stderr()));
+    let capture_story_rows = bridge.report_plan.is_some();
+    let stderr_thread = thread::spawn(move || capture_story_results(stderr, capture_story_rows));
     let stdout = child.stdout.take().expect("piped stdout");
     let stdout_thread = thread::spawn(move || {
+        let mut reader = stdout;
         if suppress_stdout {
-            let mut reader = stdout;
             let _ = io::copy(&mut reader, &mut io::sink());
-        } else if json_stdout {
+        } else if capture_story_rows || json_stdout {
             let mut raw = Vec::new();
-            let mut reader = stdout;
             let _ = reader.read_to_end(&mut raw);
-            let mut w = io::stdout().lock();
-            let _ = w.write_all(&raw);
-            let _ = w.flush();
+            return raw;
         } else {
-            forward_lines(stdout, io::stdout());
+            forward_lines(reader, io::stdout());
         }
+        Vec::new()
     });
-
-    let status = child.wait();
-    let _ = stdout_thread.join();
-    let _ = stderr_thread.join();
-    match status {
-        Ok(st) => st.code().unwrap_or(1),
-        Err(_) => 1,
+    if let Some(mut input) = child.stdin.take() {
+        let _ = input.write_all(payload_str.as_bytes());
     }
+    let mut code = child
+        .wait()
+        .ok()
+        .and_then(|status| status.code())
+        .unwrap_or(1);
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let receipt = stderr_thread.join().ok().flatten();
+    let mut output = stdout;
+    if let (Some(plan), Some(rows)) = (bridge.report_plan.as_ref(), receipt) {
+        output = report_story_results(plan, &rows, code, json_stdout, output, &mut code);
+    }
+    if !suppress_stdout && !output.is_empty() {
+        let mut writer = io::stdout().lock();
+        let _ = writer.write_all(&output);
+        let _ = writer.flush();
+    }
+    code
+}
+
+const STORY_RESULTS_PREFIX: &str = "pdd: internal Story results ";
+
+fn capture_story_results<R: Read>(reader: R, capture: bool) -> Option<Vec<Value>> {
+    if !capture {
+        forward_lines(reader, io::stderr());
+        return None;
+    }
+    let mut results = None;
+    for line in BufReader::new(reader).lines().map_while(Result::ok) {
+        if let Some(value) = line.strip_prefix(STORY_RESULTS_PREFIX) {
+            results = serde_json::from_str(value).ok();
+        } else {
+            write_err(&format!("{}\n", redact_secrets(&line, &[])));
+        }
+    }
+    results
+}
+
+fn report_story_results(
+    plan: &ReportingPlan,
+    rows: &[Value],
+    bridge_exit: i32,
+    json_mode: bool,
+    output: Vec<u8>,
+    exit: &mut i32,
+) -> Vec<u8> {
+    let mut results = RunResults::default();
+    let mut passed_slices = BTreeMap::new();
+    for row in rows {
+        let Some(path) = row["test"].as_str() else {
+            continue;
+        };
+        let Some(checks) = plan.files.get(path) else {
+            continue;
+        };
+        let all_passed = !checks.is_empty()
+            && row["checks"]["passed"].as_u64() == Some(checks.len() as u64)
+            && row["checks"]["total"].as_u64() == Some(checks.len() as u64);
+        let passed_slice = plan.explicit_file
+            && bridge_exit == 5
+            && all_passed
+            && matches!(row["state"].as_str(), Some("not_run" | "not run"))
+            && row["note_code"].as_str() == Some("criteria-not-checked");
+        let state = match row["state"].as_str() {
+            Some("passed") if all_passed => Verdict::Passed,
+            Some("failed") => Verdict::Failed,
+            _ if passed_slice => Verdict::Passed,
+            _ => Verdict::Partial,
+        };
+        if passed_slice {
+            passed_slices.insert(path, row["report_url"].as_str());
+        }
+        results.files.insert(path.to_string(), state);
+        let actual = row["all_checks"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut used = vec![false; actual.len()];
+        for check in checks {
+            let matches = |result: &Value| {
+                result["step_id"].as_str() == Some(check.step_id.as_str())
+                    && result["target"].as_str() == Some(check.target.as_str())
+                    && result["path"].as_str() == Some(check.path.as_str())
+                    && result["criterion_id"]
+                        .as_str()
+                        .is_some_and(|id| id == check.wire_id || id == check.name)
+            };
+            let recorded = actual
+                .iter()
+                .enumerate()
+                .find(|(index, value)| !used[*index] && matches(value))
+                .and_then(|(index, value)| {
+                    used[index] = true;
+                    value["passed"].as_bool()
+                });
+            let failed = row["failed_checks"]
+                .as_array()
+                .is_some_and(|failed| failed.iter().any(matches));
+            let verdict = match recorded {
+                Some(true) => Verdict::Passed,
+                Some(false) => Verdict::Failed,
+                None if failed => Verdict::Failed,
+                None if all_passed && state == Verdict::Passed => Verdict::Passed,
+                None => Verdict::Partial,
+            };
+            results
+                .checks
+                .insert((path.to_string(), check.step, check.check), verdict);
+        }
+    }
+    let stories = summarize(plan, &results);
+    if stories.is_empty() {
+        return output;
+    }
+    let partial = !passed_slices.is_empty()
+        && results
+            .files
+            .values()
+            .all(|state| *state == Verdict::Passed);
+    let partial_line = passed_slices
+        .keys()
+        .map(|path| format!("{path} passed. Story partial."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if partial {
+        *exit = 0;
+    }
+    if json_mode {
+        let Ok(mut body) = serde_json::from_slice::<Value>(&output) else {
+            return output;
+        };
+        if partial {
+            body["exit_code"] = json!(0);
+            body["summary_line"] = json!(partial_line);
+            if let Some(scope) = body.get_mut("check_scope") {
+                scope["target"]["state"] = json!("passed");
+                scope["target"]["passed"] = json!(passed_slices.keys().collect::<Vec<_>>());
+                scope["target"]["unresolved"] = json!([]);
+                scope["guidance"] = json!("The selected file passed. The Story is partial.");
+            }
+            for row in body["rows"].as_array_mut().into_iter().flatten() {
+                if row["test"]
+                    .as_str()
+                    .is_some_and(|path| passed_slices.contains_key(path))
+                {
+                    row["state"] = json!("passed");
+                    row["summary_line"] = json!(partial_line);
+                    if let Some(row) = row.as_object_mut() {
+                        row.remove("reason");
+                    }
+                }
+            }
+        }
+        body["stories"] = json!(stories);
+        return format!("{body}\n").into_bytes();
+    }
+    if partial {
+        let mut text = format!("{partial_line}\n");
+        for url in passed_slices.values().flatten() {
+            text.push_str(&format!("Report: {url}\n"));
+        }
+        for story in stories {
+            for (name, verdict) in story.criteria {
+                let state = match verdict {
+                    Verdict::Passed => "passed",
+                    Verdict::Failed => "failed",
+                    Verdict::Partial => "not run",
+                };
+                text.push_str(&format!("  {name}: {state}\n"));
+            }
+        }
+        text.into_bytes()
+    } else {
+        output
+    }
+}
+
+fn hosted_refusal(problem: &pdd_core::discovery::PreflightProblem) -> Value {
+    let mut result = json!(problem);
+    result["message"] = json!(problem
+        .message()
+        .replace(": invalid JSON:", ": not valid JSON:"));
+    result
 }
 
 pub fn run_check(
@@ -759,7 +990,137 @@ pub fn run_check_ext(
         }
     }
     let cache = !ext.base.fresh;
-    let compiled_scenarios = collect_compiled_scenarios(cwd);
+    let mut compiled_scenarios = Map::new();
+    let mut criterion_names = BTreeMap::new();
+    if let Some(root) = git_root(cwd) {
+        use pdd_core::discovery::scenario_cmds::normalize_selection_words;
+        use pdd_core::discovery::story_plan::{plan, PlanOptions, MIGRATION_WARNING};
+        use pdd_core::discovery::{discover_project, select_tests};
+        let root = fs::canonicalize(&root).unwrap_or(root);
+        if let Ok(found) = discover_project(&root, false) {
+            let normalized = normalize_selection_words(&final_words, cwd, &root, &found);
+            let selection = select_tests(&found, &normalized);
+            let selected: Vec<_> = selection.selected().iter().collect();
+            let ordinary = ![
+                "--lf",
+                "--retry",
+                "--request",
+                "--read",
+                "--reconcile",
+                "--reconcile-stale",
+                "--screen",
+                "--drawing",
+                "--affected",
+                "--journeys",
+                "--files",
+                "--explain-bindings",
+                "--live-local",
+            ]
+            .iter()
+            .any(|flag| options_map.contains_key(*flag));
+            let all: Vec<_> = found.tests().iter().collect();
+            let plan = plan(
+                &found,
+                if ordinary { &selected } else { &all },
+                PlanOptions {
+                    include_documents: true,
+                    explicit_file: ordinary
+                        && matches!(normalized.as_slice(), [word] if word.ends_with(".json")),
+                },
+            );
+            if ordinary {
+                if plan.migration_warning() {
+                    write_err(&format!("Warning: {MIGRATION_WARNING}\n"));
+                }
+                let problems: Vec<_> = plan
+                    .files
+                    .values()
+                    .filter(|file| file.selected)
+                    .flat_map(|file| file.inspection.refusals().iter())
+                    .cloned()
+                    .chain(
+                        plan.stories
+                            .keys()
+                            .filter_map(|path| plan.coverage_problem(path)),
+                    )
+                    .collect();
+                if !problems.is_empty() {
+                    if ext.base.json {
+                        let rows: Vec<_> = plan
+                            .files
+                            .values()
+                            .filter(|file| file.selected)
+                            .filter_map(|file| {
+                                let refusals: Vec<_> = file
+                                    .inspection
+                                    .refusals()
+                                    .iter()
+                                    .cloned()
+                                    .chain(
+                                        file.test
+                                            .story_path()
+                                            .and_then(|story| plan.coverage_problem(story)),
+                                    )
+                                    .map(|problem| hosted_refusal(&problem))
+                                    .collect();
+                                (!refusals.is_empty()).then(|| {
+                                    json!({
+                                        "story": file.test.story(), "test": file.test.path(),
+                                        "state": "refused", "refusals": refusals,
+                                    })
+                                })
+                            })
+                            .collect();
+                        let _ = write_stdout_epipe_safe(&format!(
+                            "{}\n",
+                            json!({"exit_code": 4, "rows": rows, "problems": problems.iter().map(hosted_refusal).collect::<Vec<_>>()})
+                        ));
+                    } else {
+                        for problem in problems {
+                            write_err(&format!(
+                                "{} [{}]: {}\n",
+                                problem.path(),
+                                problem.code(),
+                                problem
+                                    .message()
+                                    .replace(": invalid JSON:", ": not valid JSON:")
+                            ));
+                        }
+                    }
+                    return 4;
+                }
+            }
+            if ordinary
+                && !ext.base.lint_only
+                && (matches!(normalized.as_slice(), [word] if word.ends_with(".json"))
+                    || plan.files.values().any(|file| !file.legacy()))
+            {
+                let reporting = plan.reporting();
+                if !reporting.files.is_empty() {
+                    bridge.report_plan = Some(reporting);
+                }
+            }
+            for (path, story) in plan.stories {
+                if let Some(text) = story.hosted_text {
+                    compiled_scenarios.insert(
+                        root.join(path).to_string_lossy().into_owned(),
+                        Value::String(text),
+                    );
+                }
+            }
+            for (path, file) in plan.files {
+                if !file.legacy() {
+                    criterion_names.extend(file.names_by_id.clone());
+                }
+                if let Some(compiled) = file.hosted_document() {
+                    compiled_scenarios.insert(
+                        root.join(path).to_string_lossy().into_owned(),
+                        Value::String(compiled),
+                    );
+                }
+            }
+        }
+    }
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": final_words,
@@ -767,6 +1128,8 @@ pub fn run_check_ext(
         "cache": cache,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "criterion_names": criterion_names,
+        "report_story_results": bridge.report_plan.is_some(),
     });
     // Agent timing reads its logs while the test runs, and sends them only if the runner
     // really submitted a hosted check (it creates the marker file then).
@@ -892,10 +1255,17 @@ pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
             return code;
         }
     };
+    let root = git_root(cwd);
+    let compiled_scenarios = root
+        .as_deref()
+        .map(collect_compiled_scenarios_for_root)
+        .unwrap_or_default();
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
+        "root": root,
         "words": [],
         "client_version": CLIENT_VERSION,
+        "compiled_scenarios": compiled_scenarios,
     });
     spawn_runner(&bridge, "mcp", cwd, &payload, false, false, true)
 }

@@ -771,7 +771,8 @@ test('Story scenario test/runtime/client-jit-host.json', { skip: needsHostedChec
 });
 
 test('loadRuntimeClient resolves the bundled package, honors PDD_PACKAGE_ROOT layouts, and fails closed on a bad override', { skip: needsRuntime }, async t => {
-  const loaded = await loadRuntimeClient({ env: {} });
+  const env = { PDD_RUNTIME_CLIENT_HOME: scratch(t) };
+  const loaded = await loadRuntimeClient({ env });
   assert.ok(loaded, 'expected @promptdriven/runtime-client to resolve without PDD_RUNTIME_CLIENT_PATH');
   assert.equal(loaded.source, 'package');
   assert.match(String(loaded.version), /^2\.\d+\.\d+/);
@@ -779,8 +780,8 @@ test('loadRuntimeClient resolves the bundled package, honors PDD_PACKAGE_ROOT la
 
   // Explicit PDD_RUNTIME_CLIENT_PATH always wins and stops looking when invalid.
   const emptyDir = scratch(t);
-  assert.equal(await loadRuntimeClient({ env: { PDD_RUNTIME_CLIENT_PATH: emptyDir } }), null);
-  const explicit = await loadRuntimeClient({ env: { PDD_RUNTIME_CLIENT_PATH: loaded.dir } });
+  assert.equal(await loadRuntimeClient({ env: { ...env, PDD_RUNTIME_CLIENT_PATH: emptyDir } }), null);
+  const explicit = await loadRuntimeClient({ env: { ...env, PDD_RUNTIME_CLIENT_PATH: loaded.dir } });
   assert.equal(explicit?.source, 'env');
   assert.equal(explicit?.dir, loaded.dir);
 
@@ -796,7 +797,7 @@ test('loadRuntimeClient resolves the bundled package, honors PDD_PACKAGE_ROOT la
     mkdirSync(join(rcDir, '..'), { recursive: true });
     writeFileSync(join(pkgDir, 'package.json'), '{"name":"@promptdriven/pdd","version":"0.1.66"}\n');
     cpSync(loaded.dir, rcDir, { recursive: true });
-    const viaPkgRoot = await loadRuntimeClient({ env: { PDD_PACKAGE_ROOT: pkgDir } });
+    const viaPkgRoot = await loadRuntimeClient({ env: { ...env, PDD_PACKAGE_ROOT: pkgDir } });
     assert.ok(viaPkgRoot, label);
     assert.equal(viaPkgRoot.source, 'package', label);
     assert.equal(realpathSync(viaPkgRoot.dir), realpathSync(rcDir), label);

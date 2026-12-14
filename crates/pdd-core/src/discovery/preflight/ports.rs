@@ -33,7 +33,7 @@ fn call_assertions(step: &Map<String, Value>, path: &str, key: &str) -> (bool, b
             continue;
         };
         match check.get("op").and_then(Value::as_str) {
-            Some("equals") => {
+            Some("equals" | "count") => {
                 if let Some(count) = expected.as_u64() {
                     requires_call |= count > 0;
                     forbids_call |= count == 0;

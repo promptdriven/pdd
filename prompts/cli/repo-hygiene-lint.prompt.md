@@ -31,6 +31,7 @@ Broken dependency links, missing contract anchors, or boundary crossings waste t
 ## Dependencies
 
 - [Lint exit status](lint-exit-status.prompt.md)
+- [Story and scenario plan](story-test-plan.prompt.md)
 - [Story structural lint](story-lint.prompt.md)
 - [Short scenario compiler](scenario-compile.prompt.md)
 - [File owner lookup](file-owner.prompt.md)
@@ -57,7 +58,7 @@ Clara edits a record heading in `contracts/cli.md` and runs `pdd lint --diff mai
 - Read ownership from supported comment headers within the first `4 KiB` of code files, including files with preambles. Report missing prompt targets and conflicting owners. Honor the workspace's allowed paths.
 - When `product/plan.md` exists, check prompt inventory and declared product boundaries. Resolve Markdown boundary links from the plan's location and preserve their section anchors.
 - Check every selected `.ui.svg` for valid XML and allowed SVG content, including standalone drawings. Report a missing or invalid `viewBox` as a warning.
-- Check Story pairing, coverage, and exact checks. Check scenario syntax, selector objects, JSON Pointers, simulation bindings, and state container types. Resolve local `$seed` documents for state validation and report a missing seed as `seed-file-missing`. Use explicit call and port declarations to identify missing simulation bindings.
+- Use the same Story pairing and coverage rules as `pdd test`. Sibling scenarios cover named criteria together. Compatible legacy scenarios emit one migration warning, which counts toward the offline warning limit. Check scenario syntax, selector objects, JSON Pointers, simulation bindings, and state container types. Resolve local `$seed` documents for state validation and report a missing seed as `seed-file-missing`. Use explicit call and port declarations to identify missing simulation bindings.
 - Check `Calls` syntax and targets using declared interfaces. Recognize headings such as `### Peer calls from dispatch`. Report malformed references against `## Interface (Calls)`.
 - In `--diff`, report focused tests in changed files and an unavailable Git base. Read Git data with hooks, fsmonitor, external diff, and text conversion disabled.
 

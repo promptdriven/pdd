@@ -20,7 +20,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 |---|---|---|---|---|
 | `resolve_runtime_client` | `{ env, package_root?, current_exe?, offline: bool }` | [RuntimeBinding](../../contracts/cli.md#runtimebinding) | `runtime_client_missing`, `invalid_override` | `fs.stat`, `npm.install` |
 | `resolve_runtime_runner` | `{ env, package_root?, current_exe? }` | `{ runner_path: text, materialized: bool }` | `runner_missing` | `fs.stat`, `fs.write` |
-| `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.planTestErgonomicsOptions`, `scenario-compile.compileScenario`, `agent-timing-sync.sync_agent_turns` |
+| `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.planTestErgonomicsOptions`, `story-test-plan.plan`, `story-test-plan.summarize`, `agent-timing-sync.sync_agent_turns` |
 | `runtime_origin` | `{ env }` | `{ valid: bool, origin: text }` | `invalid_origin` | — |
 
 ## Shared state
@@ -40,7 +40,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 - [Shared secret redaction](secret-redaction.prompt.md)
 - [Test selection by PDD file names and affected dependency graph](test-selection.prompt.md)
 - [Test ergonomics decision core](test-ergonomics.prompt.md)
-- [Short scenario compiler](scenario-compile.prompt.md)
+- [Story test plan](story-test-plan.prompt.md)
 - [Agent time upload](agent-timing-sync.prompt.md)
 - [RuntimeBinding](../../contracts/cli.md#runtimebinding)
 - [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
@@ -102,9 +102,13 @@ For example: `http://127.0.0.1:8787` returns `valid: true`, while `http://stagin
 
 Delegates one hosted command (`test`, `run`, `lint`, `jobs`, or `mcp`) through the resolved runner with PDD's local host ports attached.
 
-**Flags are checked before starting Node or touching the network, and exit codes pass through unchanged.**
+**Flags are checked before starting Node or touching the network. A passing explicitly selected test file exits `0` when its Story has complete planned coverage, even when the Story is still partial.**
 
-The bridge attaches PDD's shared secret redactor, Story and scenario test selection, Short JSON compilation (keeping raw authored line counts for complexity checks and keeping unselected sibling tests out of upload archives), `--affected --files`, bounded fail-open stale-reservation auto-reconciliation, targeted single-scenario sibling-criteria reconciliation, `--fresh`, `--reconcile`, `--reconcile-stale`, `--serve [PORT]`, uncited-clause reporting after check batches, and stable launcher paths for `.pdd/try/bin/<program>` shims. It never rewrites MCP JSON-RPC `stdout` or user program `stdout`.
+The bridge attaches PDD's shared secret redactor, the shared Story test plan (keeping raw authored line counts for complexity checks and keeping unselected sibling tests out of upload archives), `--affected --files`, bounded fail-open stale-reservation auto-reconciliation, `--fresh`, `--reconcile`, `--reconcile-stale`, `--serve [PORT]`, uncited-clause reporting after check batches, and stable launcher paths for `.pdd/try/bin/<program>` shims. It never rewrites MCP JSON-RPC `stdout` or user program `stdout`.
+
+The hosted request includes the selected scenarios as in-memory `prompt-runtime.program-scenario.v1` documents. The bridge uses the planner’s mapping to report criterion names in terminal and JSON results. It retains incomplete Story results when a file is selected on its own.
+
+When `try_save_case` saves a check for an established Story, it writes grouped Short JSON using the criterion name the author selected. Ask for a name when it is missing or ambiguous. A draft can propose a new Story criterion with its checks for review. Saving a test does not silently choose a criterion, introduce copied criteria or hashes, or change an approved Story.
 
 - A check `--fresh` goes to the runtime client as `--cache-clear`, which clears `.pdd/cache/test/` and asks for `fresh: true`.
 - `--lf` with `--fresh` or `--cache-clear` exits `2` before Node starts, because clearing the cache would drop `--lf` without a word.

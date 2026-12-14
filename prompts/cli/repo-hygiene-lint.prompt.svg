@@ -102,6 +102,8 @@
 <rect x="20" y="661" width="541" height="132" rx="10" class="f1g s1b"/>
 <rect x="142.3" y="673" width="197.35" height="26" rx="13" class="fe sf"/>
 <circle cx="156.3" cy="686" r="8" class="fd"/>
+<rect x="347.65" y="673" width="197.35" height="26" rx="13" class="fe sf"/>
+<circle cx="361.65" cy="686" r="8" class="fd"/>
 <line x1="20" y1="711" x2="561" y2="711" class="s1a"/>
 <rect x="142.3" y="723" width="197.35" height="26" rx="13" class="f2 s3"/>
 <circle cx="156.3" cy="736" r="8" class="f1"/>
@@ -141,7 +143,7 @@
 <g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="263" y="94">2 req · 1 opt</text><text x="263" y="249.5">3 req · 1 opt</text><text x="263" y="425.5">5 req · 2 opt</text><text x="833" y="81.5">5 req</text><text x="833" y="238.5">4 req · 1 opt</text><text x="833" y="414.5">7 req · 1 opt</text></g>
 <g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="88" y="159.3">OPTIONAL (1)</text><text x="88" y="336.8">OPTIONAL (1)</text><text x="88" y="556.8">OPTIONAL (2)</text><text x="670" y="347.8">OPTIONAL (1)</text><text x="670" y="589.8">OPTIONAL (1)</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="36" y="690">PROMPTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="156.3" y="689.5">P</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="156.3" y="689.5">P</text><text x="361.65" y="689.5">P</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="740">CONTRACTS</text></g>
 <g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="156.3" y="739.5">C</text><text x="361.65" y="739.5">C</text><text x="156.3" y="771.5">C</text><text x="361.65" y="771.5">C</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="593" y="681">EXTERNAL PORTS</text></g>
@@ -157,7 +159,7 @@
 <g font-size="10.3" class="f1c"><text x="88" y="180.5">base_ref</text><text x="88" y="358">diff_base</text><text x="88" y="578">diff_base</text><text x="88" y="600">max_warnings</text><text x="670" y="369">diff_info</text><text x="670" y="611">metrics</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="816.5" y="459.7">int</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="785" y="525.7">LintFinding[]</text></g>
-<g font-size="11.5" class="fh"><text x="170.3" y="690">cli/file-owner</text></g>
+<g font-size="11.5" class="fh"><text x="170.3" y="690">cli/story-test-plan</text><text x="375.65" y="690">cli/file-owner</text></g>
 <g font-size="11.5" class="f5"><text x="170.3" y="740">LintFinding</text><text x="375.65" y="740">PromptSpine</text><text x="170.3" y="772">ScenarioSpec</text><text x="375.65" y="772">ArchGraphSnapshot</text></g>
 <g font-size="11.5" class="fb"><text x="621" y="707">fs.read</text><text x="621" y="739">fs.walk</text><text x="621" y="771">git.exec</text></g>
 </g>

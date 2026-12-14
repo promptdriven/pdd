@@ -36,7 +36,7 @@ Priya runs `pdd lint tests/ledger.json`. The scenario calls an external `stock.g
 
 ### `lint_scenario`
 
-**An invalid scenario is rejected before it can run.** Check numbered Short JSON and long-form v1 against the paired Story. Keep syntax errors, compilation errors, and check errors tied to the file the scenario author can edit.
+**An invalid scenario is rejected before it can run.** Check named Short JSON and compatible legacy scenarios against the paired Story. Use the Story plan to bind and compile each scenario before checking its seeds, selectors, and simulation. Keep syntax errors, compilation errors, and check errors tied to the file the scenario author can edit.
 
 - Report a missing local `$seed` as `seed-file-missing`. Validate the resolved initial world's container types against its simulation bindings, including arrays and object containers.
 - Check required external calls against scenario bindings. An operation-specific Calls section can name several required ports, including through an explicit peer call. When an interface table lists several ports for different branches, a positive call assertion identifies the required port. Report a missing or misspelled required binding as `invalid-simulation-binding`.

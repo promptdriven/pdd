@@ -1,11 +1,11 @@
 # Short scenario compiler
 
-Turns authored Short JSON scenarios and omitted-`criteria` scenarios into canonical `prompt-runtime.program-scenario.v1` JSON offline, and binds legacy criterion IDs to content-bound hashes.
+Turns authored Short JSON scenarios and omitted-`criteria` scenarios into canonical `prompt-runtime.program-scenario.v1` JSON offline, and resolves Story criterion references for execution.
 
 Hand-written scenarios use shorthands, macros, and large integers that must mean the same thing on every operating system and every run. Silent integer rounding, unexpanded macros, or drifted Story criteria would let broken tests look green.
 
 **In short**
-- Starts when `pdd lint`, `pdd test`, `pdd vector export`, or `pdd test --bind-criteria` reads a scenario file or Story.
+- Starts when `pdd lint`, `pdd test`, `pdd vector export`, or `pdd migrate` reads a scenario file or Story.
 - Limits: exact arbitrary-precision integers, `integer_relation` trees of 2 to 8 args, depth at most `8`, and at most `64` nodes; zero network or disk writes.
 - When it says no: it returns a coded refusal (`invalid-document`, `seed-cycle`, `invalid-step-ref`, `story-criterion-mismatch`, and peers) and leaves the input untouched.
 
@@ -18,11 +18,10 @@ Hand-written scenarios use shorthands, macros, and large integers that must mean
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `extractStoryCriteria` | `{ story_source: text }` | `{ criteria: [{ index: int, text: text }] }` | — | — |
+| `extractStoryCriteria` | `{ story_source: text }` | `{ criteria: [{ index: int, name?: text, text: text }] }` | — | — |
 | `parseExactScenarioJson` | `{ text: text }` | `{ value }` | `invalid_json` | — |
 | `compileScenario` | `{ doc, path?, storyPath?, storySource? }` | `{ doc: ScenarioSpec, changed: bool, refusal?, warnings }` | `invalid-document`, `invalid-criteria-scope`, `seed-cycle`, `invalid-step-ref`, `invalid-check`, `unknown-criterion`, `story-criterion-mismatch` | — |
 | `classifyExplicitCriteriaBinding` | `{ doc, storyPath?, storySource, allowSubset?: bool }` | `{ kind: "already-bound" \| "legacy-unbound" \| "stale-content-id" \| "text-mismatch", bindings? }` | — | — |
-| `bindScenarioCriteriaText` | `{ text: text, path?, storyPath?, storySource }` | `{ text: text, changed: bool, refusal? }` | `story-criteria-missing`, `stale-content-id`, `text-mismatch` | — |
 
 ## Shared state
 
@@ -36,7 +35,7 @@ Hand-written scenarios use shorthands, macros, and large integers that must mean
 
 ## One scenario compile from start to finish
 
-Leo writes `tests/ledger.json` in Short JSON with a `seeds.base` balance of `9007199254740993` and two steps using shorthand `id`, `op`, and `"1"` check keys. When `pdd lint` runs, the compiler reads `user_stories/ledger.md` and extracts its numbered criteria under `## Acceptance criteria`. It hashes each criterion with the Story path to make `ac-sha256-...` IDs and binds key `"1"` to the first criterion. It expands `$use` on `seeds.base` without rounding `9007199254740993`, normalizes `=` checks to `equals`, and returns canonical `program-scenario.v1` JSON with `changed: true` and zero warnings. **Compilation never writes to disk or mutates the caller's input.**
+Leo writes `tests/ledger.json` with a `seeds.base` balance of `9007199254740993`. His Story names the outcome `exact-balance`. Two steps group their checks under that name. The compiler expands `$use` on `seeds.base` without rounding the balance. It returns `prompt-runtime.program-scenario.v1` for execution. **Compilation never writes to disk or mutates the caller's input.**
 
 ## Reading Stories and exact JSON
 
@@ -44,11 +43,11 @@ Leo writes `tests/ledger.json` in Short JSON with a `seeds.base` balance of `900
 
 Reads a Story's Markdown text and returns its ordered acceptance criteria as `{ criteria: [{ index, text }] }`.
 
-**Windows, macOS, and Unix line endings always produce the exact same criterion list and hashes.**
+**A criterion name stays with its promise when the author moves or renumbers the line.**
 
-Before scanning, the parser normalizes LF, CRLF, CR, and any leading UTF-8 BOM. It recognizes `##` and `###` acceptance headings (`## Acceptance` and `## Acceptance Criteria`, case-insensitive). Inside that section it reads a numbered list starting at `1`, or falls back to top-level bullets when no numbered list exists. Each content-bound ID is `ac-sha256-<first-48-hex-sha256(storyPath + "\0" + text)>`.
+Before scanning, the parser normalizes LF, CRLF, CR, and any leading UTF-8 BOM. It recognizes `##` and `###` acceptance headings (`## Acceptance` and `## Acceptance Criteria`, case-insensitive). Inside that section it reads numbered items and their continuation lines, including items after a numbering gap. It ignores fenced examples and HTML comments. A named item starts with a bold lowercase slug made up of letters and digits joined by hyphens. The text of the promise starts after the name. The compatibility reader also accepts the previously supported unnamed list formats. Each content-bound ID is `ac-sha256-<first-48-hex-sha256(storyPath + "\0" + text)>`.
 
-For example: `user_stories/ledger.md` with CRLF endings and two numbered items yields indexes `1` and `2` with the exact same `ac-sha256-...` IDs as the LF copy.
+For a named Story, two items with the same name say no with `duplicate-criterion`. A named check must match a name exactly. Unknown or numeric references in named scenarios say no with `unknown-criterion`.
 
 ### `parseExactScenarioJson`
 
@@ -70,7 +69,9 @@ Compiles a Short JSON scenario or an omitted-`criteria` `program-scenario.v1` do
 
 A document triggers Short JSON compilation when it sets `schema_version` to `pdd.scenario.short.v1`, omits `schema_version`, omits `criteria`, uses top-level `seeds` or singular `entry_path`, uses `$use`, `$from`, `$json`, or `$step` macros, uses shorthand `id`, `op`, `error`, `from`, `patch`, or `set`, writes `checks` as a map or tuple, or uses operator aliases.
 
-When `criteria` is omitted and `storySource` has criteria, the compiler emits content-bound `ac-sha256-...` IDs (or `AC1`..`ACn` when `storyPath` is absent). It maps positional references (`1`, `"1"`, `"AC1"`, `"ac-1"`, labeled `"2: text"`, or omitted on a 1-criterion Story) across `checks`, `simulation_overrides`, `check_exemptions`, and `criteria_scope`. Any `: label` suffix is checked case-insensitively against the referenced Story criterion text.
+On the compatibility path, when `criteria` is omitted and `storySource` has criteria, the compiler emits content-bound `ac-sha256-...` IDs (or `AC1`..`ACn` when `storyPath` is absent). It maps positional references (`1`, `"1"`, `"AC1"`, `"ac-1"`, labeled `"2: text"`, or omitted on a 1-criterion Story) across `checks`, `simulation_overrides`, `check_exemptions`, and `criteria_scope`. Any `: label` suffix is checked case-insensitively against the referenced Story criterion text.
+
+For named files, a step uses grouped Short JSON such as `"checks": { "exact-balance": [["result", "/balance", "=", 9007199254740993]] }`. Simulation overrides use the same name in `criterion_id`. The hosted payload uses v1 criterion IDs and includes the rows for that file’s checks. The caller receives the mapping to the original names. Named scenario files omit `schema_version`, `story_path`, `criteria`, `criteria_scope`, and `check_exemptions`.
 
 Seeds resolve lazily. Local value macros `{"$use" | "$from", "patch"?, "set"?}` apply RFC 7396 Merge Patch and then RFC 6901 Pointer `set`. Compilation leaves external file references like `{"$seed": "path.json"}` untouched. An external file seed wrapper accepts `$seed` and optional `set`. The seed names a repository-root `.json` file without a fragment. Its pointer assignments require existing parent containers and may replace existing array items. Whenever any `patch` sets a property to `null`, the compiler emits the non-breaking warning `patch-null-deletes-key` reminding authors to use `"set": { "/ptr": null }` for nullable fields. `{"$json": inner}` expands to exact JSON text. `{"$step": spec}` expands to `{"$step_result": { step_id, path }}` inside `step.input` only.
 
@@ -101,17 +102,3 @@ Compares an explicit `criteria` map against `storySource` (allowing a subset whe
 When all entries match the Story's criteria (either already hashed or legacy labels like `AC1`), it returns `bindings` mapping each old ID to its content-bound `ac-sha256-...` ID.
 
 For example: a scenario using `AC1` whose text matches criterion 1 of `user_stories/ledger.md` classifies as `legacy-unbound` with a binding from `AC1` to its `ac-sha256-...` ID.
-
-### `bindScenarioCriteriaText`
-
-Rewrites legacy criterion IDs or omitted `criteria` in raw scenario JSON text to content-bound `ac-sha256-...` IDs for `pdd test --bind-criteria`, returning `{ text, changed, refusal? }`.
-
-**When anything does not match the Story cleanly, the text comes back unchanged.**
-
-It says no when:
-
-- `storySource` has zero acceptance criteria → `story-criteria-missing`
-- an existing `ac-sha256-...` ID no longer matches the Story's current hash → `stale-content-id`
-- an explicit criterion's text disagrees with the Story → `text-mismatch`
-
-For example: Leo edits criterion 1 in `user_stories/ledger.md` without updating `tests/ledger.json`. Running `bindScenarioCriteriaText` returns `stale-content-id` and leaves `tests/ledger.json` untouched.

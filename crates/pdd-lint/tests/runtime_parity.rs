@@ -51,9 +51,15 @@ fn short_scenario(check: Value) -> Value {
             "id": "render",
             "op": "render",
             "input": {},
-            "checks": {"1": [check]}
+            "checks": {"read-ready": [check]}
         }]
     })
+}
+
+fn numbered_short_scenario(check: Value) -> Value {
+    let mut scenario = short_scenario(check.clone());
+    scenario["steps"][0]["checks"] = json!({"1": [check]});
+    scenario
 }
 
 fn v1_scenario(check: Value) -> Value {
@@ -80,7 +86,16 @@ fn board(root: &Path, prompt: &str, scenario: &Value) {
     write(
         root,
         STORY_PATH,
-        &format!("# Read the board\n\n## Acceptance criteria\n\n1. {STORY_TEXT}\n"),
+        &format!(
+            "# Read the board\n\n## Acceptance criteria\n\n1. {}{STORY_TEXT}\n",
+            if scenario.get("schema_version").is_some()
+                || scenario["steps"][0]["checks"].get("1").is_some()
+            {
+                ""
+            } else {
+                "**read-ready** "
+            }
+        ),
     );
     write(root, TEST_PATH, &scenario.to_string());
 }
@@ -146,7 +161,11 @@ fn selector_objects_match_the_hosted_admission_shape() {
                 "html": {"kind": "text", "selector": selector}
             })),
         );
-        assert_finding(&format!("v1 JSON: {label}"), &lint(root), expected);
+        assert_finding(
+            &format!("v1 JSON: {label}"),
+            &lint(root),
+            expected.or(Some(("legacy-criteria", "warn"))),
+        );
     }
 }
 
@@ -295,7 +314,7 @@ fn simulation_bindings_follow_the_step_operation_and_its_overrides() {
     scenario["initial_world"] = json!({"events": []});
     scenario["steps"][0]["simulation_overrides"] = json!([{
         "operation": "audit.append",
-        "criterion_id": "1",
+        "criterion_id": "read-ready",
         "failure_quote": "An audit error stops rendering.",
         "reason": "Capture the operation's audit event.",
         "binding": "port.write(/events)"
@@ -391,12 +410,12 @@ fn numbered_short_and_long_v1_need_an_exact_story_check() {
     for (label, scenario, valid) in [
         (
             "numbered Short JSON exact",
-            short_scenario(json!(["result", "/status", "=", "ready"])),
+            numbered_short_scenario(json!(["result", "/status", "=", "ready"])),
             true,
         ),
         (
             "numbered Short JSON partial",
-            short_scenario(json!(["result", "/status", "contains", "read"])),
+            numbered_short_scenario(json!(["result", "/status", "contains", "read"])),
             false,
         ),
         (
@@ -420,7 +439,11 @@ fn numbered_short_and_long_v1_need_an_exact_story_check() {
         assert_finding(
             label,
             &output,
-            (!valid).then_some(("criterion-needs-exact-check", "error")),
+            Some(if valid {
+                ("legacy-criteria", "warn")
+            } else {
+                ("criterion-needs-exact-check", "error")
+            }),
         );
         if !valid {
             let diagnostic = output.1["findings"]
@@ -519,4 +542,46 @@ fn initial_world_seed_rejects_non_json_and_noncanonical_paths() {
         board(root, PROMPT, &scenario);
         assert_finding(raw, &lint(root), Some(("seed-file-missing", "error")));
     }
+}
+
+#[test]
+fn a_positive_count_requires_the_asserted_port_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let prompt = "# Board\n\n## Interface\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `render` | Object | Object | `audit.append`, `storage.save` |\n\n## External ports\n- `audit.append`\n- `storage.save`\n";
+    let mut scenario = short_scenario(json!(["calls", "audit.append", "count", 1]));
+    board(dir.path(), prompt, &scenario);
+    let result = lint(dir.path());
+    assert_finding(
+        "missing counted call",
+        &result,
+        Some(("invalid-simulation-binding", "error")),
+    );
+    assert!(result.1.to_string().contains("audit.append"));
+    assert!(!result.1.to_string().contains("storage.save"));
+
+    scenario["steps"][0]["checks"]["read-ready"] = json!([["calls", "audit.append", "count", 0]]);
+    board(dir.path(), prompt, &scenario);
+    assert_finding("zero counted calls", &lint(dir.path()), None);
+}
+
+#[test]
+fn lint_plans_dunder_test_scenarios() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut scenario = short_scenario(json!(["result", "/status", "=", "ready"]));
+    scenario["initial_world"] = json!({"$seed": "fixtures/missing.json"});
+    board(root, PROMPT, &scenario);
+    fs::create_dir(root.join("__tests__")).unwrap();
+    fs::rename(root.join(TEST_PATH), root.join("__tests__/board.json")).unwrap();
+
+    let output = lint(root);
+    assert_finding(
+        "dunder test missing seed",
+        &output,
+        Some(("seed-file-missing", "error")),
+    );
+    assert!(
+        output.1.to_string().contains("__tests__/board.json"),
+        "{output:?}"
+    );
 }

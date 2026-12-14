@@ -6,7 +6,6 @@ use super::ai_lint::dispatch_adaptive_ai_lint;
 use crate::catalog::{NAME_LINT, NAME_TEST};
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
-use pdd_core::discovery::scenario_cmds::run_bind_criteria;
 use pdd_core::discovery::{
     discover_project, is_story_path, is_test_folder_json, prompt_markdown_targets, read_prompt,
     DiscoveredProject, MatchedTest,
@@ -62,7 +61,6 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--max-total-calls",
     "--no-restart-replacement",
     "--request",
-    "--bind-criteria",
 ];
 
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
@@ -83,7 +81,6 @@ const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
     "--drawing",
     "--look",
     "--full-page",
-    "--bind-criteria",
     "--affected",
     "--journeys",
     "--lf",
@@ -232,7 +229,6 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         lint_only: false,
         local_only: false,
         remote: false,
-        bind_criteria: has_flag(&plan.options, "--bind-criteria"),
         affected: has_flag(&plan.options, "--affected"),
         journeys: journeys_opt,
         files: has_flag(&plan.options, "--files"),
@@ -781,10 +777,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     if plan.options.contains_key("--ports") {
         write_stderr_safe("--ports requires --target code or --target both.\n");
         return 2;
-    }
-
-    if has_flag(&plan.options, "--bind-criteria") {
-        return run_bind_criteria(opts.cwd, &plan.operands, has_flag(&plan.options, "--json"));
     }
 
     if has_flag(&plan.options, "--affected") && has_flag(&plan.options, "--files") {

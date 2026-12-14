@@ -19,21 +19,19 @@ use crate::rules::prompt_rules::{
     collect_conflict_marker_findings, collect_markdown_integrity_findings,
     collect_prompt_dependency_findings_with_root,
 };
-use crate::rules::scenario_compile_lint::collect_scenario_compile_findings_with_diff_scope;
 use crate::rules::scope::{
     is_eligible_production_code_file, is_fixture_dir, scenario_prompt_refs, LintScope, ScopeCaches,
 };
-use crate::story::{is_candidate_scenario_json, is_lintable_story_path, lint_story_with_options};
+use crate::story::{is_candidate_scenario_json, is_lintable_story_path, lint_story};
 use crate::ui::{collect_svg_layout_findings_with_drawings, SvgLayoutRequest, SvgLayoutStats};
+use pdd_core::discovery::match_tests_for_lint;
 use pdd_core::graph::product::PLAN_PATH;
 use pdd_core::ownership::header_entries;
 use pdd_core::prompt_meta::count_file_lines;
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, read_safe_utf8, ReadStatus, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_exec, git_files, split_null_tokens, walk_workspace_files};
-use pdd_infra::path::{
-    is_canonical_repo_path, is_secret_path, posix_basename, strip_suffix_ascii_ci,
-};
+use pdd_infra::path::{is_canonical_repo_path, is_secret_path};
 use pdd_infra::redact::{format_diagnostic_line, format_teaching_detail, DiagnosticSpec};
 use pdd_infra::test_paths::looks_like_pdd_scenario_text;
 use serde::Serialize;
@@ -108,89 +106,6 @@ fn discover_header_candidates(
         .filter(|p| is_eligible_production_code_file(p))
         .cloned()
         .collect()
-}
-
-fn build_paired_story_set<F>(scoped_files: &[String], mut read_file: F) -> HashSet<String>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    let mut by_stem: HashMap<String, Vec<String>> = HashMap::new();
-    for rel in scoped_files {
-        if !is_lintable_story_path(rel) {
-            continue;
-        }
-        let base = posix_basename(rel);
-        let stem = strip_suffix_ascii_ci(base, ".md").unwrap_or(base);
-        by_stem
-            .entry(stem.to_string())
-            .or_default()
-            .push(rel.clone());
-    }
-    let mut paired: HashSet<String> = HashSet::new();
-    for sc in scoped_files
-        .iter()
-        .filter(|p| is_candidate_scenario_json(p))
-    {
-        let file_name = posix_basename(sc);
-        if matches!(
-            file_name.to_ascii_lowercase().as_str(),
-            "package.json"
-                | "package-lock.json"
-                | "tsconfig.json"
-                | "jsconfig.json"
-                | "pdd.json"
-                | "composer.json"
-                | "manifest.json"
-        ) {
-            continue;
-        }
-        let base = strip_suffix_ascii_ci(file_name, ".json").unwrap_or(file_name);
-        if base == "cases" || base.ends_with("-cases") {
-            continue;
-        }
-        let doc: Option<Value> = read_file(sc).and_then(|raw| serde_json::from_str(&raw).ok());
-        if let Some(ref d) = doc {
-            if d.get("cases").is_some_and(Value::is_array)
-                || d.get("schema_version")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.starts_with("pdd.native-cases."))
-            {
-                continue;
-            }
-            if let Some(sp) = d
-                .get("story_path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                paired.insert(sp.strip_prefix("./").unwrap_or(sp).to_string());
-                continue;
-            }
-        }
-        let mut owners: Vec<&str> = Vec::new();
-        if by_stem.contains_key(base) {
-            owners.push(base);
-        }
-        let mut end = base.len();
-        while let Some(at) = base[..end].rfind('.') {
-            if at == 0 {
-                break;
-            }
-            let cand = &base[..at];
-            if by_stem.contains_key(cand) {
-                owners.push(cand);
-            }
-            end = at;
-        }
-        if owners.len() == 1 {
-            if let Some(list) = by_stem.get(owners[0]) {
-                if list.len() == 1 {
-                    paired.insert(list[0].clone());
-                }
-            }
-        }
-    }
-    paired
 }
 
 #[derive(Debug, Clone)]
@@ -455,46 +370,24 @@ fn resolve_target_stories(
             .cloned()
             .collect();
     }
-    let mut by_stem: HashMap<String, Vec<String>> = HashMap::new();
-    for f in scoped_files {
-        if !is_lintable_story_path(f) {
-            continue;
-        }
-        let base = posix_basename(f);
-        let stem = strip_suffix_ascii_ci(base, ".md").unwrap_or(base);
-        by_stem.entry(stem.to_string()).or_default().push(f.clone());
-    }
-    let infer_story = |doc: &Value, scenario_path: &str| -> Option<String> {
-        let obj = doc.as_object()?;
-        if let Some(sp) = obj
-            .get("story_path")
+    let story_paths: Vec<_> = scoped_files
+        .iter()
+        .filter(|path| is_lintable_story_path(path))
+        .cloned()
+        .collect();
+    let matching = match_tests_for_lint(&story_paths, scoped_files);
+    let paired: HashMap<_, _> = matching
+        .tests()
+        .iter()
+        .filter_map(|test| Some((test.path(), test.story_path()?)))
+        .collect();
+    let referenced_story = |doc: &Value, scenario_path: &str| {
+        doc.get("story_path")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(sp.strip_prefix("./").unwrap_or(sp).to_string());
-        }
-        let base_name = posix_basename(scenario_path);
-        let base = base_name.strip_suffix(".json").unwrap_or(base_name);
-        let mut owners = Vec::new();
-        if by_stem.contains_key(base) {
-            owners.push(base);
-        }
-        let mut slice = base;
-        while let Some(at) = slice.rfind('.') {
-            if at == 0 {
-                break;
-            }
-            slice = &slice[..at];
-            if by_stem.contains_key(slice) {
-                owners.push(slice);
-            }
-        }
-        if owners.len() == 1 && by_stem[owners[0]].len() == 1 {
-            Some(by_stem[owners[0]][0].clone())
-        } else {
-            None
-        }
+            .filter(|path| !path.is_empty())
+            .map(|path| path.strip_prefix("./").unwrap_or(path).to_owned())
+            .or_else(|| paired.get(scenario_path).map(|path| (*path).to_owned()))
     };
 
     let mut candidates = BTreeSet::new();
@@ -509,7 +402,7 @@ fn resolve_target_stories(
             } else if t_path.ends_with(".json") {
                 if let Some(raw_text) = read_safe_utf8(real_root, t_path, DEFAULT_MAX_FILE_BYTES) {
                     if let Ok(doc) = serde_json::from_str::<Value>(&raw_text) {
-                        if let Some(s) = infer_story(&doc, t_path) {
+                        if let Some(s) = referenced_story(&doc, t_path) {
                             candidates.insert(s);
                         }
                     }
@@ -524,7 +417,7 @@ fn resolve_target_stories(
             }
             if let Some(raw_text) = read_safe_utf8(real_root, sc, DEFAULT_MAX_FILE_BYTES) {
                 if let Ok(doc) = serde_json::from_str::<Value>(&raw_text) {
-                    if let Some(s) = infer_story(&doc, sc) {
+                    if let Some(s) = referenced_story(&doc, sc) {
                         if scenario_prompt_refs(&doc)
                             .iter()
                             .any(|r| p_set.contains(r.as_str()))
@@ -907,8 +800,6 @@ pub fn lint_repo_project_with_svg(
         }
     }
 
-    let stories_with_scenarios =
-        build_paired_story_set(&scoped_files, |p| caches.get_full(&real_root, p));
     let target_stories: Vec<String> = if has_explicit_scope {
         scope_stories
     } else {
@@ -921,6 +812,29 @@ pub fn lint_repo_project_with_svg(
             &target_prompts,
         )
     };
+    let all_stories: Vec<_> = scoped_files
+        .iter()
+        .filter(|path| is_lintable_story_path(path))
+        .cloned()
+        .collect();
+    let matching = match_tests_for_lint(&all_stories, &scoped_files);
+    let paired_stories: HashSet<_> = matching
+        .tests()
+        .iter()
+        .filter_map(|test| {
+            let story = test.story_path()?;
+            let native_case = caches
+                .get_full(&real_root, test.path())
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .is_some_and(|doc| {
+                    doc.get("cases").is_some_and(Value::is_array)
+                        || doc["schema_version"]
+                            .as_str()
+                            .is_some_and(|schema| schema.starts_with("pdd.native-cases."))
+                });
+            (!native_case).then_some(story)
+        })
+        .collect();
     for story_path in &target_stories {
         match read_safe_utf8_detailed(&real_root, story_path) {
             DetailedUtf8::NotUtf8 => {
@@ -944,28 +858,20 @@ pub fn lint_repo_project_with_svg(
             DetailedUtf8::Ok(content) => {
                 raw_findings.extend(collect_conflict_marker_findings(&content, story_path));
                 raw_findings.extend(collect_markdown_integrity_findings(&content, story_path));
-                let has_paired = stories_with_scenarios.contains(story_path);
-                let linted = lint_story_with_options(&content, story_path, true, has_paired);
-                for problem in linted.problems() {
-                    let fix = if !problem.fix().is_empty() {
-                        problem.fix().to_string()
-                    } else {
-                        format!(
-                            "Update {story_path}:{} to satisfy Story hygiene rule \"{}\" (see `pdd help prompting`)",
+                if paired_stories.contains(story_path.as_str()) {
+                    let linted = lint_story(&content, story_path, true);
+                    raw_findings.extend(linted.problems().iter().map(|problem| {
+                        RawFinding::with_fix(
+                            story_path,
                             problem.line(),
-                            problem.code()
+                            10,
+                            problem.code(),
+                            "Story hygiene",
+                            problem.severity(),
+                            problem.message(),
+                            problem.fix(),
                         )
-                    };
-                    raw_findings.push(RawFinding::new(
-                        story_path,
-                        problem.line(),
-                        10,
-                        problem.code(),
-                        "Story hygiene",
-                        problem.severity(),
-                        problem.message(),
-                        Some(fix),
-                    ));
+                    }));
                 }
             }
         }
@@ -1028,21 +934,6 @@ pub fn lint_repo_project_with_svg(
                 None,
             ));
         }
-    }
-
-    if !target_scenarios.is_empty() {
-        let diff_direct = is_diff_scope.then_some(&scope_direct_files);
-        raw_findings.extend(collect_scenario_compile_findings_with_diff_scope(
-            &target_scenarios,
-            &scoped_files,
-            diff_direct,
-            |p| {
-                policy
-                    .allows(p)
-                    .then(|| caches.get_full(&real_root, p))
-                    .flatten()
-            },
-        ));
     }
 
     let mut svg_stats = SvgLayoutStats::default();

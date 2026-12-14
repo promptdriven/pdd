@@ -83,7 +83,7 @@ Decides whether a new check batch should reconcile stale reservations first and 
 
 Check these three cases from top to bottom:
 
-1. Any non-dispatch flag is active (`--files`, `--explain-bindings`, `--read`, `--retry`, `--retry-unresolved`, `--reconcile`, `--reconcile-stale`, `--request`, `--screen`, `--drawing`, `--look`, `--lint`, `--bind-criteria`, `--target`, or the screen-map path flag) → `should_reconcile: false`, `reason: "non-dispatch-mode"`, `stale_batches: []`, `expired_count: 0`, `within_ttl_count: 0`, `timeout_ms: 0`.
+1. Any non-dispatch flag is active (`--files`, `--explain-bindings`, `--read`, `--retry`, `--retry-unresolved`, `--reconcile`, `--reconcile-stale`, `--request`, `--screen`, `--drawing`, `--look`, `--lint`, `--target`, or the screen-map path flag) → `should_reconcile: false`, `reason: "non-dispatch-mode"`, `stale_batches: []`, `expired_count: 0`, `within_ttl_count: 0`, `timeout_ms: 0`.
 2. Filter `stale_batches` to valid batch IDs where `expired_count + within_ttl_count > 0`, deduplicate, and sort in ASCII order. If none remain → `should_reconcile: false`, `reason: "no-stale-reservations"`, `stale_batches: []`, `expired_count: 0`, `within_ttl_count: 0`, `timeout_ms: 0`.
 3. Otherwise choose `timeout_ms` from positive finite `configured_timeout_ms`, else positive finite `default_timeout_ms`, else `10000`, clamped to `[100, 60000]`, and return `should_reconcile: true`, `reason: "stale-reservations-present"`, the sorted `stale_batches` IDs, summed `expired_count`, summed `within_ttl_count`, and `timeout_ms`.
 

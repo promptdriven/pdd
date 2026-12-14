@@ -585,7 +585,7 @@ fn lint_harmless_edit_invariance_fault_control_and_help_forms() {
         help.stdout.contains("pdd lint --ai [TARGET...]"),
         "{help:?}"
     );
-    for hidden in ["--remote", "--codex", "--emit-v1", "--bind-criteria"] {
+    for hidden in ["--remote", "--codex", "--emit-v1"] {
         assert!(!help.stdout.contains(hidden), "{hidden}: {help:?}");
     }
     let all = s.run(&["lint", "--help", "--all"]);
@@ -677,7 +677,7 @@ fn lint_config_disables_promotes_and_refuses_invalid_rules() {
     assert!(has_finding(&r.json(), "invalid-json", "pdd.json"), "{r:?}");
 }
 
-// test/repo-hygiene-lint.test.mjs (3453, bind-criteria, 3574) + test/cli.test.mjs (3578)
+// test/repo-hygiene-lint.test.mjs (3453, 3574) + test/cli.test.mjs (3578)
 #[test]
 fn lint_local_advisory_warnings_story_scope_and_removed_flags() {
     let s = Sandbox::new();
@@ -737,19 +737,14 @@ fn lint_local_advisory_warnings_story_scope_and_removed_flags() {
             && w.contains("prompts/screen.ui.svg:")
             && w.contains("[svg-invalid-viewbox]")));
 
-    for removed in [
-        &["lint", "--codex"][..],
-        &["lint", "--emit-v1"][..],
-        &["lint", "--bind-criteria", "calc"][..],
-    ] {
+    for removed in [&["lint", "--codex"][..], &["lint", "--emit-v1"][..]] {
         let r = s.run(removed);
         assert_eq!(r.code, 2, "{removed:?}: {r:?}");
     }
 }
 
-// test/repo-hygiene-lint.test.mjs: `pdd test --bind-criteria` binds offline; lint stays read-only.
 #[test]
-fn test_bind_criteria_binds_offline_while_lint_stays_read_only() {
+fn migrate_names_numbered_checks_while_lint_stays_read_only() {
     let s = Sandbox::new();
     s.write("prompts/calc.prompt.md", "# Calc\n\nAdd two integers.\n");
     s.write("user_stories/calc.md", "# Calc\n\nAs a user, I want sums computed.\n\n## Acceptance criteria\n\n1. Adding 2 and 3 returns 5.\n");
@@ -766,14 +761,25 @@ fn test_bind_criteria_binds_offline_while_lint_stays_read_only() {
     s.commit("init");
     let before = fs::read_to_string(s.repo.join("tests/calc.json")).unwrap();
     let r = s.run(&["lint"]);
-    assert!(r.code == 0 || r.code == 1, "{r:?}");
+    assert_eq!(r.code, 0, "{r:?}");
     assert_eq!(
         fs::read_to_string(s.repo.join("tests/calc.json")).unwrap(),
         before
     );
-    let r = s.run(&["test", "--bind-criteria", "calc", "--json"]);
+    let r = s.run(&["migrate"]);
     assert_eq!(r.code, 0, "{r:?}");
-    assert_eq!(r.json()["ok"], true, "{r:?}");
+    let converted = fs::read_to_string(s.repo.join("tests/calc.json")).unwrap();
+    let doc: Value = serde_json::from_str(&converted).unwrap();
+    assert!(doc.get("schema_version").is_none());
+    assert_eq!(
+        doc["steps"][0]["checks"]["adding-2-and"],
+        json!([["result", "/sum", "=", 5]])
+    );
+    assert_eq!(s.run(&["migrate"]).code, 0);
+    assert_eq!(
+        fs::read_to_string(s.repo.join("tests/calc.json")).unwrap(),
+        converted
+    );
 }
 
 // test/core/lint/prompt-hygiene.test.mjs + tier0-structural-lint.test.mjs + test/cli.test.mjs (3578)
@@ -917,7 +923,7 @@ fn lint_summary_counts_drawings_and_ignores_ordinary_json() {
     assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{r:?}");
     assert_eq!(
         r.stdout,
-        "Lint OK: 1 prompt, 1 Story, 1 test, 1 drawing (0 errors, 0 warnings)\n"
+        "Warning: Run pdd migrate to switch to named criteria\nLint OK: 1 prompt, 1 Story, 1 test, 1 drawing (0 errors, 1 warning)\n"
     );
 
     s.write(
@@ -929,7 +935,7 @@ fn lint_summary_counts_drawings_and_ignores_ordinary_json() {
     assert!(r.stderr.contains("[truncated-markdown-fence]"));
     assert!(
         r.stdout
-            .contains("Lint FAILED: 1 prompt, 1 Story, 1 test, 1 drawing (1 error, 0 warnings)"),
+            .contains("Lint FAILED: 1 prompt, 1 Story, 1 test, 1 drawing (1 error, 1 warning)"),
         "{r:?}"
     );
 }
@@ -992,7 +998,10 @@ fn story_lint_domain_story_clean_and_criteria_warn_vs_error() {
     let r = s.run(&["lint", "--local", "--json"]);
     assert_eq!(r.code, 0, "{r:?}");
     assert_eq!(r.json()["problems"], json!([]));
-    assert_eq!(r.json()["warnings"], json!([]));
+    assert_eq!(
+        r.json()["warnings"],
+        json!(["Warning: Run pdd migrate to switch to named criteria"])
+    );
 }
 
 // test/core/lint/story-lint-scope-3642.test.mjs (Test C)
@@ -1387,127 +1396,8 @@ fn lint_native_only_inversion_svg_reference_delete_and_rename_replacement() {
     assert!(!r.stderr.contains("[broken-prompt-header]"), "{r:?}");
 }
 
-#[test]
-fn lint_warning_limit_replays_story_on_the_cli() {
-    let s = Sandbox::new();
-    s.write(
-        "prompts/screen.prompt.md",
-        "# Screen\n\n![A](a.ui.svg)\n![B](b.ui.svg)\n",
-    );
-    s.write(
-        "prompts/a.ui.svg",
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" />\n",
-    );
-    s.write(
-        "prompts/b.ui.svg",
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 0 1\" />\n",
-    );
-    s.init("main");
-    s.commit("two drawing warnings");
+mod warning_limits;
 
-    // Story criteria 1 through 4 and 6 all use the same two warnings.
-    for (options, status) in [
-        (&[][..], 0),
-        (&["--fail-on-warning"][..], 1),
-        (&["--max-warnings", "2"][..], 0),
-        (&["--max-warnings", "1"][..], 1),
-        (&["--max-warnings", "2", "--fail-on-warning"][..], 1),
-    ] {
-        let args = ["lint", "--json"]
-            .into_iter()
-            .chain(options.iter().copied())
-            .collect::<Vec<_>>();
-        let out = s.run(&args);
-        assert_eq!(out.code, status, "{args:?}: {out:?}");
-        let doc = out.json();
-        assert_eq!(doc["ok"], status == 0, "{out:?}");
-        assert_eq!(doc["exit_code"], status, "{out:?}");
-        assert_eq!(doc["problems"], json!([]), "{out:?}");
-        assert_eq!(codes_at(&doc, "svg-invalid-viewbox").len(), 2, "{out:?}");
-        assert_eq!(strs(&doc["warnings"]).len(), 2, "{out:?}");
-    }
-
-    let out = s.run(&["lint", "--max-warnings", "0"]);
-    assert_eq!(out.code, 1, "{out:?}");
-    assert!(
-        out.stdout.contains("Lint FAILED") && out.stdout.contains("2 warnings"),
-        "{out:?}"
-    );
-    for options in [
-        &["--max-warnings"][..],
-        &["--max-warnings", "-1"][..],
-        &["--max-warnings", "1.5"][..],
-        &["--max-warnings", "01"][..],
-        &["--graph", "--fail-on-warning"][..],
-        &["--remote", "--max-warnings", "0"][..],
-    ] {
-        let args = ["lint"]
-            .into_iter()
-            .chain(options.iter().copied())
-            .collect::<Vec<_>>();
-        let out = s.run(&args);
-        assert_eq!(out.code, 2, "{args:?}: {out:?}");
-    }
-
-    // Story criterion 5 allows a clean run even in strict mode.
-    for path in ["prompts/a.ui.svg", "prompts/b.ui.svg"] {
-        s.write(
-            path,
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\" />\n",
-        );
-    }
-    let out = s.run(&["lint", "--fail-on-warning", "--json"]);
-    assert_eq!(out.code, 0, "{out:?}");
-    assert_eq!(out.json()["warnings"], json!([]), "{out:?}");
-
-    // An allowed warning count never suppresses an actual lint error.
-    s.write("prompts/b.ui.svg", "<svg");
-    let out = s.run(&["lint", "--max-warnings", "1000000", "--json"]);
-    assert_eq!(out.code, 1, "{out:?}");
-    assert!(has_finding(
-        &out.json(),
-        "svg-invalid-xml",
-        "prompts/b.ui.svg"
-    ));
-}
-
-#[test]
-fn lint_ai_warning_limit_gates_agy_provider() {
-    let s = ai_repo();
-    s.write("prompts/ok.prompt.md", "# Ok\n\n![A](a.ui.svg)\n");
-    s.write(
-        "prompts/a.ui.svg",
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 0 1\" />\n",
-    );
-    let calls = s.scratch.join("agy-invoked");
-    s.fake_tool(
-        "agy",
-        &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat >/dev/null\necho '{{\"findings\":[]}}'\n",
-            calls.display()
-        ),
-    );
-
-    let args = ["lint", "--ai", "--provider", "agy", "--json"];
-    let strict = [args.as_slice(), &["--fail-on-warning"]].concat();
-    let out = s.run(&strict);
-    assert_eq!(out.code, 1, "{out:?}");
-    assert_eq!(out.json()["schema_version"], "pdd.local-lint.v1");
-    assert!(
-        !calls.exists(),
-        "offline warning limit must stop the AI runner"
-    );
-
-    let permissive = [args.as_slice(), &["--max-warnings", "1"]].concat();
-    let out = s.run(&permissive);
-    assert_eq!(out.code, 0, "{out:?}");
-    assert_eq!(out.json()["provider"], "agy");
-    assert_eq!(out.json()["provider_mode"], "personal");
-    assert_eq!(out.json()["ai_status"], "ok");
-    assert!(fs::read_to_string(calls).unwrap().contains("--sandbox"));
-}
-
-// test/lint-compact-and-hints.test.mjs
 #[test]
 fn compact_scenario_refusal_lists_operators_and_scoped_lint_isolates_siblings() {
     let s = Sandbox::new();

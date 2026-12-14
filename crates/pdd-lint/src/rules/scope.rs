@@ -1,5 +1,6 @@
 // Prompt: prompts/cli/repo-hygiene-lint.prompt.md
 
+use pdd_core::discovery::match_tests_for_lint;
 use pdd_core::graph::facts::is_lintable_story_path;
 pub use pdd_core::graph::facts::{is_contract_doc_path, is_fixture_dir, scenario_prompt_refs};
 use pdd_core::ownership::{header_entries, is_test_owned_path, HEAD_LIMIT};
@@ -179,55 +180,6 @@ fn extract_prompt_svg_targets(prompt_text: &str, prompt_path: &str) -> Vec<Strin
         }
     }
     targets.into_iter().collect()
-}
-
-fn non_scenario_json_name_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:\..+|cases|.*-cases|tsconfig(?:\.[^/]+)?|jsconfig|package(?:-lock)?|npm-shrinkwrap|composer|biome|deno|jsr|eslint|prettier|vitest|jest|babel|firebase|firestore\.indexes|vercel|netlify|wrangler)\.json$").expect("re")
-    })
-}
-
-fn infer_story_for_scenario(
-    by_stem: &HashMap<String, Vec<String>>,
-    doc: Option<&Value>,
-    scenario_path: &str,
-) -> Option<String> {
-    if let Some(sp) = doc
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("story_path"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(sp.strip_prefix("./").unwrap_or(sp).to_string());
-    }
-    let file_name = posix_basename(scenario_path);
-    if non_scenario_json_name_re().is_match(file_name) {
-        return None;
-    }
-    let base = strip_suffix_ascii_ci(file_name, ".json").unwrap_or(file_name);
-    let mut owners = Vec::new();
-    if by_stem.contains_key(base) {
-        owners.push(base);
-    }
-    let mut slice = base;
-    while let Some(at) = slice.rfind('.') {
-        if at == 0 {
-            break;
-        }
-        slice = &slice[..at];
-        if by_stem.contains_key(slice) {
-            owners.push(slice);
-        }
-    }
-    if owners.len() == 1 {
-        let list = &by_stem[owners[0]];
-        if list.len() == 1 {
-            return Some(list[0].clone());
-        }
-    }
-    None
 }
 
 fn normalize_resolved_path(base: &Path, word: &str) -> PathBuf {
@@ -749,19 +701,15 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         header_targets_by_code.insert(code_path.clone(), refs);
     }
 
-    let mut story_by_stem: HashMap<String, Vec<String>> = HashMap::new();
-    for f in &all_stories {
-        let base = posix_basename(f);
-        let stem = strip_suffix_ascii_ci(base, ".md").unwrap_or(base);
-        story_by_stem
-            .entry(stem.to_string())
-            .or_default()
-            .push(f.clone());
-    }
+    let matching = match_tests_for_lint(&all_stories, &all_scenarios);
+    let paired: HashMap<_, _> = matching
+        .tests()
+        .iter()
+        .filter_map(|test| Some((test.path(), test.story_path()?)))
+        .collect();
 
     struct ScenarioRec {
         path: String,
-        base_stem: String,
         story: Option<String>,
         explicit_story: Option<String>,
         prompt_refs: Vec<String>,
@@ -781,16 +729,14 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.strip_prefix("./").unwrap_or(s).to_string());
-        let story = infer_story_for_scenario(&story_by_stem, doc.as_ref(), sc);
+        let story = paired
+            .get(sc.as_str())
+            .map(|path| (*path).to_owned())
+            .or_else(|| explicit_story.clone());
         let prompt_refs = doc.as_ref().map(scenario_prompt_refs).unwrap_or_default();
-        let base_name = posix_basename(sc);
-        let base_stem = strip_suffix_ascii_ci(base_name, ".json")
-            .unwrap_or(base_name)
-            .to_string();
         let idx = scenario_index.len();
         scenario_index.push(ScenarioRec {
             path: sc.clone(),
-            base_stem,
             story,
             explicit_story,
             prompt_refs,
@@ -1055,32 +1001,38 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             dir = parent;
         }
 
-        let old_story_slug = if is_lintable_story_path(old_path) {
-            let base = posix_basename(old_path);
-            Some(
-                strip_suffix_ascii_ci(base, ".md")
-                    .unwrap_or(base)
-                    .to_string(),
-            )
-        } else {
-            None
-        };
         if is_scenario_json_path(old_path) {
             let old_doc = req
                 .diff_base_sha
                 .and_then(|base| git_show(&real_root, &format!("{base}:{old_path}")).ok())
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-            if let Some(story) =
-                infer_story_for_scenario(&story_by_stem, old_doc.as_ref(), old_path)
+            let old_pair = match_tests_for_lint(&all_stories, std::slice::from_ref(old_path));
+            if let Some(story) = old_doc
+                .as_ref()
+                .and_then(|doc| doc.get("story_path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(|path| path.strip_prefix("./").unwrap_or(path))
+                .or_else(|| old_pair.tests().first().and_then(|test| test.story_path()))
             {
-                add_story(&story, &mut stories);
+                add_story(story, &mut stories);
             }
         }
+        let deleted_story_pair = if is_lintable_story_path(old_path) {
+            Some(match_tests_for_lint(
+                std::slice::from_ref(old_path),
+                &all_scenarios,
+            ))
+        } else {
+            None
+        };
+        let deleted_story_tests: HashSet<_> = deleted_story_pair
+            .iter()
+            .flat_map(|pairs| pairs.tests().iter().map(|test| test.path()))
+            .collect();
         for rec in &scenario_index {
-            let stem_match = old_story_slug.as_deref().is_some_and(|slug| {
-                rec.base_stem == slug || rec.base_stem.starts_with(&format!("{slug}."))
-            });
-            if stem_match
+            if deleted_story_tests.contains(rec.path.as_str())
                 || rec.explicit_story.as_deref() == Some(old_path.as_str())
                 || rec.prompt_refs.iter().any(|r| r == old_path)
             {
