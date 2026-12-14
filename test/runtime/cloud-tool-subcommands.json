@@ -1,0 +1,48 @@
+{
+  "entry_path": "prompts/cli/argument-parser.prompt.md",
+  "steps": [
+    {
+      "id": "help-codex",
+      "op": "parseArgv",
+      "input": {"argv": ["help", "codex"]},
+      "checks": {"1": [["result", "/helpPrefix", "contains", "codex"], ["result", "/helpPrefix", "not_contains", "claude"]]}
+    },
+    {
+      "id": "help-claude",
+      "op": "parseArgv",
+      "input": {"argv": ["help", "claude"]},
+      "checks": {"1": [["result", "/helpPrefix", "contains", "claude"], ["result", "/helpPrefix", "not_contains", "agy"]]}
+    },
+    {"id": "help-agy", "op": "parseArgv", "input": {"argv": ["help", "agy"]}, "checks": {"1": [["result", "/helpPrefix", "contains", "agy"], ["result", "/helpPrefix", "not_contains", "codex"]]}},
+    {
+      "id": "route-codex",
+      "op": "parseArgv",
+      "input": {"argv": ["codex", "exec", "--help", "--", "--version"]},
+      "checks": {"2": [["result", "/commandId", "=", "codex"], ["result", "/operands", "=", ["exec", "--help", "--", "--version"]]]}
+    },
+    {
+      "id": "route-claude",
+      "op": "parseArgv",
+      "input": {"argv": ["claude", "--version", "--", "--help"]},
+      "checks": {"2": [["result", "/commandId", "=", "claude"], ["result", "/operands", "=", ["--version", "--", "--help"]]]}
+    },
+    {
+      "id": "route-agy",
+      "op": "parseArgv",
+      "input": {"argv": ["agy", "--help", "--", "--version"]},
+      "checks": {"2": [["result", "/commandId", "=", "agy"], ["result", "/operands", "=", ["--help", "--", "--version"]]]}
+    },
+    {
+      "id": "wrapper-flags-reach-claude",
+      "op": "parseArgv",
+      "input": {"argv": ["claude", "--account=team", "--", "--pdd-help"]},
+      "checks": {"3": [["result", "/commandId", "=", "claude"], ["result", "/operands", "=", ["--account=team", "--", "--pdd-help"]]]}
+    },
+    {
+      "id": "accounts-codex",
+      "op": "parseArgv",
+      "input": {"argv": ["accounts", "codex", "--", "exec", "--version"]},
+      "checks": {"4": [["result", "/operands", "=", ["exec", "--version"]]]}
+    }
+  ]
+}
