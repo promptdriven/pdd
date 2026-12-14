@@ -125,9 +125,10 @@ The stranger test strips machine detail; the test-writer test stops you from cut
 - **100% Truth Rule.** A `.prompt.md` owns **100%** of its code file — never write half-prompts and never force whole-repo rewrites. Either adopt a small clean module (at most **3** external ports and no direct ORM/SDK singletons), extract a pure decision core into a new PDD file, or make a plain code fix with a failing-first test. Non-behavioral logs, metrics and traces do not need port mocks unless observability output is part of the user contract.
 - **Top-of-file ownership headers.** Put the ownership header in the first 4 KiB of every owned code file, after any required preamble (shebang, directive, build tag or license), followed by one blank line:
   - JS/TS/Go/Rust/C/Java: `// Prompt: prompts/<name>.prompt.md`
-  - Python/Shell/Ruby/YAML: `# Prompt: prompts/<name>.prompt.md`
+  - Python/Shell/Ruby/YAML/TOML/systemd `.service` and `.timer`/Caddyfile: `# Prompt: prompts/<name>.prompt.md`
+  - CSS: `/* Prompt: prompts/<name>.prompt.md */`
   - HTML/Markdown/XML: `<!-- Prompt: prompts/<name>.prompt.md -->` · MDX/JSX: `{/* Prompt: prompts/<name>.prompt.md */}`
-  - Commentless files (such as JSON): bind in root `pdd-bindings.json`. Only headers and `pdd-bindings.json` confer ownership.
+  - The owner line is the sole source of ownership. JSON, plain text, CSV, and binary files have no owner line and are ordinary unowned files.
 - **Hybrid Brownfield PRs.** A brownfield PR may pair prompt-owned PDD modules (100% Truth) with small surgical edits to unowned legacy wiring, routes, ORM adapters or migrations verified natively. Never give `.prompt.md` owners to tests (`test/`, `tests/`, `*.test.*`), fixtures, CI configs, manifests or docs.
 
 ## 3. Dependency declarations and `kind: native-only`

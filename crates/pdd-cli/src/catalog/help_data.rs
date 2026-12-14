@@ -42,6 +42,7 @@ pub const HELP_GROUPS: &[HelpGroup] = &[
         lines: &[
             "  pdd status [--files|--changed] See prompts, Stories, tests & changed files.",
             "  pdd owner <file...>            Show which prompt owns each file.",
+            "  pdd migrate                    Move the owner list into file comments.",
             "  pdd lint [TARGET...] [--diff]  Check prompts, Stories, SVG & diff offline.",
             "  pdd lint --ai [--diff]         AI prompt & Story review (recommended).",
             "  pdd draw [PATH...] [--check]   Render <stem>.prompt.svg visual cards.",
@@ -247,8 +248,8 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
         "owner" => Some(concat!(
             "Usage: pdd owner <file...> [--json]\n",
             "\n",
-            "Show which prompt owns each file using top-of-file `// Prompt:` headers\n",
-            "or pdd-bindings.json (offline, local files only).\n",
+            "Show which prompt owns each file using top-of-file `Prompt:` comments\n",
+            "(offline, local files only).\n",
             "\n",
             "Options:\n",
             "  --json   Print structured JSON ownership records.\n",
@@ -256,6 +257,12 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "Examples:\n",
             "  pdd owner src/app.rs                 Find the prompt owning src/app.rs\n",
             "  pdd owner src/a.rs src/b.rs --json   Inspect multiple files as JSON",
+        )),
+        "migrate" => Some(concat!(
+            "Usage: pdd migrate\n",
+            "\n",
+            "Move prompt owners from pdd-bindings.json into file comments. List files\n",
+            "that stay unowned and remove the list after saving the owner lines.",
         )),
         "lint" => Some(concat!(
             "Usage: pdd lint [TARGET...] [--diff [BASE]] [--base REF] [options]\n",

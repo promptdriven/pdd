@@ -41,7 +41,7 @@ Nora runs `pdd lint --graph` in a two-part repository. PDD lists the Git-visible
 
 ## Nodes, edges, and classification rules
 
-**Every node and edge comes strictly from existing repository artifacts with no invented syntax.** Facts are extracted only from Markdown links (including `#anchor` fragments), `kind: native-only` frontmatter, `pdd-bindings.json`, top-of-file ownership headers (`header_entries`), scenario `entry_path` and `story_path` fields, screen map JSON files when present, product tables (`product/map.md`, `product/plan.md`, `contracts/world.md`), and build manifests.
+**Every node and edge comes strictly from existing repository artifacts with no invented syntax.** Facts are extracted only from Markdown links (including `#anchor` fragments), `kind: native-only` frontmatter, top-of-file ownership headers (`header_entries`), scenario `entry_path` and `story_path` fields, screen map JSON files when present, product tables (`product/map.md`, `product/plan.md`, `contracts/world.md`), and build manifests.
 
 Paths inside `.pdd/` and `fixtures/` are skipped. Every node ID is its canonical repo-relative path, and contract node IDs never include `#anchor`. Files are classified in strict top-to-bottom priority:
 
@@ -57,7 +57,7 @@ Paths inside `.pdd/` and `fixtures/` are skipped. Every node ID is its canonical
 
 Unowned code files are omitted. Each node takes `title` from its first `# Heading`, `native_only` on prompts, `part` from the longest matching `product/map.md ## Parts` folder (code nodes inherit `part` when all owning prompts agree), and `build_module` on code nodes from the nearest `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, or `build.gradle[.kts]`.
 
-Edges are emitted only when both endpoints are nodes: `depends_prompt` (`## Dependencies` prompt links), `uses_contract` (`## Dependencies` contract links plus `anchor`), `uses_drawing` (any drawing link), `owns_code` (`via: bindings`, `header`, or `both`), `tests_scenario`, `verifies_story`, `maps`, and `world_writer` (from `contracts/world.md` `Key | Writer`). Duplicate `(from, to, kind, anchor)` edges collapse to one edge keeping the lowest `source_line`.
+Edges are emitted only when both endpoints are nodes: `depends_prompt` (`## Dependencies` prompt links), `uses_contract` (`## Dependencies` contract links plus `anchor`), `uses_drawing` (any drawing link), `owns_code` (`via: header`), `tests_scenario`, `verifies_story`, `maps`, and `world_writer` (from `contracts/world.md` `Key | Writer`). Duplicate `(from, to, kind, anchor)` edges collapse to one edge keeping the lowest `source_line`.
 
 For example: `prompts/orders.prompt.md` links `contracts/orders.md#order` on line 18 and again on line 42; the graph has one `contract` node `contracts/orders.md` and one `uses_contract` edge with `anchor: "order"` and `source_line: 18`.
 

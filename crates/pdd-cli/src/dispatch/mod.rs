@@ -495,6 +495,43 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     };
 
+    if matches!(
+        plan.local.as_str(),
+        "migrate" | "file-owner" | "status" | "runtime-check"
+    ) {
+        use pdd_core::ownership::migrate::{
+            has_owner_list, migrate, Migration, MigrationError, MIGRATION_REQUIRED,
+        };
+
+        let root = find_local_project_root(opts.cwd).unwrap_or_else(|| opts.cwd.to_path_buf());
+        if plan.local == "migrate" {
+            return match migrate(&root) {
+                Ok(Migration::NoList) => {
+                    let _ = write_stdout_epipe_safe("No pdd-bindings.json found.\n");
+                    0
+                }
+                Ok(Migration::Migrated { unowned }) => {
+                    for path in unowned {
+                        let _ = write_stdout_epipe_safe(&format!("Unowned: {path}\n"));
+                    }
+                    0
+                }
+                Err(MigrationError::Invalid(message)) => {
+                    write_stderr_safe(&format!("{message}\n"));
+                    2
+                }
+                Err(MigrationError::Write(message)) => {
+                    write_stderr_safe(&format!("{message}\n"));
+                    1
+                }
+            };
+        }
+        if has_owner_list(&root) {
+            write_stderr_safe(&format!("{MIGRATION_REQUIRED}\n"));
+            return 2;
+        }
+    }
+
     let is_json = plan.options.get("--json").is_some_and(OptionValue::is_flag)
         || argv.iter().any(|a| a == "--json");
     let quiet_cleanup_notice = is_json
