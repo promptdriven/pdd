@@ -19,8 +19,8 @@ pub use super::codex_session::{
 use super::codex_session::{
     acquire_pinned_codex_session_with_options, acquire_shared_codex_session_with_options,
     inspect_codex_invocation, normalize_writeback_under_lock, parse_codex_args,
-    release_pinned_codex_session, run_pdd_codex_logout, start_codex_heartbeat,
-    LOCAL_MCP_SUBCOMMANDS, LOCAL_OFFLINE_SUBCOMMANDS, NO_LEASE_SUBCOMMANDS,
+    release_pinned_codex_session, release_shared_codex_session_for_lease, run_pdd_codex_logout,
+    start_codex_heartbeat, LOCAL_MCP_SUBCOMMANDS, LOCAL_OFFLINE_SUBCOMMANDS, NO_LEASE_SUBCOMMANDS,
 };
 use super::seat_visibility::{resolve_codex_seat_notice, CodexSeatMeta, CodexSeatNoticeInput};
 use super::session::{
@@ -480,9 +480,10 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
     if session.pinned() {
         release_pinned_codex_session(&session, cwd, env);
     } else {
-        let _ = release_shared_codex_session(
+        let _ = release_shared_codex_session_for_lease(
             session.runtime_dir(),
             session.pid(),
+            session.lease_id(),
             cwd,
             env,
             Some(codex_bin),

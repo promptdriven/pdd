@@ -1257,15 +1257,41 @@ pub(crate) fn read_live_runtime_leases_in(
         if let Some(meta) =
             read_safe_json_regular_file(&shared_dir.join("lease.json"), expected_uid)
         {
-            let live_pids =
-                list_live_pids_read_only(&shared_dir.join("pids"), is_pid_alive, expected_uid);
-            if !live_pids.is_empty() {
-                results.push(build_runtime_lease_snapshot(
-                    &meta,
-                    "shared",
-                    false,
-                    live_pids.len(),
-                ));
+            if meta.get("invalidated").and_then(Value::as_bool) != Some(true) {
+                let pids_dir = shared_dir.join("pids");
+                let lease_id = meta
+                    .get("lease_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let live_pids: Vec<u32> =
+                    list_live_pids_read_only(&pids_dir, is_pid_alive, expected_uid)
+                        .into_iter()
+                        .filter(|&pid| match lease_id {
+                            Some(lid) => read_safe_json_regular_file(
+                                &pids_dir.join(pid.to_string()),
+                                expected_uid,
+                            )
+                            .and_then(|entry| {
+                                entry
+                                    .get("lease_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            })
+                            .is_none_or(|holder_lid| holder_lid == lid),
+                            None => true,
+                        })
+                        .collect();
+                if !live_pids.is_empty() {
+                    results.push(build_runtime_lease_snapshot(
+                        &meta,
+                        "shared",
+                        false,
+                        live_pids.len(),
+                    ));
+                }
             }
         }
     }
