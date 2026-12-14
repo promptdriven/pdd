@@ -9,8 +9,9 @@ use pdd_accounts::cli::format::{derive_email_base_label, next_disambiguated_labe
 use pdd_accounts::cli::import_auth::{detect_import_provider, read_claude_token_from_path};
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
 use pdd_accounts::cloud::classify::{
-    classify_lease_failure_text, classify_rate_limit_failure, is_reauth_required_account,
-    is_reauth_required_error, is_reauth_required_text, LeaseFailureKind,
+    classify_codex_exec_failure_stderr, classify_lease_failure_text, classify_rate_limit_failure,
+    is_reauth_required_account, is_reauth_required_error, is_reauth_required_text,
+    LeaseFailureKind,
 };
 use pdd_accounts::cloud::state::read_cloud_accounts_state;
 use pdd_accounts::config::codex_gateway::{
@@ -982,6 +983,34 @@ fn reauth_revocation_and_quota_messages_are_classified() {
     let revoked =
         CloudAccountsError::new("gateway_grant_revoked", "gateway_grant_revoked").with_status(403);
     assert!(!is_reauth_required_error(&revoked));
+}
+
+#[test]
+fn invalidated_refresh_token_error_code_requires_reauth() {
+    let error =
+        CloudAccountsError::new("OAuth error", "refresh_token_invalidated").with_status(400);
+    assert!(is_reauth_required_error(&error));
+}
+
+#[test]
+fn invalidated_refresh_token_error_text_requires_reauth() {
+    let text = "OAuth error: refresh_token_invalidated";
+    assert!(is_reauth_required_text(text));
+    assert_eq!(
+        classify_lease_failure_text(text),
+        LeaseFailureKind::ExplicitReauth
+    );
+}
+
+#[test]
+fn invalidated_refresh_token_in_codex_exec_stderr_requires_reauth() {
+    let failure = classify_codex_exec_failure_stderr(
+        "Starting Codex\nOAuth error: refresh_token_invalidated\n",
+    );
+    assert_eq!(
+        failure.map(|matched| matched.code()),
+        Some("reauth_required")
+    );
 }
 
 #[test]

@@ -557,6 +557,24 @@ fn probe_initial_codex_usage_if_unpopulated(
     acc
 }
 
+fn stop_imported_codex_daemon(source: &Path, env: &BTreeMap<String, String>) {
+    let Some(source_home) = source
+        .parent()
+        .filter(|_| source.file_name().is_some_and(|name| name == "auth.json"))
+    else {
+        return;
+    };
+    let managed_home = pdd_managed_codex_home(env);
+    let same_home = resolve_absolute(source_home) == resolve_absolute(&managed_home)
+        || fs::canonicalize(source_home)
+            .ok()
+            .zip(fs::canonicalize(&managed_home).ok())
+            .is_some_and(|(source, managed)| source == managed);
+    if !same_home {
+        stop_codex_app_server_daemon(source_home, env, None);
+    }
+}
+
 fn lease_and_sync_after_enroll(
     provider: &str,
     acc: &Value,
@@ -955,6 +973,26 @@ fn enroll_single_iteration(
                 }
             };
 
+            let (import_note, scrub_warning) = import_source_path
+                .as_deref()
+                .map(|source| {
+                    // Stop any daemon holding the source credentials before rewriting them.
+                    stop_imported_codex_daemon(source, env);
+                    let path = source.display();
+                    match scrub_imported_codex_source_refresh_token(source, env) {
+                        Ok(true) => (
+                            format!(" (scrubbed single-use refresh_token from {path} so local codex cannot invalidate Cloud refresh.)"),
+                            String::new(),
+                        ),
+                        Ok(false) => (String::new(), String::new()),
+                        Err(_) => (
+                            String::new(),
+                            format!("\nWarning: Could not clear refresh_token from {path}. Stock codex may sign this seat out if it refreshes the token."),
+                        ),
+                    }
+                })
+                .unwrap_or_default();
+
             let mut acc = created.get("account").cloned().unwrap_or_else(|| {
                 json!({
                     "account_id": created.get("account_id").and_then(Value::as_str).unwrap_or(&candidate_label),
@@ -983,36 +1021,6 @@ fn enroll_single_iteration(
 
             let lease_materialized =
                 lease_and_sync_after_enroll("codex", &acc, &candidate_label, cwd, env, now_ms);
-
-            let scrubbed_source = if mode == "import" && lease_materialized {
-                if let Some(ref src_path) = import_source_path {
-                    scrub_imported_codex_source_refresh_token(src_path, env).unwrap_or(false)
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            if scrubbed_source {
-                if let Some(ref src_path) = import_source_path {
-                    if let Some(src_home) = src_path.parent() {
-                        let managed_home = pdd_managed_codex_home(env);
-                        let mut same_home =
-                            resolve_absolute(src_home) == resolve_absolute(&managed_home);
-                        if !same_home {
-                            if let (Ok(rs), Ok(rm)) =
-                                (fs::canonicalize(src_home), fs::canonicalize(&managed_home))
-                            {
-                                same_home = rs == rm;
-                            }
-                        }
-                        if !same_home {
-                            stop_codex_app_server_daemon(src_home, env, None);
-                        }
-                    }
-                }
-            }
 
             let final_label = acc
                 .get("label")
@@ -1043,7 +1051,16 @@ fn enroll_single_iteration(
                     env,
                     &upload_invites,
                     loop_state.map(|ls| &mut ls.shared_keys),
-                )?
+                )
+                .map_err(|err| {
+                    if scrub_warning.is_empty() {
+                        return err;
+                    }
+                    CloudAccountsError::new(format!("{}{scrub_warning}", err.message()), err.code())
+                        .with_status(err.status())
+                        .with_payload(err.payload().cloned())
+                        .with_exit_code(err.exit_code())
+                })?
             };
             let share_suffix = format_share_suffix(&share_notes);
             let effective_interpreter = acc
@@ -1069,7 +1086,7 @@ fn enroll_single_iteration(
                     duplicate: true,
                     label: final_label.clone(),
                     message: format!(
-                        "Already enrolled as {final_label} — refreshed credentials. Existing shares remain active.{share_suffix}\n{interpreter_notice}"
+                        "Already enrolled as {final_label} — refreshed credentials. Existing shares remain active.{share_suffix}\n{interpreter_notice}{scrub_warning}"
                     ),
                 });
             }
@@ -1085,26 +1102,6 @@ fn enroll_single_iteration(
             } else {
                 format!("lease pending for {managed_disp}")
             };
-            let import_note = if scrubbed_source {
-                format!(
-                    " (scrubbed single-use refresh_token from {} so local codex cannot invalidate Cloud refresh.)",
-                    import_source_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
-                )
-            } else if mode == "import" && import_source_path.is_some() && !lease_materialized {
-                format!(
-                    " (left {} unscrubbed because local lease materialization did not complete.)",
-                    import_source_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
-                )
-            } else {
-                String::new()
-            };
-
             Ok(IterationOutcome {
                 exit_code: 0,
                 aborted: false,
@@ -1112,7 +1109,7 @@ fn enroll_single_iteration(
                 duplicate: false,
                 label: final_label.clone(),
                 message: format!(
-                    "Enrolled Codex account \"{final_label}\" in PDD Cloud ({identity_note}{mat_note}).{share_suffix}{import_note}\n{interpreter_notice}"
+                    "Enrolled Codex account \"{final_label}\" in PDD Cloud ({identity_note}{mat_note}).{share_suffix}{import_note}\n{interpreter_notice}{scrub_warning}"
                 ),
             })
         })();

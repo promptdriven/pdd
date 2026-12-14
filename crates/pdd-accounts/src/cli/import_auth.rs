@@ -582,9 +582,8 @@ pub fn scrub_imported_codex_source_refresh_token(
     env: &BTreeMap<String, String>,
 ) -> Result<bool, CloudAccountsError> {
     if let Some(dir) = auth_path.parent() {
-        let Ok(dir_st) = fs::symlink_metadata(dir) else {
-            return Ok(false);
-        };
+        let dir_st = fs::symlink_metadata(dir)
+            .map_err(|err| CloudAccountsError::new(err.to_string(), "io_error"))?;
         if dir_st.file_type().is_symlink() {
             return Err(CloudAccountsError::new(
                 format!(
@@ -595,26 +594,35 @@ pub fn scrub_imported_codex_source_refresh_token(
             ));
         }
         if !dir_st.file_type().is_dir() {
-            return Ok(false);
+            return Err(CloudAccountsError::new(
+                format!(
+                    "Codex credential parent is not a directory: {}",
+                    dir.display()
+                ),
+                "io_error",
+            ));
         }
     }
-    let Ok(st) = fs::symlink_metadata(auth_path) else {
-        return Ok(false);
-    };
+    let st = fs::symlink_metadata(auth_path)
+        .map_err(|err| CloudAccountsError::new(err.to_string(), "io_error"))?;
     let target_file = if st.file_type().is_symlink() {
         resolve_allowed_import_auth_file(auth_path, env, "rewrite")?
     } else if st.file_type().is_file() {
         auth_path.to_path_buf()
     } else {
-        return Ok(false);
+        return Err(CloudAccountsError::new(
+            format!(
+                "Codex credential path is not a regular file: {}",
+                auth_path.display()
+            ),
+            "io_error",
+        ));
     };
 
-    let Ok(raw_text) = fs::read_to_string(&target_file) else {
-        return Ok(false);
-    };
-    let Ok(mut parsed) = serde_json::from_str::<Value>(&raw_text) else {
-        return Ok(false);
-    };
+    let raw_text = fs::read_to_string(&target_file)
+        .map_err(|err| CloudAccountsError::new(err.to_string(), "io_error"))?;
+    let mut parsed = serde_json::from_str::<Value>(&raw_text)
+        .map_err(|err| CloudAccountsError::new(err.to_string(), "invalid_local_login"))?;
     let has_refresh = parsed
         .pointer("/tokens/refresh_token")
         .and_then(Value::as_str)
@@ -626,10 +634,9 @@ pub fn scrub_imported_codex_source_refresh_token(
     if let Some(tokens) = parsed.get_mut("tokens").and_then(Value::as_object_mut) {
         tokens.insert("refresh_token".to_string(), Value::String(String::new()));
     }
-    let text = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| "{}".to_string())
-    );
+    let mut text = serde_json::to_string_pretty(&parsed)
+        .map_err(|err| CloudAccountsError::new(err.to_string(), "invalid_local_login"))?;
+    text.push('\n');
     write_atomic_private(&target_file, text.as_bytes(), 0o700, 0o600)
         .map_err(|e| CloudAccountsError::new(e, "io_error"))?;
     Ok(true)
