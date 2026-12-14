@@ -75,17 +75,19 @@ Writer: prompts/cli/prompt-draw.prompt.md. Parsed structural spine of one `.prom
 | ports | array | yes | `<port>.<op>` names from `## External ports` and `## Port bindings`. |
 
 ### ScenarioSpec
-Writer: prompts/cli/scenario-compile.prompt.md. Authored Short JSON (`pdd.scenario.short.v1`) or compiled v1 (`prompt-runtime.program-scenario.v1`) scenario under `tests/` or `test/runtime/`.
+Writer: prompts/cli/scenario-compile.prompt.md. Authored grouped Short JSON under `tests/` or `test/runtime/`, with an in-memory `prompt-runtime.program-scenario.v1` representation for execution.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
-| schema_version | text | yes | `pdd.scenario.short.v1` or `prompt-runtime.program-scenario.v1`. |
-| story_path | text | no | Repo-relative Story path when not inferred from filename stem. |
+| schema_version | text | wire only | `prompt-runtime.program-scenario.v1`. Compatibility reads also accept the legacy `pdd.scenario.short.v1` header. |
+| story_path | text | wire only | Repository-relative Story path resolved by filename. |
 | entry_path | text | no | Default [PromptSpine](#promptspine) entry for steps omitting `entry_path`. |
 | initial_world | object | yes | Starting world object, optional `$seed` file, and `set` pointer overrides. |
 | simulation | object | no | Port bindings (`fixture.lookup`, `key-value.put`, `collection.merge`, `blob.write`, `port.write`); world writes must target keys in `contracts/world.md` or `initial_world`. |
 | steps | array | yes | Ordered `{ id, entry_path, op, input, checks, expected_error }` steps (warn above 15). |
-| criteria | object | no | Acceptance criteria map aligned verbatim with the paired Story. |
+| criteria | array | wire only | Criterion ID and text pairs from the paired Story for the checks in this document. |
+
+An authored step groups its check tuples or check objects by the exact bold name from its Story. Setup steps may omit checks. Each scenario has its own starting world. Sibling files supply exact coverage together.
 
 ### VerifyPath
 Writer: prompts/cli/prove.prompt.md. One verification recipe under `verify.checks` (alias `verify.paths`) in `pdd.json`.

@@ -4,6 +4,7 @@ pub mod calls;
 mod operations;
 pub mod schema;
 pub mod test_check;
+pub(crate) use test_check::exact_check;
 
 pub use calls::{parse_plain_markdown_calls, parse_plain_markdown_operations, PlainMarkdownCall};
 pub use operations::extract_prose_operations;
@@ -19,7 +20,7 @@ pub use test_check::{
 use crate::discovery::contract_cap::ContractCapCache;
 use crate::discovery::markdown_refs::prompt_prose_warning_line;
 use crate::discovery::{prompt_markdown_targets, read_prompt, PreflightProblem, PromptRead};
-use crate::scenario::checks::extract_story_criteria;
+use crate::scenario::extract_story_criteria;
 use crate::workspace::WorkspacePolicy;
 use calls::{parse_plain_markdown_ports, BUILTIN_STDLIB_PORTS, DEFAULT_STATE_PORTS};
 use pdd_infra::path::{posix_basename, posix_dirname};

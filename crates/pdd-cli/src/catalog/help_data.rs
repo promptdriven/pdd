@@ -42,7 +42,7 @@ pub const HELP_GROUPS: &[HelpGroup] = &[
         lines: &[
             "  pdd status [--files|--changed] See prompts, Stories, tests & changed files.",
             "  pdd owner <file...>            Show which prompt owns each file.",
-            "  pdd migrate                    Move the owner list into file comments.",
+            "  pdd migrate                    Move owner headers and name Story criteria.",
             "  pdd lint [TARGET...] [--diff]  Check prompts, Stories, SVG & diff offline.",
             "  pdd lint --ai [--diff]         AI prompt & Story review (recommended).",
             "  pdd draw [PATH...] [--check]   Render <stem>.prompt.svg visual cards.",
@@ -113,6 +113,7 @@ pub const HELP_PROMPTING_LINES: &[&str] = &[
     "2. Prompt: prompts/NAME.prompt.md — plain English rules + ## Dependencies.",
     "3. Story & Test: user_stories/STORY.md (## Acceptance criteria) +",
     "   tests/STORY.json (or tests/runtime/ when native tests live in tests/).",
+    "   Begin a criterion with **done-task** and group its checks under \"done-task\".",
     "4. Check: run pdd lint, pdd lint --ai (recommended), pdd test, and pdd run.",
     "5. Review: review each changed prompt in chat or GitHub PR review.",
     "6. Build & Prove: code from approved prompts, then run pdd prove.",
@@ -262,7 +263,8 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "Usage: pdd migrate\n",
             "\n",
             "Move prompt owners from pdd-bindings.json into file comments. List files\n",
-            "that stay unowned and remove the list after saving the owner lines.",
+            "that stay unowned and remove the list after saving the owner lines.\n",
+            "Convert older Story tests to grouped Short JSON with named criteria.",
         )),
         "lint" => Some(concat!(
             "Usage: pdd lint [TARGET...] [--diff [BASE]] [--base REF] [options]\n",

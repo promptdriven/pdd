@@ -505,14 +505,29 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
 
         let root = find_local_project_root(opts.cwd).unwrap_or_else(|| opts.cwd.to_path_buf());
         if plan.local == "migrate" {
-            return match migrate(&root) {
-                Ok(Migration::NoList) => {
-                    let _ = write_stdout_epipe_safe("No pdd-bindings.json found.\n");
-                    0
-                }
-                Ok(Migration::Migrated { unowned }) => {
-                    for path in unowned {
-                        let _ = write_stdout_epipe_safe(&format!("Unowned: {path}\n"));
+            use pdd_core::discovery::story_migrate;
+            let result = (|| {
+                let stories = story_migrate::prepare(&root)?;
+                let owners = migrate(&root)?;
+                let changed = stories.apply(&root)?;
+                Ok((owners, changed))
+            })();
+            return match result {
+                Ok((owners, changed)) => {
+                    match owners {
+                        Migration::NoList => {
+                            let _ = write_stdout_epipe_safe("No pdd-bindings.json found.\n");
+                        }
+                        Migration::Migrated { unowned } => {
+                            for path in unowned {
+                                let _ = write_stdout_epipe_safe(&format!("Unowned: {path}\n"));
+                            }
+                        }
+                    }
+                    if changed > 0 {
+                        let _ = write_stdout_epipe_safe(&format!(
+                            "Named Story criteria in {changed} files.\n"
+                        ));
                     }
                     0
                 }

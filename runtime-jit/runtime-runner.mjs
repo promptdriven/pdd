@@ -9,6 +9,8 @@ import fs, {
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
+import { Transform } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -533,48 +535,261 @@ function isReadOnlyOpenFlags(flags) {
   return false;
 }
 
+const storyCriterionName = item => /^\*\*([a-z0-9]+(?:-[a-z0-9]+)*)\*\*\s+/.exec(item?.text ?? '')?.[1];
+
+export function groupedSavedCase(runtime, source) {
+  const test = runtime.parseScenarioJson(source);
+  if (test?.schema_version !== 'prompt-runtime.program-scenario.v1' || !Array.isArray(test.criteria)) return null;
+  const names = new Map(test.criteria.map(item => [item.id, storyCriterionName(item)]));
+  if (!names.size || [...names.values()].some(name => !name)) return null;
+  for (const step of test.steps) {
+    const grouped = Object.create(null);
+    for (const check of step.checks ?? []) {
+      const name = names.get(check.criterion_id);
+      if (!name) throw new Error('Recorded check has no named Story criterion.');
+      delete check.criterion_id;
+      (grouped[name] ??= []).push(check);
+    }
+    for (const binding of step.simulation_overrides ?? []) {
+      const name = names.get(binding.criterion_id);
+      if (!name) throw new Error('Recorded override has no named Story criterion.');
+      binding.criterion_id = name;
+    }
+    if (Object.keys(grouped).length) step.checks = grouped;
+    else delete step.checks;
+  }
+  for (const key of ['schema_version', 'story_path', 'criteria', 'criteria_scope', 'check_exemptions']) delete test[key];
+  return runtime.stringifyScenarioJson(test, 2) + '\n';
+}
+
+// The managed client keeps custody of the pending case and holds its editor
+// handoff lease through publication. Project only the bytes of the new isolated
+// companion, while its private journal can still reconcile the original payload.
+export function namedCaseFiles(runtime, root) {
+  root = realpathSync(root);
+  const descriptors = new Map();
+  let pending;
+  const read = (fd, options) => {
+    const text = fs.readFileSync(fd, options);
+    const path = descriptors.get(fd);
+    if (typeof text !== 'string' || !path) return text;
+    if (path.endsWith('.transaction.json')) remember(text);
+    return pending && path === pending.path && text === pending.grouped ? pending.long : text;
+  };
+  function remember(text) {
+    let journal;
+    try {
+      journal = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (!journal?.isolated || typeof journal.after !== 'string' || typeof journal.path !== 'string'
+      || !/^(?:tests|test)(?:\/runtime)?\/[a-z0-9._-]+\.try-[a-z0-9-]+\.json$/i.test(journal.path)) return;
+    const grouped = groupedSavedCase(runtime, journal.after);
+    if (grouped) pending = { path: join(root, journal.path), long: journal.after, grouped };
+  }
+  return {
+    lstat: fs.lstatSync, stat: fs.fstatSync, sync: fs.fsyncSync, mkdir: fs.mkdirSync,
+    list: fs.readdirSync, rename: fs.renameSync, unlink: fs.unlinkSync, link: fs.linkSync,
+    realpath: fs.realpathSync, read,
+    open(path, flags, mode) {
+      const fd = fs.openSync(path, flags, mode);
+      descriptors.set(fd, path);
+      return fd;
+    },
+    close(fd) { descriptors.delete(fd); return fs.closeSync(fd); },
+    write(fd, text, ...options) {
+      const path = descriptors.get(fd) ?? '';
+      if (typeof text === 'string' && /\.transaction\.json\..*\.tmp$/.test(path)) remember(text);
+      if (pending && text === pending.long && dirname(path) === dirname(pending.path)
+        && basename(path).startsWith('.pdd-case-') && path.endsWith('.tmp')) {
+        return fs.writeFileSync(fd, pending.grouped, ...options);
+      }
+      return fs.writeFileSync(fd, text, ...options);
+    },
+  };
+}
+
+export function namedCaseInput(runtime, compiled, input = process.stdin) {
+  const scenarios = [];
+  for (const [path, text] of Object.entries(compiled)) {
+    if (!path.endsWith('.json')) continue;
+    const doc = runtime.parseScenarioJson(text);
+    const names = new Map((doc.criteria ?? []).filter(storyCriterionName).map(item => [storyCriterionName(item), item.id]));
+    if (names.size) scenarios.push({ path, story: doc.story_path, names });
+  }
+  if (!scenarios.length) return input;
+  function rewrite(line) {
+    try {
+      const message = JSON.parse(line);
+      const args = message.params?.arguments;
+      if (message.method !== 'tools/call' || message.params?.name !== 'try_save_case'
+        || !args || args.pending_id !== undefined) return line;
+      const selector = args.story?.replaceAll('\\', '/');
+      const candidates = scenarios.filter(({ path, story }) => !selector || selector === story
+        || selector === basename(story ?? '', '.md') || path.replaceAll('\\', '/').endsWith('/' + selector));
+      const ids = new Set(candidates.map(({ names }) => names.get(args.criterion_id)).filter(Boolean));
+      if (ids.size !== 1) {
+        const stories = new Set(candidates.map(entry => entry.story));
+        if (stories.size !== 1 || args.criterion_id !== undefined) return line;
+        args.criterion_id = 'choose-a-named-criterion';
+      } else {
+        args.criterion_id = [...ids][0];
+      }
+      return JSON.stringify(message);
+    } catch {
+      return line;
+    }
+  }
+  const decoder = new StringDecoder('utf8');
+  let pending = '';
+  return input.pipe(new Transform({
+    transform(chunk, _encoding, callback) {
+      pending += decoder.write(chunk);
+      const lines = pending.split('\n');
+      pending = lines.pop();
+      for (const line of lines) this.push(rewrite(line) + '\n');
+      callback();
+    },
+    flush(callback) {
+      pending += decoder.end();
+      if (pending) this.push(rewrite(pending));
+      callback();
+    },
+  }));
+}
+
+export function namedCriterionOutput(runtime, names, asJson, output = process.stdout) {
+  const mapId = id => typeof id === 'string' && Object.hasOwn(names, id) ? names[id] : id;
+  const rewriteRows = report => {
+    for (const row of report.rows ?? []) {
+      for (const criterion of Array.isArray(row.criteria) ? row.criteria : []) {
+        if (criterion && typeof criterion === 'object') {
+          if (Object.hasOwn(criterion, 'id')) criterion.id = mapId(criterion.id);
+          if (Object.hasOwn(criterion, 'criterion_id')) criterion.criterion_id = mapId(criterion.criterion_id);
+        }
+      }
+      for (const item of [...(row.criterion_coverage ?? []), ...(row.failed_checks ?? [])]) {
+        if (Object.hasOwn(item, 'criterion_id')) item.criterion_id = mapId(item.criterion_id);
+      }
+      if (Array.isArray(row.not_checked)) {
+        row.not_checked = row.not_checked.map(item => {
+          if (item && typeof item === 'object') {
+            item.criterion_id = mapId(item.criterion_id);
+            return item;
+          }
+          return mapId(item);
+        });
+      }
+    }
+  };
+  return {
+    write(chunk) {
+      const text = String(chunk);
+      if (asJson && typeof runtime.parseScenarioJson === 'function' && typeof runtime.stringifyScenarioJson === 'function') {
+        try {
+          const report = runtime.parseScenarioJson(text);
+          rewriteRows(report);
+          return output.write(runtime.stringifyScenarioJson(report) + '\n');
+        } catch {
+          return output.write(chunk);
+        }
+      }
+      return output.write(text.replace(/(\bcriterion )(ac-sha256-[a-f0-9]{48})(?=[: ,.)\s]|$)/gi,
+        (_, prefix, id) => prefix + mapId(id)));
+    },
+  };
+}
+
 export function installCompiledScenarioOverlay(compiledMap) {
   if (!compiledMap || typeof compiledMap !== 'object') return () => {};
   const entries = Object.entries(compiledMap);
   if (!entries.length) return () => {};
-  const overlayDir = mkdtempSync(join(tmpdir(), 'pdd-short-json-'));
-  const pathToTmp = new Map();
-  let idx = 0;
-  for (const [origPath, content] of entries) {
+  const stripVerbatim = path => path.startsWith('\\\\?\\UNC\\')
+    ? '\\\\' + path.slice(8)
+    : path.startsWith('\\\\?\\') ? path.slice(4) : path;
+  const documents = new Map();
+  for (const [originalPath, content] of entries) {
     if (typeof content !== 'string') continue;
-    const tmpPath = join(overlayDir, `s-${idx++}.json`);
-    writeFileSync(tmpPath, content, 'utf8');
-    pathToTmp.set(origPath, tmpPath);
-    pathToTmp.set(resolve(origPath), tmpPath);
-    try { pathToTmp.set(realpathSync(origPath), tmpPath); } catch { /* ok */ }
+    const bytes = Buffer.from(content, 'utf8');
+    for (const path of new Set([originalPath, stripVerbatim(originalPath)])) {
+      documents.set(path, bytes);
+      documents.set(resolve(path), bytes);
+      try { documents.set(realpathSync(path), bytes); } catch { /* Alias is unavailable. */ }
+    }
   }
-  if (!pathToTmp.size) {
-    rmSync(overlayDir, { recursive: true, force: true });
-    return () => {};
-  }
-  const mapPath = p => (typeof p === 'string' ? (pathToTmp.get(p) ?? pathToTmp.get(resolve(p)) ?? p) : p);
-  const origLstat = fs.lstatSync;
-  const origStat = fs.statSync;
-  const origOpen = fs.openSync;
-  const origReadFile = fs.readFileSync;
-  fs.lstatSync = function (p, opts) { return origLstat.call(this, mapPath(p), opts); };
-  fs.statSync = function (p, opts) { return origStat.call(this, mapPath(p), opts); };
-  fs.openSync = function (p, flags, mode) {
-    return origOpen.call(this, isReadOnlyOpenFlags(flags) ? mapPath(p) : p, flags, mode);
+  const open = new Map();
+  const names = ['lstatSync', 'statSync', 'fstatSync', 'openSync', 'closeSync', 'readSync', 'readFileSync'];
+  const original = Object.fromEntries(names.map(name => [name, fs[name]]));
+  const contentAt = path => {
+    if (typeof path !== 'string') return undefined;
+    const stripped = stripVerbatim(path);
+    const content = documents.get(path) ?? documents.get(resolve(path))
+      ?? documents.get(stripped) ?? documents.get(resolve(stripped));
+    if (content) return content;
+    try { return documents.get(realpathSync(path)); } catch { return undefined; }
   };
-  fs.readFileSync = function (p, opts) { return origReadFile.call(this, mapPath(p), opts); };
+  const sized = (stat, content) => {
+    if (stat?.isFile() && content) {
+      stat.size = typeof stat.size === 'bigint' ? BigInt(content.length) : content.length;
+    }
+    return stat;
+  };
+  fs.lstatSync = (path, options) => sized(original.lstatSync(path, options), contentAt(path));
+  fs.statSync = (path, options) => sized(original.statSync(path, options), contentAt(path));
+  fs.fstatSync = (fd, options) => sized(original.fstatSync(fd, options), open.get(fd)?.content);
+  fs.openSync = (path, flags, mode) => {
+    const fd = original.openSync(path, flags, mode);
+    const content = isReadOnlyOpenFlags(flags) && contentAt(path);
+    if (content && original.fstatSync(fd).isFile()) open.set(fd, { content, offset: 0 });
+    return fd;
+  };
+  fs.closeSync = fd => {
+    open.delete(fd);
+    return original.closeSync(fd);
+  };
+  fs.readSync = (fd, out, start, length, position) => {
+    const entry = open.get(fd);
+    if (!entry) return original.readSync(fd, out, start, length, position);
+    if (typeof start === 'object' || start === undefined) {
+      const options = start ?? {};
+      start = options.offset ?? 0;
+      length = options.length ?? out.byteLength - start;
+      position = options.position ?? null;
+    }
+    const at = position == null ? entry.offset : Number(position);
+    if (at >= entry.content.length) return 0;
+    const count = entry.content.copy(out, start, at, at + length);
+    if (position == null) entry.offset += count;
+    return count;
+  };
+  fs.readFileSync = (path, options) => {
+    const entry = open.get(path);
+    const content = entry?.content ?? contentAt(path);
+    if (!content) return original.readFileSync(path, options);
+    if (!entry) {
+      const flags = options?.flag ?? 'r';
+      if (!isReadOnlyOpenFlags(flags)) return original.readFileSync(path, options);
+      const fd = original.openSync(path, flags);
+      try {
+        if (!original.fstatSync(fd).isFile()) return original.readFileSync(fd, options);
+      } finally {
+        original.closeSync(fd);
+      }
+    }
+    const bytes = entry ? content.subarray(entry.offset) : content;
+    if (entry) entry.offset = content.length;
+    const encoding = typeof options === 'string' ? options : options?.encoding;
+    return encoding ? bytes.toString(encoding) : Buffer.from(bytes);
+  };
   syncBuiltinESMExports();
   let restored = false;
   const cleanup = () => {
     if (restored) return;
     restored = true;
     process.removeListener('exit', cleanup);
-    fs.lstatSync = origLstat;
-    fs.statSync = origStat;
-    fs.openSync = origOpen;
-    fs.readFileSync = origReadFile;
+    Object.assign(fs, original);
     syncBuiltinESMExports();
-    try { rmSync(overlayDir, { recursive: true, force: true }); } catch { /* ignore */ }
   };
   process.once('exit', cleanup);
   return cleanup;
@@ -1369,7 +1584,16 @@ async function main() {
   }
 
   let payload = {};
-  if (env.PDD_RUNTIME_PAYLOAD_FILE) {
+  if (env.PDD_RUNTIME_PAYLOAD_FD) {
+    const fd = Number(env.PDD_RUNTIME_PAYLOAD_FD);
+    try {
+      payload = JSON.parse(readFileSync(fd, 'utf8'));
+    } finally {
+      closeSync(fd);
+    }
+  } else if (env.PDD_RUNTIME_PAYLOAD_STDIN === '1') {
+    payload = JSON.parse(readFileSync(0, 'utf8'));
+  } else if (env.PDD_RUNTIME_PAYLOAD_FILE) {
     payload = JSON.parse(readFileSync(env.PDD_RUNTIME_PAYLOAD_FILE, 'utf8'));
   } else if (env.PDD_RUNTIME_PAYLOAD) {
     payload = JSON.parse(env.PDD_RUNTIME_PAYLOAD);
@@ -1393,6 +1617,33 @@ async function main() {
   });
 
   if (command === 'check') {
+    if (Object.keys(payload.criterion_names ?? {}).length) {
+      ports.stdout = namedCriterionOutput(mod, payload.criterion_names, payload.options?.['--json']);
+    }
+    let storyRows;
+    if (payload.report_story_results) {
+      const exitFor = ports.exitCodeFor;
+      ports.exitCodeFor = (rows, ...args) => {
+        storyRows = rows.map(row => ({
+          test: row.test,
+          state: row.state,
+          note_code: row.note?.code,
+          checks: row.checks,
+          report_url: row.report_url,
+          all_checks: (row.all_checks ?? []).map(check => ({
+            step_id: check.step_id, target: check.target, path: check.path,
+            criterion_id: check.criterion_id, passed: check.passed,
+          })),
+          failed_checks: (row.failed_checks ?? []).map(failure => ({
+            step_id: failure.step_id,
+            target: failure.target,
+            path: failure.path,
+            criterion_id: payload.criterion_names?.[failure.criterion_id] ?? failure.criterion_id,
+          })),
+        }));
+        return exitFor(rows, ...args);
+      };
+    }
     const code = await mod.runCheck(
       {
         cwd: payload.cwd ?? process.cwd(),
@@ -1407,6 +1658,7 @@ async function main() {
       },
       ports,
     );
+    if (storyRows) process.stderr.write(`pdd: internal Story results ${JSON.stringify(storyRows)}\n`);
     return typeof code === 'number' ? code : 0;
   }
 
@@ -1438,6 +1690,13 @@ async function main() {
   }
 
   if (command === 'mcp') {
+    if (payload.root && payload.compiled_scenarios && typeof mod.parseScenarioJson === 'function') {
+      ports.stdin = namedCaseInput(mod, payload.compiled_scenarios);
+      if (typeof mod.applyPendingCaseWithHandoff === 'function' && typeof mod.stringifyScenarioJson === 'function') {
+        ports.applyPendingCaseWithHandoff = (input, runtimePorts) =>
+          mod.applyPendingCaseWithHandoff(input, { ...runtimePorts, files: namedCaseFiles(mod, payload.root) });
+      }
+    }
     const code = await mod.runMcp(
       {
         cwd: payload.cwd ?? process.cwd(),

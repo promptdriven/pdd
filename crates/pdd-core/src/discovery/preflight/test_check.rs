@@ -4,9 +4,10 @@ use crate::discovery::markdown_refs::story_complexity_warning_line;
 use crate::discovery::preflight::schema::{show_str, show_value};
 use crate::discovery::preflight::{prompt_refusal, prompt_schema_refusals, PreflightCache};
 use crate::discovery::{read_text_file, PreflightProblem};
-use crate::scenario::checks::{extract_story_criteria, numbered_story_criteria, positional_index};
+use crate::scenario::checks::positional_index;
 use crate::scenario::exact_json::ExactJson;
 use crate::scenario::V1_SCENARIO_SCHEMA;
+use crate::scenario::{criterion_name, extract_story_criteria, numbered_story_criteria};
 use crate::workspace::WorkspacePolicy;
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -126,7 +127,7 @@ fn is_check_op_for(check: &Map<String, Value>, op: &str) -> bool {
     is_check_op(op) || (is_html_layout_check(check) && HTML_LAYOUT_OPS.contains(&op))
 }
 
-fn exact_check(check: &Map<String, Value>) -> bool {
+pub(crate) fn exact_check(check: &Map<String, Value>) -> bool {
     let op = check.get("op").and_then(Value::as_str).unwrap_or("");
     is_exact_op(op)
         || (check.contains_key("html") && op == "exists")
@@ -313,6 +314,8 @@ fn coverage_references<'a>(
 #[derive(Debug, Clone)]
 pub struct StoryCoverage {
     covered: Vec<bool>,
+    exact: Vec<bool>,
+    names: Vec<String>,
     pub authored: bool,
 }
 
@@ -321,16 +324,34 @@ impl StoryCoverage {
         for (covered, sibling) in self.covered.iter_mut().zip(&other.covered) {
             *covered |= sibling;
         }
+        for (covered, sibling) in self.exact.iter_mut().zip(&other.exact) {
+            *covered |= sibling;
+        }
         self.authored |= other.authored;
     }
 
-    pub fn unchecked(&self, story_path: &str) -> Option<PreflightProblem> {
-        let missing: Vec<_> = self
-            .covered
+    pub fn names(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.names
             .iter()
-            .enumerate()
-            .filter(|(_, covered)| !**covered)
-            .map(|(index, _)| format!("AC{}", index + 1))
+            .map(String::as_str)
+            .zip(self.covered.iter().copied())
+    }
+
+    pub fn unchecked(&self, story_path: &str) -> Option<PreflightProblem> {
+        self.unchecked_with(story_path, &self.covered)
+    }
+
+    pub fn missing_exact(&self, story_path: &str) -> Option<PreflightProblem> {
+        self.unchecked_with(story_path, &self.exact)
+    }
+
+    fn unchecked_with(&self, story_path: &str, coverage: &[bool]) -> Option<PreflightProblem> {
+        let missing: Vec<_> = self
+            .names
+            .iter()
+            .map(String::as_str)
+            .zip(coverage.iter().copied())
+            .filter_map(|(name, covered)| (!covered).then_some(name))
             .collect();
         if missing.is_empty() {
             return None;
@@ -1509,6 +1530,7 @@ fn check_test_inner(
 
     let mut assigned = vec![false; story.len()];
     let mut covered = vec![false; story.len()];
+    let mut exact_coverage = vec![false; story.len()];
     for criterion in criteria_arr {
         let id = criterion["id"].as_str().expect("resolved criterion ID");
         let text = criterion["text"].as_str().expect("resolved criterion text");
@@ -1519,10 +1541,19 @@ fn check_test_inner(
             .or_else(|| (0..story.len()).find(|&index| matches(index)))
             .expect("resolved criteria match the Story");
         assigned[index] = true;
-        covered[index] = exact.contains(id) || exemptions.contains(&id);
+        exact_coverage[index] = exact.contains(id);
+        covered[index] = exact_coverage[index] || exemptions.contains(&id);
     }
     *coverage = Some(StoryCoverage {
+        names: story
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                criterion_name(text).map_or_else(|| format!("AC{}", index + 1), str::to_string)
+            })
+            .collect(),
         covered,
+        exact: exact_coverage,
         authored: !scope.is_empty() || !exemptions.is_empty(),
     });
     Vec::new()

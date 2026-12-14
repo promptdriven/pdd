@@ -1156,6 +1156,13 @@ impl ExactJson {
         }
     }
 
+    pub(crate) fn as_array_mut(&mut self) -> Option<&mut Vec<Self>> {
+        match self {
+            Self::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_object_mut(&mut self) -> Option<&mut ExactObj> {
         match self {
             Self::Object(obj) => Some(obj),
