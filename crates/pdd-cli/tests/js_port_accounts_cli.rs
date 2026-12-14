@@ -3,8 +3,15 @@
 //! `test/pdd-agy.test.mjs`, and the `accounts codex` part of `test/cli-surface-e2e.test.mjs`).
 //! Every test uses a loopback fake PDD Cloud and fake tool scripts; never the real cloud.
 
+#[path = "parity/accounts/account_replacement.rs"]
+mod account_replacement;
+
+#[path = "parity/accounts/accounts_reauth.rs"]
+mod accounts_reauth;
+
 #[path = "parity/codex_import_scrub.rs"]
 mod codex_import_scrub;
+
 #[path = "parity/mock_lint.rs"]
 mod mock_lint;
 
@@ -177,134 +184,6 @@ fn seat(label: &str, fields: Value) -> Value {
     out
 }
 
-fn check_codex_import_scrub(already_enrolled: bool, refuse_scrub: bool) {
-    let temp = tempdir().unwrap();
-    let home = temp.path().join("home");
-    let source_home = if already_enrolled {
-        temp.path().join("imported-codex")
-    } else {
-        home.join(".codex")
-    };
-    fs::create_dir_all(&source_home).unwrap();
-    let source = source_home.join("auth.json");
-    let credentials = json!({
-        "tokens": {
-            "access_token": "fixture-access",
-            "refresh_token": "fixture-refresh",
-            "id_token": "fixture-id",
-            "account_id": "fixture-account"
-        }
-    });
-    fs::write(&source, credentials.to_string()).unwrap();
-
-    let state = temp.path().join("state");
-    let managed_auth = state.join("codex-home/auth.json");
-    let upload_source = source.clone();
-    let symlink_target = managed_auth.clone();
-    let cloud = FakeCloud::start(
-        move |req, _| match (req.method.as_str(), req.path.as_str()) {
-            ("POST", "/v1/accounts") => {
-                if refuse_scrub {
-                    fs::create_dir_all(symlink_target.parent().unwrap()).unwrap();
-                    fs::rename(&upload_source, &symlink_target).unwrap();
-                    std::os::unix::fs::symlink(&symlink_target, &upload_source).unwrap();
-                }
-                (
-                    200,
-                    json!({
-                        "account": seat("demo", json!({"state": "cooling", "five_hour_used_percent": 100})),
-                        "already_enrolled": already_enrolled
-                    }),
-                )
-            }
-            ("POST", "/v1/accounts/lease") if already_enrolled => {
-                (403, json!({"error": "lease_denied"}))
-            }
-            ("POST", "/v1/accounts/lease") => (200, json!({"state": "all_cooling"})),
-            _ => (404, json!({"error": "unexpected_request"})),
-        },
-    );
-    let codex = temp.path().join("codex");
-    let daemon_log = temp.path().join("daemon.log");
-    write_exec(
-        &codex,
-        "#!/bin/sh\nprintf '%s\\n' \"$CODEX_HOME\" \"$*\" > \"$DAEMON_LOG\"\n",
-    );
-    let env = env_map(&[
-        ("HOME", home.display().to_string()),
-        ("PDD_STATE_DIR", state.display().to_string()),
-        ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
-        ("PDD_TOKEN", "fixture-cloud-token".into()),
-        ("PDD_CODEX_BIN", codex.display().to_string()),
-        ("DAEMON_LOG", daemon_log.display().to_string()),
-    ]);
-    let mut args = vec![
-        "accounts",
-        "import",
-        "--provider",
-        "codex",
-        "--label",
-        "demo",
-    ];
-    if already_enrolled {
-        args.extend(["--from", source_home.to_str().unwrap()]);
-    }
-    let out = run(&args, temp.path(), &env);
-    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
-    assert!(
-        out.stdout.contains(if already_enrolled {
-            "Already enrolled as demo"
-        } else {
-            "lease pending"
-        }),
-        "{}",
-        out.stdout
-    );
-    assert!(cloud
-        .requests()
-        .iter()
-        .any(|req| req.method == "POST" && req.path == "/v1/accounts/lease"));
-    let source_after: Value = serde_json::from_slice(&fs::read(&source).unwrap()).unwrap();
-    if refuse_scrub {
-        let warning = format!(
-            "Warning: Could not clear refresh_token from {}. Stock codex may sign this seat out if it refreshes the token.",
-            source.display()
-        );
-        assert!(out.stdout.contains(&warning), "{}", out.stdout);
-        assert_eq!(fs::read_link(&source).unwrap(), managed_auth);
-        assert_eq!(source_after, credentials);
-    } else {
-        let mut expected = credentials;
-        expected["tokens"]["refresh_token"] = json!("");
-        assert_eq!(source_after, expected);
-    }
-    assert_eq!(
-        fs::read_to_string(daemon_log).unwrap(),
-        format!("{}\napp-server daemon stop\n", source_home.display())
-    );
-    assert!(!out.stdout.contains("fixture-refresh"));
-}
-
-#[test]
-fn codex_import_scrub_cooling_seat() {
-    check_codex_import_scrub(false, false);
-}
-
-#[test]
-fn codex_import_scrub_reenrolled_seat_after_lease_error() {
-    check_codex_import_scrub(true, false);
-}
-
-#[test]
-fn codex_import_scrub_warns_on_refusal() {
-    check_codex_import_scrub(false, true);
-}
-
-#[test]
-fn codex_import_scrub_warns_on_reenrollment_refusal() {
-    check_codex_import_scrub(true, true);
-}
-
 fn default_seats() -> Vec<Value> {
     vec![
         seat("extra", json!({ "provider": "extra" })),
@@ -386,6 +265,10 @@ impl TableFixture {
                 (501, json!({}))
             }
         });
+        Self::with_cloud(cloud)
+    }
+
+    fn with_cloud(cloud: FakeCloud) -> Self {
         let root = tempdir().unwrap();
         let state = root.path().join("state");
         fs::create_dir_all(&state).unwrap();
@@ -446,10 +329,36 @@ fn iso_re() -> Regex {
     Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}").unwrap()
 }
 
+/// The `--json` payload without the clock-dependent check-age fields, which must all be present.
+fn without_check_ages(mut payload: Value) -> Value {
+    for account in payload["accounts"].as_array_mut().unwrap() {
+        let obj = account.as_object_mut().unwrap();
+        for key in [
+            "quota_checked_at",
+            "quota_age_seconds",
+            "signin_verified_at",
+            "signin_age_seconds",
+            "stale",
+        ] {
+            assert!(obj.remove(key).is_some(), "{key}");
+        }
+    }
+    payload
+}
+
+/// A table row without its trailing `CHECKED` cell.
+fn before_checked(line: &str) -> &str {
+    line.rsplit_once("  quota ")
+        .map_or(line, |(head, _)| head)
+        .trim_end()
+}
+
+/// The row for `label`, without its trailing `CHECKED` cell.
 fn row<'a>(lines: &[&'a str], label: &str) -> &'a str {
     lines
         .iter()
         .find(|l| l.trim_start().starts_with(label))
+        .map(|l| before_checked(l))
         .unwrap_or_else(|| panic!("no row for {label}"))
 }
 
@@ -604,7 +513,10 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
     assert_match(claude, r"^ {4}Claude/GPT\s+27%\s+64%\s+Mon 12/14 16:49$");
     let main = row(&lines, "seat-a");
     assert_match(main, r"^  seat-a\s+you\s+ready$");
-    let index = lines.iter().position(|line| *line == main).unwrap();
+    let index = lines
+        .iter()
+        .position(|line| line.starts_with(main))
+        .unwrap();
     assert_eq!(&lines[index + 1..index + 3], &[gemini, claude]);
     let columns: Vec<_> = lines[0].match_indices("WEEK").map(|(i, _)| i).collect();
     for line in [gemini, claude] {
@@ -625,6 +537,11 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
 
     let json_text = fx.invoke(&["accounts", "list", "--json"], &[]);
     let payload: Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(
+        payload["accounts"][0]["quota_checked_at"],
+        "2026-12-08T03:00:00.000Z"
+    );
+    let payload = without_check_ages(payload);
     let mut expected = record;
     expected["interpreter_enabled"] = json!(false);
     expected["access_token_expires_at"] = json!("[redacted]");
@@ -779,7 +696,11 @@ fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
     let payload: Value = serde_json::from_str(&json_text).unwrap();
     let mut keys: Vec<&String> = payload.as_object().unwrap().keys().collect();
     keys.sort();
-    assert_eq!(keys, ["accounts", "active", "pending_invites"]);
+    assert_eq!(
+        keys,
+        ["accounts", "active", "list_source", "pending_invites"]
+    );
+    assert_eq!(payload["list_source"], "live");
     let left: [(Option<i64>, Option<i64>); 15] = [
         (None, None),
         (None, None),
@@ -812,10 +733,19 @@ fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
             r
         })
         .collect();
+    // The check-age fields depend on the clock: check them, then compare the rest.
+    let sign_in = &payload["accounts"][2];
+    assert_eq!(sign_in["signin_verified_at"], "2001-01-01T12:34:56.000Z");
+    assert_eq!(sign_in["stale"], true);
+    assert_eq!(payload["accounts"][0]["quota_checked_at"], Value::Null);
+    assert_eq!(payload["accounts"][0]["stale"], false);
+    let payload = without_check_ages(payload);
     assert_eq!(payload["accounts"], Value::Array(expected));
     assert_eq!(payload["pending_invites"], pending_invites());
     assert_eq!(payload["active"]["codex"]["account_id"], "default-cx");
-    assert_eq!(json_text, fx.invoke(&["accounts", "list", "--json"], &[]));
+    let again: Value =
+        serde_json::from_str(&fx.invoke(&["accounts", "list", "--json"], &[])).unwrap();
+    assert_eq!(payload, without_check_ages(again));
 
     let colored = run_on_pty(&["accounts"], &fx.cwd, &fx.env);
     for (value, color) in [
@@ -1466,6 +1396,89 @@ fn accounts_use_agy_emits_shell_quoted_command_and_help_surfaces_agy_selection()
 }
 
 #[test]
+fn accounts_cli_reports_label_collisions_on_stderr() {
+    let home = tempdir().unwrap();
+    for (args, reverse, owned_label, shared_provider) in [
+        (
+            &["accounts", "leave", "example-seat", "--provider", "codex"][..],
+            false,
+            "example-seat",
+            "codex",
+        ),
+        (
+            &["accounts", "remove", "example-seat", "--provider", "codex"][..],
+            true,
+            "example-seat",
+            "codex",
+        ),
+        (
+            &["accounts", "show", "EXAMPLE-SEAT"][..],
+            false,
+            "Example-Seat",
+            "codex",
+        ),
+        (
+            &["accounts", "leave", "example-seat"][..],
+            false,
+            "example-seat",
+            "claude",
+        ),
+    ] {
+        let mut accounts = [
+            seat(
+                owned_label,
+                json!({"account_id": "acc_owned", "is_owner": true}),
+            ),
+            seat(
+                "example-seat",
+                json!({"account_id": "acc_shared", "provider": shared_provider, "is_owner": false, "owner_login": "owner-b"}),
+            ),
+        ];
+        if reverse {
+            accounts.reverse();
+        }
+        let cloud = FakeCloud::start(move |req, _| {
+            if req.method == "GET" && req.path == "/v1/accounts" {
+                (200, json!({"accounts": accounts}))
+            } else {
+                (200, json!({"account": accounts[0]}))
+            }
+        });
+        let env = env_map(&[
+            ("HOME", home.path().display().to_string()),
+            ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+            ("PDD_TOKEN", "fixture-bearer".into()),
+            ("PDD_NO_UPDATE_CHECK", "1".into()),
+        ]);
+        let out = run(args, home.path(), &env);
+        assert_eq!(out.code, 2, "pdd {args:?}: {} {}", out.stdout, out.stderr);
+        assert!(out.stdout.is_empty(), "{}", out.stdout);
+        if shared_provider == "codex" {
+            assert!(out.stderr.contains("you (acc_owned)"), "{}", out.stderr);
+            assert!(
+                out.stderr.contains("owner-b (acc_shared)"),
+                "{}",
+                out.stderr
+            );
+            assert!(
+                out.stderr
+                    .ends_with(". Re-run with the intended account_id.\n"),
+                "{}",
+                out.stderr
+            );
+        } else {
+            assert_eq!(out.stderr, "Account label \"example-seat\" exists for multiple providers (codex, claude). Pass --provider codex or --provider claude.\n");
+        }
+        let requests = cloud.requests();
+        let routes: Vec<_> = requests
+            .iter()
+            .map(|req| (req.method.as_str(), req.path.as_str()))
+            .collect();
+        assert_eq!(routes, [("GET", "/v1/accounts")]);
+    }
+}
+
+#[test]
 fn accounts_show_and_list_keep_owner_email_visible_when_sign_in_is_required() {
     let active = seat(
         "custom-active",
@@ -1716,7 +1729,7 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         listing
             .stdout
             .lines()
-            .any(|l| l.contains("work-codex") && l.ends_with("  on")),
+            .any(|l| l.contains("work-codex") && before_checked(l).ends_with("  on")),
         "{}",
         listing.stdout
     );
@@ -1724,7 +1737,7 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         listing
             .stdout
             .lines()
-            .any(|l| l.contains("other-codex") && l.ends_with("  off")),
+            .any(|l| l.contains("other-codex") && before_checked(l).ends_with("  off")),
         "{}",
         listing.stdout
     );
@@ -1735,7 +1748,10 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         .nth(1)
         .expect("CLAUDE section");
     let claude_row = claude_section.lines().next().expect("CLAUDE row");
-    assert!(claude_row.ends_with("ready"), "{claude_row}");
+    assert!(
+        before_checked(claude_row).ends_with("ready"),
+        "{claude_row}"
+    );
     assert!(!listing.stdout.contains("Prompt Interpreter on:"));
     assert!(!listing.stdout.contains("Prompt Interpreter:"));
     assert!(!listing.stdout.contains("Private Prompt Interpreter"));
@@ -1766,7 +1782,7 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         listed
             .stdout
             .lines()
-            .any(|l| l.contains("work-codex") && l.ends_with("  off")),
+            .any(|l| l.contains("work-codex") && before_checked(l).ends_with("  off")),
         "{}",
         listed.stdout
     );

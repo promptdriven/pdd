@@ -292,6 +292,8 @@ fn accounts_list_falls_back_to_saved_list_when_refresh_keeps_failing() {
     assert!(!out.contains(STALE_LIST_NOTE), "the note goes to stderr");
     let parsed: Value = serde_json::from_str(&out).expect("stdout stays plain JSON");
     assert_eq!(parsed["accounts"][0]["label"], "cx-1");
+    // JSON readers see the fallback without reading stderr.
+    assert_eq!(parsed["list_source"], "saved");
 
     let (origin, seen) = scripted_server(Box::new(|_, _| {
         (401, None, json!({ "error": "unauthorized" }))

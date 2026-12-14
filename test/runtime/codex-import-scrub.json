@@ -352,7 +352,7 @@
           ["world", "/files/~1profiles~1rejected~1auth.json", "=", {"tokens": {"access_token": "fixture-access", "refresh_token": "fixture-refresh", "id_token": "fixture-id", "account_id": "local-demo"}}],
           ["calls", "fs.write", "=", 0],
           ["calls", "process.spawn", "=", 0],
-          ["calls", "/resources/login-pool-http-request", "=", 1]
+          ["calls", "/resources/accounts-cli-http-request", "=", 1]
         ]
       }
     },

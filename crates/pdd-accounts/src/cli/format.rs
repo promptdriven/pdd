@@ -3,9 +3,11 @@
 //! Quota and status formatting, account display state, JWT decoding, and label helpers
 //! matching `src/accounts/cli-format.mjs`.
 
-use crate::cloud::classify::{is_local_reauth_unresolved, is_reauth_required_account};
+use crate::cloud::classify::{account_reauth_recovered, is_reauth_required_account};
 pub(crate) use crate::cloud::state::{account_provider_email, normalize_provider_email};
-use crate::core::types::{base64url_decode, iso_from_epoch_ms, parse_iso_to_epoch_ms};
+use crate::core::types::{
+    base64url_decode, iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms,
+};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -125,29 +127,32 @@ pub fn has_unresolved_local_reauth(
     else {
         return false;
     };
-    let refreshed_iso = acc
-        .get("last_refresh_at")
-        .or_else(|| acc.get("refreshed_at"))
-        .and_then(Value::as_str);
-    if is_local_reauth_unresolved(Some(acc_id), refreshed_iso, local_reauth) {
-        return true;
-    }
-    if local_reauth.is_some_and(|m| m.get(acc_id).is_some_and(Value::is_object)) {
-        return false;
-    }
-    if let Some(active) = active_entry {
-        if active.get("account_id").and_then(Value::as_str) == Some(acc_id)
-            && active.get("state").and_then(Value::as_str) == Some("reauth_required")
-        {
-            let refreshed_ms = refreshed_iso.and_then(parse_iso_to_epoch_ms);
-            let leased_ms = active
-                .get("leased_at")
-                .and_then(Value::as_str)
-                .and_then(parse_iso_to_epoch_ms);
-            return !matches!((refreshed_ms, leased_ms), (Some(r), Some(l)) if r > l);
-        }
-    }
-    false
+    local_reauth
+        .and_then(|marks| marks.get(acc_id))
+        .filter(|mark| mark.is_object())
+        .map_or_else(
+            || {
+                matching_legacy_mark(active_entry, acc_id).is_some_and(|entry| {
+                    !account_reauth_recovered(
+                        Some(acc),
+                        None,
+                        &serde_json::json!({ "marked_at": entry.get("leased_at") }),
+                        now_epoch_ms(),
+                    )
+                })
+            },
+            |mark| !account_reauth_recovered(Some(acc), None, mark, now_epoch_ms()),
+        )
+}
+
+fn matching_legacy_mark<'a>(
+    active: Option<&'a Map<String, Value>>,
+    account_id: &str,
+) -> Option<&'a Map<String, Value>> {
+    active.filter(|entry| {
+        entry.get("account_id").and_then(Value::as_str) == Some(account_id)
+            && entry.get("state").and_then(Value::as_str) == Some("reauth_required")
+    })
 }
 
 pub fn account_display_state(
@@ -155,28 +160,142 @@ pub fn account_display_state(
     active_entry: Option<&Map<String, Value>>,
     local_reauth: Option<&Map<String, Value>>,
 ) -> String {
-    if is_reauth_required_account(acc) {
-        return "reauth_required".to_string();
-    }
-    let raw_state = acc
-        .get("state")
-        .and_then(Value::as_str)
+    display_account_state(acc, || {
+        has_unresolved_local_reauth(acc, active_entry, local_reauth)
+    })
+}
+
+/// Render a snapshot after reconciliation, or a saved response that cannot resolve marks.
+pub(crate) fn account_display_state_with_saved_marks(
+    acc: &Value,
+    active_entry: Option<&Map<String, Value>>,
+    local_reauth: Option<&Map<String, Value>>,
+) -> String {
+    display_account_state(acc, || {
+        acc["account_id"].as_str().is_some_and(|id| {
+            local_reauth.is_some_and(|marks| marks.contains_key(id))
+                || matching_legacy_mark(active_entry, id).is_some()
+        })
+    })
+}
+
+fn display_account_state(acc: &Value, locally_marked: impl FnOnce() -> bool) -> String {
+    let state = acc["state"]
+        .as_str()
         .map(str::trim)
-        .unwrap_or("");
-    if !raw_state.is_empty() && raw_state != "ready" {
-        return raw_state.to_string();
-    }
-    if has_unresolved_local_reauth(acc, active_entry, local_reauth) {
-        return "reauth_required".to_string();
-    }
-    if raw_state.is_empty() {
-        "ready".to_string()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ready");
+    if is_reauth_required_account(acc)
+        || (matches!(state, "ready" | "cooling" | "paused") && locally_marked())
+    {
+        "reauth_required".to_string()
     } else {
-        raw_state.to_string()
+        state.to_string()
     }
 }
 
 pub use crate::core::types::sanitize_status_text;
+
+/// A quota check older than this is `old`.
+pub const QUOTA_OLD_AFTER_MS: i64 = 15 * 60_000;
+/// With no known token expiry, a sign-in renewal older than this is `old`.
+pub const SIGNIN_OLD_AFTER_MS: i64 = 24 * 3_600_000;
+
+/// How long ago Cloud last checked a seat's quota and renewed its sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeatCheckAges {
+    quota_at: Option<i64>,
+    signin_at: Option<i64>,
+    now_ms: i64,
+    quota_old: bool,
+    signin_old: bool,
+}
+
+fn account_time(acc: &Value, key: &str) -> Option<i64> {
+    acc.get(key)
+        .and_then(Value::as_str)
+        .and_then(parse_iso_to_epoch_ms)
+}
+
+/// `45s`, `3m`, `2h`, `3d`: whole units rounded down; a future time counts as `0s`.
+pub fn format_compact_age(age_ms: i64) -> String {
+    let secs = age_ms.max(0) / 1000;
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3_600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3_600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+impl SeatCheckAges {
+    pub fn of(acc: &Value, now_ms: i64) -> Self {
+        let quota_at = account_time(acc, "quota_as_of");
+        let signin_at = acc
+            .get("last_refresh_at")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| acc.get("refreshed_at").and_then(Value::as_str))
+            .and_then(parse_iso_to_epoch_ms);
+        let quota_old = quota_at.is_some_and(|at| now_ms - at > QUOTA_OLD_AFTER_MS);
+        let signin_old =
+            signin_at.is_some_and(|at| match account_time(acc, "access_token_expires_at") {
+                Some(expires) => expires < now_ms,
+                None => now_ms - at > SIGNIN_OLD_AFTER_MS,
+            });
+        Self {
+            quota_at,
+            signin_at,
+            now_ms,
+            quota_old,
+            signin_old,
+        }
+    }
+
+    pub fn stale(&self) -> bool {
+        self.quota_old || self.signin_old
+    }
+
+    fn part(&self, name: &str, at: Option<i64>, old: bool) -> String {
+        match at {
+            None => format!("{name} unknown"),
+            Some(at) => {
+                let age = format_compact_age(self.now_ms - at);
+                if old {
+                    format!("{name} {age} old")
+                } else {
+                    format!("{name} {age}")
+                }
+            }
+        }
+    }
+
+    /// `quota 3m · sign-in 2h`, with `old` after a part that is too old.
+    pub fn text(&self) -> String {
+        format!(
+            "{} · {}",
+            self.part("quota", self.quota_at, self.quota_old),
+            self.part("sign-in", self.signin_at, self.signin_old)
+        )
+    }
+
+    /// Adds `quota_checked_at`, `quota_age_seconds`, `signin_verified_at`,
+    /// `signin_age_seconds` and `stale` to one JSON seat.
+    pub fn insert_json_fields(&self, obj: &mut Map<String, Value>) {
+        let time =
+            |at: Option<i64>| at.map_or(Value::Null, |at| Value::String(iso_from_epoch_ms(at)));
+        let age = |at: Option<i64>| {
+            at.map_or(Value::Null, |at| {
+                Value::from((self.now_ms - at).max(0) / 1000)
+            })
+        };
+        obj.insert("quota_checked_at".into(), time(self.quota_at));
+        obj.insert("quota_age_seconds".into(), age(self.quota_at));
+        obj.insert("signin_verified_at".into(), time(self.signin_at));
+        obj.insert("signin_age_seconds".into(), age(self.signin_at));
+        obj.insert("stale".into(), Value::Bool(self.stale()));
+    }
+}
 
 pub fn format_utc_timestamp(iso: Option<&str>) -> String {
     static SEC_RE: OnceLock<Regex> = OnceLock::new();
@@ -721,5 +840,216 @@ mod tests {
 
         let generic = format_agy_select_hint(None);
         assert!(generic.starts_with("Select an agy account with: pdd agy --account LABEL\n"));
+    }
+
+    mod check_ages {
+        use super::super::{account_display_state, format_compact_age, SeatCheckAges};
+        use crate::core::types::parse_iso_to_epoch_ms;
+        use serde_json::{json, Map, Value};
+
+        fn at(iso: &str) -> i64 {
+            parse_iso_to_epoch_ms(iso).unwrap()
+        }
+
+        #[test]
+        fn compact_ages_round_down_and_clamp_the_future() {
+            for (ms, text) in [
+                (-5_000, "0s"),
+                (45_999, "45s"),
+                (60_000, "1m"),
+                (3_599_999, "59m"),
+                (7_200_000, "2h"),
+                (86_399_999, "23h"),
+                (3 * 86_400_000, "3d"),
+            ] {
+                assert_eq!(format_compact_age(ms), text, "{ms}");
+            }
+        }
+
+        #[test]
+        fn old_quota_and_expired_sign_in_show_ages_and_old_markers() {
+            let now = at("2026-12-12T12:00:00Z");
+            let seat = json!({
+                "state": "cooling",
+                "quota_as_of": "2026-12-12T11:40:00Z",
+                "last_refresh_at": "2026-12-12T10:00:00Z",
+                "access_token_expires_at": "2026-12-12T11:00:00Z",
+            });
+            let ages = SeatCheckAges::of(&seat, now);
+            assert_eq!(ages.text(), "quota 20m old · sign-in 2h old");
+            assert!(ages.stale());
+
+            let fresh = json!({
+                "quota_as_of": "2026-12-12T11:57:00Z",
+                "last_refresh_at": "2026-12-12T10:00:00Z",
+                "access_token_expires_at": "2026-12-12T13:00:00Z",
+            });
+            let ages = SeatCheckAges::of(&fresh, now);
+            assert_eq!(ages.text(), "quota 3m · sign-in 2h");
+            assert!(!ages.stale());
+
+            // Exactly 15 minutes is not yet old; one second more is.
+            let edge = json!({ "quota_as_of": "2026-12-12T11:45:00Z" });
+            assert!(!SeatCheckAges::of(&edge, now).stale());
+            let past = json!({ "quota_as_of": "2026-12-12T11:44:59Z" });
+            assert_eq!(
+                SeatCheckAges::of(&past, now).text(),
+                "quota 15m old · sign-in unknown"
+            );
+        }
+
+        #[test]
+        fn sign_in_without_known_expiry_is_old_after_24_hours_and_unknown_is_never_old() {
+            let now = at("2026-12-12T12:00:00Z");
+            let day = json!({ "refreshed_at": "2026-12-11T12:00:00Z" });
+            assert_eq!(
+                SeatCheckAges::of(&day, now).text(),
+                "quota unknown · sign-in 1d"
+            );
+            let older = json!({ "last_refresh_at": null, "refreshed_at": "2026-12-11T11:59:59Z" });
+            assert_eq!(
+                SeatCheckAges::of(&older, now).text(),
+                "quota unknown · sign-in 1d old"
+            );
+            // A future token expiry keeps a 31-hour-old renewal fresh.
+            let long_token = json!({
+                "last_refresh_at": "2026-12-11T05:00:00Z",
+                "access_token_expires_at": "2026-12-20T05:00:00Z",
+            });
+            assert!(!SeatCheckAges::of(&long_token, now).stale());
+            let unknown = json!({
+                "quota_as_of": "not a time",
+                "access_token_expires_at": "2026-12-01T00:00:00Z",
+            });
+            let ages = SeatCheckAges::of(&unknown, now);
+            assert_eq!(ages.text(), "quota unknown · sign-in unknown");
+            assert!(!ages.stale());
+        }
+
+        #[test]
+        fn json_fields_give_times_whole_second_ages_and_null_when_unknown() {
+            let now = at("2026-12-12T12:00:00.900Z");
+            let seat = json!({
+                "quota_as_of": "2026-12-12T11:40:00Z",
+                "last_refresh_at": "2026-12-12T11:59:00+00:00",
+            });
+            let mut obj = Map::new();
+            SeatCheckAges::of(&seat, now).insert_json_fields(&mut obj);
+            assert_eq!(
+                Value::Object(obj),
+                json!({
+                    "quota_checked_at": "2026-12-12T11:40:00.000Z",
+                    "quota_age_seconds": 1200,
+                    "signin_verified_at": "2026-12-12T11:59:00.000Z",
+                    "signin_age_seconds": 60,
+                    "stale": true,
+                })
+            );
+            let mut obj = Map::new();
+            SeatCheckAges::of(&json!({}), now).insert_json_fields(&mut obj);
+            assert_eq!(
+                Value::Object(obj),
+                json!({
+                    "quota_checked_at": null,
+                    "quota_age_seconds": null,
+                    "signin_verified_at": null,
+                    "signin_age_seconds": null,
+                    "stale": false,
+                })
+            );
+        }
+
+        #[test]
+        fn cloud_recovery_requires_a_newer_renewal_without_a_refresh_error() {
+            let marks = Map::from_iter([(
+                "seat".into(),
+                json!({ "marked_at": "2026-12-12T11:30:00Z" }),
+            )]);
+            let older = "2026-12-12T10:00:00Z";
+            let newer = "2026-12-12T11:45:00Z";
+            for (renewal, quota, error, expected) in [
+                (older, newer, Value::Null, "reauth_required"),
+                (newer, older, Value::Null, "cooling"),
+                (newer, older, json!(" "), "cooling"),
+                (
+                    older,
+                    "2026-12-12T11:30:00Z",
+                    Value::Null,
+                    "reauth_required",
+                ),
+                (older, "unknown", Value::Null, "reauth_required"),
+                (newer, newer, json!("refresh_timeout"), "reauth_required"),
+                (
+                    newer,
+                    newer,
+                    json!("agy_oauth_invalid_grant"),
+                    "reauth_required",
+                ),
+            ] {
+                let account = json!({
+                    "account_id": "seat", "state": "cooling", "last_refresh_at": renewal,
+                    "quota_as_of": quota, "last_refresh_error": error
+                });
+                assert_eq!(
+                    account_display_state(&account, None, Some(&marks)),
+                    expected
+                );
+            }
+        }
+
+        #[test]
+        fn known_sign_in_problems_win_over_cooling_and_paused() {
+            let revoked = json!({
+                "account_id": "agy-1", "state": "cooling",
+                "last_refresh_error": "agy_oauth_invalid_grant",
+            });
+            assert_eq!(
+                account_display_state(&revoked, None, None),
+                "reauth_required"
+            );
+
+            let mut marks = Map::new();
+            marks.insert(
+                "agy-1".into(),
+                json!({ "marked_at": "2026-12-12T11:30:00Z" }),
+            );
+            for state in ["cooling", "paused"] {
+                let seat = json!({
+                    "account_id": "agy-1", "state": state,
+                    "last_refresh_at": "2026-12-12T10:00:00Z",
+                });
+                assert_eq!(
+                    account_display_state(&seat, None, Some(&marks)),
+                    "reauth_required",
+                    "{state}"
+                );
+            }
+            // A renewal after the mark clears it.
+            let renewed = json!({
+                "account_id": "agy-1", "state": "cooling",
+                "last_refresh_at": "2026-12-12T11:45:00Z",
+            });
+            assert_eq!(
+                account_display_state(&renewed, None, Some(&marks)),
+                "cooling"
+            );
+            // Other server states keep their word.
+            let revoked = json!({ "account_id": "agy-1", "state": "revoked" });
+            assert_eq!(
+                account_display_state(&revoked, None, Some(&marks)),
+                "revoked"
+            );
+            // A null `last_refresh_at` falls back to `refreshed_at`, like the CHECKED cell.
+            let fallback = json!({
+                "account_id": "agy-1", "state": "cooling",
+                "last_refresh_at": null, "refreshed_at": "2026-12-12T11:45:00Z",
+            });
+            assert_eq!(
+                account_display_state(&fallback, None, Some(&marks)),
+                "cooling"
+            );
+            let other = json!({ "account_id": "agy-2", "state": "cooling" });
+            assert_eq!(account_display_state(&other, None, Some(&marks)), "cooling");
+        }
     }
 }

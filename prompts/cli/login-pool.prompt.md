@@ -142,7 +142,10 @@ Distinguishes short burst throttling from true quota exhaustion using error `tex
 
 - True quota exhaustion or a window at `100%` classifies as `"quota_exhausted"`.
 - Non-rate-limit failures classify as `"none"`.
-- Explicit upstream reauth failures mark the seat `reauth_required` in non-secret `accounts-state.json` and skip it. Borrower `gateway_grant_revoked` or `share_revoked` rotates cleanly without tainting the seat.
+- Confirmed upstream codes such as `token_revoked`, `invalid_grant`, `refresh_token_reused`, `refresh_token_invalidated`, `oauth_not_allowed_for_organization`, and `reauth_required` mark the seat `reauth_required` in non-secret `accounts-state.json` and skip the seat. Borrower codes `gateway_grant_revoked` and `share_revoked` rotate without marking the seat.
+- Match current codes in structured error fields and actual provider error lines. The supported provider prefixes are `agy`, `codex`, and `claude`, each optionally followed by `_oauth`. For example, `agy_oauth_invalid_grant` and `codex_reauth_required` qualify. Diagnostic fields such as `previous_error` and replies with transient HTTP `429` or `5xx` status leave the seat's reauth classification alone.
+- When `last_refresh_error` is absent, `null`, or blank, a confirmed sign-in renewal clears the mark. If Cloud reported a renewal time alongside the rejection, a later valid renewal must be strictly newer than that Cloud time. Otherwise it must be more than two minutes after the local mark to allow for clock skew. A renewal more than 30 seconds ahead of the current workstation time is ineligible. A quota check alone gives no recovery evidence. For example, when this machine marks a seat at 11:30 and Cloud reports 10:00 as its last renewal, Cloud's later 11:29 renewal can clear the mark even though its clock is behind.
+- When Cloud accepts credentials for a seat, clear that seat's local sign-in mark and retire its saved `reauth_required` status. Keep the cooling pin for the same seat while it is still cooling.
 
 For example: Codex hits HTTP `429` while its 5-hour window is `35%` and its 7-day window is `60%`. `classify_rate_limit_failure` returns `{ classification: "burst_rate_limit" }` so the session stays on the same seat.
 
@@ -150,7 +153,7 @@ For example: Codex hits HTTP `429` while its 5-hour window is `35%` and its 7-da
 
 **An upstream Cloud error with code `refresh_token_invalidated` requires fresh sign-in and returns `true`, even with HTTP `400`.** Treat it like `refresh_token_reused`, `refresh_token_expired`, `token_revoked`, `invalid_grant`, `oauth_not_allowed_for_organization`, and `reauth_required`.
 
-Use the current error code and structured current error fields. On HTTP `429` or `5xx`, require explicit reauth in those fields before marking the seat. For example, HTTP `503` with `service_unavailable` or HTTP `429` with `rate_limit_exceeded` each returns `false` when only `previous_error` contains `refresh_token_invalidated`.
+Use the current error code and structured current error fields. HTTP `429` and `5xx` leave the seat’s reauth classification alone. For example, HTTP `503` with `service_unavailable` or HTTP `429` with `rate_limit_exceeded` each returns `false` when only `previous_error` contains `refresh_token_invalidated`.
 
 ### `is_reauth_required_text`
 
