@@ -11,8 +11,8 @@ use super::codex_session::{
     CodexRuntimeSession,
 };
 use super::session::{
-    is_auto_fail_open_lease_error, spawn_wrapped_binary_tee, CapturedStdinState, TeeStdinMode,
-    WrapperSignalGuard,
+    is_auto_fail_open_lease_error, spawn_wrapped_binary_tee, write_misplaced_wrapper_flag_hint,
+    CapturedStdinState, TeeStdinMode, WrapperSignalGuard,
 };
 use crate::cloud::classify::{
     extract_rate_limit_report, CodexExecFailureKind, CodexExecFailureMatch,
@@ -313,6 +313,7 @@ fn wait_for_captured_stdin(
 pub(super) struct CodexExecRunContext<'a> {
     pub codex_bin: &'a str,
     pub codex_args: &'a [String],
+    pub misplaced_flag: Option<&'static str>,
     pub cwd: &'a Path,
     pub env: &'a BTreeMap<String, String>,
     pub passthrough_env: &'a BTreeMap<String, String>,
@@ -411,6 +412,14 @@ pub(super) fn run_codex_exec_with_failover(
 
         let Some(failure) = res.classified_failure().cloned() else {
             release_session(&session, ctx.cwd, ctx.env, ctx.codex_bin);
+            write_misplaced_wrapper_flag_hint(
+                stderr,
+                "codex",
+                ctx.misplaced_flag,
+                res.exit_code(),
+                res.spawn_error(),
+                ctx.sig_guard.received_signal_name(),
+            );
             return res.exit_code();
         };
 
@@ -435,6 +444,14 @@ pub(super) fn run_codex_exec_with_failover(
                 &[],
             );
             let _ = writeln!(stderr, "{msg}");
+            write_misplaced_wrapper_flag_hint(
+                stderr,
+                "codex",
+                ctx.misplaced_flag,
+                res.exit_code(),
+                res.spawn_error(),
+                ctx.sig_guard.received_signal_name(),
+            );
             return res.exit_code();
         }
 
@@ -456,6 +473,14 @@ pub(super) fn run_codex_exec_with_failover(
                 &[],
             );
             let _ = writeln!(stderr, "{msg}");
+            write_misplaced_wrapper_flag_hint(
+                stderr,
+                "codex",
+                ctx.misplaced_flag,
+                res.exit_code(),
+                res.spawn_error(),
+                ctx.sig_guard.received_signal_name(),
+            );
             return res.exit_code();
         }
 
@@ -468,6 +493,14 @@ pub(super) fn run_codex_exec_with_failover(
                 &[],
             );
             let _ = writeln!(stderr, "{msg}");
+            write_misplaced_wrapper_flag_hint(
+                stderr,
+                "codex",
+                ctx.misplaced_flag,
+                res.exit_code(),
+                res.spawn_error(),
+                ctx.sig_guard.received_signal_name(),
+            );
             return res.exit_code();
         }
 
@@ -481,6 +514,14 @@ pub(super) fn run_codex_exec_with_failover(
                 &[],
             );
             let _ = writeln!(stderr, "{msg}");
+            write_misplaced_wrapper_flag_hint(
+                stderr,
+                "codex",
+                ctx.misplaced_flag,
+                res.exit_code(),
+                res.spawn_error(),
+                ctx.sig_guard.received_signal_name(),
+            );
             return res.exit_code();
         }
 
@@ -537,6 +578,14 @@ pub(super) fn run_codex_exec_with_failover(
                             redact_secrets(se, &[])
                         );
                     }
+                    write_misplaced_wrapper_flag_hint(
+                        stderr,
+                        "codex",
+                        ctx.misplaced_flag,
+                        fb.exit_code(),
+                        fb.spawn_error(),
+                        ctx.sig_guard.received_signal_name(),
+                    );
                     return fb.exit_code();
                 }
                 let err_code = normalize_structured_code(lease_err.code());

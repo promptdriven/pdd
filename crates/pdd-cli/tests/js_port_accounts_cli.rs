@@ -9,6 +9,10 @@ mod account_replacement;
 #[path = "parity/accounts/accounts_reauth.rs"]
 mod accounts_reauth;
 
+#[cfg(unix)]
+#[path = "parity/accounts/wrapper_flag_ordering_hint.rs"]
+mod wrapper_flag_ordering_hint;
+
 #[path = "parity/codex_import_scrub.rs"]
 mod codex_import_scrub;
 
