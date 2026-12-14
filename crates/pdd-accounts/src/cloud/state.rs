@@ -10,15 +10,16 @@ use crate::core::types::{
     base64url_decode, iso_from_epoch_ms, now_epoch_ms, scrypt_derive, CLOUD_PROVIDERS,
 };
 use pdd_infra::fs_safe::{
-    current_uid, is_path_at_or_inside, open_options_nofollow, read_json_object_quiet,
-    resolve_absolute, resolve_pdd_state_base, write_atomic_private,
+    create_private_dir_atomic, current_uid, is_path_at_or_inside, open_options_mode,
+    open_options_nofollow, read_json_object_quiet, resolve_absolute, resolve_pdd_state_base,
+    write_atomic_private,
 };
 use pdd_infra::redact::{redact_secrets, remember_secret, remember_secrets_from_json};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -67,6 +68,24 @@ fn account_email_metadata(account: &Value) -> Option<Value> {
 
 pub(in crate::cloud) fn accounts_state_path(env: &BTreeMap<String, String>) -> PathBuf {
     resolve_pdd_state_base(env).join("accounts-state.json")
+}
+
+/// Lock the stable sibling file, since saving state replaces the JSON inode.
+pub(crate) fn lock_cloud_accounts_state(env: &BTreeMap<String, String>) -> std::io::Result<File> {
+    let base = resolve_pdd_state_base(env);
+    create_private_dir_atomic(&base, true)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    open_options_mode(&mut options, 0o600);
+    open_options_nofollow(&mut options);
+    let lock = options.open(base.join("accounts-state.lock"))?;
+    if !lock.metadata()?.is_file() {
+        return Err(std::io::Error::other(
+            "accounts state lock must be a regular file",
+        ));
+    }
+    lock.lock()?;
+    Ok(lock)
 }
 
 pub fn pdd_managed_codex_home(env: &BTreeMap<String, String>) -> PathBuf {
@@ -488,7 +507,13 @@ fn normalize_reauth_map(source: Option<&Value>) -> Map<String, Value> {
                         .and_then(Value::as_str)
                         .map(|s| Value::String(s.to_string()))
                         .unwrap_or(Value::Null);
-                    reauth.insert(acc_id.clone(), json!({ "marked_at": marked_at }));
+                    let mut entry = json!({ "marked_at": marked_at });
+                    for key in ["recorded_at", "last_refresh_at"] {
+                        if let Some(time) = m.get(key).and_then(Value::as_str) {
+                            entry[key] = json!(time);
+                        }
+                    }
+                    reauth.insert(acc_id.clone(), entry);
                 }
             }
         }
@@ -737,7 +762,7 @@ impl CloudAccountsState {
         if self
             .reauth
             .get(id)
-            .is_some_and(|mark| account_reauth_recovered(Some(account), None, mark))
+            .is_some_and(|mark| account_reauth_recovered(Some(account), None, mark, now_epoch_ms()))
         {
             self.clear_account_reauth(id, account);
         }
@@ -775,6 +800,9 @@ impl CloudAccountsState {
 
 pub(crate) fn record_account_sign_in(account: &Value, env: &BTreeMap<String, String>, now_ms: i64) {
     let Some(account_id) = account["account_id"].as_str().filter(|id| !id.is_empty()) else {
+        return;
+    };
+    let Ok(_lock) = lock_cloud_accounts_state(env) else {
         return;
     };
     let mut current = read_cloud_accounts_state(env);
@@ -820,7 +848,9 @@ pub fn mark_local_account_reauth_required(
     if account_id.is_empty() {
         return None;
     }
-    let now_iso = iso_from_epoch_ms(now_ms.unwrap_or_else(now_epoch_ms));
+    let _lock = lock_cloud_accounts_state(env).ok()?;
+    let recorded_ms = now_epoch_ms();
+    let now_iso = iso_from_epoch_ms(now_ms.unwrap_or(recorded_ms));
     let saved = read_cloud_accounts_state(env);
     let mut next_active = saved.active.clone();
     for entry in next_active.values_mut() {
@@ -836,7 +866,13 @@ pub fn mark_local_account_reauth_required(
         }
     }
     let mut next_reauth = saved.reauth.clone();
-    next_reauth.insert(account_id.to_string(), json!({ "marked_at": now_iso }));
+    next_reauth.insert(
+        account_id.to_string(),
+        json!({
+            "marked_at": now_iso,
+            "recorded_at": iso_from_epoch_ms(recorded_ms),
+        }),
+    );
     write_cloud_accounts_state(
         &StateUpdate {
             enrolled: saved.enrolled,
@@ -1054,7 +1090,8 @@ pub fn save_active_lease_metadata(
     let account_id = acc.get("account_id")?.as_str()?;
     let current = read_cloud_accounts_state(env);
     let prev = current.active_for(provider);
-    let now_iso = iso_from_epoch_ms(opts.now_ms.unwrap_or_else(now_epoch_ms));
+    let now_ms = opts.now_ms.unwrap_or_else(now_epoch_ms);
+    let now_iso = iso_from_epoch_ms(now_ms);
 
     let lease_refresh_at = lease
         .get("last_refresh_at")
@@ -1094,6 +1131,7 @@ pub fn save_active_lease_metadata(
         Some(account),
         lease_refresh_at,
         Some(&current.reauth),
+        now_ms,
     );
     let reply_state = acc
         .get("state")

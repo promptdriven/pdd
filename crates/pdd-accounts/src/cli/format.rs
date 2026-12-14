@@ -3,9 +3,11 @@
 //! Quota and status formatting, account display state, JWT decoding, and label helpers
 //! matching `src/accounts/cli-format.mjs`.
 
-use crate::cloud::classify::{is_account_reauth_unresolved, is_reauth_required_account};
+use crate::cloud::classify::{account_reauth_recovered, is_reauth_required_account};
 pub(crate) use crate::cloud::state::{account_provider_email, normalize_provider_email};
-use crate::core::types::{base64url_decode, iso_from_epoch_ms, parse_iso_to_epoch_ms};
+use crate::core::types::{
+    base64url_decode, iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms,
+};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -125,30 +127,32 @@ pub fn has_unresolved_local_reauth(
     else {
         return false;
     };
-    let refreshed_iso = acc
-        .get("last_refresh_at")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| acc.get("refreshed_at").and_then(Value::as_str));
-    if is_account_reauth_unresolved(acc_id, Some(acc), None, local_reauth) {
-        return true;
-    }
-    if local_reauth.is_some_and(|m| m.get(acc_id).is_some_and(Value::is_object)) {
-        return false;
-    }
-    if let Some(active) = active_entry {
-        if active.get("account_id").and_then(Value::as_str) == Some(acc_id)
-            && active.get("state").and_then(Value::as_str) == Some("reauth_required")
-        {
-            let refreshed_ms = refreshed_iso.and_then(parse_iso_to_epoch_ms);
-            let leased_ms = active
-                .get("leased_at")
-                .and_then(Value::as_str)
-                .and_then(parse_iso_to_epoch_ms);
-            return !matches!((refreshed_ms, leased_ms), (Some(r), Some(l)) if r > l);
-        }
-    }
-    false
+    local_reauth
+        .and_then(|marks| marks.get(acc_id))
+        .filter(|mark| mark.is_object())
+        .map_or_else(
+            || {
+                matching_legacy_mark(active_entry, acc_id).is_some_and(|entry| {
+                    !account_reauth_recovered(
+                        Some(acc),
+                        None,
+                        &serde_json::json!({ "marked_at": entry.get("leased_at") }),
+                        now_epoch_ms(),
+                    )
+                })
+            },
+            |mark| !account_reauth_recovered(Some(acc), None, mark, now_epoch_ms()),
+        )
+}
+
+fn matching_legacy_mark<'a>(
+    active: Option<&'a Map<String, Value>>,
+    account_id: &str,
+) -> Option<&'a Map<String, Value>> {
+    active.filter(|entry| {
+        entry.get("account_id").and_then(Value::as_str) == Some(account_id)
+            && entry.get("state").and_then(Value::as_str) == Some("reauth_required")
+    })
 }
 
 pub fn account_display_state(
@@ -156,27 +160,37 @@ pub fn account_display_state(
     active_entry: Option<&Map<String, Value>>,
     local_reauth: Option<&Map<String, Value>>,
 ) -> String {
-    if is_reauth_required_account(acc) {
-        return "reauth_required".to_string();
-    }
-    let raw_state = acc
-        .get("state")
-        .and_then(Value::as_str)
+    display_account_state(acc, || {
+        has_unresolved_local_reauth(acc, active_entry, local_reauth)
+    })
+}
+
+/// Render a snapshot after reconciliation, or a saved response that cannot resolve marks.
+pub(crate) fn account_display_state_with_saved_marks(
+    acc: &Value,
+    active_entry: Option<&Map<String, Value>>,
+    local_reauth: Option<&Map<String, Value>>,
+) -> String {
+    display_account_state(acc, || {
+        acc["account_id"].as_str().is_some_and(|id| {
+            local_reauth.is_some_and(|marks| marks.contains_key(id))
+                || matching_legacy_mark(active_entry, id).is_some()
+        })
+    })
+}
+
+fn display_account_state(acc: &Value, locally_marked: impl FnOnce() -> bool) -> String {
+    let state = acc["state"]
+        .as_str()
         .map(str::trim)
-        .unwrap_or("");
-    // A known local sign-in mark wins over `ready`, `cooling` and `paused`.
-    if matches!(raw_state, "" | "ready" | "cooling" | "paused")
-        && has_unresolved_local_reauth(acc, active_entry, local_reauth)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ready");
+    if is_reauth_required_account(acc)
+        || (matches!(state, "ready" | "cooling" | "paused") && locally_marked())
     {
-        return "reauth_required".to_string();
-    }
-    if !raw_state.is_empty() && raw_state != "ready" {
-        return raw_state.to_string();
-    }
-    if raw_state.is_empty() {
-        "ready".to_string()
+        "reauth_required".to_string()
     } else {
-        raw_state.to_string()
+        state.to_string()
     }
 }
 
@@ -946,7 +960,7 @@ mod tests {
         }
 
         #[test]
-        fn cloud_recovery_requires_a_newer_check_without_a_refresh_error() {
+        fn cloud_recovery_requires_a_newer_renewal_without_a_refresh_error() {
             let marks = Map::from_iter([(
                 "seat".into(),
                 json!({ "marked_at": "2026-12-12T11:30:00Z" }),
@@ -954,9 +968,9 @@ mod tests {
             let older = "2026-12-12T10:00:00Z";
             let newer = "2026-12-12T11:45:00Z";
             for (renewal, quota, error, expected) in [
-                (older, newer, Value::Null, "cooling"),
+                (older, newer, Value::Null, "reauth_required"),
                 (newer, older, Value::Null, "cooling"),
-                (older, newer, json!(" "), "cooling"),
+                (newer, older, json!(" "), "cooling"),
                 (
                     older,
                     "2026-12-12T11:30:00Z",

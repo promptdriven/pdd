@@ -274,7 +274,7 @@ fn handle_http(
         let mut cloud = captured.lock().unwrap();
         cloud.accepts += 1;
         let mut account = pool_account("acc_b", "pool-b");
-        account["quota_as_of"] = json!("2026-12-12T11:45:00Z");
+        account["last_refresh_at"] = json!("2026-12-12T11:45:00Z");
         cloud.pool.as_mut().unwrap().push(account.clone());
         respond_json(socket, json!({"account":account}));
     } else if path == "/v1/accounts" && !body.is_empty() {

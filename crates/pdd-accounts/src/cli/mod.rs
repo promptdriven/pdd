@@ -26,9 +26,10 @@ use enroll::{
     has_local_materialized_file, EnrollCommandInput,
 };
 use format::{
-    account_display_state, account_email_metadata, account_provider_email,
-    format_account_quota_summary, format_agy_select_hint, quote_shell_arg_portable, sanitize_label,
-    sanitize_status_text, with_left_percent_active_map, with_left_percent_fields, SeatCheckAges,
+    account_display_state, account_display_state_with_saved_marks, account_email_metadata,
+    account_provider_email, format_account_quota_summary, format_agy_select_hint,
+    quote_shell_arg_portable, sanitize_label, sanitize_status_text, with_left_percent_active_map,
+    with_left_percent_fields, SeatCheckAges,
 };
 use policy::{run_policy_command, PolicyCommandInput};
 use pty_rotate::run_interactive_codex_with_auto_rotate;
@@ -38,8 +39,8 @@ use share::{
     is_owned_account, parse_with_targets, resolve_account, resolve_share_payloads,
 };
 use status_sync::{
-    reconcile_listed_state, run_status_command, run_sync_command, sync_state_after_account_removal,
-    SyncCommandInput,
+    accessible_accounts, reconcile_listed_state, run_status_command, run_sync_command,
+    sync_state_after_account_removal, SyncCommandInput,
 };
 use why::render_accounts_why;
 
@@ -328,6 +329,7 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
             reply_acc,
             lease_refresh,
             Some(current_before.reauth()),
+            now_epoch_ms(),
         )
     {
         mark_local_account_reauth_required(acc_id, input.env, None);
@@ -1053,14 +1055,20 @@ fn dispatch_accounts_inner(
     match sub {
         "interpreter" => handle_interpreter(input),
         "list" => {
+            let fetch_started_ms = now_epoch_ms();
             let (listed, stale) = fetch_accounts_list_or_saved(input.cwd, input.env)?;
             // Read the clock after the fetch so fresh checks do not look like they are in the future.
             let now_ms = now_epoch_ms();
             let json_output = opt_flag(input.options, "--json");
             let (accounts, pending_invites) = listed.into_parts();
-            let current = read_cloud_accounts_state(input.env);
-            let (accessible, updated) =
-                reconcile_listed_state(&accounts, &current, input.env, Some(now_ms));
+            let (accessible, updated) = if stale {
+                (
+                    accessible_accounts(&accounts),
+                    read_cloud_accounts_state(input.env),
+                )
+            } else {
+                reconcile_listed_state(&accounts, input.env, now_ms, Some(fetch_started_ms))
+            };
             let normalized_accounts: Vec<Value> = accessible
                 .iter()
                 .map(|acc| {
@@ -1068,7 +1076,7 @@ fn dispatch_accounts_inner(
                     let mut obj = acc.as_object().cloned().unwrap_or_default();
                     obj.insert(
                         "state".to_string(),
-                        Value::String(account_display_state(
+                        Value::String(account_display_state_with_saved_marks(
                             acc,
                             updated.active_for(prov),
                             Some(updated.reauth()),

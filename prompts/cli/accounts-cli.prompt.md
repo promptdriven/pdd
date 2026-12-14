@@ -6,7 +6,7 @@ Developers often rotate across several coding-agent seats on one machine. Mixing
 
 **In short**
 - Starts when a person runs any `pdd accounts` command, or when a normal command runs a one-time cleanup of old shell blocks.
-- Limits: refuses Claude tokens within 60 seconds of expiry, skips silent sync when a ready lease has more than 15 minutes left, raises expiry alerts at 24 hours, 3 hours, and 45 minutes, and marks a seat check `old` after 15 minutes for quota or 24 hours for sign-in.
+- Limits: refuses Claude tokens within 60 seconds of expiry, skips silent sync when a ready lease has more than 15 minutes left, and raises expiry alerts at 24 hours, 3 hours, and 45 minutes. Quota is `old` after more than 15 minutes. Sign-in is `old` after token expiry, or after more than 24 hours when expiry is unknown.
 - When it says no: it exits with `1` or `2`, prints a redacted next step, and leaves personal agent folders untouched.
 
 ![Inputs, outputs and dependencies of cli/accounts-cli](accounts-cli.prompt.svg)
@@ -18,7 +18,7 @@ Developers often rotate across several coding-agent seats on one machine. Mixing
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `run_accounts_cli` | `{ command_id, operands: text[], options, cwd, env }` | `{ exit_code: int, message: text }` | `invalid_args`, `provider_ambiguous`, `symlink_refused`, `expired_local_login` | `login-pool.cloud_accounts_request`, `login-pool.lease_cloud_account`, `codex-seat-visibility.summarizeCodexRuntimeStatus`, `secret-redaction.redactSecrets` |
+| `run_accounts_cli` | `{ command_id, operands: text[], options, cwd, env }` | `{ exit_code: int, message: text }` | `invalid_args`, `provider_ambiguous`, `symlink_refused`, `expired_local_login` | `accounts_cloud.list`, `accounts_cloud.upload`, `accounts_state.read`, `accounts_state.write`, `login-pool.lease_cloud_account`, `codex-seat-visibility.summarizeCodexRuntimeStatus`, `secret-redaction.redactSecrets`, `clock.now`, `agy.sign_in` |
 | `render_accounts_table` | `{ accounts, pending_invites, active, live_seats, now_ms: int, color: bool }` | `{ text: text }` | — | `secret-redaction.redactSecrets` |
 | `summarize_accounts_reset_status` | `{ accounts, now_ms: int }` | `{ reset_credits, billing_issues, expiry_alerts, recommended_next_reset? }` | — | — |
 | `cleanup_installed_auto_switch_blocks` | `{ env }` | `{ removed_paths: text[] }` | — | `fs.read`, `fs.write` |
@@ -28,6 +28,12 @@ Developers often rotate across several coding-agent seats on one machine. Mixing
 - `fs.read`
 - `fs.write`
 - `process.spawn`
+- `clock.now` — `{}` → `{ now_ms: int }`
+- `agy.sign_in` — `{ cwd, env }` → `{ bundle }`
+- `accounts_cloud.list` — `{ refresh: bool }` → `{ status, accounts?, pending_invites? }`
+- `accounts_cloud.upload` — `{ provider, label, bundle }` → `{ status, account?, already_enrolled? }`
+- `accounts_state.read` — `{}` → `{ state }`
+- `accounts_state.write` — `{ state }` → `{ state }`
 
 ## Dependencies
 
@@ -58,6 +64,8 @@ When a label exists on more than one provider and `--provider` is omitted, any s
 
 A person runs one `pdd accounts` command to enroll, inspect, choose, sync, share, or reset Cloud seats, or to clean up old shell hooks. The answer is `{ exit_code, message }`, and `stdout` stays empty when `message` is empty (such as during `sync --quiet`).
 
+The Cloud list port represents the accounts endpoint with `refresh: true` for a live read and `refresh: false` for a saved read. A successful response supplies `accounts` and `pending_invites` at the top level. The upload port represents credential enrollment or replacement for the authenticated provider account. When its response has `already_enrolled: true`, the Antigravity confirmation reads `Already enrolled as <label> — refreshed credentials. Existing shares remain active.` The local state ports represent `accounts-state.json` as an object with `active` selections keyed by provider and `reauth` marks keyed by seat ID. Each mark carries `marked_at` and may carry the Cloud `last_refresh_at` observed with the rejection.
+
 **Single-use refresh tokens and usage-reset credits stay protected at every step.**
 
 - `add`: signs in with Codex, interactive Claude setup (requiring a terminal unless a token is piped), or Antigravity inside a private `0700` temporary folder and sweeps any abandoned temporary folders from earlier runs. It checks Codex usage with a scrubbed copy so the refresh token is never spent early, uploads the validated seat to PDD Cloud, and deletes temporary plaintext files at once. Supports repeated interactive enrollment (`--loop`), email-based labels with `-2`/`-3` collision suffixes, upfront sharing (`--with`), replacing a seat (`--replace`) while keeping existing shares, and turning off default Codex interpreter access with `--no-interpreter`.
@@ -68,6 +76,10 @@ A person runs one `pdd accounts` command to enroll, inspect, choose, sync, share
 - `auto off` and `auto status`: check or remove old shell auto-switch blocks through `cleanup_installed_auto_switch_blocks`.
 
 When Cloud accepts credentials from `add`, `add --replace`, or `import`, this machine clears the sign-in mark for that seat. The next list uses the Cloud state even if the renewal time did not advance. Accepting a share gives the borrower access to the seat. The same Cloud recovery evidence used by `list` determines whether a sign-in mark still applies to that seat.
+
+A saved list is read-only. It can display a rejection in the saved reply and overlays current local marks, including marks for seats whose saved rows look healthy. A saved reply cannot create, clear, or prune a mark or overwrite the active selection. For example, a saved rejection may still show `sign in` after a successful replacement. The next healthy live reply shows `cooling` even when its check times are identical to the saved reply's times.
+
+Live list and status updates reconcile against the current local state after the fetch. They preserve a rejection recorded while the request was in flight, including when the returned list omits its seat. Recording a rejection and reconciling the list cannot overwrite one another's local updates.
 
 For example: Maya runs `pdd accounts import --from ~/.claude/.credentials.json` with a Claude token that expires in 45 seconds. Because 45 seconds is within the 60-second safety margin, it says no with `expired_local_login` and uploads nothing.
 
@@ -88,12 +100,13 @@ Rows are grouped as Codex, Claude, Antigravity (`agy`), then any remaining provi
 
 For example: Maya has two ready Codex seats, one resetting Tuesday with 40% left and one resetting Thursday with 90% left. The Tuesday seat appears first because its weekly quota resets sooner.
 
-**A known sign-in problem always shows as `sign in`, even when PDD Cloud still says `cooling` or `paused`.** A seat needs sign-in when Cloud says `reauth_required`, or when its last refresh error names a rejected login. Provider-prefixed codes such as `agy_oauth_invalid_grant` count as `invalid_grant`. An unresolved local sign-in mark also wins over `ready`, `cooling`, and `paused`. When Cloud shows recovery, the list uses the Cloud state and removes the mark the next time it saves local state. For example, a mark from 11:30 clears when a cooling seat has no refresh error and `quota_as_of` is 11:45, even if its last sign-in renewal is still 10:00. A cooling pin stays saved while the same seat is still cooling in Cloud. The seat's `*` is hidden during `sign in` and returns when the mark clears and the pinned seat is still cooling.
+**A known sign-in problem always shows as `sign in`, even when PDD Cloud still says `cooling` or `paused`.** A seat needs sign-in when Cloud says `reauth_required` or supplies a confirmed provider rejection code such as `agy_oauth_invalid_grant` or `refresh_token_invalidated`. A previous error in a transient `429` or `5xx` reply is diagnostic only. An unresolved local mark also wins over `ready`, `cooling`, and `paused`. When Cloud confirms sign-in recovery, the list uses the Cloud state and removes the mark on save. A quota timestamp on its own leaves the mark in place because the Cloud and local clocks may differ. A renewal dated more than 30 seconds in the future cannot clear it. A cooling pin stays saved while the same seat is still cooling in Cloud. The seat's `*` is hidden during `sign in` and returns when the mark clears and the pinned seat is still cooling.
 
 ### How old each seat check is
 
 PDD Cloud checks each seat's quota and renews its sign-in on its own schedule. A seat can look fine while its numbers are hours old. **Every seat row ends with a `CHECKED` cell that says how long ago Cloud last checked its quota and last renewed its sign-in.**
 
+- The current workstation time for both the age calculation and the recovery check is `now_ms` from `clock.now`, in Unix epoch milliseconds. Read it after the account list returns.
 - The cell reads `quota <age> · sign-in <age>`, for example `quota 3m · sign-in 2h`. The quota time is the seat's `quota_as_of`. The sign-in time is `last_refresh_at`, or `refreshed_at` when that is missing.
 - Ages use whole units, rounded down: seconds under a minute (`45s`), minutes under an hour (`3m`), hours under a day (`2h`), then days (`3d`). A time in the future counts as `0s`.
 - A missing or unreadable time shows `unknown`, for example `quota unknown · sign-in unknown`.

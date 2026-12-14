@@ -92,10 +92,10 @@ Writer: prompts/cli/login-pool.prompt.md. One enrolled PDD Cloud seat for Codex,
 | status | text | yes | `ready`, `cooling`, `paused`, `reauth_required`, or `revoked`. |
 | interpreter_enabled | bool | yes | True when a Codex seat serves Prompt Interpreter calls (default true unless `--no-interpreter` or `interpreter off`). |
 | cooldown | object | no | Embedded [CooldownWindow](#cooldownwindow) while `status` is `cooling`. |
-| quota_as_of | text | no | RFC 3339 UTC time of Cloud's last successful quota check for the seat. |
+| quota_as_of | text | no | RFC 3339 UTC time of Cloud's last successful quota check for the seat. A quota timestamp carries no credential generation or rejection ordering. |
 | last_refresh_at | text | no | RFC 3339 UTC time of Cloud's last successful sign-in renewal; older replies send `refreshed_at` instead. |
 | access_token_expires_at | text | no | RFC 3339 UTC expiry of the seat's current provider access token; always printed as `[redacted]`. |
-| last_refresh_error | text | no | Code of the last failed sign-in renewal, such as `agy_oauth_invalid_grant`; null when the last renewal worked. |
+| last_refresh_error | text | no | Current sign-in renewal error code, such as `agy_oauth_invalid_grant` or `refresh_token_invalidated`. Null when the last renewal worked. |
 | quota_checked_at | text | no | Added by `pdd accounts list --json` and `show --json`: `quota_as_of` as UTC ISO with milliseconds, or null when missing or unreadable. |
 | quota_age_seconds | int | no | Added with `quota_checked_at`: whole seconds since that time (`>= 0`), or null when unknown. |
 | signin_verified_at | text | no | Added with `quota_checked_at`: `last_refresh_at` (else `refreshed_at`) as UTC ISO with milliseconds, or null when unknown. |

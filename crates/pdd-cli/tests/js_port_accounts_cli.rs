@@ -698,7 +698,7 @@ fn accounts_list_shows_check_ages_and_known_sign_in_problems() {
             json!({ "provider": "agy", "state": "cooling", "last_refresh_at": ago(15) }),
         ),
         seat(
-            "quota-recovered",
+            "quota-only",
             json!({ "provider": "agy", "state": "cooling", "last_refresh_error": null,
                 "last_refresh_at": ago(120), "quota_as_of": ago(3) }),
         ),
@@ -711,13 +711,14 @@ fn accounts_list_shows_check_ages_and_known_sign_in_problems() {
         state_dir.join("accounts-state.json"),
         json!({
             "version": 1, "enrolled": true, "providers": ["codex", "claude", "agy"], "active": {},
-            "reauth": { "marked-agy": mark, "renewed-agy": mark, "quota-recovered": mark },
+            "reauth": { "marked-agy": mark, "renewed-agy": mark, "quota-only": mark },
         })
         .to_string(),
     )
     .unwrap();
 
     let table = fx.invoke(&["accounts"], &[]);
+    let table_elapsed_ms = now_epoch_ms().saturating_sub(now);
     let lines: Vec<_> = table.lines().collect();
     assert!(lines[0].ends_with("  CHECKED"), "{table}");
     let full = |label: &str| *lines.iter().find(|l| l.contains(label)).unwrap();
@@ -727,19 +728,22 @@ fn accounts_list_shows_check_ages_and_known_sign_in_problems() {
         ("revoked-agy", "sign in", "quota unknown · sign-in unknown"),
         ("marked-agy", "sign in", "quota unknown · sign-in 2h"),
         ("renewed-agy", "cooling", "quota unknown · sign-in 15m"),
-        ("quota-recovered", "cooling", "quota 3m · sign-in 2h"),
+        ("quota-only", "sign in", "quota 3m · sign-in 2h"),
         ("blank-cx", "off", "quota unknown · sign-in unknown"),
     ] {
-        assert!(
-            full(label).ends_with(&format!("  {checked}")),
-            "{label}:\n{table}"
-        );
+        if table_elapsed_ms < 60_000 {
+            assert!(
+                full(label).ends_with(&format!("  {checked}")),
+                "{label}:\n{table}"
+            );
+        }
         assert!(row(&lines, label).ends_with(status), "{label}:\n{table}");
     }
     assert!(!table.contains("stale"));
     assert!(!iso_re().is_match(&table));
 
     let payload: Value = serde_json::from_str(&fx.invoke(&["accounts", "--json"], &[])).unwrap();
+    let elapsed_seconds = now_epoch_ms().saturating_sub(now) / 1000;
     assert_eq!(payload["list_source"], "live");
     let seat_json = |label: &str| {
         payload["accounts"]
@@ -755,19 +759,19 @@ fn accounts_list_shows_check_ages_and_known_sign_in_problems() {
     assert_eq!(maya["quota_checked_at"], json!(ago(20)));
     assert_eq!(maya["signin_verified_at"], json!(ago(120)));
     let age = maya["quota_age_seconds"].as_i64().unwrap();
-    assert!((1200..1260).contains(&age), "{age}");
+    assert!((1200..=1200 + elapsed_seconds).contains(&age), "{age}");
     let age = maya["signin_age_seconds"].as_i64().unwrap();
-    assert!((7200..7260).contains(&age), "{age}");
+    assert!((7200..=7200 + elapsed_seconds).contains(&age), "{age}");
     assert_eq!(maya["stale"], true);
     assert_eq!(maya["access_token_expires_at"], "[redacted]");
     assert_eq!(seat_json("fresh-agy")["stale"], false);
     assert_eq!(seat_json("revoked-agy")["state"], "reauth_required");
     assert_eq!(seat_json("marked-agy")["state"], "reauth_required");
     assert_eq!(seat_json("renewed-agy")["state"], "cooling");
-    assert_eq!(seat_json("quota-recovered")["state"], "cooling");
+    assert_eq!(seat_json("quota-only")["state"], "reauth_required");
     let saved: Value =
         serde_json::from_slice(&fs::read(state_dir.join("accounts-state.json")).unwrap()).unwrap();
-    assert!(saved["reauth"].get("quota-recovered").is_none());
+    assert!(saved["reauth"].get("quota-only").is_some());
     let blank = seat_json("blank-cx");
     for key in [
         "quota_checked_at",
