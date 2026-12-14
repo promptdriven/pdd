@@ -1613,9 +1613,11 @@ fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::symlink;
     use super::{
         codex_heartbeat_record, has_live_codex_holder_for_lease, invalidate_shared_codex_lease,
-        shared_codex_runtime_dir_path, symlink, write_codex_pid_record,
+        shared_codex_runtime_dir_path, write_codex_pid_record,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -1719,11 +1721,14 @@ mod tests {
         assert!(!auth_path.exists());
 
         // A symlinked lease.json is refused without removing the target.
-        let outside = temp.path().join("outside.json");
-        fs::write(&outside, r#"{"keep":true}"#).unwrap();
-        symlink(&outside, &lease_path).unwrap();
-        let err = invalidate_shared_codex_lease(&env).unwrap_err();
-        assert_eq!(err.code(), "symlink_refused");
-        assert!(outside.exists());
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside.json");
+            fs::write(&outside, r#"{"keep":true}"#).unwrap();
+            symlink(&outside, &lease_path).unwrap();
+            let err = invalidate_shared_codex_lease(&env).unwrap_err();
+            assert_eq!(err.code(), "symlink_refused");
+            assert!(outside.exists());
+        }
     }
 }

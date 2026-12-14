@@ -17,7 +17,7 @@ use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -308,6 +308,45 @@ fn codex_seat(name: &str) -> Value {
     })
 }
 
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn id(&self) -> u32 {
+        self.0.as_ref().expect("active child").id()
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.0.take().expect("active child").wait()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn spawn_isolated_sleeper() -> ChildGuard {
+    ChildGuard::new(
+        Command::new("sleep")
+            .arg("20")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
+}
+
 struct CodexSandbox {
     _dir: TempDir,
     root: PathBuf,
@@ -335,6 +374,12 @@ impl CodexSandbox {
             r#"{"tokens":{"access_token":"personal-codex-token","refresh_token":"personal-refresh"}}"#,
         )
         .unwrap();
+        let stub_codex = root.join("bin/codex");
+        fs::create_dir_all(stub_codex.parent().unwrap()).unwrap();
+        fs::write(&stub_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&stub_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
         let mut env = BTreeMap::new();
         env.insert("HOME".into(), home.display().to_string());
         env.insert("PDD_STATE_DIR".into(), state.display().to_string());
@@ -342,11 +387,12 @@ impl CodexSandbox {
             "PDD_CODEX_RUNTIME_ROOT".into(),
             rt_root.display().to_string(),
         );
+        env.insert("PDD_CODEX_BIN".into(), stub_codex.display().to_string());
         env.insert("PDD_ACCOUNTS_URL".into(), cloud.origin.clone());
         env.insert("PDD_TOKEN".into(), "synthetic-gh-token".into());
         env.insert(
             "PATH".into(),
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+            format!("{}:/usr/bin:/bin", root.join("bin").display()),
         );
         Self {
             _dir: dir,
@@ -531,7 +577,7 @@ fn codex_seat_mutations_invalidate_shared_lease_and_preserve_live_sibling_auth()
             sb.cli("accounts.use", &["fixture-a"], &[("--provider", "codex")]);
         assert_eq!(use_code, 0, "{cmd} setup use: {use_msg}");
 
-        let mut sibling = Command::new("sleep").arg("20").spawn().unwrap();
+        let sibling = spawn_isolated_sleeper();
         let shared = seed_shared_lease(
             &sb.env,
             &cloud.origin,
@@ -578,8 +624,7 @@ fn codex_seat_mutations_invalidate_shared_lease_and_preserve_live_sibling_auth()
             );
         }
 
-        sibling.kill().unwrap();
-        sibling.wait().unwrap();
+        drop(sibling);
     }
 }
 
@@ -701,14 +746,17 @@ exit 0
     let mut env1 = sb.env.clone();
     env1.insert("FIXTURE_READY".into(), ready1.display().to_string());
     env1.insert("FIXTURE_STOP".into(), stop1.display().to_string());
-    let mut win1 = Command::new(env!("CARGO_BIN_EXE_pdd-codex"))
-        .env_clear()
-        .envs(&env1)
-        .current_dir(&sb.root)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut win1 = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_pdd-codex"))
+            .env_clear()
+            .envs(&env1)
+            .current_dir(&sb.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(8);
     while !ready1.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
@@ -730,14 +778,17 @@ exit 0
     let mut env2 = sb.env.clone();
     env2.insert("FIXTURE_READY".into(), ready2.display().to_string());
     env2.insert("FIXTURE_STOP".into(), stop2.display().to_string());
-    let mut win2 = Command::new(env!("CARGO_BIN_EXE_pdd-codex"))
-        .env_clear()
-        .envs(&env2)
-        .current_dir(&sb.root)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut win2 = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_pdd-codex"))
+            .env_clear()
+            .envs(&env2)
+            .current_dir(&sb.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let deadline2 = Instant::now() + Duration::from_secs(8);
     while !ready2.exists() && Instant::now() < deadline2 {
         thread::sleep(Duration::from_millis(20));
@@ -815,10 +866,7 @@ fn codex_stale_local_state_orphan_fallback_and_credit_veto() {
         codex_seat("fixture-b"),
         codex_seat("fixture-c"),
     ]);
-    let mut sb = CodexSandbox::new(&cloud);
-    let fake_codex = sb.bin("codex", "#!/bin/sh\nexit 0\n");
-    sb.env
-        .insert("PDD_CODEX_BIN".into(), fake_codex.display().to_string());
+    let sb = CodexSandbox::new(&cloud);
 
     // 1. Orphaned lease with 20+ minutes left (no live PID) refreshes cleanly.
     let shared = seed_shared_lease(
@@ -838,7 +886,7 @@ fn codex_stale_local_state_orphan_fallback_and_credit_veto() {
     // 2. Legitimate fallback (selected=fixture-a cooling, leased=fixture-b) IS reused while sibling is live.
     let (ucode, umsg) = sb.cli("accounts.use", &["fixture-b"], &[("--provider", "codex")]);
     assert_eq!(ucode, 0, "{umsg}");
-    let mut sibling = Command::new("sleep").arg("20").spawn().unwrap();
+    let sibling = spawn_isolated_sleeper();
     seed_shared_lease(
         &sb.env,
         &cloud.origin,
@@ -949,6 +997,5 @@ fn codex_stale_local_state_orphan_fallback_and_credit_veto() {
     let last_lease_req = cloud.posts_to("/v1/accounts/lease").pop().unwrap();
     assert_eq!(last_lease_req["allow_paid_credits"], false);
 
-    sibling.kill().unwrap();
-    sibling.wait().unwrap();
+    drop(sibling);
 }
