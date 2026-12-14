@@ -57,7 +57,7 @@ Because `env` blocks in `~/.claude/settings.json` override process environment v
 
 **Splits leading PDD wrapper flags from the Claude argument list and refuses detached background flags before any Cloud call.**
 
-It accepts leading `--account LABEL` and `--pdd-help` only before `--` or the first non-option token. In `pdd claude` subcommand mode, it keeps the entire remainder verbatim after leading PDD flags. Local `--version`, `-v`, `--help`, `-h`, and offline subcommands (`mcp`, `plugin`, `doctor`, `update`, `agents`, `logs`, `auth status`) pass straight through to stock `claude` without acquiring a Cloud lease.
+It accepts leading `--account LABEL`, `--allow-credits`, `--no-credits`, and `--pdd-help` only before `--` or the first non-option token, forwarding `allow_paid_credits` on lease requests when specified. In `pdd claude` subcommand mode, it keeps the entire remainder verbatim after leading PDD flags. Local `--version`, `-v`, `--help`, `-h`, and offline subcommands (`mcp`, `plugin`, `doctor`, `update`, `agents`, `logs`, `auth status`) pass straight through to stock `claude` without acquiring a Cloud lease.
 
 `logout` clears only the PDD shared runtime lease. `login`, `auth login`, and `setup-token` print enrollment guidance without touching personal credentials.
 
@@ -87,7 +87,7 @@ It says no when:
 
 **Runs the full `pdd-claude` or `pdd claude` lifecycle with isolated settings, heartbeat, optional JSON effort provenance, and guaranteed cleanup.**
 
-It always unlinks the per-session `0600` settings file first on exit or signal before releasing locks or returning. It strips `PDD_*` and ambient Anthropic auth or routing variables from the child environment and redacts secrets from every error line.
+After acquiring a lease, if the server returned `preferred_unavailable_fallback` (`{ label, reason }`) or a `paid_credits` lease (`billing_mode` or `funding.tier`), it writes a redacted one-line notice to `stderr`. It always unlinks the per-session `0600` settings file first on exit or signal before releasing locks or returning. It strips `PDD_*` and ambient Anthropic auth or routing variables from the child environment and redacts secrets from every error line.
 
 When `PDD_CLAUDE_AUTO_FAIL_OPEN=1` is set and no `--account` pin was requested, it falls back to stock `claude` (stripping `PDD_*`) only on transient or unavailable lease errors, never on security, validation, or `reauth_required` errors.
 

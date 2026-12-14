@@ -40,7 +40,7 @@ Still stuck? Find your message in the tables below.
 | Antigravity (`agy`) is missing skills or MCP registration | Confirm `agy` is on `PATH` (or `~/.gemini/config/mcp_config.json` exists) and run `pdd setup`. `pdd setup` installs skills into `~/.gemini/skills/` and `~/.gemini/config/skills/` and registers `mcpServers.pdd` in `~/.gemini/config/mcp_config.json`. |
 | Agent uses an outdated PDD skill | Run `pdd update` (or `pdd setup`) and start a new chat. `pdd doctor` highlights stale or retired skill folders. |
 | `/autopilot` does not use Herdr Mission-Control | Install Herdr with `pdd install herdr` (pass `--dry-run` to preview) and confirm `herdr` is on `PATH` (or `~/.local/bin/herdr`). Run `pdd autopilot` to verify `Herdr Mission-Control` is detected. |
-| `pdd` says an agent is not installed or signed in | Install and sign in to your agent (`codex login`, `claude`, `gemini`, or `agy`), or pass `--agent NAME`. |
+| `pdd` says an agent is not installed or signed in | Install and sign in to your agent (`codex login`, `claude`, `gemini`, or `agy`), or pass `--provider NAME` (for `pdd lint --ai`) or `--agent NAME` (for `pdd test --blind-build`). |
 | Cloud seat error with `pdd codex`, `pdd claude`, or `pdd agy` | Run `pdd accounts status` to inspect lease health, cooling windows, or `reauth_required` seats, then re-authenticate or switch seats with `pdd accounts add` / `pdd accounts use`. |
 | `pdd doctor` flags a legacy shell auto-switch block | Run `pdd accounts auto off` to remove `# >>> pdd accounts auto >>>` blocks cleanly from `~/.zshrc`, `~/.bashrc`, and `~/.config/fish/config.fish`. |
 

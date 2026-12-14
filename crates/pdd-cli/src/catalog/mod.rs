@@ -25,7 +25,7 @@ pub enum OptionKind {
     OptionalText,
     Value(&'static [&'static str]),
     Integer { min: i64, max: i64 },
-    OptionalInteger { min: i64, max: i64, default: i64 },
+    OptionalInteger { min: i64, max: i64 },
     Uuid,
     UuidOrBatch,
 }
@@ -147,10 +147,10 @@ impl OptionSpec {
         }
     }
 
-    pub const fn optional_integer(name: &'static str, min: i64, max: i64, default: i64) -> Self {
+    pub const fn optional_integer(name: &'static str, min: i64, max: i64) -> Self {
         Self {
             name,
-            kind: OptionKind::OptionalInteger { min, max, default },
+            kind: OptionKind::OptionalInteger { min, max },
             hidden: false,
             completion_choices: None,
         }

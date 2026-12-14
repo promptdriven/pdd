@@ -801,3 +801,32 @@ pub fn reset_cloud_account_usage(
         },
     )
 }
+
+pub fn update_cloud_account_policy(
+    account_id: &str,
+    patch: &Value,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: i64,
+) -> Result<Value, CloudAccountsError> {
+    let trimmed = account_id.trim();
+    if trimmed.is_empty() {
+        return Err(CloudAccountsError::new(
+            "Account ID is required to update account policy.",
+            "invalid_argument",
+        ));
+    }
+    let effective_timeout = if timeout_ms > 0 { timeout_ms } else { 20_000 };
+    cloud_accounts_request(
+        "PATCH",
+        &format!("/v1/accounts/{}/policy", encode_path_segment(trimmed)),
+        &CloudRequestOptions {
+            body: Some(patch),
+            cwd,
+            env,
+            timeout_ms: effective_timeout,
+            max_retries: Some(0),
+            deadline_ms: None,
+        },
+    )
+}

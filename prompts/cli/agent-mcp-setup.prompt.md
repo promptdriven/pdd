@@ -46,7 +46,7 @@ Alex has Codex and Claude Code installed and runs `pdd setup`. PDD detects both 
 | Agent | Config path | Registered entry | Detected by |
 |---|---|---|---|
 | Codex | `$CODEX_HOME/config.toml` (else `~/.codex/config.toml`) | TOML `[mcp_servers.pdd]` with `command`, `args`, `default_tools_approval_mode = "approve"`, `tool_timeout_sec = 600` | Config file/dir or `codex` on `PATH` |
-| Claude Code | `$CLAUDE_CONFIG_DIR/.claude.json` (else `~/.claude.json`) | JSON `/mcpServers/pdd` with `type: "stdio"`, `command`, `args` | Config file/dir or `claude` on `PATH` |
+| Claude Code | `$CLAUDE_CONFIG_DIR/.claude.json` (else `~/.claude.json`) | JSON `/mcpServers/pdd` with `type: "stdio"`, `command`, `args` | Existing config JSON (`~/.claude.json` or `$CLAUDE_CONFIG_DIR/.claude.json`), `<claudeBase>/settings.json`, `<claudeBase>/plugins`, or `claude` on `PATH` (never a bare `~/.claude/` or `~/.claude/skills/` folder) |
 | Gemini CLI | `~/.gemini/settings.json` | JSON `/mcpServers/pdd` with `command`, `args`, `trust: true`, `timeout: 600000` | Existing `~/.gemini/settings.json` or `gemini` on `PATH` (never bare `~/.gemini/`) |
 | Antigravity (`agy`) | `~/.gemini/config/mcp_config.json` | JSON `/mcpServers/pdd` with `command`, `args` | Existing `mcp_config.json`, `~/.gemini/antigravity-cli`, or `agy` on `PATH` (never bare `~/.gemini/config`) |
 
@@ -72,7 +72,7 @@ Previews planned edits, asks for explicit consent when required, and writes each
 
 **Consent requires an explicit `y` in interactive mode or `--yes`, and every write rechecks symlink safety and unchanged original bytes first.**
 
-The preview prints one compact `~/` line per agent. Changes apply without prompting only when `yes` is `true` or `update_only` is `true`. In a non-interactive run without `yes`, setup skips writes cleanly and exits `0`. In an interactive run without `yes`, setup asks `[y/N/d]`: answering `d` or `details` prints the exact raw JSON and TOML diffs and asks `[y/N]`, accepting only trimmed case-insensitive `y` (empty Enter and EOF decline). New files get mode `0600` (existing files keep their mode) inside `0700` parent folders. The command exits `0` when all eligible updates succeed or were declined cleanly, and `1` when any agent hits a conflict, parse error, or write error.
+The preview prints one compact `~/` line per agent. Changes apply without prompting only when `yes` is `true` or `update_only` is `true`. In a non-interactive run without `yes`, setup skips writes cleanly and exits `0`. In an interactive run without `yes`, setup asks `[y/N/d]`: answering `d` or `details` prints the exact raw JSON and TOML diffs, then `Only the PDD server is approved to run on your intent.`, adding `Claude Code keeps its normal tool approval controls.` only when Claude Code is one of the planned configs, and asks `[y/N]`, accepting only trimmed case-insensitive `y` (empty Enter and EOF decline). New files get mode `0600` (existing files keep their mode) inside `0700` parent folders. The command exits `0` when all eligible updates succeed or were declined cleanly, and `1` when any agent hits a conflict, parse error, or write error.
 
 For example: Alex runs `pdd setup` interactively and presses Enter at `[y/N/d]`; nothing is written and `exit_code` is `0`.
 

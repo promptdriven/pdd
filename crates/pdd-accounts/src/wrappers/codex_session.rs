@@ -29,7 +29,10 @@ use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
 };
-use crate::leases::{lease_cloud_account, LeaseRequest};
+use crate::leases::{
+    extract_preferred_unavailable_fallback, is_paid_credits_lease_reply, lease_cloud_account,
+    LeaseRequest, PreferredUnavailableFallback,
+};
 use crate::wrappers::session::default_is_pid_alive;
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, current_uid, read_json_object_quiet, resolve_absolute, unlink_quiet,
@@ -126,6 +129,8 @@ fn is_known_codex_or_wrapper_option(token: &str) -> bool {
     if token == "--"
         || token == "--account"
         || token.starts_with("--account=")
+        || token == "--allow-credits"
+        || token == "--no-credits"
         || token == "--pdd-help"
     {
         return true;
@@ -143,6 +148,7 @@ fn is_known_codex_or_wrapper_option(token: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCodexArgs {
     preferred_account: Option<String>,
+    allow_paid_credits: Option<bool>,
     show_pdd_help: bool,
     codex_args: Vec<String>,
 }
@@ -150,6 +156,10 @@ pub struct ParsedCodexArgs {
 impl ParsedCodexArgs {
     pub fn preferred_account(&self) -> Option<&str> {
         self.preferred_account.as_deref()
+    }
+
+    pub fn allow_paid_credits(&self) -> Option<bool> {
+        self.allow_paid_credits
     }
 
     pub fn show_pdd_help(&self) -> bool {
@@ -178,9 +188,11 @@ pub(crate) fn parse_codex_args(
         2,
         invocation,
     )?;
+    let allow_paid_credits = parsed.allow_paid_credits();
     let (preferred_account, show_pdd_help, codex_args) = parsed.into_parts();
     Ok(ParsedCodexArgs {
         preferred_account,
+        allow_paid_credits,
         show_pdd_help,
         codex_args,
     })
@@ -357,6 +369,8 @@ struct RuntimeLeaseInfo {
     native_backend_api: bool,
     expires_at: Option<String>,
     grant_token: String,
+    is_paid_credits: bool,
+    preferred_unavailable_fallback: Option<PreferredUnavailableFallback>,
 }
 
 fn resolve_owner_metadata(
@@ -435,6 +449,7 @@ fn read_reusable_runtime_lease(
     }
     remember_secret(&grant_token);
     let (is_owner, owner_login) = resolve_owner_metadata(Some(&meta), fallback_account);
+    let is_paid_credits = meta.get("billing_mode").and_then(Value::as_str) == Some("paid_credits");
     Some(RuntimeLeaseInfo {
         lease_id: Some(lease_id),
         account_id: meta
@@ -449,6 +464,8 @@ fn read_reusable_runtime_lease(
         native_backend_api: meta.get("native_backend_api").and_then(Value::as_bool) != Some(false),
         expires_at: Some(expires_str),
         grant_token,
+        is_paid_credits,
+        preferred_unavailable_fallback: None,
     })
 }
 
@@ -504,6 +521,8 @@ fn write_codex_lease_files(
         .get("expires_at")
         .and_then(Value::as_str)
         .map(String::from);
+    let is_paid_credits = is_paid_credits_lease_reply(lease_reply);
+    let preferred_unavailable_fallback = extract_preferred_unavailable_fallback(lease_reply);
     let mut meta_payload = json!({
         "lease_id": lease_id,
         "account_id": account_id,
@@ -519,6 +538,14 @@ fn write_codex_lease_files(
         "obtained_at": now_iso,
         "last_heartbeat_at": now_iso,
     });
+    if is_paid_credits {
+        if let Some(obj) = meta_payload.as_object_mut() {
+            obj.insert(
+                "billing_mode".to_string(),
+                Value::String("paid_credits".to_string()),
+            );
+        }
+    }
     if let Some(p) = pid.filter(|&p| p > 0) {
         if let Some(obj) = meta_payload.as_object_mut() {
             obj.insert("pid".to_string(), Value::from(p));
@@ -558,6 +585,8 @@ fn write_codex_lease_files(
         native_backend_api: ep.native_backend_api(),
         expires_at,
         grant_token: ep.grant_token().to_string(),
+        is_paid_credits,
+        preferred_unavailable_fallback,
     })
 }
 
@@ -603,6 +632,8 @@ pub struct CodexRuntimeSession {
     native_backend_api: bool,
     expires_at: Option<String>,
     grant_token: String,
+    is_paid_credits: bool,
+    preferred_unavailable_fallback: Option<PreferredUnavailableFallback>,
 }
 
 impl CodexRuntimeSession {
@@ -666,6 +697,14 @@ impl CodexRuntimeSession {
         self.native_backend_api
     }
 
+    pub fn is_paid_credits(&self) -> bool {
+        self.is_paid_credits
+    }
+
+    pub fn preferred_unavailable_fallback(&self) -> Option<&PreferredUnavailableFallback> {
+        self.preferred_unavailable_fallback.as_ref()
+    }
+
     pub(super) fn grant_token(&self) -> &str {
         &self.grant_token
     }
@@ -676,7 +715,7 @@ pub fn acquire_shared_codex_session(
     env: &BTreeMap<String, String>,
     codex_bin: Option<&str>,
 ) -> Result<CodexRuntimeSession, CloudAccountsError> {
-    acquire_shared_codex_session_with_options(cwd, env, codex_bin, &[], false)
+    acquire_shared_codex_session_with_options(cwd, env, codex_bin, &[], false, None)
 }
 
 pub(super) fn acquire_shared_codex_session_with_options(
@@ -685,6 +724,7 @@ pub(super) fn acquire_shared_codex_session_with_options(
     codex_bin: Option<&str>,
     skip_account_ids: &[String],
     force_fresh: bool,
+    allow_paid_credits: Option<bool>,
 ) -> Result<CodexRuntimeSession, CloudAccountsError> {
     let now_ms = now_epoch_ms();
     let my_pid = std::process::id();
@@ -732,7 +772,8 @@ pub(super) fn acquire_shared_codex_session_with_options(
                         .account_id
                         .as_deref()
                         .is_some_and(|aid| saved_state.reauth().contains_key(aid));
-                    !skipped && !locally_reauth
+                    let paid_vetoed = allow_paid_credits == Some(false) && ex.is_paid_credits;
+                    !skipped && !locally_reauth && !paid_vetoed
                 })
             };
 
@@ -755,6 +796,8 @@ pub(super) fn acquire_shared_codex_session_with_options(
                     native_backend_api: ex.native_backend_api,
                     expires_at: ex.expires_at,
                     grant_token: ex.grant_token,
+                    is_paid_credits: ex.is_paid_credits,
+                    preferred_unavailable_fallback: None,
                 });
             }
 
@@ -770,6 +813,7 @@ pub(super) fn acquire_shared_codex_session_with_options(
             req.holder_id = "pdd-codex";
             req.update_state = false;
             req.auto_rotate = Some(true);
+            req.allow_paid_credits = allow_paid_credits;
             req.now_ms = Some(now_ms);
             let lease_reply = lease_cloud_account(&req, cwd, env)?;
 
@@ -857,6 +901,8 @@ pub(super) fn acquire_shared_codex_session_with_options(
                 native_backend_api: lease_info.native_backend_api,
                 expires_at: lease_info.expires_at,
                 grant_token: lease_info.grant_token,
+                is_paid_credits: lease_info.is_paid_credits,
+                preferred_unavailable_fallback: lease_info.preferred_unavailable_fallback,
             })
         })();
 
@@ -958,6 +1004,15 @@ pub fn acquire_pinned_codex_session(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<CodexRuntimeSession, CloudAccountsError> {
+    acquire_pinned_codex_session_with_options(preferred_label, cwd, env, None)
+}
+
+pub(super) fn acquire_pinned_codex_session_with_options(
+    preferred_label: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    allow_paid_credits: Option<bool>,
+) -> Result<CodexRuntimeSession, CloudAccountsError> {
     let now_ms = now_epoch_ms();
     let my_pid = std::process::id();
     let uid = current_uid();
@@ -979,6 +1034,7 @@ pub fn acquire_pinned_codex_session(
         req.update_state = false;
         req.auto_rotate = Some(false);
         req.allow_cooling = true;
+        req.allow_paid_credits = allow_paid_credits;
         req.now_ms = Some(now_ms);
         let lease_reply = lease_cloud_account(&req, cwd, env)?;
 
@@ -1028,6 +1084,8 @@ pub fn acquire_pinned_codex_session(
             native_backend_api: lease_info.native_backend_api,
             expires_at: lease_info.expires_at,
             grant_token: lease_info.grant_token,
+            is_paid_credits: lease_info.is_paid_credits,
+            preferred_unavailable_fallback: lease_info.preferred_unavailable_fallback,
         })
     })();
 

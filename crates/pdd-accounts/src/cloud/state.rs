@@ -405,6 +405,11 @@ fn normalize_active_entry(provider: &str, entry: &Map<String, Value>) -> Value {
         .and_then(Value::as_bool)
         .map(Value::Bool)
         .unwrap_or(Value::Null);
+    let pinned_while_cooling = entry
+        .get("pinned_while_cooling")
+        .and_then(Value::as_bool)
+        .map(Value::Bool)
+        .unwrap_or(Value::Null);
 
     let mut out = match json!({
         "account_id": account_id,
@@ -424,6 +429,7 @@ fn normalize_active_entry(provider: &str, entry: &Map<String, Value>) -> Value {
         "codex_gateway_url": opt_str_val(entry, "codex_gateway_url"),
         "codex_backend_api_url": opt_str_val(entry, "codex_backend_api_url"),
         "auto_rotate": auto_rotate,
+        "pinned_while_cooling": pinned_while_cooling,
         "managed_codex_gateway": entry.get("managed_codex_gateway").and_then(Value::as_bool) == Some(true),
         "previous_codex_model_provider": opt_nonempty_str_val(entry, "previous_codex_model_provider"),
         "five_hour_used_percent": opt_finite_num_val(entry, "five_hour_used_percent"),
@@ -979,6 +985,16 @@ pub struct SaveLeaseMetadataOptions {
     pub managed_codex_gateway: Option<bool>,
     pub codex_gateway_url: Option<Option<String>>,
     pub previous_codex_model_provider: Option<Option<String>>,
+    /// Seat state established by the caller's validated account selection.
+    /// Used only when the lease reply omits `account.state`; it never
+    /// overrides a state the reply actually reports.
+    pub selection_state: Option<String>,
+    /// Deliberate cooling-selection intent from `pdd accounts use`: `Some(true)`
+    /// records the cooling pin, `Some(false)` clears it, and `None` keeps the
+    /// lease-derived behavior.
+    pub cooling_pin: Option<bool>,
+    /// Explicit `--pin` hard-pin override from `pdd accounts use --pin`.
+    pub explicit_pin: bool,
     pub now_ms: Option<i64>,
 }
 
@@ -1028,13 +1044,23 @@ pub fn save_active_lease_metadata(
 
     let still_locally_revoked =
         is_local_reauth_unresolved(Some(account_id), explicit_refresh_at, Some(&current.reauth));
+    let reply_state = acc
+        .get("state")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let state_from_reply = reply_state.is_some();
     let account_state =
         if is_reauth_required_account(&Value::Object(acc.clone())) || still_locally_revoked {
             "reauth_required".to_string()
         } else {
-            acc.get("state")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+            reply_state
+                .or_else(|| {
+                    opts.selection_state
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("ready")
                 .to_string()
         };
@@ -1078,10 +1104,38 @@ pub fn save_active_lease_metadata(
         .and_then(Value::as_str)
         .or_else(|| prev.and_then(|p| p.get("codex_backend_api_url").and_then(Value::as_str)))
         .map(String::from);
-    let auto_rotate = lease
-        .get("auto_rotate")
-        .and_then(Value::as_bool)
-        .or_else(|| prev.and_then(|p| p.get("auto_rotate").and_then(Value::as_bool)));
+    let prev_same_account =
+        prev.filter(|p| p.get("account_id").and_then(Value::as_str) == Some(account_id));
+    let lease_auto_rotate = lease.get("auto_rotate").and_then(Value::as_bool);
+    let auto_rotate = if opts.explicit_pin {
+        Some(false)
+    } else {
+        lease_auto_rotate.or_else(|| {
+            prev_same_account.and_then(|p| p.get("auto_rotate").and_then(Value::as_bool))
+        })
+    };
+    // The marker preserves one documented contract: the user deliberately
+    // selected an already-cooling seat (or passed `--pin`). Record it only from
+    // selection-time intent or from a lease reply that is itself explicit about
+    // the cooling seat. Never inherit it when switching accounts or when the
+    // reply does not confirm the same seat is still cooling.
+    let pinned_while_cooling = if opts.explicit_pin {
+        Some(true)
+    } else if account_state == "cooling" {
+        if let Some(pin) = opts.cooling_pin {
+            Some(pin)
+        } else if let Some(rotating) = lease_auto_rotate {
+            Some(!rotating)
+        } else if state_from_reply {
+            prev_same_account.and_then(|p| p.get("pinned_while_cooling").and_then(Value::as_bool))
+        } else {
+            None
+        }
+    } else if lease_auto_rotate.is_some() {
+        Some(false)
+    } else {
+        None
+    };
     let managed_codex_gw = opts.managed_codex_gateway.unwrap_or_else(|| {
         prev.and_then(|p| p.get("managed_codex_gateway").and_then(Value::as_bool))
             .unwrap_or(false)
@@ -1117,6 +1171,7 @@ pub fn save_active_lease_metadata(
             "codex_gateway_url": codex_gw_url,
             "codex_backend_api_url": codex_backend_url,
             "auto_rotate": auto_rotate,
+            "pinned_while_cooling": pinned_while_cooling,
             "managed_codex_gateway": managed_codex_gw,
             "previous_codex_model_provider": prev_model_provider,
             "five_hour_used_percent": acc.get("five_hour_used_percent").filter(|v| v.is_number()),
@@ -1358,5 +1413,377 @@ mod agy_real_home_tests {
             ),
         ]);
         assert_eq!(resolve_home_dir(&env_bad_root), h_ok);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn test_env() -> (tempfile::TempDir, BTreeMap<String, String>) {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert(
+            "PDD_STATE_DIR".to_string(),
+            home.join(".state").to_string_lossy().into_owned(),
+        );
+        (dir, env)
+    }
+
+    fn seed_active(
+        env: &BTreeMap<String, String>,
+        account_id: &str,
+        state: &str,
+        auto_rotate: Option<bool>,
+        pinned_while_cooling: Option<bool>,
+    ) {
+        let path = accounts_state_path(env);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut entry = json!({
+            "account_id": account_id,
+            "label": account_id,
+            "provider": "codex",
+            "state": state,
+        });
+        if let Some(v) = auto_rotate {
+            entry["auto_rotate"] = json!(v);
+        }
+        if let Some(v) = pinned_while_cooling {
+            entry["pinned_while_cooling"] = json!(v);
+        }
+        std::fs::write(
+            &path,
+            json!({
+                "enrolled": true,
+                "providers": ["codex"],
+                "active": { "codex": entry },
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn lease_reply(account_id: &str, state: &str, lease_auto_rotate: Option<bool>) -> Value {
+        let mut lease = json!({
+            "lease_id": "lease-1",
+            "delivery_mode": "gateway_grant",
+        });
+        if let Some(v) = lease_auto_rotate {
+            lease["auto_rotate"] = json!(v);
+        }
+        json!({
+            "state": "leased",
+            "account": {
+                "account_id": account_id,
+                "label": account_id,
+                "provider": "codex",
+                "state": state,
+            },
+            "lease": lease,
+        })
+    }
+
+    fn lease_reply_without_state(account_id: &str, lease_auto_rotate: Option<bool>) -> Value {
+        let mut reply = lease_reply(account_id, "ready", lease_auto_rotate);
+        reply["account"].as_object_mut().unwrap().remove("state");
+        reply
+    }
+
+    fn saved(env: &BTreeMap<String, String>) -> Map<String, Value> {
+        read_cloud_accounts_state(env)
+            .active_for("codex")
+            .cloned()
+            .expect("active codex entry")
+    }
+
+    #[test]
+    fn different_account_without_rotation_field_does_not_inherit_stale_false() {
+        let (_dir, env) = test_env();
+        seed_active(&env, "acc-a", "cooling", Some(false), Some(true));
+        save_active_lease_metadata(
+            &lease_reply("acc-b", "ready", None),
+            &env,
+            &SaveLeaseMetadataOptions::default(),
+        );
+        let entry = saved(&env);
+        assert_eq!(
+            entry.get("account_id").and_then(Value::as_str),
+            Some("acc-b")
+        );
+        assert_eq!(entry.get("auto_rotate"), Some(&Value::Null));
+        assert_eq!(entry.get("pinned_while_cooling"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn same_account_refresh_keeps_rotation_and_cooling_pin() {
+        let (_dir, env) = test_env();
+        seed_active(&env, "acc-a", "cooling", Some(false), Some(true));
+        save_active_lease_metadata(
+            &lease_reply("acc-a", "cooling", None),
+            &env,
+            &SaveLeaseMetadataOptions::default(),
+        );
+        let entry = saved(&env);
+        assert_eq!(
+            entry.get("auto_rotate").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            entry.get("pinned_while_cooling").and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn same_account_refresh_to_ready_drops_the_cooling_pin() {
+        let (_dir, env) = test_env();
+        seed_active(&env, "acc-a", "cooling", Some(false), Some(true));
+        save_active_lease_metadata(
+            &lease_reply("acc-a", "ready", None),
+            &env,
+            &SaveLeaseMetadataOptions::default(),
+        );
+        let entry = saved(&env);
+        assert_eq!(
+            entry.get("auto_rotate").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(entry.get("pinned_while_cooling"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn explicit_rotation_field_wins_over_previous_account() {
+        let (_dir, env) = test_env();
+        seed_active(&env, "acc-a", "cooling", Some(false), Some(true));
+        save_active_lease_metadata(
+            &lease_reply("acc-b", "ready", Some(true)),
+            &env,
+            &SaveLeaseMetadataOptions::default(),
+        );
+        let entry = saved(&env);
+        assert_eq!(
+            entry.get("auto_rotate").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            entry.get("pinned_while_cooling").and_then(Value::as_bool),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn explicit_cooling_pin_records_the_marker() {
+        let (_dir, env) = test_env();
+        save_active_lease_metadata(
+            &lease_reply("acc-c", "cooling", Some(false)),
+            &env,
+            &SaveLeaseMetadataOptions::default(),
+        );
+        let entry = saved(&env);
+        assert_eq!(
+            entry.get("auto_rotate").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            entry.get("pinned_while_cooling").and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn missing_rotation_field_without_previous_account_stays_unset() {
+        let (_dir, env) = test_env();
+        save_active_lease_metadata(
+            &lease_reply("acc-d", "ready", None),
+            &env,
+            &SaveLeaseMetadataOptions::default(),
+        );
+        let entry = saved(&env);
+        assert_eq!(entry.get("auto_rotate"), Some(&Value::Null));
+        assert_eq!(entry.get("pinned_while_cooling"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn missing_lease_state_does_not_inherit_a_cooling_pin() {
+        let (_dir, env) = test_env();
+        seed_active(&env, "acc-a", "cooling", Some(false), Some(true));
+        save_active_lease_metadata(
+            &lease_reply_without_state("acc-a", None),
+            &env,
+            &SaveLeaseMetadataOptions::default(),
+        );
+        let entry = saved(&env);
+        assert_eq!(entry.get("state").and_then(Value::as_str), Some("ready"));
+        assert_eq!(
+            entry.get("pinned_while_cooling"),
+            Some(&Value::Null),
+            "a reply without state must not keep a stale pin: {entry:?}"
+        );
+    }
+
+    #[test]
+    fn selection_state_records_explicit_cooling_choice_when_reply_omits_state() {
+        let (_dir, env) = test_env();
+        let opts = SaveLeaseMetadataOptions {
+            selection_state: Some("cooling".to_string()),
+            cooling_pin: Some(true),
+            ..Default::default()
+        };
+        save_active_lease_metadata(
+            &lease_reply_without_state("acc-e", Some(false)),
+            &env,
+            &opts,
+        );
+        let entry = saved(&env);
+        assert_eq!(entry.get("state").and_then(Value::as_str), Some("cooling"));
+        assert_eq!(
+            entry.get("pinned_while_cooling").and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn selection_of_ready_seat_clears_previous_pin_when_reply_omits_state() {
+        let (_dir, env) = test_env();
+        seed_active(&env, "acc-a", "cooling", Some(false), Some(true));
+        let opts = SaveLeaseMetadataOptions {
+            selection_state: Some("ready".to_string()),
+            cooling_pin: Some(false),
+            ..Default::default()
+        };
+        save_active_lease_metadata(
+            &lease_reply_without_state("acc-a", Some(false)),
+            &env,
+            &opts,
+        );
+        let entry = saved(&env);
+        assert_eq!(entry.get("state").and_then(Value::as_str), Some("ready"));
+        assert_eq!(
+            entry.get("pinned_while_cooling").and_then(Value::as_bool),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn reply_state_wins_over_selection_state() {
+        let (_dir, env) = test_env();
+        let opts = SaveLeaseMetadataOptions {
+            selection_state: Some("cooling".to_string()),
+            cooling_pin: Some(true),
+            ..Default::default()
+        };
+        save_active_lease_metadata(&lease_reply("acc-f", "ready", Some(false)), &env, &opts);
+        let entry = saved(&env);
+        assert_eq!(entry.get("state").and_then(Value::as_str), Some("ready"));
+        assert_eq!(
+            entry.get("pinned_while_cooling").and_then(Value::as_bool),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn explicit_pin_flag_records_hard_pin_even_on_ready_seat() {
+        let (_dir, env) = test_env();
+        let opts = SaveLeaseMetadataOptions {
+            selection_state: Some("ready".to_string()),
+            cooling_pin: Some(true),
+            explicit_pin: true,
+            ..Default::default()
+        };
+        save_active_lease_metadata(&lease_reply("acc-pin", "ready", Some(false)), &env, &opts);
+        let entry = saved(&env);
+        assert_eq!(entry.get("state").and_then(Value::as_str), Some("ready"));
+        assert_eq!(
+            entry.get("auto_rotate").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            entry.get("pinned_while_cooling").and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn explicit_auto_rotate_true_clears_a_cooling_marker() {
+        let (_dir, env) = test_env();
+        seed_active(&env, "acc-a", "cooling", Some(false), Some(true));
+        save_active_lease_metadata(
+            &lease_reply("acc-a", "cooling", Some(true)),
+            &env,
+            &SaveLeaseMetadataOptions::default(),
+        );
+        let entry = saved(&env);
+        assert_eq!(
+            entry.get("auto_rotate").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            entry.get("pinned_while_cooling").and_then(Value::as_bool),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn auto_rotate_false_on_a_ready_seat_is_not_a_cooling_pin() {
+        let (_dir, env) = test_env();
+        save_active_lease_metadata(
+            &lease_reply("acc-g", "ready", Some(false)),
+            &env,
+            &SaveLeaseMetadataOptions::default(),
+        );
+        let entry = saved(&env);
+        assert_eq!(
+            entry.get("auto_rotate").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            entry.get("pinned_while_cooling").and_then(Value::as_bool),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn selection_state_without_pin_intent_does_not_inherit_a_marker() {
+        let (_dir, env) = test_env();
+        seed_active(&env, "acc-a", "cooling", Some(false), Some(true));
+        let opts = SaveLeaseMetadataOptions {
+            selection_state: Some("cooling".to_string()),
+            ..Default::default()
+        };
+        save_active_lease_metadata(&lease_reply_without_state("acc-a", None), &env, &opts);
+        let entry = saved(&env);
+        assert_eq!(entry.get("state").and_then(Value::as_str), Some("cooling"));
+        assert_eq!(
+            entry.get("pinned_while_cooling"),
+            Some(&Value::Null),
+            "state without explicit pin intent must not inherit the marker: {entry:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_marker_is_normalized_away() {
+        let (_dir, env) = test_env();
+        let path = accounts_state_path(&env);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({
+                "enrolled": true,
+                "providers": ["codex"],
+                "active": { "codex": {
+                    "account_id": "acc-h", "label": "acc-h", "provider": "codex",
+                    "state": "cooling", "auto_rotate": false,
+                    "pinned_while_cooling": "true",
+                } },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let entry = saved(&env);
+        assert_eq!(entry.get("pinned_while_cooling"), Some(&Value::Null));
     }
 }

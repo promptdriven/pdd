@@ -70,7 +70,7 @@ Make at most `1` retry (or `0` when `max_retries` is `0`), waiting `Retry-After`
 |---|---|
 | `GET` (any path) | timeout or abort, network error, `502`, `503`, `504`, or `500` with `"retryable": true` |
 | `POST /v1/accounts/lease` | `503`, or `500` with `"retryable": true` only (never on timeout, `502`, or `504` because repeating a lease call can create a second lease) |
-| Any other call (heartbeat, release, reset) | Never |
+| Any other call (heartbeat, release, reset, policy patch) | Never |
 
 It says no when:
 
@@ -83,7 +83,7 @@ For example: `POST /v1/accounts/lease` times out after `15000` ms. Because lease
 
 ### `lease_cloud_account`
 
-Requests an active PDD Cloud lease for `codex`, `claude`, or `agy` using only accepted schema fields: `provider`, `current_account_id`, `preferred_label`, `skip_account_ids`, `machine_label`, `holder_id`, `auto_rotate`, `allow_cooling` (set only alongside explicit `preferred_label`), and `allow_provider_fallback`. **Cloud seats stay pinned to `current_account_id` until a 5-hour or 7-day window reaches `100%` or hard quota exhaustion, and every leased secret is registered with `rememberSecrets`.**
+Requests an active PDD Cloud lease for `codex`, `claude`, or `agy` using only accepted schema fields: `provider`, `current_account_id`, `preferred_label`, `skip_account_ids`, `machine_label`, `holder_id`, `auto_rotate`, `allow_cooling` (set only alongside explicit `preferred_label`), `allow_paid_credits` (optional explicit opt-in or veto), and `allow_provider_fallback`. **Cloud seats stay pinned to `current_account_id` until a 5-hour or 7-day window reaches `100%` or hard quota exhaustion, and every leased secret is registered with `rememberSecrets`.** When saving active metadata in `accounts-state.json`, never inherit `auto_rotate: false` or `pinned_while_cooling` across account switches, and normalize non-boolean `pinned_while_cooling` markers to `null`. When batch selection receives a lease with `funding.tier == "paid_credits"` or `billing_mode == "paid_credits"`, accept it cleanly even when included quota percentages are at `100%` instead of skipping or reporting `limit_reached: true`.
 
 It says no when:
 

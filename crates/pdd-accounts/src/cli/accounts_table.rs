@@ -3,7 +3,8 @@
 //! Human-readable Cloud accounts listing table.
 
 use super::format::{
-    account_provider_email, compute_left_percent, sanitize_label, sanitize_status_text,
+    account_provider_email, compute_left_percent, extract_credit_balance,
+    extract_extra_credits_display, sanitize_label, sanitize_status_text, ExtraCreditsIndicator,
 };
 use super::reset_advisory::extract_account_reset_credits;
 use super::share::is_owned_account;
@@ -175,6 +176,7 @@ impl QuotaGroup {
             Cell::percent(self.five.left),
             Cell::percent(self.week.left),
             Cell::text(date(reset_ts)),
+            Cell::default(),
             Cell::default(),
             Cell::default(),
             Cell::default(),
@@ -481,6 +483,8 @@ pub fn render_accounts_table(
             None => MISSING.to_string(),
         };
         let mut groups: BTreeMap<(usize, &str), Vec<TableAccount<'_>>> = BTreeMap::new();
+        // provider, label, deliberate pin (vs merely selected before cooling)
+        let mut cooling_selections: Vec<(String, String, bool)> = Vec::new();
         for account in accounts {
             let provider = account_text(account, "provider").unwrap_or("-");
             let provider_rank = PROVIDERS
@@ -492,20 +496,33 @@ pub fn render_accounts_table(
                 id.is_some() && account_text(entry, "account_id") == id
             });
             let state = account_text(account, "state").unwrap_or("ready");
+            // A cooling seat is still selected when the saved state turned
+            // rotation off; show it instead of hiding the pin.
+            let selected_cooling = state == "cooling"
+                && active.is_some_and(|entry| {
+                    entry.get("auto_rotate").and_then(Value::as_bool) == Some(false)
+                });
             // A live session's lease follows Cloud rebinds, so it wins over the
             // last seat this machine leased. No `*` on a seat that serves no work.
-            let marked = !matches!(state, "cooling" | "paused" | "reauth_required")
-                && match live_seats.get(provider).filter(|ids| !ids.is_empty()) {
-                    Some(ids) => {
-                        account_text(account, "account_id").is_some_and(|id| ids.contains(id))
-                    }
-                    None => active.is_some(),
-                };
+            let marked = selected_cooling
+                || (!matches!(state, "cooling" | "paused" | "reauth_required")
+                    && match live_seats.get(provider).filter(|ids| !ids.is_empty()) {
+                        Some(ids) => {
+                            account_text(account, "account_id").is_some_and(|id| ids.contains(id))
+                        }
+                        None => active.is_some(),
+                    });
             let five = account_timestamp(account, "five_hour_reset_at");
             let week = account_timestamp(account, "weekly_reset_at");
             let label = sanitize_status_text(
                 account_text(account, "label").or_else(|| account_text(account, "account_id")),
             );
+            if selected_cooling {
+                let deliberate_pin = active.is_some_and(|entry| {
+                    entry.get("pinned_while_cooling").and_then(Value::as_bool) == Some(true)
+                });
+                cooling_selections.push((provider.to_string(), label.clone(), deliberate_pin));
+            }
             let quota_groups: Vec<QuotaGroup> = if provider == "agy" && state != "reauth_required" {
                 account
                     .get("agy_quota_groups")
@@ -577,10 +594,23 @@ pub fn render_accounts_table(
                     }
                 };
                 let sign_in = row.state == "reauth_required";
-                let status = if sign_in {
-                    "sign in".to_string()
+                // STATUS: seat state only, plus `extra-credits` while spending credits now.
+                // Whether credits are on, off or blocked lives in `policy` and `why`.
+                let in_use = !sign_in
+                    && matches!(
+                        extract_extra_credits_display(account).map(|ec| ec.indicator),
+                        Some(ExtraCreditsIndicator::Active)
+                    );
+                let (status, status_color) = if sign_in {
+                    ("sign in".to_string(), Some(31))
+                } else if in_use {
+                    ("extra-credits".to_string(), Some(36))
                 } else {
-                    sanitize_status_text(Some(row.state))
+                    let base_color = STATES
+                        .iter()
+                        .position(|state| *state == row.state)
+                        .map(|i| STATUS_COLORS[i]);
+                    (sanitize_status_text(Some(row.state)), base_color)
                 };
                 let credits = extract_account_reset_credits(account, now_ms);
                 let has_credits = provider == "codex" || credits.known();
@@ -618,6 +648,16 @@ pub fn render_accounts_table(
                 } else {
                     String::new()
                 };
+                // Codex seats always show an amount or —; other providers only when known.
+                let credit_balance = extract_credit_balance(account)
+                    .filter(|_| !sign_in)
+                    .unwrap_or_else(|| {
+                        if provider == "codex" {
+                            MISSING.to_string()
+                        } else {
+                            String::new()
+                        }
+                    });
                 let interpreter = if provider == "codex" {
                     if account["interpreter_enabled"].as_bool() == Some(true) {
                         "on"
@@ -639,10 +679,7 @@ pub fn render_accounts_table(
                     quota_reset,
                     Cell {
                         word: status,
-                        color: STATES
-                            .iter()
-                            .position(|state| *state == row.state)
-                            .map(|i| STATUS_COLORS[i]),
+                        color: status_color,
                     },
                     Cell::text(count),
                     Cell::text(if has_credits {
@@ -654,6 +691,7 @@ pub fn render_accounts_table(
                     } else {
                         String::new()
                     }),
+                    Cell::text(credit_balance),
                     Cell::text(interpreter),
                     Cell::text(format_shared_with(&row.shared_with)),
                 ];
@@ -699,10 +737,10 @@ pub fn render_accounts_table(
             .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[6].word.is_empty()));
         let show_interpreter = sections
             .iter()
-            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[8].word.is_empty()));
+            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[9].word.is_empty()));
         let show_shared = sections
             .iter()
-            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[9].word.is_empty()));
+            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[10].word.is_empty()));
         let header = vec![
             sections[0].0.as_str(),
             "",
@@ -712,6 +750,7 @@ pub fn render_accounts_table(
             "STATUS",
             if show_credits { "RC" } else { "" },
             if show_credits { "RC EXPIRES" } else { "" },
+            "CREDITS",
             if show_interpreter { "INTERPRETER" } else { "" },
             if show_shared { "SHARED WITH" } else { "" },
         ];
@@ -741,11 +780,41 @@ pub fn render_accounts_table(
         }
         lines.push(String::new());
         let legend = if show_credits {
-            "* = seat in use on this machine   % = quota left   RC = reset credits left   times are your time zone"
+            "* = seat in use or selected on this machine   % = quota left   RC = reset credits left   times are your time zone"
         } else {
-            "* = seat in use on this machine   % = quota left   times are your time zone"
+            "* = seat in use or selected on this machine   % = quota left   times are your time zone"
         };
         lines.push(legend.to_string());
+        for (provider, label, deliberate_pin) in &cooling_selections {
+            let clean_provider = redact_secrets(&sanitize_status_text(Some(provider)), &[])
+                .trim()
+                .to_string();
+            let clean_label = redact_secrets(label, &[]).trim().to_string();
+            let command = if clean_provider.is_empty() {
+                "pdd accounts sync".to_string()
+            } else {
+                format!("pdd accounts sync --provider {clean_provider}")
+            };
+            let shown = if clean_label.is_empty() {
+                "?"
+            } else {
+                clean_label.as_str()
+            };
+            let wrapper_cmd = match clean_provider.as_str() {
+                "claude" => "pdd claude",
+                "agy" => "pdd agy",
+                _ => "pdd codex",
+            };
+            if *deliberate_pin {
+                lines.push(format!(
+                    "Cooling seat \"{shown}\" is deliberately pinned; plain `{wrapper_cmd}` stays on it. Run `pdd accounts use <seat>` to switch, or `{command}` to clear the pin."
+                ));
+            } else {
+                lines.push(format!(
+                    "Cooling seat \"{shown}\" is selected with auto-rotate off; run `{command}` to switch to a ready seat."
+                ));
+            }
+        }
         if let Some(hint) = format_owned_reauth_hint(&owned_reauth) {
             lines.push(hint);
         }
@@ -1035,7 +1104,7 @@ mod tests {
         let out =
             render_accounts_table(&borrowed_only, &[], &Map::new(), &BTreeMap::new(), 0, false);
         let tail: Vec<&str> = out.lines().rev().take(2).collect();
-        assert!(tail[0].starts_with("* = seat in use on this machine"));
+        assert!(tail[0].starts_with("* = seat in use or selected on this machine"));
         assert!(!out.contains("(1)"));
         assert!(!out.contains("Re-sign in"));
         assert!(!out.contains("Codex:"));
@@ -1488,5 +1557,162 @@ mod tests {
             "cooling grouped parent with no per-group cooldown must display account-level cooling_until ({}): {acct_cool_parent}",
             fmt_ms(acct_cool_ms)
         );
+    }
+
+    #[test]
+    fn cooling_seat_selected_with_auto_rotate_off_is_marked_and_hinted() {
+        let accounts = [seat("seat-a", "cooling"), seat("seat-b", "ready")];
+        let mut active = Map::new();
+        active.insert(
+            "codex".to_string(),
+            json!({ "account_id": "seat-a", "auto_rotate": false }),
+        );
+        let out = render_accounts_table(&accounts, &[], &active, &BTreeMap::new(), 0, false);
+        assert!(out.lines().any(|l| l.starts_with("* seat-a")));
+        assert!(out.contains("Cooling seat \"seat-a\" is selected with auto-rotate off"));
+        assert!(out.contains("pdd accounts sync --provider codex"));
+
+        let mut pinned = Map::new();
+        pinned.insert(
+            "codex".to_string(),
+            json!({ "account_id": "seat-a", "auto_rotate": false, "pinned_while_cooling": true }),
+        );
+        let out = render_accounts_table(&accounts, &[], &pinned, &BTreeMap::new(), 0, false);
+        assert!(out.contains("Cooling seat \"seat-a\" is deliberately pinned"));
+        assert!(out.contains("pdd accounts use <seat>"));
+
+        for auto_rotate in [Some(true), None] {
+            let mut rotating = Map::new();
+            rotating.insert(
+                "codex".to_string(),
+                json!({ "account_id": "seat-a", "auto_rotate": auto_rotate }),
+            );
+            let out = render_accounts_table(&accounts, &[], &rotating, &BTreeMap::new(), 0, false);
+            assert!(
+                !out.lines().any(|l| l.starts_with("* seat-a")),
+                "{auto_rotate:?}"
+            );
+            assert!(!out.contains("Cooling seat"), "{auto_rotate:?}");
+        }
+    }
+
+    #[test]
+    fn extra_credits_indicator_shows_balance_to_owner_and_teammates() {
+        let owner_active = json!({
+            "account_id": "cx-own",
+            "label": "cx-own",
+            "provider": "codex",
+            "state": "cooling",
+            "is_owner": true,
+            "funding_mode": "paid_active",
+            "overage_credits": { "enabled": true, "balance": 42.5 },
+            "paid_credits_policy": { "enabled": true }
+        });
+        let borrower_eligible = json!({
+            "account_id": "cx-shared",
+            "label": "cx-shared",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": false,
+            "owner_login": "teammate",
+            "funding_mode": "paid_eligible",
+            "overage_credits": { "enabled": true, "balance": 99.99 },
+            "paid_credits_policy": { "enabled": true }
+        });
+        let borrower_off = json!({
+            "account_id": "cx-off",
+            "label": "cx-off",
+            "provider": "codex",
+            "state": "cooling",
+            "is_owner": false,
+            "owner_login": "teammate",
+            "overage_credits": { "enabled": true, "balance": 46343.53 },
+            "paid_credits_policy": { "enabled": false }
+        });
+        let borrower_blocked = json!({
+            "account_id": "cx-blocked",
+            "label": "cx-blocked",
+            "provider": "codex",
+            "state": "cooling",
+            "is_owner": false,
+            "owner_login": "teammate",
+            "funding_mode": "paid_blocked",
+            "overage_credits": { "enabled": true, "balance": 4.5 },
+            "paid_credits_policy": { "enabled": true }
+        });
+        let no_credits = json!({
+            "account_id": "cx-none",
+            "label": "cx-none",
+            "provider": "codex",
+            "state": "cooling",
+            "is_owner": true,
+            "funding_mode": "paid_blocked",
+            "overage_credits": { "enabled": false, "balance": 0 },
+            "paid_credits_policy": { "enabled": true }
+        });
+        let provider_off = json!({
+            "account_id": "cx-provider-off",
+            "label": "cx-provider-off",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "funding_mode": "included",
+            "overage_credits": { "enabled": false, "balance": 12.5 },
+            "paid_credits_policy": { "enabled": true }
+        });
+        let unlimited = json!({
+            "account_id": "cx-unlimited",
+            "label": "cx-unlimited",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "funding_mode": "paid_eligible",
+            "overage_credits": { "enabled": true, "unlimited": true },
+            "paid_credits_policy": { "enabled": true }
+        });
+        let claude_plain = json!({
+            "account_id": "cl-plain",
+            "label": "cl-plain",
+            "provider": "claude",
+            "state": "ready",
+            "is_owner": true
+        });
+        let out = render_accounts_table(
+            &[
+                owner_active,
+                borrower_eligible,
+                borrower_off,
+                borrower_blocked,
+                no_credits,
+                provider_off,
+                unlimited,
+                claude_plain,
+            ],
+            &[],
+            &Map::new(),
+            &BTreeMap::new(),
+            0,
+            false,
+        );
+        let line = |label: &str| out.lines().find(|l| l.contains(label)).unwrap().to_string();
+        assert!(out.lines().next().unwrap().contains("CREDITS"), "out={out}");
+        // STATUS shows only the seat state; on/off/blocked lives in `policy` and `why`.
+        assert!(
+            !out.contains("(credits"),
+            "no credit state in STATUS: {out}"
+        );
+        assert!(
+            !out.contains("extra-credits ("),
+            "no amount in STATUS: {out}"
+        );
+        assert!(line("cx-own").contains("extra-credits"), "in use: {out}");
+        assert!(line("cx-own").contains("42.50"), "out={out}");
+        assert!(line("cx-shared").contains("99.99"), "out={out}");
+        assert!(line("cx-off").contains("46343.53"), "out={out}");
+        assert!(line("cx-blocked").contains("4.50"), "out={out}");
+        assert!(line("cx-provider-off").contains("12.50"), "out={out}");
+        assert!(line("cx-unlimited").contains("unlimited"), "out={out}");
+        // A Claude seat without a balance has an empty CREDITS cell.
+        assert!(line("cl-plain").trim_end().ends_with("ready"), "out={out}");
     }
 }

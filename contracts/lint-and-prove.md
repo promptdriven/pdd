@@ -135,7 +135,7 @@ Emitted by offline `pdd lint` and advisory `pdd lint --ai` for one violation wit
 | rerun | text | no | Suggested command (`pdd lint`, `pdd prove`). |
 
 ### PromptCardSvg
-Produced by `pdd draw [PATH...] [--check] [--theme auto|light|dark] [--out-dir PATH]` from a [PromptSpine](#promptspine); deterministic 920px SVG output or check result, never saved as runtime state.
+Produced by `pdd draw [PATH...] [--check] [--theme auto|light|dark] [--out-dir PATH]` from a [PromptSpine](#promptspine); deterministic static SVG output (`920` px compact width, expanding up to `1120` px when structured object tables are present) or check result, never saved as runtime state.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|

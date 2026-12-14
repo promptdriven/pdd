@@ -39,7 +39,17 @@ With uv (Python):
 uv tool install pdd-cli && pdd setup
 ```
 
-`pdd setup [--yes] [--skip-repo] [--skills-dir PATH]` checks prerequisites (`git`, `Node >= 22.16.0`, `gh`), checks PDD Cloud access, installs the `/pdd` and `/autopilot` skills globally for Codex, Claude Code, Gemini CLI, and Antigravity, pre-stages `@promptdriven/runtime-client`, and offers to register Prompt Interpreter MCP tools. `--yes` confirms only MCP registration. `--skills-dir PATH` selects a custom skill folder.
+### Set up with an AI agent
+
+An agent sets up the machine with one command:
+
+```sh
+pdd setup --yes --agent codex,claude
+```
+
+It installs everything that needs no person. Setup then lists the steps that need you (GitHub sign-in, Prompt Interpreter access, PDD Cloud accounts, and the Prompt Space default) and tells the agent to run them with you, one at a time. The agent shows you each code and link and waits while you finish each step. It asks you to agree to the Terms of Service before it requests access.
+
+`pdd setup [--yes] [--agent LIST] [--prompt-space] [--skip-repo] [--skills-dir PATH]` checks and installs prerequisites (`git`, `Node >= 22.16.0`, `gh`), checks PDD Cloud access, installs the coding agents you pick, installs the `/pdd` and `/autopilot` skills globally for Codex, Claude Code, Gemini CLI, and Antigravity, pre-stages `@promptdriven/runtime-client`, offers to register Prompt Interpreter MCP tools, and turns on the Prompt Space default once your access is active. It ends with the steps that still need you, such as `gh auth login` and `pdd request-access`. `--yes` answers yes to every machine setup question, with or without a terminal, so a coding agent can run `pdd setup --yes --agent codex,claude` for you and then run the remaining steps with you. `--prompt-space` turns on the Prompt Space default now. `--skills-dir PATH` selects a custom skill folder.
 
 With stdin and stdout on a terminal inside a Git worktree and `CI` unset or empty, setup lists the repository files it would create or update (`AGENTS.md`, `CLAUDE.md`, `.gitattributes`) and asks `Apply repository setup? [Y/n]`. Press Enter to apply or type `n` to skip. Use `--skip-repo` to omit the offer. For scripts and CI, run `pdd init` explicitly.
 
@@ -246,7 +256,7 @@ Then uninstall the package (`npm uninstall -g @promptdriven/pdd` or `uv tool uni
 
 - PDD is tested on macOS and Linux.
 - Hosted `pdd test`, `pdd run`, `pdd lint --remote`, and `pdd mcp` require Node.js >= 22.16.0 and an approved PDD Cloud account. Native Rust Cloud & network commands (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) use network, GitHub, or PDD Cloud without requiring Node. Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) work locally with zero network calls and without Node.
-- Without `--agent NAME`, PDD picks the first ready agent automatically.
+- Without `--provider NAME`, `pdd lint --ai` picks the first ready agent automatically.
 - Read the test results and `pdd prove` output before merging a pull request.
 
 <a id="3-if-you-have-the-old-python-pdd"></a>

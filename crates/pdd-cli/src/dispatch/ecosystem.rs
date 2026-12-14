@@ -5,7 +5,11 @@
 
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
+use pdd_accounts::cli::share::fetch_saved_accounts_list;
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
+use pdd_accounts::cloud::state::{
+    read_cloud_accounts_state, write_cloud_accounts_state, StateUpdate,
+};
 use pdd_accounts::config::claude_gateway::{
     has_local_claude_gateway_config, restore_local_claude_gateway_config,
 };
@@ -30,9 +34,10 @@ use pdd_setup::skills::{
 };
 use pdd_setup::uninstall::{run_uninstall_with_skills_dirs, UninstallOptions};
 use pdd_setup::{
-    format_retired_line, format_stale_line, run_setup_with_cloud_status, RunSetupOptions,
-    SetupHooks,
+    format_retired_line, format_stale_line, parse_agent_option, run_setup_with_cloud_status,
+    RunSetupOptions, SetupHooks,
 };
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -216,11 +221,189 @@ pub(crate) fn dispatch_version(detailed: bool, plan: &ParsedPlan, opts: &RunCliO
     0
 }
 
+fn provider_display_name(provider: &str) -> &'static str {
+    match provider {
+        "codex" => "Codex",
+        "claude" => "Claude Code",
+        "agy" => "Antigravity",
+        _ => "Cloud",
+    }
+}
+
+fn ensure_provider_auto_rotate_on(provider: &str, env: &BTreeMap<String, String>) {
+    let saved = read_cloud_accounts_state(env);
+    let mut next_active = saved.active().clone();
+    let Some(entry) = next_active.get_mut(provider).and_then(Value::as_object_mut) else {
+        return;
+    };
+    if entry.get("auto_rotate").and_then(Value::as_bool) == Some(false) {
+        entry.insert("auto_rotate".to_string(), Value::Bool(true));
+        let _ = write_cloud_accounts_state(
+            &StateUpdate {
+                enrolled: saved.enrolled(),
+                providers: saved.providers().to_vec(),
+                active: next_active,
+                cooling: saved.cooling().clone(),
+                reauth: Some(saved.reauth().clone()),
+                managed_claude_token_hashes: Some(saved.managed_claude_token_hashes().to_vec()),
+            },
+            env,
+            None,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_setup_accounts_step<R, WOut>(
+    interactive: bool,
+    yes: bool,
+    is_ci: bool,
+    installed_providers: &[&str],
+    stdin: &mut R,
+    stdout: &mut WOut,
+    mut count_for_provider: impl FnMut(&str) -> usize,
+    mut add_for_provider: impl FnMut(&str) -> String,
+    mut accept_share: impl FnMut(&str) -> String,
+    mut ensure_auto_rotate: impl FnMut(&str),
+) -> Vec<String>
+where
+    R: BufRead,
+    WOut: Write,
+{
+    let providers: Vec<&str> = ["codex", "claude", "agy"]
+        .into_iter()
+        .filter(|p| installed_providers.contains(p))
+        .collect();
+    if providers.is_empty() {
+        return Vec::new();
+    }
+    if !interactive || yes || is_ci {
+        let mut without_account = Vec::new();
+        for provider in &providers {
+            let label = provider_display_name(provider);
+            let count = count_for_provider(provider);
+            if count > 0 {
+                ensure_auto_rotate(provider);
+                let _ = writeln!(
+                    stdout,
+                    "  ✓ {label}: {count} account(s) connected (auto-rotate: on)"
+                );
+            } else {
+                without_account.push((*provider).to_string());
+                let _ = writeln!(
+                    stdout,
+                    "  • {label}: connect an account anytime with `pdd accounts add --provider {provider}` or `pdd accounts accept <CODE>`."
+                );
+            }
+        }
+        return without_account;
+    }
+
+    // Providers that have an account, or where the person just added or accepted one.
+    let mut handled: Vec<&str> = Vec::new();
+    for provider in &providers {
+        let label = provider_display_name(provider);
+        let count = count_for_provider(provider);
+        if count > 0 {
+            handled.push(provider);
+            ensure_auto_rotate(provider);
+            let _ = writeln!(
+                stdout,
+                "  ✓ {label}: {count} account(s) connected (auto-rotate: on)"
+            );
+            let _ = write!(stdout, "  Add another {label} account? [y/N] ");
+            let _ = stdout.flush();
+            let mut reply = String::new();
+            let wants_add = stdin.read_line(&mut reply).ok().is_some_and(|n| {
+                n > 0 && matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+            });
+            if wants_add {
+                let msg = add_for_provider(provider);
+                let trimmed = msg.trim_end_matches('\n');
+                if !trimmed.is_empty() {
+                    let _ = writeln!(stdout, "{trimmed}");
+                }
+                ensure_auto_rotate(provider);
+            }
+            continue;
+        }
+
+        let _ = writeln!(stdout, "  {label} PDD Cloud accounts:");
+        let _ = writeln!(stdout, "    1) Add my {label} account now");
+        let _ = writeln!(stdout, "    2) Accept a team share code");
+        let _ = writeln!(stdout, "    3) Skip for now");
+        let _ = write!(stdout, "  Choose [1-3]: ");
+        let _ = stdout.flush();
+        let mut reply = String::new();
+        let Ok(n) = stdin.read_line(&mut reply) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        match reply.trim().to_ascii_lowercase().as_str() {
+            "1" | "add" => {
+                handled.push(provider);
+                let msg = add_for_provider(provider);
+                let trimmed = msg.trim_end_matches('\n');
+                if !trimmed.is_empty() {
+                    let _ = writeln!(stdout, "{trimmed}");
+                }
+                ensure_auto_rotate(provider);
+            }
+            "2" | "accept" => {
+                let _ = write!(stdout, "  Enter share code: ");
+                let _ = stdout.flush();
+                let mut code_reply = String::new();
+                if stdin.read_line(&mut code_reply).ok().unwrap_or(0) == 0 {
+                    break;
+                }
+                let share_code = code_reply.trim().to_string();
+                if share_code.is_empty() {
+                    let _ = writeln!(stdout, "  • Skipped {label} accounts for now.");
+                    continue;
+                }
+                handled.push(provider);
+                let msg = accept_share(&share_code);
+                let trimmed = msg.trim_end_matches('\n');
+                if !trimmed.is_empty() {
+                    let _ = writeln!(stdout, "{trimmed}");
+                }
+                ensure_auto_rotate(provider);
+            }
+            _ => {
+                let _ = writeln!(stdout, "  • Skipped {label} accounts for now.");
+            }
+        }
+    }
+    providers
+        .into_iter()
+        .filter(|p| !handled.contains(p))
+        .map(str::to_string)
+        .collect()
+}
+
 pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let agent_values: Vec<String> = match plan.options.get("--agent") {
+        Some(OptionValue::List(items)) => items.clone(),
+        Some(OptionValue::Text(text)) => vec![text.clone()],
+        _ => Vec::new(),
+    };
+    let agents = match parse_agent_option(&agent_values) {
+        Ok(agents) => agents,
+        Err(message) => {
+            write_stderr_safe(&format!("{message}\n"));
+            return 2;
+        }
+    };
     let interactive = opts.stdin_is_tty && opts.stdout_is_tty;
     let yes = has_flag(&plan.options, "--yes");
     let update = has_flag(&plan.options, "--update");
     let skip_repo = has_flag(&plan.options, "--skip-repo");
+    let is_ci = opts
+        .env
+        .get("CI")
+        .is_some_and(|value| !value.trim().is_empty());
     let setup_opts = RunSetupOptions {
         package_root: opts.package_root,
         current_bin: opts.current_bin,
@@ -231,13 +414,15 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         interactive,
         skills_dir: opt_str(&plan.options, "--skills-dir"),
         skip_host_warnings: false,
+        agents: &agents,
+        prompt_space: has_flag(&plan.options, "--prompt-space"),
     };
 
     let exe_fallback = std::env::current_exe().ok();
     let effective_bin = opts.current_bin.or(exe_fallback.as_deref());
 
     let mut cloud_access_hook = |stdin: &mut LineLockingStdin, stdout: &mut io::Stdout| {
-        super::request_access::offer_from_setup_io(opts, interactive, yes, stdin, stdout)
+        super::request_access::offer_from_setup_io(opts, interactive && !is_ci, yes, stdin, stdout)
     };
 
     let mut stage_rc_hook = |node_supported: bool, stdout: &mut io::Stdout| -> bool {
@@ -296,146 +481,82 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         }
     };
 
-    let mut accounts_hook = |gh_connected: bool,
-                             detected_agents: &[&str],
+    let mut accounts_hook = |cloud_access_active: bool,
+                             installed_providers: &[&str],
                              stdin: &mut LineLockingStdin,
-                             stdout: &mut io::Stdout| {
-        if !interactive || yes || !gh_connected {
-            let _ = writeln!(
-                    stdout,
-                    "  • Hook up PDD Cloud accounts anytime with `pdd accounts add --provider <claude|codex|agy>` or `pdd accounts accept <CODE>`."
-                );
-            return;
+                             stdout: &mut io::Stdout|
+     -> Vec<String> {
+        if !cloud_access_active {
+            return installed_providers
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect();
         }
-        let _ = write!(
-                stdout,
-                "  Connect or view PDD Cloud accounts now? [a=add / c=accept share / l=list / Enter=skip] "
-            );
-        let _ = stdout.flush();
-        let mut reply = String::new();
-        let Ok(n) = stdin.read_line(&mut reply) else {
-            return;
-        };
-        if n == 0 {
-            return;
-        }
-        let choice = reply.trim().to_ascii_lowercase();
-        match choice.as_str() {
-            "" | "s" | "skip" | "n" | "no" => {
-                let _ = writeln!(
-                        stdout,
-                        "  • Skipped. Connect accounts anytime with `pdd accounts add --provider <claude|codex|agy>` or `pdd accounts accept <CODE>`."
-                    );
-            }
-            "l" | "list" => {
-                let res = run_accounts_cli(&AccountsCliInput {
-                    command_id: "accounts.list",
-                    operands: &[],
-                    options: &BTreeMap::new(),
-                    cwd: opts.cwd,
-                    env: opts.env,
-                    stdin_is_tty: opts.stdin_is_tty,
-                    stdout_is_tty: opts.stdout_is_tty,
-                    stdin_text: None,
-                });
-                let msg = res.message().trim_end_matches('\n');
-                if !msg.is_empty() {
-                    let _ = writeln!(stdout, "{msg}");
-                }
-            }
-            "a" | "add" => {
-                let default_provider = detected_agents
+        let listed = fetch_saved_accounts_list(opts.cwd, opts.env).ok();
+        let local_state = read_cloud_accounts_state(opts.env);
+        let count_for_provider = |provider: &str| -> usize {
+            if let Some(ref l) = listed {
+                l.accounts()
                     .iter()
-                    .copied()
-                    .find(|a| matches!(*a, "claude" | "codex" | "agy"))
-                    .unwrap_or("claude");
-                let _ = write!(
-                    stdout,
-                    "  Provider to add [claude/codex/agy] ({default_provider}): "
-                );
-                let _ = stdout.flush();
-                let mut p_reply = String::new();
-                if stdin.read_line(&mut p_reply).ok().unwrap_or(0) == 0 {
-                    return;
-                }
-                let provider = {
-                    let t = p_reply.trim().to_ascii_lowercase();
-                    if t.is_empty() {
-                        default_provider.to_string()
-                    } else {
-                        t
-                    }
-                };
-                if !matches!(provider.as_str(), "claude" | "codex" | "agy") {
-                    let _ = writeln!(
-                        stdout,
-                        "  • Skipped. Run `pdd accounts add --provider <claude|codex|agy>` anytime."
-                    );
-                    return;
-                }
-                let mut add_opts = BTreeMap::new();
-                add_opts.insert(
-                    "--provider".to_string(),
-                    AccountsOptionValue::Text(provider),
-                );
-                let res = run_accounts_cli(&AccountsCliInput {
-                    command_id: "accounts.add",
-                    operands: &[],
-                    options: &add_opts,
-                    cwd: opts.cwd,
-                    env: opts.env,
-                    stdin_is_tty: opts.stdin_is_tty,
-                    stdout_is_tty: opts.stdout_is_tty,
-                    stdin_text: None,
-                });
-                let msg = res.message().trim_end_matches('\n');
-                if !msg.is_empty() {
-                    let _ = writeln!(stdout, "{msg}");
-                }
+                    .filter(|a| {
+                        a.get("revoked").and_then(Value::as_bool) != Some(true)
+                            && a.get("provider").and_then(Value::as_str) == Some(provider)
+                    })
+                    .count()
+            } else if local_state.active_for(provider).is_some()
+                || local_state.providers().iter().any(|p| p == provider)
+            {
+                1
+            } else {
+                0
             }
-            "c" | "accept" => {
-                let _ = write!(stdout, "  Enter share code: ");
-                let _ = stdout.flush();
-                let mut code_reply = String::new();
-                if stdin.read_line(&mut code_reply).ok().unwrap_or(0) == 0 {
-                    return;
-                }
-                let share_code = code_reply.trim().to_string();
-                if share_code.is_empty() {
-                    let _ = writeln!(
-                        stdout,
-                        "  • Skipped. Run `pdd accounts accept <CODE>` anytime."
-                    );
-                    return;
-                }
-                let res = run_accounts_cli(&AccountsCliInput {
-                    command_id: "accounts.accept",
-                    operands: &[share_code],
-                    options: &BTreeMap::new(),
-                    cwd: opts.cwd,
-                    env: opts.env,
-                    stdin_is_tty: opts.stdin_is_tty,
-                    stdout_is_tty: opts.stdout_is_tty,
-                    stdin_text: None,
-                });
-                let msg = res.message().trim_end_matches('\n');
-                if !msg.is_empty() {
-                    let _ = writeln!(stdout, "{msg}");
-                }
-            }
-            _ => {
-                let _ = writeln!(
-                    stdout,
-                    "  • Skipped. Connect accounts anytime with `pdd accounts`."
-                );
-            }
-        }
+        };
+        let add_for_provider = |provider: &str| -> String {
+            let mut add_opts = BTreeMap::new();
+            add_opts.insert(
+                "--provider".to_string(),
+                AccountsOptionValue::Text(provider.to_string()),
+            );
+            let res = run_accounts_cli(&AccountsCliInput {
+                command_id: "accounts.add",
+                operands: &[],
+                options: &add_opts,
+                cwd: opts.cwd,
+                env: opts.env,
+                stdin_is_tty: opts.stdin_is_tty,
+                stdout_is_tty: opts.stdout_is_tty,
+                stdin_text: None,
+            });
+            res.message().to_string()
+        };
+        let accept_share = |share_code: &str| -> String {
+            let res = run_accounts_cli(&AccountsCliInput {
+                command_id: "accounts.accept",
+                operands: &[share_code.to_string()],
+                options: &BTreeMap::new(),
+                cwd: opts.cwd,
+                env: opts.env,
+                stdin_is_tty: opts.stdin_is_tty,
+                stdout_is_tty: opts.stdout_is_tty,
+                stdin_text: None,
+            });
+            res.message().to_string()
+        };
+        run_setup_accounts_step(
+            interactive,
+            yes,
+            is_ci,
+            installed_providers,
+            stdin,
+            stdout,
+            count_for_provider,
+            add_for_provider,
+            accept_share,
+            |provider| ensure_provider_auto_rotate_on(provider, opts.env),
+        )
     };
 
-    let want_repo_offer = interactive
-        && !update
-        && !skip_repo
-        && !opts.env.get("CI").is_some_and(|value| !value.is_empty());
+    let want_repo_offer = interactive && !update && !skip_repo && !is_ci;
     let mut repo_hook = |stdin: &mut LineLockingStdin, stdout: &mut io::Stdout| {
         offer_repository_setup(opts, stdin, stdout)
     };
@@ -445,6 +566,8 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         stage_runtime_client: Some(&mut stage_rc_hook),
         setup_accounts: Some(&mut accounts_hook),
         offer_repo_setup: want_repo_offer.then_some(&mut repo_hook as &mut _),
+        run_command: None,
+        privilege: None,
     };
 
     let stdin = LineLockingStdin::new();
@@ -817,9 +940,19 @@ mod tests {
             std::fs::create_dir_all(&proj).unwrap();
             std::fs::create_dir_all(&empty_bin).unwrap();
 
+            let fake_codex = empty_bin.join("codex");
+            std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+
             let mut env = BTreeMap::new();
             env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
             env.insert("PATH".to_string(), empty_bin.to_string_lossy().into_owned());
+            env.insert("GH_TOKEN".to_string(), "gho_test_token".to_string());
             env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
             env.insert("PDD_RUNTIME_CLIENT_NO_INSTALL".to_string(), "1".to_string());
 
@@ -833,10 +966,12 @@ mod tests {
                 interactive: false,
                 skills_dir: None,
                 skip_host_warnings: true,
+                agents: &[],
+                prompt_space: false,
             };
 
             let mut hook_called = false;
-            let mut accounts_hook = |_gh_connected: bool,
+            let mut accounts_hook = |_cloud_active: bool,
                                      _detected: &[&str],
                                      _stdin: &mut LineLockingStdin,
                                      _stdout: &mut io::Stdout| {
@@ -849,12 +984,18 @@ mod tests {
                 drop(stderr_guard);
                 drop(stdout_guard);
                 drop(stdin_guard);
+                Vec::new()
+            };
+            let mut approved_hook = |_stdin: &mut LineLockingStdin, _stdout: &mut io::Stdout| {
+                pdd_setup::CloudAccessStatus::Approved
             };
             let hooks = SetupHooks {
                 check_cloud_access: None,
                 stage_runtime_client: None,
                 setup_accounts: Some(&mut accounts_hook),
                 offer_repo_setup: None,
+                run_command: None,
+                privilege: None,
             };
 
             let stdin = LineLockingStdin::new();
@@ -863,7 +1004,7 @@ mod tests {
             let code = run_setup_with_cloud_status(
                 &setup_opts,
                 hooks,
-                None,
+                Some(&mut approved_hook),
                 stdin,
                 &mut stdout,
                 &mut stderr,
@@ -873,8 +1014,54 @@ mod tests {
 
         let (code, hook_called) = rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("Step 5 setup_accounts hook deadlocked re-acquiring io::stdin().lock()");
+            .expect("Step 4 setup_accounts hook deadlocked re-acquiring io::stdin().lock()");
         assert_eq!(code, 0);
-        assert!(hook_called, "Step 5 setup_accounts hook must be invoked");
+        assert!(hook_called, "Step 4 setup_accounts hook must be invoked");
+    }
+
+    #[test]
+    fn step4_accounts_prompts_strictly_installed_providers_and_enables_auto_rotate() {
+        let mut out = Vec::new();
+        let mut added = Vec::new();
+        let mut accepted = Vec::new();
+        let mut rotated = Vec::new();
+        // Installed: codex (2 existing accounts -> answer 'n' to add another), claude (0 -> choose 2 + code), agy NOT installed.
+        let mut stdin = std::io::Cursor::new(b"n\n2\nTEAM-123\n".to_vec());
+        let without_account = run_setup_accounts_step(
+            true,
+            false,
+            false,
+            &["codex", "claude"],
+            &mut stdin,
+            &mut out,
+            |p| if p == "codex" { 2 } else { 0 },
+            |p| {
+                added.push(p.to_string());
+                format!("Added {p}")
+            },
+            |code| {
+                accepted.push(code.to_string());
+                format!("Accepted {code}")
+            },
+            |p| rotated.push(p.to_string()),
+        );
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("✓ Codex: 2 account(s) connected (auto-rotate: on)"),
+            "{text}"
+        );
+        assert!(text.contains("Add another Codex account? [y/N]"), "{text}");
+        assert!(text.contains("1) Add my Claude Code account now"), "{text}");
+        assert!(text.contains("2) Accept a team share code"), "{text}");
+        assert!(text.contains("3) Skip for now"), "{text}");
+        assert!(
+            !text.contains("Antigravity"),
+            "uninstalled provider must never be prompted: {text}"
+        );
+        assert!(added.is_empty());
+        assert_eq!(accepted, vec!["TEAM-123"]);
+        // Codex has accounts and Claude just accepted a share code: nothing is left.
+        assert!(without_account.is_empty(), "{without_account:?}");
+        assert_eq!(rotated, vec!["codex", "claude"]);
     }
 }

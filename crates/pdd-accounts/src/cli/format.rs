@@ -6,7 +6,6 @@
 use crate::cloud::classify::{is_local_reauth_unresolved, is_reauth_required_account};
 pub(crate) use crate::cloud::state::{account_provider_email, normalize_provider_email};
 use crate::core::types::{base64url_decode, iso_from_epoch_ms, parse_iso_to_epoch_ms};
-use crate::wrappers::seat_visibility::sanitize_inline_text;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -177,9 +176,7 @@ pub fn account_display_state(
     }
 }
 
-pub fn sanitize_status_text(value: Option<&str>) -> String {
-    sanitize_inline_text(value)
-}
+pub use crate::core::types::sanitize_status_text;
 
 pub fn format_utc_timestamp(iso: Option<&str>) -> String {
     static SEC_RE: OnceLock<Regex> = OnceLock::new();
@@ -479,6 +476,119 @@ pub fn format_agy_select_hint(label: Option<&str>) -> String {
     format!(
         "Select an agy account with: pdd agy --account {target}\nPut --account before Antigravity flags (for example: pdd agy --account {target} --conversation=ID)."
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraCreditsIndicator {
+    Active,
+    Eligible,
+    /// A balance is known, but extra credits are not switched on.
+    Off,
+    /// Extra credits are on, but the server blocks them now (cap, floor, block).
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraCreditsDisplay {
+    pub indicator: ExtraCreditsIndicator,
+    pub balance: Option<String>,
+}
+
+pub fn format_credit_amount(value: f64) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    let rounded = value.round();
+    if (value - rounded).abs() < 1e-6 {
+        format!("{}", rounded as i64)
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+/// Credit balance shown in the CREDITS column (`None` when the server sent none).
+pub fn extract_credit_balance(account: &Value) -> Option<String> {
+    let o = account.get("overage_credits").and_then(Value::as_object)?;
+    if o.get("unlimited").and_then(Value::as_bool) == Some(true) {
+        return Some("unlimited".to_string());
+    }
+    if let Some(raw) = o.get("balance") {
+        if let Some(s) = raw.as_str() {
+            let clean = pdd_infra::redact::redact_secrets(&sanitize_status_text(Some(s)), &[])
+                .trim()
+                .to_string();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        } else if let Some(n) = raw.as_f64().filter(|v| v.is_finite()) {
+            return Some(format_credit_amount(n));
+        }
+    }
+    if let Some(micro) = o
+        .get("balance_micro")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        return Some(format_credit_amount(micro / 1_000_000.0));
+    }
+    None
+}
+
+/// Extract extra-credits visibility metadata for an account.
+/// Everyone who can see the seat sees its balance.
+pub fn extract_extra_credits_display(account: &Value) -> Option<ExtraCreditsDisplay> {
+    let funding_mode = account.get("funding_mode").and_then(Value::as_str);
+    let overage = account.get("overage_credits").and_then(Value::as_object);
+    let policy = account
+        .get("paid_credits_policy")
+        .or_else(|| account.get("policy"))
+        .and_then(Value::as_object);
+
+    let balance = extract_credit_balance(account);
+
+    let flag = |key: &str| {
+        overage
+            .and_then(|o| o.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    // No credits on the account: no label, whatever the policy or funding mode says.
+    let has_credits = matches!(funding_mode, Some("paid_active" | "paid_eligible"))
+        || flag("enabled")
+        || flag("unlimited")
+        || overage
+            .and_then(|o| o.get("balance"))
+            .and_then(Value::as_f64)
+            .is_some_and(|b| b > 0.0);
+    if !has_credits {
+        return None;
+    }
+    let policy_enabled = policy
+        .and_then(|p| p.get("enabled").or_else(|| p.get("paid_credits_enabled")))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let indicator = match funding_mode {
+        Some("paid_active") => ExtraCreditsIndicator::Active,
+        Some("paid_eligible") => ExtraCreditsIndicator::Eligible,
+        _ if !policy_enabled || !flag("enabled") => ExtraCreditsIndicator::Off,
+        Some("paid_blocked") => ExtraCreditsIndicator::Blocked,
+        _ if flag("active_now") => ExtraCreditsIndicator::Active,
+        _ => ExtraCreditsIndicator::Eligible,
+    };
+
+    Some(ExtraCreditsDisplay { indicator, balance })
+}
+
+/// Extract optional `reset_credits_mode` (`"auto"`, `"expiring_only"`, `"manual"`)
+/// from an account payload.
+pub fn extract_reset_credits_mode(account: &Value) -> Option<&str> {
+    account
+        .get("reset_credits_mode")
+        .or_else(|| account.pointer("/policy/reset_credits_mode"))
+        .or_else(|| account.pointer("/reset_credits_policy/mode"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]

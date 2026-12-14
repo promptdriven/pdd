@@ -76,7 +76,7 @@ Installs missing bundled skills, upgrades stale PDD-managed copies, and cleans r
 Default global roots are:
 
 - `~/.agents/skills` (open standard and Codex).
-- `~/.claude/skills`, or absolute `$CLAUDE_CONFIG_DIR/skills` (skipping bundled copies when `plugin_managed` is `true`, while still cleaning retired skills).
+- `~/.claude/skills`, or absolute `$CLAUDE_CONFIG_DIR/skills`, only when Claude Code is detected (`claude` on `PATH`, existing `~/.claude.json` or `$CLAUDE_CONFIG_DIR/.claude.json`, existing `<claudeBase>/settings.json`, or `<claudeBase>/plugins`) or when that skills folder already holds PDD-managed or retired skills (skipping bundled copies when `plugin_managed` is `true`, while still cleaning retired skills; never creating `~/.claude/skills` when Claude Code is absent).
 - `~/.gemini/skills` and `~/.gemini/config/skills` when Antigravity is detected or either folder already holds PDD or retired skills.
 - Existing PDD-managed secondary Codex roots (`~/.codex/skills`, `$CODEX_HOME/skills`) refreshed only if already present, never created from scratch.
 

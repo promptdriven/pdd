@@ -145,6 +145,7 @@ Sent by wrappers (`pdd-codex`, `pdd-claude`, `pdd-agy`), `pdd accounts`, or isol
 | holder_id | text | yes | Caller identity (`pdd-codex`, `pdd-claude`, `pdd-agy`, `pdd-step`). |
 | auto_rotate | bool | no | Allow Cloud to pick the next ready seat sorted by soonest weekly reset. |
 | allow_cooling | bool | yes | Permits cooling seat only when `preferred_label` is set. |
+| allow_paid_credits | bool | no | Optional explicit opt-in (`true`) or veto (`false`) for extra-credits fallback. |
 | timeout_ms | integer | yes | Bounded request timeout in ms (default `15000`). |
 
 ### LeaseResponse
@@ -158,6 +159,8 @@ Returned by PDD Cloud for a [LeaseRequest](#leaserequest); raw credentials mater
 | rotated_from | text | no | Prior `account_id` when automatic rotation switched seats. |
 | error_code | text | no | `all_cooling`, `reauth_required`, `account_unavailable`, `timeout`, or `offline`. |
 | next_ready_at | text | no | Soonest RFC 3339 UTC `cooling_until` when `error_code` is `all_cooling`. |
+| billing_mode | text | no | Optional funding mode (`included` or `paid_credits`) when granted. |
+| preferred_unavailable_fallback | object | no | Optional `{ label, reason }` when a preferred seat was unavailable and Cloud auto-rotated. |
 
 ### SeatVisibilityReport
 Produced by `codex-seat-visibility` and `pdd accounts status`/`list` to show active seat identity safely; never saved.

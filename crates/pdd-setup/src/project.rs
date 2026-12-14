@@ -16,8 +16,10 @@ pub const GITATTRIBUTES_PROMPT_SVG_RULE: &str = "*.prompt.svg linguist-generated
 
 pub const PDD_BLOCK: &str = concat!(
     "<!-- pdd:start -->\n",
-    "In ordinary coding-agent chats, start new features and behavior changes in Prompt Space. Author or update the owning English `.prompt.md` and Story cases. Run `pdd lint` and the applicable prompt checks or preview, show the results, and wait for the user's approval before writing implementation code. If checks fail or are unavailable, stop and report what is blocked unless the user explicitly opts out.\n",
-    "After approval, move into Code Space. Verify the implementation against the same Story cases and repository checks. Follow the installed `pdd` skill as the canonical workflow. Invoke `$pdd` in Codex or `/pdd` in Claude Code, Gemini, and Antigravity.\n",
+    "Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.\n",
+    "Author or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\n",
+    "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker — never skip to writing code unless the user explicitly opts out.\n",
+    "Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).\n",
     "<!-- pdd:end -->",
 );
 
@@ -595,4 +597,124 @@ pub fn init_project_with_env(
 pub fn init_project(cwd: &Path) -> Result<InitProjectOutcome, String> {
     let env: BTreeMap<String, String> = std::env::vars().collect();
     init_project_with_env(cwd, &env)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalPromptSpaceOutcome {
+    pub updated_files: Vec<PathBuf>,
+    pub unchanged_files: Vec<PathBuf>,
+}
+
+/// Resolve the global user-level instruction files strictly for detected coding agents.
+///
+/// Mapping:
+/// - `codex` -> `$CODEX_HOME/AGENTS.md` (when absolute) or `<home>/.codex/AGENTS.md`
+/// - `claude` -> `$CLAUDE_CONFIG_DIR/CLAUDE.md` (when absolute) or `<home>/.claude/CLAUDE.md`
+/// - `gemini` / `agy` -> `<home>/.gemini/GEMINI.md`
+pub fn global_prompt_space_targets(
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    detected_agents: &[&str],
+) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    let codex_home = crate::skills::parse_abs_env_path(env, "CODEX_HOME");
+    let claude_config_dir = crate::skills::parse_abs_env_path(env, "CLAUDE_CONFIG_DIR");
+    let has_home = !home.as_os_str().is_empty();
+
+    let mut push_unique = |path: PathBuf| {
+        if seen.insert(path.clone()) {
+            targets.push(path);
+        }
+    };
+
+    for &agent in detected_agents {
+        match agent {
+            "codex" => {
+                if let Some(ref ch) = codex_home {
+                    push_unique(ch.join("AGENTS.md"));
+                } else if has_home {
+                    push_unique(home.join(".codex").join("AGENTS.md"));
+                }
+            }
+            "claude" => {
+                if let Some(ref cc) = claude_config_dir {
+                    push_unique(cc.join("CLAUDE.md"));
+                } else if has_home {
+                    push_unique(home.join(".claude").join("CLAUDE.md"));
+                }
+            }
+            "gemini" | "agy" if has_home => {
+                push_unique(home.join(".gemini").join("GEMINI.md"));
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
+/// One planned global instruction write: path, prior metadata, old bytes, new bytes.
+type PlannedWrite = (PathBuf, Option<fs::Metadata>, Vec<u8>, Vec<u8>);
+
+/// Idempotently insert or update `PDD_BLOCK` in the global agent instruction files
+/// strictly for `detected_agents`, preserving any existing user content outside the
+/// `<!-- pdd:start -->`...`<!-- pdd:end -->` span.
+pub fn apply_global_prompt_space_default(
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    detected_agents: &[&str],
+) -> Result<GlobalPromptSpaceOutcome, String> {
+    let targets = global_prompt_space_targets(home, env, detected_agents);
+    let mut planned: Vec<PlannedWrite> = Vec::new();
+
+    for path in targets {
+        if let Some(parent) = path.parent() {
+            if let Some(p_meta) = entry_metadata(parent)? {
+                if p_meta.is_symlink() || !p_meta.is_dir() {
+                    return Err(target_error(
+                        &path,
+                        "parent directory is a symlink or not a directory",
+                    ));
+                }
+            }
+        }
+        let meta = entry_metadata(&path)?;
+        if let Some(ref m) = meta {
+            if m.is_symlink() || !m.is_file() {
+                return Err(target_error(
+                    &path,
+                    "global instruction target must be a regular non-symlink file",
+                ));
+            }
+        }
+        let old = if meta.is_some() {
+            fs::read(&path)
+                .map_err(|err| target_error(&path, &format!("cannot read target: {err}")))?
+        } else {
+            Vec::new()
+        };
+        let content = plan_instruction_content(&path, &old)?;
+        planned.push((path, meta, old, content));
+    }
+
+    let mut updated_files = Vec::new();
+    let mut unchanged_files = Vec::new();
+    for (path, meta, old, content) in planned {
+        if old == content {
+            unchanged_files.push(path);
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("{}: cannot create directory: {err}", parent.display()))?;
+        }
+        let mode = meta.as_ref().map_or(0o644, metadata_mode);
+        write_atomic_regular(&path, &content, mode)?;
+        updated_files.push(path);
+    }
+
+    Ok(GlobalPromptSpaceOutcome {
+        updated_files,
+        unchanged_files,
+    })
 }

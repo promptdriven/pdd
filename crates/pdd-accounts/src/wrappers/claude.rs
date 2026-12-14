@@ -26,7 +26,11 @@ use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
 };
-use crate::leases::{lease_cloud_account, LeaseRequest};
+use crate::leases::{
+    extract_preferred_unavailable_fallback, format_paid_credits_launch_notice,
+    format_preferred_unavailable_fallback_notice, is_paid_credits_lease_reply, lease_cloud_account,
+    LeaseRequest, PreferredUnavailableFallback,
+};
 use crate::wrappers::session::{default_is_pid_alive, signal_to_exit_code};
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, current_uid, read_json_object_quiet, resolve_absolute,
@@ -193,7 +197,7 @@ fn normalize_claude_lease_record(reply: &Value, now_ms: i64) -> Result<Value, Cl
     }
     remember_secret(&token);
     let now_iso = iso_from_epoch_ms(now_ms);
-    Ok(json!({
+    let mut rec = json!({
         "lease_id": lease.get("lease_id").and_then(Value::as_str),
         "account_id": reply.pointer("/account/account_id").and_then(Value::as_str),
         "label": reply.pointer("/account/label").and_then(Value::as_str),
@@ -205,7 +209,16 @@ fn normalize_claude_lease_record(reply: &Value, now_ms: i64) -> Result<Value, Cl
         "auto_rotate": lease.get("auto_rotate").and_then(Value::as_bool) != Some(false),
         "created_at": now_iso,
         "last_heartbeat_at": now_iso,
-    }))
+    });
+    if is_paid_credits_lease_reply(reply) {
+        if let Some(obj) = rec.as_object_mut() {
+            obj.insert(
+                "billing_mode".to_string(),
+                Value::String("paid_credits".to_string()),
+            );
+        }
+    }
+    Ok(rec)
 }
 
 fn assert_claude_account_not_reauth(
@@ -241,6 +254,9 @@ pub struct ClaudeRuntimeSession {
     pid: u32,
     reused: bool,
     lease_id: Option<String>,
+    label: Option<String>,
+    is_paid_credits: bool,
+    preferred_unavailable_fallback: Option<PreferredUnavailableFallback>,
 }
 
 impl ClaudeRuntimeSession {
@@ -263,6 +279,18 @@ impl ClaudeRuntimeSession {
     pub fn lease_id(&self) -> Option<&str> {
         self.lease_id.as_deref()
     }
+
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    pub fn is_paid_credits(&self) -> bool {
+        self.is_paid_credits
+    }
+
+    pub fn preferred_unavailable_fallback(&self) -> Option<&PreferredUnavailableFallback> {
+        self.preferred_unavailable_fallback.as_ref()
+    }
 }
 
 pub fn acquire_shared_claude_session(
@@ -270,6 +298,16 @@ pub fn acquire_shared_claude_session(
     env: &BTreeMap<String, String>,
     pid: u32,
     user_settings: Option<&Map<String, Value>>,
+) -> Result<ClaudeRuntimeSession, CloudAccountsError> {
+    acquire_shared_claude_session_with_options(cwd, env, pid, user_settings, None)
+}
+
+fn acquire_shared_claude_session_with_options(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    pid: u32,
+    user_settings: Option<&Map<String, Value>>,
+    allow_paid_credits: Option<bool>,
 ) -> Result<ClaudeRuntimeSession, CloudAccountsError> {
     let now_ms = now_epoch_ms();
     let runtime_root = resolve_claude_runtime_root(env);
@@ -288,20 +326,26 @@ pub fn acquire_shared_claude_session(
         sweep_stale_session_files(&sessions_dir, &live_pids);
 
         let existing = read_json_object_quiet(&lease_path);
-        let (lease_val, reused) = match existing {
-            Some(ref meta) if is_reusable_claude_lease(meta, now_ms) => {
+        let (lease_val, reused, preferred_unavailable_fallback) = match existing {
+            Some(ref meta)
+                if is_reusable_claude_lease(meta, now_ms)
+                    && !(allow_paid_credits == Some(false)
+                        && meta.get("billing_mode").and_then(Value::as_str)
+                            == Some("paid_credits")) =>
+            {
                 if let Some(t) = meta.get("claude_oauth_token").and_then(Value::as_str) {
                     remember_secret(t);
                 }
                 if let Some(t) = meta.get("gateway_bearer_token").and_then(Value::as_str) {
                     remember_secret(t);
                 }
-                (Value::Object(meta.clone()), true)
+                (Value::Object(meta.clone()), true, None)
             }
             _ => {
                 let mut req = LeaseRequest::for_provider("claude");
                 req.holder_id = "pdd-claude-shared";
                 req.auto_rotate = Some(true);
+                req.allow_paid_credits = allow_paid_credits;
                 req.update_state = false;
                 req.now_ms = Some(now_ms);
                 let reply = lease_cloud_account(&req, cwd, env)?;
@@ -346,7 +390,8 @@ pub fn acquire_shared_claude_session(
                 );
                 write_atomic_private(&lease_path, meta_text.as_bytes(), 0o700, 0o600)
                     .map_err(|e| CloudAccountsError::new(e, "io_error"))?;
-                (meta_val, false)
+                let fallback = extract_preferred_unavailable_fallback(&reply);
+                (meta_val, false, fallback)
             }
         };
 
@@ -372,6 +417,14 @@ pub fn acquire_shared_claude_session(
                 .get("lease_id")
                 .and_then(Value::as_str)
                 .map(String::from),
+            label: lease_val
+                .get("label")
+                .or_else(|| lease_val.get("account_id"))
+                .and_then(Value::as_str)
+                .map(String::from),
+            is_paid_credits: lease_val.get("billing_mode").and_then(Value::as_str)
+                == Some("paid_credits"),
+            preferred_unavailable_fallback,
         })
     })
 }
@@ -427,6 +480,24 @@ pub fn acquire_pinned_claude_session(
     pid: u32,
     user_settings: Option<&Map<String, Value>>,
 ) -> Result<ClaudeRuntimeSession, CloudAccountsError> {
+    acquire_pinned_claude_session_with_options(
+        preferred_account,
+        cwd,
+        env,
+        pid,
+        user_settings,
+        None,
+    )
+}
+
+fn acquire_pinned_claude_session_with_options(
+    preferred_account: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    pid: u32,
+    user_settings: Option<&Map<String, Value>>,
+    allow_paid_credits: Option<bool>,
+) -> Result<ClaudeRuntimeSession, CloudAccountsError> {
     let now_ms = now_epoch_ms();
     let runtime_root = resolve_claude_runtime_root(env);
     assert_safe_runtime_dir(&runtime_root, true, None, "pdd-claude runtime")?;
@@ -445,6 +516,7 @@ pub fn acquire_pinned_claude_session(
         req.current_account_id = Some(None);
         req.holder_id = &holder;
         req.auto_rotate = Some(false);
+        req.allow_paid_credits = allow_paid_credits;
         req.update_state = false;
         req.now_ms = Some(now_ms);
         let reply = lease_cloud_account(&req, cwd, env)?;
@@ -510,6 +582,14 @@ pub fn acquire_pinned_claude_session(
                 .get("lease_id")
                 .and_then(Value::as_str)
                 .map(String::from),
+            label: lease_meta
+                .get("label")
+                .or_else(|| lease_meta.get("account_id"))
+                .and_then(Value::as_str)
+                .map(String::from),
+            is_paid_credits: lease_meta.get("billing_mode").and_then(Value::as_str)
+                == Some("paid_credits"),
+            preferred_unavailable_fallback: extract_preferred_unavailable_fallback(&reply),
         })
     })();
 
@@ -921,11 +1001,23 @@ fn run_claude(
     };
 
     let pid = std::process::id();
+    let allow_paid_credits = parsed.allow_paid_credits();
     let session_res = match parsed.preferred_account() {
-        Some(label) => {
-            acquire_pinned_claude_session(label, cwd, env, pid, extracted.user_settings())
-        }
-        None => acquire_shared_claude_session(cwd, env, pid, extracted.user_settings()),
+        Some(label) => acquire_pinned_claude_session_with_options(
+            label,
+            cwd,
+            env,
+            pid,
+            extracted.user_settings(),
+            allow_paid_credits,
+        ),
+        None => acquire_shared_claude_session_with_options(
+            cwd,
+            env,
+            pid,
+            extracted.user_settings(),
+            allow_paid_credits,
+        ),
     };
 
     let session = match session_res {
@@ -947,6 +1039,17 @@ fn run_claude(
             return err.exit_code();
         }
     };
+
+    if let Some(fallback) = session.preferred_unavailable_fallback() {
+        let notice = format_preferred_unavailable_fallback_notice(fallback, session.label());
+        let _ = writeln!(stderr, "{notice}");
+        let _ = stderr.flush();
+    }
+    if session.is_paid_credits() {
+        let notice = format_paid_credits_launch_notice(session.label());
+        let _ = writeln!(stderr, "{notice}");
+        let _ = stderr.flush();
+    }
 
     let result = if let Some(sig) = sig_guard.received_signal_name() {
         ClaudeLaunch {

@@ -308,20 +308,24 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
     let env = sb.env(&[]);
     let (code, out, err) = text(&pdd(&sb.project, &env, &["setup"]));
     assert_eq!(code, Some(0), "{err}");
-    for root in ["~/.agents/skills", "~/.claude/skills"] {
-        assert!(
-            out.contains(&format!(
-                "Installed 2 PDD skills to {root}: pdd, autopilot\n"
-            )),
-            "{out}"
-        );
-    }
+    assert!(
+        out.contains("Installed 2 PDD skills to ~/.agents/skills: pdd, autopilot\n"),
+        "{out}"
+    );
+    assert!(
+        !sb.home.join(".claude/skills").exists() && !sb.home.join(".claude.json").exists(),
+        "must never create ghost ~/.claude/skills or ~/.claude.json when Claude Code is not installed"
+    );
     assert!(
         out.contains("not installed") && out.contains("gh auth login"),
         "{out}"
     );
     assert!(
-        out.contains("Needs action") && out.contains("$pdd") && out.contains("/autopilot"),
+        out.contains("Step 6/6 — Next")
+            && out.contains("Sign in to GitHub: gh auth login")
+            && out.trim_end().ends_with(" left.")
+            && !out.contains("needed for live previews")
+            && !out.contains("Done!"),
         "{out}"
     );
     assert!(
@@ -338,12 +342,10 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
 
     let (code, out, _) = text(&pdd(&sb.project, &env, &["setup"]));
     assert_eq!(code, Some(0));
-    for root in ["~/.agents/skills", "~/.claude/skills"] {
-        assert!(
-            out.contains(&format!("PDD skills found in {root}\n")),
-            "{out}"
-        );
-    }
+    assert!(
+        out.contains("PDD skills found in ~/.agents/skills\n"),
+        "{out}"
+    );
     assert!(
         !out.contains("Installed") && !out.contains("Updated"),
         "{out}"
@@ -397,9 +399,10 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
         .collect();
     assert_eq!(in_home, [".agents"]);
 
-    // One broken agent folder fails setup, and the other agent still installs.
+    // One broken agent folder fails setup, and the other detected agent still installs.
     let sb3 = sandbox();
     write(&sb3.home.join(".agents"), "not a folder\n");
+    write(&sb3.home.join(".claude.json"), "{}\n");
     let (code, _, err) = text(&pdd(&sb3.project, &sb3.env(&[]), &["setup"]));
     assert_eq!(code, Some(1));
     assert!(
@@ -408,6 +411,38 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
         "{err}"
     );
     assert!(sb3.home.join(".claude/skills/pdd/SKILL.md").is_file());
+}
+
+#[test]
+fn setup_agent_option_rejects_unknown_agents_before_any_step() {
+    let sb = sandbox();
+    let env = sb.env(&[]);
+    for args in [
+        &["setup", "--agent", "vim"][..],
+        &["setup", "--yes", "--agent", "codex,vim"],
+    ] {
+        let (code, out, err) = text(&pdd(&sb.project, &env, args));
+        assert_eq!(code, Some(2), "{args:?}: {out}{err}");
+        assert!(out.is_empty(), "{args:?}: {out}");
+        assert!(
+            err.contains("unknown agent `vim`") && err.contains("codex, claude, or agy"),
+            "{err}"
+        );
+    }
+    assert!(!sb.home.join(".agents").exists());
+
+    // Known agents pass; without npm, setup lists the install instead of guessing.
+    let (code, out, err) = text(&pdd(
+        &sb.project,
+        &sb.env(&[("PDD_SETUP_NO_INSTALL", "1")]),
+        &["setup", "--yes", "--agent", "codex", "--agent", "claude"],
+    ));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains(". Install Codex (needs npm): pdd setup --yes --agent codex\n")
+            && out.contains(". Install Claude Code (needs npm): pdd setup --yes --agent claude\n"),
+        "{out}"
+    );
 }
 
 // test/setup-defaults.test.mjs and test/setup.test.mjs SETUP3/SETUP5.
@@ -763,18 +798,21 @@ fn setup_terminal_consent_covers_only_the_previewed_worktree_changes() {
             for text in [
                 "Prompt Space",
                 "Story cases",
+                "pdd draw",
                 "pdd lint",
-                "wait for the user's approval before writing implementation code",
-                "checks fail or are unavailable",
+                "pdd test",
+                "pdd <PROMPT.md|STORY>",
+                "write zero implementation code until the user asks to move to Code Space",
+                "Prompt Interpreter checks fail or are unavailable",
                 "unless the user explicitly opts out",
                 "Code Space",
-                "repository checks",
+                "repo checks",
                 "$pdd",
                 "/pdd",
             ] {
                 assert!(instructions.contains(text), "{instructions}");
             }
-            assert_eq!(instructions.lines().count(), 4);
+            assert_eq!(instructions.lines().count(), 6);
             assert!(read(&claude).contains("\r\n"));
             let (code, second, err) = text(&setup_with_terminal(
                 &nested,
@@ -906,36 +944,42 @@ fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
 
     let env = sb.env(&[("PDD_RUNTIME_CLIENT_NO_INSTALL", "1")]);
 
-    // 1. 6-step setup wizard runs cleanly, reports Needs action when gh/agents are missing,
-    //    and shows BOTH ways to work (CLI + agents).
+    // 1. 6-step setup wizard runs cleanly, reports Setup incomplete when gh/agents are missing,
+    //    omits the old CLI command dump, and never creates ghost ~/.claude.json or ~/.claude/skills.
     let (code, out, err) = text(&pdd(&sb.project, &env, &["setup", "--yes"]));
     assert_eq!(code, Some(0), "{err}");
     for needle in [
         "Step 1/6 — Prerequisites",
-        "Step 2/6 — PDD Cloud access",
-        "Step 3/6 — Agent skills (/pdd & /autopilot)",
-        "Step 4/6 — MCP tools & runtime client",
-        "Step 5/6 — AI agents & accounts",
-        "Step 6/6 — Setup complete — Needs action",
-        "Two ways to work with PDD",
-        "pdd init",
-        "pdd draw",
-        "pdd lint",
-        "pdd test",
-        "pdd run <PROMPT.md|STORY|.>",
-        "pdd accounts add --provider <claude|codex|agy>",
-        "pdd claude",
-        "pdd codex",
-        "pdd agy",
-        "/pdd",
-        "$pdd",
-        "/autopilot",
-        "$autopilot",
+        "Step 2/6 — Prompt Interpreter access",
+        "Step 3/6 — Coding agents",
+        "Step 4/6 — PDD Cloud accounts",
+        "PDD Cloud accounts: available once Prompt Interpreter access is active",
+        "Step 5/6 — Skills, MCP & Prompt Space default",
+        "Step 6/6 — Next",
+        "Steps left, in order:",
+        "Sign in to GitHub: gh auth login",
+        "Request Prompt Interpreter access\n       Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.\n       Only after they say yes, run: pdd request-access --accept-terms --use-case personal\n",
+        "`pdd doctor` checks the same list anytime.",
     ] {
         assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
     }
+    for forbidden in [
+        "needed for live previews",
+        "Two ways to work with PDD",
+        "pdd draw",
+        "pdd lint",
+        "pdd test",
+        "Done!",
+    ] {
+        assert!(
+            !out.contains(forbidden),
+            "unexpected {forbidden:?} in:\n{out}"
+        );
+    }
     assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
     assert!(sb.home.join(".agents/skills/autopilot/SKILL.md").is_file());
+    assert!(!sb.home.join(".claude/skills").exists());
+    assert!(!sb.home.join(".claude.json").exists());
     assert!(read(&sb.home.join(".codex/config.toml")).contains("[mcp_servers.pdd]"));
 
     // Seed a legacy auto-switch shell block after setup so we can prove non-allowlisted commands

@@ -67,6 +67,11 @@ const EMBEDDED_RUNNERS: &[EmbeddedRunner] = &[
         contents: include_str!("../../../runtime-jit/try-doors.mjs"),
         executable: false,
     },
+    EmbeddedRunner {
+        name: "hosted-context.mjs",
+        contents: include_str!("../../../runtime-jit/hosted-context.mjs"),
+        executable: false,
+    },
 ];
 
 /// Deterministic SHA-256 hex digest of all embedded `runtime-jit/` runner files.

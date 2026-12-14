@@ -1,12 +1,12 @@
 # Project setup and per-repo initialization
 
-Plans, previews, and writes the four-line Prompt Space instruction block in repository `AGENTS.md` (and `CLAUDE.md` when present or Claude Code is detected), updates `.gitattributes` for generated prompt cards, and detects the repository's language and test command.
+Plans, previews, and writes the managed Prompt Space instruction block in repository `AGENTS.md` (and `CLAUDE.md` when present or Claude Code is detected) or user-global agent instruction files, updates `.gitattributes` for generated prompt cards, and detects the repository's language and test command.
 
-Coding agents follow Prompt Space rules only when the repository's instruction files say so. Checking symlinks, markers, and concurrent edits before writing ensures PDD never damages existing instructions, never touches `.gitignore`, and never copies skills into a repository.
+Coding agents follow Prompt Space rules only when their repository or global instruction files say so. Checking symlinks, markers, and concurrent edits before writing ensures PDD never damages existing instructions, never touches `.gitignore`, and never copies skills into a repository.
 
 **In short**
-- Starts when a person runs `pdd init` or confirms the interactive repository step at the end of `pdd setup`.
-- Limits: edits only the 4-line `<!-- pdd:start -->` to `<!-- pdd:end -->` span in regular files inside the project root (new files use mode `0644`) and appends `*.prompt.svg linguist-generated=true` to `.gitattributes` when absent.
+- Starts when a person runs `pdd init`, confirms the interactive repository step in `pdd setup`, or turns on the global Prompt Space default in `pdd setup` Step 5 (once Prompt Interpreter access is active, or with `--prompt-space`).
+- Limits: edits only the `<!-- pdd:start -->` to `<!-- pdd:end -->` span in regular files (new files use mode `0644`) and appends `*.prompt.svg linguist-generated=true` to `.gitattributes` when absent.
 - When it says no: escaping symlinks, non-regular targets, malformed markers, or concurrent edits after preview abort before writing any file.
 
 ![Inputs, outputs and dependencies of cli/project-setup](project-setup.prompt.svg)
@@ -22,6 +22,8 @@ Coding agents follow Prompt Space rules only when the repository's instruction f
 | `plan_project_setup` | `{ cwd: text, env }` | [SetupPlan](../../contracts/setup.md#setupplan) | `unsafe_target`, `malformed_markers` | `git.root`, `fs.read`, `skills-install.has_claude_plugin_install` |
 | `setup_project_with_env` | `{ cwd: text, env }` | [RepoInstructionBlock](../../contracts/setup.md#repoinstructionblock) | `unsafe_target`, `malformed_markers`, `plan_drifted` | `git.root`, `fs.read`, `fs.write` |
 | `init_project_with_env` | `{ cwd: text, env }` | `{ root, in_git: bool, language?, test_command?, file, files, updated_files, changed: bool }` | `unsafe_target`, `malformed_markers` | `git.root`, `fs.read`, `fs.write` |
+| `global_prompt_space_targets` | `{ home: text, env, detected_agents: text[] }` | `{ paths: text[] }` | — | — |
+| `apply_global_prompt_space_default` | `{ home: text, env, detected_agents: text[] }` | `{ updated_files: text[], unchanged_files: text[] }` | `unsafe_target`, `malformed_markers` | `global_prompt_space_targets`, `fs.read`, `fs.write` |
 
 ## External ports
 
@@ -41,16 +43,18 @@ Coding agents follow Prompt Space rules only when the repository's instruction f
 
 Nora runs `pdd init` inside her TypeScript repository `~/work/billing` on a laptop with Claude Code installed. The module finds the Git worktree root, detects `typescript` and `pnpm test`, and targets both `AGENTS.md` and `CLAUDE.md`. Because `AGENTS.md` already has team rules with `LF` endings, it appends one blank line followed by the 4-line `<!-- pdd:start -->` block without disturbing any existing line. It creates `CLAUDE.md` with mode `0644`, appends `*.prompt.svg linguist-generated=true` to `.gitattributes`, and leaves `.gitignore` and global skills untouched. Running `pdd init` a second time matches byte for byte and writes nothing.
 
-## The four-line block and target safety
+## The Prompt Space instruction block and target safety
 
 **Every repository write touches only regular files inside the resolved project root and never creates `pdd.json`, edits `.gitignore`, installs skills, or edits MCP config.**
 
-The canonical 4-line instruction block (`PDD_BLOCK`) contains:
+The canonical instruction block (`PDD_BLOCK`, shared between `pdd init` and the global Prompt Space default in `pdd setup`) contains:
 
 1. `<!-- pdd:start -->`
-2. Ordinary coding-agent chat rule: for new features and behavior changes, start in Prompt Space by updating the owning `.prompt.md` and Story cases, run `pdd lint` and applicable prompt checks or preview, share results, and wait for user approval before Code Space (stopping if checks fail or are unavailable unless the user opts out).
-3. Code Space rule: verify implementation against the same Story cases and repository checks, pointing to the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).
-4. `<!-- pdd:end -->`
+2. `Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.`
+3. `Author or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.`
+4. `If Prompt Interpreter checks fail or are unavailable, stop and report the blocker — never skip to writing code unless the user explicitly opts out.`
+5. `Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).`
+6. `<!-- pdd:end -->`
 
 Target resolution always picks the Git worktree root (falling back to `cwd` outside Git for explicit `pdd init`). It always targets `AGENTS.md`, and also targets `CLAUDE.md` when `CLAUDE.md` already exists or Claude Code is detected via `claude` on `PATH`, user config JSON, settings, or `skills-install.has_claude_plugin_install` (honoring `CLAUDE_CONFIG_DIR`; a bare skills folder alone does not count). Physical targets are deduplicated by canonical path so a symlink `CLAUDE.md -> AGENTS.md` is updated once.
 
@@ -97,3 +101,22 @@ It says no when:
 
 - a target fails symlink or regular-file checks → `unsafe_target`
 - a target contains malformed markers → `malformed_markers`
+
+### `global_prompt_space_targets`
+
+Lists the user-global instruction file of each detected coding agent, once each, in the order the agents are given: `Codex` -> `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md`, `Claude Code` -> `$CLAUDE_CONFIG_DIR/CLAUDE.md` or `~/.claude/CLAUDE.md`, `Gemini` or `Antigravity` -> `~/.gemini/GEMINI.md`. **It only computes paths and never reads or writes a file.** `pdd setup` and `pdd doctor` both read these files to tell whether the Prompt Space default is still missing. For example: `["gemini", "agy"]` gives the one path `~/.gemini/GEMINI.md`.
+
+### `apply_global_prompt_space_default`
+
+Inserts or updates `PDD_BLOCK` in every file that `global_prompt_space_targets` lists for the detected coding agents.
+
+**Existing user text in global instruction files is preserved byte for byte outside the `<!-- pdd:start -->` to `<!-- pdd:end -->` span, and files for undetected agents are never created.**
+
+Parent directories are created only for detected agents, symlinks and non-regular files are refused before writing, and running it twice changes nothing when bytes already match.
+
+It says no when:
+
+- a global target path or its parent is a symlink or not a regular file → `unsafe_target`
+- a global target contains unpaired, nested, or duplicate `<!-- pdd:start -->` / `<!-- pdd:end -->` markers → `malformed_markers`
+
+For example: when only `codex` is detected, `apply_global_prompt_space_default` creates or updates `~/.codex/AGENTS.md` and never touches `~/.claude/CLAUDE.md` or `~/.gemini/GEMINI.md`.

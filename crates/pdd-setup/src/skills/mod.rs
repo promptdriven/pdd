@@ -9,8 +9,9 @@ pub(crate) use roots::{
     is_project_skill_folder, project_skill_roots,
 };
 pub use roots::{
-    has_antigravity_install, parse_abs_env_path, resolve_claude_base, user_skill_root_paths,
-    user_skill_roots, InstallPolicy, ProjectSkillRoot, SkillAgent, UserSkillRoot,
+    has_antigravity_install, has_claude_code_install, parse_abs_env_path, resolve_claude_base,
+    user_skill_root_paths, user_skill_roots, InstallPolicy, ProjectSkillRoot, SkillAgent,
+    UserSkillRoot,
 };
 
 use bundled::{
@@ -976,6 +977,7 @@ pub fn setup_skills(opts: &SetupSkillsOptions<'_>) -> Result<Vec<AgentSkillSetup
     }
 
     let plugin_managed = has_claude_plugin_install(opts.home, opts.claude_config_dir);
+    let claude_detected = has_claude_code_install(opts.home, opts.claude_config_dir, opts.env);
     let agy_detected = has_antigravity_install(opts.home, opts.env);
     let mut seen = HashSet::new();
     let mut results = Vec::new();
@@ -986,7 +988,8 @@ pub fn setup_skills(opts: &SetupSkillsOptions<'_>) -> Result<Vec<AgentSkillSetup
             InstallPolicy::IfAgentDetectedOrOwned => {
                 let detected = match entry.agent {
                     SkillAgent::Antigravity => agy_detected,
-                    SkillAgent::Codex | SkillAgent::Claude => false,
+                    SkillAgent::Claude => claude_detected,
+                    SkillAgent::Codex => false,
                 };
                 detected || has_owned_skill(&entry.path, &ctx)
             }
@@ -1460,6 +1463,7 @@ mod tests {
         let state = root.join("state");
         let claude_skills = home.join(".claude/skills");
         fs::create_dir_all(&claude_skills).unwrap();
+        fs::write(home.join(".claude.json"), "{}\n").unwrap();
 
         let pkg_65 = make_pkg(root, "0.1.65", "old");
         let pkg_66 = make_pkg(root, "0.1.66", "new");
@@ -1577,6 +1581,7 @@ mod tests {
         let home2 = root.join("home2");
         let state2 = root.join("state2");
         fs::create_dir_all(&home2).unwrap();
+        fs::write(home2.join(".claude.json"), "{}\n").unwrap();
         setup_skills(&SetupSkillsOptions {
             package_root: Some(&pkg_65),
             cwd: root,

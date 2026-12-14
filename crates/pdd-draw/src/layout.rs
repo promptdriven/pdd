@@ -2,22 +2,30 @@
 
 //! V5.2 horizontal layout engine and SVG self-validator matching `render_prompt_svg_v52.py` §5.
 
-use crate::canvas::{esc, BoxRec, Canvas, Theme, CW, PAD, W, X0, X1};
+use crate::canvas::{esc, BoxRec, Canvas, Theme, PAD, W, W_MAX};
 use crate::metrics::{caps_w, flow_tokens, stw, tw, wrap, StyledRun, TextStyle};
-use crate::model::{expected_strings, plural, CellKind, Entry, FlowGroup, PillItem, PromptModel};
+use crate::model::{
+    expected_strings, plural, CellKind, Entry, FlowGroup, PillItem, PromptModel, SubtitleSource,
+};
+use crate::table::{draw_table_node, ideal_table_width, plan_table, TBL_MAX_IDEAL_W};
 use serde::Serialize;
 
 const BAR: f64 = 36.0;
 const BAR_LINE: f64 = 17.0;
 const ROW: f64 = 34.0;
 const LINE: f64 = 16.0;
+const SUB_SIZE: f64 = 10.0;
+const SUB_LINE: f64 = 14.0;
+const SUB_MAX_WIDEN: f64 = 255.0;
 const MW_MIN: f64 = 240.0;
 const MW_MAX: f64 = 330.0;
 const LANE: f64 = 56.0;
+const STRUCTURED_LANE: f64 = 38.0;
 const NODE: f64 = 26.0;
 const NLINE: f64 = 15.0;
 const NPAD: f64 = 11.0;
 const NGAP: f64 = 8.0;
+const STRUCTURED_NGAP: f64 = 20.0;
 const NSIZE: f64 = 11.5;
 const FLOW: f64 = 30.0;
 const PILL: f64 = 26.0;
@@ -313,7 +321,32 @@ fn draw_pill(
     }
 }
 
+fn ideal_node_width(g: &FlowGroup) -> f64 {
+    match &g.kind {
+        CellKind::Table(tbl) => ideal_table_width(tbl),
+        CellKind::Contract => {
+            let dummy = PillItem {
+                name: g.text.clone(),
+                tag: String::new(),
+                tone: "C".to_string(),
+                contract: String::new(),
+                keys: Vec::new(),
+            };
+            pill_need(&dummy).min(TBL_MAX_IDEAL_W)
+        }
+        CellKind::Text => (tw(&g.text, NSIZE, true, false, 0.0) + 2.0 * NPAD).min(300.0),
+        CellKind::None => 0.0,
+    }
+}
+
 fn fit_node(g: &mut FlowGroup, maxw: f64) {
+    if let CellKind::Table(tbl) = &g.kind {
+        let plan = plan_table(tbl, maxw);
+        g.lines.clear();
+        g.w = plan.w;
+        g.h = plan.h;
+        return;
+    }
     if g.kind == CellKind::Contract {
         let dummy = PillItem {
             name: g.text.clone(),
@@ -362,6 +395,7 @@ fn fit_node(g: &mut FlowGroup, maxw: f64) {
 fn draw_node(cv: &mut Canvas, x: f64, w: f64, g: &FlowGroup, fill: &str, label: &str) {
     let y = g.y;
     let h = g.h;
+    let cw = cv.width() - 2.0 * PAD;
     let full_label = format!("{label} {}", g.text);
     cv.block(x, y, w, h, full_label.clone());
     cv.pill(
@@ -370,8 +404,12 @@ fn draw_node(cv: &mut Canvas, x: f64, w: f64, g: &FlowGroup, fill: &str, label: 
         w,
         h,
         full_label,
-        BoxRec::new(X0, 0.0, CW, 1e9, "card"),
+        BoxRec::new(PAD, 0.0, cw, 1e9, "card"),
     );
+    if let CellKind::Table(tbl) = &g.kind {
+        draw_table_node(cv, x, w, g, tbl, label == "INPUT", label);
+        return;
+    }
     if g.kind == CellKind::Contract && g.lines.len() == 1 {
         let pill = PillItem {
             name: g.text.clone(),
@@ -435,24 +473,59 @@ fn draw_node(cv: &mut Canvas, x: f64, w: f64, g: &FlowGroup, fill: &str, label: 
     }
 }
 
-fn stack(groups: &mut [FlowGroup], top: f64, bottom: f64) -> f64 {
+fn stack(groups: &mut [FlowGroup], top: f64, bottom: f64, ngap: f64) -> f64 {
     if groups.is_empty() {
         return 0.0;
     }
     let mut cur = top;
     for g in groups.iter_mut() {
         g.y = (g.want - g.h / 2.0).max(cur);
-        cur = g.y + g.h + NGAP;
+        cur = g.y + g.h + ngap;
     }
     let mut limit = bottom;
     for g in groups.iter_mut().rev() {
         g.y = g.y.min(limit - g.h);
-        limit = g.y - NGAP;
+        limit = g.y - ngap;
     }
     (top - groups[0].y).max(0.0)
 }
 
-fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64, f64, f64) {
+fn has_structured_tables(m: &PromptModel) -> bool {
+    m.in_groups
+        .iter()
+        .chain(m.out_groups.iter())
+        .any(|g| matches!(g.kind, CellKind::Table(_)))
+}
+
+struct TopMetrics {
+    canvas_w: f64,
+    mw: f64,
+    mx: f64,
+    in_maxw: f64,
+    out_maxw: f64,
+    lane: f64,
+    ngap: f64,
+    bar: f64,
+    id_lines: Vec<String>,
+    stats: String,
+    smono: bool,
+    idw: f64,
+    has_structured: bool,
+}
+
+fn compute_top_metrics(m: &PromptModel, narrow: bool) -> TopMetrics {
+    let has_structured = has_structured_tables(m);
+    let lane = if has_structured {
+        STRUCTURED_LANE
+    } else {
+        LANE
+    };
+    let ngap = if has_structured {
+        STRUCTURED_NGAP
+    } else {
+        NGAP
+    };
+
     let toks: Vec<Vec<(String, TextStyle)>> = m.entries.iter().map(entry_tokens).collect();
     let mut widest = 0.0f64;
     for t in &toks {
@@ -466,7 +539,23 @@ fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64,
         for lab in &e.call_labels {
             widest = widest.max(call_w(lab).min(MW_MAX - 50.0));
         }
+        if has_structured {
+            if let Some(sub) = &e.subtitle {
+                match sub {
+                    SubtitleSource::Table(s) => {
+                        widest = widest.max(tw(s, SUB_SIZE, false, false, 0.0).min(SUB_MAX_WIDEN));
+                    }
+                    SubtitleSource::Heading(s) => {
+                        let sw = tw(s, SUB_SIZE, false, false, 0.0);
+                        if sw <= SUB_MAX_WIDEN {
+                            widest = widest.max(sw);
+                        }
+                    }
+                }
+            }
+        }
     }
+
     let idw = tw(&m.id, 13.5, true, true, 0.0);
     let (stats, smono) =
         if !m.signature.is_empty() && tw(&m.signature, 11.0, true, false, 0.0) <= MW_MAX - 32.0 {
@@ -483,10 +572,11 @@ fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64,
         };
     let sw = tw(&stats, if smono { 11.0 } else { 11.5 }, smono, false, 0.0);
     let one_line = 16.0 + idw + 18.0 + sw + 16.0;
+    let mw_cap = if has_structured { 310.0 } else { MW_MAX };
     let base_mw = (widest + 52.0)
         .max(if narrow { MW_MIN } else { one_line })
         .max(MW_MIN);
-    let mw = (2.0 * (base_mw / 2.0).ceil()).min(MW_MAX);
+    let mw = (2.0 * (base_mw / 2.0).ceil()).min(mw_cap);
     let id_lines = if one_line <= mw {
         vec![m.id.clone()]
     } else {
@@ -497,14 +587,110 @@ fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64,
     } else {
         BAR + BAR_LINE * (id_lines.len() as f64) - 1.0
     };
-    let mx = (W - mw) / 2.0;
-    let side = mx - LANE - X0;
-    let name_x = mx + 36.0;
-    let name_w = mw - 50.0;
 
-    for g in m.in_groups.iter_mut().chain(m.out_groups.iter_mut()) {
-        fit_node(g, side);
+    if !has_structured {
+        let mx = (W - mw) / 2.0;
+        let side = mx - lane - PAD;
+        return TopMetrics {
+            canvas_w: W,
+            mw,
+            mx,
+            in_maxw: side,
+            out_maxw: side,
+            lane,
+            ngap,
+            bar,
+            id_lines,
+            stats,
+            smono,
+            idw,
+            has_structured,
+        };
     }
+
+    let has_in = !m.in_groups.is_empty();
+    let has_out = !m.out_groups.is_empty();
+    let in_ideal = if has_in {
+        m.in_groups
+            .iter()
+            .map(ideal_node_width)
+            .fold(caps_w("Inputs"), f64::max)
+    } else {
+        0.0
+    };
+    let out_ideal = if has_out {
+        m.out_groups
+            .iter()
+            .map(ideal_node_width)
+            .fold(caps_w("Outputs"), f64::max)
+    } else {
+        0.0
+    };
+
+    let needed_w = 2.0 * PAD
+        + in_ideal
+        + if has_in { lane } else { 0.0 }
+        + mw
+        + if has_out { lane } else { 0.0 }
+        + out_ideal;
+    let canvas_w = (2.0 * (needed_w / 2.0).ceil()).clamp(W, W_MAX);
+    let avail = canvas_w
+        - 2.0 * PAD
+        - mw
+        - if has_in { lane } else { 0.0 }
+        - if has_out { lane } else { 0.0 };
+
+    let (in_maxw, out_maxw) = match (has_in, has_out) {
+        (true, true) => {
+            if in_ideal + out_ideal <= avail {
+                (in_ideal, out_ideal)
+            } else {
+                let min_side = (avail / 2.0).min(200.0);
+                let raw_in =
+                    (avail * in_ideal / (in_ideal + out_ideal)).clamp(min_side, avail - min_side);
+                let in_alloc = 2.0 * (raw_in / 2.0).floor();
+                (in_alloc, avail - in_alloc)
+            }
+        }
+        (true, false) => (avail.min(TBL_MAX_IDEAL_W), 0.0),
+        (false, true) => (0.0, avail.min(TBL_MAX_IDEAL_W)),
+        (false, false) => (0.0, 0.0),
+    };
+
+    TopMetrics {
+        canvas_w,
+        mw,
+        mx: (canvas_w - mw) / 2.0, // refined after fit_node in draw_top
+        in_maxw,
+        out_maxw,
+        lane,
+        ngap,
+        bar,
+        id_lines,
+        stats,
+        smono,
+        idw,
+        has_structured,
+    }
+}
+
+fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64, f64, f64) {
+    let tm = compute_top_metrics(m, narrow);
+    let toks: Vec<Vec<(String, TextStyle)>> = m.entries.iter().map(entry_tokens).collect();
+    let mw = tm.mw;
+    let bar = tm.bar;
+    let lane = tm.lane;
+    let ngap = tm.ngap;
+    let canvas_w = cv.width();
+    let x1 = canvas_w - PAD;
+
+    for g in m.in_groups.iter_mut() {
+        fit_node(g, tm.in_maxw);
+    }
+    for g in m.out_groups.iter_mut() {
+        fit_node(g, tm.out_maxw);
+    }
+
     let in_w = m
         .in_groups
         .iter()
@@ -515,16 +701,73 @@ fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64,
         .iter()
         .map(|g| g.w)
         .fold(caps_w("Outputs"), f64::max);
-    let in_x = mx - LANE - in_w;
-    let out_x = mx + mw + LANE;
+
+    let (in_x, mx, out_x) = if tm.has_structured {
+        match (!m.in_groups.is_empty(), !m.out_groups.is_empty()) {
+            (true, true) => {
+                let block_w = in_w + lane + mw + lane + out_w;
+                let ix = ((canvas_w - block_w) / 2.0).max(PAD);
+                let mx_pos = ix + in_w + lane;
+                let ox = mx_pos + mw + lane;
+                (ix, mx_pos, ox)
+            }
+            (true, false) => {
+                let block_w = in_w + lane + mw;
+                let ix = ((canvas_w - block_w) / 2.0).max(PAD);
+                let mx_pos = ix + in_w + lane;
+                (ix, mx_pos, mx_pos + mw + lane)
+            }
+            (false, true) => {
+                let block_w = mw + lane + out_w;
+                let mx_pos = ((canvas_w - block_w) / 2.0).max(PAD);
+                (PAD, mx_pos, mx_pos + mw + lane)
+            }
+            (false, false) => (PAD, (canvas_w - mw) / 2.0, (canvas_w + mw) / 2.0 + lane),
+        }
+    } else {
+        let mx_pos = tm.mx;
+        (mx_pos - lane - in_w, mx_pos, mx_pos + mw + lane)
+    };
+
+    let name_x = mx + 36.0;
+    let name_w = mw - 50.0;
 
     let names: Vec<Vec<Vec<StyledRun>>> = toks.iter().map(|t| flow_tokens(t, name_w)).collect();
+    let subtitles: Vec<Vec<String>> = m
+        .entries
+        .iter()
+        .map(|e| match &e.subtitle {
+            Some(SubtitleSource::Table(s)) => wrap(s, name_w, SUB_SIZE, false, false),
+            Some(SubtitleSource::Heading(s)) => {
+                if tw(s, SUB_SIZE, false, false, 0.0) <= name_w {
+                    vec![s.clone()]
+                } else {
+                    Vec::new()
+                }
+            }
+            None => Vec::new(),
+        })
+        .collect();
+    let sub_heights: Vec<f64> = subtitles
+        .iter()
+        .map(|sl| {
+            if sl.is_empty() {
+                0.0
+            } else {
+                SUB_LINE * (sl.len() as f64) + 3.0
+            }
+        })
+        .collect();
     let pills: Vec<Vec<Vec<CallItem>>> = m
         .entries
         .iter()
         .map(|e| call_lines(&e.call_labels, name_w))
         .collect();
-    let extra: Vec<f64> = pills.iter().map(|pl| calls_height(pl)).collect();
+    let extra: Vec<f64> = pills
+        .iter()
+        .zip(sub_heights.iter())
+        .map(|(pl, &sh)| sh + calls_height(pl))
+        .collect();
     let mut rh: Vec<f64> = names
         .iter()
         .zip(extra.iter())
@@ -533,7 +776,7 @@ fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64,
 
     for g in m.in_groups.iter().chain(m.out_groups.iter()) {
         let sum_rh: f64 = g.rows.iter().map(|&r| rh[r]).sum();
-        let lack = (g.h + NGAP - sum_rh).max(0.0);
+        let lack = (g.h + ngap - sum_rh).max(0.0);
         if lack > 0.0 && !g.rows.is_empty() {
             let add = lack / (g.rows.len() as f64);
             for &r in &g.rows {
@@ -561,8 +804,13 @@ fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64,
         for g in m.out_groups.iter_mut() {
             g.want = g.rows.iter().map(|&r| mid[r]).sum::<f64>() / (g.rows.len() as f64);
         }
-        let l1 = stack(&mut m.in_groups, ry + NGAP / 2.0, bottom - NGAP / 2.0);
-        let l2 = stack(&mut m.out_groups, ry + NGAP / 2.0, bottom - NGAP / 2.0);
+        let l1 = stack(&mut m.in_groups, ry + ngap / 2.0, bottom - ngap / 2.0, ngap);
+        let l2 = stack(
+            &mut m.out_groups,
+            ry + ngap / 2.0,
+            bottom - ngap / 2.0,
+            ngap,
+        );
         let lack = l1.max(l2);
         if lack < 0.01 {
             fitted = true;
@@ -609,18 +857,18 @@ fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64,
         cv.text(
             mx + mw - 16.0,
             y + 23.0,
-            &stats,
-            if smono { 11.0 } else { 11.5 },
+            &tm.stats,
+            if tm.smono { 11.0 } else { 11.5 },
             "bar_muted",
             "bar",
-            smono,
+            tm.smono,
             false,
             "end",
             0.0,
-            Some((mx + 16.0 + idw + 6.0, mx + mw)),
+            Some((mx + 16.0 + tm.idw + 6.0, mx + mw)),
         );
     } else {
-        for (k, t) in id_lines.iter().enumerate() {
+        for (k, t) in tm.id_lines.iter().enumerate() {
             cv.text(
                 mx + 16.0,
                 y + 22.0 + BAR_LINE * (k as f64),
@@ -637,12 +885,12 @@ fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64,
         }
         cv.text(
             mx + 16.0,
-            y + 21.0 + BAR_LINE * (id_lines.len() as f64),
-            &stats,
-            if smono { 11.0 } else { 11.5 },
+            y + 21.0 + BAR_LINE * (tm.id_lines.len() as f64),
+            &tm.stats,
+            if tm.smono { 11.0 } else { 11.5 },
             "bar_muted",
             "bar",
-            smono,
+            tm.smono,
             false,
             "start",
             0.0,
@@ -656,7 +904,26 @@ fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64,
         }
         let base = mid[i] - (LINE * (nl.len().saturating_sub(1) as f64) + extra[i]) / 2.0
             + if extra[i] > 0.0 { 2.5 } else { 4.5 };
-        let mut py = base + LINE * (nl.len().saturating_sub(1) as f64) + 8.0;
+        let after_name = base + LINE * (nl.len().saturating_sub(1) as f64);
+        if !subtitles[i].is_empty() {
+            let sub_y0 = after_name + 15.5;
+            for (k, sl) in subtitles[i].iter().enumerate() {
+                cv.text(
+                    name_x,
+                    sub_y0 + SUB_LINE * (k as f64),
+                    sl,
+                    SUB_SIZE,
+                    "muted",
+                    "surface",
+                    false,
+                    false,
+                    "start",
+                    0.0,
+                    Some((name_x, mx + mw - 6.0)),
+                );
+            }
+        }
+        let mut py = after_name + sub_heights[i] + 8.0;
         for pl in &pills[i] {
             for item in pl {
                 draw_call(cv, name_x + item.x, py, item, &box_rec);
@@ -723,7 +990,7 @@ fn draw_top(cv: &mut Canvas, y: f64, m: &mut PromptModel, narrow: bool) -> (f64,
             "Outputs",
             "slate_t",
             "canvas",
-            Some((out_x, X1)),
+            Some((out_x, x1)),
         );
     }
     for g in &m.in_groups {
@@ -938,21 +1205,26 @@ fn draw_deps(cv: &mut Canvas, y: f64, m: &PromptModel, mx: f64, mw: f64) -> (f64
     if left.is_empty() && right.is_empty() {
         return (y, false);
     }
+    let canvas_w = cv.width();
+    let x0 = PAD;
+    let x1 = canvas_w - PAD;
+    let cw = x1 - x0;
+    let mod_mid = mx + mw / 2.0;
     let top = y + FLOW;
     let binds = !right.is_empty() && right.iter().all(|(_, lab, _)| lab == "PORT BINDINGS");
 
     if !left.is_empty() && !right.is_empty() {
         type SplitScore = (bool, i64, i64, bool, i64, bool, bool, usize);
         let mut best: Option<(SplitScore, BoxPlan, BoxPlan)> = None;
-        let rmin = X1 - (mx + mw - REACH + BGAP / 2.0);
-        let rmax = X1 - (mx + REACH + BGAP / 2.0);
+        let rmin = (x1 - (mx + mw - REACH + BGAP / 2.0)).max(120.0);
+        let rmax = (x1 - (mx + REACH + BGAP / 2.0)).max(rmin);
         for rmode in [BoxMode::Top, BoxMode::Left] {
             for pcols in [1usize, 2, 3] {
                 let need = plan_box(&right, rmax, rmode, pcols).need;
                 let rw = need.max(rmin).min(rmax);
                 let pr = plan_box(&right, rw, rmode, pcols);
                 for lmode in [BoxMode::Left, BoxMode::Top] {
-                    let pl = plan_box(&left, CW - BGAP - rw, lmode, 4);
+                    let pl = plan_box(&left, cw - BGAP - rw, lmode, 4);
                     let score = (
                         pl.need > pl.w + 0.01 || pr.need > pr.w + 0.01,
                         pl.h.max(pr.h).round_ties_even() as i64,
@@ -974,11 +1246,11 @@ fn draw_deps(cv: &mut Canvas, y: f64, m: &PromptModel, mx: f64, mw: f64) -> (f64
 
         let mut combined = left.clone();
         combined.extend(right.clone());
-        let f_left = plan_box(&combined, CW, BoxMode::Left, 4);
-        let f_top = plan_box(&combined, CW, BoxMode::Top, 4);
+        let f_left = plan_box(&combined, cw, BoxMode::Left, 4);
+        let f_top = plan_box(&combined, cw, BoxMode::Top, 4);
         let full = {
-            let k_left = (f_left.need > CW, f_left.h);
-            let k_top = (f_top.need > CW, f_top.h);
+            let k_left = (f_left.need > cw, f_left.h);
+            let k_top = (f_top.need > cw, f_top.h);
             if (!k_top.0 && k_left.0) || (k_top.0 == k_left.0 && k_top.1 < k_left.1) {
                 f_top
             } else {
@@ -987,9 +1259,9 @@ fn draw_deps(cv: &mut Canvas, y: f64, m: &PromptModel, mx: f64, mw: f64) -> (f64
         };
         let tight = pl.need > pl.w + 0.01 || pr.need > pr.w + 0.01;
         if tight || hl.max(hr) - full.h > 64.0 {
-            draw_box(cv, X0, top, &full, full.h, "DEPENDENCIES");
+            draw_box(cv, x0, top, &full, full.h, "DEPENDENCIES");
             cv.down(
-                W / 2.0,
+                mod_mid,
                 y,
                 top - 1.0,
                 "slate",
@@ -1003,8 +1275,8 @@ fn draw_deps(cv: &mut Canvas, y: f64, m: &PromptModel, mx: f64, mw: f64) -> (f64
             hl = h;
             hr = h;
         }
-        let lx = X0;
-        let rx = X1 - pr.w;
+        let lx = x0;
+        let rx = x1 - pr.w;
         draw_box(cv, lx, top, &pl, hl, "INTERNAL");
         draw_box(cv, rx, top, &pr, hr, "PORTS");
         cv.down(
@@ -1029,7 +1301,8 @@ fn draw_deps(cv: &mut Canvas, y: f64, m: &PromptModel, mx: f64, mw: f64) -> (f64
     let is_left = !left.is_empty();
     let secs = if is_left { &left } else { &right };
     let mut best: Option<((i64, i64, bool), BoxPlan)> = None;
-    for width in [mw.max(400.0), 560.0, 720.0, CW] {
+    for width in [mw.max(400.0), 560.0, 720.0, cw] {
+        let width = width.min(cw);
         for mode in [BoxMode::Left, BoxMode::Top] {
             let p = plan_box(secs, width, mode, 4);
             let score = (
@@ -1044,18 +1317,19 @@ fn draw_deps(cv: &mut Canvas, y: f64, m: &PromptModel, mx: f64, mw: f64) -> (f64
     }
     let p = match best {
         Some((_, p)) => p,
-        None => plan_box(secs, CW, BoxMode::Top, 4),
+        None => plan_box(secs, cw, BoxMode::Top, 4),
     };
+    let bx = (mod_mid - p.w / 2.0).clamp(x0, x1 - p.w);
     draw_box(
         cv,
-        (W - p.w) / 2.0,
+        bx,
         top,
         &p,
         p.h,
         if is_left { "INTERNAL" } else { "PORTS" },
     );
     cv.down(
-        W / 2.0,
+        mod_mid,
         y,
         top - 1.0,
         if is_left { "slate" } else { "E_arrow" },
@@ -1065,18 +1339,33 @@ fn draw_deps(cv: &mut Canvas, y: f64, m: &PromptModel, mx: f64, mw: f64) -> (f64
     (top + p.h, false)
 }
 
-fn layout(m: &mut PromptModel, theme: Theme) -> (Canvas, i64, bool) {
+fn layout(m: &mut PromptModel, theme: Theme) -> (Canvas, i64, i64, bool) {
     let mut m_narrow = m.clone();
     let mut m_wide = m.clone();
-    let narrow_bottom = draw_top(&mut Canvas::new(theme), PAD, &mut m_narrow, true).2;
-    let wide_bottom = draw_top(&mut Canvas::new(theme), PAD, &mut m_wide, false).2;
+    let narrow_w = compute_top_metrics(&m_narrow, true).canvas_w;
+    let wide_w = compute_top_metrics(&m_wide, false).canvas_w;
+    let narrow_bottom = draw_top(
+        &mut Canvas::with_width(theme, narrow_w),
+        PAD,
+        &mut m_narrow,
+        true,
+    )
+    .2;
+    let wide_bottom = draw_top(
+        &mut Canvas::with_width(theme, wide_w),
+        PAD,
+        &mut m_wide,
+        false,
+    )
+    .2;
     let narrow = narrow_bottom < wide_bottom - 12.0;
 
-    let mut cv = Canvas::new(theme);
+    let canvas_w = if narrow { narrow_w } else { wide_w };
+    let mut cv = Canvas::with_width(theme, canvas_w);
     let (mx, mw, bottom) = draw_top(&mut cv, PAD, m, narrow);
     let (bottom, stacked) = draw_deps(&mut cv, bottom, m, mx, mw);
     let h = (bottom + PAD).round_ties_even() as i64;
-    (cv, h, stacked)
+    (cv, canvas_w.round_ties_even() as i64, h, stacked)
 }
 
 const ALLOWED_TAGS: &[&str] = &[
@@ -1084,7 +1373,7 @@ const ALLOWED_TAGS: &[&str] = &[
     "title", "desc",
 ];
 
-fn validate(svg: &str, cv: &Canvas, h: i64, m: &PromptModel) -> Vec<String> {
+fn validate(svg: &str, cv: &Canvas, w: i64, h: i64, m: &PromptModel) -> Vec<String> {
     let mut problems = Vec::new();
     let expected = expected_strings(m);
     cv.validate_geometry(h, &expected, &mut problems);
@@ -1104,7 +1393,7 @@ fn validate(svg: &str, cv: &Canvas, h: i64, m: &PromptModel) -> Vec<String> {
                     }
                 }
             }
-            let want_vb = format!("0 0 {} {h}", W as i64);
+            let want_vb = format!("0 0 {w} {h}");
             if root.attribute("viewBox") != Some(want_vb.as_str()) {
                 problems.push("viewBox does not match width/height".to_string());
             }
@@ -1131,6 +1420,7 @@ fn validate(svg: &str, cv: &Canvas, h: i64, m: &PromptModel) -> Vec<String> {
 pub struct RenderOutput {
     pub id: String,
     pub svg: String,
+    pub width: i64,
     pub height: i64,
     pub bytes: usize,
     pub problems: Vec<String>,
@@ -1146,21 +1436,20 @@ pub struct RenderOutput {
 }
 
 pub fn render_model(m: &mut PromptModel, theme: Theme) -> RenderOutput {
-    let (mut cv, h, stacked) = layout(m, theme);
+    let (mut cv, w, h, stacked) = layout(m, theme);
     let bg_cls = cv.cls(Some("canvas"), Some("line"));
     let bg = format!(
         "<rect x=\"0.5\" y=\"0.5\" width=\"{}\" height=\"{}\" rx=\"12\"{bg_cls}/>",
-        (W as i64) - 1,
+        w - 1,
         h - 1
     );
     let body = cv.finish();
     let svg = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" role=\"img\"><title>{title}</title>{style}\n{bg}\n{body}\n</svg>\n",
-        w = W as i64,
         title = esc(&format!("Inputs, outputs and dependencies of {}", m.id)),
         style = cv.style(),
     );
-    let problems = validate(&svg, &cv, h, m);
+    let problems = validate(&svg, &cv, w, h, m);
     let merged = m
         .in_groups
         .iter()
@@ -1172,6 +1461,7 @@ pub fn render_model(m: &mut PromptModel, theme: Theme) -> RenderOutput {
     RenderOutput {
         id: m.id.clone(),
         svg,
+        width: w,
         height: h,
         bytes,
         problems,
