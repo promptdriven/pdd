@@ -1,0 +1,53 @@
+name: pdd-runtime-nightly
+
+on:
+  schedule:
+    - cron: '0 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pdd-runtime-nightly-main
+
+env:
+  PDD_NO_UPDATE_CHECK: '1'
+
+jobs:
+  runtime:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: Require Hosted Runtime credentials
+        env:
+          HAS_RUNTIME_TOKEN: ${{ secrets.PDD_RUNTIME_TOKEN != '' }}
+        run: |
+          if [[ $HAS_RUNTIME_TOKEN != true ]]; then
+            echo "::error::PDD_RUNTIME_TOKEN is required for the nightly Hosted Runtime sweep."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - uses: Swatinem/rust-cache@v2
+      - name: Build PDD
+        run: |
+          cargo build --locked -p pdd-cli --bin pdd
+          echo "$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_PATH"
+      - name: Select all checkable Stories
+        run: bash scripts/pdd-runtime-ci.sh select "$RUNNER_TEMP/pdd-selected.json"
+      - name: Check all selected Stories with fresh results
+        env:
+          PDD_RUNTIME_TOKEN: ${{ secrets.PDD_RUNTIME_TOKEN }}
+        run: bash scripts/pdd-runtime-ci.sh check nightly "$RUNNER_TEMP/pdd-selected.json" "$RUNNER_TEMP/pdd-nightly-report.json"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pdd-runtime-nightly-report
+          path: ${{ runner.temp }}/pdd-nightly-report.json
+          if-no-files-found: ignore

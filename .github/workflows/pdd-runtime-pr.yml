@@ -1,0 +1,141 @@
+name: pdd-runtime-pr
+run-name: pdd-runtime-pr ${{ github.event_name == 'pull_request' && format('PR {0} {1} {2}', github.event.pull_request.number, github.event.pull_request.head.sha, github.event.pull_request.base.sha) || github.event_name }}
+
+on:
+  pull_request:
+    branches: [main, prompt-space]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pdd-runtime-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  PDD_NO_UPDATE_CHECK: '1'
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pdd: ${{ steps.paths.outputs.pdd }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: paths
+        name: Detect changed PDD inputs and owned code
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
+          test "$(git rev-parse HEAD^2)" = "$HEAD_SHA"
+          git diff --name-only --no-renames -z HEAD^1 HEAD > "$RUNNER_TEMP/pdd-paths"
+          pdd=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              prompts/*|contracts/*|user_stories/*|test/runtime/*|.pdd/cards/*|pdd.json|pdd-*.json|.github/workflows/pdd-runtime-pr.yml|scripts/pdd-runtime-ci.sh)
+                pdd=true
+                break
+                ;;
+              *)
+                if git --literal-pathspecs grep -q -I -e 'Prompt: .*\.prompt\.md' HEAD HEAD^1 -- "$path"; then
+                  pdd=true
+                  break
+                fi
+                ;;
+            esac
+          done < "$RUNNER_TEMP/pdd-paths"
+          echo "pdd=$pdd" >> "$GITHUB_OUTPUT"
+          if [[ $pdd == false ]]; then
+            echo "::notice::No PDD changes. Skipping Hosted Runtime with 0 AI calls."
+          fi
+
+  runtime:
+    name: pdd-runtime-pr
+    needs: detect
+    if: github.event.pull_request.head.repo.full_name == github.repository && needs.detect.outputs.pdd == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check Hosted Runtime availability
+        id: auth
+        env:
+          HAS_RUNTIME_TOKEN: ${{ secrets.PDD_RUNTIME_TOKEN != '' }}
+        run: |
+          echo "available=$HAS_RUNTIME_TOKEN" >> "$GITHUB_OUTPUT"
+          if [[ $HAS_RUNTIME_TOKEN != true ]]; then
+            echo "::notice::PDD_RUNTIME_TOKEN is unavailable. Skipping Hosted Runtime with 0 AI calls."
+          fi
+      - uses: actions/checkout@v7
+        if: steps.auth.outputs.available == 'true'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        if: steps.auth.outputs.available == 'true'
+        with:
+          node-version: '22'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.auth.outputs.available == 'true'
+        with:
+          save-if: false
+      - name: Build PDD
+        if: steps.auth.outputs.available == 'true'
+        run: |
+          cargo build --locked -p pdd-cli --bin pdd
+          echo "$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_PATH"
+      - name: Verify the checked-out PR comparison
+        if: steps.auth.outputs.available == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
+          test "$(git rev-parse HEAD^2)" = "$HEAD_SHA"
+          test "$(git merge-base HEAD "origin/$BASE_REF")" = "$BASE_SHA"
+      - name: Check Prompt Space contract hygiene
+        if: steps.auth.outputs.available == 'true' && github.base_ref == 'prompt-space'
+        run: bash scripts/pdd-runtime-ci.sh hygiene HEAD^1
+      - name: Select affected checkable Stories
+        id: selection
+        if: steps.auth.outputs.available == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          pdd test --affected --base "origin/$BASE_REF" --files --json > "$RUNNER_TEMP/affected.json"
+          jq -e '.affected_tests | type == "array"' "$RUNNER_TEMP/affected.json" >/dev/null
+          jq -j '.affected_tests[] | . + "\u0000"' "$RUNNER_TEMP/affected.json" > "$RUNNER_TEMP/affected.args"
+          mapfile -d '' -t affected < "$RUNNER_TEMP/affected.args"
+          selected="$RUNNER_TEMP/pdd-selected.json"
+          if (( ${#affected[@]} > 0 )); then
+            bash scripts/pdd-runtime-ci.sh select "$selected" "${affected[@]}"
+          else
+            echo '[]' > "$selected"
+          fi
+          count=$(jq 'length' "$selected")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          if [[ $count == 0 ]]; then
+            echo "::notice::No affected checkable Stories. Skipping Hosted Runtime with 0 AI calls."
+          else
+            echo "Selected $count affected checkable scenarios."
+          fi
+      - uses: actions/cache@v4
+        if: steps.selection.outputs.count != '' && steps.selection.outputs.count != '0'
+        with:
+          path: .pdd/cache/test/
+          key: pdd-runtime-test-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: pdd-runtime-test-${{ github.event.pull_request.number }}-
+      - name: Pass all affected Stories
+        if: steps.selection.outputs.count != '' && steps.selection.outputs.count != '0'
+        env:
+          PDD_RUNTIME_TOKEN: ${{ secrets.PDD_RUNTIME_TOKEN }}
+        run: bash scripts/pdd-runtime-ci.sh check pr "$RUNNER_TEMP/pdd-selected.json" "$RUNNER_TEMP/pdd-pr-report.json"

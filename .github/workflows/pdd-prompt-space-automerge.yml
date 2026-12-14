@@ -1,0 +1,139 @@
+name: Prompt Space auto-merge
+
+on:
+  pull_request:
+    branches: [prompt-space]
+    types: [opened, reopened, edited, synchronize, labeled, ready_for_review]
+  pull_request_review:
+    types: [submitted]
+  workflow_run:
+    workflows: [PDD checks, pdd-runtime-pr]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    # workflow_run loads this workflow from the default branch. Every trigger
+    # uses GitHub metadata only. This job has no checkout or runtime secret.
+    # Branch rules must deny this workflow token permission to merge into main.
+    # GitHub's merge precondition checks the head SHA, not the destination.
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
+      (github.event.pull_request.base.ref == 'prompt-space' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: prompt-space-auto-merge-${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const repository = { owner, repo };
+            const payload = context.payload;
+            const numbers = payload.workflow_run
+              ? payload.workflow_run.pull_requests.map(pr => pr.number)
+              : [payload.pull_request.number];
+            const { execFileSync } = require('node:child_process');
+
+            const allowed = /^(?:prompts\/.*\.(?:md|svg)|\.pdd\/cards\/.*\.svg|contracts\/.*\.(?:md|json)|user_stories\/.*\.md|test\/runtime\/.*\.json)$/u;
+            const getPull = pull_number => github.rest.pulls.get({ ...repository, pull_number }).then(r => r.data);
+            const eligible = pr => pr.state === 'open' && !pr.draft && pr.base.ref === 'prompt-space'
+              && pr.head.repo?.id === pr.base.repo.id && pr.base.repo.full_name === process.env.GITHUB_REPOSITORY;
+
+            async function successfulJob(workflow_id, workflowName, job, gates, pr) {
+              const runName = `${workflowName} PR ${pr.number} ${pr.head.sha} ${pr.base.sha}`;
+              const { data } = await github.rest.actions.listWorkflowRuns({
+                ...repository, workflow_id, event: 'pull_request',
+                head_sha: pr.head.sha, per_page: 100,
+              });
+              const run = data.workflow_runs.find(candidate => candidate.display_title === runName &&
+                candidate.head_repository?.id === pr.base.repo.id);
+              if (run?.status !== 'completed') return false;
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+                ...repository, run_id: run.id, attempt_number: run.run_attempt, per_page: 100,
+              });
+              return jobs.some(result => result.name === job && result.conclusion === 'success' &&
+                gates.every(gate => result.steps?.some(step => step.name === gate && step.conclusion === 'success')));
+            }
+
+            async function approved(pr) {
+              let hasApproval = pr.labels.some(label => label.name === 'auto-merge:prompt-space');
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                ...repository, pull_number: pr.number, per_page: 100,
+              });
+              const decisions = new Map();
+              for (const review of reviews) {
+                if (review.user && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) {
+                  decisions.set(review.user.login, review);
+                }
+              }
+              for (const [username, review] of decisions) {
+                const requestsChanges = review.state === 'CHANGES_REQUESTED';
+                const approvesHead = review.state === 'APPROVED' && review.commit_id === pr.head.sha && username !== pr.user.login;
+                if (!requestsChanges && !approvesHead) continue;
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ ...repository, username });
+                if (data.permission !== 'admin' && data.role_name !== 'maintain') continue;
+                if (requestsChanges) return false;
+                hasApproval = true;
+              }
+              return hasApproval;
+            }
+
+            for (const number of numbers) {
+              const pr = await getPull(number);
+              if (!eligible(pr)) continue;
+
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                ...repository, pull_number: number, per_page: 100,
+              });
+              if (!files.length || files.length !== pr.changed_files ||
+                  files.some(file => !allowed.test(file.filename) ||
+                    (file.previous_filename && !allowed.test(file.previous_filename)))) {
+                core.notice(`PR #${number} includes paths outside Prompt Space.`);
+                continue;
+              }
+              const { data: commit } = await github.rest.git.getCommit({
+                ...repository, commit_sha: pr.head.sha,
+              });
+              const { data: tree } = await github.rest.git.getTree({
+                ...repository, tree_sha: commit.tree.sha, recursive: '1',
+              });
+              const modes = new Map(tree.tree.map(entry => [entry.path, entry.mode]));
+              if (tree.truncated || files.some(file => file.status !== 'removed' && modes.get(file.filename) !== '100644')) {
+                core.notice(`PR #${number} must contain regular, non-executable Prompt Space files.`);
+                continue;
+              }
+
+              const [offline, hosted] = await Promise.all([
+                successfulJob('ci.yml', 'PDD checks', 'pdd-offline', ['Check prompt cards and lint'], pr),
+                successfulJob('pdd-runtime-pr.yml', 'pdd-runtime-pr', 'pdd-runtime-pr',
+                  ['Check Prompt Space contract hygiene', 'Pass all affected Stories'], pr),
+              ]);
+              if (!offline || !hosted || !await approved(pr)) {
+                core.notice(`PR #${number} is waiting for offline checks, affected Story results, contract hygiene or approval.`);
+                continue;
+              }
+
+              // Recheck the destination, both commits and approval before
+              // asking GitHub to squash the merge-ready PR.
+              const current = await getPull(number);
+              if (!eligible(current) || current.head.sha !== pr.head.sha || current.base.sha !== pr.base.sha ||
+                  current.mergeable_state !== 'clean' || !await approved(current)) {
+                core.notice(`PR #${number} is no longer ready to merge into prompt-space.`);
+                continue;
+              }
+              execFileSync('gh', ['pr', 'merge', String(number), '--repo', process.env.GITHUB_REPOSITORY,
+                '--squash', '--match-head-commit', pr.head.sha], {
+                env: { ...process.env, GH_TOKEN: process.env.PROMPT_SPACE_TOKEN },
+                stdio: 'inherit',
+              });
+            }
+        env:
+          PROMPT_SPACE_TOKEN: ${{ github.token }}

@@ -53,7 +53,7 @@ Classifies `--retry-unresolved`, `--lf` with `--fresh` or `--cache-clear`, and `
 |---|---|---|---|---|
 | 1 | `--retry-unresolved` is present, with any value | `"invalid"` | None | `handled: true`, `exit_code: 2`, `ai_calls: 0`, one `error` sentence naming `pdd test --reconcile BATCH`, `pdd test --retry BATCH`, and `pdd test --lf` |
 | 2 | `--lf` is present with `--fresh`, `--cache-clear`, or both | `"invalid"` | None | `handled: true`, `exit_code: 2`, `ai_calls: 0`, one `error` sentence naming `pdd test --lf` and `pdd test --cache-clear` |
-| 3 | `--affected` is `true` and `--files` is `true` | `"affected-files"` | `--affected`, `--files`, `--json`, optional screen-map path flag | Any operand in `words` or any other option → `mode: "invalid"`, `handled: true`, `exit_code: 2`, `ai_calls: 0`, one non-empty `error` sentence |
+| 3 | `--affected` is `true` and `--files` is `true` | `"affected-files"` | `--affected`, `--files`, `--json`, optional `--base REF` and screen-map path flag | Any operand in `words` or any other option → `mode: "invalid"`, `handled: true`, `exit_code: 2`, `ai_calls: 0`, one non-empty `error` sentence |
 | 4 | `--affected` and `--files` are both present, with either not `true` | `"invalid"` | None | `handled: true`, `exit_code: 2`, `ai_calls: 0`, one non-empty `error` sentence |
 | 5 | All other inputs | `"passthrough"` | Caller-owned | `handled: false`, `exit_code: 0`, `error: null` |
 

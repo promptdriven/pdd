@@ -1,4 +1,5 @@
 name: PDD checks
+run-name: PDD checks ${{ github.event_name == 'pull_request' && format('PR {0} {1} {2}', github.event.pull_request.number, github.event.pull_request.head.sha, github.event.pull_request.base.sha) || github.event_name }}
 
 # No top-level `paths:` filter: a required gate job that never starts blocks PRs.
 on:
@@ -32,6 +33,7 @@ jobs:
       release: ${{ steps.detect.outputs.release }}
       release_set: ${{ steps.detect.outputs.release_set }}
       native: ${{ steps.detect.outputs.native }}
+      prompt_only: ${{ steps.detect.outputs.prompt_only }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -66,9 +68,15 @@ jobs:
           # README) cannot change the native binaries or the npm package, so it skips the 5 native
           # builds and the npm evidence jobs. Pushes to main and the merge queue always build.
           native=true
+          prompt_only=false
           if [ "$EVENT_NAME" = "pull_request" ] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-            changed=$(git diff --name-only HEAD^1 HEAD)
+            changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
             if [ -n "$changed" ] && ! grep -vE '\.md$' <<<"$changed" >/dev/null && ! grep -E '^(crates|skills)/' <<<"$changed" >/dev/null; then
+              native=false
+            fi
+            if [ "$GITHUB_BASE_REF" = "prompt-space" ] && [ -n "$changed" ] &&
+               ! grep -vE '^(prompts/.*\.(md|svg)|\.pdd/cards/.*\.svg|contracts/.*\.(md|json)|user_stories/.*\.md|test/runtime/.*\.json)$' <<<"$changed" >/dev/null; then
+              prompt_only=true
               native=false
             fi
           fi
@@ -78,10 +86,13 @@ jobs:
             echo "release=$release"
             echo "release_set=$release_set"
             echo "native=$native"
+            echo "prompt_only=$prompt_only"
           } >> "$GITHUB_OUTPUT"
 
   tooling:
     name: tooling
+    needs: changes
+    if: needs.changes.outputs.prompt_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -95,6 +106,8 @@ jobs:
 
   package:
     name: package
+    needs: changes
+    if: needs.changes.outputs.prompt_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -236,7 +249,7 @@ jobs:
   rust:
     name: rust
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.prompt_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -281,10 +294,64 @@ jobs:
           for cmd in pdd-codex pdd-claude pdd-agy; do "$cmd" --pdd-help >/dev/null; done
       - run: deslop-please
 
+  pdd-offline:
+    name: pdd-offline
+    needs: [changes, native]
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success' &&
+          (needs.native.result == 'success' || needs.native.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PDD_NO_UPDATE_CHECK: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        if: needs.changes.outputs.native == 'true'
+        with:
+          name: pdd-native-linux-x64-musl
+          path: ${{ runner.temp }}/pdd-native
+      - name: Use the built binary
+        if: needs.changes.outputs.native == 'true'
+        run: |
+          chmod +x "$RUNNER_TEMP/pdd-native/pdd"
+          echo "$RUNNER_TEMP/pdd-native" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@v7
+        if: needs.changes.outputs.native == 'false'
+        with:
+          node-version: '22'
+      - uses: actions/cache@v4
+        if: needs.changes.outputs.native == 'false'
+        with:
+          path: ~/.npm/_cacache
+          key: pdd-offline-npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Use the published binary
+        if: needs.changes.outputs.native == 'false'
+        run: |
+          npm install --global --prefix "$RUNNER_TEMP/pdd-npm" --ignore-scripts --no-audit --no-fund --prefer-online @promptdriven/pdd@latest
+          echo "$RUNNER_TEMP/pdd-npm/bin" >> "$GITHUB_PATH"
+      - name: Check prompt cards and lint
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            test "$(git rev-parse HEAD^1)" = "$PR_BASE_SHA"
+            test "$(git rev-parse HEAD^2)" = "$PR_HEAD_SHA"
+          fi
+          pdd draw --check
+          pdd draw --check examples/
+          pdd lint
+          pdd lint --diff origin/main
+
   main-gate:
     name: main-gate
     if: ${{ always() }}
-    needs: [changes, tooling, package, native, evidence-public, rust, release-set]
+    needs: [changes, tooling, package, native, evidence-public, rust, release-set, pdd-offline]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
@@ -292,7 +359,9 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           MAY_SKIP: >-
-            {"rust": ${{ needs.changes.outputs.rust != 'true' }},
+            {"rust": ${{ needs.changes.outputs.rust != 'true' || needs.changes.outputs.prompt_only == 'true' }},
+             "tooling": ${{ needs.changes.outputs.prompt_only == 'true' }},
+             "package": ${{ needs.changes.outputs.prompt_only == 'true' }},
              "native": ${{ needs.changes.outputs.native != 'true' }},
              "evidence-public": ${{ needs.changes.outputs.native != 'true' }},
              "release-set": ${{ needs.changes.outputs.release_set != 'true' || needs.changes.outputs.native != 'true' }}}

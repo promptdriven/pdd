@@ -1393,11 +1393,14 @@ async function main() {
   });
 
   if (command === 'check') {
+    const { '--base': affectedBase, ...options } = payload.options ?? {};
+    // The client accepts a resolved commit through its affected-plan host port.
+    if (affectedBase !== undefined) ports.workflowBaseSha = affectedBase;
     const code = await mod.runCheck(
       {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
-        options: payload.options ?? {},
+        options,
         cache: payload.cache !== false,
         client: {
           version: ports.clientVersion,

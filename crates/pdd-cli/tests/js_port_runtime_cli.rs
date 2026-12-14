@@ -383,6 +383,64 @@ fn affected_project(root: &Path) {
     commit_all(root);
 }
 
+#[test]
+fn affected_base_matches_online_and_offline_selection_on_diverged_branches() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    affected_project(root);
+    git(root, &["checkout", "-b", "prompt-space"]);
+    let base_path = root.join("prompts/C.prompt.md");
+    let base_prompt = fs::read_to_string(&base_path).unwrap();
+    fs::write(&base_path, format!("{base_prompt}\nBase branch change.\n")).unwrap();
+    commit_all(root);
+    git(root, &["checkout", "-"]);
+    let pr_path = root.join("prompts/A.prompt.md");
+    let pr_prompt = fs::read_to_string(&pr_path).unwrap();
+    fs::write(&pr_path, format!("{pr_prompt}\nTopic branch change.\n")).unwrap();
+    commit_all(root);
+
+    let sb = sandbox();
+    let (origin, seen) = fake_runtime(|_| ("passed".to_string(), runtime_checks(true)));
+    let expected = ["tests/A.json", "tests/A.recorded.json"];
+    let (code, out, err) = pdd(
+        root,
+        &sb,
+        &origin,
+        &[
+            "test",
+            "--affected",
+            "--base",
+            "prompt-space",
+            "--files",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(parse_json(&out)["affected_tests"], json!(expected));
+    assert!(check_posts(&seen).is_empty());
+
+    for args in [
+        vec!["test", "--base", "prompt-space"],
+        vec!["test", "--affected", "--base"],
+        vec!["test", "--affected", "--base", "missing-ref"],
+        vec!["test", "--affected", "--base", "missing-ref", "--files"],
+    ] {
+        let (code, out, err) = pdd(root, &sb, &origin, &args);
+        assert_eq!(code, 2, "{args:?}\n{out}\n{err}");
+        assert!(out.is_empty(), "{out}");
+    }
+    assert!(check_posts(&seen).is_empty());
+
+    let (code, out, err) = pdd(
+        root,
+        &sb,
+        &origin,
+        &["test", "--affected", "--base", "prompt-space", "--json"],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(scenarios(&check_posts(&seen)), expected);
+}
+
 /// JS: affected-story-selection.vectors (dispatch membership), affected-checks.formal.
 /// Paid `pdd test --affected` sends Checks only for tests whose prompt, Story or test
 /// changed (every variant of that Story), and falls back to every test when nothing changed.
