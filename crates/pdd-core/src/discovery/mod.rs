@@ -9,15 +9,13 @@ pub mod scenario_cmds;
 pub use markdown_refs::{
     contract_alias_context, contract_refs_from_text, markdown_context_paths,
     parse_prompt_frontmatter, plain_prose_section_calls, prompt_prose_line_count,
-    prompt_prose_warning_line, story_closure_warning_line, story_complexity_warning_line,
-    PlainProseCall, PromptFrontmatter,
+    story_complexity_warning_line, PlainProseCall, PromptFrontmatter,
 };
 pub use preflight::{
     interface_findings, interface_schema_problems, plain_markdown_calls_problems, prompt_refusal,
     prompt_schema_refusals, valid_local_implementation,
 };
 
-use crate::discovery::markdown_refs::{story_closure_warning_line_with_memo, ClosureMemo};
 use crate::prompt_meta::{interface_blocks, prose_sha256_with_blocks};
 use crate::scenario::checks::{PatchNullWarning, ScenarioRefusal};
 use crate::scenario::{
@@ -99,7 +97,6 @@ struct LoadedTestState {
     short_warnings: Vec<PatchNullWarning>,
     raw_line_count: usize,
     raw_had_non_v1_schema: bool,
-    may_have_contract_or_link: bool,
     story_source: Option<String>,
 }
 
@@ -393,28 +390,20 @@ impl DiscoveredProject {
     /// `entry_paths`, `refusals`, and `warnings`, and drop the JSON DOM immediately
     /// without retaining it on `MatchedTest`.
     pub fn inspect_test_streaming(&self, test: &MatchedTest) -> StreamedTestInspection {
+        self.inspect_test_streaming_with_preflight(test, &mut preflight::PreflightCache::default())
+    }
+
+    pub fn inspect_test_streaming_with_preflight(
+        &self,
+        test: &MatchedTest,
+        preflight_cache: &mut preflight::PreflightCache,
+    ) -> StreamedTestInspection {
         let mut file_cache: HashMap<String, Option<Arc<str>>> = self
             .story_texts
             .iter()
             .map(|(k, v)| (k.clone(), Some(Arc::clone(v))))
             .collect();
-        let mut memo = ClosureMemo::default();
-        let mut preflight_cache = preflight::PreflightCache::default();
-        self.inspect_test_streaming_with_cache(
-            test,
-            &mut file_cache,
-            &mut memo,
-            &mut preflight_cache,
-        )
-    }
 
-    pub(crate) fn inspect_test_streaming_with_cache(
-        &self,
-        test: &MatchedTest,
-        file_cache: &mut HashMap<String, Option<Arc<str>>>,
-        memo: &mut ClosureMemo,
-        preflight_cache: &mut preflight::PreflightCache,
-    ) -> StreamedTestInspection {
         let mut entry_paths = Vec::new();
         let mut warnings = Vec::new();
         if let Some(prob) = test.problem() {
@@ -439,7 +428,7 @@ impl DiscoveredProject {
             &self.visible_set,
             test.path(),
             test.story_path(),
-            Some(file_cache),
+            Some(&mut file_cache),
         );
         for w in &state.short_warnings {
             warnings.push(w.message().to_string());
@@ -476,43 +465,12 @@ impl DiscoveredProject {
             state.error.as_deref(),
             state.short_refusal.as_ref(),
             true,
-            false,
+            true,
             preflight_cache,
-            file_cache,
+            &mut file_cache,
         );
         let refusals = outcome.refusals;
         warnings.extend(outcome.warnings);
-
-        if let Some(doc_val) = state.doc.as_ref() {
-            let has_source_refusal = refusals.iter().any(|r| r.section() == "source");
-            let has_native_only = entry_paths.iter().any(|ep| {
-                preflight_cache
-                    .get_prompt_ok(ep)
-                    .is_some_and(|pr| pr.native_only())
-            });
-            if !has_source_refusal && !has_native_only {
-                let root = &self.root;
-                if let Some(w) = story_closure_warning_line_with_memo(
-                    test.path(),
-                    test.story_path(),
-                    doc_val,
-                    state.may_have_contract_or_link,
-                    &self.visible_set,
-                    memo,
-                    |rel| {
-                        if let Some(cached) = file_cache.get(rel) {
-                            return cached.clone();
-                        }
-                        let loaded: Option<Arc<str>> =
-                            read_text_file(root, rel).ok().map(Arc::from);
-                        file_cache.insert(rel.to_string(), loaded.clone());
-                        loaded
-                    },
-                ) {
-                    warnings.push(w);
-                }
-            }
-        }
         // `state` (and its parsed/compiled JSON DOM) is dropped immediately here.
         StreamedTestInspection {
             entry_paths,
@@ -1091,7 +1049,6 @@ fn load_test_state_from_disk_cached(
         .map(String::from)
         .or_else(|| default_story_path.map(String::from));
     let raw_has_dollar = raw_text.contains('$');
-    let raw_has_contract_or_link = raw_text.contains("$contract") || raw_text.contains("](");
     let needs_compile = needs_scenario_compile_with_raw_hint(&parsed, raw_has_dollar);
     let story_source = target_story_path.as_deref().and_then(|sp| {
         if !visible_set.contains(sp) {
@@ -1110,10 +1067,6 @@ fn load_test_state_from_disk_cached(
     });
 
     if needs_compile {
-        let may_have_contract_or_link = raw_has_contract_or_link
-            || story_source
-                .as_deref()
-                .is_some_and(|s| s.contains("$contract") || s.contains("]("));
         let compiled = compile_scenario_with_raw_hint(
             &parsed,
             test_path,
@@ -1133,7 +1086,6 @@ fn load_test_state_from_disk_cached(
                 short_warnings: Vec::new(),
                 raw_line_count,
                 raw_had_non_v1_schema,
-                may_have_contract_or_link,
                 story_source,
             };
         }
@@ -1159,7 +1111,6 @@ fn load_test_state_from_disk_cached(
                     short_warnings: compiled_warnings,
                     raw_line_count,
                     raw_had_non_v1_schema,
-                    may_have_contract_or_link,
                     story_source,
                 };
             }
@@ -1171,7 +1122,6 @@ fn load_test_state_from_disk_cached(
             short_warnings: compiled_warnings,
             raw_line_count,
             raw_had_non_v1_schema,
-            may_have_contract_or_link,
             story_source,
         };
     }
@@ -1197,7 +1147,6 @@ fn load_test_state_from_disk_cached(
                 short_warnings: Vec::new(),
                 raw_line_count,
                 raw_had_non_v1_schema,
-                may_have_contract_or_link: raw_has_contract_or_link,
                 story_source,
             };
         }
@@ -1210,7 +1159,6 @@ fn load_test_state_from_disk_cached(
         short_warnings: Vec::new(),
         raw_line_count,
         raw_had_non_v1_schema,
-        may_have_contract_or_link: raw_has_contract_or_link,
         story_source,
     }
 }
@@ -1345,7 +1293,7 @@ pub fn read_prompt(
         ));
     }
     let text = read_text_file(root, path)
-        .map_err(|msg| PreflightProblem::new(path, "source-unreadable", "source", msg))?;
+        .map_err(|msg| PreflightProblem::new(path, "source-missing", "source", msg))?;
     let blocks = interface_blocks(&text);
     let frontmatter = parse_prompt_frontmatter(&text);
     let references: Vec<String> = Vec::new();

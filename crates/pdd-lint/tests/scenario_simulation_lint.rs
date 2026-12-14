@@ -1059,7 +1059,7 @@ fn offline_lint_validates_file_seed_paths_and_rejects_v1_top_level_entry_path() 
     let prompt_md = "# Orders\n\n## Operations\n\n- `place`: places an order.\n";
     let ac1_bound = criterion_content_id(ac1_text, story_path);
 
-    // 1. Missing initial_world.$seed, nested seed, and escaping path emit `contract-missing` error.
+    // 1. Missing initial_world.$seed, nested seed, and escaping path emit `seed-file-missing` error.
     let missing_seed_dir = tempdir().unwrap();
     write(
         missing_seed_dir.path(),
@@ -1072,15 +1072,14 @@ fn offline_lint_validates_file_seed_paths_and_rejects_v1_top_level_entry_path() 
         "tests/orders.json",
         &serde_json::to_string_pretty(&json!({
             "entry_path": "prompts/orders.prompt.md",
-            "initial_world": {
-                "$seed": "contracts/missing.json",
-                "nested": {"$seed": "../contracts/also-missing.json"},
-                "escape": {"$seed": "../../outside.json"}
-            },
+            "initial_world": {"$seed": "contracts/missing.json"},
             "steps": [{
                 "id": "place",
                 "op": "place",
-                "input": {},
+                "input": {
+                    "nested": {"$seed": "../contracts/also-missing.json"},
+                    "escape": {"$seed": "../../outside.json"}
+                },
                 "checks": {"1": [["result", "/status", "=", "Ordered"]]}
             }]
         }))
@@ -1092,7 +1091,7 @@ fn offline_lint_validates_file_seed_paths_and_rejects_v1_top_level_entry_path() 
         .as_array()
         .unwrap()
         .iter()
-        .filter(|f| f["code"] == "contract-missing" && f["severity"] == "error")
+        .filter(|f| f["code"] == "seed-file-missing" && f["severity"] == "error")
         .filter_map(|f| f["message"].as_str())
         .collect();
     for needle in [
@@ -1102,7 +1101,7 @@ fn offline_lint_validates_file_seed_paths_and_rejects_v1_top_level_entry_path() 
     ] {
         assert!(
             missing_findings.iter().any(|m| m.contains(needle)),
-            "expected contract-missing for {needle}: {missing_doc}"
+            "expected seed-file-missing for {needle}: {missing_doc}"
         );
     }
 
@@ -1120,14 +1119,11 @@ fn offline_lint_validates_file_seed_paths_and_rejects_v1_top_level_entry_path() 
         "tests/orders.json",
         &serde_json::to_string_pretty(&json!({
             "entry_path": "prompts/orders.prompt.md",
-            "initial_world": {
-                "$seed": "contracts/seed-world.json",
-                "rel": {"$seed": "../contracts/seed-world.json"}
-            },
+            "initial_world": {"$seed": "contracts/seed-world.json"},
             "steps": [{
                 "id": "place",
                 "op": "place",
-                "input": {},
+                "input": {"rel": {"$seed": "../contracts/seed-world.json"}},
                 "checks": {"1": [["result", "/status", "=", "Ordered"]]}
             }]
         }))

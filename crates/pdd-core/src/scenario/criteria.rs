@@ -424,7 +424,7 @@ pub fn bind_scenario_criteria_text(
             changed: false,
             bound_ids: Vec::new(),
             refusal: Some(ScenarioRefusal::new(
-                "story-criteria-missing",
+                "story-missing-criteria",
                 "story_path",
                 format!("{effective_story_path} has no numbered \"## Acceptance criteria\" list."),
                 Some(

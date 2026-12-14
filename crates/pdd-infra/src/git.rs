@@ -48,8 +48,38 @@ impl GitOutput {
 }
 
 pub fn git_exec(cwd: &Path, args: &[&str]) -> GitOutput {
-    match Command::new("git")
-        .args(args)
+    let mut git = Command::new("git");
+    match args.split_first() {
+        Some((&verb @ ("diff" | "show" | "log"), options)) => {
+            git.args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                verb,
+                "--no-ext-diff",
+                "--no-textconv",
+            ])
+            .args(options);
+        }
+        Some((
+            &("rev-parse" | "ls-files" | "grep" | "merge-base" | "rev-list" | "status"
+            | "symbolic-ref" | "ls-tree" | "cat-file" | "for-each-ref" | "name-rev"),
+            _,
+        )) => {
+            git.args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+            ])
+            .args(args);
+        }
+        _ => {
+            git.args(args);
+        }
+    }
+    match git
         .current_dir(cwd)
         .env("LC_ALL", "C")
         .env("LANGUAGE", "C")

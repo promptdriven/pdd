@@ -8,20 +8,21 @@ use pdd_core::discovery::preflight::extract_prose_operations;
 use pdd_core::scenario::criteria::{
     classify_explicit_criteria_binding, CriteriaBindingClassification,
 };
-use pdd_core::scenario::simulation::validate_scenario_simulation_with_context;
+use pdd_core::scenario::simulation::{
+    is_valid_rfc6901_pointer, validate_scenario_simulation_with_context,
+};
 use pdd_core::scenario::{
     compile_scenario, criterion_content_id, needs_scenario_compile, numbered_story_criteria,
-    validate_scenario_integer_relations, SHORT_SCENARIO_SCHEMA, V1_SCENARIO_SCHEMA,
+    validate_html_selector, validate_scenario_integer_relations, SHORT_SCENARIO_SCHEMA,
+    V1_SCENARIO_SCHEMA,
 };
 use pdd_infra::path::{
-    is_canonical_repo_path, join_posix, normalize_posix_path, posix_basename, posix_dirname,
-    strip_suffix_ascii_ci,
+    is_canonical_repo_path, is_secret_path, join_posix, normalize_posix_path, posix_basename,
+    posix_dirname, strip_suffix_ascii_ci,
 };
 use pdd_infra::test_paths::is_candidate_scenario_json_path;
-use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::OnceLock;
 
 fn push_entry_seed(seeds: &mut Vec<String>, raw: &str) {
     let trimmed = raw.trim();
@@ -120,6 +121,45 @@ fn push_simulation_findings<F>(
 ) where
     F: FnMut(&str) -> Option<String>,
 {
+    let resolved_doc;
+    let doc = if let Some(world) = doc
+        .get("initial_world")
+        .filter(|world| world.get("$seed").is_some())
+    {
+        match resolve_initial_world(world.clone(), |raw| {
+            if is_secret_path(raw)
+                || (!visible_set.is_empty() && !is_fixture_dir(raw) && !visible_set.contains(raw))
+            {
+                return None;
+            }
+            read_file(raw)
+        }) {
+            Ok(world) => {
+                let mut resolved = doc.clone();
+                resolved["initial_world"] = world;
+                resolved_doc = resolved;
+                &resolved_doc
+            }
+            Err((code, detail)) => {
+                findings.push(
+                    RawFinding::new(
+                        rel_path,
+                        1,
+                        10,
+                        code,
+                        "scenario",
+                        "error",
+                        format!("(initial_world.$seed) {detail}"),
+                        Some("Provide a readable seed object and valid set overrides.".into()),
+                    )
+                    .with_rerun("pdd lint"),
+                );
+                doc
+            }
+        }
+    } else {
+        doc
+    };
     let declared_deps = if visible_set.is_empty() {
         None
     } else {
@@ -210,12 +250,12 @@ fn find_unbound_step_check_ids(
     unbound
 }
 
-fn resolve_seed_repo_path<F>(
+fn read_seed_repo_file<F>(
     scenario_path: &str,
     raw_seed: &str,
     visible_set: &HashSet<String>,
     read_file: &mut F,
-) -> Option<String>
+) -> Option<(String, String)>
 where
     F: FnMut(&str) -> Option<String>,
 {
@@ -232,14 +272,14 @@ where
     if is_canonical_repo_path(&rel_norm) && !candidates.contains(&rel_norm) {
         candidates.push(rel_norm);
     }
-    for cand in candidates {
-        let present = if visible_set.is_empty() || is_fixture_dir(&cand) {
-            read_file(&cand).is_some()
-        } else {
-            visible_set.contains(&cand) && read_file(&cand).is_some()
-        };
-        if present {
-            return Some(cand);
+    for path in candidates {
+        if is_secret_path(&path)
+            || (!visible_set.is_empty() && !is_fixture_dir(&path) && !visible_set.contains(&path))
+        {
+            continue;
+        }
+        if let Some(text) = read_file(&path) {
+            return Some((path, text));
         }
     }
     None
@@ -305,13 +345,16 @@ fn push_file_seed_findings<F>(
     }
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for (section, raw_opt) in refs {
+        if section == "initial_world.$seed" {
+            continue;
+        }
         let Some(raw_seed) = raw_opt else {
             findings.push(
                 RawFinding::new(
                     rel_path,
                     1,
                     10,
-                    "contract-missing",
+                    "seed-file-missing",
                     "scenario",
                     "error",
                     format!("({section}) $seed must be a repository file path string."),
@@ -323,7 +366,7 @@ fn push_file_seed_findings<F>(
             );
             continue;
         };
-        if resolve_seed_repo_path(rel_path, &raw_seed, visible_set, read_file).is_some() {
+        if read_seed_repo_file(rel_path, &raw_seed, visible_set, read_file).is_some() {
             continue;
         }
         if !seen.insert((section.clone(), raw_seed.clone())) {
@@ -334,7 +377,7 @@ fn push_file_seed_findings<F>(
                 rel_path,
                 1,
                 10,
-                "contract-missing",
+                "seed-file-missing",
                 "scenario",
                 "error",
                 format!(
@@ -349,100 +392,139 @@ fn push_file_seed_findings<F>(
     }
 }
 
-fn validate_single_element_html_selector(raw: &str) -> Result<(), String> {
-    static TAG_RE: OnceLock<Regex> = OnceLock::new();
-    static ID_RE: OnceLock<Regex> = OnceLock::new();
-    static CLS_RE: OnceLock<Regex> = OnceLock::new();
-    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
-
-    let mut rest = raw.trim();
-    if rest.is_empty() {
-        return Err(
-            "HTML selector must be a tag string (such as \"button\" or \"button#start\")."
-                .to_string(),
-        );
-    }
-    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"^([a-zA-Z][a-zA-Z0-9-]*)").expect("valid"));
-    let Some(tag_cap) = tag_re.captures(rest) else {
-        let example = if raw.starts_with('#') {
-            format!("button{raw}")
-        } else if raw.starts_with('.') {
-            format!("div{raw}")
-        } else {
-            "button#id".to_string()
+fn resolve_initial_world(
+    mut world: Value,
+    mut read_seed: impl FnMut(&str) -> Option<String>,
+) -> Result<Value, (&'static str, String)> {
+    let mut visited = HashSet::new();
+    let mut overrides = Vec::new();
+    while let Some(raw) = world.get("$seed") {
+        // Hosted seed wrappers accept a file reference and pointer replacements.
+        if world
+            .as_object()
+            .is_some_and(|fields| fields.keys().any(|key| key != "$seed" && key != "set"))
+        {
+            return Err((
+                "invalid-document",
+                "An external seed wrapper accepts only $seed and set.".into(),
+            ));
+        }
+        let Some(raw) = raw.as_str() else {
+            return Err((
+                "seed-file-missing",
+                "$seed must name a repository JSON file.".into(),
+            ));
         };
-        return Err(format!(
-            "HTML selector \"{raw}\" needs a tag name, such as \"{example}\"."
-        ));
-    };
-    rest = &rest[tag_cap[0].len()..];
-
-    let id_re = ID_RE.get_or_init(|| Regex::new(r"^#([A-Za-z0-9_:-]+)").expect("valid"));
-    let cls_re = CLS_RE.get_or_init(|| Regex::new(r"^\.([A-Za-z0-9_:-]+)").expect("valid"));
-    let attr_re = ATTR_RE.get_or_init(|| {
-        Regex::new(r#"^\[([a-zA-Z_:][a-zA-Z0-9_.:-]*)=("([^"]*)"|'([^']*)'|([^\]]*))\]"#)
-            .expect("valid")
-    });
-
-    while !rest.is_empty() {
-        if rest.starts_with('#') {
-            let Some(cap) = id_re.captures(rest) else {
-                return Err(format!("Invalid #id in HTML selector \"{raw}\"."));
-            };
-            rest = &rest[cap[0].len()..];
-            continue;
+        if !is_canonical_repo_path(raw)
+            || !raw.ends_with(".json")
+            || raw.starts_with('~')
+            || raw.contains('#')
+            || raw
+                .split('/')
+                .next()
+                .is_some_and(|segment| segment.contains(':'))
+        {
+            return Err((
+                "seed-file-missing",
+                format!("Use a repository-root JSON path without a fragment for $seed, found \"{raw}\"."),
+            ));
         }
-        if rest.starts_with('.') {
-            let Some(cap) = cls_re.captures(rest) else {
-                return Err(format!("Invalid .class in HTML selector \"{raw}\"."));
-            };
-            rest = &rest[cap[0].len()..];
-            continue;
+        let path = raw.to_owned();
+        let Some(text) = read_seed(&path) else {
+            return Err((
+                "seed-file-missing",
+                format!("Referenced $seed file \"{path}\" does not exist in this repository."),
+            ));
+        };
+        if !visited.insert(path.clone()) {
+            return Err((
+                "invalid-document",
+                format!("Seed \"{path}\" contains a reference cycle."),
+            ));
         }
-        if rest.starts_with('[') {
-            let Some(cap) = attr_re.captures(rest) else {
-                return Err(format!("Invalid [attr=value] in HTML selector \"{raw}\"."));
+        if let Some(set) = world.get("set") {
+            let Some(set) = set.as_object() else {
+                return Err((
+                    "invalid-document",
+                    format!("Seed set overrides for \"{path}\" must be a JSON object."),
+                ));
             };
-            rest = &rest[cap[0].len()..];
-            continue;
+            overrides.push(set.clone());
         }
-        return Err(format!(
-            "Unsupported HTML selector syntax \"{rest}\" in \"{raw}\". Selectors match one element only (tag, tag#id, tag.class, or tag[attr=val] — no CSS combinators like >, spaces, or :not())."
-        ));
+        world = serde_json::from_str(&text).map_err(|err| {
+            (
+                "invalid-document",
+                format!("Seed file \"{path}\" contains invalid JSON: {err}."),
+            )
+        })?;
+        if !world.is_object() {
+            return Err((
+                "invalid-document",
+                format!("Seed file \"{path}\" must contain a JSON object."),
+            ));
+        }
     }
-    Ok(())
+    for set in overrides.into_iter().rev() {
+        for (pointer, value) in set {
+            if set_seed_pointer(&mut world, &pointer, value).is_none() {
+                return Err((
+                    "invalid-pointer",
+                    format!("Invalid seed override pointer \"{pointer}\"."),
+                ));
+            }
+        }
+    }
+    Ok(world)
 }
 
-fn push_html_selector_findings(doc: &Value, rel_path: &str, findings: &mut Vec<RawFinding>) {
+fn set_seed_pointer(world: &mut Value, pointer: &str, replacement: Value) -> Option<()> {
+    if !is_valid_rfc6901_pointer(pointer) {
+        return None;
+    }
+    if pointer.is_empty() {
+        if !replacement.is_object() {
+            return None;
+        }
+        *world = replacement;
+        return Some(());
+    }
+    let (parent, token) = pointer.rsplit_once('/')?;
+    let target = world.pointer_mut(parent)?;
+    if let Some(object) = target.as_object_mut() {
+        object.insert(token.replace("~1", "/").replace("~0", "~"), replacement);
+    } else {
+        *target.pointer_mut(&pointer[parent.len()..])? = replacement;
+    }
+    Some(())
+}
+
+fn push_compiled_html_selector_findings(
+    doc: &Value,
+    rel_path: &str,
+    findings: &mut Vec<RawFinding>,
+) {
     let Some(steps) = doc.get("steps").and_then(Value::as_array) else {
         return;
     };
-    for (step_idx, step) in steps.iter().enumerate() {
-        let Some(checks) = step.get("checks").and_then(Value::as_array) else {
+    for (step, value) in steps.iter().enumerate() {
+        let Some(checks) = value.get("checks").and_then(Value::as_array) else {
             continue;
         };
-        for (chk_idx, chk) in checks.iter().enumerate() {
-            let Some(selector) = chk
-                .get("html")
-                .and_then(|h| h.get("selector"))
-                .and_then(Value::as_str)
-            else {
+        for (index, check) in checks.iter().enumerate() {
+            let Some(selector) = check.get("html").and_then(|html| html.get("selector")) else {
                 continue;
             };
-            if let Err(msg) = validate_single_element_html_selector(selector) {
-                let loc = format!("(steps[{step_idx}].checks[{chk_idx}]) ");
+            if let Err(detail) = validate_html_selector(selector) {
                 findings.push(
                     RawFinding::new(
                         rel_path,
                         1,
                         10,
-                        "compact-scenario-compile",
+                        "invalid-check",
                         "scenario",
                         "error",
-                        format!("{loc}compact scenario compile failed [invalid-check]: {msg}"),
-                        Some(format!(
-                            "Use a single-element tag-prefixed selector (such as \"button\", \"span#score\", or \"div.card\") in {rel_path}."
-                        )),
+                        format!("(steps[{step}].checks[{index}].html.selector) {detail}"),
+                        Some("Use a tag-prefixed HTML selector such as button#ready.".into()),
                     )
                     .with_rerun("pdd lint"),
                 );
@@ -451,17 +533,26 @@ fn push_html_selector_findings(doc: &Value, rel_path: &str, findings: &mut Vec<R
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct StoryBindingSource<'a> {
+    explicit: Option<&'a str>,
+    paired: Option<&'a str>,
+    text: Option<&'a str>,
+}
+
 fn push_compiled_criteria_binding_findings(
     raw_doc: &Value,
     effective_doc: &Value,
     rel_path: &str,
-    explicit_story: Option<&str>,
-    paired_story: Option<&str>,
-    story_source: Option<&str>,
+    story: StoryBindingSource<'_>,
     warn_only_legacy_unbound: bool,
     findings: &mut Vec<RawFinding>,
 ) {
+    let StoryBindingSource {
+        explicit: explicit_story,
+        paired: paired_story,
+        text: story_source,
+    } = story;
     let raw_is_v1 =
         raw_doc.get("schema_version").and_then(Value::as_str) == Some(V1_SCENARIO_SCHEMA);
     let raw_has_explicit_criteria = has_explicit_criteria_objects(raw_doc);
@@ -750,6 +841,11 @@ where
             }
         });
 
+        let story_binding = StoryBindingSource {
+            explicit: explicit_story,
+            paired: paired_story,
+            text: story_source.as_deref(),
+        };
         let raw_is_v1 =
             obj.get("schema_version").and_then(Value::as_str) == Some(V1_SCENARIO_SCHEMA);
         let raw_is_full_v1 = raw_is_v1 && has_explicit_criteria_objects(&doc);
@@ -793,14 +889,10 @@ where
                         rel_path,
                         1,
                         10,
-                        "compact-scenario-compile",
+                        r.code(),
                         "scenario",
                         "error",
-                        format!(
-                            "{loc}compact scenario compile failed [{}]: {}",
-                            r.code(),
-                            r.message()
-                        ),
+                        format!("{loc}{}", r.message()),
                         Some(fix),
                     )
                     .with_rerun("pdd lint"),
@@ -810,15 +902,12 @@ where
                 &doc,
                 &doc,
                 rel_path,
-                explicit_story,
-                paired_story,
-                story_source.as_deref(),
+                story_binding,
                 warn_only_legacy_unbound,
                 &mut findings,
             );
             push_file_seed_findings(&doc, rel_path, &visible_set, &mut read_file, &mut findings);
             push_simulation_findings(&doc, rel_path, &visible_set, &mut read_file, &mut findings);
-            push_html_selector_findings(&doc, rel_path, &mut findings);
             continue;
         }
 
@@ -827,9 +916,7 @@ where
                 &doc,
                 &doc,
                 rel_path,
-                explicit_story,
-                paired_story,
-                story_source.as_deref(),
+                story_binding,
                 warn_only_legacy_unbound,
                 &mut findings,
             );
@@ -842,19 +929,20 @@ where
             } else {
                 format!("({}) ", r.section())
             };
-            let is_sim_code = matches!(
+            let has_specific_code = matches!(
                 r.code(),
                 "invalid-simulation-binding"
                     | "invalid-pointer"
                     | "impossible-result-value-pointer"
                     | "scalar-input"
+                    | "invalid-check"
             );
-            let finding_code = if is_sim_code {
+            let finding_code = if has_specific_code {
                 r.code()
             } else {
                 "compact-scenario-compile"
             };
-            let detail = if is_sim_code {
+            let detail = if has_specific_code {
                 format!("{loc}{}", r.message())
             } else {
                 format!(
@@ -894,13 +982,18 @@ where
                 if msg.is_empty() {
                     continue;
                 }
-                let code = if w.code().is_empty() {
-                    "compact-scenario-warning"
-                } else {
-                    w.code()
-                };
+                if w.code() != "patch-null-deletes-key" {
+                    continue;
+                }
                 findings.push(RawFinding::new(
-                    rel_path, 1, 11, code, "scenario", "warn", msg, None,
+                    rel_path,
+                    1,
+                    11,
+                    w.code(),
+                    "scenario",
+                    "warn",
+                    msg,
+                    None,
                 ));
             }
             if !raw_is_full_v1 {
@@ -908,9 +1001,7 @@ where
                     &doc,
                     compiled.doc(),
                     rel_path,
-                    explicit_story,
-                    paired_story,
-                    story_source.as_deref(),
+                    story_binding,
                     warn_only_legacy_unbound,
                     &mut findings,
                 );
@@ -929,7 +1020,7 @@ where
                 &mut read_file,
                 &mut findings,
             );
-            push_html_selector_findings(compiled.doc(), rel_path, &mut findings);
+            push_compiled_html_selector_findings(compiled.doc(), rel_path, &mut findings);
         }
     }
 
@@ -1055,8 +1146,7 @@ mod tests {
             assert!(
                 bad_findings
                     .iter()
-                    .any(|f| f.code == "compact-scenario-compile"
-                        && f.detail.contains("invalid-check")),
+                    .any(|f| f.code == "invalid-check" && f.detail.contains("HTML selector")),
                 "selector {bad_sel:?} must be rejected: {bad_findings:?}"
             );
         }
@@ -1093,10 +1183,10 @@ mod tests {
         );
         assert!(
             findings.is_empty(),
-            "existing fixtures/$seed must not trigger contract-missing: {findings:?}"
+            "existing fixtures/$seed must not trigger seed-file-missing: {findings:?}"
         );
 
-        // Missing fixture seed still triggers contract-missing.
+        // Missing fixture seed still triggers seed-file-missing.
         let missing = collect_scenario_compile_findings(
             &["tests/flow.json".to_string()],
             &[
@@ -1110,8 +1200,8 @@ mod tests {
             },
         );
         assert!(
-            missing.iter().any(|f| f.code == "contract-missing"),
-            "missing fixtures/$seed must report contract-missing: {missing:?}"
+            missing.iter().any(|f| f.code == "seed-file-missing"),
+            "missing fixtures/$seed must report seed-file-missing: {missing:?}"
         );
     }
 }

@@ -1,0 +1,41 @@
+{
+  "entry_path": "prompts/cli/lint-exit-status.prompt.md",
+  "steps": [
+    {
+      "id": "allow-warnings-by-default",
+      "op": "lint_exit_status",
+      "input": { "errors": 0, "warnings": 2 },
+      "checks": { "1": [["result", "/exit_code", "=", 0]] }
+    },
+    {
+      "id": "fail-on-warnings",
+      "op": "lint_exit_status",
+      "input": { "errors": 0, "warnings": 2, "fail_on_warning": true },
+      "checks": { "2": [["result", "/exit_code", "=", 1]] }
+    },
+    {
+      "id": "allow-warnings-at-limit",
+      "op": "lint_exit_status",
+      "input": { "errors": 0, "warnings": 2, "max_warnings": 2 },
+      "checks": { "3": [["result", "/exit_code", "=", 0]] }
+    },
+    {
+      "id": "fail-above-warning-limit",
+      "op": "lint_exit_status",
+      "input": { "errors": 0, "warnings": 2, "max_warnings": 1 },
+      "checks": { "4": [["result", "/exit_code", "=", 1]] }
+    },
+    {
+      "id": "allow-clean-run",
+      "op": "lint_exit_status",
+      "input": { "errors": 0, "warnings": 0, "fail_on_warning": true },
+      "checks": { "5": [["result", "/exit_code", "=", 0]] }
+    },
+    {
+      "id": "apply-stricter-warning-limit",
+      "op": "lint_exit_status",
+      "input": { "errors": 0, "warnings": 2, "max_warnings": 2, "fail_on_warning": true },
+      "checks": { "6": [["result", "/exit_code", "=", 1]] }
+    }
+  ]
+}

@@ -17,7 +17,7 @@ use crate::prompt_meta::{
 };
 use facts::{is_contract_doc_path, is_fixture_dir, is_lintable_story_path, scenario_prompt_refs};
 use pdd_infra::path::{
-    is_canonical_repo_path, join_posix, normalize_posix_path, posix_basename, posix_dirname,
+    is_canonical_repo_path, normalize_posix_path, posix_basename, posix_dirname,
 };
 use pdd_infra::test_paths::is_test_scenario_json_path;
 use product::{
@@ -32,7 +32,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub const ARCH_GRAPH_SCHEMA: &str = "pdd.arch-graph.v1";
-const MAX_JSON_DEPTH: usize = 12;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ArchNode {
@@ -82,14 +81,6 @@ fn drawing_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\.ui\.svg$").expect("re"))
 }
 
-fn app_map_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|/)(?:app-map|[^/]+\.app-map)\.json$|(?:^|/)app/maps/[^/]+\.json$")
-            .expect("re")
-    })
-}
-
 fn is_skipped(path: &str) -> bool {
     path.starts_with(".pdd/") || is_fixture_dir(path)
 }
@@ -105,8 +96,6 @@ fn classify(path: &str) -> Option<&'static str> {
         Some("story")
     } else if is_test_scenario_json_path(path) {
         Some("scenario")
-    } else if app_map_re().is_match(path) {
-        Some("app_map")
     } else {
         None
     }
@@ -151,60 +140,6 @@ fn is_build_manifest(name: &str) -> bool {
 
 fn strip_dot_slash(value: &str) -> &str {
     value.strip_prefix("./").unwrap_or(value)
-}
-
-/// Every string in an app map that resolves to a known file, tried as written and then
-/// relative to the app map.
-fn app_map_refs(doc: &Value, app_map_path: &str, files: &HashSet<String>) -> BTreeSet<String> {
-    static URL_RE: OnceLock<Regex> = OnceLock::new();
-    let url_re = URL_RE.get_or_init(|| Regex::new(r"(?i)^(?:[a-z][a-z\d+.-]*:|//)").expect("re"));
-    let base_dir = posix_dirname(app_map_path);
-    let mut found = BTreeSet::new();
-    let resolve = |value: &str| -> Option<String> {
-        let no_hash = value.split('#').next().unwrap_or("");
-        let no_query = no_hash.split('?').next().unwrap_or("");
-        let cleaned = strip_dot_slash(no_query.trim());
-        if cleaned.is_empty() || url_re.is_match(cleaned) {
-            return None;
-        }
-        let mut candidates = vec![normalize_posix_path(cleaned)];
-        if base_dir != "." {
-            candidates.push(join_posix(base_dir, cleaned));
-        }
-        candidates
-            .into_iter()
-            .find(|c| is_canonical_repo_path(c) && files.contains(c))
-    };
-    fn visit(
-        value: &Value,
-        depth: usize,
-        resolve: &dyn Fn(&str) -> Option<String>,
-        found: &mut BTreeSet<String>,
-    ) {
-        if depth > MAX_JSON_DEPTH {
-            return;
-        }
-        match value {
-            Value::String(s) => {
-                if let Some(hit) = resolve(s) {
-                    found.insert(hit);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    visit(item, depth + 1, resolve, found);
-                }
-            }
-            Value::Object(map) => {
-                for item in map.values() {
-                    visit(item, depth + 1, resolve, found);
-                }
-            }
-            _ => {}
-        }
-    }
-    visit(doc, 0, &resolve, &mut found);
-    found
 }
 
 /// The Story a scenario belongs to: its `story_path`, or the one Story whose file name matches
@@ -512,20 +447,6 @@ pub fn derive_arch_graph(
                 if let Some(story) = scenario_story(&doc, path, &stories_by_stem) {
                     if kinds.get(&story) == Some(&"story") {
                         add_edge(&mut edges, edge(path, &story, "verifies_story", None, None));
-                    }
-                }
-            }
-            "app_map" => {
-                let Some(doc) = text(path).and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                else {
-                    continue;
-                };
-                for target in app_map_refs(&doc, path, &file_set) {
-                    if matches!(
-                        kinds.get(&target).copied(),
-                        Some("prompt" | "drawing" | "story")
-                    ) {
-                        add_edge(&mut edges, edge(path, &target, "maps", None, None));
                     }
                 }
             }

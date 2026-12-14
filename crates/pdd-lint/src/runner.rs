@@ -1,5 +1,6 @@
 // Prompt: prompts/cli/repo-hygiene-lint.prompt.md
 
+use crate::exit_status::lint_exit_status;
 use crate::rules::diff_spotlight::{run_diff_spotlight_with_options, DiffSpotlightResult};
 use crate::rules::scope::{is_fixture_dir, resolve_lint_scope, LintScope, LintScopeRequest};
 use crate::rules::{
@@ -7,7 +8,7 @@ use crate::rules::{
     ProjectLintResult, PromptMetrics,
 };
 use pdd_core::discovery::discover_project_with_files;
-use pdd_core::discovery::preflight::StoryCoverage;
+use pdd_core::discovery::preflight::{standalone_prompt_problems, PreflightCache, StoryCoverage};
 use pdd_core::workspace::WorkspaceError;
 use pdd_infra::git::{git_files, git_root, walk_workspace_files};
 use pdd_infra::redact::{format_diagnostic_line, DiagnosticSpec};
@@ -24,10 +25,7 @@ pub struct LocalLintRequest<'a> {
     pub json: bool,
     pub diff: Option<Option<&'a str>>,
     pub base_ref: Option<&'a str>,
-    pub run_commands: bool,
-    pub trust_working_tree: bool,
     pub include_svg: bool,
-    pub include_upstream: bool,
 }
 
 impl<'a> LocalLintRequest<'a> {
@@ -38,10 +36,7 @@ impl<'a> LocalLintRequest<'a> {
             json: false,
             diff: None,
             base_ref: None,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         }
     }
 }
@@ -70,10 +65,6 @@ struct LocalLintPayload<'a> {
 #[derive(Debug, Clone, Serialize)]
 struct LintMetrics<'a> {
     prompts: &'a [PromptMetrics],
-}
-
-fn is_legacy_prompt_path(path: &str) -> bool {
-    path.len() > 7 && pdd_infra::path::ends_with_ascii_ci(path, ".prompt")
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -145,9 +136,18 @@ pub fn run_local_lint_with_no_git(req: &LocalLintRequest<'_>, no_git: bool) -> i
 }
 
 pub fn run_local_lint_with_options(req: &LocalLintRequest<'_>, no_git: bool, metrics: bool) -> i32 {
+    run_local_lint_with_warning_limit(req, no_git, metrics, None)
+}
+
+pub fn run_local_lint_with_warning_limit(
+    req: &LocalLintRequest<'_>,
+    no_git: bool,
+    metrics: bool,
+    max_warnings: Option<usize>,
+) -> i32 {
     let mut out = String::new();
     let mut err = String::new();
-    let code = run_lint(req, no_git, metrics, &mut out, &mut err);
+    let code = run_lint(req, no_git, metrics, max_warnings, &mut out, &mut err);
     if !err.is_empty() {
         write_stderr_safe(&err);
     }
@@ -162,7 +162,16 @@ pub fn run_local_lint_buffered(
     stdout_buf: &mut String,
     stderr_buf: &mut String,
 ) -> i32 {
-    run_lint(req, false, false, stdout_buf, stderr_buf)
+    run_local_lint_buffered_with_warning_limit(req, None, stdout_buf, stderr_buf)
+}
+
+pub fn run_local_lint_buffered_with_warning_limit(
+    req: &LocalLintRequest<'_>,
+    max_warnings: Option<usize>,
+    stdout_buf: &mut String,
+    stderr_buf: &mut String,
+) -> i32 {
+    run_lint(req, false, false, max_warnings, stdout_buf, stderr_buf)
 }
 
 pub fn run_local_lint_buffered_with_no_git(
@@ -171,13 +180,14 @@ pub fn run_local_lint_buffered_with_no_git(
     stdout_buf: &mut String,
     stderr_buf: &mut String,
 ) -> i32 {
-    run_lint(req, no_git, false, stdout_buf, stderr_buf)
+    run_lint(req, no_git, false, None, stdout_buf, stderr_buf)
 }
 
 fn run_lint(
     req: &LocalLintRequest<'_>,
     no_git: bool,
     metrics: bool,
+    max_warnings: Option<usize>,
     stdout_buf: &mut String,
     stderr_buf: &mut String,
 ) -> i32 {
@@ -414,25 +424,15 @@ fn run_lint(
     let mut diff_findings = Vec::new();
     if let Some(ref dr) = diff_result {
         for err in dr.errors() {
-            let is_conflict = err.code() == "diff-conflict-marker";
+            let is_conflict = err.code() == "conflict-marker";
             if is_conflict && conflict_locs.contains(&(err.path().to_string(), err.line())) {
                 continue;
             }
-            if project.ignores_path(err.path())
-                || disabled.contains(err.code())
-                || (is_conflict && disabled.contains("conflict-marker"))
-            {
+            if project.ignores_path(err.path()) || disabled.contains(err.code()) {
                 continue;
             }
             let sev = severities
                 .get(err.code())
-                .or_else(|| {
-                    if is_conflict {
-                        severities.get("conflict-marker")
-                    } else {
-                        None
-                    }
-                })
                 .map(String::as_str)
                 .unwrap_or("error");
             if sev == "off" {
@@ -460,62 +460,6 @@ fn run_lint(
                 diff_problems.push(formatted);
             } else {
                 diff_warnings.push(formatted);
-            }
-        }
-
-        if !disabled.contains("diff-legacy-prompt") {
-            let sev = severities
-                .get("diff-legacy-prompt")
-                .map(String::as_str)
-                .unwrap_or("warn");
-            if sev != "off" {
-                let scoped_filter = (!req.words.is_empty()).then(|| scope.all_scoped_paths());
-                let legacy_paths: BTreeSet<&str> = dr
-                    .changed_entries()
-                    .iter()
-                    .map(|entry| entry.new_path())
-                    .filter(|path| {
-                        !path.is_empty()
-                            && is_legacy_prompt_path(path)
-                            && !is_fixture_dir(path)
-                            && !project.ignores_path(path)
-                            && scoped_filter
-                                .as_ref()
-                                .is_none_or(|allowed| allowed.contains(*path))
-                    })
-                    .collect();
-                for path in legacy_paths {
-                    let detail = format!(
-                        "Legacy prompt file \"{path}\" uses the .prompt extension and is not parsed by pdd lint --diff (0 prompts parsed from it)"
-                    );
-                    let fix = format!(
-                        "Migrate \"{path}\" to a .prompt.md file so pdd lint and pdd test can validate it"
-                    );
-                    let spec = DiagnosticSpec {
-                        category: "diff gate",
-                        file_path: path,
-                        line: 1,
-                        code: "diff-legacy-prompt",
-                        detail: &detail,
-                        fix: Some(&fix),
-                        rerun: Some("pdd lint --diff"),
-                    };
-                    let formatted = format_diagnostic_line(&spec, sev);
-                    diff_findings.push(LintFinding::new(
-                        path,
-                        1,
-                        "diff-legacy-prompt",
-                        spec.category,
-                        sev,
-                        &detail,
-                        &formatted,
-                    ));
-                    if sev == "error" {
-                        diff_problems.push(formatted);
-                    } else {
-                        diff_warnings.push(formatted);
-                    }
-                }
             }
         }
     }
@@ -564,7 +508,10 @@ fn run_lint(
         );
     }
 
-    let exit_code = if problems.is_empty() { 0 } else { 1 };
+    let exit_code = lint_exit_status(problems.len(), warnings.len(), max_warnings);
+    if let Some(limit) = max_warnings.filter(|&limit| warnings.len() > limit) {
+        notes.push(format!("Offline warning limit exceeded ({limit} allowed)."));
+    }
     let counts = project.counts();
     let summary_line =
         format_offline_summary(exit_code == 0, counts, problems.len(), warnings.len());
@@ -629,19 +576,13 @@ fn runtime_findings(
         .filter(|finding| finding.severity() == "error")
         .map(LintFinding::path)
         .collect();
-    let offline_messages: HashSet<(&str, &str)> = project
+    let invalid_utf8: HashSet<_> = project
         .findings()
         .iter()
-        .map(|finding| (finding.path(), finding.message()))
+        .filter(|finding| finding.code() == "file-not-utf8")
+        .map(LintFinding::path)
         .collect();
-    let patch_null_suppressed = project
-        .effective_disabled()
-        .contains("patch-null-deletes-key")
-        || project
-            .effective_severities()
-            .get("patch-null-deletes-key")
-            .map(String::as_str)
-            == Some("off");
+    let mut cache = PreflightCache::default();
     let mut causes = BTreeMap::new();
     let mut story_coverage: BTreeMap<&str, StoryCoverage> = BTreeMap::new();
     for test in found.tests().iter().filter(|test| {
@@ -656,7 +597,7 @@ fn runtime_findings(
                         .is_some_and(|path| scope.stories().contains(path))
             }
     }) {
-        let checked = found.inspect_test_streaming(test);
+        let checked = found.inspect_test_streaming_with_preflight(test, &mut cache);
         if let (Some(story), Some(coverage)) = (test.story_path(), checked.coverage()) {
             if !single_scenario_target || !coverage.authored {
                 story_coverage
@@ -665,62 +606,63 @@ fn runtime_findings(
                     .or_insert_with(|| coverage.clone());
             }
         }
-        let mut add = |code: &str, default_severity: &str, message: &str, hint: Option<&str>| {
-            if project.effective_disabled().contains(code) {
-                return;
-            }
-            let severity = project
-                .effective_severities()
-                .get(code)
-                .map(String::as_str)
-                .unwrap_or(default_severity);
-            if severity == "off" {
-                return;
-            }
-            // The runtime often attaches the test path to a prompt refusal.
-            // Use the source named in its message when one is available.
-            let named = message
-                .split(|c: char| c.is_whitespace() || "(),;:".contains(c))
-                .find(|path| found.visible_set().contains(*path));
-            let path = named.unwrap_or(test.path());
-            if project.ignores_path(path)
-                || (default_severity == "error"
-                    && path == test.path()
-                    && offline_errors.contains(path))
-            {
-                return;
-            }
-            let mut cause = message.replace(test.path(), "<subject>");
-            if let Some(story) = test.story_path() {
-                cause = cause.replace(story, "<subject>");
-            }
-            let source = named.filter(|p| *p != test.path() && Some(*p) != test.story_path());
-            let key = (code.to_string(), source.map(str::to_string), cause);
-            let finding = causes.entry(key).or_insert_with(|| RuntimeCause {
-                path: path.to_string(),
-                severity: severity.to_string(),
-                message: message.to_string(),
-                hint: hint.map(str::to_string),
-                tests: BTreeSet::new(),
-            });
-            finding.tests.insert(test.path());
-        };
         for refusal in checked.refusals() {
-            add(refusal.code(), "error", refusal.message(), refusal.hint());
-        }
-        for warning in checked.warnings() {
-            let detail = warning
-                .strip_prefix("Warning:")
-                .or_else(|| warning.strip_prefix("warning:"))
-                .unwrap_or(warning)
-                .trim();
-            if detail.is_empty()
-                || offline_messages.contains(&(test.path(), detail))
-                || (patch_null_suppressed && detail.contains("RFC 7396"))
+            let code = refusal.code();
+            let message = refusal.message();
+            let Some(severity) = runtime_severity(project, code) else {
+                continue;
+            };
+            // Preflight can attach the scenario to a refusal about a prompt.
+            let path = message
+                .split(|c: char| c.is_whitespace() || "(),;:".contains(c))
+                .find(|path| found.visible_set().contains(*path))
+                .unwrap_or(test.path());
+            if project.ignores_path(path) || (path == test.path() && offline_errors.contains(path))
             {
                 continue;
             }
-            add("runtime-warning", "warn", detail, None);
+            let key = (code.to_owned(), path.to_owned(), message.to_owned());
+            let finding = causes.entry(key).or_insert_with(|| RuntimeCause {
+                path: path.to_owned(),
+                severity: severity.to_owned(),
+                message: message.to_owned(),
+                hint: refusal.hint().map(str::to_owned),
+                tests: BTreeSet::new(),
+            });
+            finding.tests.insert(test.path());
+        }
+    }
+    for path in files.iter().filter(|path| {
+        path.ends_with(".prompt.md")
+            && found.visible_set().contains(*path)
+            && !invalid_utf8.contains(path.as_str())
+            && !project.ignores_path(path)
+            && if scope.is_full_repo() {
+                !is_fixture_dir(path)
+            } else {
+                scope.prompts().contains(*path)
+            }
+    }) {
+        for refusal in standalone_prompt_problems(
+            root,
+            found.visible_set(),
+            found.workspace(),
+            path,
+            &mut cache,
+        ) {
+            let code = refusal.code();
+            let message = refusal.message();
+            let Some(severity) = runtime_severity(project, code) else {
+                continue;
+            };
+            let key = (code.to_owned(), path.clone(), message.to_owned());
+            causes.entry(key).or_insert_with(|| RuntimeCause {
+                path: path.clone(),
+                severity: severity.to_owned(),
+                message: message.to_owned(),
+                hint: refusal.hint().map(str::to_owned),
+                tests: BTreeSet::new(),
+            });
         }
     }
     let mut findings: Vec<_> = causes
@@ -756,16 +698,30 @@ fn runtime_findings(
             )
         })
         .collect();
-    let code = "unchecked-criteria";
+    findings.extend(story_coverage_findings(project, story_coverage));
+    Ok(findings)
+}
+
+fn runtime_severity<'a>(project: &'a ProjectLintResult, code: &str) -> Option<&'a str> {
     let severity = project
         .effective_severities()
         .get(code)
         .map_or("error", String::as_str);
-    if severity != "off" && !project.effective_disabled().contains(code) {
-        for (story, coverage) in story_coverage {
-            let Some(problem) = coverage.unchecked(story) else {
-                continue;
-            };
+    (severity != "off" && !project.effective_disabled().contains(code)).then_some(severity)
+}
+
+fn story_coverage_findings(
+    project: &ProjectLintResult,
+    coverages: BTreeMap<&str, StoryCoverage>,
+) -> Vec<LintFinding> {
+    let code = "unchecked-criteria";
+    let Some(severity) = runtime_severity(project, code) else {
+        return Vec::new();
+    };
+    coverages
+        .into_iter()
+        .filter_map(|(story, coverage)| {
+            let problem = coverage.unchecked(story)?;
             let spec = DiagnosticSpec {
                 category: "Story coverage",
                 file_path: story,
@@ -775,7 +731,7 @@ fn runtime_findings(
                 fix: problem.hint(),
                 rerun: None,
             };
-            findings.push(LintFinding::new(
+            Some(LintFinding::new(
                 story,
                 1,
                 code,
@@ -783,10 +739,9 @@ fn runtime_findings(
                 severity,
                 problem.message(),
                 format_diagnostic_line(&spec, severity),
-            ));
-        }
-    }
-    Ok(findings)
+            ))
+        })
+        .collect()
 }
 
 /// Result of running the unified offline lint gate (structural rules + Story coverage +
@@ -841,6 +796,51 @@ pub fn run_offline_lint_gate(
         &mut warnings,
         &mut findings,
     )?;
+
+    // Preserve CLI pin diagnostics in the prove receipt.
+    let pin = pdd_infra::cli_version::check_repo_cli_version(
+        root,
+        pdd_infra::cli_version::current_cli_version(),
+    );
+    let pin_code = if pin.is_drift() {
+        Some("cli-version-drift")
+    } else if pin.is_invalid() {
+        Some("invalid-cli-version-constraint")
+    } else {
+        None
+    };
+    if let Some((code, message)) = pin_code.zip(pin.message.as_deref()) {
+        let severity = project
+            .effective_severities()
+            .get(code)
+            .map_or("warn", String::as_str);
+        if severity != "off" && !project.effective_disabled().contains(code) {
+            let spec = DiagnosticSpec {
+                category: "cli version",
+                file_path: "pdd.json",
+                line: 1,
+                code,
+                detail: message,
+                fix: pin.remediation.as_deref(),
+                rerun: None,
+            };
+            let formatted = format_diagnostic_line(&spec, severity);
+            findings.push(LintFinding::new(
+                "pdd.json",
+                1,
+                code,
+                spec.category,
+                severity,
+                message,
+                &formatted,
+            ));
+            if severity == "error" {
+                errors.push(formatted);
+            } else {
+                warnings.push(formatted);
+            }
+        }
+    }
 
     Ok(OfflineLintGateResult {
         ok: errors.is_empty(),

@@ -1,7 +1,7 @@
 // Prompt: prompts/cli/repo-hygiene-lint.prompt.md
 
 use crate::rules::RawFinding;
-use pdd_core::cli_version::{current_cli_version, evaluate_cli_version_from_value};
+use pdd_core::verify_paths::parse_verify_config;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_show, merge_base, resolve_commit, resolve_default_base_ref};
 use pdd_infra::glob_regex::{compile_glob_matcher, GlobMatcher};
@@ -38,7 +38,6 @@ pub struct ProjectLintConfig {
     ignore_paths: BTreeMap<String, GlobMatcher>,
     config_errors: Vec<RawFinding>,
     json_errors: Vec<RawFinding>,
-    version_findings: Vec<RawFinding>,
     notes: Vec<String>,
 }
 
@@ -61,10 +60,6 @@ impl ProjectLintConfig {
 
     pub fn json_errors(&self) -> &[RawFinding] {
         &self.json_errors
-    }
-
-    pub fn version_findings(&self) -> &[RawFinding] {
-        &self.version_findings
     }
 
     pub fn notes(&self) -> &[String] {
@@ -147,7 +142,6 @@ struct ConfigAccumulator {
     ignore_paths: BTreeMap<String, GlobMatcher>,
     config_errors: Vec<RawFinding>,
     json_errors: Vec<RawFinding>,
-    version_findings: Vec<RawFinding>,
     notes: Vec<String>,
 }
 
@@ -160,34 +154,12 @@ impl ConfigAccumulator {
         self.json_errors.push(finding);
     }
 
-    fn check_cli_version(&mut self, parsed: &Value, running_version: &str) {
-        let check = evaluate_cli_version_from_value(parsed, running_version);
-        if check.is_drift() {
-            self.version_findings.push(RawFinding::new(
-                "pdd.json",
-                1,
-                0,
-                "cli-version-drift",
-                "cli version",
-                "warn",
-                check
-                    .message
-                    .unwrap_or_else(|| "Running pdd version does not satisfy pdd.json".to_string()),
-                check.remediation,
-            ));
-        } else if check.is_invalid() {
-            self.version_findings.push(RawFinding::new(
-                "pdd.json",
-                1,
-                0,
-                "invalid-cli-version-constraint",
-                "cli version",
-                "warn",
-                check
-                    .message
-                    .unwrap_or_else(|| "Malformed CLI version constraint in pdd.json".to_string()),
-                check.remediation,
-            ));
+    fn check_verify(&mut self, parsed: &Value) {
+        if parsed.get("verify").is_some() {
+            let verify = parse_verify_config(Some(parsed), "pdd.json");
+            for error in verify.errors() {
+                self.add_config_error("pdd.json", error.clone());
+            }
         }
     }
 
@@ -196,13 +168,11 @@ impl ConfigAccumulator {
             source_path,
             1,
             0,
-            "lint-config-invalid",
-            "lint config",
+            "pdd-config-invalid",
+            "project config",
             "error",
             detail,
-            Some(format!(
-                "Fix the \"lint\" configuration in {source_path} (see `pdd help lint`)"
-            )),
+            Some(format!("Fix the project configuration in {source_path}")),
         ));
     }
 
@@ -315,25 +285,18 @@ impl ConfigAccumulator {
             ignore_paths: self.ignore_paths,
             config_errors: self.config_errors,
             json_errors: self.json_errors,
-            version_findings: self.version_findings,
             notes: self.notes,
         }
     }
 }
 
 pub fn load_project_lint_config_from_value(value: &Value) -> ProjectLintConfig {
-    load_project_lint_config_from_value_with_version(value, current_cli_version())
-}
-
-pub fn load_project_lint_config_from_value_with_version(
-    value: &Value,
-    running_version: &str,
-) -> ProjectLintConfig {
-    let Some(obj) = value.as_object() else {
-        return ProjectLintConfig::default();
-    };
     let mut acc = ConfigAccumulator::default();
-    acc.check_cli_version(value, running_version);
+    let Some(obj) = value.as_object() else {
+        acc.add_config_error("pdd.json", "pdd.json must be a JSON object.".to_string());
+        return acc.finalize(false);
+    };
+    acc.check_verify(value);
     let raw_lint = if let Some(inner) = obj.get("lint") {
         if inner.is_null() {
             return acc.finalize(false);
@@ -347,13 +310,6 @@ pub fn load_project_lint_config_from_value_with_version(
 }
 
 pub fn load_project_lint_config(root: &Path) -> ProjectLintConfig {
-    load_project_lint_config_with_version(root, current_cli_version())
-}
-
-pub fn load_project_lint_config_with_version(
-    root: &Path,
-    running_version: &str,
-) -> ProjectLintConfig {
     let Ok(real_root) = fs::canonicalize(root) else {
         return ProjectLintConfig::default();
     };
@@ -365,8 +321,8 @@ pub fn load_project_lint_config_with_version(
                     "pdd.json",
                     1,
                     0,
-                    "lint-config-invalid",
-                    "lint config",
+                    "pdd-config-invalid",
+                    "project config",
                     "error",
                     "pdd.json must be a regular file, not a symlink.",
                     Some(
@@ -399,12 +355,12 @@ pub fn load_project_lint_config_with_version(
             return acc.finalize(true);
         }
     };
-    acc.check_cli_version(&parsed, running_version);
-    if let Some(lint_val) = parsed
-        .as_object()
-        .and_then(|o| o.get("lint"))
-        .filter(|v| !v.is_null())
-    {
+    if !parsed.is_object() {
+        acc.add_config_error("pdd.json", "pdd.json must be a JSON object.".to_string());
+        return acc.finalize(false);
+    }
+    acc.check_verify(&parsed);
+    if let Some(lint_val) = parsed.get("lint").filter(|v| !v.is_null()) {
         acc.merge_section(lint_val, "pdd.json");
         return acc.finalize(true);
     }

@@ -345,9 +345,14 @@ pub(super) fn validate_svg_xml_with_location(
     validate_elements(&doc).map_err(|err| ("drawing", err.message, err.line))?;
     validate_lint_resources(&doc).map_err(|(message, line)| ("drawing", message, line))?;
     let vb = root_elem.attribute("viewBox").map(str::to_string);
-    if let Some(ref raw_vb) = vb {
-        validate_svg_view_box(raw_vb).map_err(|e| ("viewBox", e, 1))?;
-    }
+    let raw_vb = vb.as_deref().ok_or_else(|| {
+        (
+            "viewBox",
+            "missing SVG viewBox".to_string(),
+            doc.text_pos_at(root_elem.range().start).row as usize,
+        )
+    })?;
+    validate_svg_view_box(raw_vb).map_err(|e| ("viewBox", e, 1))?;
     Ok(vb)
 }
 

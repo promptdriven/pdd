@@ -126,12 +126,15 @@ pub fn collect_svg_layout_findings(
     read_cache: Option<&HashMap<String, Option<String>>>,
     stats_out: Option<&mut SvgLayoutStats>,
 ) -> Vec<SvgLayoutFinding> {
-    if req.prompt_paths.is_some_and(|p| p.is_empty()) {
-        if let Some(st) = stats_out {
-            st.drawings = 0;
-        }
-        return Vec::new();
-    }
+    collect_svg_layout_findings_with_drawings(req, &[], read_cache, stats_out)
+}
+
+pub(crate) fn collect_svg_layout_findings_with_drawings(
+    req: &SvgLayoutRequest<'_>,
+    drawing_paths: &[String],
+    read_cache: Option<&HashMap<String, Option<String>>>,
+    stats_out: Option<&mut SvgLayoutStats>,
+) -> Vec<SvgLayoutFinding> {
     let Ok(policy) = load_workspace_policy(req.root) else {
         return Vec::new();
     };
@@ -166,6 +169,7 @@ pub fn collect_svg_layout_findings(
     };
 
     let mut validated_drawings: BTreeSet<String> = BTreeSet::new();
+    let mut reported_drawings = HashSet::new();
     let mut check_cache: HashMap<String, DrawingCheck> = HashMap::new();
     let mut findings: Vec<SvgLayoutFinding> = Vec::new();
 
@@ -255,41 +259,49 @@ pub fn collect_svg_layout_findings(
                 if req.skip_missing_drawing && missing_or_case {
                     continue;
                 }
-                let severity = if code == "svg-invalid-viewbox" {
-                    "warn"
-                } else {
-                    "error"
-                };
                 let target_path = if in_repo && !missing_or_case {
                     drawing.as_str()
                 } else {
                     prompt.as_str()
                 };
+                if target_path == drawing && !reported_drawings.insert(drawing.clone()) {
+                    continue;
+                }
                 let target_line = if target_path == prompt.as_str() {
                     line_no
                 } else {
                     line
                 };
-                let fix = if code == "svg-unsafe-content" {
-                    format!("Remove or replace the refused SVG feature in {drawing}")
-                } else if code == "svg-invalid-viewbox" {
-                    format!(
-                        "Set a valid finite positive viewBox (e.g. viewBox=\"0 0 800 600\") on the root <svg> in {drawing}"
-                    )
-                } else {
-                    format!("Fix the XML syntax or drawing path in {drawing}")
-                };
-                findings.push(SvgLayoutFinding::new(
+                findings.push(drawing_finding(
                     target_path,
                     target_line,
-                    if severity == "error" { 4 } else { 5 },
                     code,
-                    "svg layout",
-                    severity,
+                    &drawing,
                     format!("SVG layout {prompt} -> {drawing}: {part}: {message}"),
-                    fix,
                 ));
             }
+        }
+    }
+
+    for drawing in drawing_paths {
+        if !allowed_set.contains(drawing) || !validated_drawings.insert(drawing.clone()) {
+            continue;
+        }
+        if let DrawingCheck::Err {
+            code,
+            line,
+            part,
+            message,
+            ..
+        } = DrawingCheck::from_source(read_repo_file(drawing, &policy))
+        {
+            findings.push(drawing_finding(
+                drawing,
+                line,
+                code,
+                drawing,
+                format!("SVG layout {drawing}: {part}: {message}"),
+            ));
         }
     }
 
@@ -297,4 +309,21 @@ pub fn collect_svg_layout_findings(
         st.drawings = validated_drawings.len();
     }
     findings
+}
+
+fn drawing_finding(
+    path: &str,
+    line: usize,
+    code: &str,
+    drawing: &str,
+    detail: String,
+) -> SvgLayoutFinding {
+    let (order, severity, fix) = match code {
+        "svg-unsafe-content" => (4, "error", format!("Remove or replace the refused SVG feature in {drawing}")),
+        "svg-invalid-viewbox" => (5, "warn", format!(
+            "Set a valid finite positive viewBox (e.g. viewBox=\"0 0 800 600\") on the root <svg> in {drawing}"
+        )),
+        _ => (4, "error", format!("Fix the XML syntax or drawing path in {drawing}")),
+    };
+    SvgLayoutFinding::new(path, line, order, code, "svg layout", severity, detail, fix)
 }

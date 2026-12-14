@@ -748,7 +748,7 @@ fi
     assert_eq!(miss_json["ai_status"], "unavailable");
     assert_eq!(miss_json["provider"], "MissingCustom");
 
-    // 4. Custom agent with unsupported kind (agy) exits 0 (advisory unavailable), NOT exit 2
+    // 4. An explicitly selected custom agy agent can review the repository.
     let agy_custom_out = Command::new(pdd)
         .args([
             "lint",
@@ -767,7 +767,7 @@ fi
         .unwrap();
     assert_eq!(agy_custom_out.status.code(), Some(0));
     let agy_custom_json: Value = serde_json::from_slice(&agy_custom_out.stdout).unwrap();
-    assert_eq!(agy_custom_json["ai_status"], "unavailable");
+    assert_eq!(agy_custom_json["ai_status"], "ok");
 
     // 5. Unknown provider STILL exits 2 with helpful message mentioning agents.json
     let unknown_out = Command::new(pdd)

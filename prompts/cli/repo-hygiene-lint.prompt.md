@@ -2,12 +2,12 @@
 
 Runs offline structural lint, contract anchor and product boundary verification, diff spotlight checks, and local preflight in under a second with zero AI or network calls.
 
-Broken dependency links, missing contract anchors, or boundary crossings waste time if they surface only during hosted runs or code review. Fast offline checks catch every structural defect locally with exact file, line, rule code, and fix advice.
+Broken dependency links, missing contract anchors, or boundary crossings waste time if they surface only during hosted runs or code review. Fast offline checks report structural defects with a file, line, rule code, and fix advice.
 
 **In short**
 - Starts when a person, AI lint, or `pdd prove` runs offline lint on the repository, explicit targets, or a Git diff.
 - Limits: scans the first `4 KiB` of code files for `Prompt:` headers, validates `contracts/` links and `#section` anchors, checks `.ui.svg` drawings and scenario compilation, and runs with `0` AI or network calls.
-- When it says no: lint errors write to `stderr` with `Lint FAILED: ...` on `stdout` and exit `1`; invalid flags, bad `--diff REF`, unmatched targets, or discovery failures exit `2`.
+- When it says no: lint errors go to `stderr`. Errors or an exceeded warning limit give `Lint FAILED: ...` on `stdout` and exit `1`. Invalid flags, bad `--diff REF`, unmatched targets, or discovery failures exit `2`.
 
 ![Inputs, outputs and dependencies of cli/repo-hygiene-lint](repo-hygiene-lint.prompt.svg)
 
@@ -18,9 +18,9 @@ Broken dependency links, missing contract anchors, or boundary crossings waste t
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `load_project_lint_config` | `{ root: text, enforce_base_trust: bool, base_ref? }` | `{ rules, disable, deny, ignore_paths, prompt_health, notes }` | `lint-config-invalid` | `fs.read`, `git.exec` |
+| `load_project_lint_config` | `{ root: text, enforce_base_trust: bool, base_ref? }` | `{ rules, disable, deny, ignore_paths, notes }` | `pdd-config-invalid` | `fs.read`, `git.exec` |
 | `resolve_lint_scope` | `{ root: text, targets: text[], diff_base?, no_git: bool }` | `{ visible_files, scoped_prompts, scoped_stories, scoped_scenarios, diff_info? }` | `invalid_diff_base`, `unmatched_target` | `git.exec`, `fs.walk` |
-| `run_offline_lint` | `{ cwd: text, targets: text[], diff_base?, no_git: bool, json: bool, metrics: bool, with_preflight: bool }` | `{ ok: bool, exit_code: int, summary_line, counts, findings: LintFinding[], problems, warnings, metrics? }` | `discovery_failed`, `invalid_args` | `story-lint.lint_story`, `scenario-compile.compileScenario`, `scenario-hygiene.evaluateScenarioHygiene`, `file-owner.find_test_prompt_violations`, `svg-layout.collect_svg_layout_findings`, `arch-graph.derive_arch_graph`, `fs.read` |
+| `run_offline_lint` | `{ cwd: text, targets: text[], diff_base?, no_git: bool, json: bool, metrics: bool, max_warnings? }` | `{ ok: bool, exit_code: int, summary_line, counts, findings: LintFinding[], problems, warnings, metrics? }` | `discovery_failed`, `invalid_args` | `lint-exit-status.lint_exit_status`, `story-lint.lint_story`, `scenario-compile.compileScenario`, `svg-layout.collect_svg_layout_findings`, `arch-graph.derive_arch_graph`, `fs.read` |
 
 ## External ports
 
@@ -30,9 +30,9 @@ Broken dependency links, missing contract anchors, or boundary crossings waste t
 
 ## Dependencies
 
+- [Lint exit status](lint-exit-status.prompt.md)
 - [Story structural lint](story-lint.prompt.md)
 - [Short scenario compiler](scenario-compile.prompt.md)
-- [Scenario size hygiene](scenario-hygiene.prompt.md)
 - [File owner lookup](file-owner.prompt.md)
 - [SVG layout structural lint](svg-layout.prompt.md)
 - [Architecture graph](arch-graph.prompt.md)
@@ -49,10 +49,17 @@ Clara edits a record heading in `contracts/cli.md` and runs `pdd lint --diff mai
 
 ## Deterministic rules
 
-**Every error and fixable warning prints `path:line [code]`, the broken invariant, `Fix:`, and `Rerun:`, and project `pdd.json` settings (`lint.rules`, `lint.disable`, `lint.deny`, `lint.ignore_paths`) adjust rule severities without ever inventing unverified findings.**
+**Offline lint reports mechanical defects and documented Prompt Interpreter admission failures.**
 
-- Deterministic error rules: `broken-dependency-link` and `broken-relative-link` (exact letter case on disk, skipping GitHub `../../pull/` and `../../issues/`), `contract-anchor-missing` (using the shared Markdown section reader), `broken-prompt-header` (polyglot first-`4 KiB` `Prompt:` and `Generated from` scan), `truncated-markdown-fence`, `conflict-marker` and `diff-conflict-marker` (ignoring code fences), `story-missing-criteria`, `compact-scenario-compile`, `pdd-no-story`, `interface-stale`, `invalid-json`, `file-not-utf8` (explicitly flagging non-UTF-8 or NUL bytes), `lint-config-invalid`, `svg-invalid-xml`, `svg-unsafe-content`, and `diff-focus-only` (JS/TS `.only`, `fit`, `fdescribe`; Python `@pytest.mark.only`; Ruby RSpec `focus: true`).
-- Deterministic warning rules: `truncated-markdown-table`, `story-no-criteria`, `story-unbound-criteria`, `duplicate-owner`, `misplaced-test-prompt` (reported at the exact declaration line), `prompt-dependency-cycle` (one warning per strongly connected component across `## Dependencies`), `inverted-native-only-dependency` (checkable prompt depending on `kind: native-only`), `scenario-oversized`, `svg-invalid-viewbox`, `diff-legacy-prompt` (changed `*.prompt` files), `prompt-missing-title`, `cli-version-drift`, `invalid-cli-version-constraint`, and product boundary rules from `arch-graph.derive_arch_graph` (`product-prompt-inventory-drift`, `product-boundary-violation`, `boundary-contract-one-sided`, `world-key-undeclared`).
+- Read prompt and Story Markdown as UTF-8. Report unresolved conflict markers and unclosed code fences. Use `conflict-marker` for unresolved markers in changed files during `--diff`.
+- Read JSON syntax in `pdd.json` and Story scenarios. Validate both `lint` and `verify` settings in `pdd.json`. Use the verification recipe rules for both `verify.checks` and `verify.paths`. Project rule overrides apply before counting warnings.
+- Check exact-case links under `## Dependencies`. Other relative links are checked when their targets are prompts, Markdown contracts, Stories, or `.ui.svg` drawings. Validate contract anchors, dependency cycles, and the direction of dependencies on `kind: native-only` prompts. Validate frontmatter and each checkable prompt's `64 KiB` contract budget even when no Story uses it.
+- Read ownership from supported comment headers within the first `4 KiB` of code files, including files with preambles. Report missing prompt targets and conflicting owners. Honor the workspace's allowed paths.
+- When `product/plan.md` exists, check prompt inventory and declared product boundaries. Resolve Markdown boundary links from the plan's location and preserve their section anchors.
+- Check every selected `.ui.svg` for valid XML and allowed SVG content, including standalone drawings. Report a missing or invalid `viewBox` as a warning.
+- Check Story pairing, coverage, and exact checks. Check scenario syntax, selector objects, JSON Pointers, simulation bindings, and state container types. Resolve local `$seed` documents for state validation and report a missing seed as `seed-file-missing`. Use explicit call and port declarations to identify missing simulation bindings.
+- Check `Calls` syntax and targets using declared interfaces. Recognize headings such as `### Peer calls from dispatch`. Report malformed references against `## Interface (Calls)`.
+- In `--diff`, report focused tests in changed files and an unavailable Git base. Read Git data with hooks, fsmonitor, external diff, and text conversion disabled.
 
 For example: if a prompt links `../../contracts/cli.md#missing` on line `22`, lint emits `prompts/cli/demo.prompt.md:22 [contract-anchor-missing]` with `Fix:` and `Rerun: pdd lint`.
 
@@ -66,7 +73,8 @@ For example: when `pdd prove` runs with `enforce_base_trust: true`, disabling a 
 
 It says no when:
 
-- `pdd.json` contains malformed JSON or unknown/invalid lint rule settings → `lint-config-invalid`
+- `pdd.json` contains malformed JSON → `invalid-json`
+- `pdd.json` has invalid lint or verification settings → `pdd-config-invalid`
 
 ### `resolve_lint_scope`
 
@@ -83,13 +91,11 @@ It says no when:
 
 ### `run_offline_lint`
 
-**Runs the unified offline structural, boundary, diff, and optional preflight checks for `pdd lint`, `pdd lint --ai`, and `pdd prove`, emitting `pdd.local-lint.v1` JSON under `--json`.**
+**Plain lint, advisory AI lint, and prove share the offline structural checks.**
 
-Plain `pdd lint` (`with_preflight: true`) runs structural rules plus local runtime preflight, reporting runtime refusals as errors and runtime warnings as `runtime-warning`, while suppressing duplicate preflight refusals on structurally invalid scenarios. Buffered structural runs for `pdd lint --ai` and `pdd prove` set `with_preflight: false`.
+The summary is `Lint OK: ...` on a pass and `Lint FAILED: ...` on a failed check. Errors always fail with exit `1`. Warnings allow exit `0` by default. With `--max-warnings <N>`, the command exits `1` once the reported offline warning count exceeds the nonnegative integer `N`. `--fail-on-warning` sets a limit of `0`. When both flags are supplied, the stricter limit applies. Warnings retain their severity, and the limit applies before AI review starts. Hidden `--metrics --json` adds per-prompt byte and line counts.
 
-Exit status is `0` when zero errors occur (`Lint OK: ...` on `stdout`), `1` when any error occurs (errors on `stderr`, `Lint FAILED: ...` on `stdout`), and `2` on invalid flags, bad `--diff REF`, unmatched targets, or discovery failures. Hidden `--metrics --json` adds per-prompt byte and line counts.
-
-For example: running `pdd lint --json` on a clean repository writes one `pdd.local-lint.v1` JSON object with `ok: true` to `stdout`, empty `stderr`, and exit `0`.
+For example, one offline warning passes with `--max-warnings 1` and fails with `--fail-on-warning`. With `--json`, the failed gate reports `ok: false` in the `pdd.local-lint.v1` object alongside the warning count.
 
 It says no when:
 

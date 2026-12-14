@@ -1,10 +1,7 @@
 // Prompt: prompts/cli/repo-hygiene-lint.prompt.md
 
 use pdd_core::graph::facts::is_lintable_story_path;
-pub use pdd_core::graph::facts::{
-    extract_bound_modules, is_contract_doc_path, is_fixture_dir, scenario_prompt_refs,
-    BoundModuleEntry,
-};
+pub use pdd_core::graph::facts::{is_contract_doc_path, is_fixture_dir, scenario_prompt_refs};
 use pdd_core::ownership::{header_entries, is_test_owned_path, HEAD_LIMIT};
 use pdd_core::prompt_meta::{extract_dependency_links, is_native_only_prompt};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
@@ -30,14 +27,6 @@ pub fn is_example_dir(p: &str) -> bool {
 
 pub fn is_scenario_json_path(p: &str) -> bool {
     pdd_infra::test_paths::is_test_scenario_json_path(p)
-}
-
-pub fn is_app_map_path(p: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|/)(?:app-map\.json|app/maps/[^/]+\.json)$").expect("re")
-    })
-    .is_match(p)
 }
 
 fn binary_or_non_code_ext() -> &'static Regex {
@@ -69,41 +58,6 @@ pub fn is_custom_rule_test_file(p: &str) -> bool {
         && is_test_owned_path(p)
         && !binary_or_non_code_ext().is_match(p)
         && !skip.is_match(p)
-}
-
-fn app_map_prompt_refs(doc: &Value) -> Vec<String> {
-    let Some(obj) = doc.as_object() else {
-        return Vec::new();
-    };
-    let mut seen = HashSet::new();
-    let mut refs = Vec::new();
-    let mut push = |raw: &str| {
-        let clean = raw.trim().strip_prefix("./").unwrap_or(raw.trim());
-        if !clean.is_empty() && seen.insert(clean.to_string()) {
-            refs.push(clean.to_string());
-        }
-    };
-    if let Some(screens) = obj.get("screens").and_then(Value::as_array) {
-        for s in screens {
-            if let Some(pp) = s.get("prompt_path").and_then(Value::as_str) {
-                push(pp);
-            }
-        }
-    }
-    for key in ["handlers", "timers"] {
-        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
-            for item in arr {
-                if let Some(pp) = item
-                    .get("handler")
-                    .and_then(|h| h.get("prompt_path"))
-                    .and_then(Value::as_str)
-                {
-                    push(pp);
-                }
-            }
-        }
-    }
-    refs
 }
 
 fn norm_ref_label(s: &str) -> String {
@@ -502,7 +456,6 @@ pub struct LintScope {
     scenarios: HashSet<String>,
     code_files: HashSet<String>,
     test_files: HashSet<String>,
-    app_maps: HashSet<String>,
     product_plan: bool,
     unmatched: Vec<String>,
     caches: ScopeCaches,
@@ -561,10 +514,6 @@ impl LintScope {
         &self.test_files
     }
 
-    pub fn app_maps(&self) -> &HashSet<String> {
-        &self.app_maps
-    }
-
     pub fn product_plan(&self) -> bool {
         self.product_plan
     }
@@ -585,7 +534,6 @@ impl LintScope {
         out.extend(self.scenarios.iter().cloned());
         out.extend(self.code_files.iter().cloned());
         out.extend(self.test_files.iter().cloned());
-        out.extend(self.app_maps.iter().cloned());
         out
     }
 }
@@ -689,7 +637,6 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             scenarios: HashSet::new(),
             code_files: HashSet::new(),
             test_files: HashSet::new(),
-            app_maps: HashSet::new(),
             product_plan: true,
             unmatched: Vec::new(),
             caches: ScopeCaches::default(),
@@ -726,7 +673,6 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                 scenarios: HashSet::new(),
                 code_files: HashSet::new(),
                 test_files: HashSet::new(),
-                app_maps: HashSet::new(),
                 product_plan: false,
                 unmatched,
                 caches: ScopeCaches::default(),
@@ -781,30 +727,6 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         .cloned()
         .collect();
 
-    let raw_bindings = if scoped_set.contains("pdd-bindings.json") {
-        caches.get_full(&real_root, "pdd-bindings.json")
-    } else {
-        None
-    };
-    let bound_entries = extract_bound_modules(raw_bindings.as_deref());
-    let mut bindings_by_module: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut modules_by_bound_prompt: HashMap<String, HashSet<String>> = HashMap::new();
-    for entry in &bound_entries {
-        bindings_by_module
-            .entry(entry.module().to_string())
-            .or_default();
-        if !entry.prompt().is_empty() {
-            bindings_by_module
-                .entry(entry.module().to_string())
-                .or_default()
-                .insert(entry.prompt().to_string());
-            modules_by_bound_prompt
-                .entry(entry.prompt().to_string())
-                .or_default()
-                .insert(entry.module().to_string());
-        }
-    }
-
     let mut header_targets_by_code: HashMap<String, Vec<String>> = HashMap::new();
     let mut code_by_header_prompt: HashMap<String, HashSet<String>> = HashMap::new();
     for code_path in &prod_code_paths {
@@ -843,17 +765,10 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         story: Option<String>,
         explicit_story: Option<String>,
         prompt_refs: Vec<String>,
-        app_maps: Vec<String>,
     }
 
     let mut scenario_index: Vec<ScenarioRec> = Vec::new();
     let mut scenario_by_path: HashMap<String, usize> = HashMap::new();
-    let mut discovered_app_maps: BTreeSet<String> = scoped_files
-        .iter()
-        .filter(|p| is_app_map_path(p))
-        .cloned()
-        .collect();
-
     for sc in &all_scenarios {
         let Some(raw) = caches.get_full(&real_root, sc) else {
             continue;
@@ -868,24 +783,6 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             .map(|s| s.strip_prefix("./").unwrap_or(s).to_string());
         let story = infer_story_for_scenario(&story_by_stem, doc.as_ref(), sc);
         let prompt_refs = doc.as_ref().map(scenario_prompt_refs).unwrap_or_default();
-        let app_maps: Vec<String> = doc
-            .as_ref()
-            .and_then(|d| d.get("app_maps"))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.strip_prefix("./").unwrap_or(s).to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-        for m in &app_maps {
-            if scoped_set.contains(m) {
-                discovered_app_maps.insert(m.clone());
-            }
-        }
         let base_name = posix_basename(sc);
         let base_stem = strip_suffix_ascii_ci(base_name, ".json")
             .unwrap_or(base_name)
@@ -897,21 +794,8 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             story,
             explicit_story,
             prompt_refs,
-            app_maps,
         });
         scenario_by_path.insert(sc.clone(), idx);
-    }
-
-    let mut app_map_index: Vec<(String, Vec<String>)> = Vec::new();
-    let mut app_map_by_path: HashMap<String, usize> = HashMap::new();
-    for map_path in discovered_app_maps {
-        let doc = caches
-            .get_full(&real_root, &map_path)
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-        let refs = doc.as_ref().map(app_map_prompt_refs).unwrap_or_default();
-        let idx = app_map_index.len();
-        app_map_index.push((map_path.clone(), refs));
-        app_map_by_path.insert(map_path, idx);
     }
 
     let needs_reverse_deps = !deleted_or_renamed_old_paths.is_empty()
@@ -968,7 +852,6 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
     let mut scenarios = HashSet::new();
     let mut code_files = HashSet::new();
     let mut test_files = HashSet::new();
-    let mut app_maps = HashSet::new();
     let mut product_plan = false;
 
     let add_prompt = |p: &str, prompts: &mut HashSet<String>| {
@@ -992,25 +875,11 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                 add_code(c, code_files);
             }
         }
-        if let Some(set) = modules_by_bound_prompt.get(prompt_path) {
-            for c in set {
-                add_code(c, code_files);
-            }
-        }
-    };
-    let add_app_maps_for_prompt = |prompt_path: &str, app_maps: &mut HashSet<String>| {
-        for (mp, refs) in &app_map_index {
-            if refs.iter().any(|r| r == prompt_path) && scoped_set.contains(mp) {
-                app_maps.insert(mp.clone());
-            }
-        }
     };
     let add_transitive_prompt = |start: &str,
                                  caches: &mut ScopeCaches,
                                  prompts: &mut HashSet<String>,
-                                 code_files: &mut HashSet<String>,
-                                 app_maps: &mut HashSet<String>,
-                                 include_app_maps: bool| {
+                                 code_files: &mut HashSet<String>| {
         let mut queue = std::collections::VecDeque::new();
         let mut seen = HashSet::new();
         queue.push_back(start.to_string());
@@ -1023,9 +892,6 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             }
             add_prompt(&cur, prompts);
             add_owned_code(&cur, code_files);
-            if include_app_maps {
-                add_app_maps_for_prompt(&cur, app_maps);
-            }
             let Some(text) = caches.get_prompt(&real_root, &cur) else {
                 continue;
             };
@@ -1058,15 +924,6 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         if seed == "product/plan.md" || seed == "product/map.md" {
             product_plan = true;
         }
-        if seed == "pdd-bindings.json" {
-            for entry in &bound_entries {
-                add_code(entry.module(), &mut code_files);
-                if !entry.prompt().is_empty() {
-                    add_prompt(entry.prompt(), &mut prompts);
-                }
-            }
-            continue;
-        }
         if is_lintable_story_path(seed) {
             add_story(seed, &mut stories);
             for rec in &scenario_index {
@@ -1078,20 +935,8 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                 if scoped_set.contains(&rec.path) {
                     scenarios.insert(rec.path.clone());
                 }
-                for m in &rec.app_maps {
-                    if scoped_set.contains(m) {
-                        app_maps.insert(m.clone());
-                    }
-                }
                 for r in &rec.prompt_refs {
-                    add_transitive_prompt(
-                        r,
-                        &mut caches,
-                        &mut prompts,
-                        &mut code_files,
-                        &mut app_maps,
-                        rec.app_maps.is_empty(),
-                    );
+                    add_transitive_prompt(r, &mut caches, &mut prompts, &mut code_files);
                 }
             }
             continue;
@@ -1105,20 +950,8 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                 if let Some(ref st) = rec.story {
                     add_story(st, &mut stories);
                 }
-                for m in &rec.app_maps {
-                    if scoped_set.contains(m) {
-                        app_maps.insert(m.clone());
-                    }
-                }
                 for r in &rec.prompt_refs {
-                    add_transitive_prompt(
-                        r,
-                        &mut caches,
-                        &mut prompts,
-                        &mut code_files,
-                        &mut app_maps,
-                        rec.app_maps.is_empty(),
-                    );
+                    add_transitive_prompt(r, &mut caches, &mut prompts, &mut code_files);
                 }
             }
             continue;
@@ -1126,7 +959,6 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         if seed.ends_with(".prompt.md") {
             add_prompt(seed, &mut prompts);
             add_owned_code(seed, &mut code_files);
-            add_app_maps_for_prompt(seed, &mut app_maps);
             for rec in &scenario_index {
                 if !rec.prompt_refs.iter().any(|r| r == seed) {
                     continue;
@@ -1136,11 +968,6 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                 }
                 if let Some(ref st) = rec.story {
                     add_story(st, &mut stories);
-                }
-                for m in &rec.app_maps {
-                    if scoped_set.contains(m) {
-                        app_maps.insert(m.clone());
-                    }
                 }
             }
             if let Some(callers) = reverse_dep_prompts.get(seed) {
@@ -1154,22 +981,10 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             }
             continue;
         }
-        if is_app_map_path(seed) || app_map_by_path.contains_key(seed) {
-            if scoped_set.contains(seed) {
-                app_maps.insert(seed.clone());
-            }
-            if let Some(&idx) = app_map_by_path.get(seed) {
-                for r in &app_map_index[idx].1 {
-                    add_prompt(r, &mut prompts);
-                }
-            }
-            continue;
-        }
         if ends_with_ascii_ci(seed, ".ui.svg") {
             if let Some(callers) = reverse_svg_prompts.get(seed) {
                 for caller in callers {
                     add_prompt(caller, &mut prompts);
-                    add_app_maps_for_prompt(caller, &mut app_maps);
                 }
             }
             if let Some(callers) = reverse_dep_prompts.get(seed) {
@@ -1201,14 +1016,9 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             }
             continue;
         }
-        if is_eligible_production_code_file(seed) || bindings_by_module.contains_key(seed) {
+        if is_eligible_production_code_file(seed) {
             add_code(seed, &mut code_files);
             if let Some(refs) = header_targets_by_code.get(seed) {
-                for r in refs {
-                    add_prompt(r, &mut prompts);
-                }
-            }
-            if let Some(refs) = bindings_by_module.get(seed) {
                 for r in refs {
                     add_prompt(r, &mut prompts);
                 }
@@ -1227,7 +1037,6 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         if let Some(callers) = reverse_svg_prompts.get(old_path) {
             for caller in callers {
                 add_prompt(caller, &mut prompts);
-                add_app_maps_for_prompt(caller, &mut app_maps);
             }
         }
         let mut dir = posix_dirname(old_path).to_string();
@@ -1274,7 +1083,6 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             if stem_match
                 || rec.explicit_story.as_deref() == Some(old_path.as_str())
                 || rec.prompt_refs.iter().any(|r| r == old_path)
-                || rec.app_maps.iter().any(|m| m == old_path)
             {
                 if scoped_set.contains(&rec.path) {
                     scenarios.insert(rec.path.clone());
@@ -1284,7 +1092,6 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                 }
             }
         }
-        add_app_maps_for_prompt(old_path, &mut app_maps);
     }
 
     LintScope {
@@ -1305,7 +1112,6 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         scenarios,
         code_files,
         test_files,
-        app_maps,
         product_plan,
         unmatched: Vec::new(),
         caches,

@@ -1383,9 +1383,7 @@ fn pd_auto_screen_tab_for_plain_prose_ui_without_hijacking_other_sessions() {
 // new upload, and `--product --fresh` implies `--new` (stop, then a fresh upload).
 #[test]
 fn pd_product_capability_reopen_and_fresh_implies_new() {
-    let mut doc = pd_test_doc("prompts/counter.prompt.md", "counter", "render");
-    doc["app_maps"] = json!(["app/maps/counter.json"]);
-    let doc = doc.to_string();
+    let doc = pd_test_doc("prompts/counter.prompt.md", "counter", "render").to_string();
     let st = pd_story("counter");
     let map = json!({
         "schema_version": "prompt-runtime.app-map.v1",

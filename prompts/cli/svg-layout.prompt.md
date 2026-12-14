@@ -48,6 +48,8 @@ If a prompt links a `.ui.svg` file outside `## Dependencies` as a plain Markdown
 
 For example: on macOS, linking `views/Ledger.ui.svg` when disk holds `views/ledger.ui.svg` reports a wrong-case finding so Linux checkouts do not break later.
 
+Lint also checks standalone `.ui.svg` files inside the reporting scope. A missing `viewBox` emits `svg-invalid-viewbox`, the same warning used for invalid geometry.
+
 ## Validating XML safety and geometry
 
 ### `validate_svg_xml`

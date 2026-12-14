@@ -32,6 +32,9 @@ pub struct PlainMarkdownCall {
     pub full: String,
     pub reason: String,
     pub line: usize,
+    pub(crate) source_operation: Option<String>,
+    pub(crate) explicit_peer: bool,
+    pub(crate) operation_section: bool,
 }
 
 fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
@@ -218,6 +221,9 @@ fn parse_single_call_token(raw_item: &str, line_no: usize) -> Option<PlainMarkdo
                 full,
                 reason: String::new(),
                 line: line_no,
+                source_operation: None,
+                explicit_peer: false,
+                operation_section: false,
             });
         }
     }
@@ -241,6 +247,9 @@ fn parse_single_call_token(raw_item: &str, line_no: usize) -> Option<PlainMarkdo
         full: String::new(),
         reason,
         line: line_no,
+        source_operation: None,
+        explicit_peer: false,
+        operation_section: false,
     })
 }
 
@@ -329,6 +338,7 @@ pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
     static DETAILS_CLOSE_RE: OnceLock<Regex> = OnceLock::new();
     static CALLS_SECTION_RE: OnceLock<Regex> = OnceLock::new();
     static OPS_TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static CALLS_FROM_RE: OnceLock<Regex> = OnceLock::new();
     static BULLET_RE: OnceLock<Regex> = OnceLock::new();
     static CALLS_LINE_RE: OnceLock<Regex> = OnceLock::new();
     let heading_re =
@@ -336,7 +346,10 @@ pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
     let details_close_re =
         DETAILS_CLOSE_RE.get_or_init(|| Regex::new(r"(?i)^ {0,3}</details\s*>$").expect("re"));
     let calls_section_re = CALLS_SECTION_RE
-        .get_or_init(|| Regex::new(r"(?i)^(?:(?:peer|child|prompt)\s+)?calls$").expect("re"));
+        .get_or_init(|| Regex::new(r"(?i)^(?:(?:peer|child|prompt)\s+)?calls\b").expect("re"));
+    let calls_from_re = CALLS_FROM_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:(?:peer|child|prompt)[ \t]+)?calls[ \t]+from[ \t]+`?([A-Za-z_][A-Za-z0-9_-]*)`?$").expect("re")
+    });
     let ops_title_re = OPS_TITLE_RE.get_or_init(|| {
         Regex::new(
             r"^(?:public\s+)?(?:operations(?:\s+(?:and|&)\s+ports)?|ports|interface|api|commands|controls|routes|triggers|handlers|functions|methods)$",
@@ -357,6 +370,10 @@ pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
     let mut section_level = 0usize;
     let mut in_calls_list_indent: Option<usize> = None;
     let mut calls_table_col: Option<usize> = None;
+    let mut calls_source = None;
+    let mut table_operation_col = None;
+    let mut explicit_peer = false;
+    let local_operations = OnceLock::new();
 
     let mut idx = 0usize;
     while idx < lines.len() {
@@ -378,6 +395,10 @@ pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
             if calls_section_re.is_match(&title) {
                 section_kind = Some("calls");
                 section_level = level;
+                explicit_peer = !title.starts_with("calls");
+                calls_source = calls_from_re
+                    .captures(cap[2].trim())
+                    .map(|m| m[1].to_owned());
             } else if level == 2 && ops_title_re.is_match(&title) {
                 section_kind = Some("ops");
                 section_level = level;
@@ -396,13 +417,19 @@ pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
             }
             if let Some(cap) = bullet_re.captures(line) {
                 for piece in split_calls_list(&cap[1]) {
-                    if let Some(parsed) = parse_single_call_token(&piece, line_no) {
+                    if let Some(mut parsed) = parse_single_call_token(&piece, line_no) {
+                        parsed.source_operation.clone_from(&calls_source);
+                        parsed.explicit_peer = explicit_peer;
+                        parsed.operation_section = calls_source.is_some();
                         entries.push(parsed);
                     }
                 }
             } else if !is_none_sentinel(trimmed) {
                 for piece in split_calls_list(trimmed) {
-                    if let Some(parsed) = parse_single_call_token(&piece, line_no) {
+                    if let Some(mut parsed) = parse_single_call_token(&piece, line_no) {
+                        parsed.source_operation.clone_from(&calls_source);
+                        parsed.explicit_peer = explicit_peer;
+                        parsed.operation_section = calls_source.is_some();
                         entries.push(parsed);
                     }
                 }
@@ -430,6 +457,15 @@ pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
                     calls_section_re.is_match(&clean)
                 });
                 calls_table_col = col;
+                table_operation_col = headers.iter().position(|header| {
+                    matches!(
+                        header
+                            .trim_matches(['`', '*'])
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "operation" | "function" | "command" | "method" | "trigger" | "port"
+                    )
+                });
                 idx += 2;
                 continue;
             }
@@ -438,7 +474,25 @@ pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
                     if !is_table_separator_line(trimmed) {
                         let cells = split_table_cells(trimmed);
                         if let Some(cell) = cells.get(col_idx) {
+                            let previous = entries.len();
                             parse_calls_table_cell(cell, line_no, &mut entries);
+                            let source = table_operation_col.and_then(|col| cells.get(col));
+                            for call in &mut entries[previous..] {
+                                call.source_operation =
+                                    source.map(|op| op.trim_matches('`').to_owned());
+                                if !call.valid {
+                                    let operation = call.raw.trim_matches('`');
+                                    if local_operations
+                                        .get_or_init(|| {
+                                            super::operations::extract_prose_operations(text)
+                                        })
+                                        .contains(operation)
+                                    {
+                                        call.valid = true;
+                                        call.operation = operation.to_owned();
+                                    }
+                                }
+                            }
                         }
                     }
                     idx += 1;

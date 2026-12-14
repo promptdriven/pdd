@@ -72,7 +72,7 @@ A document triggers Short JSON compilation when it sets `schema_version` to `pdd
 
 When `criteria` is omitted and `storySource` has criteria, the compiler emits content-bound `ac-sha256-...` IDs (or `AC1`..`ACn` when `storyPath` is absent). It maps positional references (`1`, `"1"`, `"AC1"`, `"ac-1"`, labeled `"2: text"`, or omitted on a 1-criterion Story) across `checks`, `simulation_overrides`, `check_exemptions`, and `criteria_scope`. Any `: label` suffix is checked case-insensitively against the referenced Story criterion text.
 
-Seeds resolve lazily. Value macros `{"$use" | "$from" | "$seed", "patch"?, "set"?}` apply RFC 7396 Merge Patch and then RFC 6901 Pointer `set`, while leaving external file references like `{"$seed": "path.json"}` untouched. Whenever any `patch` sets a property to `null`, the compiler emits the non-breaking warning `patch-null-deletes-key` reminding authors to use `"set": { "/ptr": null }` for nullable fields. `{"$json": inner}` expands to exact JSON text. `{"$step": spec}` expands to `{"$step_result": { step_id, path }}` inside `step.input` only.
+Seeds resolve lazily. Local value macros `{"$use" | "$from", "patch"?, "set"?}` apply RFC 7396 Merge Patch and then RFC 6901 Pointer `set`. Compilation leaves external file references like `{"$seed": "path.json"}` untouched. An external file seed wrapper accepts `$seed` and optional `set`. The seed names a repository-root `.json` file without a fragment. Its pointer assignments require existing parent containers and may replace existing array items. Whenever any `patch` sets a property to `null`, the compiler emits the non-breaking warning `patch-null-deletes-key` reminding authors to use `"set": { "/ptr": null }` for nullable fields. `{"$json": inner}` expands to exact JSON text. `{"$step": spec}` expands to `{"$step_result": { step_id, path }}` inside `step.input` only.
 
 Steps normalize `id`, `op`, and `error`, auto-infer `expected_error` from a single `/code = "..."` error check, and normalize operator aliases (`=`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `len>=`, `len<=`, `contains_all`, `includes_all`). Offline `integer_relation` ASTs require `left`, `compare` in `eq`, `le`, or `ge`, `right`, valid leaf pointers, signed 64-bit base-10 string integers, `sum` or `product` with `2` to `8` arguments, depth at most `8`, and at most `64` nodes.
 
@@ -87,6 +87,8 @@ It says no when:
 - a `: label` suffix disagrees with the Story's criterion text → `story-criterion-mismatch`
 
 For example: an `integer_relation` node with `9` arguments inside `sum`, or a `checks` entry containing `{"$step": "s1#/id"}`, fails offline with `invalid-check` or `invalid-step-ref` before any test runs.
+
+For HTML check tuples, validate string selectors and selector objects with the same rules. An object needs a lowercase string `tag`. Its optional `attributes` object accepts up to `64` lowercase names with string values, including `id` and `class`. Report malformed selectors with `invalid-check`.
 
 ## Explicit criterion binding
 

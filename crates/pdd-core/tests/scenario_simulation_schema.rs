@@ -636,10 +636,7 @@ fn check_tuples_support_html_count_json_path_and_two_way_integer_relation_parity
         }]
     });
     let bad_res = compile_scenario(&bad_ref_jp, "tests/math.json", None, None);
-    assert_eq!(
-        bad_res.refusal().map(|r| r.code()),
-        Some("invalid-predicate")
-    );
+    assert_eq!(bad_res.refusal().map(|r| r.code()), Some("invalid-check"));
 }
 
 fn valid_sqlite3_b64() -> String {
@@ -1285,8 +1282,8 @@ fn html_text_and_html_attr_emit_measure_and_validate_integer_relation() {
         let res = compile_scenario(&bad_doc, "tests/ui.json", None, None);
         assert_eq!(
             res.refusal().map(|r| r.code()),
-            Some("invalid-predicate"),
-            "{label}: expected invalid-predicate refusal, got {:?}",
+            Some("invalid-check"),
+            "{label}: expected invalid-check refusal, got {:?}",
             res.refusal()
         );
     }

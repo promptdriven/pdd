@@ -90,10 +90,7 @@ fn r03_targeted_story_local_lint_catches_transitive_prompt_hard_error() {
             json: false,
             diff: None,
             base_ref: None,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
         &mut out,
         &mut err,
@@ -114,10 +111,7 @@ fn r03_targeted_story_local_lint_catches_transitive_prompt_hard_error() {
             json: true,
             diff: None,
             base_ref: None,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
         &mut j_out,
         &mut j_err,
@@ -144,10 +138,7 @@ fn r03_targeted_story_local_lint_catches_transitive_prompt_hard_error() {
             json: false,
             diff: None,
             base_ref: None,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
         &mut p_out,
         &mut p_err,
@@ -232,10 +223,7 @@ fn r09_and_r10_partial_local_lint_schema_and_three_oversized_rules() {
             json: true,
             diff: None,
             base_ref: None,
-            run_commands: true,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
         &mut out,
         &mut err,
@@ -328,10 +316,7 @@ fn p1_9c_invalid_short_operator_emits_one_error_zero_warnings() {
             json: true,
             diff: None,
             base_ref: None,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
         &mut out,
         &mut err,
@@ -347,7 +332,7 @@ fn p1_9c_invalid_short_operator_emits_one_error_zero_warnings() {
 }
 
 #[test]
-fn wave_c_item6_lint_local_json_broken_story_returns_rc4_and_single_bogus_op_warning() {
+fn targeted_json_lint_reports_one_error_for_an_unknown_operator() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     init_repo(root);
@@ -391,10 +376,7 @@ fn wave_c_item6_lint_local_json_broken_story_returns_rc4_and_single_bogus_op_war
             json: true,
             diff: None,
             base_ref: None,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
         &mut out,
         &mut err,
@@ -409,8 +391,8 @@ fn wave_c_item6_lint_local_json_broken_story_returns_rc4_and_single_bogus_op_war
     assert!(
         doc["problems"][0]
             .as_str()
-            .is_some_and(|p| p.contains("compact-scenario-compile") && p.contains("bogus_op")),
-        "expected single compact-scenario-compile problem: {doc}"
+            .is_some_and(|p| p.contains("invalid-check") && p.contains("bogus_op")),
+        "expected single invalid-check problem: {doc}"
     );
     assert!(doc["warnings"].as_array().unwrap().is_empty());
 }

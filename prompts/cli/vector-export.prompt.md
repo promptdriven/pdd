@@ -18,14 +18,13 @@ Boundary tables and model-checker counterexamples often use large integers, chai
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `exportFormalVectors` | `{ inputDoc, options?: { entryPath?, storyPath?, defaultOp?, defaultCriterion?, storySource?, maxSteps?, split?, outputBasePath? } }` | `{ ok: bool, schema_version?, files?, warnings?, refusal? }` | `missing-cases`, `missing-checks`, `invalid-pointer`, `max-steps-exceeded`, `step-chain-exceeds-max-steps`, `invalid-step-ref` | `scenario-compile.compileScenario`, `scenario.compile` |
+| `exportFormalVectors` | `{ inputDoc, options?: { entryPath?, storyPath?, defaultOp?, defaultCriterion?, storySource?, maxSteps?, split?, outputBasePath? } }` | `{ ok: bool, schema_version?, files?, warnings?, refusal? }` | `missing-cases`, `missing-checks`, `invalid-pointer`, `max-steps-exceeded`, `step-chain-exceeds-max-steps`, `invalid-step-ref` | `scenario-compile.compileScenario` |
 | `normalize_itf_value` | `{ value }` | `{ value }` | — | — |
 | `convert_itf_trace` | `{ input, story_path?, entry_path?, default_op?, default_criterion?, initial_world?, simulation? }` | `{ spec }` | `invalid-itf` | — |
-| `run_vector_export_with_io` | `{ request, stdin_text? }` | `{ exit_code: int, stdout, stderr }` | `usage_error`, `io_error` | `fs.read`, `fs.write`, `scenario.compile` |
+| `run_vector_export_with_io` | `{ request, stdin_text? }` | `{ exit_code: int, stdout, stderr }` | `usage_error`, `io_error` | `fs.read`, `fs.write`, `scenario-compile.compileScenario` |
 
 ## External ports
 
-- `scenario.compile`
 - `fs.read`
 - `fs.write`
 
@@ -38,7 +37,7 @@ Boundary tables and model-checker counterexamples often use large integers, chai
 
 ## One export from start to finish
 
-Dev has a `pdd.formal-vectors.v1` file for `prompts/option-grant.prompt.md` with `2` boundary cases: a valid grant with `shares: 10` and `strike_cents: 4200`, and a `0`-share case expecting error `pool_exhausted` and `0` calls to `ledger.save`. He runs `pdd vector export` without `--write`. The exporter validates both cases, checks every RFC 6901 JSON Pointer, formats idiomatic Short JSON preserving exact integers and authored key order, and compiles the chunk through `scenario.compile`. It prints the verified preview (`step_count: 2`), writes zero files on disk, and exits `0`. **Every exported file compiles cleanly before anything is returned or written.**
+Dev has a `pdd.formal-vectors.v1` file for `prompts/option-grant.prompt.md` with `2` boundary cases: a valid grant with `shares: 10` and `strike_cents: 4200`, and a `0`-share case expecting error `pool_exhausted` and `0` calls to `ledger.save`. He runs `pdd vector export` without `--write`. The exporter validates both cases, checks every RFC 6901 JSON Pointer, formats idiomatic Short JSON preserving exact integers and authored key order, and compiles the chunk through `scenario-compile.compileScenario`. It prints the verified preview (`step_count: 2`), writes zero files on disk, and exits `0`. **Every exported file compiles cleanly before anything is returned or written.**
 
 ## Converting formal specs and ITF traces
 
@@ -46,7 +45,7 @@ Dev has a `pdd.formal-vectors.v1` file for `prompts/option-grant.prompt.md` with
 
 Converts a `pdd.formal-vectors.v1` document or Quint ITF trace into compiled Short JSON file objects and returns `{ ok: true, schema_version: "pdd.formal-vectors-export.v1", files: [{ path, text, doc, step_count, check_count }], warnings }` or `{ ok: false, refusal: { code, section, message, hint } }`.
 
-**Every emitted chunk is compiled through `scenario.compile` and must pass with zero refusals and zero `patch-null-deletes-key` warnings.**
+**Every emitted chunk is compiled through `scenario-compile.compileScenario` and must pass with zero refusals and zero `patch-null-deletes-key` warnings.**
 
 Callers may pass options inside `options` (or at the top level). An input is detected as an ITF trace when it has an array `states` with `#meta` on the root or any state.
 
