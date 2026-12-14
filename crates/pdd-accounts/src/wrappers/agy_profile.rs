@@ -3,6 +3,7 @@
 use super::session::strip_pdd_env;
 use pdd_infra::fs_safe::{create_private_dir_atomic, open_options_nofollow, write_atomic_private};
 use pdd_infra::redact::redact_secrets;
+use pdd_infra::subprocess::lookup_env_ci;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, FileType, Metadata, OpenOptions};
@@ -500,18 +501,36 @@ impl Profile {
     }
 
     pub(super) fn child_env(&self, env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        self.child_env_for_platform(env, cfg!(windows))
+    }
+
+    fn child_env_for_platform(
+        &self,
+        env: &BTreeMap<String, String>,
+        is_windows: bool,
+    ) -> BTreeMap<String, String> {
         let mut child = isolated_agy_env(env, &self.isolated, false);
         for (key, folder) in XDG_HOME_DIRS {
-            if child.get(key).is_none_or(|value| value.trim().is_empty()) {
-                child.insert(
-                    key.into(),
-                    self.personal.join(folder).to_string_lossy().into_owned(),
-                );
+            let value = if is_windows {
+                lookup_env_ci(&child, key)
+            } else {
+                child.get(key).map(String::as_str)
+            };
+            let value = value.filter(|value| !value.trim().is_empty()).map_or_else(
+                || self.personal.join(folder).to_string_lossy().into_owned(),
+                str::to_owned,
+            );
+            if is_windows {
+                // Windows treats alternate spellings as the same variable.
+                child.retain(|name, _| !name.eq_ignore_ascii_case(key));
             }
+            child.insert(key.into(), value);
         }
         let git_home = self.personal.join(".gitconfig");
         let config = Path::new(&child["XDG_CONFIG_HOME"]);
-        if !config.is_absolute() {
+        if !config.is_absolute()
+            || (is_windows && lookup_env_ci(&child, "GIT_CONFIG_GLOBAL").is_some())
+        {
             return child;
         }
         let git_xdg = config.join("git/config");
@@ -679,6 +698,79 @@ mod tests {
         let child = profile.child_env(&env);
         for (key, value) in env {
             assert_eq!(child[&key], value, "{key}");
+        }
+    }
+
+    #[test]
+    fn windows_preserves_mixed_case_xdg_overrides_and_both_git_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let personal = temp.path().join("personal");
+        fs::create_dir(&personal).unwrap();
+        fs::write(personal.join(".gitconfig"), "").unwrap();
+        let custom = temp.path().join("custom");
+        fs::create_dir_all(custom.join("git")).unwrap();
+        fs::write(custom.join("git/config"), "").unwrap();
+        let profile = Profile::stage(&personal, &temp.path().join("session")).unwrap();
+        let mut env = BTreeMap::from([
+            ("Xdg_Config_Home".into(), custom.to_str().unwrap().into()),
+            ("xdg_data_home".into(), "explicit-data".into()),
+            ("Xdg_Cache_Home".into(), "explicit-cache".into()),
+            ("xdg_STATE_home".into(), "explicit-state".into()),
+        ]);
+
+        let child = profile.child_env_for_platform(&env, true);
+        assert_eq!(Path::new(&child["XDG_CONFIG_HOME"]), custom);
+        assert_eq!(child["XDG_DATA_HOME"], "explicit-data");
+        assert_eq!(child["XDG_CACHE_HOME"], "explicit-cache");
+        assert_eq!(child["XDG_STATE_HOME"], "explicit-state");
+        assert!(!child.contains_key("GIT_CONFIG_GLOBAL"));
+        for key in env.keys() {
+            assert!(!child.contains_key(key), "{key}");
+        }
+
+        env.remove("Xdg_Config_Home");
+        env.insert("Git_Config_Global".into(), "explicit-git-config".into());
+        let child = profile.child_env_for_platform(&env, true);
+        assert_eq!(child["Git_Config_Global"], "explicit-git-config");
+        assert!(!child.contains_key("GIT_CONFIG_GLOBAL"));
+    }
+
+    #[test]
+    fn windows_replaces_blank_mixed_case_xdg_values_and_uses_default_git_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let personal = temp.path().join("personal");
+        let git_dir = personal.join(".config/git");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::write(git_dir.join("config"), "").unwrap();
+        let profile = Profile::stage(&personal, &temp.path().join("session")).unwrap();
+        let env = BTreeMap::from([
+            ("Xdg_Config_Home".into(), " \t".into()),
+            ("xdg_data_home".into(), "".into()),
+            ("Xdg_Cache_Home".into(), " ".into()),
+            ("xdg_STATE_home".into(), "\t".into()),
+        ]);
+
+        let child = profile.child_env_for_platform(&env, true);
+        let personal = personal.canonicalize().unwrap();
+        assert_eq!(
+            Path::new(&child["XDG_CONFIG_HOME"]),
+            personal.join(".config")
+        );
+        assert_eq!(
+            Path::new(&child["XDG_DATA_HOME"]),
+            personal.join(".local/share")
+        );
+        assert_eq!(Path::new(&child["XDG_CACHE_HOME"]), personal.join(".cache"));
+        assert_eq!(
+            Path::new(&child["XDG_STATE_HOME"]),
+            personal.join(".local/state")
+        );
+        assert_eq!(
+            Path::new(&child["GIT_CONFIG_GLOBAL"]),
+            personal.join(".config/git/config")
+        );
+        for key in env.keys() {
+            assert!(!child.contains_key(key), "{key}");
         }
     }
 

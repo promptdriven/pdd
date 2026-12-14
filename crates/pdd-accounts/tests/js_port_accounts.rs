@@ -1158,7 +1158,8 @@ fn codex_mirror_args_remap_hook_state_and_keep_explicit_sqlite_home() {
         args.contains(&"allow_symlinked_codex_home=true".to_string()),
         "{args:?}"
     );
-    let rt = runtime.display().to_string();
+    let canonical_runtime = tmp.path().canonicalize().unwrap().join("future-runtime");
+    let rt = canonical_runtime.display();
     let hooks = args
         .iter()
         .find(|a| a.starts_with("hooks.state={"))

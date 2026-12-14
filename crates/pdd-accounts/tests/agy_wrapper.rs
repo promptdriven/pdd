@@ -698,7 +698,7 @@ printf skill > "$HOME/.gemini/antigravity-cli/skills/new.md"
 printf brain > "$HOME/.gemini/antigravity-cli/brain/new.md""#,
     );
     let mut command = run_wrapper(&env, &fixture);
-    command.env("AGY_TEST_HOME", home);
+    command.env("AGY_TEST_HOME", home.canonicalize().unwrap());
     // The child can write small state files, but staging the sparse database must fail.
     unsafe {
         command.pre_exec(|| {
