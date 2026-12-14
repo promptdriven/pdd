@@ -2,17 +2,21 @@
   "entry_path": "prompts/cli/accounts-cli.prompt.md",
   "initial_world": { "account_request_count": 0, "local_calls": [] },
   "simulation": {
+    "credentials.read_bundle": "port.write(/local_calls)",
+    "fs.clear_reauth": "port.write(/local_calls)",
+    "fs.lock": "port.write(/local_calls)",
+    "fs.unlink_shared_lease": "port.write(/local_calls)",
     "fs.read": "port.write(/local_calls)",
     "fs.write": "port.write(/local_calls)",
     "process.spawn": "port.write(/local_calls)",
-    "login-pool.cloud_accounts_request": {
+    "http.accounts_request": {
       "action": "fixture.lookup",
       "world_pointer": "/account_request_count",
       "result_template": { "status": 200, "data": {} },
       "result_value_pointer": "/data",
       "cases": [
         {
-          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
           "call_index": 1,
           "result": {
             "accounts": [
@@ -23,7 +27,7 @@
           }
         },
         {
-          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
           "call_index": 2,
           "result": {
             "accounts": [
@@ -34,7 +38,7 @@
           }
         },
         {
-          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
           "call_index": 3,
           "result": {
             "accounts": [
@@ -45,12 +49,12 @@
           }
         },
         {
-          "args": {"method": "POST", "path": "/v1/accounts/acc_shared/leave", "body": {}, "timeout_ms": 20000, "env": {}},
+          "args": {"method": "POST", "path": "/v1/accounts/acc_shared/leave", "body": {}, "env": {}},
           "call_index": 4,
           "result": {}
         },
         {
-          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
           "call_index": 5,
           "result": {
             "accounts": [
@@ -61,12 +65,12 @@
           }
         },
         {
-          "args": {"method": "DELETE", "path": "/v1/accounts/acc_owned", "timeout_ms": 20000, "env": {}},
+          "args": {"method": "DELETE", "path": "/v1/accounts/acc_owned", "env": {}},
           "call_index": 6,
           "result": {}
         },
         {
-          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
           "call_index": 7,
           "result": {
             "accounts": [
@@ -77,12 +81,12 @@
           }
         },
         {
-          "args": {"method": "POST", "path": "/v1/accounts/acc_solo/leave", "body": {}, "timeout_ms": 20000, "env": {}},
+          "args": {"method": "POST", "path": "/v1/accounts/acc_solo/leave", "body": {}, "env": {}},
           "call_index": 8,
           "result": {}
         },
         {
-          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
           "call_index": 9,
           "result": {
             "accounts": [
@@ -93,7 +97,7 @@
           }
         },
         {
-          "args": {"method": "GET", "path": "/v1/accounts", "timeout_ms": 30000, "env": {}},
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
           "call_index": 10,
           "result": {
             "accounts": [
@@ -124,7 +128,7 @@
           ["result", "/message", "contains", "you (acc_owned)"],
           ["result", "/message", "contains", "owner-b (acc_shared)"],
           ["result", "/message", "contains", "Re-run with the intended account_id."],
-          ["calls", "login-pool.cloud_accounts_request", "=", 1]
+          ["calls", "http.accounts_request", "=", 1]
         ]
       }
     },
@@ -145,7 +149,7 @@
           ["result", "/message", "contains", "you (acc_owned)"],
           ["result", "/message", "contains", "owner-b (acc_shared)"],
           ["result", "/message", "contains", "Re-run with the intended account_id."],
-          ["calls", "login-pool.cloud_accounts_request", "=", 1]
+          ["calls", "http.accounts_request", "=", 1]
         ]
       }
     },
@@ -163,7 +167,7 @@
         "3": [
           ["result", "/exit_code", "=", 0],
           ["result", "/message", "=", "Left shared account \"example-seat\"."],
-          ["calls", "login-pool.cloud_accounts_request", "=", 2]
+          ["calls", "http.accounts_request", "=", 2]
         ]
       }
     },
@@ -181,7 +185,7 @@
         "3": [
           ["result", "/exit_code", "=", 0],
           ["result", "/message", "=", "Removed account \"example-seat\"."],
-          ["calls", "login-pool.cloud_accounts_request", "=", 2]
+          ["calls", "http.accounts_request", "=", 2]
         ]
       }
     },
@@ -199,7 +203,7 @@
         "4": [
           ["result", "/exit_code", "=", 0],
           ["result", "/message", "=", "Left shared account \"solo-seat\"."],
-          ["calls", "login-pool.cloud_accounts_request", "=", 2]
+          ["calls", "http.accounts_request", "=", 2]
         ]
       }
     },
@@ -217,7 +221,7 @@
         "5": [
           ["result", "/exit_code", "=", 2],
           ["result", "/message", "=", "Account label \"example-seat\" exists for multiple providers (codex, claude). Pass --provider codex or --provider claude."],
-          ["calls", "login-pool.cloud_accounts_request", "=", 1]
+          ["calls", "http.accounts_request", "=", 1]
         ]
       }
     },
@@ -238,7 +242,7 @@
           ["result", "/message", "contains", "you (acc_owned)"],
           ["result", "/message", "contains", "owner-b (acc_shared)"],
           ["result", "/message", "contains", "Re-run with the intended account_id."],
-          ["calls", "login-pool.cloud_accounts_request", "=", 1]
+          ["calls", "http.accounts_request", "=", 1]
         ]
       }
     }

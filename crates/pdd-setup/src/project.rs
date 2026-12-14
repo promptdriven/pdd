@@ -1,13 +1,15 @@
 // Prompt: prompts/cli/project-setup.prompt.md
 
+use pdd_infra::fs_safe::open_options_mode;
 use pdd_infra::fs_safe::read_json_object_quiet;
-use pdd_infra::fs_safe::{open_options_mode, set_unix_mode};
 use pdd_infra::git::git_root;
 use pdd_infra::subprocess::lookup_env_ci;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+mod global_file;
 
 const START: &str = "<!-- pdd:start -->";
 const END: &str = "<!-- pdd:end -->";
@@ -18,7 +20,7 @@ pub const PDD_BLOCK: &str = concat!(
     "<!-- pdd:start -->\n",
     "Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.\n",
     "Author or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\n",
-    "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker — never skip to writing code unless the user explicitly opts out.\n",
+    "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\n",
     "Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).\n",
     "<!-- pdd:end -->",
 );
@@ -219,7 +221,13 @@ fn write_atomic_regular(file: &Path, content: &[u8], mode: u32) -> Result<(), St
     })?;
     let res = (|| -> std::io::Result<()> {
         f.write_all(content)?;
-        set_unix_mode(&tmp, mode)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
         drop(f);
         fs::rename(&tmp, file)
     })();
@@ -271,6 +279,10 @@ fn metadata_mode(meta: &fs::Metadata) -> u32 {
 }
 
 fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> {
+    instruction_content(old).ok_or_else(|| marker_error(file))
+}
+
+fn instruction_content(old: &[u8]) -> Option<Vec<u8>> {
     let mut start = None;
     let mut end = None;
     let mut offset = 0;
@@ -287,7 +299,7 @@ fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> 
             false
         };
         if duplicate {
-            return Err(marker_error(file));
+            return None;
         }
         offset += raw_line.len();
     }
@@ -320,9 +332,9 @@ fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> 
             text.extend(block.as_bytes());
             text.extend(&old[end..]);
         }
-        _ => return Err(marker_error(file)),
+        _ => return None,
     }
-    Ok(text)
+    Some(text)
 }
 
 fn marker_error(file: &Path) -> String {
@@ -603,6 +615,14 @@ pub fn init_project(cwd: &Path) -> Result<InitProjectOutcome, String> {
 pub struct GlobalPromptSpaceOutcome {
     pub updated_files: Vec<PathBuf>,
     pub unchanged_files: Vec<PathBuf>,
+    pub errors: Vec<GlobalInstructionError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalInstructionError {
+    pub path: PathBuf,
+    pub reason: String,
+    pub fix: &'static str,
 }
 
 /// Resolve the global user-level instruction files strictly for detected coding agents.
@@ -653,68 +673,25 @@ pub fn global_prompt_space_targets(
     targets
 }
 
-/// One planned global instruction write: path, prior metadata, old bytes, new bytes.
-type PlannedWrite = (PathBuf, Option<fs::Metadata>, Vec<u8>, Vec<u8>);
-
-/// Idempotently insert or update `PDD_BLOCK` in the global agent instruction files
-/// strictly for `detected_agents`, preserving any existing user content outside the
-/// `<!-- pdd:start -->`...`<!-- pdd:end -->` span.
+/// Insert or update the block independently for each detected agent.
 pub fn apply_global_prompt_space_default(
     home: &Path,
     env: &BTreeMap<String, String>,
     detected_agents: &[&str],
-) -> Result<GlobalPromptSpaceOutcome, String> {
-    let targets = global_prompt_space_targets(home, env, detected_agents);
-    let mut planned: Vec<PlannedWrite> = Vec::new();
-
-    for path in targets {
-        if let Some(parent) = path.parent() {
-            if let Some(p_meta) = entry_metadata(parent)? {
-                if p_meta.is_symlink() || !p_meta.is_dir() {
-                    return Err(target_error(
-                        &path,
-                        "parent directory is a symlink or not a directory",
-                    ));
-                }
-            }
+) -> GlobalPromptSpaceOutcome {
+    let mut outcome = GlobalPromptSpaceOutcome {
+        updated_files: Vec::new(),
+        unchanged_files: Vec::new(),
+        errors: Vec::new(),
+    };
+    for path in global_prompt_space_targets(home, env, detected_agents) {
+        match global_file::update(&path) {
+            Ok(true) => outcome.updated_files.push(path),
+            Ok(false) => outcome.unchanged_files.push(path),
+            Err((reason, fix)) => outcome
+                .errors
+                .push(GlobalInstructionError { path, reason, fix }),
         }
-        let meta = entry_metadata(&path)?;
-        if let Some(ref m) = meta {
-            if m.is_symlink() || !m.is_file() {
-                return Err(target_error(
-                    &path,
-                    "global instruction target must be a regular non-symlink file",
-                ));
-            }
-        }
-        let old = if meta.is_some() {
-            fs::read(&path)
-                .map_err(|err| target_error(&path, &format!("cannot read target: {err}")))?
-        } else {
-            Vec::new()
-        };
-        let content = plan_instruction_content(&path, &old)?;
-        planned.push((path, meta, old, content));
     }
-
-    let mut updated_files = Vec::new();
-    let mut unchanged_files = Vec::new();
-    for (path, meta, old, content) in planned {
-        if old == content {
-            unchanged_files.push(path);
-            continue;
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("{}: cannot create directory: {err}", parent.display()))?;
-        }
-        let mode = meta.as_ref().map_or(0o644, metadata_mode);
-        write_atomic_regular(&path, &content, mode)?;
-        updated_files.push(path);
-    }
-
-    Ok(GlobalPromptSpaceOutcome {
-        updated_files,
-        unchanged_files,
-    })
+    outcome
 }

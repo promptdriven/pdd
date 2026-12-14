@@ -69,23 +69,23 @@ fn root(env: &BTreeMap<String, String>) -> PathBuf {
     resolve_absolute(&resolve_pdd_state_base(env).join("agy-runtime"))
 }
 
-pub(crate) fn invalidate_shared_agy_lease(env: &BTreeMap<String, String>) {
+pub(crate) fn invalidate_shared_agy_lease(
+    env: &BTreeMap<String, String>,
+) -> Result<(), CloudAccountsError> {
     let root = root(env);
     // A launch holding the lock may still be waiting to publish the pointer.
-    if fs::symlink_metadata(&root).is_ok()
-        && assert_safe_runtime_dir(&root, true, None, LOCK_LABEL).is_ok()
-    {
-        let _ = locked(&root, || {
-            unlink_quiet(&root.join("shared.json"));
-            Ok(())
-        });
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {
+            assert_safe_runtime_dir(&root, true, None, LOCK_LABEL)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(io_error(err)),
     }
-}
-
-pub(crate) fn invalidate_shared_agy_lease_if_agy(provider: &str, env: &BTreeMap<String, String>) {
-    if provider == "agy" {
-        invalidate_shared_agy_lease(env);
-    }
+    locked(&root, || match fs::remove_file(root.join("shared.json")) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_error(err)),
+    })
 }
 
 fn locked<T>(
@@ -201,6 +201,22 @@ impl Lease {
         } else {
             &self.email
         }
+    }
+
+    fn start_proxy(
+        self,
+        session: &Path,
+        invalidate: Option<LeaseInvalidator>,
+        direct_upstream: Option<Url>,
+    ) -> Result<SessionProxy, CloudAccountsError> {
+        if direct_upstream.is_some() && !is_loopback_url(&self.route) {
+            return Err(CloudAccountsError::new(
+                "PDD_AGY_DIRECT_UPSTREAM_URL is only allowed with a loopback gateway route.",
+                "invalid_direct_upstream",
+            ));
+        }
+        SessionProxy::start(session, self.route, self.grant, invalidate, direct_upstream)
+            .map_err(io_error)
     }
 
     fn summary<'a>(&self, accounts: &'a [Value]) -> Option<&'a Value> {
@@ -350,11 +366,18 @@ fn valid_lease_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+fn is_loopback_url(url: &Url) -> bool {
+    url.host_str().is_some_and(|h| {
+        matches!(
+            h.to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1" | "[::1]"
+        )
+    })
+}
+
 fn normalize_route(url: &str, id: &str) -> Option<Url> {
     let mut url = Url::parse(url).ok()?;
-    let loopback = url
-        .host_str()
-        .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]"));
+    let loopback = is_loopback_url(&url);
     if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
         || url.host().is_none()
         || !url.username().is_empty()
@@ -375,6 +398,45 @@ fn normalize_route(url: &str, id: &str) -> Option<Url> {
     };
     url.set_path(&path);
     Some(url)
+}
+
+fn parse_direct_upstream_override(
+    env: &BTreeMap<String, String>,
+) -> Result<Option<Url>, CloudAccountsError> {
+    let Some(raw) = env
+        .get("PDD_AGY_DIRECT_UPSTREAM_URL")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    let invalid = || {
+        CloudAccountsError::new(
+            "Invalid PDD_AGY_DIRECT_UPSTREAM_URL: expected a loopback http(s) origin with a loopback Cloud Accounts endpoint.",
+            "invalid_direct_upstream",
+        )
+    };
+    let accounts_raw = env
+        .get("PDD_ACCOUNTS_URL")
+        .or_else(|| env.get("PDD_CLOUD_URL"))
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(invalid)?;
+    let accounts_url = Url::parse(accounts_raw).map_err(|_| invalid())?;
+    if !is_loopback_url(&accounts_url) {
+        return Err(invalid());
+    }
+    let url = Url::parse(raw).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !is_loopback_url(&url)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(Some(url))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -927,6 +989,7 @@ fn run_session(
 ) -> Result<i32, CloudAccountsError> {
     #[cfg(unix)]
     let _launcher = LauncherWatch::start(env).map_err(io_error)?;
+    let direct_upstream = parse_direct_upstream_override(env)?;
     let root = root(env);
     assert_safe_runtime_dir(&root, true, None, LOCK_LABEL)?;
     let personal = resolve_home_dir_opt(env)
@@ -989,8 +1052,7 @@ fn run_session(
         .preferred_account()
         .is_none()
         .then(|| lease_invalidator(root.clone(), member.group));
-    let proxy =
-        SessionProxy::start(&session, lease.route, lease.grant, invalidate).map_err(io_error)?;
+    let proxy = lease.start_proxy(&session, invalidate, direct_upstream)?;
     let mut child_env = profile.child_env(env);
     proxy.configure_child(&mut child_env);
     let command = env

@@ -10,3 +10,7 @@ As a developer who owns and borrows Cloud seats, I want account commands to tell
 4. With one non-revoked Codex seat named `solo-seat`, `pdd accounts leave SOLO-SEAT --provider codex` leaves that seat, prints `Left shared account "solo-seat".` and exits with code `0`.
 5. With one Codex seat and one Claude seat both named `example-seat`, `pdd accounts leave example-seat` exits with code `2`, says `Pass --provider codex or --provider claude.` and sends no leave request.
 6. With Codex seats named `Example-Seat` and `example-seat`, `pdd accounts show EXAMPLE-SEAT` exits with code `2`, shows `you (acc_owned)` and `owner-b (acc_shared)`, and says `Re-run with the intended account_id.` It sends no seat detail request.
+
+```pdd-boundary
+prompts/cli/accounts-cli.prompt.md
+```
