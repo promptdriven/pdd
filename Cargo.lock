@@ -984,12 +984,14 @@ dependencies = [
  "pdd-infra",
  "regex",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

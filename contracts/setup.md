@@ -85,7 +85,7 @@ Writer: prompts/cli/agent-mcp-setup.prompt.md. Per-agent stdio MCP server entry 
 | tools | array | yes | `try_open`, `try_state`, `try_run`, `try_observe`, `try_check`, `try_save_case`. |
 
 ### RepoInstructionBlock
-Writer: prompts/cli/project-setup.prompt.md. Four-line Prompt Space first block between `<!-- pdd:start -->` and `<!-- pdd:end -->` in repository instructions (never edits root `.gitignore`).
+Writer: prompts/cli/project-setup.prompt.md. Four instruction lines shared with machine-wide setup between `<!-- pdd:start -->` and `<!-- pdd:end -->`. The shared block directs agents to stop and report failed or unavailable Prompt Interpreter checks, proceed past that blocker only with the person’s explicit opt-out, and help the person finish access when the Interpreter is unavailable. Repository setup leaves the root `.gitignore` alone.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
@@ -95,6 +95,15 @@ Writer: prompts/cli/project-setup.prompt.md. Four-line Prompt Space first block 
 | detected_language | text | no | `rust`, `typescript`, `javascript`, `python`, `go`, `ruby`, or `java`. |
 | detected_test_command | text | no | Auto-detected test command (`cargo test`, `npm test`, `pytest`, `go test ./...`). |
 | changed | bool | yes | True when any target file or `.gitattributes` was created or updated. |
+
+### GlobalInstructionOutcome
+Returned by machine-wide Prompt Space setup for detected agents.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| updated_files | array | yes | Configured instruction paths that were written, including preserved symlinks whose resolved files were updated. |
+| unchanged_files | array | yes | Configured instruction paths already carrying the same block. |
+| errors | array | yes | Ordered `{ path, reason, fix }` records for failed files. Each record names the configured instruction path. A failed file is omitted from both success lists. A replacement file is preserved. Setup reports a failure when it detects that the target moved or its contents changed. |
 
 ### InstallState
 Writer: prompts/cli/install-kind.prompt.md. Machine-level PDD installation metadata under `~/.local/state/pdd/` for once-per-version auto-sync, custom roots, and release cache.
@@ -147,7 +156,7 @@ Returned by read-only `pdd doctor [--json]`; never saved.
 | skill_roots | array | yes | Inspected [SkillRoot](#skillroot) health entries. |
 | mcp_registrations | array | yes | Inspected [McpRegistration](#mcpregistration) entries. |
 | findings | array | yes | Ordered `{ severity, code, message, remediation }` items; advisories keep `exit_code` `0`. |
-| next_steps | array | yes | Ordered `{ what, command, note?, ask_first? }` steps a person still needs, in the same order and words as the `pdd setup` `Next` block; `note` is present only when the person must act (open a link, enter a code, agree to the Terms of Service); `ask_first` is `true` only when the person must agree to the `note` before anyone runs `command`, and is absent otherwise; empty when setup is complete. |
+| next_steps | array | yes | Ordered `{ what, command, note?, ask_first? }` steps a person still needs, in the same order and words as the `pdd setup` `Next` block; `note` is present only when the person must act (open a link, enter a code, agree to the Terms of Service); `ask_first` is `true` only when the person must agree to the `note` before anyone runs `command`, and is absent otherwise; empty when setup is complete. Setup can publish an access status check here even after the global instruction files have been written. |
 
 ### UninstallPlan
 Previewed by `pdd uninstall [--yes] [--dry-run] [--skills-dir PATH]` before removing PDD-managed files; never saved.

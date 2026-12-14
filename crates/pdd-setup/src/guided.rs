@@ -4,7 +4,6 @@
 //! prerequisites and coding agents, quiet logged installs with `sudo` handling,
 //! the multi-pick agent menu, and the ordered `Next` steps.
 
-use crate::project::{global_prompt_space_targets, PDD_BLOCK};
 use crate::skills::{executable_on_path, find_executable_on_path, has_antigravity_install};
 use pdd_infra::fs_safe::{current_uid, open_options_mode};
 use pdd_infra::subprocess::run_direct_command;
@@ -123,13 +122,6 @@ pub fn step_update_access_request() -> NextStep {
 
 pub fn step_check_approval() -> NextStep {
     NextStep::new("Check approval", "pdd request-access --status")
-}
-
-pub fn step_prompt_space() -> NextStep {
-    NextStep::new(
-        "Start agents in Prompt Space (after access is approved)",
-        "pdd setup --prompt-space",
-    )
 }
 
 /// Install step for Codex and Claude Code when either is missing. `skip` holds agents
@@ -262,18 +254,6 @@ pub fn start_line(agents: &[&str], with_cloud: bool) -> String {
     } else {
         format!("  Start: open a project folder and run {direct}.")
     }
-}
-
-/// True when a detected agent's global instruction file lacks the PDD block.
-pub fn prompt_space_missing(home: &Path, env: &BTreeMap<String, String>, agents: &[&str]) -> bool {
-    let marker = PDD_BLOCK.lines().next().unwrap_or_default();
-    global_prompt_space_targets(home, env, agents)
-        .iter()
-        .any(|path| {
-            !fs::read_to_string(path)
-                .map(|text| text.lines().any(|line| line.trim_end() == marker))
-                .unwrap_or(false)
-        })
 }
 
 /// The package managers found on this machine.
@@ -879,15 +859,13 @@ mod tests {
 
     #[test]
     fn next_steps_are_numbered_what_colon_command_lines_with_a_parseable_count() {
-        let lines =
-            format_next_steps(&[step_gh_login(), step_prompt_space(), step_request_access()]);
+        let lines = format_next_steps(&[step_gh_login(), step_request_access()]);
         assert_eq!(
             lines,
             vec![
                 "    1. Sign in to GitHub: gh auth login --web --git-protocol https --hostname github.com",
                 "       Open https://github.com/login/device and enter the code it prints.",
-                "    2. Start agents in Prompt Space (after access is approved): pdd setup --prompt-space",
-                "    3. Request Prompt Interpreter access",
+                "    2. Request Prompt Interpreter access",
                 "       Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.",
                 "       Only after they say yes, run: pdd request-access --accept-terms --use-case personal",
             ]
