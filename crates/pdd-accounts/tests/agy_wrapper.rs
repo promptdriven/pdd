@@ -536,6 +536,53 @@ test "$(git config --get core.editor)" = xdg-editor"#,
 }
 
 #[test]
+fn default_xdg_data_survives_session_cleanup() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let personal = Path::new(&env["HOME"]).canonicalize().unwrap();
+    let git_xdg = personal.join(".config/git");
+    fs::create_dir_all(&git_xdg).unwrap();
+    fs::write(git_xdg.join("config"), "[core]\neditor = xdg-editor\n").unwrap();
+    fs::write(
+        personal.join(".gitconfig"),
+        "[core]\neditor = home-editor\n",
+    )
+    .unwrap();
+
+    let fixture = fake_script(
+        tmp.path(),
+        r#"test "$HOME" != "$AGY_TEST_HOME"
+test -z "${GIT_CONFIG_GLOBAL+x}"
+test "$(git config --get-all core.editor)" = "$(printf 'xdg-editor\nhome-editor')"
+test "$(git config --get core.editor)" = home-editor
+test ! -L "$HOME/.gemini"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+mkdir -p "$data/fixture"
+printf '#!/bin/sh\nprintf persistent' > "$data/fixture/interpreter"
+chmod +x "$data/fixture/interpreter"
+ln -s "$data/fixture/interpreter" "$AGY_TEST_LINK""#,
+    );
+    let executable = tmp.path().join("interpreter");
+    let output = run_wrapper(&env, &fixture)
+        .current_dir(tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("AGY_TEST_HOME", &personal)
+        .env("AGY_TEST_LINK", &executable)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(session_paths(&env).is_empty());
+    assert_eq!(
+        fs::read_link(&executable).unwrap(),
+        personal.join(".local/share/fixture/interpreter")
+    );
+    let output = Command::new(executable).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"persistent");
+}
+
+#[test]
 fn shares_summary_database_and_publishes_recency_while_the_child_is_running() {
     let tmp = tempdir().unwrap();
     let cloud = FakeCloud::start(None);
@@ -638,7 +685,7 @@ fn large_conversation_directories_are_shared_without_copying() {
         r#"cli="$HOME/.gemini/antigravity-cli/conversations"
 desktop="$HOME/.gemini/antigravity/conversations"
 test -L "$cli"
-test -z "${XDG_CONFIG_HOME+x}"
+test "$XDG_CONFIG_HOME" = "$AGY_TEST_HOME/.config"
 test ! -e "$HOME/.gemini/antigravity-cli/cascade"
 test -L "$desktop"
 test -L "$HOME/.gemini/antigravity/brain"
