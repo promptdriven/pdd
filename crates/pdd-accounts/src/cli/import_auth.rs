@@ -579,6 +579,7 @@ pub fn assert_non_symlink_import_file(
 
 pub fn scrub_imported_codex_source_refresh_token(
     auth_path: &Path,
+    uploaded_refresh_token: &str,
     env: &BTreeMap<String, String>,
 ) -> Result<bool, CloudAccountsError> {
     if let Some(dir) = auth_path.parent() {
@@ -623,17 +624,24 @@ pub fn scrub_imported_codex_source_refresh_token(
         .map_err(|err| CloudAccountsError::new(err.to_string(), "io_error"))?;
     let mut parsed = serde_json::from_str::<Value>(&raw_text)
         .map_err(|err| CloudAccountsError::new(err.to_string(), "invalid_local_login"))?;
-    let has_refresh = parsed
-        .pointer("/tokens/refresh_token")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty());
-    if !has_refresh {
-        return Ok(false);
-    }
     remember_codex_payload_secrets(&parsed);
-    if let Some(tokens) = parsed.get_mut("tokens").and_then(Value::as_object_mut) {
-        tokens.insert("refresh_token".to_string(), Value::String(String::new()));
+    let Some(refresh_token) = parsed.pointer_mut("/tokens/refresh_token") else {
+        return Ok(false);
+    };
+    let Some(current_token) = refresh_token
+        .as_str()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(false);
+    };
+    if current_token != uploaded_refresh_token {
+        return Err(CloudAccountsError::new(
+            "The source Codex refresh token changed during import.",
+            "source_credentials_changed",
+        ));
     }
+    *refresh_token = Value::String(String::new());
     let mut text = serde_json::to_string_pretty(&parsed)
         .map_err(|err| CloudAccountsError::new(err.to_string(), "invalid_local_login"))?;
     text.push('\n');

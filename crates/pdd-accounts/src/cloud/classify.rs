@@ -181,28 +181,37 @@ pub(in crate::cloud) fn is_explicit_reauth_code_error(err: &CloudAccountsError) 
         return false;
     }
     let re = reauth_code_re();
-    if re.is_match(err.code()) || re.is_match(err.message()) {
+    let transient_status = matches!(err.status(), 429 | 500..=599);
+    if re.is_match(err.code()) || (!transient_status && re.is_match(err.message())) {
         return true;
     }
-    if let Some(payload) = err.payload() {
-        for key in ["reason", "state"] {
-            if payload
-                .get(key)
-                .and_then(Value::as_str)
-                .is_some_and(|v| re.is_match(v))
-            {
-                return true;
-            }
-        }
-        if payload.is_object() {
-            if let Ok(s) = serde_json::to_string(payload) {
-                if re.is_match(&s) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    let Some(payload) = err.payload() else {
+        return false;
+    };
+    // Inspect current error envelopes without scanning diagnostic history.
+    [
+        Some(payload),
+        payload.get("error"),
+        payload.get("detail"),
+        payload.pointer("/detail/error"),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|current| {
+        current.as_str().is_some_and(|value| re.is_match(value))
+            || [
+                "code",
+                "error_code",
+                "type",
+                "reason",
+                "state",
+                "message",
+                "error_description",
+            ]
+            .into_iter()
+            .filter_map(|key| current.get(key).and_then(Value::as_str))
+            .any(|value| re.is_match(value))
+    })
 }
 
 pub fn is_reauth_required_text(text: &str) -> bool {

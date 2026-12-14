@@ -150,6 +150,8 @@ For example: Codex hits HTTP `429` while its 5-hour window is `35%` and its 7-da
 
 **An upstream Cloud error with code `refresh_token_invalidated` requires fresh sign-in and returns `true`, even with HTTP `400`.** Treat it like `refresh_token_reused`, `refresh_token_expired`, `token_revoked`, `invalid_grant`, `oauth_not_allowed_for_organization`, and `reauth_required`.
 
+Use the current error code and structured current error fields. On HTTP `429` or `5xx`, require explicit reauth in those fields before marking the seat. For example, HTTP `503` with `service_unavailable` or HTTP `429` with `rate_limit_exceeded` each returns `false` when only `previous_error` contains `refresh_token_invalidated`.
+
 ### `is_reauth_required_text`
 
 **The error text `OAuth error: refresh_token_invalidated` returns `true`.** The same explicit reauth codes count when they appear in provider error text.

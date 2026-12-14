@@ -1014,6 +1014,32 @@ fn invalidated_refresh_token_in_codex_exec_stderr_requires_reauth() {
 }
 
 #[test]
+fn invalidated_refresh_token_in_current_cloud_error_fields_requires_reauth() {
+    let error = CloudAccountsError::new("OAuth error", "http_400")
+        .with_status(400)
+        .with_payload(Some(
+            json!({"detail": {"error": {"code": "refresh_token_invalidated"}}}),
+        ));
+    assert!(is_reauth_required_error(&error));
+}
+
+#[test]
+fn unavailable_cloud_error_does_not_require_reauth_for_previous_error() {
+    let error = CloudAccountsError::new("Service temporarily unavailable", "service_unavailable")
+        .with_status(503)
+        .with_payload(Some(json!({"previous_error": "refresh_token_invalidated"})));
+    assert!(!is_reauth_required_error(&error));
+}
+
+#[test]
+fn rate_limited_cloud_error_does_not_require_reauth_for_previous_error() {
+    let error = CloudAccountsError::new("Too many requests", "rate_limit_exceeded")
+        .with_status(429)
+        .with_payload(Some(json!({"previous_error": "refresh_token_invalidated"})));
+    assert!(!is_reauth_required_error(&error));
+}
+
+#[test]
 fn failed_seats_rotate_and_only_upstream_reauth_marks_the_seat() {
     let cloud = FakeCloud::start(vec![
         json!({ "account_id": "acc_1", "label": "seat-1", "provider": "codex", "state": "ready", "is_owner": false }),

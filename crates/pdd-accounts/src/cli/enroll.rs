@@ -978,8 +978,12 @@ fn enroll_single_iteration(
                 .map(|source| {
                     // Stop any daemon holding the source credentials before rewriting them.
                     stop_imported_codex_daemon(source, env);
+                    let uploaded_refresh_token = bundle
+                        .pointer("/auth_json/tokens/refresh_token")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
                     let path = source.display();
-                    match scrub_imported_codex_source_refresh_token(source, env) {
+                    match scrub_imported_codex_source_refresh_token(source, uploaded_refresh_token, env) {
                         Ok(true) => (
                             format!(" (scrubbed single-use refresh_token from {path} so local codex cannot invalidate Cloud refresh.)"),
                             String::new(),
