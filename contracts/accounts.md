@@ -92,6 +92,15 @@ Writer: prompts/cli/login-pool.prompt.md. One enrolled PDD Cloud seat for Codex,
 | status | text | yes | `ready`, `cooling`, `paused`, `reauth_required`, or `revoked`. |
 | interpreter_enabled | bool | yes | True when a Codex seat serves Prompt Interpreter calls (default true unless `--no-interpreter` or `interpreter off`). |
 | cooldown | object | no | Embedded [CooldownWindow](#cooldownwindow) while `status` is `cooling`. |
+| quota_as_of | text | no | RFC 3339 UTC time of Cloud's last successful quota check for the seat. A quota timestamp carries no credential generation or rejection ordering. |
+| last_refresh_at | text | no | RFC 3339 UTC time of Cloud's last successful sign-in renewal; older replies send `refreshed_at` instead. |
+| access_token_expires_at | text | no | RFC 3339 UTC expiry of the seat's current provider access token; always printed as `[redacted]`. |
+| last_refresh_error | text | no | Current sign-in renewal error code, such as `agy_oauth_invalid_grant` or `refresh_token_invalidated`. Null when the last renewal worked. |
+| quota_checked_at | text | no | Added by `pdd accounts list --json` and `show --json`: `quota_as_of` as UTC ISO with milliseconds, or null when missing or unreadable. |
+| quota_age_seconds | int | no | Added with `quota_checked_at`: whole seconds since that time (`>= 0`), or null when unknown. |
+| signin_verified_at | text | no | Added with `quota_checked_at`: `last_refresh_at` (else `refreshed_at`) as UTC ISO with milliseconds, or null when unknown. |
+| signin_age_seconds | int | no | Added with `quota_checked_at`: whole seconds since `signin_verified_at` (`>= 0`), or null when unknown. |
+| stale | bool | no | Added with `quota_checked_at`: true when the quota check is more than 15 minutes old, or the sign-in is old (token expiry passed, or more than 24 hours with no known expiry). |
 
 ### SeatLease
 Writer: prompts/cli/login-pool.prompt.md. Active materialized credential lease binding one [AccountSeat](#accountseat) to an isolated PDD home or step overlay.
@@ -145,6 +154,7 @@ Sent by wrappers (`pdd-codex`, `pdd-claude`, `pdd-agy`), `pdd accounts`, or isol
 | holder_id | text | yes | Caller identity (`pdd-codex`, `pdd-claude`, `pdd-agy`, `pdd-step`). |
 | auto_rotate | bool | no | Allow Cloud to pick the next ready seat sorted by soonest weekly reset. |
 | allow_cooling | bool | yes | Permits cooling seat only when `preferred_label` is set. |
+| allow_paid_credits | bool | no | Optional explicit opt-in (`true`) or veto (`false`) for extra-credits fallback. |
 | timeout_ms | integer | yes | Bounded request timeout in ms (default `15000`). |
 
 ### LeaseResponse
@@ -158,6 +168,8 @@ Returned by PDD Cloud for a [LeaseRequest](#leaserequest); raw credentials mater
 | rotated_from | text | no | Prior `account_id` when automatic rotation switched seats. |
 | error_code | text | no | `all_cooling`, `reauth_required`, `account_unavailable`, `timeout`, or `offline`. |
 | next_ready_at | text | no | Soonest RFC 3339 UTC `cooling_until` when `error_code` is `all_cooling`. |
+| billing_mode | text | no | Optional funding mode (`included` or `paid_credits`) when granted. |
+| preferred_unavailable_fallback | object | no | Optional `{ label, reason }` when a preferred seat was unavailable and Cloud auto-rotated. |
 
 ### SeatVisibilityReport
 Produced by `codex-seat-visibility` and `pdd accounts status`/`list` to show active seat identity safely; never saved.

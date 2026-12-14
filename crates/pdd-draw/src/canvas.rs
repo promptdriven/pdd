@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 pub const W: f64 = 920.0;
+pub const W_MAX: f64 = 1120.0;
 pub const PAD: f64 = 20.0;
 pub const X0: f64 = PAD;
 pub const X1: f64 = W - PAD;
@@ -101,6 +102,15 @@ fn palette() -> &'static PaletteData {
             ("R_fill", ("#FFF1F2", "#2A1016")),
             ("R_line", ("#FECDD3", "#6B1D2C")),
             ("R_text", ("#9F1239", "#FDA4AF")),
+            // Structured I/O table surface tokens (prefixed `tbl_` so they sort after all
+            // existing tokens in BTreeMap and never shift CSS class names on plain cards).
+            ("tbl_in_a", ("#F8FAFC", "#161B22")),
+            ("tbl_in_b", ("#F1F5F9", "#1C2128")),
+            ("tbl_in_hdr", ("#E8EEF5", "#212832")),
+            ("tbl_in_sub", ("#EEF3F9", "#19202A")),
+            ("tbl_out_b", ("#F8FAFC", "#1B212A")),
+            ("tbl_out_hdr", ("#F1F5F9", "#1F2630")),
+            ("tbl_out_sub", ("#F4F7FB", "#181F28")),
         ]);
         let digits: Vec<char> = "0123456789abcdefghijklmnopqrstuvwxyz".chars().collect();
         let mut cls_f = BTreeMap::new();
@@ -287,6 +297,7 @@ fn norm_bits(v: f64) -> u64 {
 }
 
 pub struct Canvas {
+    width: f64,
     shapes: Vec<String>,
     groups: Vec<(GroupKey, Vec<(String, TextRec)>)>,
     rects: Vec<(f64, f64, f64, f64)>,
@@ -305,7 +316,12 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(theme: Theme) -> Self {
+        Self::with_width(theme, W)
+    }
+
+    pub fn with_width(theme: Theme, width: f64) -> Self {
         Self {
+            width,
             shapes: Vec::new(),
             groups: Vec::new(),
             rects: Vec::new(),
@@ -321,6 +337,10 @@ impl Canvas {
             pills: Vec::new(),
             flows: Vec::new(),
         }
+    }
+
+    pub fn width(&self) -> f64 {
+        self.width
     }
 
     pub fn cls(&mut self, fill: Option<&str>, stroke: Option<&str>) -> String {
@@ -385,6 +405,9 @@ impl Canvas {
         if rx != 0.0 {
             a.push_str(&format!(" rx=\"{}\"", fmt_num(rx)));
         }
+        if fill.is_none() {
+            a.push_str(" fill=\"none\"");
+        }
         a.push_str(&self.cls(fill, stroke));
         if let Some(op) = opacity {
             a.push_str(&format!(" opacity=\"{}\"", fmt_num(op)));
@@ -394,6 +417,7 @@ impl Canvas {
     }
 
     pub fn top_round(&mut self, x: f64, y: f64, w: f64, h: f64, r: f64, fill: &str) {
+        let r = r.min(h / 2.0).min(w / 2.0);
         let d = format!(
             "M{} {}V{}A{} {} 0 0 1 {} {}H{}A{} {} 0 0 1 {} {}V{}Z",
             fmt_num(x),
@@ -409,6 +433,28 @@ impl Canvas {
             fmt_num(x + w),
             fmt_num(y + r),
             fmt_num(y + h),
+        );
+        let cls = self.cls(Some(fill), None);
+        self.shapes.push(format!("<path d=\"{d}\"{cls}/>"));
+    }
+
+    pub fn bottom_round(&mut self, x: f64, y: f64, w: f64, h: f64, r: f64, fill: &str) {
+        let r = r.min(h / 2.0).min(w / 2.0);
+        let d = format!(
+            "M{} {}H{}V{}A{} {} 0 0 1 {} {}H{}A{} {} 0 0 1 {} {}Z",
+            fmt_num(x),
+            fmt_num(y),
+            fmt_num(x + w),
+            fmt_num(y + h - r),
+            fmt_num(r),
+            fmt_num(r),
+            fmt_num(x + w - r),
+            fmt_num(y + h),
+            fmt_num(x + r),
+            fmt_num(r),
+            fmt_num(r),
+            fmt_num(x),
+            fmt_num(y + h - r),
         );
         let cls = self.cls(Some(fill), None);
         self.shapes.push(format!("<path d=\"{d}\"{cls}/>"));
@@ -559,7 +605,7 @@ impl Canvas {
             y: y - 0.78 * size,
             w: width,
             h: size,
-            lim: lim.unwrap_or((X0, X1)),
+            lim: lim.unwrap_or((PAD, self.width - PAD)),
             text: s.to_string(),
         };
         let elem = format!(
@@ -631,7 +677,92 @@ impl Canvas {
             y: y - 0.78 * r0.style.size,
             w: width,
             h: r0.style.size,
-            lim: lim.unwrap_or((X0, X1)),
+            lim: lim.unwrap_or((PAD, self.width - PAD)),
+            text: full,
+        };
+        let elem = format!(
+            "<text x=\"{}\" y=\"{}\">{body}</text>",
+            fmt_num(x),
+            fmt_num(y)
+        );
+        self.push_group(
+            GroupKey {
+                mono: mono0,
+                size_bits: norm_bits(r0.style.size),
+                bold: bold0,
+                fill: r0.style.fill.clone(),
+                anchor: "start",
+                spacing_bits: norm_bits(0.0),
+            },
+            elem,
+            rec,
+        );
+    }
+
+    /// Render adjacent styled runs inside one `<text>` element with no inserted space between runs
+    /// (used for `field_name?` with colored `?` and `↳ child_name` with colored `↳ `).
+    pub fn rich_tight(
+        &mut self,
+        x: f64,
+        y: f64,
+        runs: &[StyledRun],
+        bg: &str,
+        lim: Option<(f64, f64)>,
+    ) {
+        if runs.is_empty() {
+            return;
+        }
+        let r0 = &runs[0];
+        let mono0 = r0.style.mono;
+        let bold0 = r0.style.bold;
+        let mut body = esc(&r0.text);
+        let mut full = r0.text.clone();
+        for run in &runs[1..] {
+            let mono = run.style.mono;
+            let bold = run.style.bold;
+            let mut a = String::new();
+            if (run.style.size - r0.style.size).abs() > 1e-6 {
+                a.push_str(&format!(" font-size=\"{}\"", fmt_num(run.style.size)));
+            }
+            if mono != mono0 {
+                a.push_str(&format!(
+                    " font-family=\"{}\"",
+                    if mono { MONO } else { SANS }
+                ));
+            }
+            if bold != bold0 {
+                a.push_str(&format!(
+                    " font-weight=\"{}\"",
+                    if bold { 700 } else { 400 }
+                ));
+            }
+            body.push_str(&format!(
+                "<tspan{a} class=\"{}\">{}</tspan>",
+                cls_name('f', &run.style.fill),
+                esc(&run.text)
+            ));
+            full.push_str(&run.text);
+        }
+        let mut total_w = 0.0;
+        for run in runs {
+            total_w += stw(&run.text, &run.style);
+            self.used.insert(('f', run.style.fill.clone()));
+            for (dark, name) in [(false, "light"), (true, "dark")] {
+                let ratio = contrast(pal_color(&run.style.fill, dark), pal_color(bg, dark));
+                if ratio < 4.5 {
+                    self.problems.push(format!(
+                        "contrast {ratio:.2} in {name} theme for {:?} ({} on {bg})",
+                        run.text, run.style.fill
+                    ));
+                }
+            }
+        }
+        let rec = TextRec {
+            x,
+            y: y - 0.78 * r0.style.size,
+            w: total_w,
+            h: r0.style.size,
+            lim: lim.unwrap_or((PAD, self.width - PAD)),
             text: full,
         };
         let elem = format!(
@@ -774,7 +905,7 @@ impl Canvas {
 
         let hf = h as f64;
         for &(x, y, w, bh) in &self.rects {
-            if x < 0.0 || y < 0.0 || x + w > W || y + bh > hf {
+            if x < 0.0 || y < 0.0 || x + w > self.width + 0.01 || y + bh > hf + 0.01 {
                 problems.push(format!("rect outside canvas: ({x}, {y}, {w}, {bh})"));
             }
         }

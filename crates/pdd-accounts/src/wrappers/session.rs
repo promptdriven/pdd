@@ -5,7 +5,7 @@
 //! guarded lease heartbeat thread, signal-forwarding inherited process spawning,
 //! and fail-open/fail-closed error classification.
 
-use crate::cloud::classify::{classify_codex_exec_failure_line, CodexExecFailureMatch};
+use crate::cloud::classify::{CodexExecFailureMatch, CodexExecStderr};
 use crate::cloud::client::heartbeat_cloud_lease;
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
@@ -96,6 +96,7 @@ pub fn assert_safe_runtime_dir(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedLeadingArgs {
     preferred_account: Option<String>,
+    allow_paid_credits: Option<bool>,
     show_pdd_help: bool,
     rest_args: Vec<String>,
 }
@@ -103,6 +104,10 @@ pub struct ParsedLeadingArgs {
 impl ParsedLeadingArgs {
     pub fn preferred_account(&self) -> Option<&str> {
         self.preferred_account.as_deref()
+    }
+
+    pub fn allow_paid_credits(&self) -> Option<bool> {
+        self.allow_paid_credits
     }
 
     pub fn show_pdd_help(&self) -> bool {
@@ -137,6 +142,7 @@ where
     F: Fn(&str) -> bool,
 {
     let mut preferred_account: Option<String> = None;
+    let mut allow_paid_credits: Option<bool> = None;
     let mut show_pdd_help = false;
     let mut idx = 0usize;
 
@@ -153,6 +159,16 @@ where
         }
         if token == "--pdd-help" {
             show_pdd_help = true;
+            idx += 1;
+            continue;
+        }
+        if token == "--allow-credits" {
+            allow_paid_credits = Some(true);
+            idx += 1;
+            continue;
+        }
+        if token == "--no-credits" {
+            allow_paid_credits = Some(false);
             idx += 1;
             continue;
         }
@@ -181,6 +197,7 @@ where
 
     Ok(ParsedLeadingArgs {
         preferred_account,
+        allow_paid_credits,
         show_pdd_help,
         rest_args: argv[idx..].to_vec(),
     })
@@ -272,6 +289,31 @@ impl HeartbeatHandle {
         FRef: Fn(&str, &Value) + Send + 'static,
         FInv: Fn(&str) + Send + 'static,
     {
+        Self::start_inner(cfg, true, on_refresh, on_invalidated)
+    }
+
+    pub(crate) fn start_for_current_lease<FRef, FInv>(
+        cfg: HeartbeatConfig,
+        on_refresh: FRef,
+        on_invalidated: FInv,
+    ) -> Self
+    where
+        FRef: Fn(&str, &Value) + Send + 'static,
+        FInv: Fn(&str) + Send + 'static,
+    {
+        Self::start_inner(cfg, false, on_refresh, on_invalidated)
+    }
+
+    fn start_inner<FRef, FInv>(
+        cfg: HeartbeatConfig,
+        follow_replacements: bool,
+        on_refresh: FRef,
+        on_invalidated: FInv,
+    ) -> Self
+    where
+        FRef: Fn(&str, &Value) + Send + 'static,
+        FInv: Fn(&str) + Send + 'static,
+    {
         if cfg.initial_lease_id.is_empty() || cfg.interval_ms == 0 {
             return Self::noop();
         }
@@ -323,6 +365,9 @@ impl HeartbeatHandle {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
+                        if !follow_replacements && lid != cfg.initial_lease_id {
+                            break;
+                        }
                         target_lease_id = lid.to_string();
                         if let Some(last_beat_ms) = meta
                             .get("last_heartbeat_at")
@@ -732,17 +777,6 @@ impl SpawnWrappedTeeResult {
     }
 }
 
-fn update_best_failure(best: &mut Option<CodexExecFailureMatch>, line: &str) {
-    if let Some(cand) = classify_codex_exec_failure_line(line) {
-        if best
-            .as_ref()
-            .is_none_or(|cur| cand.kind.priority() > cur.kind.priority())
-        {
-            *best = Some(cand);
-        }
-    }
-}
-
 /// Spawn a non-interactive wrapped binary (e.g. `codex exec`), streaming `stdout` and `stderr`
 /// directly to the parent streams in real time while counting `stdout` bytes, scanning `stderr`
 /// lines for seat/credit/quota failures, and optionally capturing/replaying piped `stdin`.
@@ -895,7 +929,7 @@ pub(super) fn spawn_wrapped_binary_tee(
             let mut err_out = io::stderr();
             let mut buf = [0u8; 8192];
             let mut line_buf = Vec::new();
-            let mut best: Option<CodexExecFailureMatch> = None;
+            let mut classifier = CodexExecStderr::default();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -907,7 +941,7 @@ pub(super) fn spawn_wrapped_binary_tee(
                             if b == b'\n' || b == b'\r' {
                                 if !line_buf.is_empty() {
                                     let line = String::from_utf8_lossy(&line_buf);
-                                    update_best_failure(&mut best, &line);
+                                    classifier.push(&line);
                                     line_buf.clear();
                                 }
                             } else if line_buf.len() < MAX_STDERR_SCAN_LINE_BYTES {
@@ -921,9 +955,9 @@ pub(super) fn spawn_wrapped_binary_tee(
             }
             if !line_buf.is_empty() {
                 let line = String::from_utf8_lossy(&line_buf);
-                update_best_failure(&mut best, &line);
+                classifier.push(&line);
             }
-            best
+            classifier.finish()
         })
     });
 
@@ -1069,7 +1103,7 @@ fn list_live_pids_read_only(
     seen.into_iter().collect()
 }
 
-fn build_runtime_lease_snapshot(
+pub(crate) fn build_runtime_lease_snapshot(
     meta: &Map<String, Value>,
     mode: &str,
     pinned: bool,
@@ -1291,5 +1325,50 @@ pub(crate) fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
     {
         let _ = meta;
         0
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::{HeartbeatConfig, HeartbeatHandle};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn fixed_heartbeat_stops_when_the_shared_lease_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lease.json");
+        fs::write(&path, r#"{"lease_id":"fixture-replacement"}"#).unwrap();
+        let worker = HeartbeatHandle::start_for_current_lease(
+            HeartbeatConfig {
+                initial_lease_id: "fixture-original".to_string(),
+                lease_path: path,
+                runtime_dir: temp.path().to_owned(),
+                shared: true,
+                lock_name: ".lock".to_string(),
+                lock_label: "fixture".to_string(),
+                timeout_code: "runtime_lock_timeout".to_string(),
+                interval_ms: 10,
+                min_spacing_ratio: 0.0,
+                jitter_cap_ms: 0,
+                jitter_ratio: 0.0,
+                heartbeat_timeout_ms: 100,
+                cwd: temp.path().to_owned(),
+                env: BTreeMap::from([("PDD_ACCOUNTS_URL".to_string(), "invalid-url".to_string())]),
+            },
+            |_, _| {},
+            |_| {},
+        );
+        let thread = worker.thread.as_ref().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !thread.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            thread.is_finished(),
+            "older holder kept heartbeating the shared runtime"
+        );
     }
 }

@@ -3,6 +3,15 @@
 //! `test/pdd-agy.test.mjs`, and the `accounts codex` part of `test/cli-surface-e2e.test.mjs`).
 //! Every test uses a loopback fake PDD Cloud and fake tool scripts; never the real cloud.
 
+#[path = "parity/accounts/account_replacement.rs"]
+mod account_replacement;
+
+#[path = "parity/accounts/accounts_reauth.rs"]
+mod accounts_reauth;
+
+#[path = "parity/codex_import_scrub.rs"]
+mod codex_import_scrub;
+
 #[path = "parity/mock_lint.rs"]
 mod mock_lint;
 
@@ -256,6 +265,10 @@ impl TableFixture {
                 (501, json!({}))
             }
         });
+        Self::with_cloud(cloud)
+    }
+
+    fn with_cloud(cloud: FakeCloud) -> Self {
         let root = tempdir().unwrap();
         let state = root.path().join("state");
         fs::create_dir_all(&state).unwrap();
@@ -316,10 +329,36 @@ fn iso_re() -> Regex {
     Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}").unwrap()
 }
 
+/// The `--json` payload without the clock-dependent check-age fields, which must all be present.
+fn without_check_ages(mut payload: Value) -> Value {
+    for account in payload["accounts"].as_array_mut().unwrap() {
+        let obj = account.as_object_mut().unwrap();
+        for key in [
+            "quota_checked_at",
+            "quota_age_seconds",
+            "signin_verified_at",
+            "signin_age_seconds",
+            "stale",
+        ] {
+            assert!(obj.remove(key).is_some(), "{key}");
+        }
+    }
+    payload
+}
+
+/// A table row without its trailing `CHECKED` cell.
+fn before_checked(line: &str) -> &str {
+    line.rsplit_once("  quota ")
+        .map_or(line, |(head, _)| head)
+        .trim_end()
+}
+
+/// The row for `label`, without its trailing `CHECKED` cell.
 fn row<'a>(lines: &[&'a str], label: &str) -> &'a str {
     lines
         .iter()
         .find(|l| l.trim_start().starts_with(label))
+        .map(|l| before_checked(l))
         .unwrap_or_else(|| panic!("no row for {label}"))
 }
 
@@ -372,16 +411,20 @@ fn accounts_table_groups_sorts_masks_stale_values_and_uses_local_time() {
     let dash = lines.iter().position(|l| *l == "-").unwrap();
     assert_match(lines[dash + 1], r"^  malformed-seat\s+you\s+");
 
-    // Shared seat: owner, quota left, reset time in local time, and INTERPRETER column right after RC EXPIRES.
-    assert!(lines[0].contains("RC EXPIRES  INTERPRETER"), "{}", lines[0]);
+    // Shared seat: owner, quota left, reset time in local time, then RC EXPIRES, CREDITS and INTERPRETER.
+    assert!(
+        lines[0].contains("RC EXPIRES  CREDITS  INTERPRETER"),
+        "{}",
+        lines[0]
+    );
     assert_match(
         row(&lines, "fast-cx"),
-        r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—\s+off$",
+        r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—\s+—\s+off$",
     );
     // A seat that needs sign-in hides stale quota and shows plain "sign in" with no footnote number.
     assert_match(
         row(&lines, "sign-in-cx"),
-        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—\s+off$",
+        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—\s+—\s+off$",
     );
     assert!(!Regex::new(r"(?m)^\(\d+\) ").unwrap().is_match(&output));
     assert!(!Regex::new(r"(?m)^(?:Codex|Claude|Antigravity): ")
@@ -470,7 +513,10 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
     assert_match(claude, r"^ {4}Claude/GPT\s+27%\s+64%\s+Mon 12/14 16:49$");
     let main = row(&lines, "seat-a");
     assert_match(main, r"^  seat-a\s+you\s+ready$");
-    let index = lines.iter().position(|line| *line == main).unwrap();
+    let index = lines
+        .iter()
+        .position(|line| line.starts_with(main))
+        .unwrap();
     assert_eq!(&lines[index + 1..index + 3], &[gemini, claude]);
     let columns: Vec<_> = lines[0].match_indices("WEEK").map(|(i, _)| i).collect();
     for line in [gemini, claude] {
@@ -491,6 +537,11 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
 
     let json_text = fx.invoke(&["accounts", "list", "--json"], &[]);
     let payload: Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(
+        payload["accounts"][0]["quota_checked_at"],
+        "2026-12-08T03:00:00.000Z"
+    );
+    let payload = without_check_ages(payload);
     let mut expected = record;
     expected["interpreter_enabled"] = json!(false);
     expected["access_token_expires_at"] = json!("[redacted]");
@@ -645,7 +696,11 @@ fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
     let payload: Value = serde_json::from_str(&json_text).unwrap();
     let mut keys: Vec<&String> = payload.as_object().unwrap().keys().collect();
     keys.sort();
-    assert_eq!(keys, ["accounts", "active", "pending_invites"]);
+    assert_eq!(
+        keys,
+        ["accounts", "active", "list_source", "pending_invites"]
+    );
+    assert_eq!(payload["list_source"], "live");
     let left: [(Option<i64>, Option<i64>); 15] = [
         (None, None),
         (None, None),
@@ -678,10 +733,19 @@ fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
             r
         })
         .collect();
+    // The check-age fields depend on the clock: check them, then compare the rest.
+    let sign_in = &payload["accounts"][2];
+    assert_eq!(sign_in["signin_verified_at"], "2001-01-01T12:34:56.000Z");
+    assert_eq!(sign_in["stale"], true);
+    assert_eq!(payload["accounts"][0]["quota_checked_at"], Value::Null);
+    assert_eq!(payload["accounts"][0]["stale"], false);
+    let payload = without_check_ages(payload);
     assert_eq!(payload["accounts"], Value::Array(expected));
     assert_eq!(payload["pending_invites"], pending_invites());
     assert_eq!(payload["active"]["codex"]["account_id"], "default-cx");
-    assert_eq!(json_text, fx.invoke(&["accounts", "list", "--json"], &[]));
+    let again: Value =
+        serde_json::from_str(&fx.invoke(&["accounts", "list", "--json"], &[])).unwrap();
+    assert_eq!(payload, without_check_ages(again));
 
     let colored = run_on_pty(&["accounts"], &fx.cwd, &fx.env);
     for (value, color) in [
@@ -1256,7 +1320,20 @@ fn accounts_use_agy_emits_shell_quoted_command_and_help_surfaces_agy_selection()
         serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
     assert_eq!(saved_state["active"]["agy"]["account_id"], "agy-1");
     assert_eq!(saved_state["active"]["agy"]["label"], "test-agy2");
-    assert_eq!(saved_state["active"]["agy"]["auto_rotate"], false);
+    assert_eq!(saved_state["active"]["agy"]["auto_rotate"], true);
+
+    // Passing `--pin` explicitly sets `auto_rotate: false` and `pinned_while_cooling: true`.
+    let pin_out = run(
+        &["accounts", "use", "test-agy2", "--provider", "agy", "--pin"],
+        &fx.cwd,
+        &use_env,
+    );
+    assert_eq!(pin_out.code, 0);
+    assert!(pin_out.stdout.contains("(pinned)"));
+    let pinned_state: Value =
+        serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(pinned_state["active"]["agy"]["auto_rotate"], false);
+    assert_eq!(pinned_state["active"]["agy"]["pinned_while_cooling"], true);
 
     // `pdd accounts list` marks the pinned default agy seat with `*`.
     let listed = run(&["accounts", "list"], &fx.cwd, &use_env);
@@ -1316,6 +1393,89 @@ fn accounts_use_agy_emits_shell_quoted_command_and_help_surfaces_agy_selection()
     assert_eq!(leases[1]["auto_rotate"], true);
     tool_fx.wait_for_releases(2);
     assert_eq!(tool_fx.releases(), 2);
+}
+
+#[test]
+fn accounts_cli_reports_label_collisions_on_stderr() {
+    let home = tempdir().unwrap();
+    for (args, reverse, owned_label, shared_provider) in [
+        (
+            &["accounts", "leave", "example-seat", "--provider", "codex"][..],
+            false,
+            "example-seat",
+            "codex",
+        ),
+        (
+            &["accounts", "remove", "example-seat", "--provider", "codex"][..],
+            true,
+            "example-seat",
+            "codex",
+        ),
+        (
+            &["accounts", "show", "EXAMPLE-SEAT"][..],
+            false,
+            "Example-Seat",
+            "codex",
+        ),
+        (
+            &["accounts", "leave", "example-seat"][..],
+            false,
+            "example-seat",
+            "claude",
+        ),
+    ] {
+        let mut accounts = [
+            seat(
+                owned_label,
+                json!({"account_id": "acc_owned", "is_owner": true}),
+            ),
+            seat(
+                "example-seat",
+                json!({"account_id": "acc_shared", "provider": shared_provider, "is_owner": false, "owner_login": "owner-b"}),
+            ),
+        ];
+        if reverse {
+            accounts.reverse();
+        }
+        let cloud = FakeCloud::start(move |req, _| {
+            if req.method == "GET" && req.path == "/v1/accounts" {
+                (200, json!({"accounts": accounts}))
+            } else {
+                (200, json!({"account": accounts[0]}))
+            }
+        });
+        let env = env_map(&[
+            ("HOME", home.path().display().to_string()),
+            ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+            ("PDD_TOKEN", "fixture-bearer".into()),
+            ("PDD_NO_UPDATE_CHECK", "1".into()),
+        ]);
+        let out = run(args, home.path(), &env);
+        assert_eq!(out.code, 2, "pdd {args:?}: {} {}", out.stdout, out.stderr);
+        assert!(out.stdout.is_empty(), "{}", out.stdout);
+        if shared_provider == "codex" {
+            assert!(out.stderr.contains("you (acc_owned)"), "{}", out.stderr);
+            assert!(
+                out.stderr.contains("owner-b (acc_shared)"),
+                "{}",
+                out.stderr
+            );
+            assert!(
+                out.stderr
+                    .ends_with(". Re-run with the intended account_id.\n"),
+                "{}",
+                out.stderr
+            );
+        } else {
+            assert_eq!(out.stderr, "Account label \"example-seat\" exists for multiple providers (codex, claude). Pass --provider codex or --provider claude.\n");
+        }
+        let requests = cloud.requests();
+        let routes: Vec<_> = requests
+            .iter()
+            .map(|req| (req.method.as_str(), req.path.as_str()))
+            .collect();
+        assert_eq!(routes, [("GET", "/v1/accounts")]);
+    }
 }
 
 #[test]
@@ -1562,14 +1722,14 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
     assert_eq!(listing.code, 0, "{}", listing.stderr);
     let list_header = listing.stdout.lines().next().unwrap();
     assert!(
-        list_header.contains("RC EXPIRES  INTERPRETER"),
+        list_header.contains("RC EXPIRES  CREDITS  INTERPRETER"),
         "{list_header}"
     );
     assert!(
         listing
             .stdout
             .lines()
-            .any(|l| l.contains("work-codex") && l.ends_with("  on")),
+            .any(|l| l.contains("work-codex") && before_checked(l).ends_with("  on")),
         "{}",
         listing.stdout
     );
@@ -1577,7 +1737,7 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         listing
             .stdout
             .lines()
-            .any(|l| l.contains("other-codex") && l.ends_with("  off")),
+            .any(|l| l.contains("other-codex") && before_checked(l).ends_with("  off")),
         "{}",
         listing.stdout
     );
@@ -1588,7 +1748,10 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         .nth(1)
         .expect("CLAUDE section");
     let claude_row = claude_section.lines().next().expect("CLAUDE row");
-    assert!(claude_row.ends_with("ready"), "{claude_row}");
+    assert!(
+        before_checked(claude_row).ends_with("ready"),
+        "{claude_row}"
+    );
     assert!(!listing.stdout.contains("Prompt Interpreter on:"));
     assert!(!listing.stdout.contains("Prompt Interpreter:"));
     assert!(!listing.stdout.contains("Private Prompt Interpreter"));
@@ -1619,7 +1782,7 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         listed
             .stdout
             .lines()
-            .any(|l| l.contains("work-codex") && l.ends_with("  off")),
+            .any(|l| l.contains("work-codex") && before_checked(l).ends_with("  off")),
         "{}",
         listed.stdout
     );
@@ -1701,4 +1864,100 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         let out = run(removed);
         assert_eq!(out.code, 2, "{removed:?}: {}", out.stderr);
     }
+}
+
+#[test]
+fn accounts_policy_why_and_use_pin_help_and_dispatch() {
+    let fx = TableFixture::new(vec![]);
+    let help = run(&["accounts", "--help"], &fx.cwd, &fx.env);
+    assert_eq!(help.code, 0);
+    assert!(
+        help.stdout.contains("pdd accounts policy"),
+        "{}",
+        help.stdout
+    );
+    assert!(help.stdout.contains("pdd accounts why"), "{}", help.stdout);
+    assert!(help.stdout.contains("--pin"), "{}", help.stdout);
+
+    let policy_help = run(&["accounts", "policy", "--help"], &fx.cwd, &fx.env);
+    assert_eq!(policy_help.code, 0);
+    assert!(policy_help.stdout.contains("--extra-credits"));
+    assert!(policy_help.stdout.contains("--reset-credits"));
+
+    let why_help = run(&["accounts", "why", "--help"], &fx.cwd, &fx.env);
+    assert_eq!(why_help.code, 0);
+    assert!(why_help.stdout.contains("pdd accounts why"));
+
+    let cloud = FakeCloud::start(|req, _| {
+        if req.method == "GET" && req.path.starts_with("/v1/accounts") {
+            (
+                200,
+                json!({
+                    "accounts": [{
+                        "account_id": "cx-1",
+                        "label": "cx-1",
+                        "provider": "codex",
+                        "state": "ready",
+                        "is_owner": true,
+                        "five_hour_used_percent": 15,
+                        "weekly_used_percent": 30,
+                        "funding_mode": "paid_eligible",
+                        "reset_credits_mode": "auto",
+                        "rotation_advisory": {
+                            "badge": "READY",
+                            "drain_first": false,
+                            "safe_to_reset": false
+                        }
+                    }]
+                }),
+            )
+        } else if req.method == "PATCH" && req.path == "/v1/accounts/cx-1/policy" {
+            (
+                200,
+                json!({
+                    "account_id": "cx-1",
+                    "policy": req.body.clone()
+                }),
+            )
+        } else {
+            (404, json!({ "error": "not_found" }))
+        }
+    });
+    let mut env = fx.env.clone();
+    env.insert("PDD_CLOUD_URL".into(), cloud.origin.clone());
+
+    let why_out = run(&["accounts", "why", "--provider", "codex"], &fx.cwd, &env);
+    assert_eq!(why_out.code, 0, "stderr={}", why_out.stderr);
+    assert!(
+        why_out.stdout.contains("Codex rotation order:"),
+        "{}",
+        why_out.stdout
+    );
+    assert!(why_out.stdout.contains("cx-1"), "{}", why_out.stdout);
+
+    let pol_out = run(
+        &[
+            "accounts",
+            "policy",
+            "cx-1",
+            "--extra-credits",
+            "on",
+            "--reset-credits",
+            "expiring",
+            "--daily-cap",
+            "20",
+            "--json",
+        ],
+        &fx.cwd,
+        &env,
+    );
+    assert_eq!(pol_out.code, 0, "stderr={}", pol_out.stderr);
+    let parsed: Value = serde_json::from_str(&pol_out.stdout).expect("json");
+    // The mock echoes the request body: credit fields are nested, the mode is top level.
+    assert_eq!(parsed["policy"]["paid_credits_policy"]["enabled"], true);
+    assert_eq!(parsed["policy"]["reset_credits_mode"], "expiring_only");
+    assert_eq!(
+        parsed["policy"]["paid_credits_policy"]["max_daily_spend_delta"],
+        20
+    );
 }

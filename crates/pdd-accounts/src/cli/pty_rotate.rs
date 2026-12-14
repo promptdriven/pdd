@@ -943,6 +943,7 @@ fn lease_next_healthy_codex_for_rotation(
             update_state: false,
             auto_rotate: None,
             allow_cooling: false,
+            allow_paid_credits: None,
             timeout_ms: 8000,
             max_retries: None,
             now_ms: None,

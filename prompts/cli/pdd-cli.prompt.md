@@ -19,6 +19,7 @@ Every person and coding agent enters PDD through this single command line. Check
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `runPdd` | [CliInvocation](../../contracts/cli.md#cliinvocation) | [CliOutput](../../contracts/cli.md#clioutput) | — | `argument-parser.parseArgv`, `command-catalog.public_help_text`, `interpreter-version.runDetailedVersion`, `package.readVersion`, `skills.findSkills`, `diagnostics.pathDiagnostic`, `setup.setupSkills`, `setup.setupProject`, `setup.setupAgentMcp`, `dispatch.prove`, `dispatch.startRun`, `dispatch.requestUptake`, `agents.checkWorkflowAgents` |
+| `check_setup_access` | `{ env }` | `{ status, stdout }` | — | `access.get` |
 | `renderHelp` | `{ prefix?: text[], packageRoot?: text, topic?: text, showAll?: bool }` | `{ text: text }` | — | `command-catalog.public_help_text` |
 
 ## External ports
@@ -32,6 +33,7 @@ Every person and coding agent enters PDD through this single command line. Check
 - `dispatch.prove`
 - `dispatch.startRun`
 - `dispatch.requestUptake`
+- `access.get`
 - `agents.checkWorkflowAgents`
 
 ## Dependencies
@@ -64,15 +66,23 @@ A person or coding agent runs `pdd` with raw command-line arguments and environm
 
 All other commands route by group after syntax checks pass:
 
-- Machine and repository setup: `setup [--yes] [--skills-dir PATH] [--skip-repo]` (and internal `--update`) checks prerequisites and non-blocking `gh` sign-in, installs user skills, previews MCP registration (`--yes` applies only to MCP registration), prints deduplicated `PATH` conflict warnings, and offers `Apply repository setup? [Y/n]` only on an interactive terminal outside CI when neither `--skip-repo` nor `--update` is set. `init` adds or refreshes the 4-line Prompt Space block in `AGENTS.md` (and `CLAUDE.md` when present or Claude Code is detected) without editing `.gitignore`. `doctor [--json]` runs read-only host checks (exit `0` healthy, `1` issues, `2` invalid arguments). `uninstall [--dry-run]` previews or removes PDD skills, MCP entries, and managed state.
+- Machine and repository setup: `setup [--yes] [--agent LIST] [--prompt-space] [--skills-dir PATH] [--skip-repo]` (and internal `--update`) runs the 6-step guided wizard (prerequisites with install, Prompt Interpreter access check, coding agent detection and install before skills and MCP, installed-provider PDD Cloud accounts, skills/MCP/runtime-client/global Prompt Space default strictly for detected agents, and a final status of `Setup complete.` or `Setup incomplete:` followed by the remaining work or reason). `--yes` answers yes to every machine setup question with or without a terminal, and with `--yes` the setup access check only reads the current status and never submits a request. `--agent` takes `codex`, `claude`, or `agy` (comma-separated or repeated), and an unknown name exits `2` before any step runs. Setup applies the machine-wide Prompt Space notes for detected agents with `--yes` or terminal confirmation, even when Prompt Interpreter access is unavailable. Setup prints deduplicated `PATH` conflict warnings and offers `Apply repository setup? [Y/n]` only on an interactive terminal outside CI when neither `--skip-repo` nor `--update` is set. `init` adds or refreshes the managed Prompt Space block in `AGENTS.md` (and `CLAUDE.md` when present or Claude Code is detected) without editing `.gitignore`. `doctor [--json]` runs read-only host checks (exit `0` healthy, `1` issues, `2` invalid arguments). `uninstall [--dry-run]` previews or removes PDD skills, MCP entries, and managed state.
 - Offline authoring and proof: `status`, `owner`, `draw`, `vector export`, plain `lint`, and `lint --graph` make zero AI or network calls. `lint --ai` runs read-only advisory AI review. `prove` runs repository verification against the base branch.
-- Hosted Prompt Interpreter routes: `test`, `run` (or shorthand `<PROMPT.md|STORY|.>`), `lint --remote`, `jobs`, and `mcp` reject bad flags with exit `2` before calling the Prompt Interpreter. `pdd mcp` refuses an interactive terminal with exit `2` so terminals never hang. `test --target code`, `test --target both`, `test --blind-build`, `test --jit`, and `jit status|compile|invalidate` reject bad options with exit `2` before running.
+- Hosted Prompt Interpreter routes: `test`, `run` (or shorthand `<PROMPT.md|STORY|.>`), `lint --remote`, `jobs`, and `mcp` reject bad flags with exit `2` before calling the Prompt Interpreter. `pdd test --retry-unresolved` fails closed with exit `2` before starting Node or touching the network, pointing callers to `pdd test --reconcile`, `pdd test --retry`, or `pdd test --lf`. `pdd test --lf` with `--fresh` or `--cache-clear` also fails closed with exit `2` before starting Node, pointing callers to `pdd test --lf` or `pdd test --cache-clear`. `pdd mcp` refuses an interactive terminal with exit `2` so terminals never hang. `test --target code`, `test --target both`, `test --blind-build`, `test --jit`, and `jit status|compile|invalidate` reject bad options with exit `2` before running.
 - Autopilot, accounts, and wrappers: `pdd autopilot` prints a lean offline guide pointing to `/autopilot`, `pdd install herdr`, and `pdd metrics`. `pdd install herdr` installs optional Herdr Mission-Control. Tool wrappers (`codex`, `claude`, `agy`), `accounts`, `metrics`, `update` (and quiet alias `upgrade`), and `request-access` return exit codes in `0..255`.
 - Quiet maintenance: on normal interactive non-JSON, non-discovery, non-setup/init/status/doctor/update/autopilot/tool runs, the CLI runs once-per-version user skill sync fail-open and may print the 24-hour cached release notice to `stderr` without changing `stdout` or the exit code.
 
 When `argument-parser.parseArgv` rejects invalid syntax, an unknown command, an unknown option, bad version flags, or a removed command word, `runPdd` does not raise a structured error object. It catches the refusal and returns a normal `{ exit_code: 2, stdout: "", stderr: "<message>\n" }` result with empty `stdout`, one newline-terminated guidance line on `stderr`, and zero calls to any file, skill, diagnostic, credential, dispatch, or Prompt Interpreter port.
 
 For example: `pdd statis` returns `{ exit_code: 2, stdout: "", stderr: "Unknown command \"statis\". Run pdd --help to see the commands.\n" }`. `pdd test --bogus` returns `exit_code: 2` and `stdout: ""`, naming `--bogus` on `stderr` without saying `Unknown command`. `pdd prompting` returns `exit_code: 2` and `stdout: ""`, naming `Unknown command` and `prompting` on `stderr`. `-VV extra`, `-VVV`, and `--version -VV` each return `exit_code: 2` and `stdout: ""`, mention `pdd --help` on `stderr`, and make zero external or interpreter calls.
+
+## Checking access during setup
+
+### `check_setup_access`
+
+**When a signed-in person runs setup and the service is unreachable, setup retries the status check before asking them to check again later.** It makes up to `3` GET attempts to `/v1/accounts/request-access` with `20` seconds per attempt. The `access.get` port takes `{ timeout_seconds: 20 }` and reports `{ status }`, using `offline` for a connection or timeout error. An HTTP response or invalid response ends the retry loop and keeps its own error message. Setup never retries the access request submission. Standalone `pdd request-access` and `pdd request-access --status` keep their existing behavior.
+
+For example, a timeout followed by an approved response returns `approved` after two attempts and prints `Prompt Interpreter access active.`. Three connection failures return `offline` and print `Couldn't check your access (no connection).` followed by guidance to run `pdd request-access --status`. A response with `rejected` prints `Prompt Interpreter access: not approved.` and keeps the guidance to update the request.
 
 ## Printing help offline
 

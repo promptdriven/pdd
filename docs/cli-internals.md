@@ -12,7 +12,7 @@ Each section gives the architecture and exact rules of one area: workspace crate
 | Autopilot | [Workflow configuration and playbooks](#workflow-configuration-workflowmd-and-playbooks) · [Execution pipeline and trust boundaries](#tick-pipeline-worktrees-and-trust-boundaries) · [Local state and personal profile](#post-merge-circuit-breaker-and-local-state) · [GitHub API budget](#github-api-budget) |
 | Accounts | [Machine and account health](#machine-and-account-health) · [Cloud accounts](#cloud-accounts) |
 | Tests, cards and lint | [What a check sends](#what-a-check-sends) · [Tests on the Prompt Interpreter](#tests-on-the-pdd-interpreter) · [Code targets](#code-targets) · [Cache and reuse](#cache-and-reuse) · [Waits, limits and results](#waits-limits-and-results) · [Lint rules and screen checks](#lint-rules-and-screen-checks) · [Prompt SVG cards](#prompt-svg-cards) · [Prompt coverage](#prompt-coverage-and-native-only-declarations) · [Explain resource bindings](#explain-resource-bindings) · [Inspect a call cap](#inspect-a-call-cap-before-paid-work) |
-| Prompt Interpreter | [Run a prompt or Story interactively](#run-a-prompt-or-story-interactively) · [Use your program for real](#use-your-program-for-real) · [Ask your agent](#ask-your-agent-in-the-prompt-interpreter) · [Many accounts](#many-accounts) · [Sessions, serving and waiting](#sessions-serving-and-waiting) · [Whole-product journeys](#whole-product-prompt-interpreter) · [Prompt Interpreter MCP tools](#try-tools-for-your-agent) |
+| Prompt Interpreter | [Run a prompt or Story interactively](#run-a-prompt-or-story-interactively) · [Use your program for real](#use-your-program-for-real) · [Named agent launchers](#many-accounts) · [Sessions, serving and waiting](#sessions-serving-and-waiting) · [Whole-product journeys](#whole-product-prompt-interpreter) · [Prompt Interpreter MCP tools](#try-tools-for-your-agent) |
 | Other | [Shared records](#shared-records) · [Prompt review and approvals](#prompt-review-and-approvals) · [Version details](#version-details) · [Formal-to-vector export](#formal-to-vector-export) |
 
 ## Rust workspace and runtime architecture
@@ -48,11 +48,13 @@ Only `pdd test`, `pdd lint --remote`, `pdd run <PROMPT.md|STORY|.>` (and shortha
 
 ## Setup, skills and health checks
 
-`pdd setup [--yes] [--skills-dir PATH] [--skip-repo]` embeds `skills/pdd/` and `skills/autopilot/` directly into `crates/pdd-setup/src/skills/bundled.rs` via `include_str!` and copies them to user-global skill folders: `~/.agents/skills` (Codex and Gemini CLI), `~/.claude/skills` (or absolute `$CLAUDE_CONFIG_DIR/skills`, skipping duplicate copies when the Claude Code plugin is detected in `installed_plugins.json`), and `~/.gemini/skills` + `~/.gemini/config/skills` when Antigravity (`agy` on `PATH`, `~/.gemini/antigravity-cli`, `~/.gemini/config/mcp_config.json`, or existing PDD skills in either Antigravity skill folder) is detected. Pass `--skills-dir PATH` to target a custom skill folder. Setup also syncs existing PDD-managed folders in `~/.codex/skills` and `$CODEX_HOME/skills`.
+`pdd setup [--yes] [--agent LIST] [--prompt-space] [--skills-dir PATH] [--skip-repo]` embeds `skills/pdd/` and `skills/autopilot/` directly into `crates/pdd-setup/src/skills/bundled.rs` via `include_str!` and copies them to user-global skill folders: `~/.agents/skills` (Codex and Gemini CLI), `~/.claude/skills` (or absolute `$CLAUDE_CONFIG_DIR/skills`, skipping duplicate copies when the Claude Code plugin is detected in `installed_plugins.json`), and `~/.gemini/skills` + `~/.gemini/config/skills` when Antigravity (`agy` on `PATH`, `~/.gemini/antigravity-cli`, `~/.gemini/config/mcp_config.json`, or existing PDD skills in either Antigravity skill folder) is detected. Pass `--skills-dir PATH` to target a custom skill folder. Setup also syncs existing PDD-managed folders in `~/.codex/skills` and `$CODEX_HOME/skills`.
+
+Normal setup applies the machine-wide Prompt Space block for detected agents with terminal confirmation or `--yes`, at any access status. For dotfile symlinks, setup preserves the link and updates the regular file it points to when you own that file. A failure reports the affected path and its fix while setup continues with the other agents. The access status check retries connection errors up to three attempts and leaves `pdd request-access --status` under Next if it still cannot connect.
 
 `pdd setup`, `pdd update`, and the once-per-version automatic sync on normal CLI commands recognize real PDD-managed folders carrying `.pdd-skill.json` or `pdd-skills:` frontmatter, replacing older or same-version differing copies with a `.pdd-skill.json`-marked copy, adding missing bundled skills, removing PDD-managed retired split skills, and unlinking dangling retired symlinks or retired symlinks pointing into another user agent skill directory. Do not hand-edit PDD-managed folders; unrelated custom skills, unmarked folders without `pdd-skills:` frontmatter, and symlinks pointing into developer git checkouts are never touched.
 
-Setup shows a per-agent summary of planned PDD MCP configuration changes for detected Codex, Claude Code, Gemini CLI, and Antigravity (`agy`) configs, then asks once (`[y/N/d]`, where `d` prints the raw TOML/JSON preview). `--yes` applies MCP registration without prompting; internal `--update` refreshes only already-registered stale PDD entries silently and skips unregistered agents; non-interactive runs without `--yes` skip MCP writes safely. Empty JSON agent configs initialize cleanly as `{}` while preserving permissions. Registrations pin the running `pdd` binary path and update stale entries in place while preserving unrelated keys and formatting:
+Setup shows a per-agent summary of planned PDD MCP configuration changes for detected Codex, Claude Code, Gemini CLI, and Antigravity (`agy`) configs, then asks once (`[y/N/d]`, where `d` prints the raw TOML/JSON preview). `--yes` applies MCP registration without prompting, as it answers every machine setup question; internal `--update` refreshes only already-registered stale PDD entries silently and skips unregistered agents; non-interactive runs without `--yes` skip MCP writes safely. Empty JSON agent configs initialize cleanly as `{}` while preserving permissions. Registrations pin the running `pdd` binary path and update stale entries in place while preserving unrelated keys and formatting:
 
 - **Codex:** `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), `mcp_servers.pdd` with `default_tools_approval_mode = "approve"`.
 - **Claude Code:** `mcpServers.pdd` in its configuration.
@@ -248,7 +250,7 @@ For `pdd test --target code`, root `pdd.json` binds entry prompts under `code.ta
 
 ### Cache and reuse
 
-Ordinary `pdd test` reuses complete unchanged Story passes from the Git-ignored `.pdd/cache/test/` folder (showing previous pass time and zero AI calls). `pdd test --lf` selects the last known failures in scope. `pdd test --cache-clear` clears local cache reuse and runs the selected scope again. `pdd test --fresh` bypasses both local cache reuse and server-side saved answers (`fresh: true`).
+Ordinary `pdd test` reuses complete unchanged Story passes from the Git-ignored `.pdd/cache/test/` folder (showing previous pass time and zero AI calls). `pdd test --lf` selects the last known failures in scope. `pdd test --cache-clear` clears `.pdd/cache/test/` and requests fresh interpreter checks (`fresh: true`). `pdd test --fresh` does the same as `--cache-clear` (also with `--affected` and `--journeys`). `pdd test --lf` with `--fresh` or `--cache-clear` exits `2`, because clearing the cache would drop `--lf`.
 
 Reuse is keyed on reached call targets, exact authored bytes, interpreter origin, call budget, `pdd` version, and the interpreter build and requested model reported by job answers. Passes older than seven days, passes from a different build or model, overlapping concurrent runs, or runs in CI (`CI` set to anything other than empty, `0`, or `false`) execute fresh. Stories using the real clock or AI-played fakes always run fresh; deterministic simulation bindings and fixed ISO-8601/numeric clock values allow reuse.
 
@@ -264,10 +266,10 @@ pdd lint && pdd test --files STORY && pdd test STORY
 
 After the summary table, `pdd test` prints one `Prompt tests` line per Story suitable for PR descriptions, for example `Prompt tests (place-order): ✓ 4 of 4 criteria · 11/11 checks · 2 AI calls`.
 
-- **Call limits:** A new Prompt Interpreter session defaults to 400 calls. Both `pdd test --max-calls N` and `pdd run ... --max-calls N` accept `1` through `1000`. Checks default to 12 calls per step (at least 18, at most 1000). Use `--max-total-calls N` (`1..999999`) to bound total calls across a batch.
+- **Call limits:** A new Prompt Interpreter session defaults to 400 calls. Both `pdd test --max-calls N` and `pdd run ... --max-calls N` accept `1` through `1000`. When `--max-calls` is omitted on `pdd test`, default call caps are owned by the interpreter service. Use `--max-total-calls N` (`1..999999`) to bound total calls across a batch.
 - **Waits and timeouts:** `pdd test` and `pdd test --read BATCH` wait until every Story finishes unless bounded by `--timeout MIN` (per-Story wait), `--batch-timeout MIN` (whole-batch wait), or `--maintenance-timeout SEC` (`--fail-fast` stops immediately on announced maintenance). On interruption (exit `3`), run the printed `pdd test --read` recovery command once — never poll in a tight loop or resend blindly.
 - **Local concurrency & upload caps:** Set `PDD_MAX_JOBS` to a positive integer to enforce a machine-wide local slot cap across repositories and worktrees. Source uploads default to at most 8 concurrent unanswered POSTs (`PDD_MAX_UPLOADS` overrides this local laptop connection limit).
-- **Capacity, restarts, and retries:** Before submitting, PDD checks capacity and announced maintenance windows and queues cleanly within the caller wait budget. If a service restart interrupts a check, PDD performs at most one automatic replacement attempt (opt out with `--no-restart-replacement`). `pdd test --retry BATCH` retries only confirmed unstarted checks from a saved batch; `pdd test --retry-unresolved BATCH` reconciles expired reservations and re-runs non-passed scenarios; `pdd test --reconcile` / `--reconcile-stale` settle prior reservations read-only without replaying checks.
+- **Capacity, restarts, and retries:** Before submitting, PDD checks capacity and announced maintenance windows and queues cleanly within the caller wait budget. If a service restart interrupts a check, PDD performs at most one automatic replacement attempt (opt out with `--no-restart-replacement`). `pdd test --retry BATCH` retries only confirmed unstarted checks from a saved batch; `pdd test --reconcile` / `--reconcile-stale` settle prior reservations read-only without replaying checks.
 - **Result states:** Checks report `waiting`, `sent`, `passed`, `failed`, `refused`, `partial`, or `not run`. Every non-`passed` outcome carries an explicit reason code. Only `passed` is a full pass.
 - **Access & version errors (exit `5`):** Uninvited logins, unapproved accounts, temporary PDD Cloud verification hiccups, or outdated CLI versions stop cleanly with exit `5` and remediation text.
 
@@ -325,10 +327,10 @@ Run `pdd lint --remote STORY --max-calls 25` to inspect a selected call cap with
 
 - **UI screen:** opens the Prompt Interpreter Screen page rendered from prose and `views/*.ui.svg`.
 - **CLI tool:** opens a shell with your prompt command on `PATH` (or prints the `PATH` line with `--cli`).
-- **HTTP API:** serves declared routes on `127.0.0.1:8080` (`--serve [PORT]`).
+- **HTTP API:** serves declared routes on `127.0.0.1:8080` (`--serve [PORT]`, port `0..65535`; `0` picks an ephemeral port).
 - **Typed logic:** opens the browser Form tab (`--tab call`) or runs directly when positional arguments follow `<PROMPT.md>`.
 
-Sessions expire after 24 hours or when stopped with `pdd run --stop [STORY|PROMPT.md]`. While `pdd run` waits in your terminal, cases saved in the Prompt Interpreter append directly to the Story's test file. Use `--no-open` to print the link without launching a browser, `--no-wait` to return immediately, `--new` to start a fresh session after prompt edits, and `--fresh` to bypass saved answer caches. Never commit or paste Prompt Interpreter links (`.../s/...`) into PRs, issues, or files.
+Sessions expire after 24 hours or when stopped with `pdd run --stop [STORY|PROMPT.md]`. Sessions auto-refresh when prompts change. While `pdd run` waits in an interactive terminal, cases saved in the Prompt Interpreter append directly to the Story's test file. Use `--no-open` to print the link without launching a browser, `--no-wait` to skip waiting for saved cases in interactive terminals, `--new` to force a separate session, and `--fresh` to bypass saved answer caches. Never commit or paste Prompt Interpreter links (`.../s/...`) into PRs, issues, or files.
 
 ## Use your program for real
 
@@ -336,9 +338,7 @@ Run a CLI prompt directly (`pdd run prompts/tipjar.prompt.md split 100 --people 
 
 For HTTP prompts, run `pdd run <story> --serve 8080` and test with `curl`. Listeners bind to `127.0.0.1` by default; opt-in `--allow-origins CSV`, `--trust-proxy`, and `--serve-token TOKEN` (with optional `--serve-header NAME`) support cross-origin, local tunnel, or token-gated testing. Unknown routes return `404`.
 
-## Ask your agent in the Prompt Interpreter
-
-Running `pdd run STORY` in an interactive terminal bridges the Prompt Interpreter's **Ask your agent** panel to your local **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** account (pass `--agent NAME` to choose explicitly, or `--no-wait` to skip the bridge). Chat uses your local agent allowance and runs strictly read-only; the agent cannot edit files on disk.
+## Named agent launchers
 
 <a id="many-accounts"></a>
 Configure named agent launchers in `~/.config/pdd/agents.json` (repository `.pdd/agents.json` files are ignored):
@@ -353,7 +353,7 @@ Configure named agent launchers in `~/.config/pdd/agents.json` (repository `.pdd
 }
 ```
 
-Use `pdd run my-story --agent "Codex (account-b)"` or pick a launcher in the UI. `command` must be an executable program or wrapper script (not a shell alias or function) because PDD starts it without shell startup files. Leading `~` expands in paths and env values; commands and env stay local on your machine. Diagnostics with secrets scrubbed are written to `~/.pdd/runtime/agent-chat.log`.
+Select a named launcher with `pdd lint --ai --provider "Codex (account-b)"`. `command` must be an executable program or wrapper script (not a shell alias or function) because PDD starts it without shell startup files. Leading `~` expands in paths and env values; commands and env stay local on your machine.
 
 ## Sessions, serving and waiting
 

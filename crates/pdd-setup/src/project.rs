@@ -1,13 +1,15 @@
 // Prompt: prompts/cli/project-setup.prompt.md
 
+use pdd_infra::fs_safe::open_options_mode;
 use pdd_infra::fs_safe::read_json_object_quiet;
-use pdd_infra::fs_safe::{open_options_mode, set_unix_mode};
 use pdd_infra::git::git_root;
 use pdd_infra::subprocess::lookup_env_ci;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+mod global_file;
 
 const START: &str = "<!-- pdd:start -->";
 const END: &str = "<!-- pdd:end -->";
@@ -16,8 +18,10 @@ pub const GITATTRIBUTES_PROMPT_SVG_RULE: &str = "*.prompt.svg linguist-generated
 
 pub const PDD_BLOCK: &str = concat!(
     "<!-- pdd:start -->\n",
-    "In ordinary coding-agent chats, start new features and behavior changes in Prompt Space. Author or update the owning English `.prompt.md` and Story cases. Run `pdd lint` and the applicable prompt checks or preview, show the results, and wait for the user's approval before writing implementation code. If checks fail or are unavailable, stop and report what is blocked unless the user explicitly opts out.\n",
-    "After approval, move into Code Space. Verify the implementation against the same Story cases and repository checks. Follow the installed `pdd` skill as the canonical workflow. Invoke `$pdd` in Codex or `/pdd` in Claude Code, Gemini, and Antigravity.\n",
+    "Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.\n",
+    "Author or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\n",
+    "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\n",
+    "Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).\n",
     "<!-- pdd:end -->",
 );
 
@@ -217,7 +221,13 @@ fn write_atomic_regular(file: &Path, content: &[u8], mode: u32) -> Result<(), St
     })?;
     let res = (|| -> std::io::Result<()> {
         f.write_all(content)?;
-        set_unix_mode(&tmp, mode)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
         drop(f);
         fs::rename(&tmp, file)
     })();
@@ -269,6 +279,10 @@ fn metadata_mode(meta: &fs::Metadata) -> u32 {
 }
 
 fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> {
+    instruction_content(old).ok_or_else(|| marker_error(file))
+}
+
+fn instruction_content(old: &[u8]) -> Option<Vec<u8>> {
     let mut start = None;
     let mut end = None;
     let mut offset = 0;
@@ -285,7 +299,7 @@ fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> 
             false
         };
         if duplicate {
-            return Err(marker_error(file));
+            return None;
         }
         offset += raw_line.len();
     }
@@ -318,9 +332,9 @@ fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> 
             text.extend(block.as_bytes());
             text.extend(&old[end..]);
         }
-        _ => return Err(marker_error(file)),
+        _ => return None,
     }
-    Ok(text)
+    Some(text)
 }
 
 fn marker_error(file: &Path) -> String {
@@ -595,4 +609,89 @@ pub fn init_project_with_env(
 pub fn init_project(cwd: &Path) -> Result<InitProjectOutcome, String> {
     let env: BTreeMap<String, String> = std::env::vars().collect();
     init_project_with_env(cwd, &env)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalPromptSpaceOutcome {
+    pub updated_files: Vec<PathBuf>,
+    pub unchanged_files: Vec<PathBuf>,
+    pub errors: Vec<GlobalInstructionError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalInstructionError {
+    pub path: PathBuf,
+    pub reason: String,
+    pub fix: &'static str,
+}
+
+/// Resolve the global user-level instruction files strictly for detected coding agents.
+///
+/// Mapping:
+/// - `codex` -> `$CODEX_HOME/AGENTS.md` (when absolute) or `<home>/.codex/AGENTS.md`
+/// - `claude` -> `$CLAUDE_CONFIG_DIR/CLAUDE.md` (when absolute) or `<home>/.claude/CLAUDE.md`
+/// - `gemini` / `agy` -> `<home>/.gemini/GEMINI.md`
+pub fn global_prompt_space_targets(
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    detected_agents: &[&str],
+) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    let codex_home = crate::skills::parse_abs_env_path(env, "CODEX_HOME");
+    let claude_config_dir = crate::skills::parse_abs_env_path(env, "CLAUDE_CONFIG_DIR");
+    let has_home = !home.as_os_str().is_empty();
+
+    let mut push_unique = |path: PathBuf| {
+        if seen.insert(path.clone()) {
+            targets.push(path);
+        }
+    };
+
+    for &agent in detected_agents {
+        match agent {
+            "codex" => {
+                if let Some(ref ch) = codex_home {
+                    push_unique(ch.join("AGENTS.md"));
+                } else if has_home {
+                    push_unique(home.join(".codex").join("AGENTS.md"));
+                }
+            }
+            "claude" => {
+                if let Some(ref cc) = claude_config_dir {
+                    push_unique(cc.join("CLAUDE.md"));
+                } else if has_home {
+                    push_unique(home.join(".claude").join("CLAUDE.md"));
+                }
+            }
+            "gemini" | "agy" if has_home => {
+                push_unique(home.join(".gemini").join("GEMINI.md"));
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
+/// Insert or update the block independently for each detected agent.
+pub fn apply_global_prompt_space_default(
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    detected_agents: &[&str],
+) -> GlobalPromptSpaceOutcome {
+    let mut outcome = GlobalPromptSpaceOutcome {
+        updated_files: Vec::new(),
+        unchanged_files: Vec::new(),
+        errors: Vec::new(),
+    };
+    for path in global_prompt_space_targets(home, env, detected_agents) {
+        match global_file::update(&path) {
+            Ok(true) => outcome.updated_files.push(path),
+            Ok(false) => outcome.unchanged_files.push(path),
+            Err((reason, fix)) => outcome
+                .errors
+                .push(GlobalInstructionError { path, reason, fix }),
+        }
+    }
+    outcome
 }

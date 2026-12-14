@@ -1293,7 +1293,9 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
         .env_clear()
         .env("HOME", &home_dir)
         .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
-        .env("PDD_NO_UPDATE_CHECK", "1");
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        // A real PATH may lack gh or Node 22; --yes must not install packages on this machine.
+        .env("PDD_SETUP_NO_INSTALL", "1");
     let setup_out = run_standalone(&mut setup_cmd);
     assert_eq!(
         setup_out.status.code(),

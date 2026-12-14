@@ -524,10 +524,20 @@ pub fn cloud_accounts_request(
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
                 let raw_text = resp.text().unwrap_or_default();
-                let parsed: Option<Value> = if raw_text.trim().is_empty() {
+                let detail = raw_text.trim();
+                let credentials_route_404 = status == 404
+                    && upper_method == "POST"
+                    && pathname_only.ends_with("/credentials");
+                let parsed: Option<Value> = if detail.is_empty() {
                     None
                 } else {
-                    serde_json::from_str(&raw_text).ok()
+                    serde_json::from_str(&raw_text).ok().or_else(|| {
+                        // Older gateways may return a plain-text 404 for the credentials route.
+                        (credentials_route_404
+                            && detail.len() <= 256
+                            && !detail.chars().any(char::is_control))
+                        .then(|| json!({"detail": detail}))
+                    })
                 };
                 if let Some(ref p) = parsed {
                     remember_lease_secrets(p);
@@ -548,7 +558,12 @@ pub fn cloud_accounts_request(
                 };
                 let error = CloudAccountsError::new(full_message, code)
                     .with_status(status)
-                    .with_payload(payload);
+                    // Flattening detail can hide conflicting top-level error fields.
+                    .with_payload(if credentials_route_404 {
+                        parsed.clone()
+                    } else {
+                        payload
+                    });
                 (Some(status), parsed, retry_after, None, error)
             }
             Err(err) => {
@@ -793,6 +808,35 @@ pub fn reset_cloud_account_usage(
         &format!("/v1/accounts/{}/reset", encode_path_segment(trimmed)),
         &CloudRequestOptions {
             body: Some(&body),
+            cwd,
+            env,
+            timeout_ms: effective_timeout,
+            max_retries: Some(0),
+            deadline_ms: None,
+        },
+    )
+}
+
+pub fn update_cloud_account_policy(
+    account_id: &str,
+    patch: &Value,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: i64,
+) -> Result<Value, CloudAccountsError> {
+    let trimmed = account_id.trim();
+    if trimmed.is_empty() {
+        return Err(CloudAccountsError::new(
+            "Account ID is required to update account policy.",
+            "invalid_argument",
+        ));
+    }
+    let effective_timeout = if timeout_ms > 0 { timeout_ms } else { 20_000 };
+    cloud_accounts_request(
+        "PATCH",
+        &format!("/v1/accounts/{}/policy", encode_path_segment(trimmed)),
+        &CloudRequestOptions {
+            body: Some(patch),
             cwd,
             env,
             timeout_ms: effective_timeout,

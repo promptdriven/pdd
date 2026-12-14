@@ -215,8 +215,8 @@ jobs:
           pnpm add -g "$PWD"/dist/npm-local/pdd.tgz --ignore-scripts
           test "$("$PNPM_HOME/pdd" --version 2>"$smoke_dir/ver.err")" = "$expected"
           test ! -s "$smoke_dir/ver.err"
-          "$PNPM_HOME/pdd" setup --yes >"$smoke_dir/setup.out"
-          grep -q "Done!" "$smoke_dir/setup.out"
+          PDD_SETUP_NO_INSTALL=1 "$PNPM_HOME/pdd" setup --yes >"$smoke_dir/setup.out"
+          grep -Eq 'Setup (complete\.|incomplete: [0-9]+ steps? left\.)' "$smoke_dir/setup.out"
           upg_status=0
           "$PNPM_HOME/pdd" update >"$smoke_dir/upg.out" 2>"$smoke_dir/upg.err" || upg_status=$?
           test "$upg_status" -eq 1

@@ -24,6 +24,9 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 | `materialize_local_claude_auth` | `{ lease, env }` | `{ settings_path }` | `invalid_lease`, `symlink_refused` | `fs.write` |
 | `prepare_cloud_step_execution` | `{ lease, base_env }` | `{ env, extra_args: text[], overlay_dir, cleanup }` | `invalid_lease` | `fs.write` |
 | `classify_rate_limit_failure` | `{ text, usage_windows? }` | `{ classification: "burst_rate_limit" \| "quota_exhausted" \| "none" }` | — | `codex-limits.parse_codex_usage_windows` |
+| `is_reauth_required_error` | `{ code, message, status, payload? }` | Boolean | — | — |
+| `is_reauth_required_text` | `{ text }` | Boolean | — | — |
+| `classify_codex_exec_failure_stderr` | `{ stderr_text }` | Failure match with a report code, or null | — | — |
 | `select_pool_login` | [AccountPool](../../contracts/accounts.md#accountpool) | `{ state, login?, reset_at?, unavailable }` | `invalid_pool` | `fs.read`, `codex-limits.read_codex_limits` |
 
 ## Shared state
@@ -32,7 +35,7 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 
 ## External ports
 
-- `http.request`
+- `http.request` takes the absolute request `url`, HTTP `method`, optional `body` and request headers. It returns the HTTP `status` and response `body`.
 - `credentials.read_token`
 - `fs.read`
 - `fs.write`
@@ -70,7 +73,7 @@ Make at most `1` retry (or `0` when `max_retries` is `0`), waiting `Retry-After`
 |---|---|
 | `GET` (any path) | timeout or abort, network error, `502`, `503`, `504`, or `500` with `"retryable": true` |
 | `POST /v1/accounts/lease` | `503`, or `500` with `"retryable": true` only (never on timeout, `502`, or `504` because repeating a lease call can create a second lease) |
-| Any other call (heartbeat, release, reset) | Never |
+| Any other call (heartbeat, release, reset, policy patch) | Never |
 
 It says no when:
 
@@ -83,7 +86,7 @@ For example: `POST /v1/accounts/lease` times out after `15000` ms. Because lease
 
 ### `lease_cloud_account`
 
-Requests an active PDD Cloud lease for `codex`, `claude`, or `agy` using only accepted schema fields: `provider`, `current_account_id`, `preferred_label`, `skip_account_ids`, `machine_label`, `holder_id`, `auto_rotate`, `allow_cooling` (set only alongside explicit `preferred_label`), and `allow_provider_fallback`. **Cloud seats stay pinned to `current_account_id` until a 5-hour or 7-day window reaches `100%` or hard quota exhaustion, and every leased secret is registered with `rememberSecrets`.**
+Requests an active PDD Cloud lease for `codex`, `claude`, or `agy` using only accepted schema fields: `provider`, `current_account_id`, `preferred_label`, `skip_account_ids`, `machine_label`, `holder_id`, `auto_rotate`, `allow_cooling` (set only alongside explicit `preferred_label`), `allow_paid_credits` (optional explicit opt-in or veto), and `allow_provider_fallback`. **Cloud seats stay pinned to `current_account_id` until a 5-hour or 7-day window reaches `100%` or hard quota exhaustion, and every leased secret is registered with `rememberSecrets`.** When saving active metadata in `accounts-state.json`, never inherit `auto_rotate: false` or `pinned_while_cooling` across account switches, and normalize non-boolean `pinned_while_cooling` markers to `null`. When batch selection receives a lease with `funding.tier == "paid_credits"` or `billing_mode == "paid_credits"`, accept it cleanly even when included quota percentages are at `100%` instead of skipping or reporting `limit_reached: true`.
 
 It says no when:
 
@@ -139,9 +142,26 @@ Distinguishes short burst throttling from true quota exhaustion using error `tex
 
 - True quota exhaustion or a window at `100%` classifies as `"quota_exhausted"`.
 - Non-rate-limit failures classify as `"none"`.
-- Explicit upstream reauth codes (`token_revoked`, `invalid_grant`, `refresh_token_reused`, `oauth_not_allowed_for_organization`, `reauth_required`) mark the seat `reauth_required` in non-secret `accounts-state.json` and skip it, whereas borrower `gateway_grant_revoked` or `share_revoked` rotates cleanly without tainting the seat.
+- Confirmed upstream codes such as `token_revoked`, `invalid_grant`, `refresh_token_reused`, `refresh_token_invalidated`, `oauth_not_allowed_for_organization`, and `reauth_required` mark the seat `reauth_required` in non-secret `accounts-state.json` and skip the seat. Borrower codes `gateway_grant_revoked` and `share_revoked` rotate without marking the seat.
+- Match current codes in structured error fields and actual provider error lines. The supported provider prefixes are `agy`, `codex`, and `claude`, each optionally followed by `_oauth`. For example, `agy_oauth_invalid_grant` and `codex_reauth_required` qualify. Diagnostic fields such as `previous_error` and replies with transient HTTP `429` or `5xx` status leave the seat's reauth classification alone.
+- When `last_refresh_error` is absent, `null`, or blank, a confirmed sign-in renewal clears the mark. If Cloud reported a renewal time alongside the rejection, a later valid renewal must be strictly newer than that Cloud time. Otherwise it must be more than two minutes after the local mark to allow for clock skew. A renewal more than 30 seconds ahead of the current workstation time is ineligible. A quota check alone gives no recovery evidence. For example, when this machine marks a seat at 11:30 and Cloud reports 10:00 as its last renewal, Cloud's later 11:29 renewal can clear the mark even though its clock is behind.
+- When Cloud accepts credentials for a seat, clear that seat's local sign-in mark and retire its saved `reauth_required` status. Keep the cooling pin for the same seat while it is still cooling.
 
 For example: Codex hits HTTP `429` while its 5-hour window is `35%` and its 7-day window is `60%`. `classify_rate_limit_failure` returns `{ classification: "burst_rate_limit" }` so the session stays on the same seat.
+
+### `is_reauth_required_error`
+
+**An upstream Cloud error with code `refresh_token_invalidated` requires fresh sign-in and returns `true`, even with HTTP `400`.** Treat it like `refresh_token_reused`, `refresh_token_expired`, `token_revoked`, `invalid_grant`, `oauth_not_allowed_for_organization`, and `reauth_required`.
+
+Use the current error code and structured current error fields. HTTP `429` and `5xx` leave the seat’s reauth classification alone. For example, HTTP `503` with `service_unavailable` or HTTP `429` with `rate_limit_exceeded` each returns `false` when only `previous_error` contains `refresh_token_invalidated`.
+
+### `is_reauth_required_text`
+
+**The error text `OAuth error: refresh_token_invalidated` returns `true`.** The same explicit reauth codes count when they appear in provider error text.
+
+### `classify_codex_exec_failure_stderr`
+
+**When `codex exec` writes `OAuth error: refresh_token_invalidated` to stderr, the match reports `code: "reauth_required"`.** The seat needs a fresh sign-in.
 
 ### `select_pool_login`
 

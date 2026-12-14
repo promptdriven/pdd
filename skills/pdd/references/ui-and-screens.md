@@ -59,6 +59,6 @@ timer: 1000ms
 
 ## 4. Run and test the screen
 
-- Run the screen live on the Prompt Interpreter with `pdd prompts/<app>.prompt.md --page` (add `--new` after a prompt change, or `--no-open --no-wait` for headless checks; `pdd mcp` also exposes interactive tools when asked).
+- Run the screen live on the Prompt Interpreter with `pdd prompts/<app>.prompt.md --page` (sessions refresh on their own after prompt edits; on a headless machine add `--no-open` to print the URL instead of opening a browser, and do not re-run with `--no-wait` in a loop; `pdd mcp` also exposes interactive tools when asked).
 - A Story opens the screen with a `render` step and sends each click, key, form or timer tick as a `handle_event` step ([stories.md](stories.md)).
 - Keep Prompt Interpreter URLs private and never invent expected values ([SKILL.md](../SKILL.md) Step 3).

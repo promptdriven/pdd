@@ -317,6 +317,7 @@ pub(super) struct CodexExecRunContext<'a> {
     pub env: &'a BTreeMap<String, String>,
     pub passthrough_env: &'a BTreeMap<String, String>,
     pub auto_fail_open: bool,
+    pub allow_paid_credits: Option<bool>,
     pub sig_guard: &'a WrapperSignalGuard,
 }
 
@@ -489,6 +490,7 @@ pub(super) fn run_codex_exec_with_failover(
             Some(ctx.codex_bin),
             &skip_account_ids,
             true,
+            ctx.allow_paid_credits,
         ) {
             Ok(next_session) => {
                 let next_label = seat_display_label(&next_session);
@@ -499,6 +501,12 @@ pub(super) fn run_codex_exec_with_failover(
                     &[],
                 );
                 let _ = writeln!(stderr, "{notice}");
+                if next_session.is_paid_credits() {
+                    let paid_notice = crate::leases::format_paid_credits_launch_notice(
+                        next_session.label().or(next_session.account_id()),
+                    );
+                    let _ = writeln!(stderr, "{paid_notice}");
+                }
                 let _ = stderr.flush();
                 session = next_session;
             }

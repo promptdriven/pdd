@@ -516,3 +516,52 @@ pub fn scrypt_derive(
     }
     pbkdf2_hmac_sha256_iter1(password, &b, dk_len)
 }
+
+/// Strip ANSI CSI escape sequences and ASCII control characters, collapsing whitespace into
+/// single spaces so untrusted labels/logins can never inject terminal escapes or extra lines.
+pub fn sanitize_inline_text(value: Option<&str>) -> String {
+    let Some(raw) = value else {
+        return String::new();
+    };
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let code = chars[i] as u32;
+        if code == 0x1b && chars.get(i + 1).is_some_and(|&c| c as u32 == 0x5b) {
+            i += 2;
+            while i < chars.len() {
+                let c = chars[i] as u32;
+                i += 1;
+                if (0x40..=0x7e).contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if code < 0x20 || code == 0x7f {
+            out.push(' ');
+        } else {
+            out.push(chars[i]);
+        }
+        i += 1;
+    }
+    let mut collapsed = String::with_capacity(out.len());
+    let mut in_space = false;
+    for ch in out.trim().chars() {
+        if ch.is_whitespace() {
+            if !in_space {
+                collapsed.push(' ');
+                in_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            in_space = false;
+        }
+    }
+    collapsed
+}
+
+pub fn sanitize_status_text(value: Option<&str>) -> String {
+    sanitize_inline_text(value)
+}

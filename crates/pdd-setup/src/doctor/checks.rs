@@ -8,7 +8,7 @@ use crate::install::path_diag::{
 use crate::skills::bundled::{digest_dir, load_bundled_skills};
 use crate::skills::{
     canonical_path, default_primary_skill_root, executable_on_path, has_antigravity_install,
-    has_claude_plugin_install, has_skill, parse_abs_env_path, resolve_claude_base,
+    has_claude_code_install, has_claude_plugin_install, has_skill, parse_abs_env_path,
     skill_frontmatter_version, user_skill_roots, SkillAgent, PDD_SKILL_NAMES, RETIRED_SKILL_NAMES,
     SKILL_MARKER,
 };
@@ -284,19 +284,13 @@ pub(super) fn check_skills_health(
 
     let home_path_raw = Path::new(home);
     let home_path = (!home.is_empty()).then_some(home_path_raw);
-    let claude_base = resolve_claude_base(home_path_raw, claude_config_dir.as_deref());
     let claude_plugin = has_claude_plugin_install(home_path_raw, claude_config_dir.as_deref())
         .map(|p| p.to_string_lossy().into_owned());
 
     let agy_detected = has_antigravity_install(home_path_raw, env);
     let gemini_detected = home_path.is_some_and(|h| h.join(".gemini/settings.json").exists())
         || executable_on_path("gemini", env);
-    let claude_detected = claude_base.as_ref().is_some_and(|b| b.exists())
-        || claude_config_dir
-            .as_ref()
-            .is_some_and(|d| d.join(".claude.json").exists())
-        || home_path.is_some_and(|h| h.join(".claude.json").exists())
-        || executable_on_path("claude", env);
+    let claude_detected = has_claude_code_install(home_path_raw, claude_config_dir.as_deref(), env);
     let codex_base = codex_home
         .clone()
         .or_else(|| home_path.map(|h| h.join(".codex")));
@@ -540,7 +534,7 @@ pub(super) fn check_skills_health(
                 .partition(|(_, state, _, _)| state == "newer");
 
             let newer_rem = if !newer_details.is_empty() {
-                add_rem("pdd upgrade");
+                add_rem("pdd update");
                 let short_root = clean_diag_text(&shorten_home_path(&root_str, Some(home)));
                 for (name, _, ver_opt, _) in &newer_details {
                     let installed_version = ver_opt
@@ -568,7 +562,7 @@ pub(super) fn check_skills_health(
                         group.roots.push(short_root.clone());
                     }
                 }
-                Some("pdd upgrade".to_string())
+                Some("pdd update".to_string())
             } else {
                 None
             };
@@ -692,7 +686,7 @@ pub(super) fn check_skills_health(
                 group.installed_version,
             ),
             path: Some(group.first_raw_root),
-            remediation: Some("pdd upgrade".to_string()),
+            remediation: Some("pdd update".to_string()),
         });
     }
 
@@ -865,10 +859,11 @@ pub(super) fn check_mcp_health(
         }
     }
     if let Some(cf) = claude_file {
-        if claude_dir.as_ref().is_some_and(|d| d.exists())
-            || cf.exists()
-            || executable_on_path("claude", env)
-        {
+        if has_claude_code_install(
+            home_path.unwrap_or_else(|| Path::new("")),
+            claude_env.as_deref(),
+            env,
+        ) {
             let boundary = if claude_env.is_some() {
                 claude_dir.clone().unwrap_or_else(|| cf.clone())
             } else {

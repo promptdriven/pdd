@@ -52,7 +52,7 @@ Alex runs `pdd codex` in `~/work/api`. The launcher parses his arguments, acquir
 
 **Separates leading PDD wrapper flags from Codex arguments and routes local offline commands without acquiring a Cloud lease.**
 
-It accepts leading `--account LABEL` and `--pdd-help` only before the first non-option token or `--`. In `pdd codex` subcommand mode, it keeps the entire remainder verbatim after leading PDD flags, including `--`.
+It accepts leading `--account LABEL`, `--allow-credits`, `--no-credits`, and `--pdd-help` only before the first non-option token or `--`, forwarding `allow_paid_credits` on lease requests when specified. In `pdd codex` subcommand mode, it keeps the entire remainder verbatim after leading PDD flags, including `--`.
 
 - Local `--version`, `-V`, `--help`, `-h`, `help`, `completion`, and bare `mcp` pass straight to stock `codex` without a Cloud lease.
 - `logout` revokes and clears only the PDD shared runtime lease without touching `~/.codex/auth.json`. `login` prints enrollment guidance without touching `~/.codex/auth.json`.
@@ -70,7 +70,7 @@ Acquires or reuses a PID-ref-counted `0700` shared runtime folder under `<stateD
 
 For unpinned launches, an atomic lock directory serializes access with dead-owner and `30`-second stale recovery. It ensures baseline `~/.codex` folders exist, mirrors safe entries, and atomically symlinks `<runtime>/config.toml` to `~/.codex/config.toml`. **It reuses an existing `auto_rotate: true` lease only while another live PID exists in `pids/`, more than `5` minutes remain, and the lease is neither invalidated nor `reauth_required`.** When the last live PID exits, it unlinks `<runtime>/auth.json` and `lease.json`, stops any runtime app-server daemon, and releases the Cloud lease.
 
-Pinned launches (`--account LABEL`, or an unpinned launch when `accounts-state.json` records a pinned cooling Codex seat with `auto_rotate: false`) run in an isolated `0700` `pdd-codex-pin-*` folder with `auto_rotate: false` and `allow_cooling: true` that is revoked and removed on exit.
+Pinned launches (`--account LABEL`, or an unpinned launch when `accounts-state.json` records `state: "cooling"`, `auto_rotate: false`, boolean `pinned_while_cooling: true`, and a non-empty label) run in an isolated `0700` `pdd-codex-pin-*` folder with `auto_rotate: false` and `allow_cooling: true` that is revoked and removed on exit. An explicit `--account LABEL` always wins over a saved pin, and a cooling seat without boolean `pinned_while_cooling: true` uses normal ready-account selection.
 
 For example: if one terminal already holds a shared lease with `22` minutes left, a second unpinned `pdd codex` reuses that lease; if only `3` minutes remain, it acquires a fresh lease instead.
 
@@ -93,7 +93,7 @@ Inspects shared and pinned `lease.json` files strictly read-only and returns eve
 
 **Orchestrates argument parsing, leasing, startup seat visibility, gateway routing, heartbeat, non-interactive `exec` failover, and guaranteed cleanup even on `SIGINT`, `SIGTERM`, or `SIGHUP`.**
 
-After acquiring a lease, it calls `resolveCodexSeatNotice` and writes its redacted single line to `stderr` when `shouldPrint` is `true`. It strips `PDD_*` and ambient OpenAI or Codex tokens from the child environment, sets `CODEX_HOME=<runtimeDir>`, passes the revocable `pddg_*` grant via `CODEX_CONNECTORS_TOKEN`, passes verified gateway, mirror, and subshell-exclude `-c` flags, normalizes saved runtime paths back to `~/.codex` on exit, and runs a jittered background heartbeat that invalidates the lease on HTTP `401`, `403`, or `404`. `~/.codex/auth.json` is never modified.
+After acquiring a lease, if the server returned `preferred_unavailable_fallback` (`{ label, reason }`), it writes a redacted one-line rotation notice to `stderr`; if the lease uses `paid_credits` (`billing_mode` or `funding.tier`), it writes a redacted one-line extra-credits notice to `stderr`; and it calls `resolveCodexSeatNotice` and writes its redacted single line to `stderr` when `shouldPrint` is `true`. It strips `PDD_*` and ambient OpenAI or Codex tokens from the child environment, sets `CODEX_HOME=<runtimeDir>`, passes the revocable `pddg_*` grant via `CODEX_CONNECTORS_TOKEN`, passes verified gateway, mirror, and subshell-exclude `-c` flags, normalizes saved runtime paths back to `~/.codex` on exit, and runs a jittered background heartbeat that invalidates the lease on HTTP `401`, `403`, or `404`. `~/.codex/auth.json` is never modified.
 
 - Auto fail-open: when `PDD_CODEX_AUTO_FAIL_OPEN=1` is set and no `--account` pin was requested, strip all `PDD_*` variables and fall back to stock `codex` only on transient or unavailable lease errors (network, timeout, `all_cooling`, `not_enrolled`, `offline`, `5xx`), never on security, validation, or reauth errors (`symlink_refused`, `unsafe_runtime_dir`, `invalid_lease`, `reauth_required`).
 - Non-interactive `exec` or `e` failover: stream stdout and stderr live, and classify non-zero seat failures in exact priority order:

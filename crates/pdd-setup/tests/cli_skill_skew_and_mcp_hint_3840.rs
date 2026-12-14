@@ -58,7 +58,7 @@ fn make_pkg(root: &Path, version: &str) -> PathBuf {
 }
 
 #[test]
-fn cli_older_than_installed_skill_warns_with_pdd_upgrade_and_refuses_downgrade() {
+fn cli_older_than_installed_skill_warns_with_pdd_update_and_refuses_downgrade() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let cwd = tmp.path().join("repo");
@@ -110,8 +110,8 @@ fn cli_older_than_installed_skill_warns_with_pdd_upgrade_and_refuses_downgrade()
     assert!(
         deduped[0].contains(BUNDLED_VERSION)
             && deduped[0].contains("9.9.9")
-            && deduped[0].contains("pdd upgrade"),
-        "warning must name CLI version, skill version, and pdd upgrade: {}",
+            && deduped[0].contains("pdd update"),
+        "warning must name CLI version, skill version, and pdd update: {}",
         deduped[0]
     );
 
@@ -123,7 +123,7 @@ fn cli_older_than_installed_skill_warns_with_pdd_upgrade_and_refuses_downgrade()
         .unwrap()
         .contains(newer_body));
 
-    // 2. Full run_setup prints the deduplicated warning naming both versions and `pdd upgrade`.
+    // 2. Full run_setup prints the deduplicated warning naming both versions and `pdd update`.
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let code = run_setup(
@@ -137,6 +137,8 @@ fn cli_older_than_installed_skill_warns_with_pdd_upgrade_and_refuses_downgrade()
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut stdout,
@@ -156,13 +158,15 @@ fn cli_older_than_installed_skill_warns_with_pdd_upgrade_and_refuses_downgrade()
     assert!(
         warning_lines[0].contains(BUNDLED_VERSION)
             && warning_lines[0].contains("9.9.9")
-            && warning_lines[0].contains("pdd upgrade"),
-        "skew warning missing versions or pdd upgrade:\n{}",
+            && warning_lines[0].contains("pdd update"),
+        "skew warning missing versions or pdd update:\n{}",
         warning_lines[0]
     );
     assert!(
-        out.contains("Needs action") && out.contains("pdd upgrade"),
-        "finish summary should flag CLI upgrade action:\n{out}"
+        out.contains("Step 6/6 — Next")
+            && out.contains("Update pdd CLI: pdd update")
+            && out.contains("Setup incomplete: "),
+        "finish summary should flag CLI update step:\n{out}"
     );
     // Newer skill still untouched after full run_setup.
     assert!(fs::read_to_string(claude_pdd.join("SKILL.md"))
@@ -181,6 +185,7 @@ fn sync_owned_user_skills_warns_on_cli_older_including_prerelease_and_cached_syn
     let state = root.join("state");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&state).unwrap();
+    fs::write(home.join(".claude.json"), "{}\n").unwrap();
 
     let pkg_release = make_pkg(root, "0.2.0");
     let pkg_rc = make_pkg(root, "0.2.0-rc.1");
@@ -205,7 +210,7 @@ fn sync_owned_user_skills_warns_on_cli_older_including_prerelease_and_cached_syn
     )
     .unwrap();
 
-    // Running prerelease CLI 0.2.0-rc.1 (< 0.2.0) must warn with pdd upgrade and refuse downgrade,
+    // Running prerelease CLI 0.2.0-rc.1 (< 0.2.0) must warn with pdd update and refuse downgrade,
     // both with force=false (cached skills-sync.json path) and force=true.
     for force in [false, true] {
         let outcome = sync_owned_user_skills(&SyncSkillsOptions {
@@ -235,7 +240,7 @@ fn sync_owned_user_skills_warns_on_cli_older_including_prerelease_and_cached_syn
         assert!(
             outcome.warnings[0].contains("0.2.0-rc.1")
                 && outcome.warnings[0].contains("0.2.0")
-                && outcome.warnings[0].contains("pdd upgrade"),
+                && outcome.warnings[0].contains("pdd update"),
             "unexpected warning (force={force}): {}",
             outcome.warnings[0]
         );
@@ -280,6 +285,8 @@ fn equal_and_older_skill_versions_do_not_emit_cli_older_skew_warning() {
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut out_old,
@@ -289,7 +296,7 @@ fn equal_and_older_skill_versions_do_not_emit_cli_older_skew_warning() {
     let out_old_str = String::from_utf8_lossy(&out_old);
     assert!(
         !out_old_str.contains("is older than installed PDD")
-            && !out_old_str.contains("pdd upgrade"),
+            && !out_old_str.contains("Update pdd CLI: pdd update"),
         "older skill must not emit CLI-older skew warning:\n{out_old_str}"
     );
     assert!(
@@ -313,6 +320,8 @@ fn equal_and_older_skill_versions_do_not_emit_cli_older_skew_warning() {
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut out_eq,
@@ -321,7 +330,8 @@ fn equal_and_older_skill_versions_do_not_emit_cli_older_skew_warning() {
     assert_eq!(code_eq, 0);
     let out_eq_str = String::from_utf8_lossy(&out_eq);
     assert!(
-        !out_eq_str.contains("is older than installed PDD") && !out_eq_str.contains("pdd upgrade"),
+        !out_eq_str.contains("is older than installed PDD")
+            && !out_eq_str.contains("Update pdd CLI: pdd update"),
         "equal version must not emit CLI-older skew warning:\n{out_eq_str}"
     );
 
@@ -363,7 +373,7 @@ fn equal_and_older_skill_versions_do_not_emit_cli_older_skew_warning() {
 }
 
 #[test]
-fn doctor_surfaces_cli_older_than_installed_skill_read_only_with_pdd_upgrade() {
+fn doctor_surfaces_cli_older_than_installed_skill_read_only_with_pdd_update() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let home = root.join("home");
@@ -410,15 +420,15 @@ fn doctor_surfaces_cli_older_than_installed_skill_read_only_with_pdd_upgrade() {
             )
         });
     assert_eq!(skew_finding.severity, "warn");
-    assert_eq!(skew_finding.remediation.as_deref(), Some("pdd upgrade"));
+    assert_eq!(skew_finding.remediation.as_deref(), Some("pdd update"));
     assert!(
         skew_finding.message.contains(BUNDLED_VERSION) && skew_finding.message.contains("9.9.9"),
         "doctor finding should name both versions: {}",
         skew_finding.message
     );
     assert!(
-        report.remediations.iter().any(|r| r == "pdd upgrade"),
-        "remediations should include pdd upgrade: {:?}",
+        report.remediations.iter().any(|r| r == "pdd update"),
+        "remediations should include pdd update: {:?}",
         report.remediations
     );
 
@@ -427,8 +437,8 @@ fn doctor_surfaces_cli_older_than_installed_skill_read_only_with_pdd_upgrade() {
     assert!(
         formatted.contains(BUNDLED_VERSION)
             && formatted.contains("9.9.9")
-            && formatted.contains("fix: pdd upgrade"),
-        "formatted doctor report should surface version skew and pdd upgrade:\n{formatted}"
+            && formatted.contains("fix: pdd update"),
+        "formatted doctor report should surface version skew and pdd update:\n{formatted}"
     );
 
     // Strictly read-only: SKILL.md untouched and no marker written.
@@ -501,6 +511,8 @@ fn non_interactive_setup_keeps_mcp_configs_read_only_and_prints_yes_hint() {
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut setup_out,
@@ -519,8 +531,10 @@ fn non_interactive_setup_keeps_mcp_configs_read_only_and_prints_yes_hint() {
         "full non-interactive run_setup must print `pdd setup --yes` hint:\n{setup_out_str}"
     );
     assert!(
-        setup_out_str.contains("Needs action") && setup_out_str.contains("MCP registration"),
-        "finish summary should still mark MCP registration as Needs action:\n{setup_out_str}"
+        setup_out_str.contains("Step 6/6 — Next")
+            && setup_out_str.contains("Register PDD MCP tools: pdd setup --yes")
+            && setup_out_str.contains("Setup incomplete: "),
+        "finish summary should still mark MCP registration under Next:\n{setup_out_str}"
     );
     assert_eq!(fs::read_to_string(&codex_cfg).unwrap(), orig_codex);
     assert_eq!(fs::read_to_string(&claude_cfg).unwrap(), orig_claude);
@@ -577,6 +591,8 @@ fn non_interactive_setup_with_yes_registers_mcp_cleanly() {
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut out,
@@ -672,8 +688,8 @@ fn equal_version_sync_stamp_still_warns_when_newer_skill_installed_later() {
     assert!(
         second_sync.warnings[0].contains(BUNDLED_VERSION)
             && second_sync.warnings[0].contains("9.9.9")
-            && second_sync.warnings[0].contains("pdd upgrade"),
-        "expected pdd upgrade skew warning after equal-version stamp: {:?}",
+            && second_sync.warnings[0].contains("pdd update"),
+        "expected pdd update skew warning after equal-version stamp: {:?}",
         second_sync.warnings
     );
     assert!(fs::read_to_string(claude_pdd.join("SKILL.md"))
@@ -712,7 +728,7 @@ fn older_marker_never_masks_newer_skill_md_frontmatter_in_setup_sync_or_doctor()
         write_skill_md(&claude_pdd, "pdd", "9.9.9", newer_body);
         write_skill_marker(&claude_pdd, marker_ver, "older-marker-digest");
 
-        // 1. run_setup detects skew, warns with pdd upgrade, and refuses downgrade.
+        // 1. run_setup detects skew, warns with pdd update, and refuses downgrade.
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_setup(
@@ -726,6 +742,8 @@ fn older_marker_never_masks_newer_skill_md_frontmatter_in_setup_sync_or_doctor()
                 interactive: false,
                 skills_dir: None,
                 skip_host_warnings: true,
+                agents: &[],
+                prompt_space: false,
             },
             Cursor::new(Vec::<u8>::new()),
             &mut out,
@@ -741,7 +759,7 @@ fn older_marker_never_masks_newer_skill_md_frontmatter_in_setup_sync_or_doctor()
         assert!(
             out_str.contains(BUNDLED_VERSION)
                 && out_str.contains("9.9.9")
-                && out_str.contains("pdd upgrade"),
+                && out_str.contains("pdd update"),
             "run_setup missed skew when marker={marker_ver}:\n{out_str}"
         );
         assert!(
@@ -766,7 +784,7 @@ fn older_marker_never_masks_newer_skill_md_frontmatter_in_setup_sync_or_doctor()
             !sync_out.warnings.is_empty()
                 && sync_out.warnings[0].contains(BUNDLED_VERSION)
                 && sync_out.warnings[0].contains("9.9.9")
-                && sync_out.warnings[0].contains("pdd upgrade"),
+                && sync_out.warnings[0].contains("pdd update"),
             "sync missed skew when marker={marker_ver}: {:?}",
             sync_out.warnings
         );
@@ -777,7 +795,7 @@ fn older_marker_never_masks_newer_skill_md_frontmatter_in_setup_sync_or_doctor()
             "sync must never downgrade 9.9.9 SKILL.md when marker={marker_ver}"
         );
 
-        // 3. doctor detects skills-newer-than-cli with fix `pdd upgrade` read-only.
+        // 3. doctor detects skills-newer-than-cli with fix `pdd update` read-only.
         let report = collect_doctor_report(&DoctorOptions {
             package_root: None,
             current_bin: Some(root.join("pdd").as_path()),
@@ -803,7 +821,7 @@ fn older_marker_never_masks_newer_skill_md_frontmatter_in_setup_sync_or_doctor()
                     report.findings
                 )
             });
-        assert_eq!(skew_finding.remediation.as_deref(), Some("pdd upgrade"));
+        assert_eq!(skew_finding.remediation.as_deref(), Some("pdd update"));
         assert!(
             skew_finding.message.contains(BUNDLED_VERSION)
                 && skew_finding.message.contains("9.9.9"),
@@ -813,8 +831,8 @@ fn older_marker_never_masks_newer_skill_md_frontmatter_in_setup_sync_or_doctor()
         let home_str = home.to_string_lossy().into_owned();
         let formatted = format_doctor_report(&report, Some(&home_str));
         assert!(
-            formatted.contains("fix: pdd upgrade") && formatted.contains("9.9.9"),
-            "formatted doctor output missing pdd upgrade for marker={marker_ver}:\n{formatted}"
+            formatted.contains("fix: pdd update") && formatted.contains("9.9.9"),
+            "formatted doctor output missing pdd update for marker={marker_ver}:\n{formatted}"
         );
     }
 }
@@ -889,6 +907,8 @@ fn malformed_pdd_skills_frontmatter_with_trailing_garbage_is_rejected() {
                 interactive: false,
                 skills_dir: None,
                 skip_host_warnings: true,
+                agents: &[],
+                prompt_space: false,
             },
             Cursor::new(Vec::<u8>::new()),
             &mut out,
@@ -897,7 +917,8 @@ fn malformed_pdd_skills_frontmatter_with_trailing_garbage_is_rejected() {
         assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
         let out_str = String::from_utf8_lossy(&out);
         assert!(
-            !out_str.contains("is older than installed PDD") && !out_str.contains("pdd upgrade"),
+            !out_str.contains("is older than installed PDD")
+                && !out_str.contains("Update pdd CLI: pdd update"),
             "setup must not emit skew warning for malformed {raw_scalar}:\n{out_str}"
         );
         assert!(
@@ -994,7 +1015,7 @@ fn doctor_deduplicates_newer_skill_findings_across_multiple_roots() {
         "deduplicated finding must list both roots and both versions: {}",
         skew_findings[0].message
     );
-    assert_eq!(skew_findings[0].remediation.as_deref(), Some("pdd upgrade"));
+    assert_eq!(skew_findings[0].remediation.as_deref(), Some("pdd update"));
 
     let home_str = home.to_string_lossy().into_owned();
     let formatted = format_doctor_report(&report, Some(&home_str));
@@ -1006,5 +1027,5 @@ fn doctor_deduplicates_newer_skill_findings_across_multiple_roots() {
         1,
         "formatted doctor output should show one deduplicated skew bullet:\n{formatted}"
     );
-    assert!(formatted.contains("fix: pdd upgrade"), "{formatted}");
+    assert!(formatted.contains("fix: pdd update"), "{formatted}");
 }
