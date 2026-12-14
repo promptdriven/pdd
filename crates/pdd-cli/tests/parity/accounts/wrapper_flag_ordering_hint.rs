@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -192,13 +192,16 @@ fn run_pdd_wrapper(
     Command::new(env!("CARGO_BIN_EXE_pdd"))
         .args(args)
         .current_dir(home)
+        .env_clear()
         .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
         .env("PDD_STATE_DIR", state)
         .env("PDD_ACCOUNTS_URL", origin)
         .env("PDD_TOKEN", "fake-pdd-auth")
         .env("PDD_NO_UPDATE_CHECK", "1")
         .env(bin_env_var, fake_bin)
         .env("FAKE_EXIT_CODE", exit_code.to_string())
+        .stdin(Stdio::null())
         .output()
         .unwrap()
 }
