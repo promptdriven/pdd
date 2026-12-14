@@ -2,7 +2,7 @@
 
 Plans, previews, and writes the managed Prompt Space instruction block in repository `AGENTS.md` (and `CLAUDE.md` when present or Claude Code is detected) or user-global agent instruction files, updates `.gitattributes` for generated prompt cards, and detects the repository's language and test command.
 
-Coding agents follow Prompt Space rules only when their repository or global instruction files say so. Checking symlinks, markers, and concurrent edits before writing ensures PDD never damages existing instructions, never touches `.gitignore`, and never copies skills into a repository.
+Coding agents follow Prompt Space rules only when their repository or global instruction files say so. Checking symlinks, markers, and concurrent edits before writing ensures PDD never damages existing instructions, preserves the root `.gitignore`, and never copies skills into a repository.
 
 **In short**
 - Starts when a person runs `pdd init`, confirms the interactive repository step in `pdd setup`, or turns on the global Prompt Space default in `pdd setup` Step 5 (at any access status).
@@ -46,7 +46,7 @@ Nora runs `pdd init` inside her TypeScript repository `~/work/billing` on a lapt
 
 ## The Prompt Space instruction block and target safety
 
-**Every repository write touches only regular files inside the resolved project root and never creates `pdd.json`, edits `.gitignore`, installs skills, or edits MCP config.**
+**Every repository write touches only regular files inside the resolved project root and never creates `pdd.json`, edits the root `.gitignore`, installs skills, or edits MCP config.**
 
 The canonical instruction block (`PDD_BLOCK`, shared between `pdd init` and the global Prompt Space default in `pdd setup`) contains:
 
@@ -97,6 +97,8 @@ It says no when:
 Applies the canonical repository instruction block and `.gitattributes` rule directly for `pdd init`, returning worktree status, detected stack, and written files.
 
 `.gitattributes` gets `.pdd/cards/** linguist-generated=true eol=lf` and `*.prompt.svg linguist-generated=true eol=lf` when their respective generated rules are absent. Existing rules stay in place.
+
+`pdd init` creates `.pdd/.gitignore` when missing so local cache and report files stay ignored and `.pdd/.gitignore`, `.pdd/cards/`, and `.pdd/records/` are available to commit. PDD refreshes its earlier generated ignore file that exposes only cards. Preserve custom ignore files and the root `.gitignore`.
 
 **Untouched files stay unmodified, and writes never escape the resolved project root.**
 

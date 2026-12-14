@@ -258,6 +258,28 @@ pub fn read_regular_bytes(root: &Path, rel_path: &str, limit: usize, truncate: b
     read_bounded_file(file, observed, limit, truncate)
 }
 
+pub fn sha256_regular_file(root: &Path, rel_path: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    if !is_canonical_repo_path(rel_path)
+        || (cfg!(windows)
+            && rel_path
+                .split('/')
+                .any(|part| part.contains(':') || part.ends_with(['.', ' '])))
+    {
+        return None;
+    }
+    let (path, observed) = verify_repo_path_segments(root, rel_path).ok()?;
+    let mut file = open_nofollow_regular(&path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || observed.is_some_and(|id| metadata_dev_ino(&metadata) != id) {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).ok()?;
+    Some(format!("{:x}", hash.finalize()))
+}
+
 pub fn read_safe_utf8(root: &Path, rel_path: &str, max_bytes: usize) -> Option<String> {
     match read_regular_bytes(root, rel_path, max_bytes, false) {
         ReadStatus::Ok(bytes) => {

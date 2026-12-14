@@ -28,6 +28,7 @@ Developers need fast offline proof that real compiled code satisfies the same St
 
 ## Dependencies
 
+- [Verification records](verification-records.prompt.md)
 - [Story structural lint](story-lint.prompt.md)
 - [Short scenario compiler](scenario-compile.prompt.md)
 - [Test ergonomics decision core](test-ergonomics.prompt.md)
@@ -85,7 +86,9 @@ For example: `place-order` has 3 HTTP steps sharing the same server binding. Ste
 
 Calls `execute_code_test_report`, saves `.pdd/code-test/latest.json`, prints either plain text or JSON, and returns `{ exit_code }`. **Saved reports preserve exact arbitrary-precision integers, refuse symlinks, and make zero AI or Prompt Interpreter calls.**
 
-Before writing `.pdd/code-test/latest.json`, it verifies that neither `.pdd` nor the report path is a symlink. If `.pdd/.gitignore` is absent, the generated rules ignore local reports and leave `cards/` visible to Git. An existing ignore file is left as written. The saved JSON includes `target: "code"`, `commit`, `dirty`, `ai_calls: 0`, optional `ports`, and `stories`. Text output groups identical step skip reasons together unless `verbose` is `true`.
+Before writing `.pdd/code-test/latest.json`, it verifies that neither `.pdd` nor the report path is a symlink. If `.pdd/.gitignore` is absent, the generated rules ignore local reports and leave `cards/` and `records/` visible to Git. An existing ignore file is left as written. The saved JSON includes `target: "code"`, `commit`, `dirty`, `ai_calls: 0`, optional `ports`, and `stories`. Text output groups identical step skip reasons together unless `verbose` is `true`.
+
+After the selected code run passes with executed checks, save eligible verification records with scope `code`. Report generation and its exit codes remain the same for failed and dry runs.
 
 It says no when:
 

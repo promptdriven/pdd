@@ -8,3 +8,5 @@ pub mod redact;
 pub mod subprocess;
 pub mod test_paths;
 pub mod toml_util;
+
+pub mod project_metadata;

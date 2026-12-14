@@ -30,13 +30,13 @@ use pdd_core::discovery::{
 };
 use pdd_core::ownership::normalize_candidate_rel;
 use pdd_core::scenario::{compile_scenario_text, extract_story_criteria, needs_scenario_compile};
+use pdd_core::verification_records::{VerificationRun, VerificationScope};
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_root, resolve_commit};
 use pdd_infra::subprocess::{run_direct_command, write_stderr_safe, write_stdout_epipe_safe};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use transports::{
     build_http_request, parse_http_route_title, run_cli_step, HttpSession, McpSession,
@@ -74,6 +74,7 @@ pub struct CodeTestExecution {
     pub root: Option<PathBuf>,
     pub found: Option<DiscoveredProject>,
     pub selected: Vec<MatchedTest>,
+    verification: Option<VerificationRun>,
 }
 
 pub fn parse_safe_cli_command(command: &str) -> Option<Vec<String>> {
@@ -592,11 +593,7 @@ pub fn write_local_report(repo_root: &Path, rel_parts: &[&str], body: &str) -> b
             return false;
         }
     }
-    if fs::symlink_metadata(&gi).is_err() {
-        if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&gi) {
-            let _ = f.write_all(b"*\n!/cards/\n!/cards/**\n");
-        }
-    }
+    let _ = pdd_infra::project_metadata::ensure_local_report_ignore(repo_root);
     if let Err(e) = fs::write(&target, body) {
         write_stderr_safe(&format!("Could not write local report: {e}\n"));
         return false;
@@ -708,6 +705,16 @@ pub fn execute_code_test_report(
     opts: &CodeTestOptions,
     env: &BTreeMap<String, String>,
 ) -> CodeTestExecution {
+    execute_code_test(cwd, words, opts, env, false)
+}
+
+fn execute_code_test(
+    cwd: &Path,
+    words: &[String],
+    opts: &CodeTestOptions,
+    env: &BTreeMap<String, String>,
+    record_verification: bool,
+) -> CodeTestExecution {
     let fail = |msg: String| CodeTestExecution {
         exit: 2,
         report: None,
@@ -716,6 +723,7 @@ pub fn execute_code_test_report(
         root: None,
         found: None,
         selected: Vec::new(),
+        verification: None,
     };
 
     let Some(root) = git_root(cwd) else {
@@ -804,6 +812,8 @@ pub fn execute_code_test_report(
         });
     }
 
+    let verification = (record_verification && !opts.dry && opts.implementation_root.is_none())
+        .then(|| VerificationRun::capture(&found, selection.selected(), true));
     let commit = resolve_commit(&real_root, "HEAD");
     let dirty_out = run_direct_command(
         "git",
@@ -1295,7 +1305,33 @@ pub fn execute_code_test_report(
         root: Some(real_root),
         found: Some(found),
         selected: selected_owned,
+        verification,
     }
+}
+
+fn checked_scenarios(report: &ExactValue) -> BTreeSet<String> {
+    report
+        .get("stories")
+        .and_then(ExactValue::as_array)
+        .unwrap_or(&[])
+        .iter()
+        .flat_map(|story| {
+            story
+                .get("steps")
+                .and_then(ExactValue::as_array)
+                .unwrap_or(&[])
+        })
+        .filter(|step| {
+            step.get("checks")
+                .and_then(ExactValue::as_array)
+                .is_some_and(|checks| !checks.is_empty())
+        })
+        .filter_map(|step| {
+            step.get("scenario")
+                .and_then(ExactValue::as_str)
+                .map(str::to_string)
+        })
+        .collect()
 }
 
 pub fn run_compiled_test(
@@ -1325,7 +1361,7 @@ pub fn run_compiled_test_with_verbose(
     ports: Option<&str>,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    let exec = execute_code_test_report(
+    let exec = execute_code_test(
         cwd,
         words,
         &CodeTestOptions {
@@ -1333,6 +1369,7 @@ pub fn run_compiled_test_with_verbose(
             ..CodeTestOptions::default()
         },
         env,
+        true,
     );
     if let Some(err) = exec.error {
         write_stderr_safe(&format!("{err}\n"));
@@ -1348,6 +1385,11 @@ pub fn run_compiled_test_with_verbose(
         return 1;
     }
 
+    if exec.exit == 0 {
+        if let Some(verification) = exec.verification {
+            verification.save_passed(VerificationScope::Code, &checked_scenarios(&report));
+        }
+    }
     if json {
         let _ = write_stdout_epipe_safe(&format!("{}\n", stringify_exact_json(&report)));
     } else {

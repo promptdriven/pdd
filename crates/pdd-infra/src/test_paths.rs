@@ -202,6 +202,9 @@ pub fn is_candidate_scenario_json_path(rel_path: &str, allow_dunder_tests: bool)
         return false;
     }
     let normalized = rel_path.replace('\\', "/");
+    if normalized.starts_with(".pdd/records/") {
+        return false;
+    }
     let parts: Vec<&str> = normalized.split('/').collect();
     let base = parts.last().copied().unwrap_or("");
     let dirs = if parts.len() > 1 {

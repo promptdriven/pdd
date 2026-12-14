@@ -707,7 +707,7 @@ pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
                 } else {
                     "have"
                 };
-                if res.gitattributes_changed {
+                if res.changed {
                     format!("{shown} already {verb} this PDD block.\n")
                 } else {
                     format!("{shown} already {verb} this PDD block. No change.\n")

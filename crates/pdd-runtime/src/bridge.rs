@@ -7,6 +7,8 @@
 //! through the single managed `@promptdriven/runtime-client@2.2.0+` package while preserving
 //! secret redaction, clean exit codes, and server-hinted non-blocking refresh.
 
+pub(crate) mod verification;
+
 use crate::client::auth::CLIENT_VERSION;
 use crate::jit::{check_node, NodeCheck, NODE_EXEC_PATH_ENV};
 use crate::manager::{
@@ -16,17 +18,21 @@ use crate::manager::{
 use crate::runners::{
     collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_RUNTIME_RUNNER,
 };
+use pdd_core::discovery::discover_project;
+use pdd_core::verification_records::{VerificationRun, VerificationScope};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::redact_secrets;
 use pdd_infra::subprocess::{lookup_env_ci, lookup_path_env};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use verification::is_verification;
 
 pub const RUNTIME_RUNNER_PATH_ENV: &str = "PDD_RUNTIME_RUNNER_PATH";
 pub const RUNTIME_RUNNER_RELATIVE_PATH: &str = "runtime-jit/runtime-runner.mjs";
@@ -259,10 +265,13 @@ pub fn locate_runtime_runner(
     })
 }
 
+type CheckOutput = Arc<Mutex<Option<String>>>;
+
 struct BridgeEnv {
     node: PathBuf,
     runner: PathBuf,
     child_env: BTreeMap<String, String>,
+    check_output: Option<CheckOutput>,
 }
 
 fn collect_compiled_scenarios(cwd: &Path) -> Map<String, Value> {
@@ -346,6 +355,7 @@ fn prepare_bridge(
         node,
         runner,
         child_env,
+        check_output: None,
     })
 }
 
@@ -692,17 +702,25 @@ fn spawn_runner(
     let stderr = child.stderr.take().expect("piped stderr");
     let stderr_thread = thread::spawn(move || forward_lines(stderr, io::stderr()));
     let stdout = child.stdout.take().expect("piped stdout");
+    let check_output = bridge.check_output.clone();
     let stdout_thread = thread::spawn(move || {
-        if suppress_stdout {
-            let mut reader = stdout;
-            let _ = io::copy(&mut reader, &mut io::sink());
-        } else if json_stdout {
+        if json_stdout && (!suppress_stdout || check_output.is_some()) {
             let mut raw = Vec::new();
             let mut reader = stdout;
             let _ = reader.read_to_end(&mut raw);
-            let mut w = io::stdout().lock();
-            let _ = w.write_all(&raw);
-            let _ = w.flush();
+            if let Some(output) = check_output {
+                if let Ok(mut slot) = output.lock() {
+                    *slot = String::from_utf8(raw.clone()).ok();
+                }
+            }
+            if !suppress_stdout {
+                let mut w = io::stdout().lock();
+                let _ = w.write_all(&raw);
+                let _ = w.flush();
+            }
+        } else if suppress_stdout {
+            let mut reader = stdout;
+            let _ = io::copy(&mut reader, &mut io::sink());
         } else {
             forward_lines(stdout, io::stdout());
         }
@@ -736,6 +754,57 @@ pub fn run_check_ext(
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
 ) -> i32 {
+    let verification = if !ext.suppress_stdout && is_verification(ext) {
+        git_root(cwd).and_then(|root| {
+            let found = discover_project(&root, words.is_empty()).ok()?;
+            Some(VerificationRun::capture(&found, found.tests(), false))
+        })
+    } else {
+        None
+    };
+    let receipt = verification.as_ref().and_then(|_| {
+        let path =
+            std::env::temp_dir().join(format!("pdd-verification-{}.json", uuid::Uuid::new_v4()));
+        write_private_payload_file(&path, b"").ok()?;
+        Some(PayloadTempFile(path))
+    });
+    let code = run_check_command(cwd, words, ext, env, receipt.as_ref(), None);
+    if code == 0 {
+        if let (Some(verification), Some(receipt)) = (verification, receipt) {
+            let tests: BTreeSet<String> = fs::read(&receipt.0)
+                .ok()
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default();
+            verification.save_passed(VerificationScope::Prompt, &tests);
+        }
+    }
+    code
+}
+
+pub(crate) fn run_check_for_comparison(
+    cwd: &Path,
+    words: &[String],
+    ext: &CheckOptionsExt,
+    env: &BTreeMap<String, String>,
+) -> (i32, Option<String>) {
+    let output = CheckOutput::default();
+    let code = run_check_command(cwd, words, ext, env, None, Some(output.clone()));
+    (
+        code,
+        Arc::into_inner(output)
+            .and_then(|slot| slot.into_inner().ok())
+            .flatten(),
+    )
+}
+
+fn run_check_command(
+    cwd: &Path,
+    words: &[String],
+    ext: &CheckOptionsExt,
+    env: &BTreeMap<String, String>,
+    receipt: Option<&PayloadTempFile>,
+    check_output: Option<CheckOutput>,
+) -> i32 {
     if ext.retry_unresolved.is_some() {
         write_err(RETRY_UNRESOLVED_UNSUPPORTED);
         return 2;
@@ -751,6 +820,7 @@ pub fn run_check_ext(
             return code;
         }
     };
+    bridge.check_output = check_output;
     let (options_map, extra_word) = build_check_options_json(ext);
     let mut final_words = words.to_vec();
     if let Some(w) = extra_word {
@@ -767,6 +837,7 @@ pub fn run_check_ext(
         "cache": cache,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "verification_receipt": receipt.map(|receipt| &receipt.0),
     });
     // Agent timing reads its logs while the test runs, and sends them only if the runner
     // really submitted a hosted check (it creates the marker file then).

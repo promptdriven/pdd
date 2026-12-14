@@ -1,0 +1,8 @@
+*
+!/.gitignore
+!/autopilot/
+!/autopilot/**
+!/cards/
+!/cards/**
+!/records/
+!/records/**

@@ -9,5 +9,6 @@ pub mod ownership;
 pub mod prompt_meta;
 pub mod scenario;
 pub mod status;
+pub mod verification_records;
 pub mod verify_paths;
 pub mod workspace;

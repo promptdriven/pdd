@@ -592,6 +592,11 @@ pub fn init_project_with_env(
     let root = repo_root.unwrap_or_else(|| cwd.to_path_buf());
     let plan = plan_project(&root, env)?;
     let gitattributes = plan_gitattributes(&root)?;
+    let canonical_root =
+        fs::canonicalize(&root).map_err(|err| target_error(&root, &err.to_string()))?;
+    let metadata_ignore_changed =
+        pdd_infra::project_metadata::ensure_project_metadata_ignore(&canonical_root)
+            .map_err(|err| target_error(&root.join(".pdd/.gitignore"), &err.to_string()))?;
     let setup = plan.write()?;
     let gitattributes_changed = gitattributes.old != gitattributes.content;
     if gitattributes_changed {
@@ -605,7 +610,7 @@ pub fn init_project_with_env(
         file: setup.file,
         files: setup.files,
         updated_files: setup.updated_files,
-        changed: setup.changed || gitattributes_changed,
+        changed: setup.changed || gitattributes_changed || metadata_ignore_changed,
         gitattributes_changed,
         language: stack.language,
         test_command: stack.test_command,
