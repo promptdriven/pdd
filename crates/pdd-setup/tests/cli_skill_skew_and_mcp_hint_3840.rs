@@ -1007,11 +1007,12 @@ fn doctor_deduplicates_newer_skill_findings_across_multiple_roots() {
         1,
         "expected a single deduplicated skills-newer-than-cli finding across both roots: {skew_findings:?}"
     );
+    let msg_posix = skew_findings[0].message.replace('\\', "/");
     assert!(
-        skew_findings[0].message.contains("~/.agents/skills")
-            && skew_findings[0].message.contains("~/.claude/skills")
-            && skew_findings[0].message.contains(BUNDLED_VERSION)
-            && skew_findings[0].message.contains("9.9.9"),
+        msg_posix.contains("~/.agents/skills")
+            && msg_posix.contains("~/.claude/skills")
+            && msg_posix.contains(BUNDLED_VERSION)
+            && msg_posix.contains("9.9.9"),
         "deduplicated finding must list both roots and both versions: {}",
         skew_findings[0].message
     );
