@@ -6,6 +6,9 @@ mod agy_session_live_cli;
 mod auto_switch_4092;
 mod cli_version_pin_e2e;
 mod client_jit_cli;
+#[cfg(unix)]
+#[path = "accounts/codex_shared_lease.rs"]
+mod codex_shared_lease;
 mod draw_cli;
 mod formal_and_full_parity;
 mod install_herdr_cli;
