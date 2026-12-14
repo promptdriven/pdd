@@ -309,6 +309,9 @@ pub fn run_policy_command(
 
     let patch_val = Value::Object(patch);
     let reply = update_cloud_account_policy(acc_id, &patch_val, input.cwd, input.env, 20_000)?;
+    if patch_val.get("paid_credits_policy").is_some() {
+        super::invalidate_seat_runtime(acc_provider, input.env);
+    }
 
     if input.json {
         let body = serde_json::to_string_pretty(&redact_json_value(&reply, &[]))
