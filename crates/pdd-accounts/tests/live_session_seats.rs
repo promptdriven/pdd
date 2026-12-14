@@ -284,3 +284,6 @@ fn orphaned_claude_v2_replacement_is_not_attributed_to_the_previous_holder() {
     assert!(current.join("lease.json").exists());
     drop(previous);
 }
+
+#[path = "support/codex_shared_lease_invalidation.rs"]
+mod codex_shared_lease_invalidation;
