@@ -5,7 +5,7 @@
 //! guarded lease heartbeat thread, signal-forwarding inherited process spawning,
 //! and fail-open/fail-closed error classification.
 
-use crate::cloud::classify::{classify_codex_exec_failure_line, CodexExecFailureMatch};
+use crate::cloud::classify::{CodexExecFailureMatch, CodexExecStderr};
 use crate::cloud::client::heartbeat_cloud_lease;
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
@@ -749,17 +749,6 @@ impl SpawnWrappedTeeResult {
     }
 }
 
-fn update_best_failure(best: &mut Option<CodexExecFailureMatch>, line: &str) {
-    if let Some(cand) = classify_codex_exec_failure_line(line) {
-        if best
-            .as_ref()
-            .is_none_or(|cur| cand.kind.priority() > cur.kind.priority())
-        {
-            *best = Some(cand);
-        }
-    }
-}
-
 /// Spawn a non-interactive wrapped binary (e.g. `codex exec`), streaming `stdout` and `stderr`
 /// directly to the parent streams in real time while counting `stdout` bytes, scanning `stderr`
 /// lines for seat/credit/quota failures, and optionally capturing/replaying piped `stdin`.
@@ -912,7 +901,7 @@ pub(super) fn spawn_wrapped_binary_tee(
             let mut err_out = io::stderr();
             let mut buf = [0u8; 8192];
             let mut line_buf = Vec::new();
-            let mut best: Option<CodexExecFailureMatch> = None;
+            let mut classifier = CodexExecStderr::default();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -924,7 +913,7 @@ pub(super) fn spawn_wrapped_binary_tee(
                             if b == b'\n' || b == b'\r' {
                                 if !line_buf.is_empty() {
                                     let line = String::from_utf8_lossy(&line_buf);
-                                    update_best_failure(&mut best, &line);
+                                    classifier.push(&line);
                                     line_buf.clear();
                                 }
                             } else if line_buf.len() < MAX_STDERR_SCAN_LINE_BYTES {
@@ -938,9 +927,9 @@ pub(super) fn spawn_wrapped_binary_tee(
             }
             if !line_buf.is_empty() {
                 let line = String::from_utf8_lossy(&line_buf);
-                update_best_failure(&mut best, &line);
+                classifier.push(&line);
             }
-            best
+            classifier.finish()
         })
     });
 

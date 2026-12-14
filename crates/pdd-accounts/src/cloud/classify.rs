@@ -56,19 +56,22 @@ fn structured_reauth(value: &Value) -> bool {
             .any(|key| value.get(key).is_some_and(structured_reauth))
 }
 
-fn transcript_body(text: &str) -> Option<&str> {
+fn http_status_prefix(text: &str) -> Option<(u64, usize)> {
     static STATUS: OnceLock<Regex> = OnceLock::new();
     let status = STATUS.get_or_init(|| {
         Regex::new(r"(?i)^(?:(?:http(?:/[0-9.]+)?|status(?: code)?|(?:api )?error)[:=\s]+)?([1-5][0-9]{2})(?:[\s:]+|$)").expect("HTTP status")
     });
+    let captures = status.captures(text)?;
+    Some((captures[1].parse().ok()?, captures.get(0)?.end()))
+}
+
+fn transcript_body(text: &str) -> Option<&str> {
     let text = text.trim();
-    if let Some(captures) = status.captures(text) {
-        if captures[1].parse().is_ok_and(transient_http_status) {
-            return None;
-        }
-        return Some(text[captures.get(0)?.end()..].trim());
+    match http_status_prefix(text) {
+        Some((status, _)) if transient_http_status(status) => None,
+        Some((_, end)) => Some(text[end..].trim()),
+        None => Some(text),
     }
-    Some(text)
 }
 
 fn gateway_grant_revoked_re() -> &'static Regex {
@@ -199,9 +202,8 @@ pub(crate) fn account_reauth_recovered(
     }
     let after_ms = mark["last_refresh_at"]
         .as_str()
-        .and_then(parse_iso_to_epoch_ms)
+        .and_then(|time| plausible_renewal_ms(time, now_ms))
         .unwrap_or_else(|| marked_ms.saturating_add(120_000));
-    let latest_plausible = now_ms.saturating_add(30_000);
     [
         account.and_then(|account| account["last_refresh_at"].as_str()),
         account.and_then(|account| account["refreshed_at"].as_str()),
@@ -209,15 +211,19 @@ pub(crate) fn account_reauth_recovered(
     ]
     .into_iter()
     .flatten()
-    .filter_map(parse_iso_to_epoch_ms)
-    .any(|renewed_ms| renewed_ms > after_ms && renewed_ms <= latest_plausible)
+    .filter_map(|time| plausible_renewal_ms(time, now_ms))
+    .any(|renewed_ms| renewed_ms > after_ms)
 }
 
-pub(crate) fn cloud_renewal_at(account: &Value) -> Option<&str> {
+pub(crate) fn plausible_renewal_ms(time: &str, now_ms: i64) -> Option<i64> {
+    parse_iso_to_epoch_ms(time).filter(|ms| *ms <= now_ms.saturating_add(30_000))
+}
+
+pub(crate) fn cloud_renewal_at(account: &Value, now_ms: i64) -> Option<&str> {
     ["last_refresh_at", "refreshed_at"]
         .into_iter()
         .filter_map(|key| account[key].as_str())
-        .filter_map(|time| Some((parse_iso_to_epoch_ms(time)?, time)))
+        .filter_map(|time| Some((plausible_renewal_ms(time, now_ms)?, time)))
         .max_by_key(|(ms, _)| *ms)
         .map(|(_, time)| time)
 }
@@ -632,19 +638,90 @@ pub fn classify_codex_exec_failure_line(line: &str) -> Option<CodexExecFailureMa
     None
 }
 
-pub fn classify_codex_exec_failure_stderr(stderr_text: &str) -> Option<CodexExecFailureMatch> {
-    let mut best: Option<CodexExecFailureMatch> = None;
-    for line in stderr_text.lines() {
-        if let Some(cand) = classify_codex_exec_failure_line(line) {
-            if best
-                .as_ref()
-                .is_none_or(|cur| cand.kind.priority() > cur.kind.priority())
-            {
-                best = Some(cand);
+/// Classifies bounded stderr records while the wrapper forwards the original bytes.
+#[derive(Default)]
+pub(crate) struct CodexExecStderr {
+    pending_header: Option<String>,
+    pending_json: Option<(u64, String)>,
+    best: Option<CodexExecFailureMatch>,
+}
+
+impl CodexExecStderr {
+    const MAXIMUM_JSON_BYTES: usize = 8 * 1024;
+
+    pub(crate) fn push(&mut self, line: &str) {
+        let cleaned = strip_ansi_csi(line);
+        let line = cleaned.trim();
+        if line.is_empty() {
+            return;
+        }
+        let prefix = http_status_prefix(line);
+        if let Some((status, mut body)) = self.pending_json.take() {
+            if prefix.is_none() {
+                if body.len() + line.len() < Self::MAXIMUM_JSON_BYTES {
+                    body.push('\n');
+                    body.push_str(line);
+                    self.push_json(status, body);
+                }
+                return;
+            }
+        }
+        if let Some(header) = self.pending_header.take() {
+            if line.starts_with('{') {
+                if let Some((status, _)) = http_status_prefix(&header) {
+                    self.record(&header);
+                    self.push_json(status, line.to_string());
+                    return;
+                }
+            }
+            self.record(&header);
+        }
+        if let Some((status, end)) = prefix {
+            if let Some(body) = line[end..].find('{') {
+                self.push_json(status, line[end + body..].to_string());
+            } else {
+                self.pending_header = Some(line.to_string());
+            }
+        } else {
+            self.record(line);
+        }
+    }
+
+    fn push_json(&mut self, status: u64, body: String) {
+        if serde_json::from_str::<Value>(&body).is_err_and(|error| error.is_eof()) {
+            self.pending_json = Some((status, body));
+        } else {
+            self.record(&format!("HTTP {status}\n{body}"));
+        }
+    }
+
+    fn record(&mut self, frame: &str) {
+        if let Some(candidate) = classify_codex_exec_failure_line(frame) {
+            if self.best.as_ref().is_none_or(|current| {
+                candidate.kind.priority() > current.kind.priority()
+                    || (candidate.kind == current.kind
+                        && candidate.is_explicit_reauth
+                        && !current.is_explicit_reauth)
+            }) {
+                self.best = Some(candidate);
             }
         }
     }
-    best
+
+    pub(crate) fn finish(mut self) -> Option<CodexExecFailureMatch> {
+        if let Some(header) = self.pending_header.take() {
+            self.record(&header);
+        }
+        self.best
+    }
+}
+
+pub fn classify_codex_exec_failure_stderr(stderr_text: &str) -> Option<CodexExecFailureMatch> {
+    let mut classifier = CodexExecStderr::default();
+    for line in stderr_text.lines() {
+        classifier.push(line);
+    }
+    classifier.finish()
 }
 
 #[cfg(test)]
@@ -694,7 +771,7 @@ mod tests {
             ));
         }
         let at_rejection = json!({"last_refresh_at":"2026-12-14T11:45:00Z"});
-        let observed = cloud_renewal_at(&at_rejection).unwrap();
+        let observed = cloud_renewal_at(&at_rejection, now).unwrap();
         let mark = json!({"marked_at":"2026-12-14T11:30:00Z", "last_refresh_at": observed});
         assert!(!account_reauth_recovered(
             Some(&at_rejection),

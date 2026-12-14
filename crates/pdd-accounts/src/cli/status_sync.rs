@@ -18,12 +18,13 @@ use super::reset_advisory::{
 use super::share::fetch_accounts_list;
 use crate::cloud::classify::{
     cloud_renewal_at, extract_error_account_id, is_account_reauth_unresolved,
-    is_reauth_required_account, is_reauth_required_error,
+    is_reauth_required_account, is_reauth_required_error, plausible_renewal_ms,
 };
 use crate::cloud::state::{
     is_cloud_accounts_active, lock_cloud_accounts_state, managed_codex_auth_path,
     managed_codex_config_path, mark_local_account_reauth_required, pdd_managed_codex_home,
-    read_cloud_accounts_state, write_cloud_accounts_state, CloudAccountsState, StateUpdate,
+    read_cloud_accounts_state, reauth_recorded_since, write_cloud_accounts_state,
+    write_locked_cloud_accounts_state, CloudAccountsState, StateUpdate,
 };
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
@@ -375,20 +376,31 @@ pub fn reconcile_listed_state(
     now: i64,
     fetch_started_ms: Option<i64>,
 ) -> (Vec<Value>, CloudAccountsState) {
-    let accessible = accessible_accounts(accounts);
+    let mut accessible = accessible_accounts(accounts);
     let lock = lock_cloud_accounts_state(env);
     let current = read_cloud_accounts_state(env);
-    let Ok(_lock) = lock else {
+    let Ok(lock) = lock else {
         return (accessible, current);
     };
     let now_iso = iso_from_epoch_ms(now);
-    let arrived_during_fetch = |mark: &Value| {
-        let marked = mark["recorded_at"]
-            .as_str()
-            .or_else(|| mark["marked_at"].as_str())
-            .and_then(parse_iso_to_epoch_ms);
-        matches!((marked, fetch_started_ms), (Some(marked), Some(started)) if marked >= started)
-    };
+    let arrived_during_fetch =
+        |mark: &Value| fetch_started_ms.is_some_and(|started| reauth_recorded_since(mark, started));
+    if let Some(started) = fetch_started_ms {
+        for account in &mut accessible {
+            let Some(id) = account["account_id"].as_str() else {
+                continue;
+            };
+            if current.sign_in_supersedes_fetch(id, started) && is_reauth_required_account(account)
+            {
+                let selected_state = current.active().values().find_map(|active| {
+                    (active["account_id"].as_str() == Some(id))
+                        .then(|| active["state"].as_str())
+                        .flatten()
+                });
+                discard_superseded_rejection(account, selected_state);
+            }
+        }
+    }
     let valid_ids: BTreeSet<&str> = accessible
         .iter()
         .filter_map(|a| a.get("account_id").and_then(Value::as_str))
@@ -432,10 +444,10 @@ pub fn reconcile_listed_state(
         if current.reauth().get(id).is_some_and(arrived_during_fetch) {
             continue;
         }
-        if let Some(renewal) = cloud_renewal_at(acc) {
+        if let Some(renewal) = cloud_renewal_at(acc, now) {
             let old = mark["last_refresh_at"]
                 .as_str()
-                .and_then(parse_iso_to_epoch_ms);
+                .and_then(|time| plausible_renewal_ms(time, now));
             if old.is_none_or(|old| parse_iso_to_epoch_ms(renewal).is_some_and(|ms| ms > old)) {
                 mark["last_refresh_at"] = json!(renewal);
             }
@@ -566,7 +578,8 @@ pub fn reconcile_listed_state(
         }
     }
 
-    let updated = write_cloud_accounts_state(
+    let updated = write_locked_cloud_accounts_state(
+        &lock,
         &StateUpdate {
             enrolled: !accessible.is_empty(),
             providers: next_providers,
@@ -577,10 +590,43 @@ pub fn reconcile_listed_state(
         },
         env,
         Some(now),
+        None,
     )
     .unwrap_or_else(|_| current.clone());
 
     (accessible, updated)
+}
+
+fn discard_superseded_rejection(account: &mut Value, selected_state: Option<&str>) {
+    let Some(fields) = account.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "needs_reauth",
+        "last_refresh_error",
+        "auth_error",
+        "error_code",
+        "reason",
+        "code",
+        "type",
+        "error",
+        "detail",
+    ] {
+        fields.remove(key);
+    }
+    if fields
+        .get("state")
+        .and_then(Value::as_str)
+        .is_some_and(|state| {
+            state.trim().eq_ignore_ascii_case("reauth_required")
+                || state.trim().eq_ignore_ascii_case("needs_reauth")
+        })
+    {
+        let state = selected_state
+            .filter(|state| *state != "reauth_required")
+            .unwrap_or("ready");
+        fields.insert("state".to_string(), json!(state));
+    }
 }
 
 struct StatusRenderContext<'a> {

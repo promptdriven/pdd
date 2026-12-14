@@ -125,28 +125,7 @@ fn a_saved_rejection_after_replacement_cannot_recreate_the_mark() {
         .to_string(),
     )
     .unwrap();
-    let agy = fx.cwd.join("fake-agy");
-    write_exec(
-        &agy,
-        r#"#!/bin/sh
-set -e
-mkdir -p "$HOME/.gemini/antigravity-cli"
-printf '%s' '{"auth_method":"consumer","token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expiry":"2099-01-01T00:00:00Z"}}' > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
-"#,
-    );
-    let result = fx.invoke(
-        &[
-            "accounts",
-            "add",
-            "--provider",
-            "agy",
-            "--label",
-            "replace-seat",
-            "--replace",
-        ],
-        &[("PDD_AGY_BIN", agy.to_str().unwrap())],
-    );
-    assert!(result.contains("refreshed credentials"));
+    replace_agy_seat(&fx, "replace-seat");
     let repaired = fs::read(&path).unwrap();
     let state: Value = serde_json::from_slice(&repaired).unwrap();
     assert!(state["reauth"].get("replace-seat").is_none());
@@ -211,4 +190,150 @@ fn status_keeps_a_rejection_recorded_while_the_live_fetch_is_in_flight() {
             assert_eq!(saved.reauth(), marked.reauth());
         });
     }
+}
+
+fn replace_agy_seat(fx: &TableFixture, label: &str) {
+    let agy = fx.cwd.join("fake-agy");
+    write_exec(
+        &agy,
+        r#"#!/bin/sh
+set -e
+mkdir -p "$HOME/.gemini/antigravity-cli"
+printf '%s' '{"auth_method":"consumer","token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expiry":"2099-01-01T00:00:00Z"}}' > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+"#,
+    );
+    let result = fx.invoke(
+        &[
+            "accounts",
+            "add",
+            "--provider",
+            "agy",
+            "--label",
+            label,
+            "--replace",
+        ],
+        &[("PDD_AGY_BIN", agy.to_str().unwrap())],
+    );
+    assert!(result.contains("refreshed credentials"));
+}
+
+#[test]
+fn a_delayed_live_rejection_cannot_undo_same_id_credential_replacement() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let (started, receiving_request) = mpsc::sync_channel(0);
+    let (release, pending_reply) = mpsc::sync_channel(0);
+    let pending_reply = Mutex::new(pending_reply);
+    let polls = AtomicUsize::new(0);
+    let healthy = seat(
+        "replace-seat",
+        json!({
+            "provider":"agy", "last_refresh_at":"2026-12-12T10:00:00Z",
+            "quota_as_of":"2026-12-12T11:00:00Z"
+        }),
+    );
+    let mut rejected = healthy.clone();
+    rejected["state"] = json!("reauth_required");
+    rejected["last_refresh_error"] = json!("agy_oauth_invalid_grant");
+    let fx = TableFixture::with_cloud(FakeCloud::start(move |req, _| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/v1/accounts") => {
+                (200, json!({"already_enrolled": true, "account": healthy}))
+            }
+            ("GET", "/v1/accounts?refresh=true") => match polls.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    started.send(()).unwrap();
+                    pending_reply
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(15))
+                        .unwrap();
+                    (200, json!({"accounts": [rejected]}))
+                }
+                1 => (200, json!({"accounts": [healthy]})),
+                _ => (200, json!({"accounts": [rejected]})),
+            },
+            _ => (501, json!({})),
+        }
+    }));
+    let path = Path::new(&fx.env["PDD_STATE_DIR"]).join("accounts-state.json");
+    fs::write(
+        &path,
+        json!({
+            "enrolled": true, "providers":["agy"],
+            "active":{"agy":{"account_id":"replace-seat", "state":"reauth_required"}},
+            "reauth":{"replace-seat":{"marked_at":"2026-12-12T11:30:00Z"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let saved = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+
+    thread::scope(|scope| {
+        let status = scope.spawn(|| fx.invoke(&["accounts", "status", "--json"], &[]));
+        receiving_request
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap();
+        replace_agy_seat(&fx, "replace-seat");
+        let after_replace = saved();
+        release.send(()).unwrap();
+        assert!(after_replace["reauth"].get("replace-seat").is_none());
+        let response: Value = serde_json::from_str(&status.join().unwrap()).unwrap();
+        assert_eq!(response["accounts"][0]["state"], "ready");
+        assert!(saved()["reauth"].get("replace-seat").is_none());
+    });
+
+    let list = || serde_json::from_str::<Value>(&fx.invoke(&["accounts", "--json"], &[])).unwrap();
+    assert_eq!(list()["accounts"][0]["state"], "ready");
+    assert!(saved()["reauth"].get("replace-seat").is_none());
+    // The clearance fences only requests already in flight.
+    assert_eq!(list()["accounts"][0]["state"], "reauth_required");
+    assert!(saved()["reauth"].get("replace-seat").is_some());
+}
+
+#[test]
+fn unusable_cloud_baselines_do_not_block_a_confirmed_shared_seat_renewal() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let corrected = Arc::new(AtomicBool::new(false));
+    let cloud_corrected = Arc::clone(&corrected);
+    let fx = TableFixture::with_cloud(FakeCloud::start(move |req, _| {
+        assert_eq!(req.path, "/v1/accounts?refresh=true");
+        let accounts = ["future-record", "legacy-future", "no-baseline"].map(|id| {
+            let mut account = seat(id, json!({"provider": "agy", "is_owner": false}));
+            if cloud_corrected.load(Ordering::Relaxed) {
+                account["last_refresh_at"] = json!("2026-12-12T11:35:00Z");
+            } else {
+                account["last_refresh_error"] = json!("agy_oauth_invalid_grant");
+                if id != "no-baseline" {
+                    account["last_refresh_at"] = json!("2099-01-01T00:00:00Z");
+                }
+            }
+            account
+        });
+        (200, json!({"accounts": accounts}))
+    }));
+    let path = Path::new(&fx.env["PDD_STATE_DIR"]).join("accounts-state.json");
+    let marked = json!({"marked_at":"2026-12-12T11:30:00Z"});
+    fs::write(&path, json!({
+        "enrolled":true, "providers":["agy"],
+        "reauth":{"future-record":marked, "no-baseline":marked,
+            "legacy-future":{"marked_at":"2026-12-12T11:30:00Z", "last_refresh_at":"2099-01-01T00:00:00Z"}}
+    }).to_string()).unwrap();
+    let list = || serde_json::from_str::<Value>(&fx.invoke(&["accounts", "--json"], &[])).unwrap();
+    let state = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    for account in list()["accounts"].as_array().unwrap() {
+        assert_eq!(account["state"], "reauth_required");
+    }
+    assert!(state()["reauth"]["future-record"]
+        .get("last_refresh_at")
+        .is_none());
+    corrected.store(true, Ordering::Relaxed);
+    for account in list()["accounts"].as_array().unwrap() {
+        assert_eq!(account["state"], "ready", "{}", account["account_id"]);
+    }
+    assert!(state().get("reauth").is_none());
 }

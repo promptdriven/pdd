@@ -7,7 +7,8 @@ use super::classify::{
     account_reauth_recovered, is_account_reauth_unresolved, is_reauth_required_account,
 };
 use crate::core::types::{
-    base64url_decode, iso_from_epoch_ms, now_epoch_ms, scrypt_derive, CLOUD_PROVIDERS,
+    base64url_decode, iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, scrypt_derive,
+    CLOUD_PROVIDERS,
 };
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, current_uid, is_path_at_or_inside, open_options_mode,
@@ -496,6 +497,14 @@ fn normalize_active_entry(provider: &str, entry: &Map<String, Value>) -> Value {
     Value::Object(out)
 }
 
+pub(crate) fn reauth_recorded_since(mark: &Value, started_ms: i64) -> bool {
+    mark["recorded_at"]
+        .as_str()
+        .or_else(|| mark["marked_at"].as_str())
+        .and_then(parse_iso_to_epoch_ms)
+        .is_some_and(|recorded| recorded >= started_ms)
+}
+
 fn normalize_reauth_map(source: Option<&Value>) -> Map<String, Value> {
     let mut reauth = Map::new();
     if let Some(obj) = source.and_then(Value::as_object) {
@@ -528,6 +537,7 @@ pub struct CloudAccountsState {
     active: Map<String, Value>,
     cooling: Map<String, Value>,
     reauth: Map<String, Value>,
+    sign_in_clearances: BTreeMap<String, i64>,
     managed_claude_token_hashes: Vec<String>,
     updated_at: Option<String>,
 }
@@ -540,6 +550,7 @@ impl CloudAccountsState {
             active: Map::new(),
             cooling: Map::new(),
             reauth: Map::new(),
+            sign_in_clearances: BTreeMap::new(),
             managed_claude_token_hashes: Vec::new(),
             updated_at: None,
         }
@@ -569,6 +580,12 @@ impl CloudAccountsState {
         &self.reauth
     }
 
+    pub(crate) fn sign_in_supersedes_fetch(&self, id: &str, fetch_started_ms: i64) -> bool {
+        self.sign_in_clearances
+            .get(id)
+            .is_some_and(|cleared| *cleared >= fetch_started_ms)
+    }
+
     pub fn managed_claude_token_hashes(&self) -> &[String] {
         &self.managed_claude_token_hashes
     }
@@ -587,6 +604,12 @@ impl CloudAccountsState {
         obj.insert("cooling".to_string(), Value::Object(self.cooling.clone()));
         if !self.reauth.is_empty() {
             obj.insert("reauth".to_string(), Value::Object(self.reauth.clone()));
+        }
+        if !self.sign_in_clearances.is_empty() {
+            obj.insert(
+                "sign_in_clearances".to_string(),
+                json!(self.sign_in_clearances),
+            );
         }
         if !self.managed_claude_token_hashes.is_empty() {
             obj.insert(
@@ -655,6 +678,13 @@ pub fn read_cloud_accounts_state(env: &BTreeMap<String, String>) -> CloudAccount
         .cloned()
         .unwrap_or_default();
     let reauth = normalize_reauth_map(raw.get("reauth"));
+    let sign_in_clearances = raw
+        .get("sign_in_clearances")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, value)| Some((id.clone(), value.as_i64()?)))
+        .collect();
     let managed_claude_token_hashes =
         normalize_token_hashes(raw.get("managed_claude_token_hashes"));
     CloudAccountsState {
@@ -663,6 +693,7 @@ pub fn read_cloud_accounts_state(env: &BTreeMap<String, String>) -> CloudAccount
         active,
         cooling,
         reauth,
+        sign_in_clearances,
         managed_claude_token_hashes,
         updated_at: raw
             .get("updated_at")
@@ -675,6 +706,17 @@ pub fn write_cloud_accounts_state(
     update: &StateUpdate,
     env: &BTreeMap<String, String>,
     now_ms: Option<i64>,
+) -> Result<CloudAccountsState, String> {
+    let lock = lock_cloud_accounts_state(env).map_err(|err| err.to_string())?;
+    write_locked_cloud_accounts_state(&lock, update, env, now_ms, None)
+}
+
+pub(crate) fn write_locked_cloud_accounts_state(
+    _lock: &File,
+    update: &StateUpdate,
+    env: &BTreeMap<String, String>,
+    now_ms: Option<i64>,
+    sign_in_clearance: Option<(&str, i64)>,
 ) -> Result<CloudAccountsState, String> {
     let mut active = Map::new();
     for provider in CLOUD_PROVIDERS {
@@ -703,39 +745,25 @@ pub fn write_cloud_accounts_state(
         }
     }
 
-    let existing = if update.reauth.is_none() || update.managed_claude_token_hashes.is_none() {
-        Some(read_cloud_accounts_state(env))
-    } else {
-        None
-    };
-
+    let existing = read_cloud_accounts_state(env);
     let reauth = match &update.reauth {
         Some(r) => normalize_reauth_map(Some(&Value::Object(r.clone()))),
-        None => {
-            if update.enrolled || !providers.is_empty() {
-                existing
-                    .as_ref()
-                    .map(|e| e.reauth.clone())
-                    .unwrap_or_default()
-            } else {
-                Map::new()
-            }
-        }
+        None if update.enrolled || !providers.is_empty() => existing.reauth,
+        None => Map::new(),
     };
-
-    let hashes_raw = match &update.managed_claude_token_hashes {
-        Some(h) => Some(Value::Array(h.iter().cloned().map(Value::String).collect())),
-        None => existing.as_ref().map(|e| {
-            Value::Array(
-                e.managed_claude_token_hashes
-                    .iter()
-                    .cloned()
-                    .map(Value::String)
-                    .collect(),
-            )
-        }),
-    };
-    let managed_claude_token_hashes = normalize_token_hashes(hashes_raw.as_ref());
+    let mut sign_in_clearances = existing.sign_in_clearances;
+    if let Some((id, cleared_at)) = sign_in_clearance {
+        sign_in_clearances.insert(id.to_string(), cleared_at);
+    }
+    let hashes_raw = Value::Array(match &update.managed_claude_token_hashes {
+        Some(hashes) => hashes.iter().cloned().map(Value::String).collect(),
+        None => existing
+            .managed_claude_token_hashes
+            .into_iter()
+            .map(Value::String)
+            .collect(),
+    });
+    let managed_claude_token_hashes = normalize_token_hashes(Some(&hashes_raw));
 
     let state = CloudAccountsState {
         enrolled: update.enrolled,
@@ -743,6 +771,7 @@ pub fn write_cloud_accounts_state(
         active,
         cooling: update.cooling.clone(),
         reauth,
+        sign_in_clearances,
         managed_claude_token_hashes,
         updated_at: Some(iso_from_epoch_ms(now_ms.unwrap_or_else(now_epoch_ms))),
     };
@@ -755,25 +784,27 @@ pub fn write_cloud_accounts_state(
 }
 
 impl CloudAccountsState {
-    pub(crate) fn resolve_account_reauth(&mut self, account: &Value) {
+    pub(crate) fn resolve_account_reauth(
+        &mut self,
+        account: &Value,
+        fetch_started_ms: Option<i64>,
+    ) {
         let Some(id) = account["account_id"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
-        if self
-            .reauth
-            .get(id)
-            .is_some_and(|mark| account_reauth_recovered(Some(account), None, mark, now_epoch_ms()))
-        {
+        if self.reauth.get(id).is_some_and(|mark| {
+            !fetch_started_ms.is_some_and(|started| reauth_recorded_since(mark, started))
+                && account_reauth_recovered(Some(account), None, mark, now_epoch_ms())
+        }) {
             self.clear_account_reauth(id, account);
         }
     }
 
-    fn clear_account_reauth(&mut self, account_id: &str, account: &Value) -> bool {
+    fn clear_account_reauth(&mut self, account_id: &str, account: &Value) {
         let removed_mark = self.reauth.remove(account_id).is_some();
         if is_reauth_required_account(account) {
-            return removed_mark;
+            return;
         }
-        let mut changed = removed_mark;
         let cloud_state = account["state"]
             .as_str()
             .map(str::trim)
@@ -791,10 +822,8 @@ impl CloudAccountsState {
                 if cloud_state.is_some_and(|state| state != "cooling") {
                     entry["pinned_while_cooling"] = Value::Null;
                 }
-                changed = true;
             }
         }
-        changed
     }
 }
 
@@ -802,12 +831,11 @@ pub(crate) fn record_account_sign_in(account: &Value, env: &BTreeMap<String, Str
     let Some(account_id) = account["account_id"].as_str().filter(|id| !id.is_empty()) else {
         return;
     };
-    let Ok(_lock) = lock_cloud_accounts_state(env) else {
+    let Ok(lock) = lock_cloud_accounts_state(env) else {
         return;
     };
     let mut current = read_cloud_accounts_state(env);
-    let cleared = current.clear_account_reauth(account_id, account);
-    let mut email_changed = false;
+    current.clear_account_reauth(account_id, account);
     if let (Some(entry), Some(email)) = (
         account["provider"]
             .as_str()
@@ -821,23 +849,22 @@ pub(crate) fn record_account_sign_in(account: &Value, env: &BTreeMap<String, Str
                 entry["is_owner"] = Value::Bool(true);
             }
             entry["provider_email"] = email;
-            email_changed = true;
         }
     }
-    if cleared || email_changed {
-        let _ = write_cloud_accounts_state(
-            &StateUpdate {
-                enrolled: current.enrolled,
-                providers: current.providers,
-                active: current.active,
-                cooling: current.cooling,
-                reauth: Some(current.reauth),
-                managed_claude_token_hashes: Some(current.managed_claude_token_hashes),
-            },
-            env,
-            Some(now_ms),
-        );
-    }
+    let _ = write_locked_cloud_accounts_state(
+        &lock,
+        &StateUpdate {
+            enrolled: current.enrolled,
+            providers: current.providers,
+            active: current.active,
+            cooling: current.cooling,
+            reauth: Some(current.reauth),
+            managed_claude_token_hashes: Some(current.managed_claude_token_hashes),
+        },
+        env,
+        Some(now_ms),
+        Some((account_id, now_epoch_ms())),
+    );
 }
 
 pub fn mark_local_account_reauth_required(
@@ -848,7 +875,7 @@ pub fn mark_local_account_reauth_required(
     if account_id.is_empty() {
         return None;
     }
-    let _lock = lock_cloud_accounts_state(env).ok()?;
+    let lock = lock_cloud_accounts_state(env).ok()?;
     let recorded_ms = now_epoch_ms();
     let now_iso = iso_from_epoch_ms(now_ms.unwrap_or(recorded_ms));
     let saved = read_cloud_accounts_state(env);
@@ -873,7 +900,8 @@ pub fn mark_local_account_reauth_required(
             "recorded_at": iso_from_epoch_ms(recorded_ms),
         }),
     );
-    write_cloud_accounts_state(
+    write_locked_cloud_accounts_state(
+        &lock,
         &StateUpdate {
             enrolled: saved.enrolled,
             providers: saved.providers,
@@ -884,6 +912,7 @@ pub fn mark_local_account_reauth_required(
         },
         env,
         now_ms,
+        None,
     )
     .ok()
 }
@@ -1088,6 +1117,7 @@ pub fn save_active_lease_metadata(
     let lease = lease_reply.get("lease")?.as_object()?;
     let provider = acc.get("provider")?.as_str()?;
     let account_id = acc.get("account_id")?.as_str()?;
+    let lock = lock_cloud_accounts_state(env).ok()?;
     let current = read_cloud_accounts_state(env);
     let prev = current.active_for(provider);
     let now_ms = opts.now_ms.unwrap_or_else(now_epoch_ms);
@@ -1293,7 +1323,8 @@ pub fn save_active_lease_metadata(
         next_providers.push(provider.to_string());
     }
 
-    write_cloud_accounts_state(
+    write_locked_cloud_accounts_state(
+        &lock,
         &StateUpdate {
             enrolled: true,
             providers: next_providers,
@@ -1304,6 +1335,7 @@ pub fn save_active_lease_metadata(
         },
         env,
         opts.now_ms,
+        None,
     )
     .ok()
 }

@@ -53,8 +53,9 @@ use crate::cloud::client::{
     should_retry_cloud_failure, CloudRequestOptions,
 };
 use crate::cloud::state::{
-    mark_local_account_reauth_required, read_cloud_accounts_state, write_cloud_accounts_state,
-    SaveLeaseMetadataOptions, StateUpdate,
+    lock_cloud_accounts_state, mark_local_account_reauth_required, read_cloud_accounts_state,
+    write_cloud_accounts_state, write_locked_cloud_accounts_state, SaveLeaseMetadataOptions,
+    StateUpdate,
 };
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
@@ -188,7 +189,7 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
             ));
         }
         let mut current = read_cloud_accounts_state(input.env);
-        current.resolve_account_reauth(account);
+        current.resolve_account_reauth(account, None);
         let mut next_active = current.active().clone();
         let mut entry = serde_json::Map::new();
         entry.insert("account_id".to_string(), Value::String(acc_id.to_string()));
@@ -698,6 +699,7 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
         }
     }
 
+    let accept_started_ms = now_epoch_ms();
     let empty_body = json!({});
     let res = cloud_accounts_request(
         "POST",
@@ -716,7 +718,6 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
     )?;
 
     let accepted_acc = res.get("account").filter(|v| v.is_object());
-    let current = read_cloud_accounts_state(input.env);
     let provider = accepted_acc
         .and_then(|a| a.get("provider").and_then(Value::as_str))
         .or_else(|| res.get("provider").and_then(Value::as_str))
@@ -725,44 +726,60 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
         invalidate_shared_agy_lease(input.env);
     }
 
-    let mut next_providers = current.providers().to_vec();
-    if let Some(ref p) = provider {
-        if !next_providers.iter().any(|x| x == p) {
-            next_providers.push(p.clone());
-        }
-    } else if let Ok(listed) = fetch_accounts_list(input.cwd, input.env, false) {
-        next_providers.clear();
-        for a in listed.accounts() {
-            if a.get("revoked").and_then(Value::as_bool) != Some(true) {
-                if let Some(p) = a
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    if !next_providers.iter().any(|x| x == p) {
-                        next_providers.push(p.to_string());
+    let listed = if provider.is_none() {
+        fetch_accounts_list(input.cwd, input.env, false).ok()
+    } else {
+        None
+    };
+    let (current, next_providers) = {
+        let lock = lock_cloud_accounts_state(input.env);
+        let current = read_cloud_accounts_state(input.env);
+        let mut next_providers = current.providers().to_vec();
+        if let Some(ref p) = provider {
+            if !next_providers.iter().any(|x| x == p) {
+                next_providers.push(p.clone());
+            }
+        } else if let Some(listed) = listed {
+            next_providers.clear();
+            for a in listed.accounts() {
+                if a.get("revoked").and_then(Value::as_bool) != Some(true) {
+                    if let Some(p) = a
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !next_providers.iter().any(|x| x == p) {
+                            next_providers.push(p.to_string());
+                        }
                     }
                 }
             }
         }
-    }
 
-    let mut reconciled = current.clone();
-    if let Some(account) = accepted_acc {
-        reconciled.resolve_account_reauth(account);
-    }
-    let _ = write_cloud_accounts_state(
-        &StateUpdate {
-            enrolled: true,
-            providers: next_providers.clone(),
-            active: reconciled.active().clone(),
-            cooling: current.cooling().clone(),
-            reauth: Some(reconciled.reauth().clone()),
-            managed_claude_token_hashes: Some(current.managed_claude_token_hashes().to_vec()),
-        },
-        input.env,
-        None,
-    );
+        let mut reconciled = current.clone();
+        if let Some(account) = accepted_acc {
+            reconciled.resolve_account_reauth(account, Some(accept_started_ms));
+        }
+        if let Ok(lock) = lock {
+            let _ = write_locked_cloud_accounts_state(
+                &lock,
+                &StateUpdate {
+                    enrolled: true,
+                    providers: next_providers.clone(),
+                    active: reconciled.active().clone(),
+                    cooling: current.cooling().clone(),
+                    reauth: Some(reconciled.reauth().clone()),
+                    managed_claude_token_hashes: Some(
+                        current.managed_claude_token_hashes().to_vec(),
+                    ),
+                },
+                input.env,
+                None,
+                None,
+            );
+        }
+        (current, next_providers)
+    };
 
     let now_ms = now_epoch_ms();
     let mut sync_warning = String::new();
@@ -804,27 +821,31 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
                                 " Warning: initial local sync failed ({reason}) — run {hint}."
                             );
                         } else {
-                            let refreshed = read_cloud_accounts_state(input.env);
-                            let mut merged_provs = refreshed.providers().to_vec();
-                            for p in &next_providers {
-                                if !merged_provs.iter().any(|x| x == p) {
-                                    merged_provs.push(p.clone());
+                            if let Ok(lock) = lock_cloud_accounts_state(input.env) {
+                                let refreshed = read_cloud_accounts_state(input.env);
+                                let mut merged_provs = refreshed.providers().to_vec();
+                                for p in &next_providers {
+                                    if !merged_provs.iter().any(|x| x == p) {
+                                        merged_provs.push(p.clone());
+                                    }
                                 }
+                                let _ = write_locked_cloud_accounts_state(
+                                    &lock,
+                                    &StateUpdate {
+                                        enrolled: true,
+                                        providers: merged_provs,
+                                        active: refreshed.active().clone(),
+                                        cooling: refreshed.cooling().clone(),
+                                        reauth: Some(refreshed.reauth().clone()),
+                                        managed_claude_token_hashes: Some(
+                                            refreshed.managed_claude_token_hashes().to_vec(),
+                                        ),
+                                    },
+                                    input.env,
+                                    None,
+                                    None,
+                                );
                             }
-                            let _ = write_cloud_accounts_state(
-                                &StateUpdate {
-                                    enrolled: true,
-                                    providers: merged_provs,
-                                    active: refreshed.active().clone(),
-                                    cooling: refreshed.cooling().clone(),
-                                    reauth: Some(refreshed.reauth().clone()),
-                                    managed_claude_token_hashes: Some(
-                                        refreshed.managed_claude_token_hashes().to_vec(),
-                                    ),
-                                },
-                                input.env,
-                                None,
-                            );
                         }
                     } else if st == Some("leased") && lacc.is_some_and(is_reauth_required_account) {
                         if let Some(aid) =
