@@ -9,7 +9,7 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 - Limits: at most `1` retry with `250` ms base delay (`Retry-After` capped at `2000` ms, skipped with under `1000` ms left); `0700` managed dirs and `0600` credential files; automatic credit spend defaults to off.
 - When it says no: rejects unsafe endpoints (`invalid_endpoint`), missing auth (`missing_auth_token`), symlinks (`symlink_refused`), unusable seats (`invalid_lease`, `reauth_required`, `all_cooling`), and bad pool files (`invalid_pool`).
 
-![Inputs, outputs and dependencies of cli/login-pool](login-pool.prompt.svg)
+![Inputs, outputs and dependencies of cli/login-pool](../../.pdd/cards/cli/login-pool.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

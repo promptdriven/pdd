@@ -6,10 +6,10 @@ Coding agents follow Prompt Space rules only when their repository or global ins
 
 **In short**
 - Starts when a person runs `pdd init`, confirms the interactive repository step in `pdd setup`, or turns on the global Prompt Space default in `pdd setup` Step 5 (at any access status).
-- Limits: edits only the `<!-- pdd:start -->` to `<!-- pdd:end -->` span in regular files (new files use mode `0644`) and appends `*.prompt.svg linguist-generated=true` to `.gitattributes` when absent.
+- Limits: edits only the `<!-- pdd:start -->` to `<!-- pdd:end -->` span in regular files (new files use mode `0644`) and marks `.pdd/cards/**` and `*.prompt.svg` as generated in `.gitattributes`.
 - When it says no: unsafe targets, malformed markers, or concurrent edits after preview stop repository writes. A global file error leaves other agent files eligible for updates.
 
-![Inputs, outputs and dependencies of cli/project-setup](project-setup.prompt.svg)
+![Inputs, outputs and dependencies of cli/project-setup](../../.pdd/cards/cli/project-setup.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -42,7 +42,7 @@ Coding agents follow Prompt Space rules only when their repository or global ins
 
 ## Initializing a repository with Nora
 
-Nora runs `pdd init` inside her TypeScript repository `~/work/billing` on a laptop with Claude Code installed. The module finds the Git worktree root, detects `typescript` and `pnpm test`, and targets both `AGENTS.md` and `CLAUDE.md`. Because `AGENTS.md` already has team rules with `LF` endings, it appends one blank line followed by the 4-line `<!-- pdd:start -->` block without disturbing any existing line. It creates `CLAUDE.md` with mode `0644`, appends `*.prompt.svg linguist-generated=true` to `.gitattributes`, and leaves `.gitignore` and global skills untouched. Running `pdd init` a second time matches byte for byte and writes nothing.
+Nora runs `pdd init` inside her TypeScript repository `~/work/billing` on a laptop with Claude Code installed. The module finds the Git worktree root, detects `typescript` and `pnpm test`, and targets both `AGENTS.md` and `CLAUDE.md`. Because `AGENTS.md` already has team rules with `LF` endings, it appends one blank line followed by the 4-line `<!-- pdd:start -->` block without disturbing any existing line. It creates `CLAUDE.md` with mode `0644`, marks `.pdd/cards/**` and `*.prompt.svg` as generated in `.gitattributes`, and leaves `.gitignore` and global skills untouched. Running `pdd init` a second time matches byte for byte and writes nothing.
 
 ## The Prompt Space instruction block and target safety
 
@@ -95,6 +95,8 @@ It says no when:
 ### `init_project_with_env`
 
 Applies the canonical repository instruction block and `.gitattributes` rule directly for `pdd init`, returning worktree status, detected stack, and written files.
+
+`.gitattributes` gets `.pdd/cards/** linguist-generated=true eol=lf` and `*.prompt.svg linguist-generated=true eol=lf` when their respective generated rules are absent. Existing rules stay in place.
 
 **Untouched files stay unmodified, and writes never escape the resolved project root.**
 

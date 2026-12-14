@@ -266,6 +266,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
+      - name: Verify committed prompt cards and links
+        run: node scripts/check-prompt-cards.mjs
       - name: Build and smoke-test the Linux x64 pdd-cli wheel from the native binaries
         run: |
           set -euo pipefail

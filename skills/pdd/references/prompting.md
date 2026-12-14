@@ -18,7 +18,7 @@ The kitchen cooks from this list. A bad order or a repeated order must never rea
 - Limits: 1 to 10 items in one order.
 - When it says no: the barista gets one code, and nothing is saved.
 
-![Inputs, outputs and dependencies of server/orders](orders.prompt.svg)
+<!-- Run pdd draw to insert the prompt card image here. -->
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -74,7 +74,7 @@ It says no when:
 
 ### The top is fixed. Five rules keep the tools correct.
 
-1. **Top order.** `# Title`. One plain sentence that says what the module does. Then the reason, as one or two plain sentences with no label in front. Then `**In short**` with three short bullets (what starts the module, its key limits with numbers, what a person notices when the main thing fails). The card image (`pdd draw` generates `<stem>.prompt.svg`; never edit it by hand). Then ONE `<details>` block with `<summary>Inputs, outputs &amp; dependencies</summary>`. A small helper with nothing for a table has no card and no block.
+1. **Top order.** `# Title`. One plain sentence that says what the module does. Then the reason, as one or two plain sentences with no label in front. Then `**In short**` with three short bullets (what starts the module, its key limits with numbers, what a person notices when the main thing fails). The card image (`pdd draw` generates `<stem>.prompt.svg` under `.pdd/cards/` and inserts the relative image link). Then ONE `<details>` block with `<summary>Inputs, outputs &amp; dependencies</summary>`. A small helper with nothing for a table has no card and no block.
    - The first sentence needs no other page. If a part's name does not explain itself, say what it is ("the relay is the server between the phone and the computers"). Do not open with `Own <file>`.
    - The reason names the harm that the rules prevent. Never write "Why:" in front of it.
 2. **The block holds names, shapes and links. It holds no rule.** A sentence with "never", "must" or "only when" is a rule, and it goes in the body.

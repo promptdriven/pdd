@@ -9,7 +9,7 @@ Unbounded contract links bloat every Prompt Interpreter turn, slow down tests, a
 - Limits: at most `65,536` UTF-8 bytes (`64 KiB`, inclusive) per checkable prompt; `kind: native-only` prompts bypass this check.
 - When it says no: it returns a `referenced-contract-cap-exceeded` finding reporting total bytes, omitted paths, and guidance to link `#section` anchors or split oversized contracts.
 
-![Inputs, outputs and dependencies of cli/referenced-contract-cap](referenced-contract-cap.prompt.svg)
+![Inputs, outputs and dependencies of cli/referenced-contract-cap](../../.pdd/cards/cli/referenced-contract-cap.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

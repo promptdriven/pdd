@@ -9,7 +9,7 @@ Tests must talk to real programs without letting a shell alter arguments, losing
 - Limits: 10-minute default step timeout and 10 MiB cap on CLI output and HTTP response bodies.
 - When it fails: the step is marked not run with a transport code, and any managed server is stopped.
 
-![Inputs, outputs and dependencies of cli/code-transports](code-transports.prompt.svg)
+![Inputs, outputs and dependencies of cli/code-transports](../../.pdd/cards/cli/code-transports.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

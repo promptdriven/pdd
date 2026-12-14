@@ -9,7 +9,7 @@ Checking quota must never spend reset credits, wake an AI model, or hang a termi
 - Limits: 10-second default timeout, 1 MiB output cap, 500 ms shutdown escalation steps, and a 97% default weekly stop for limit checks.
 - When it fails: it returns `unknown` with empty metrics and stops the child process cleanly.
 
-![Inputs, outputs and dependencies of cli/codex-limits](codex-limits.prompt.svg)
+![Inputs, outputs and dependencies of cli/codex-limits](../../.pdd/cards/cli/codex-limits.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

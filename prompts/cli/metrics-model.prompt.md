@@ -9,7 +9,7 @@ Teams compare automation throughput across timezones and daylight-saving shifts.
 - Limits: `1..8760` hours, `1..365` days (at most 366 daily buckets), and `1..52` weeks (at most 54 weekly buckets), with rates rounded to 1 decimal place.
 - When it says no: it returns one input error code so the command exits `2` without rendering a report.
 
-![Inputs, outputs and dependencies of cli/metrics-model](metrics-model.prompt.svg)
+![Inputs, outputs and dependencies of cli/metrics-model](../../.pdd/cards/cli/metrics-model.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

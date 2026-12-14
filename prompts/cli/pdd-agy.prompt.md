@@ -13,7 +13,7 @@ Team members share Antigravity quota pools without leaking OAuth tokens into chi
 - Limits: shared lease heartbeat timeout is `2500` ms, quota at or below `1%` counts as depleted, TLS interception applies only to 4 Google hosts on port `443`, and `POST /token` body inspection caps at `64` KiB.
 - When it fails: startup errors abort before launching `agy`, release any unused lease, and omit token material from error text; a missing `agy` binary exits `127`.
 
-![Inputs, outputs and dependencies of cli/pdd-agy](pdd-agy.prompt.svg)
+![Inputs, outputs and dependencies of cli/pdd-agy](../../.pdd/cards/cli/pdd-agy.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

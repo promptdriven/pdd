@@ -9,7 +9,7 @@ People miss fixes if the CLI never mentions newer releases, yet hitting GitHub o
 - Limits: GitHub API checks use a `1`-second timeout for `10` releases at most once every `24` hours (`1`-hour backoff on failure), saving cache in a `0700` dir and `0600` file.
 - When it fails: any network, parse, or cache I/O error returns no notice silently and never changes the command's exit code.
 
-![Inputs, outputs and dependencies of cli/release-notice](release-notice.prompt.svg)
+![Inputs, outputs and dependencies of cli/release-notice](../../.pdd/cards/cli/release-notice.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

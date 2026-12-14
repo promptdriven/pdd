@@ -715,10 +715,9 @@ pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
             };
             let _ = write_stdout_epipe_safe(&msg);
             if res.gitattributes_changed {
-                let _ = write_stdout_epipe_safe(&format!(
-                    "Added {} to .gitattributes.\n",
-                    pdd_setup::project::GITATTRIBUTES_PROMPT_SVG_RULE
-                ));
+                let _ = write_stdout_epipe_safe(
+                    "Updated .gitattributes with generated prompt-card rules.\n",
+                );
             }
             if !res.in_git {
                 let _ = write_stdout_epipe_safe(

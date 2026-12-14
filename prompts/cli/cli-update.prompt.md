@@ -9,7 +9,7 @@ Running an updater against a Git checkout, a root-owned prefix, or the wrong pac
 - Limits: post-update `setup --update` times out at 60 seconds; companion installs time out at 180 seconds; `pdd install` accepts `herdr` only; `pdd update` refuses Git checkouts, plain `pip`, `pnpm`, `npx`, local `node_modules/`, foreign/root prefixes, and `--main`.
 - When it says no: `pdd update` exits `1` with four-part remediation (never suggesting `sudo pdd update`), unsupported tools or flags like `--main` exit `2`, and failed companion installs exit `1` with a manual retry command.
 
-![Inputs, outputs and dependencies of cli/cli-update](cli-update.prompt.svg)
+![Inputs, outputs and dependencies of cli/cli-update](../../.pdd/cards/cli/cli-update.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

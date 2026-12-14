@@ -77,11 +77,11 @@ fn vendored_pocket_prompts_match_v52_reference_byte_for_byte() {
 
     // Verify draw_paths --check passes cleanly on all 8 vendored Pocket prompts with 0 orphans.
     let report = draw_paths(
-        &[pocket_root],
+        std::slice::from_ref(&pocket_root),
         &DrawOptions {
             check: true,
             theme: Theme::Auto,
-            out_dir: None,
+            out_dir: Some(pocket_root.clone()),
         },
     )
     .unwrap();
@@ -919,12 +919,14 @@ fn draw_refuses_symlinked_prompt_svg_and_leaves_external_target_untouched() {
     assert_eq!(update_report.written, 1);
     assert_eq!(update_report.failed, 0);
     assert_eq!(update_report.cards[0].status, CardStatus::Written);
-    let updated_svg = fs::read_to_string(&regular_svg).unwrap();
+    assert!(!regular_svg.exists());
+    let migrated_svg = repo.path().join(".pdd/cards/foo.prompt.svg");
+    let updated_svg = fs::read_to_string(&migrated_svg).unwrap();
     assert_valid_xml_svg(&updated_svg);
     assert!(updated_svg.contains("go"));
     let actual_mode = {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(&regular_svg).unwrap().permissions().mode() & 0o777
+        fs::metadata(&migrated_svg).unwrap().permissions().mode() & 0o777
     };
     assert_eq!(
         actual_mode, expected_mode,
@@ -939,5 +941,29 @@ fn draw_refuses_symlinked_prompt_svg_and_leaves_external_target_untouched() {
     assert!(
         leftover_tmps.is_empty(),
         "leftover tmp files: {leftover_tmps:?}"
+    );
+}
+
+#[test]
+fn cross_folder_prompt_links_resolve_the_destination_folder() {
+    use pdd_draw::model::prompt_id;
+
+    assert_eq!(
+        prompt_id(
+            Path::new("work/prompts/cli/bar.prompt.md"),
+            "../other/foo.prompt.md#operation",
+        )
+        .as_deref(),
+        Some("other/foo")
+    );
+
+    #[cfg(windows)]
+    assert_eq!(
+        prompt_id(
+            Path::new(r"\\?\C:\work\prompts\cli\bar.prompt.md"),
+            "../other/foo.prompt.md",
+        )
+        .as_deref(),
+        Some("other/foo")
     );
 }

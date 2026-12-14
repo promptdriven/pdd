@@ -9,7 +9,7 @@ Sharing Codex seats across a team must never overwrite personal sign-in files or
 - Limits: runtime folders use mode `0700`, shared lease reuse requires more than `5` minutes left, stale locks recover after `30` seconds, and unpinned `exec` retries up to `3` fresh leases (replaying up to `4 MiB` of piped stdin).
 - When it says no: invalid arguments exit `2`, missing `codex` exits `127`, and exhausted or pinned `exec` failures print one redacted `pdd-codex: [<code>] <message>` line to `stderr`.
 
-![Inputs, outputs and dependencies of cli/pdd-codex](pdd-codex.prompt.svg)
+![Inputs, outputs and dependencies of cli/pdd-codex](../../.pdd/cards/cli/pdd-codex.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

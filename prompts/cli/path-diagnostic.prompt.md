@@ -9,7 +9,7 @@ A stale `pdd` binary earlier on `PATH` or in a login shell silently runs an olde
 - Limits: fast version probes cap at `2` seconds and `64 KiB`; full host scans cap at `32` version folders and `12` probes (`1500` ms default each).
 - When it fails: a timed-out or unreadable probe is skipped or marked `timeout`, and no file, shell profile, or package manager is ever changed.
 
-![Inputs, outputs and dependencies of cli/path-diagnostic](path-diagnostic.prompt.svg)
+![Inputs, outputs and dependencies of cli/path-diagnostic](../../.pdd/cards/cli/path-diagnostic.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

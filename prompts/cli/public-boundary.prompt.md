@@ -9,7 +9,7 @@ Developers and coding agents depend on stable command names, honest exit codes, 
 - Limits: exit codes use fixed slots `0..5`, exactly `2` bundled skills (`/pdd` and `/autopilot`) live only in user skill roots, and local authoring commands make `0` hosted calls.
 - When it says no: `check_boundary_policy` returns `compliant: false` along with every violation string.
 
-![Inputs, outputs and dependencies of cli/public-boundary](public-boundary.prompt.svg)
+![Inputs, outputs and dependencies of cli/public-boundary](../../.pdd/cards/cli/public-boundary.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

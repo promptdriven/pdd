@@ -9,7 +9,7 @@ Launching a local agent through a shell, leaking host tokens, or letting a hung 
 - Limits: discovery stops at 10 seconds, 128 KiB of help output, and 16 KiB of auth output; process runs default to 120 seconds and 128 KiB with a 500 ms kill grace window.
 - When it fails: it returns `timeout`, `output_limit`, `executable_missing`, or `quota_exhausted`, cleans up any temporary seat overlay, and keeps partial output.
 
-![Inputs, outputs and dependencies of cli/agent-adapters](agent-adapters.prompt.svg)
+![Inputs, outputs and dependencies of cli/agent-adapters](../../.pdd/cards/cli/agent-adapters.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

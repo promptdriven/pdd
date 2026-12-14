@@ -14,7 +14,7 @@ A generated local artifact can cheat on tests, loop forever, or leak tokens if i
 - Limits: default ceilings of 5,000 ms, 64 MiB memory, 256 KiB output and artifact size, 1,000,000 VM steps, 20,000 AST nodes, nesting depth 64, call depth 32, 65,536-bit integers, 256 world writes, and 300,000 ms / 1 MiB for local providers.
 - When it fails: rejected artifacts save nothing, timeouts or killed sandboxes answer `unknown` (never `returned`), and sign-in tokens never enter output, local agents, or the sandbox.
 
-![Inputs, outputs and dependencies of cli/client-jit-host](client-jit-host.prompt.svg)
+![Inputs, outputs and dependencies of cli/client-jit-host](../../.pdd/cards/cli/client-jit-host.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

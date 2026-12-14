@@ -5,7 +5,7 @@ prompts/**/*.prompt.md linguist-detectable=true
 *.prompt.svg linguist-generated=true eol=lf
 
 # Deterministic visual cards rendered by `pdd draw`.
-*.prompt.svg linguist-generated=true
+.pdd/cards/** linguist-generated=true eol=lf
 
 # Prompt-owned Rust CLI crates, Node launcher, and Client JIT host.
 # Use linguist-detectable=false instead of linguist-generated=true so PR diffs stay expanded.

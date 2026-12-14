@@ -9,7 +9,7 @@ Developers rely on fast dry runs, targeted retries, and single-file slices durin
 - Limits: batch IDs match `^\d{8}-\d{6}-[a-z0-9]{4}$`, auto-reconcile timeouts clamp to `[100, 60000]` ms (default `10000` ms), zero I/O, and zero AI calls.
 - When it says no: bad flags or batch IDs, `--retry-unresolved`, and `--lf` with `--fresh` or `--cache-clear` exit `2` with `0` AI calls, unsafe paths move into `invalid_paths`, and any uncovered Story criterion blocks a targeted slice from passing.
 
-![Inputs, outputs and dependencies of cli/test-ergonomics](test-ergonomics.prompt.svg)
+![Inputs, outputs and dependencies of cli/test-ergonomics](../../.pdd/cards/cli/test-ergonomics.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

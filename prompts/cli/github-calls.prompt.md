@@ -9,7 +9,7 @@ Unbounded `gh` polling drains a developer's GitHub API quota and locks out norma
 - Limits: default 30% hourly budget share, 1,000-call reserve floor, 2-hour ledger compaction, 24-hour ETag TTL capped at 5,000 entries and 32 MiB of bodies.
 - When it says no: `github_floor_guard` pauses non-safety reads below the floor until `reset_at` while letting safety reads and writes continue; bad JSON in `github_list_items` returns `invalid_json`.
 
-![Inputs, outputs and dependencies of cli/github-calls](github-calls.prompt.svg)
+![Inputs, outputs and dependencies of cli/github-calls](../../.pdd/cards/cli/github-calls.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

@@ -80,21 +80,26 @@ Keeps items in memory.
     )
     .unwrap();
 
-    // Default target (`prompts/`) in --check mode detects missing card without writing.
+    // Check reports the missing card without writing.
     let missing = pdd(root, home.path(), &["draw", "--check"]);
     assert_eq!(missing.code, 1, "{}{}", missing.stdout, missing.stderr);
     assert!(missing.stdout.contains("MISSING"), "{}", missing.stdout);
-    assert!(!root.join("prompts/core/store.prompt.svg").exists());
+    assert!(!root.join(".pdd/cards/core/store.prompt.svg").exists());
 
     // Render with default target -> writes store.prompt.svg, skips helper.prompt.md.
     let drawn = pdd(root, home.path(), &["draw"]);
     assert_eq!(drawn.code, 0, "{}{}", drawn.stdout, drawn.stderr);
     assert!(drawn.stdout.contains("WRITTEN"), "{}", drawn.stdout);
     assert!(drawn.stdout.contains("all cards OK"), "{}", drawn.stdout);
-    assert!(root.join("prompts/core/store.prompt.svg").is_file());
-    assert!(!root.join("prompts/core/helper.prompt.svg").exists());
+    assert!(root.join(".pdd/cards/core/store.prompt.svg").is_file());
+    assert!(!root.join(".pdd/cards/core/helper.prompt.svg").exists());
 
-    let svg = fs::read_to_string(root.join("prompts/core/store.prompt.svg")).unwrap();
+    let updated = fs::read_to_string(root.join("prompts/core/store.prompt.md")).unwrap();
+    assert!(updated.contains(
+        "![Inputs, outputs and dependencies of core/store](../../.pdd/cards/core/store.prompt.svg)"
+    ));
+
+    let svg = fs::read_to_string(root.join(".pdd/cards/core/store.prompt.svg")).unwrap();
     let doc = roxmltree::Document::parse(&svg).expect("valid XML SVG");
     assert_eq!(doc.root_element().tag_name().name(), "svg");
 
@@ -111,7 +116,7 @@ Keeps items in memory.
     assert_eq!(payload["skipped"].as_array().unwrap().len(), 1);
 
     // Mutate SVG -> --check fails with STALE.
-    fs::write(root.join("prompts/core/store.prompt.svg"), "<svg/>").unwrap();
+    fs::write(root.join(".pdd/cards/core/store.prompt.svg"), "<svg/>").unwrap();
     let stale = pdd(root, home.path(), &["draw", "--check"]);
     assert_eq!(stale.code, 1, "{}{}", stale.stdout, stale.stderr);
     assert!(stale.stdout.contains("STALE"), "{}", stale.stdout);
@@ -177,6 +182,8 @@ fn draw_cli_verifies_vendored_pocket_prompts_in_ci() {
             "--check",
             "--json",
             pocket_prompts.to_str().unwrap(),
+            "--out-dir",
+            pocket_prompts.to_str().unwrap(),
         ],
     );
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
@@ -202,14 +209,14 @@ fn init_adds_prompt_svg_gitattributes_rule_idempotently() {
     assert!(
         first
             .stdout
-            .contains("*.prompt.svg linguist-generated=true eol=lf"),
+            .contains("Updated .gitattributes with generated prompt-card rules."),
         "{}",
         first.stdout
     );
     let ga = fs::read_to_string(root.join(".gitattributes")).unwrap();
     assert_eq!(
         ga,
-        "* text=auto\r\n*.prompt.svg linguist-generated=true eol=lf\r\n"
+        "* text=auto\r\n*.prompt.svg linguist-generated=true eol=lf\r\n.pdd/cards/** linguist-generated=true eol=lf\r\n"
     );
 
     // Second run is a no-op and does not duplicate the line.
@@ -232,5 +239,131 @@ fn init_adds_prompt_svg_gitattributes_rule_idempotently() {
     let third = pdd(root, home.path(), &["init"]);
     assert_eq!(third.code, 0, "{}{}", third.stdout, third.stderr);
     let ga3 = fs::read_to_string(root.join(".gitattributes")).unwrap();
-    assert_eq!(ga3, "* text=auto\n*.prompt.svg linguist-generated=true\n");
+    assert_eq!(ga3, "* text=auto\n*.prompt.svg linguist-generated=true\n.pdd/cards/** linguist-generated=true eol=lf\n");
+}
+
+#[test]
+fn draw_migrates_tracked_cards_and_warns_for_ignored_destinations() {
+    let tmp = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    let source = "# Status\n\n![Inputs, outputs and dependencies of cli/status](status.prompt.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `status` | `path` | `ready` |\n\n</details>\n";
+    let prompt = "prompts/cli/status.prompt.md";
+    let sibling = "prompts/cli/status.prompt.svg";
+    let card = ".pdd/cards/cli/status.prompt.svg";
+    let example = "examples/demo/start.prompt.md";
+    fs::create_dir_all(root.join("prompts/cli")).unwrap();
+    fs::create_dir_all(root.join("examples/demo")).unwrap();
+    fs::write(root.join(prompt), source).unwrap();
+    fs::write(
+        root.join(example),
+        source
+            .lines()
+            .filter(|line| !line.starts_with("!["))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    fs::write(root.join(sibling), [0xff, 0xfe]).unwrap();
+    git(&["add", prompt, sibling]);
+
+    let drawn = pdd(root, home.path(), &["draw"]);
+    assert_eq!(drawn.code, 0, "{}{}", drawn.stdout, drawn.stderr);
+    assert!(root
+        .join(".pdd/cards/examples/demo/start.prompt.svg")
+        .is_file());
+    assert!(root.join(card).is_file());
+    assert!(!root.join(sibling).exists());
+    assert_eq!(git(&["ls-files", "--", sibling, card]).trim(), card);
+    assert_eq!(
+        git(&["show", &format!(":{card}")]),
+        fs::read_to_string(root.join(card)).unwrap()
+    );
+    assert!(fs::read_to_string(root.join(prompt))
+        .unwrap()
+        .contains("](../../.pdd/cards/cli/status.prompt.svg)"));
+    assert!(fs::read_to_string(root.join(example))
+        .unwrap()
+        .contains("](../../.pdd/cards/examples/demo/start.prompt.svg)"));
+    let fresh = pdd(root, home.path(), &["draw", "--check"]);
+    assert_eq!(fresh.code, 0, "{}{}", fresh.stdout, fresh.stderr);
+
+    // Per-card ignore rules should also warn, including already tracked cards.
+    let ignore = "/.pdd/cards/cli/status.prompt.svg\n";
+    fs::write(root.join(".gitignore"), ignore).unwrap();
+    fs::remove_file(root.join(card)).unwrap();
+    let ignored = pdd(root, home.path(), &["draw", "--json"]);
+    assert_eq!(ignored.code, 0, "{}{}", ignored.stdout, ignored.stderr);
+    assert!(ignored.stderr.contains("Git ignores .pdd/cards/;"));
+    assert!(root.join(card).is_file());
+    assert_eq!(fs::read_to_string(root.join(".gitignore")).unwrap(), ignore);
+
+    fs::remove_file(root.join(card)).unwrap();
+    let missing = pdd(root, home.path(), &["draw", "--check"]);
+    assert_eq!(missing.code, 1, "{}{}", missing.stdout, missing.stderr);
+    assert!(missing.stdout.contains("MISSING"));
+    assert!(!root.join(card).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn draw_maps_explicit_paths_from_a_symlinked_worktree() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let alias = tmp.path().join("alias");
+    fs::create_dir_all(root.join("prompts")).unwrap();
+    symlink(&root, &alias).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+
+    let prompt = "prompts/status.prompt.md";
+    let sibling = "prompts/status.prompt.svg";
+    let card = ".pdd/cards/status.prompt.svg";
+    fs::write(
+        root.join(prompt),
+        "# Status\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `status` | `path` | `ready` |\n\n</details>\n",
+    )
+    .unwrap();
+    fs::write(root.join(sibling), "<svg/>\n").unwrap();
+    git(&["add", "--", prompt, sibling]);
+
+    let explicit = alias.join(prompt);
+    let drawn = pdd(&alias, home.path(), &["draw", explicit.to_str().unwrap()]);
+    assert_eq!(drawn.code, 0, "{}{}", drawn.stdout, drawn.stderr);
+    assert!(root.join(card).is_file());
+    assert!(!root.join(sibling).exists());
+    assert_eq!(git(&["ls-files", "--", sibling, card]).trim(), card);
+
+    let checked = pdd(&alias, home.path(), &["draw", "--check", prompt]);
+    assert_eq!(checked.code, 0, "{}{}", checked.stdout, checked.stderr);
+    fs::remove_file(root.join(prompt)).unwrap();
+    let scope = alias.join("prompts");
+    let orphan = pdd(
+        &alias,
+        home.path(),
+        &["draw", "--check", scope.to_str().unwrap()],
+    );
+    assert_eq!(orphan.code, 1, "{}{}", orphan.stdout, orphan.stderr);
+    assert!(orphan.stdout.contains("ORPHAN"), "{}", orphan.stdout);
 }

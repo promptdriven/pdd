@@ -19,5 +19,4 @@ const targetDir = (process.env.CARGO_TARGET_DIR || '').trim() || 'target';
 const pddBin = path.join(targetDir, 'debug', process.platform === 'win32' ? 'pdd.exe' : 'pdd');
 
 run(pddBin, ['draw', '--check']);
-run(pddBin, ['draw', '--check', 'examples/']);
 run(pddBin, ['lint']);

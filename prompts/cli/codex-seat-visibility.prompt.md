@@ -9,7 +9,7 @@ Developers sharing a pool need to see right away whether they are running on the
 - Limits: zero file, network, process, or clock I/O; notices stay on one sanitized line; only leases with `1` or more live sessions appear.
 - When it says no: non-interactive launches and machine-output flags stay silent (`shouldPrint: false`, `notice: null`), and zero live sessions return `active: false` with an empty `lines` list.
 
-![Inputs, outputs and dependencies of cli/codex-seat-visibility](codex-seat-visibility.prompt.svg)
+![Inputs, outputs and dependencies of cli/codex-seat-visibility](../../.pdd/cards/cli/codex-seat-visibility.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

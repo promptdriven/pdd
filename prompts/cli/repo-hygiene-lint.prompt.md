@@ -9,7 +9,7 @@ Broken dependency links, missing contract anchors, or boundary crossings waste t
 - Limits: scans the first `4 KiB` of code files for `Prompt:` headers, validates `contracts/` links and `#section` anchors, checks `.ui.svg` drawings and scenario compilation, and runs with `0` AI or network calls.
 - When it says no: lint errors write to `stderr` with `Lint FAILED: ...` on `stdout` and exit `1`; invalid flags, bad `--diff REF`, unmatched targets, or discovery failures exit `2`.
 
-![Inputs, outputs and dependencies of cli/repo-hygiene-lint](repo-hygiene-lint.prompt.svg)
+![Inputs, outputs and dependencies of cli/repo-hygiene-lint](../../.pdd/cards/cli/repo-hygiene-lint.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -19,13 +19,13 @@ Broken dependency links, missing contract anchors, or boundary crossings waste t
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `load_project_lint_config` | `{ root: text, enforce_base_trust: bool, base_ref? }` | `{ rules, disable, deny, ignore_paths, prompt_health, notes }` | `lint-config-invalid` | `fs.read`, `git.exec` |
-| `resolve_lint_scope` | `{ root: text, targets: text[], diff_base?, no_git: bool }` | `{ visible_files, scoped_prompts, scoped_stories, scoped_scenarios, diff_info? }` | `invalid_diff_base`, `unmatched_target` | `git.exec`, `fs.walk` |
+| `resolve_lint_scope` | `{ root: text, targets: text[], diff_base?, no_git: bool }` | `{ visible_files, scoped_prompts, scoped_stories, scoped_scenarios, diff_info? }` | `invalid_diff_base`, `unmatched_target` | `git.exec`, `lint_files.walk` |
 | `run_offline_lint` | `{ cwd: text, targets: text[], diff_base?, no_git: bool, json: bool, metrics: bool, with_preflight: bool }` | `{ ok: bool, exit_code: int, summary_line, counts, findings: LintFinding[], problems, warnings, metrics? }` | `discovery_failed`, `invalid_args` | `story-lint.lint_story`, `scenario-compile.compileScenario`, `scenario-hygiene.evaluateScenarioHygiene`, `file-owner.find_test_prompt_violations`, `svg-layout.collect_svg_layout_findings`, `arch-graph.derive_arch_graph`, `fs.read` |
 
 ## External ports
 
-- `fs.read`
-- `fs.walk`
+- `fs.read` takes `{ path }` with an absolute file path and returns `{ value }`. A regular file has `value: { kind: "file", content: text }`. An absent file returns null as the value.
+- `lint_files.walk` takes the absolute root as `{ path }` and returns `{ paths }` with absolute file paths when `no_git` is true. Lint reports paths relative to the root.
 - `git.exec`
 
 ## Dependencies
@@ -53,6 +53,8 @@ Clara edits a record heading in `contracts/cli.md` and runs `pdd lint --diff mai
 
 - Deterministic error rules: `broken-dependency-link` and `broken-relative-link` (exact letter case on disk, skipping GitHub `../../pull/` and `../../issues/`), `contract-anchor-missing` (using the shared Markdown section reader), `broken-prompt-header` (polyglot first-`4 KiB` `Prompt:` and `Generated from` scan), `truncated-markdown-fence`, `conflict-marker` and `diff-conflict-marker` (ignoring code fences), `story-missing-criteria`, `compact-scenario-compile`, `pdd-no-story`, `interface-stale`, `invalid-json`, `file-not-utf8` (explicitly flagging non-UTF-8 or NUL bytes), `lint-config-invalid`, `svg-invalid-xml`, `svg-unsafe-content`, and `diff-focus-only` (JS/TS `.only`, `fit`, `fdescribe`; Python `@pytest.mark.only`; Ruby RSpec `focus: true`).
 - Deterministic warning rules: `truncated-markdown-table`, `story-no-criteria`, `story-unbound-criteria`, `duplicate-owner`, `misplaced-test-prompt` (reported at the exact declaration line), `prompt-dependency-cycle` (one warning per strongly connected component across `## Dependencies`), `inverted-native-only-dependency` (checkable prompt depending on `kind: native-only`), `scenario-oversized`, `svg-invalid-viewbox`, `diff-legacy-prompt` (changed `*.prompt` files), `prompt-missing-title`, `cli-version-drift`, `invalid-cli-version-constraint`, and product boundary rules from `arch-graph.derive_arch_graph` (`product-prompt-inventory-drift`, `product-boundary-violation`, `boundary-contract-one-sided`, `world-key-undeclared`).
+
+A missing generated card image in a prompt produces a non-blocking `prompt-card-missing` finding with `run pdd draw` as the fix. Other broken relative links keep their normal severity. For prompt-card images, lint can find an existing card under `.pdd/cards/` even before it is added to Git.
 
 For example: if a prompt links `../../contracts/cli.md#missing` on line `22`, lint emits `prompts/cli/demo.prompt.md:22 [contract-anchor-missing]` with `Fix:` and `Rerun: pdd lint`.
 

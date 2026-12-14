@@ -9,7 +9,7 @@ Editing personal Claude config files breaks existing chats, plugins, and hooks, 
 - Limits: runtime folders use mode `0700`, settings overlays use mode `0600`, and detached `--bg` or `--background` runs are refused with exit `2`.
 - When it says no: invalid arguments or settings JSON exit `2`, missing `claude` exits `127`, and the per-session settings file is always unlinked before exiting.
 
-![Inputs, outputs and dependencies of cli/pdd-claude](pdd-claude.prompt.svg)
+![Inputs, outputs and dependencies of cli/pdd-claude](../../.pdd/cards/cli/pdd-claude.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

@@ -2,13 +2,15 @@
 
 //! Pure-Rust V5.2 deterministic `<stem>.prompt.svg` card renderer.
 //!
-//! Zero LLM calls, zero external binaries, byte-for-byte deterministic output.
+//! Zero LLM calls and byte-for-byte deterministic output. Migration uses local Git.
 
 pub mod canvas;
 pub mod layout;
 pub mod markdown;
 pub mod metrics;
 pub mod model;
+mod paths;
+mod project_cards;
 mod table;
 
 pub use canvas::Theme;
@@ -18,6 +20,8 @@ pub use model::{
     LoadOutcome, PromptModel, StructuredTable, SubtitleSource, TableField, TypePill,
 };
 
+use paths::{canonicalize, join_normalized, normalize_lexical};
+use project_cards::{with_card_link, ProjectCards, IGNORED_CARDS_WARNING};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -49,22 +53,6 @@ pub fn is_hidden_or_skipped_dir(path: &Path) -> bool {
 
 fn dir_name_skipped(name: &str) -> bool {
     (name.starts_with('.') && name != "." && name != "..") || SKIP_DIRS.contains(&name)
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,7 +103,11 @@ fn walk_with_suffix(dir: &Path, suffix: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn collect_detailed(cwd: &Path, paths: &[PathBuf]) -> Result<DetailedCollect, DrawError> {
+fn collect_detailed(
+    cwd: &Path,
+    paths: &[PathBuf],
+    project: Option<&ProjectCards>,
+) -> Result<DetailedCollect, DrawError> {
     let norm_cwd = normalize_lexical(cwd);
     let mut prompts: Vec<CollectedPrompt> = Vec::new();
     let mut seen_prompts: HashSet<PathBuf> = HashSet::new();
@@ -123,16 +115,16 @@ fn collect_detailed(cwd: &Path, paths: &[PathBuf]) -> Result<DetailedCollect, Dr
     let mut skipped = Vec::new();
 
     for raw in paths {
-        let abs = normalize_lexical(&if raw.is_absolute() {
-            raw.clone()
-        } else {
-            norm_cwd.join(raw)
-        });
+        let abs = join_normalized(&norm_cwd, raw);
         if !abs.exists() {
             return Err(DrawError {
                 message: format!("path not found: {}", raw.display()),
             });
         }
+        let abs = match project {
+            Some(project) => project.resolve_target(abs),
+            None => abs,
+        };
         if abs.is_dir() {
             walked_dirs.push(abs.clone());
             let mut found = Vec::new();
@@ -190,7 +182,7 @@ pub fn collect_prompts(paths: &[PathBuf]) -> Result<CollectResult, DrawError> {
 }
 
 pub fn collect_prompts_in(cwd: &Path, paths: &[PathBuf]) -> Result<CollectResult, DrawError> {
-    let detailed = collect_detailed(cwd, paths)?;
+    let detailed = collect_detailed(cwd, paths, None)?;
     Ok(CollectResult {
         prompts: detailed.prompts.into_iter().map(|p| p.path).collect(),
         skipped: detailed.skipped,
@@ -227,7 +219,7 @@ pub fn svg_path_for_relative(
                         Some(p) if !p.as_os_str().is_empty() => p.join(&svg_name),
                         _ => PathBuf::from(&svg_name),
                     };
-                    return normalize_lexical(&dir.join(rel_svg));
+                    return join_normalized(dir, &rel_svg);
                 }
             }
             if let Some(parent_name) = prompt_path.parent().and_then(|p| p.file_name()) {
@@ -312,6 +304,7 @@ pub struct DrawReport {
     pub missing: usize,
     pub orphan: usize,
     pub failed: usize,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -481,7 +474,7 @@ fn ensure_safe_parent_dirs(
     check_no_symlink_segment(parent, true)
 }
 
-fn write_svg_safely(
+fn write_file_safely(
     out_svg: &Path,
     out_dir: Option<&Path>,
     rel_base: Option<&Path>,
@@ -523,6 +516,12 @@ fn write_svg_safely(
         })?;
 
     let result = (|| -> Result<(), String> {
+        if out_svg.extension().is_some_and(|ext| ext == "md") {
+            let metadata = fs::metadata(out_svg)
+                .map_err(|e| format!("cannot read prompt permissions: {e}"))?;
+            file.set_permissions(metadata.permissions())
+                .map_err(|e| format!("cannot preserve prompt permissions: {e}"))?;
+        }
         file.write_all(content.as_bytes())
             .map_err(|e| format!("{}: cannot write SVG: {e}", out_svg.display()))?;
         file.flush()
@@ -546,26 +545,41 @@ pub fn draw_paths_in(
     paths: &[PathBuf],
     opts: &DrawOptions,
 ) -> Result<DrawReport, DrawError> {
-    let norm_cwd = normalize_lexical(cwd);
-    let collected = collect_detailed(&norm_cwd, paths)?;
-    let norm_out_dir = opts.out_dir.as_ref().map(|d| {
-        normalize_lexical(&if d.is_absolute() {
-            d.clone()
-        } else {
-            norm_cwd.join(d)
-        })
-    });
+    let norm_cwd = if opts.out_dir.is_none() {
+        canonicalize(cwd).unwrap_or_else(|_| normalize_lexical(cwd))
+    } else {
+        normalize_lexical(cwd)
+    };
+    let project = opts.out_dir.is_none().then(|| ProjectCards::new(&norm_cwd));
+    let default_targets = [project
+        .as_ref()
+        .map_or(norm_cwd.clone(), |p| p.root.clone())];
+    let targets = if paths.is_empty() {
+        &default_targets
+    } else {
+        paths
+    };
+    let collected = collect_detailed(&norm_cwd, targets, project.as_ref())?;
+    let norm_out_dir = opts
+        .out_dir
+        .as_ref()
+        .map(|dir| join_normalized(&norm_cwd, dir));
 
     // Plan all prompt -> SVG mappings up front and fail closed on any collision before writing.
-    let mut planned: Vec<(PathBuf, PathBuf, Option<PathBuf>)> =
-        Vec::with_capacity(collected.prompts.len());
+    let mut planned = Vec::with_capacity(collected.prompts.len());
     let mut out_owners: HashMap<PathBuf, PathBuf> = HashMap::new();
     for item in collected.prompts {
-        let out_svg = svg_path_for_relative(
-            &item.path,
-            item.rel_base.as_deref(),
-            norm_out_dir.as_deref(),
-        );
+        let mapped = project
+            .as_ref()
+            .and_then(|project| project.path_for(&item.path));
+        let mapped_project = mapped.as_ref().and(project.as_ref());
+        let out_svg = mapped.unwrap_or_else(|| {
+            svg_path_for_relative(
+                &item.path,
+                item.rel_base.as_deref(),
+                norm_out_dir.as_deref(),
+            )
+        });
         if let Some(prev) = out_owners.insert(out_svg.clone(), item.path.clone()) {
             return Err(DrawError {
                 message: format!(
@@ -576,7 +590,7 @@ pub fn draw_paths_in(
                 ),
             });
         }
-        planned.push((item.path, out_svg, item.rel_base));
+        planned.push((item.path, out_svg, item.rel_base, mapped_project));
     }
 
     let mut skipped = collected.skipped;
@@ -591,7 +605,7 @@ pub fn draw_paths_in(
     let mut orphan = 0usize;
     let mut failed = 0usize;
 
-    for (prompt_path, out_svg, rel_base) in planned {
+    for (prompt_path, out_svg, rel_base, mapped_project) in planned {
         match load_prompt(&prompt_path) {
             Ok(LoadOutcome::Skip(reason)) => {
                 if out_svg.is_file() {
@@ -651,65 +665,37 @@ pub fn draw_paths_in(
                 active_svgs.insert(out_svg.clone());
                 let r = render_model(&mut model, opts.theme);
                 let mut problems = r.problems;
-                let status = if !problems.is_empty() {
-                    failed += 1;
-                    CardStatus::Failed
-                } else if let Err(msg) = validate_svg_output_path(
-                    &out_svg,
-                    norm_out_dir.as_deref(),
-                    rel_base.as_deref(),
-                    &norm_cwd,
-                ) {
-                    failed += 1;
-                    problems.push(msg);
-                    CardStatus::Failed
-                } else if opts.check {
-                    match fs::read_to_string(&out_svg) {
-                        Ok(disk) if normalize_lf(&disk) == r.svg => {
-                            fresh += 1;
-                            CardStatus::Fresh
-                        }
-                        Ok(_) => {
-                            stale += 1;
-                            CardStatus::Stale
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            missing += 1;
-                            CardStatus::Missing
-                        }
-                        Err(e) => {
-                            failed += 1;
-                            problems.push(format!("cannot read SVG: {e}"));
+                let safe_root = mapped_project.map_or(norm_cwd.as_path(), |project| &project.root);
+                let status = if problems.is_empty() {
+                    match update_card(
+                        &prompt_path,
+                        &out_svg,
+                        &r.svg,
+                        &r.id,
+                        opts,
+                        mapped_project,
+                        norm_out_dir.as_deref(),
+                        rel_base.as_deref(),
+                        safe_root,
+                    ) {
+                        Ok(status) => status,
+                        Err(problem) => {
+                            problems.push(problem);
                             CardStatus::Failed
                         }
                     }
                 } else {
-                    let same = fs::read_to_string(&out_svg)
-                        .ok()
-                        .is_some_and(|disk| disk == r.svg);
-                    if same {
-                        unchanged += 1;
-                        CardStatus::Unchanged
-                    } else {
-                        match write_svg_safely(
-                            &out_svg,
-                            norm_out_dir.as_deref(),
-                            rel_base.as_deref(),
-                            &norm_cwd,
-                            &r.svg,
-                        ) {
-                            Ok(()) => {
-                                written += 1;
-                                CardStatus::Written
-                            }
-                            Err(msg) => {
-                                failed += 1;
-                                problems.push(msg);
-                                CardStatus::Failed
-                            }
-                        }
-                    }
+                    CardStatus::Failed
                 };
+                match status {
+                    CardStatus::Failed => failed += 1,
+                    CardStatus::Fresh => fresh += 1,
+                    CardStatus::Stale => stale += 1,
+                    CardStatus::Missing => missing += 1,
+                    CardStatus::Written => written += 1,
+                    CardStatus::Unchanged => unchanged += 1,
+                    CardStatus::Orphan => orphan += 1,
+                }
                 cards.push(CardReport {
                     prompt_path,
                     svg_path: out_svg,
@@ -742,12 +728,30 @@ pub fn draw_paths_in(
         }
         None => {
             for dir in &collected.walked_dirs {
+                if project
+                    .as_ref()
+                    .is_some_and(|project| dir.starts_with(&project.root))
+                {
+                    continue;
+                }
                 let mut found = Vec::new();
                 walk_with_suffix(dir, ".prompt.svg", &mut found);
                 existing_svgs.extend(found);
             }
         }
         _ => {}
+    }
+    if let Some(project) = project.as_ref().filter(|project| {
+        !collected.walked_dirs.is_empty()
+            && check_relative_segments(&project.root, Path::new(".pdd/cards"), true).is_ok()
+    }) {
+        let mut mapped = Vec::new();
+        walk_with_suffix(&project.dir, ".prompt.svg", &mut mapped);
+        existing_svgs.extend(
+            mapped
+                .into_iter()
+                .filter(|card| project.orphan_in_scope(card, &collected.walked_dirs)),
+        );
     }
     for svg in existing_svgs {
         if active_svgs.contains(&svg) || reported_orphans.contains(&svg) {
@@ -778,6 +782,11 @@ pub fn draw_paths_in(
     }
 
     let ok = failed == 0 && orphan == 0 && (!opts.check || (stale == 0 && missing == 0));
+    let warnings = if !opts.check && project.is_some_and(|p| p.contains_ignored_card(&cards)) {
+        vec![IGNORED_CARDS_WARNING.to_string()]
+    } else {
+        Vec::new()
+    };
     Ok(DrawReport {
         ok,
         check: opts.check,
@@ -790,6 +799,98 @@ pub fn draw_paths_in(
         missing,
         orphan,
         failed,
+        warnings,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_card(
+    prompt: &Path,
+    card: &Path,
+    svg: &str,
+    id: &str,
+    opts: &DrawOptions,
+    project: Option<&ProjectCards>,
+    out_dir: Option<&Path>,
+    rel_base: Option<&Path>,
+    root: &Path,
+) -> Result<CardStatus, String> {
+    validate_svg_output_path(card, out_dir, rel_base, root)?;
+    let read = |path: &Path| {
+        fs::read_to_string(path).map_err(|err| format!("cannot read {}: {err}", path.display()))
+    };
+    let legacy = if let Some(project) = project {
+        validate_svg_output_path(prompt, None, rel_base, root)?;
+        let legacy = project.legacy_path(prompt);
+        validate_svg_output_path(&legacy, None, rel_base, root)?;
+        let current = read(prompt)?;
+        let updated = with_card_link(&current, prompt, card, root, id).map_err(|e| e.message)?;
+        let changed = current != updated;
+        Some((project, legacy, current, updated, changed))
+    } else {
+        None
+    };
+    let disk = match fs::read(card) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("cannot read {}: {err}", card.display())),
+    };
+    if opts.check {
+        return Ok(match disk {
+            None => CardStatus::Missing,
+            Some(bytes)
+                if !std::str::from_utf8(&bytes).is_ok_and(|text| normalize_lf(text) == svg) =>
+            {
+                CardStatus::Stale
+            }
+            Some(_)
+                if legacy
+                    .as_ref()
+                    .is_some_and(|(_, path, _, _, changed)| *changed || path.is_file()) =>
+            {
+                CardStatus::Stale
+            }
+            Some(_) => CardStatus::Fresh,
+        });
+    }
+
+    let mut changed = false;
+    let mut git_moved = false;
+    let mut existing = disk;
+    if let Some((project, path, _, _, _)) = &legacy {
+        if path.is_file() && existing.is_none() {
+            ensure_safe_parent_dirs(card, out_dir, rel_base, root)?;
+            git_moved = project.move_sibling(path, card)?;
+            existing = Some(
+                fs::read(card).map_err(|err| format!("cannot read {}: {err}", card.display()))?,
+            );
+            changed = true;
+        }
+    }
+    if existing.as_deref() != Some(svg.as_bytes()) {
+        write_file_safely(card, out_dir, rel_base, root, svg)?;
+        changed = true;
+    }
+    if let Some((project, path, current, updated, link_changed)) = legacy {
+        if git_moved {
+            project.stage_card(card)?;
+        }
+        if link_changed {
+            if read(prompt)? != current {
+                return Err(format!("prompt changed during draw: {}", prompt.display()));
+            }
+            write_file_safely(prompt, None, rel_base, root, &updated)?;
+            changed = true;
+        }
+        if path.is_file() {
+            project.remove_sibling(&path)?;
+            changed = true;
+        }
+    }
+    Ok(if changed {
+        CardStatus::Written
+    } else {
+        CardStatus::Unchanged
     })
 }
 
@@ -837,7 +938,7 @@ mod crlf_tests {
             draw_paths_in(tmp.path(), std::slice::from_ref(&prompt_dir), &write_opts).unwrap();
         assert!(wrote.ok && wrote.written == 1, "{wrote:?}");
 
-        let svg_path = prompt_dir.join("greet.prompt.svg");
+        let svg_path = tmp.path().join(".pdd/cards/greet.prompt.svg");
         let lf_svg = fs::read_to_string(&svg_path).unwrap();
         assert!(!lf_svg.contains("\r\n"), "written SVG must use LF");
 

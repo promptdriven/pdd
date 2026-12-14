@@ -9,7 +9,7 @@ An HTML screen can match every ID and label while silently dropping its styleshe
 - Limits: Euclidean RGB distance `<= 80` for canvas and `<= 90` for box fills, sibling gaps `>= 6px` in the reference, zero I/O and zero AI calls.
 - When it fails: lint returns sorted advisory warnings, and `--look` returns `passed: false` with `status: "look"` rows naming what dropped.
 
-![Inputs, outputs and dependencies of cli/screen-design-check](screen-design-check.prompt.svg)
+![Inputs, outputs and dependencies of cli/screen-design-check](../../.pdd/cards/cli/screen-design-check.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

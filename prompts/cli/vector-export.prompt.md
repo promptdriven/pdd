@@ -9,7 +9,7 @@ Boundary tables and model-checker counterexamples often use large integers, chai
 - Limits: default `15` steps per file (configurable `1..1000`), dry-run by default (writes `0` files without `--write`), exact arbitrary-precision integers, and at least `2` states for an ITF trace.
 - When it says no: returns `{ ok: false, refusal: { code, section, message, hint } }` (exit `1`) or a usage/path error (exit `2`), and writes zero files.
 
-![Inputs, outputs and dependencies of cli/vector-export](vector-export.prompt.svg)
+![Inputs, outputs and dependencies of cli/vector-export](../../.pdd/cards/cli/vector-export.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

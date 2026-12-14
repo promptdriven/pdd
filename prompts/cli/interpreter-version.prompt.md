@@ -9,7 +9,7 @@ Developers reporting a bug need to know which CLI and Prompt Interpreter build a
 - Limits: at most 1 origin check, 1 token read capped at `2000` ms, and 1 `GET /v1/version` request capped at `10000` ms with redirects disabled; at most `32` format IDs per format list.
 - When it fails: unavailable or malformed remote metadata prints the local version with `PDD interpreter: unknown` and still exits `0` with empty `stderr`.
 
-![Inputs, outputs and dependencies of cli/interpreter-version](interpreter-version.prompt.svg)
+![Inputs, outputs and dependencies of cli/interpreter-version](../../.pdd/cards/cli/interpreter-version.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -36,6 +36,10 @@ Developers reporting a bug need to know which CLI and Prompt Interpreter build a
 ## One version probe from start to end
 
 Sam runs `pdd -VV` on CLI version `0.1.29`. The probe resolves the default HTTPS origin, reads her existing `gh` token within 2 seconds, and sends one `GET /v1/version` request with a 10-second timeout and manual redirects. The server returns valid 40-hex `engine_sha` and `service_sha` values plus its supported format lists. Sam sees `PDD CLI: 0.1.29`, `PDD interpreter: 01234567`, `PDD service: fedcba09`, and the format lines, with empty `stderr` and exit `0`.
+
+## Reporting repository setup
+
+When `pdd init` adds generated-card rules, the terminal says `Updated .gitattributes with generated prompt-card rules.`
 
 ## Probing and validating remote metadata
 

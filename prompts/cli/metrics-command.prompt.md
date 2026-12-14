@@ -9,7 +9,7 @@ Teams want honest visibility into issue pool size, merge conversion, and post-me
 - Limits: reads up to `5000` local ledger entries per repo; caps GitHub pagination at `15` PR pages, `20` open-issue pages, `20` closed-issue pages, and `5` commit pages.
 - When it says no: exits `2` on invalid flags, bad `machine.json` (`invalid_machine_config`), conflicting options (`invalid_options`), or no repository (`no_repository`); exits `1` when all data sources fail (`sources_unavailable`).
 
-![Inputs, outputs and dependencies of cli/metrics-command](metrics-command.prompt.svg)
+![Inputs, outputs and dependencies of cli/metrics-command](../../.pdd/cards/cli/metrics-command.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
