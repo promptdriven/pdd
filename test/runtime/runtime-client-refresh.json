@@ -1,0 +1,72 @@
+{
+  "entry_path": "prompts/cli/runtime-seam.prompt.md",
+  "steps": [
+    {
+      "id": "first-check",
+      "op": "plan_background_refresh",
+      "input": { "installed": "2.2.0", "now": 1700000000, "versions": ["2.10.0", "2.9.0", "2.11.0-beta.1", "3.0.0", "invalid"] },
+      "checks": {
+        "1": [["result", "/probe", "=", true], ["result", "/marker", "=", "1700000000"], ["result", "/wait", "=", false], ["result", "/stderr", "=", ""]],
+        "3": [["result", "/target", "=", "2.10.0"]]
+      }
+    },
+    {
+      "id": "one-second-early",
+      "op": "plan_background_refresh",
+      "input": { "installed": "2.10.0", "now": 1700086399, "marker": { "$step": "first-check#/marker" }, "versions": ["2.11.0"] },
+      "checks": {
+        "2": [["result", "/probe", "=", false], ["result", "/marker", "=", "1700000000"], ["result", "/target", "=", null]]
+      }
+    },
+    {
+      "id": "next-day",
+      "op": "plan_background_refresh",
+      "input": { "installed": "2.10.0", "now": 1700086400, "marker": "1700000000", "versions": ["2.10.0", "2.9.0", "2.1.9", "3.0.0", "2.11.0-rc.1", "latest"] },
+      "checks": {
+        "2": [["result", "/probe", "=", true], ["result", "/marker", "=", "1700086400"]],
+        "3": [["result", "/target", "=", null]]
+      }
+    },
+    {
+      "id": "server-hint",
+      "op": "plan_background_refresh",
+      "input": { "installed": "2.10.0", "now": 1700086401, "marker": "1700086400", "header": "2.11.0" },
+      "checks": {
+        "4": [["result", "/probe", "=", false], ["result", "/target", "=", "2.11.0"], ["result", "/marker", "=", "1700086400"], ["result", "/wait", "=", false]]
+      }
+    },
+    {
+      "id": "opt-out",
+      "op": "plan_background_refresh",
+      "input": { "installed": "2.10.0", "now": 1700086400, "marker": "1700000000", "disabled": true, "header": "2.11.0", "versions": ["2.12.0"] },
+      "checks": {
+        "5": [["result", "/probe", "=", false], ["result", "/target", "=", null], ["result", "/marker", "=", "1700000000"]]
+      }
+    },
+    {
+      "id": "offline-with-corrupt-marker",
+      "op": "plan_background_refresh",
+      "input": { "installed": "2.10.0", "now": 1700000000, "marker": "broken" },
+      "checks": {
+        "6": [["result", "/probe", "=", true], ["result", "/marker", "=", "1700000000"], ["result", "/target", "=", null], ["result", "/wait", "=", false], ["result", "/stderr", "=", ""]]
+      }
+    },
+    {
+      "id": "clock-moved-back",
+      "op": "plan_background_refresh",
+      "input": { "installed": "2.10.0", "now": 1700000000, "marker": "1700000001", "versions": ["2.9.0"] },
+      "checks": {
+        "3": [["result", "/target", "=", null]],
+        "6": [["result", "/probe", "=", true], ["result", "/marker", "=", "1700000000"], ["result", "/wait", "=", false], ["result", "/stderr", "=", ""]]
+      }
+    },
+    {
+      "id": "read-only-home",
+      "op": "plan_background_refresh",
+      "input": { "installed": "2.10.0", "now": 1700000000, "writable": false, "versions": ["2.11.0"] },
+      "checks": {
+        "6": [["result", "/probe", "=", false], ["result", "/marker", "=", null], ["result", "/target", "=", null], ["result", "/wait", "=", false], ["result", "/stderr", "=", ""]]
+      }
+    }
+  ]
+}

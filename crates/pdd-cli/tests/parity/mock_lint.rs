@@ -3,6 +3,21 @@
 use pdd_infra::glob_regex::sha256_hex;
 use serde_json::{json, Value};
 
+/// Hosted test commands use the lockfile dependency even with an external Cargo
+/// target directory. A missing fixture must fail locally without running npm.
+pub const HOSTED_TEST_ENV: [(&str, &str); 4] = [
+    ("PDD_NO_UPDATE_CHECK", "1"),
+    ("PDD_RUNTIME_CLIENT_NO_BG_REFRESH", "1"),
+    ("PDD_RUNTIME_CLIENT_NO_INSTALL", "1"),
+    (
+        "PDD_RUNTIME_CLIENT_PATH",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../node_modules/@promptdriven/runtime-client"
+        ),
+    ),
+];
+
 pub const MOCK_ENGINE_SHA: &str = "eae2202a68d00ab762fcbbf1eba0d8607a132a15";
 
 /// Extract the raw tar bytes from a multipart/form-data body (`name="source"`).

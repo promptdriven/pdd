@@ -9,7 +9,7 @@ Loading full contract files for every prompt wastes the 64 KiB budget, while sli
 - Limits: ATX headings levels 1 to 6 with 0 to 3 leading spaces; up to 40 unloaded headings listed in the size-accounting table of contents; projections kept only when strictly smaller than the full file.
 - When it fails: `extract` lists missed selectors in `unmatched`, and `project_contract` returns empty so the caller keeps the full contract file.
 
-![Inputs, outputs and dependencies of cli/contract-markdown-sections](contract-markdown-sections.prompt.svg)
+![Inputs, outputs and dependencies of cli/contract-markdown-sections](../../.pdd/cards/cli/contract-markdown-sections.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

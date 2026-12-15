@@ -14,7 +14,7 @@ Callers need predictable output and status when a command fails or times out.
 - Capture retains up to 16 MiB per stream. A zero timeout disables the wait deadline.
 - The result distinguishes launch errors, timeouts, signals and nonzero exit codes.
 
-![Inputs, outputs and dependencies of cli/infra-subprocess](infra-subprocess.prompt.svg)
+![Inputs, outputs and dependencies of cli/infra-subprocess](../../.pdd/cards/cli/infra-subprocess.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

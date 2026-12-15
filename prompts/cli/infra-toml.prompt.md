@@ -9,7 +9,7 @@ Callers can read configuration in a consistent value format and surface parse er
 - Preserves integer and finite floating-point values, including values nested in arrays or tables.
 - Invalid TOML returns the parser’s diagnostic.
 
-![Inputs, outputs and dependencies of cli/infra-toml](infra-toml.prompt.svg)
+![Inputs, outputs and dependencies of cli/infra-toml](../../.pdd/cards/cli/infra-toml.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

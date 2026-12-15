@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+pdd-infra = { path = "../pdd-infra" }
 regex.workspace = true
 roxmltree.workspace = true
 serde.workspace = true

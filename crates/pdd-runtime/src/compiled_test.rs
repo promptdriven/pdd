@@ -594,7 +594,7 @@ pub fn write_local_report(repo_root: &Path, rel_parts: &[&str], body: &str) -> b
     }
     if fs::symlink_metadata(&gi).is_err() {
         if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&gi) {
-            let _ = f.write_all(b"*\n");
+            let _ = f.write_all(b"*\n!/cards/\n!/cards/**\n");
         }
     }
     if let Err(e) = fs::write(&target, body) {

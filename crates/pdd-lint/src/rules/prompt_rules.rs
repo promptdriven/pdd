@@ -331,6 +331,43 @@ where
             if !link.in_dependencies() && github_shorthand_link_re().is_match(link.raw_target()) {
                 continue;
             }
+            let generated_card = link.is_canonical()
+                && link.is_image()
+                && !link.in_dependencies()
+                && target_clean.ends_with(".prompt.svg")
+                && (target_clean.starts_with(".pdd/cards/")
+                    || prompt_path.strip_suffix(".prompt.md")
+                        == target_clean.strip_suffix(".prompt.svg"));
+            if generated_card {
+                if let Some(root) = real_root {
+                    let card = root.join(target_clean);
+                    let (exact, actual) =
+                        find_exact_case_on_disk(root, target_clean, &mut dir_cache);
+                    if exact && fs::symlink_metadata(&card).is_ok_and(|meta| meta.is_file()) {
+                        continue;
+                    }
+                    if actual.is_none()
+                        && fs::symlink_metadata(&card)
+                            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        findings.push(RawFinding::new(
+                            prompt_path,
+                            link.line(),
+                            2,
+                            "prompt-card-missing",
+                            "prompt link",
+                            "warn",
+                            format_teaching_detail(
+                                &format!("Generated prompt card \"{target_clean}\" is missing"),
+                                "Restore the card or run pdd draw",
+                                "pdd lint",
+                            ),
+                            None,
+                        ));
+                        continue;
+                    }
+                }
+            }
             let in_index = link.is_canonical()
                 && (file_set.contains(target_clean) || dir_set.contains(target_clean));
             let disk_check = if in_index {

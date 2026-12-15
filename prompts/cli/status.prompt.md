@@ -9,7 +9,7 @@ Developers run `pdd status` constantly to check what is tracked and whether code
 - Limits: 100% offline, read-only, 0 AI calls, human overview shows up to `20` discovery warnings, and `--files` groups sections above `20` entries unless `--all` is set.
 - When it says no: exits `2` outside Git or on conflicting flags or escaping paths, and exits `1` when `--check` detects drift.
 
-![Inputs, outputs and dependencies of cli/status](status.prompt.svg)
+![Inputs, outputs and dependencies of cli/status](../../.pdd/cards/cli/status.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

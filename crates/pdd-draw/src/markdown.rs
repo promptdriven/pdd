@@ -285,6 +285,12 @@ pub fn find_main_signature(body_text: &str) -> String {
 pub fn extract_authoritative_details<'a>(
     lines: &[&'a str],
 ) -> Result<Option<Vec<&'a str>>, String> {
+    Ok(authoritative_details(lines)?.map(|(_, body)| body))
+}
+
+pub(crate) fn authoritative_details<'a>(
+    lines: &[&'a str],
+) -> Result<Option<(usize, Vec<&'a str>)>, String> {
     static OPEN_RE: OnceLock<Regex> = OnceLock::new();
     static CLOSE_RE: OnceLock<Regex> = OnceLock::new();
     static SUMMARY_RE: OnceLock<Regex> = OnceLock::new();
@@ -310,35 +316,9 @@ pub fn extract_authoritative_details<'a>(
             .to_lowercase()
     };
 
-    let mut found: Option<Vec<&'a str>> = None;
+    let mut found = None;
     let mut fence: Option<(char, usize)> = None;
     let mut i = 0usize;
-
-    let update_fence = |ln: &str, fence: &mut Option<(char, usize)>| -> bool {
-        let trimmed = ln.trim_start_matches(' ');
-        let leading = ln.len() - trimmed.len();
-        if leading > 3 {
-            return false;
-        }
-        if let Some((fch, flen)) = *fence {
-            let run = trimmed.chars().take_while(|&c| c == fch).count();
-            if run >= flen && trimmed[run..].trim().is_empty() {
-                *fence = None;
-                return true;
-            }
-            return false;
-        }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let fch = trimmed.chars().next().unwrap();
-            let run = trimmed.chars().take_while(|&c| c == fch).count();
-            let rest = &trimmed[run..];
-            if !(fch == '`' && rest.contains('`')) {
-                *fence = Some((fch, run));
-                return true;
-            }
-        }
-        false
-    };
 
     while i < lines.len() {
         let ln = lines[i];
@@ -431,11 +411,37 @@ pub fn extract_authoritative_details<'a>(
         if !closed {
             return Err("unclosed <details> block for Inputs, outputs & dependencies".to_string());
         }
-        found = Some(inner);
+        found = Some((i, inner));
         i = k;
     }
 
     Ok(found)
+}
+
+pub(crate) fn update_fence(ln: &str, fence: &mut Option<(char, usize)>) -> bool {
+    let trimmed = ln.trim_start_matches(' ');
+    let leading = ln.len() - trimmed.len();
+    if leading > 3 {
+        return false;
+    }
+    if let Some((fch, flen)) = *fence {
+        let run = trimmed.chars().take_while(|&c| c == fch).count();
+        if run >= flen && trimmed[run..].trim().is_empty() {
+            *fence = None;
+            return true;
+        }
+        return false;
+    }
+    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        let fch = trimmed.chars().next().unwrap();
+        let run = trimmed.chars().take_while(|&c| c == fch).count();
+        let rest = &trimmed[run..];
+        if !(fch == '`' && rest.contains('`')) {
+            *fence = Some((fch, run));
+            return true;
+        }
+    }
+    false
 }
 
 /// Numbers first, in number order (`400 401 403`, `0 done` `1 data problem`); then A to Z.

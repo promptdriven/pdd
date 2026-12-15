@@ -20,33 +20,40 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 55
     steps:
-      - name: Require Hosted Runtime credentials
+      - name: Check Hosted Runtime availability
+        id: auth
         env:
           HAS_RUNTIME_TOKEN: ${{ secrets.PDD_RUNTIME_TOKEN != '' }}
         run: |
+          echo "available=$HAS_RUNTIME_TOKEN" >> "$GITHUB_OUTPUT"
           if [[ $HAS_RUNTIME_TOKEN != true ]]; then
-            echo "::error::PDD_RUNTIME_TOKEN is required for the nightly Hosted Runtime sweep."
-            exit 1
+            echo "::notice::PDD_RUNTIME_TOKEN is unavailable. Skipping nightly Hosted Runtime sweep with 0 AI calls."
           fi
       - uses: actions/checkout@v7
+        if: steps.auth.outputs.available == 'true'
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7
+        if: steps.auth.outputs.available == 'true'
         with:
           node-version: '22'
       - uses: Swatinem/rust-cache@v2
+        if: steps.auth.outputs.available == 'true'
       - name: Build PDD
+        if: steps.auth.outputs.available == 'true'
         run: |
           cargo build --locked -p pdd-cli --bin pdd
           echo "$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_PATH"
       - name: Select all checkable Stories
+        if: steps.auth.outputs.available == 'true'
         run: bash scripts/pdd-runtime-ci.sh select "$RUNNER_TEMP/pdd-selected.json"
       - name: Check all selected Stories with fresh results
+        if: steps.auth.outputs.available == 'true'
         env:
           PDD_RUNTIME_TOKEN: ${{ secrets.PDD_RUNTIME_TOKEN }}
         run: bash scripts/pdd-runtime-ci.sh check nightly "$RUNNER_TEMP/pdd-selected.json" "$RUNNER_TEMP/pdd-nightly-report.json"
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: always() && steps.auth.outputs.available == 'true'
         with:
           name: pdd-runtime-nightly-report
           path: ${{ runner.temp }}/pdd-nightly-report.json

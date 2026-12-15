@@ -23,11 +23,14 @@ use super::codex_session::{
     start_codex_heartbeat, LOCAL_MCP_SUBCOMMANDS, LOCAL_OFFLINE_SUBCOMMANDS, NO_LEASE_SUBCOMMANDS,
 };
 use super::seat_visibility::{resolve_codex_seat_notice, CodexSeatMeta, CodexSeatNoticeInput};
+use super::session::resolve_launch_pin;
 use super::session::{
     assert_safe_runtime_dir, is_auto_fail_open_lease_error, spawn_wrapped_binary, strip_pdd_env,
-    WrapperInvocation, WrapperSignalGuard,
+    write_misplaced_wrapper_flag_hint, WrapperInvocation, WrapperSignalGuard,
 };
-use crate::cloud::state::{is_cloud_accounts_active, local_codex_home, read_cloud_accounts_state};
+#[cfg(test)]
+use super::session::{launch_pin_label, pinned_cooling_label_from_active};
+use crate::cloud::state::{is_cloud_accounts_active, local_codex_home};
 use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, resolve_effective_sqlite_home, strip_codex_cli_env_exclude_args,
     CodexGatewayCliArgsInput,
@@ -39,6 +42,7 @@ use crate::leases::{
 use crate::wrappers::session::signal_to_exit_code;
 use pdd_infra::fs_safe::{create_private_dir_atomic, current_uid, resolve_absolute};
 use pdd_infra::redact::redact_secrets;
+#[cfg(test)]
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -130,6 +134,7 @@ fn run_codex(
 
     let sig_guard = WrapperSignalGuard::install();
     let codex_args = parsed.codex_args();
+    let misplaced_flag = parsed.misplaced_wrapper_flag();
     let auto_fail_open = env.get("PDD_CODEX_AUTO_FAIL_OPEN").map(String::as_str) == Some("1")
         && parsed.preferred_account().is_none();
     let passthrough_env = strip_pdd_env(env);
@@ -165,6 +170,14 @@ fn run_codex(
                 redact_secrets(err, &[])
             );
         }
+        write_misplaced_wrapper_flag_hint(
+            stderr,
+            "codex",
+            misplaced_flag,
+            res.exit_code(),
+            res.spawn_error(),
+            sig_guard.received_signal_name(),
+        );
         return res.exit_code();
     }
 
@@ -183,6 +196,14 @@ fn run_codex(
                 redact_secrets(err, &[])
             );
         }
+        write_misplaced_wrapper_flag_hint(
+            stderr,
+            "codex",
+            misplaced_flag,
+            res.exit_code(),
+            res.spawn_error(),
+            sig_guard.received_signal_name(),
+        );
         return res.exit_code();
     }
 
@@ -217,6 +238,14 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                 redact_secrets(err, &[])
             );
         }
+        write_misplaced_wrapper_flag_hint(
+            stderr,
+            "codex",
+            misplaced_flag,
+            res.exit_code(),
+            res.spawn_error(),
+            sig_guard.received_signal_name(),
+        );
         return res.exit_code();
     }
 
@@ -286,6 +315,14 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                                 redact_secrets(err, &[])
                             );
                         }
+                        write_misplaced_wrapper_flag_hint(
+                            stderr,
+                            "codex",
+                            misplaced_flag,
+                            res.exit_code(),
+                            res.spawn_error(),
+                            sig_guard.received_signal_name(),
+                        );
                         res.exit_code()
                     }
                 }
@@ -299,10 +336,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         return code;
     }
 
-    let effective_pinned_label = match parsed.preferred_account() {
-        Some(label) => Some(label.to_string()),
-        None => launch_pin_label(None, read_cloud_accounts_state(env).active_for("codex")),
-    };
+    let effective_pinned_label = resolve_launch_pin("codex", parsed.preferred_account(), env);
     let allow_paid_credits = parsed.allow_paid_credits();
     let session = match effective_pinned_label {
         Some(label) => {
@@ -333,6 +367,14 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                         redact_secrets(se, &[])
                     );
                 }
+                write_misplaced_wrapper_flag_hint(
+                    stderr,
+                    "codex",
+                    misplaced_flag,
+                    res.exit_code(),
+                    res.spawn_error(),
+                    sig_guard.received_signal_name(),
+                );
                 return res.exit_code();
             }
             let _ = writeln!(stderr, "{}", format_codex_lease_error(&err));
@@ -360,6 +402,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             &CodexExecRunContext {
                 codex_bin,
                 codex_args,
+                misplaced_flag,
                 cwd,
                 env,
                 passthrough_env: &passthrough_env,
@@ -371,8 +414,8 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         );
     }
 
-    let code = if let Some(sig) = sig_guard.received_signal_name() {
-        signal_to_exit_code(sig)
+    let (code, spawn_failed) = if let Some(sig) = sig_guard.received_signal_name() {
+        (signal_to_exit_code(sig), false)
     } else {
         let mut hb = start_codex_heartbeat(&session, cwd, env, codex_bin);
         let user_cfg_text = fs::read_to_string(session.user_config_path()).unwrap_or_default();
@@ -422,14 +465,17 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             env,
         );
         hb.stop();
-        if let Some(err) = res.spawn_error() {
+        let spawn_failed = if let Some(err) = res.spawn_error() {
             let _ = writeln!(
                 stderr,
                 "Failed to start \"{codex_bin}\": {}",
                 redact_secrets(err, &[])
             );
-        }
-        res.exit_code()
+            true
+        } else {
+            false
+        };
+        (res.exit_code(), spawn_failed)
     };
 
     if session.pinned() {
@@ -444,41 +490,15 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             Some(codex_bin),
         );
     }
+    write_misplaced_wrapper_flag_hint(
+        stderr,
+        "codex",
+        misplaced_flag,
+        code,
+        spawn_failed.then_some("spawn_error"),
+        sig_guard.received_signal_name(),
+    );
     code
-}
-
-fn pinned_cooling_label_from_active(active: Option<&Map<String, Value>>) -> Option<String> {
-    let active = active?;
-    let is_cooling = active.get("state").and_then(Value::as_str) == Some("cooling");
-    let no_auto = active.get("auto_rotate").and_then(Value::as_bool) == Some(false);
-    // `auto_rotate: false` is also what a legacy seat selected while ready
-    // leaves behind when it later cools. Only an explicit cooling pin from
-    // `pdd accounts use <cooling seat>` or `--pin` may divert a plain launch
-    // away from ready-account selection. A missing, false, null, or non-boolean
-    // marker is never a pin.
-    let explicitly_pinned =
-        active.get("pinned_while_cooling").and_then(Value::as_bool) == Some(true);
-    if is_cooling && no_auto && explicitly_pinned {
-        active
-            .get("label")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    } else {
-        None
-    }
-}
-
-/// The seat a launch pins to: an explicit `--account` always wins, otherwise
-/// only a deliberately recorded cooling pin diverts a plain launch.
-fn launch_pin_label(
-    preferred_account: Option<&str>,
-    active: Option<&Map<String, Value>>,
-) -> Option<String> {
-    preferred_account
-        .map(str::to_string)
-        .or_else(|| pinned_cooling_label_from_active(active))
 }
 
 #[cfg(test)]

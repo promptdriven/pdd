@@ -58,8 +58,9 @@ pub fn find_native_release_asset(
         };
         let lower = name.to_ascii_lowercase();
         if !lower.starts_with("pdd")
-            || lower.starts_with("pdd-codex")
-            || lower.starts_with("pdd-claude")
+            || pdd_infra::native_binaries::WRAPPER_BINARIES
+                .iter()
+                .any(|wrapper| lower.starts_with(wrapper))
             || lower.ends_with(".sha256")
             || lower.ends_with(".sig")
             || lower.ends_with(".asc")
@@ -192,6 +193,37 @@ pub(crate) fn download_and_replace_native_binary(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn native_update_skips_wrapper_assets_even_when_they_appear_first() {
+        const DIGEST: &str =
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        for wrapper in pdd_infra::native_binaries::WRAPPER_BINARIES {
+            let asset = |name: &str| {
+                serde_json::json!({
+                    "name": name,
+                    "browser_download_url": format!("https://github.com/promptdriven/pdd/releases/download/v0.2.2/{name}"),
+                    "digest": DIGEST,
+                })
+            };
+            let wrapper_assets = [
+                asset(&format!("{wrapper}-linux-x64")),
+                asset(&format!("{wrapper}-linux-x64.tar.gz")),
+            ];
+            let wrapper_only = serde_json::json!({ "assets": wrapper_assets });
+            assert!(find_native_release_asset(&wrapper_only, "linux", "x86_64").is_none());
+
+            let release = serde_json::json!({ "assets": [
+                wrapper_assets[0],
+                wrapper_assets[1],
+                asset("pdd-linux-x64.tar.gz"),
+                asset("pdd-linux-x64")
+            ] });
+            let selected = find_native_release_asset(&release, "linux", "x86_64").unwrap();
+            assert_eq!(selected.name, "pdd-linux-x64");
+            assert!(selected.is_direct_binary);
+        }
+    }
 
     #[test]
     fn windows_rename_fallback_moves_locked_exe_to_old_cleans_stale_and_rolls_back_on_error() {

@@ -9,7 +9,7 @@ Regular `pdd` commands must never require Node.js, and an untrusted repository m
 - Limits: requires Node.js 22+, searches at most 8 ancestor folders above the running binary (never `cwd`), and passes hosted tokens only during online `pdd test --jit`.
 - When it says no: invalid arguments, missing Node 22+, missing bridge, or a bad origin exit `2`; a child ended by a signal exits `1`.
 
-![Inputs, outputs and dependencies of cli/client-jit-cli](client-jit-cli.prompt.svg)
+![Inputs, outputs and dependencies of cli/client-jit-cli](../../.pdd/cards/cli/client-jit-cli.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

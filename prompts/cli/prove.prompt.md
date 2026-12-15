@@ -9,7 +9,7 @@ Passing tests on a branch mean little if the branch weakened its own checks, bro
 - Limits: up to `100` configured checks, `10`-minute default per-step wall-clock timeout (`--timeout` accepts `1` to `120` whole minutes), and tracked files only unless `--include-untracked` is passed.
 - When it says no: bad flags or a non-Git folder exit `2`; lint, diff, or test failures exit `1` (`Failed`); missing runners, signals, timeouts, missing capabilities, dirty worktrees under `--require-clean`, or untrusted edits exit `3` (`Not proved`).
 
-![Inputs, outputs and dependencies of cli/prove](prove.prompt.svg)
+![Inputs, outputs and dependencies of cli/prove](../../.pdd/cards/cli/prove.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

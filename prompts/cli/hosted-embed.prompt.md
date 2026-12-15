@@ -14,7 +14,7 @@ A developer can open a session inside the trusted website, see its context in Cl
 - The browser handoff needs a trusted web origin. Title reads stop at 4 KiB and the close lookup defaults to 3 seconds.
 - Unavailable context leaves the direct URL or the original request and exit status available.
 
-![Inputs, outputs and dependencies of cli/hosted-embed](hosted-embed.prompt.svg)
+![Inputs, outputs and dependencies of cli/hosted-embed](../../.pdd/cards/cli/hosted-embed.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

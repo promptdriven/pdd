@@ -9,7 +9,7 @@ A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prom
 - Limits: `pdd setup` runs 6 steps, `--yes` answers every machine setup question with or without a terminal, and setup never touches uninstalled agents; every `pdd doctor` probe finishes within 1,500 ms and writes zero files.
 - When it fails: `pdd setup` ends with a `Next` block of exact commands, which tells an AI agent to run them with the person, and the line `Setup incomplete: N steps left.`, and exits `1` only on config or I/O errors; `pdd doctor` reports the steps it can determine offline, exits `1` for actionable issues and `0` for advisories only; `pdd uninstall` returns `io_error` if cleanup cannot write or delete a managed path.
 
-![Inputs, outputs and dependencies of cli/doctor](doctor.prompt.svg)
+![Inputs, outputs and dependencies of cli/doctor](../../.pdd/cards/cli/doctor.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -172,6 +172,8 @@ When GitHub is signed in and cloud access is unverified, the cloud access adviso
 
 Populates `ok`, `exit_code`, `summary: { issues, advisories }`, `checks`, `findings`, deduplicated `remediations`, and `next_steps`.
 
+The offline cloud-access check reports `enrolled_accounts` as the number of distinct supported providers recorded in `accounts-state.json`. The file holds a provider list and up to one active selection per provider. An active seat with a nonempty `account_id` counts for its provider, even when the provider list omits it. The account steps use the same local provider list. For example, local Codex and Claude records yield `2`, even if Codex appears in both the provider list and the active selection or the Cloud pool holds several Codex seats.
+
 `next_steps` uses the same `<what>` and `<command>` text and order as the setup `Next` block, limited to what a read-only, offline check can see:
 
 1. missing `git`, an old or missing Node.js, and missing `gh`, each with its install command
@@ -196,6 +198,8 @@ Collects the diagnostic report, renders plain text or `pdd.doctor.v1` JSON to `s
 ### `run_uninstall`
 
 Previews and cleans up PDD-managed skill folders, PDD MCP server entries, managed runtime-client cache, local PDD state directories, and legacy shell auto-switch blocks. **Unrelated user skills, other MCP servers, developer Git checkouts, personal `~/.claude` or `~/.codex` data, and repository files are never touched.**
+
+The managed runtime-client cache includes every embedded runner asset, including `hosted-context.mjs`. The cleanup preserves unrelated files inside the runner cache.
 
 When `dry_run` is `true`, it returns the full [UninstallPlan](../../contracts/setup.md#uninstallplan) without modifying or deleting anything.
 

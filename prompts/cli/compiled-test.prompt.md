@@ -9,7 +9,7 @@ Developers need fast offline proof that real compiled code satisfies the same St
 - Limits: zero AI calls, zero Prompt Interpreter calls, never follows symlinks outside the repository, and defaults to `--ports sim`.
 - When it fails: exits `1` on failed checks or partial `not run` Stories, `2` outside Git or on bad selections, and `5` when zero selected Stories could run on code.
 
-![Inputs, outputs and dependencies of cli/compiled-test](compiled-test.prompt.svg)
+![Inputs, outputs and dependencies of cli/compiled-test](../../.pdd/cards/cli/compiled-test.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -85,7 +85,7 @@ For example: `place-order` has 3 HTTP steps sharing the same server binding. Ste
 
 Calls `execute_code_test_report`, saves `.pdd/code-test/latest.json`, prints either plain text or JSON, and returns `{ exit_code }`. **Saved reports preserve exact arbitrary-precision integers, refuse symlinks, and make zero AI or Prompt Interpreter calls.**
 
-Before writing `.pdd/code-test/latest.json`, it ensures `.pdd/.gitignore` contains `*\n` and verifies that neither `.pdd` nor the report path is a symlink. The saved JSON includes `target: "code"`, `commit`, `dirty`, `ai_calls: 0`, optional `ports`, and `stories`. Text output groups identical step skip reasons together unless `verbose` is `true`.
+Before writing `.pdd/code-test/latest.json`, it verifies that neither `.pdd` nor the report path is a symlink. If `.pdd/.gitignore` is absent, the generated rules ignore local reports and leave `cards/` visible to Git. An existing ignore file is left as written. The saved JSON includes `target: "code"`, `commit`, `dirty`, `ai_calls: 0`, optional `ports`, and `stories`. Text output groups identical step skip reasons together unless `verbose` is `true`.
 
 It says no when:
 

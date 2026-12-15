@@ -9,7 +9,7 @@ Loose argument parsing lets typos run the wrong command, lets a trailing `--help
 - Limits: zero filesystem, Git, or network I/O; never changes `argv`; every invalid or retired command exits `2`.
 - When it says no: it returns `command_input_error` (exit `2`) with a clean guidance line and never echoes raw unsafe bytes.
 
-![Inputs, outputs and dependencies of cli/argument-parser](argument-parser.prompt.svg)
+![Inputs, outputs and dependencies of cli/argument-parser](../../.pdd/cards/cli/argument-parser.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

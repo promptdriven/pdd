@@ -9,7 +9,7 @@ Callers need consistent path rules and a skill location based on the installatio
 - Canonical repository paths fit in 1000 bytes. Package discovery checks up to three executable ancestors.
 - Invalid repository paths return false. Lookup can return no root or provide a fallback, depending on the entry point.
 
-![Inputs, outputs and dependencies of cli/infra-path](infra-path.prompt.svg)
+![Inputs, outputs and dependencies of cli/infra-path](../../.pdd/cards/cli/infra-path.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

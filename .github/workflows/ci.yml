@@ -262,10 +262,14 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
+      - name: Install the locked runtime client for offline CLI tests
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: cargo test --locked --workspace
+      - name: Verify committed prompt cards and links
+        run: node scripts/check-prompt-cards.mjs
       - name: Build and smoke-test the Linux x64 pdd-cli wheel from the native binaries
         run: |
           set -euo pipefail
@@ -288,7 +292,7 @@ jobs:
       ${{ !cancelled() && needs.changes.result == 'success' &&
           (needs.native.result == 'success' || needs.native.result == 'skipped') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     env:
       PDD_NO_UPDATE_CHECK: '1'
     steps:
@@ -307,20 +311,15 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/pdd-native/pdd"
           echo "$RUNNER_TEMP/pdd-native" >> "$GITHUB_PATH"
-      - uses: actions/setup-node@v7
+      - uses: Swatinem/rust-cache@v2
         if: needs.changes.outputs.native == 'false'
         with:
-          node-version: '22'
-      - uses: actions/cache@v4
-        if: needs.changes.outputs.native == 'false'
-        with:
-          path: ~/.npm/_cacache
-          key: pdd-offline-npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
-      - name: Use the published binary
+          save-if: false
+      - name: Build PDD from HEAD
         if: needs.changes.outputs.native == 'false'
         run: |
-          npm install --global --prefix "$RUNNER_TEMP/pdd-npm" --ignore-scripts --no-audit --no-fund --prefer-online @promptdriven/pdd@latest
-          echo "$RUNNER_TEMP/pdd-npm/bin" >> "$GITHUB_PATH"
+          cargo build --locked -p pdd-cli --bin pdd
+          echo "$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_PATH"
       - name: Check prompt cards and lint
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}

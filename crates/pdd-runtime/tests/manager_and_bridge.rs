@@ -1,5 +1,5 @@
 //! Tests for the managed `@promptdriven/runtime-client` version resolver,
-//! atomic auto-updater (server-hint + explicit `pdd update`, zero periodic polling),
+//! atomic auto-updater (server-hint + explicit `pdd update`, daily npm check),
 //! thin Rust->Node bridge, and retained compiled code test helpers.
 
 use pdd_runtime::bridge::{
@@ -730,4 +730,51 @@ fn run_try_ext_rejects_retired_app_map_operands_before_spawning_bridge() {
         run_try_ext(tmp.path(), &["./APP-MAP.JSON".to_string()], &ext, &env),
         2
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn daily_worker_rechecks_the_active_client_and_validates_the_download() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let npm = base.join("npm");
+    let package = base.join("current/node_modules/@promptdriven/runtime-client");
+    let env = BTreeMap::from([
+        (RUNTIME_CLIENT_HOME_ENV.into(), base.display().to_string()),
+        ("PDD_NPM_BIN".into(), npm.display().to_string()),
+        ("PATH".into(), "/usr/bin:/bin".into()),
+    ]);
+    write_executable(
+        &npm,
+        r#"#!/bin/sh
+set -eu
+cd "$PDD_RUNTIME_CLIENT_HOME"
+if [ "$1" = view ]; then
+  if [ -f concurrent ]; then cp concurrent current/node_modules/@promptdriven/runtime-client/package.json; fi
+  echo '["2.10.0"]'
+  exit 0
+fi
+touch attempted
+while [ "$1" != --prefix ]; do shift; done
+cp -R current/node_modules "$2/"
+cp download "$2/node_modules/@promptdriven/runtime-client/package.json"
+"#,
+    );
+    let manifest = |version: &str| {
+        serde_json::json!({
+            "name": "@promptdriven/runtime-client", "version": version
+        })
+        .to_string()
+    };
+    write_fake_runtime_client(&package, "2.2.0");
+    for bad in ["2.1.9", "2.2.0", "2.10.0-rc.1", "3.0.0", "invalid"] {
+        fs::write(base.join("download"), manifest(bad)).unwrap();
+        pdd_runtime::manager::run_npm_check(&env, None, None);
+        fs::remove_file(base.join("attempted")).unwrap();
+        assert_eq!(find_managed_runtime_client(&env).unwrap().version, "2.2.0");
+    }
+    fs::write(base.join("concurrent"), manifest("2.11.0")).unwrap();
+    pdd_runtime::manager::run_npm_check(&env, None, None);
+    assert!(!base.join("attempted").exists());
+    assert_eq!(find_managed_runtime_client(&env).unwrap().version, "2.11.0");
 }

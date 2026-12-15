@@ -9,7 +9,7 @@ An untrusted repository must never choose which executable runs on a developer's
 - Limits: config file up to 65,536 bytes, at most 24 custom entries, names up to 100 characters, commands up to 4,096 characters, and up to 64 env overrides of 8,192 characters each.
 - When it says no: it stops without falling back to defaults, returns one error code, and omits raw config values from the message.
 
-![Inputs, outputs and dependencies of cli/agent-config](agent-config.prompt.svg)
+![Inputs, outputs and dependencies of cli/agent-config](../../.pdd/cards/cli/agent-config.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

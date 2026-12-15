@@ -9,7 +9,7 @@ People must never see a slower or failed `pdd test` because of this upload, and 
 - Limits: logs are read while the test runs (at most `10` seconds); after the test it waits at most `1.5` seconds; one request with at most `500` turns; up to `20000` remembered turn keys.
 - When it fails: nothing is shown and the exit code does not change; the unsent turns go next time.
 
-![Inputs, outputs and dependencies of cli/agent-timing-sync](agent-timing-sync.prompt.svg)
+![Inputs, outputs and dependencies of cli/agent-timing-sync](../../.pdd/cards/cli/agent-timing-sync.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
