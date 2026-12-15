@@ -23,6 +23,7 @@ const billingUrl = 'https://promptdriven.ai/account?tab=billing';
 test('billing accepts only the canonical HTTPS destination', () => {
   const terminal = { stdoutIsTTY: true, stderrIsTTY: true, env: {} };
   assert.equal(billingOpenUrl(billingUrl, terminal), billingUrl);
+  assert.equal(billingOpenUrl(billingUrl, { stdoutIsTTY: true, stderrIsTTY: true }), null);
   for (const url of [
     'http://promptdriven.ai/account?tab=billing',
     'https://promptdriven.ai:8443/account?tab=billing',

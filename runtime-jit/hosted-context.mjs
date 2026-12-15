@@ -91,7 +91,7 @@ export function storyLabel(word) {
 
 export function billingOpenUrl(url, { stdoutIsTTY, stderrIsTTY, options, env }) {
   if (!stdoutIsTTY || !stderrIsTTY || options?.['--json'] || options?.['--no-open']
-    || env.CI || env.CODEX_THREAD_ID || env.CLAUDECODE || env.PDD_NO_OPEN) {
+    || !env || env.CI || env.CODEX_THREAD_ID || env.CLAUDECODE || env.PDD_NO_OPEN) {
     return null;
   }
   return url === 'https://promptdriven.ai/account?tab=billing' ? url : null;

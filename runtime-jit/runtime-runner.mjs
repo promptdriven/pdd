@@ -708,10 +708,10 @@ export function namedCaseInput(runtime, compiled, input = process.stdin, reload)
   }));
 }
 
-export function namedCriterionOutput(runtime, names, asJson, output = process.stdout) {
+export function namedCriterionOutput(runtime, names, asJson, output = process.stdout, env = process.env) {
   const mapId = id => typeof id === 'string' && Object.hasOwn(names, id) ? names[id] : id;
-  const rewriteRows = report => {
-    for (const row of report.rows ?? []) {
+  const rewriteRows = rows => {
+    for (const row of rows) {
       for (const criterion of Array.isArray(row.criteria) ? row.criteria : []) {
         if (criterion && typeof criterion === 'object') {
           if (Object.hasOwn(criterion, 'id')) criterion.id = mapId(criterion.id);
@@ -733,19 +733,29 @@ export function namedCriterionOutput(runtime, names, asJson, output = process.st
     }
   };
   return {
-    write(chunk) {
+    isTTY: output.isTTY,
+    write(chunk, ...args) {
       const text = String(chunk);
-      if (asJson && typeof runtime.parseScenarioJson === 'function' && typeof runtime.stringifyScenarioJson === 'function') {
+      if (asJson) {
+        // The client writes one complete report per call. Older clients lack the scenario codecs.
+        const parse = runtime.parseScenarioJson ?? JSON.parse;
+        const stringify = runtime.stringifyScenarioJson ?? JSON.stringify;
+        let report;
         try {
-          const report = runtime.parseScenarioJson(text);
-          rewriteRows(report);
-          return output.write(runtime.stringifyScenarioJson(report) + '\n');
+          report = parse(text);
         } catch {
-          return output.write(chunk);
+          return output.write(chunk, ...args);
         }
+        const rows = Array.isArray(report?.rows) ? report.rows : [];
+        if (env.PDD_INTERNAL_TELEMETRY !== '1') {
+          delete report?.requested_model;
+          for (const row of rows) delete row?.requested_model;
+        }
+        if (Object.keys(names).length) rewriteRows(rows);
+        return output.write(stringify(report) + '\n', ...args);
       }
       return output.write(text.replace(/(\bcriterion )(ac-sha256-[a-f0-9]{48})(?=[: ,.)\s]|$)/gi,
-        (_, prefix, id) => prefix + mapId(id)));
+        (_, prefix, id) => prefix + mapId(id)), ...args);
     },
   };
 }
@@ -1383,8 +1393,13 @@ export function buildHostPorts({
   const pkgVersion = clientVersion || (() => {
     try { return JSON.parse(readFileSync(join(HERE, '..', 'package.json'), 'utf8')).version ?? null; } catch { return null; }
   })();
+  const outputPort = stream => typeof terminalOutput === 'boolean'
+    ? { isTTY: terminalOutput, write: stream.write.bind(stream) }
+    : stream;
   const basePorts = {
     env,
+    stdout: outputPort(process.stdout),
+    stderr: outputPort(process.stderr),
     gh: createGhPort(env),
     clientVersion: pkgVersion,
     fetch: withJobContextHeaders(createHintAwareFetch({ activeVersion, env }), { cwd: payloadCwd || process.cwd(), env }),
@@ -1702,8 +1717,9 @@ async function main() {
     const { '--base': affectedBase, '--no-open': _noOpen, ...options } = payload.options ?? {};
     // The client accepts a resolved commit through its affected-plan host port.
     if (affectedBase !== undefined) ports.workflowBaseSha = affectedBase;
-    if (Object.keys(payload.criterion_names ?? {}).length) {
-      ports.stdout = namedCriterionOutput(mod, payload.criterion_names, options['--json']);
+    const names = payload.criterion_names ?? {};
+    if (options['--json'] || Object.keys(names).length) {
+      ports.stdout = namedCriterionOutput(mod, names, options['--json'], ports.stdout, env);
     }
     let storyRows;
     if (payload.report_story_results) {
@@ -1757,6 +1773,8 @@ async function main() {
   }
 
   if (command === 'try') {
+    // Reporting the parent's TTY must not implicitly start an agent on captured output.
+    if (!process.stdout.isTTY && payload.options?.['--agent'] === undefined) ports.agentBridge = false;
     const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
     if (websiteClose) ports.fetch = websiteClose.fetch;
     const code = await mod.runTry(
