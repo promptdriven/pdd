@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/infra-path.prompt.md
+
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};

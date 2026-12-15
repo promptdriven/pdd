@@ -53,7 +53,7 @@
           "test/client-jit-host.test.mjs",
           "test/client-jit-host.formal.test.mjs",
           "test/helpers/client-jit-repo.mjs",
-          "test/runtime/client-jit-host.json",
+          "test/fixtures/client-jit-host.json",
           "scripts/prove-client-jit.mjs"
         ],
         "needs": ["node", "python3"],

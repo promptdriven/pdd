@@ -28,7 +28,8 @@ Reviewers grasp module boundaries much faster from a diagram than from raw Markd
 - `directories.walk({ path })` returns `{ paths }` of absolute files under the absolute input path. A file argument returns itself when it exists.
 - `fs.read({ path })` returns `{ value }`. A regular file has `value: { kind: "file", content: text }`. An absent path has a null value or `{ kind: "missing" }`.
 - `fs.write({ path, file })` saves `file: { kind: "file", content: text }`.
-- `local_files.move({ from, to, file })` and `git.move({ from, to, file })` move the sibling and leave `file: { kind: "missing" }` at its original path in a simulated file inventory. Either moves only the original card. The normal card write supplies the final rendered bytes at `to`.
+- `local_files.move({ from, to, file })` moves an untracked or non-Git sibling card and leaves `file: { kind: "missing" }` at its original path in a simulated file inventory. It moves only the original card; the normal card write supplies the final rendered bytes at `to`.
+- `git.move({ from, to, file })` moves a tracked sibling card and leaves `file: { kind: "missing" }` at its original path in a simulated file inventory. It moves only the original card; the normal card write supplies the final rendered bytes at `to`.
 - `git_index.tracked({ path })` returns `{ tracked }` for an absolute sibling card path. Only a tracked sibling uses `git.move`.
 - `git_ignore.check({ path })` returns `{ ignored }` for the absolute card directory path with a trailing slash. The file ports take absolute paths.
 

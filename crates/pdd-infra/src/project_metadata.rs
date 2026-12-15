@@ -1,7 +1,7 @@
 // Prompt: prompts/cli/project-setup.prompt.md
 
 use crate::fs_safe::open_options_nofollow;
-use crate::project_ignore::{upgrade_project_ignore, IgnoreUpgrade, PROJECT_IGNORE};
+use crate::project_ignore::{upgrade_project_ignore, IgnoreUpgrade, LOCAL_IGNORE, PROJECT_IGNORE};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -82,7 +82,7 @@ pub fn ensure_project_metadata_ignore(root: &Path) -> io::Result<bool> {
 
 pub fn ensure_local_report_ignore(root: &Path) -> io::Result<()> {
     let path = metadata_path(root, ".pdd/.gitignore", true)?;
-    create_ignore(&path, PROJECT_IGNORE.as_bytes()).map(|_| ())
+    create_ignore(&path, LOCAL_IGNORE.as_bytes()).map(|_| ())
 }
 
 fn create_ignore(path: &Path, content: &[u8]) -> io::Result<bool> {
@@ -102,10 +102,22 @@ fn create_ignore(path: &Path, content: &[u8]) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project_ignore::LOCAL_IGNORE;
 
     #[test]
     fn creates_and_upgrades_generated_ignore_rules_with_lf_or_crlf() {
+        let local = tempfile::tempdir().unwrap();
+        let local_root = local.path().canonicalize().unwrap();
+        ensure_local_report_ignore(&local_root).unwrap();
+        assert_eq!(
+            fs::read_to_string(local_root.join(".pdd/.gitignore")).unwrap(),
+            LOCAL_IGNORE
+        );
+        assert!(ensure_project_metadata_ignore(&local_root).unwrap());
+        assert_eq!(
+            fs::read_to_string(local_root.join(".pdd/.gitignore")).unwrap(),
+            PROJECT_IGNORE
+        );
+
         let fresh = tempfile::tempdir().unwrap();
         let fresh_root = fresh.path().canonicalize().unwrap();
         assert!(ensure_project_metadata_ignore(&fresh_root).unwrap());

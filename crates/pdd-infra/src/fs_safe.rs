@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/infra-fs-safe.prompt.md
+
 use crate::path::{is_canonical_repo_path, sanitize_one_line};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read};
