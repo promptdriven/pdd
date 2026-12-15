@@ -1,0 +1,35 @@
+{
+  "entry_path": "prompts/cli/owner-migrate.prompt.md",
+  "simulation": {
+    "repo.read": "kv.get(/files, key=/path)",
+    "repo.write": "kv.put(/files, key=/path, value=/content)"
+  },
+  "initial_world": {
+    "files": {
+      "queue.rs": "fn main() {}\n",
+      "worker.py": "#!/usr/bin/env python3\nprint(\"ready\")\n",
+      "site.css": "body { margin: 0; }\n",
+      "service.toml": "name = \"queue\"\n",
+      "settings.json": "{}\n",
+      "prompts/queue.prompt.md": "# Queue\n",
+      "pdd-bindings.json": "{not-json"
+    }
+  },
+  "steps": [
+    {
+      "id": "invalid-list",
+      "op": "main",
+      "input": {
+        "argv": []
+      },
+      "checks": {
+        "4": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stderr", "=", "Invalid owner list: pdd-bindings.json.\n"],
+          ["calls", "repo.write", "=", 0],
+          ["world", "/files/pdd-bindings.json", "=", "{not-json"]
+        ]
+      }
+    }
+  ]
+}

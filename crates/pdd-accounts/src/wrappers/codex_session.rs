@@ -141,6 +141,7 @@ pub struct ParsedCodexArgs {
     allow_paid_credits: Option<bool>,
     show_pdd_help: bool,
     codex_args: Vec<String>,
+    misplaced_wrapper_flag: Option<&'static str>,
 }
 
 impl ParsedCodexArgs {
@@ -158,6 +159,10 @@ impl ParsedCodexArgs {
 
     pub fn codex_args(&self) -> &[String] {
         &self.codex_args
+    }
+
+    pub fn misplaced_wrapper_flag(&self) -> Option<&'static str> {
+        self.misplaced_wrapper_flag
     }
 }
 
@@ -179,12 +184,14 @@ pub(crate) fn parse_codex_args(
         invocation,
     )?;
     let allow_paid_credits = parsed.allow_paid_credits();
+    let misplaced_wrapper_flag = parsed.misplaced_wrapper_flag();
     let (preferred_account, show_pdd_help, codex_args) = parsed.into_parts();
     Ok(ParsedCodexArgs {
         preferred_account,
         allow_paid_credits,
         show_pdd_help,
         codex_args,
+        misplaced_wrapper_flag,
     })
 }
 

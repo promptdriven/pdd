@@ -58,6 +58,8 @@ For example: both builds pass all Story cases, but one probe input makes build 1
 
 ## Checking errors, comparing builds, and running the workflow
 
+The build packet carries prompt and dependency files and the configuration needed to interpret them. Ownership comes from owner lines in individual files.
+
 ### `is_harness_or_infra_failure`
 
 Checks whether a step or probe result came from a harness or transport failure rather than the built module itself.

@@ -8,7 +8,7 @@ The blind auditor loads this file from `base_sha`, never from the PR under revie
 - New or changed behavior has a test that fails without the fix.
 - No test, assertion, or check is deleted, skipped, or weakened to force a pass.
 - No secret, token, private host, or personal address appears in the diff, PR body, or logs.
-- PDD and prompt repositories: every prompt-owned file (identified via `pdd owner <path>`, top-of-file `// Prompt:` header, or `pdd-bindings.json`) has its owning prompt and Story updated before or with the code, and prompt + code agree.
+- PDD and prompt repositories: every prompt-owned file (identified via `pdd owner <path>` or its top-of-file owner line) has its owning prompt and Story updated before or with the code, and prompt + code agree.
 
 ## Should hold (each miss is a P1)
 

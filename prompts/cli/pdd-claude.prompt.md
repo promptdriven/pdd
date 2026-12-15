@@ -121,6 +121,8 @@ When `PDD_CLAUDE_AUTO_FAIL_OPEN=1` is set and no `--account` pin was requested, 
 
 For foreground runs whose final `--output-format` is `json` (unless `PDD_CLAUDE_PRESERVE_JSON=1` is set), if effort was requested via `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, or explicit `--settings` `effortLevel`, and stdout is a single valid JSON object without `pdd_effort`, the launcher inserts top-level `pdd_effort: { requested_effort, source }` (`"flag"`, `"environment"`, or `"settings"`), releases session files before printing, and leaves all other bytes, stderr, and exit status unchanged.
 
+Whenever the spawned `claude` process runs and exits non-zero (with no spawn error and no interrupting signal) and any leading-only PDD wrapper flag (`--account`, `--account=*`, `--allow-credits`, `--no-credits`, or `--pdd-help`) appeared in the forwarded arguments before `--`, write a single-line hint to `stderr` for the first such flag: `Hint: put <flag> right after pdd claude, before claude flags.` (showing `--account <label>` for `--account` or `--account=*` without echoing the supplied value). Do not print the hint when `claude` exits `0`, fails to spawn, is interrupted by a signal, or when the wrapper flag was leading or appeared after `--`.
+
 For example: running `pdd claude --settings '{bad'` says no with `invalid_settings` and exit `2` before spawning `claude`, and running when `claude` is absent on `PATH` returns exit `127`.
 
 It says no when:

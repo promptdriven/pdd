@@ -26,7 +26,7 @@ use super::seat_visibility::{resolve_codex_seat_notice, CodexSeatMeta, CodexSeat
 use super::session::resolve_launch_pin;
 use super::session::{
     assert_safe_runtime_dir, is_auto_fail_open_lease_error, spawn_wrapped_binary, strip_pdd_env,
-    WrapperInvocation, WrapperSignalGuard,
+    write_misplaced_wrapper_flag_hint, WrapperInvocation, WrapperSignalGuard,
 };
 #[cfg(test)]
 use super::session::{launch_pin_label, pinned_cooling_label_from_active};
@@ -134,6 +134,7 @@ fn run_codex(
 
     let sig_guard = WrapperSignalGuard::install();
     let codex_args = parsed.codex_args();
+    let misplaced_flag = parsed.misplaced_wrapper_flag();
     let auto_fail_open = env.get("PDD_CODEX_AUTO_FAIL_OPEN").map(String::as_str) == Some("1")
         && parsed.preferred_account().is_none();
     let passthrough_env = strip_pdd_env(env);
@@ -169,6 +170,14 @@ fn run_codex(
                 redact_secrets(err, &[])
             );
         }
+        write_misplaced_wrapper_flag_hint(
+            stderr,
+            "codex",
+            misplaced_flag,
+            res.exit_code(),
+            res.spawn_error(),
+            sig_guard.received_signal_name(),
+        );
         return res.exit_code();
     }
 
@@ -187,6 +196,14 @@ fn run_codex(
                 redact_secrets(err, &[])
             );
         }
+        write_misplaced_wrapper_flag_hint(
+            stderr,
+            "codex",
+            misplaced_flag,
+            res.exit_code(),
+            res.spawn_error(),
+            sig_guard.received_signal_name(),
+        );
         return res.exit_code();
     }
 
@@ -221,6 +238,14 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                 redact_secrets(err, &[])
             );
         }
+        write_misplaced_wrapper_flag_hint(
+            stderr,
+            "codex",
+            misplaced_flag,
+            res.exit_code(),
+            res.spawn_error(),
+            sig_guard.received_signal_name(),
+        );
         return res.exit_code();
     }
 
@@ -290,6 +315,14 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                                 redact_secrets(err, &[])
                             );
                         }
+                        write_misplaced_wrapper_flag_hint(
+                            stderr,
+                            "codex",
+                            misplaced_flag,
+                            res.exit_code(),
+                            res.spawn_error(),
+                            sig_guard.received_signal_name(),
+                        );
                         res.exit_code()
                     }
                 }
@@ -334,6 +367,14 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                         redact_secrets(se, &[])
                     );
                 }
+                write_misplaced_wrapper_flag_hint(
+                    stderr,
+                    "codex",
+                    misplaced_flag,
+                    res.exit_code(),
+                    res.spawn_error(),
+                    sig_guard.received_signal_name(),
+                );
                 return res.exit_code();
             }
             let _ = writeln!(stderr, "{}", format_codex_lease_error(&err));
@@ -361,6 +402,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             &CodexExecRunContext {
                 codex_bin,
                 codex_args,
+                misplaced_flag,
                 cwd,
                 env,
                 passthrough_env: &passthrough_env,
@@ -372,8 +414,8 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         );
     }
 
-    let code = if let Some(sig) = sig_guard.received_signal_name() {
-        signal_to_exit_code(sig)
+    let (code, spawn_failed) = if let Some(sig) = sig_guard.received_signal_name() {
+        (signal_to_exit_code(sig), false)
     } else {
         let mut hb = start_codex_heartbeat(&session, cwd, env, codex_bin);
         let user_cfg_text = fs::read_to_string(session.user_config_path()).unwrap_or_default();
@@ -423,14 +465,17 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             env,
         );
         hb.stop();
-        if let Some(err) = res.spawn_error() {
+        let spawn_failed = if let Some(err) = res.spawn_error() {
             let _ = writeln!(
                 stderr,
                 "Failed to start \"{codex_bin}\": {}",
                 redact_secrets(err, &[])
             );
-        }
-        res.exit_code()
+            true
+        } else {
+            false
+        };
+        (res.exit_code(), spawn_failed)
     };
 
     if session.pinned() {
@@ -445,6 +490,14 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             Some(codex_bin),
         );
     }
+    write_misplaced_wrapper_flag_hint(
+        stderr,
+        "codex",
+        misplaced_flag,
+        code,
+        spawn_failed.then_some("spawn_error"),
+        sig_guard.received_signal_name(),
+    );
     code
 }
 
