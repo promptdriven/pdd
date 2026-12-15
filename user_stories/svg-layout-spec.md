@@ -12,3 +12,8 @@ As a screen author, I want local SVG lint to validate my linked `.ui.svg` drawin
 ## What must not change
 
 - SVG layout warnings remain advisory, use 0 AI or network calls locally, and honor `pdd-workspace.json` path filtering and strict no-symlink reads.
+
+```pdd-boundary
+prompts/cli/svg-layout.prompt.md
+prompts/cli/screen-compare.prompt.md
+```
