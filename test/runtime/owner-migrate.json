@@ -1,0 +1,55 @@
+{
+  "entry_path": "prompts/cli/owner-migrate.prompt.md",
+  "simulation": {
+    "repo.read": "kv.get(/files, key=/path)",
+    "repo.write": "kv.put(/files, key=/path, value=/content)"
+  },
+  "initial_world": {
+    "files": {
+      "queue.rs": "fn main() {}\n",
+      "worker.py": "#!/usr/bin/env python3\nprint(\"ready\")\n",
+      "site.css": "body { margin: 0; }\n",
+      "service.toml": "name = \"queue\"\n",
+      "settings.json": "{}\n",
+      "prompts/queue.prompt.md": "# Queue\n",
+      "pdd-bindings.json": "{\"schema_version\":\"pdd.bindings.v1\",\"modules\":[{\"module\":\"queue.rs\",\"prompt\":\"prompts/queue.prompt.md\"},{\"module\":\"worker.py\",\"prompt\":\"prompts/queue.prompt.md\"},{\"module\":\"site.css\",\"prompt\":\"prompts/queue.prompt.md\"},{\"module\":\"service.toml\",\"prompt\":\"prompts/queue.prompt.md\"},{\"module\":\"settings.json\",\"prompt\":\"prompts/queue.prompt.md\"}]}"
+    }
+  },
+  "steps": [
+    {
+      "id": "convert",
+      "op": "main",
+      "input": {
+        "argv": []
+      },
+      "checks": {
+        "1": [
+          ["result", "/exit_code", "=", 0],
+          ["world", "/files/pdd-bindings.json", "=", null],
+          ["world", "/files/queue.rs", "=", "// Prompt: prompts/queue.prompt.md\n\nfn main() {}\n"],
+          ["world", "/files/worker.py", "=", "#!/usr/bin/env python3\n# Prompt: prompts/queue.prompt.md\n\nprint(\"ready\")\n"],
+          ["world", "/files/site.css", "=", "/* Prompt: prompts/queue.prompt.md */\n\nbody { margin: 0; }\n"],
+          ["world", "/files/service.toml", "=", "# Prompt: prompts/queue.prompt.md\n\nname = \"queue\"\n"]
+        ],
+        "2": [
+          ["result", "/stdout", "=", "Unowned: settings.json\n"],
+          ["world", "/files/settings.json", "=", "{}\n"]
+        ]
+      }
+    },
+    {
+      "id": "rerun",
+      "op": "main",
+      "input": {
+        "argv": []
+      },
+      "checks": {
+        "3": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "=", "No pdd-bindings.json found.\n"],
+          ["calls", "repo.write", "=", 0]
+        ]
+      }
+    }
+  ]
+}

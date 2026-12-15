@@ -200,8 +200,7 @@
         },
         "changed_each": [
           "pdd-source.json",
-          "pdd-workspace.json",
-          "pdd-bindings.json"
+          "pdd-workspace.json"
         ]
       },
       "expected": {

@@ -986,11 +986,7 @@ fn select_tests_affected_by_paths(
     if changed.iter().any(|p| {
         matches!(
             p.as_str(),
-            "app-map.json"
-                | "app/app-map.json"
-                | "pdd-workspace.json"
-                | "pdd-bindings.json"
-                | "pdd-source.json"
+            "app-map.json" | "app/app-map.json" | "pdd-workspace.json" | "pdd-source.json"
         )
     }) {
         return candidates.iter().map(|t| t.path().to_string()).collect();
