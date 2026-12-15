@@ -30,6 +30,7 @@ Code and prompts drift apart when one side accepts an edge case, formats a numbe
 - [Compiled Story checks](compiled-test.prompt.md)
 - [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
 - [RuntimeBinding](../../contracts/cli.md#runtimebinding)
+- [Verification records](verification-records.prompt.md)
 
 </details>
 
@@ -67,6 +68,8 @@ Runs local compiled code checks first, invokes the hosted Prompt Interpreter wit
 **Local code selection runs first with zero AI calls so a bad test name stops before contacting the Prompt Interpreter.**
 
 Only `--fresh`, `--max-calls`, and `--timeout` forward to `runtime.check`, alongside mandatory `--json` and `--no-jit: true`. Under `--json`, output preserves exact integers and sets `target: "both"`. In plain text, repeated `not compared` items with the same `(side, reason)` are grouped unless `--verbose` is set.
+
+After both targets pass and all checks agree, save eligible verification records with scope `both`. Neither half of the combined run saves a record independently.
 
 It says no or stops with non-zero exit codes as follows:
 

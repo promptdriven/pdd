@@ -37,6 +37,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 
 ## Dependencies
 
+- [Verification records](verification-records.prompt.md)
 - [Local command catalog](command-catalog.prompt.md)
 - [Shared secret redaction](secret-redaction.prompt.md)
 - [Test selection by PDD file names and affected dependency graph](test-selection.prompt.md)
@@ -155,6 +156,8 @@ When `~/.pdd/runtime` is read-only in a sandbox, the bridge falls back to a priv
 When `pdd run` opens a hosted session in the browser, it uses `open` on macOS, `cmd /c start` on Windows and `xdg-open` elsewhere. By default `pdd run` opens the hosted session link itself. It opens the website handoff link instead only when `PDD_WEB_ORIGIN` is set to `https://promptdriven.ai`, one of its sub-domains, or a loopback address; any other value is ignored and the session link opens directly. Only the default HTTPS port counts. The handoff link carries the session token, the GitHub `owner/name` and only the story name, never a local path. When the owner ends the session from the website, `pdd run` prints `This session was closed from the website.` and exits `0`; otherwise its exit code is unchanged. Each job submit carries the repository and the story title. The story file is `user_stories/<name>.md` for `tests/<name>.json`, `tests/runtime/<name>.json` and their `.recorded.json` forms, or the seed itself when it is already `user_stories/<scope>/<name>.md`. The title is sent only when that file is inside the repository and is one of the files the job uploads.
 
 When a hosted `pdd test` starts, the bridge starts the agent time upload, which reads its logs while the test runs. It gives the runner a marker file name in `PDD_HOSTED_CHECK_MARKER`. The runner creates that file only when the Prompt Interpreter accepts a check submit. After the test, the upload sends only when the marker exists and waits at most `1.5` seconds. It never changes the exit code and never prints anything.
+
+After an ordinary hosted `pdd test` batch passes, save eligible verification records with scope `prompt` for prompts with complete passing Story coverage. Reused passing results count when their inputs match. `--lf`, `--request`, `--live-local`, read-only routes, and plans leave records alone.
 
 Exit codes follow one fixed scale: `0` pass, `1` failed, `2` usage, `3` unresolved or not proved, `4` refusal, and `5` auth or runtime unavailable.
 

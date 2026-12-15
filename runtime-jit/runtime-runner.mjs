@@ -1268,7 +1268,9 @@ export function buildHostPorts({
   };
   const isCandidateScenarioJson = path => {
     if (typeof path !== 'string' || !path.toLowerCase().endsWith('.json')) return false;
-    const parts = path.replaceAll('\\', '/').split('/');
+    const normalized = path.replaceAll('\\', '/');
+    if (normalized.startsWith('.pdd/records/')) return false;
+    const parts = normalized.split('/');
     const base = parts.at(-1) ?? '';
     const dirs = parts.slice(0, -1);
     let lastTestDir = -1;
@@ -1672,6 +1674,20 @@ async function main() {
   });
 
   if (command === 'check') {
+    let passedTests = [];
+    if (typeof payload.verification_receipt === 'string') {
+      // The outcome port receives the same rows used for JSON and human output, including
+      // fully cached passes where the runtime client creates no saved batch.
+      const exitCodeFor = ports.exitCodeFor;
+      ports.exitCodeFor = (rows, options, outcomePorts) => {
+        const exitCode = exitCodeFor(rows, options, outcomePorts);
+        passedTests = exitCode === 0 ? rows
+          .filter(row => row.state === 'passed' && !row.unsent && !row.diagnostic_subset
+            && row.checks?.total > 0 && row.checks.passed === row.checks.total)
+          .map(row => row.test) : [];
+        return exitCode;
+      };
+    }
     const { '--base': affectedBase, ...options } = payload.options ?? {};
     // The client accepts a resolved commit through its affected-plan host port.
     if (affectedBase !== undefined) ports.workflowBaseSha = affectedBase;
@@ -1716,6 +1732,10 @@ async function main() {
       },
       ports,
     );
+    if (code === 0 && passedTests.length) {
+      try { writeFileSync(payload.verification_receipt, JSON.stringify(passedTests)); }
+      catch { process.stderr.write('Warning: could not collect verification evidence for this check.\n'); }
+    }
     if (storyRows) process.stderr.write(`pdd: internal Story results ${JSON.stringify(storyRows)}\n`);
     return typeof code === 'number' ? code : 0;
   }

@@ -100,7 +100,7 @@ Applies the canonical repository instruction block and `.gitattributes` rule dir
 
 `.gitattributes` gets `.pdd/cards/** linguist-generated=true eol=lf` and `*.prompt.svg linguist-generated=true eol=lf` when their respective generated rules are absent. Existing rules stay in place.
 
-`pdd init` upgrades an existing generated `.pdd/.gitignore` that contains just `*` or `*`, `!/cards/` and `!/cards/**`. It recognizes and preserves LF or CRLF. The updated rules are `*`, `!/cards/`, `!/cards/**`, `!/records/`, `!/records/**`, `!/live-test.md` and `!.gitignore`, in that order. A missing file stays absent. A customized file stays untouched, and the command prints `Warning: .pdd/.gitignore has custom rules and was left unchanged.`
+`pdd init` upgrades an existing generated `.pdd/.gitignore` that contains just `*`, or `*`, `!/cards/` and `!/cards/**`, or the earlier cards-and-records form. It recognizes and preserves LF or CRLF. The updated rules are `*`, `!/cards/`, `!/cards/**`, `!/records/`, `!/records/**`, `!/live-test.md` and `!.gitignore`, in that order. A missing file stays absent. A customized file stays untouched, and the command prints `Warning: .pdd/.gitignore has custom rules and was left unchanged.` The root `.gitignore` stays untouched.
 
 **Untouched files stay unmodified, and writes never escape the resolved project root.**
 

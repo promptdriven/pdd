@@ -3,6 +3,34 @@
     "test": "cargo test --locked --workspace",
     "checks": [
       {
+        "id": "verification-records",
+        "name": "Verification records and status CLI flow",
+        "when": [
+          ".pdd/.gitignore",
+          "crates/pdd-core/src/verification_records.rs",
+          "crates/pdd-core/src/status.rs",
+          "crates/pdd-core/src/ownership/**",
+          "crates/pdd-infra/src/project_ignore.rs",
+          "crates/pdd-infra/src/fs_safe.rs",
+          "crates/pdd-runtime/src/bridge.rs",
+          "crates/pdd-runtime/src/bridge/**",
+          "crates/pdd-runtime/src/compiled_test.rs",
+          "crates/pdd-runtime/src/compiled_test/target_both.rs",
+          "crates/pdd-setup/src/project.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli_2.rs",
+          "crates/pdd-cli/tests/parity/verification_records.rs",
+          "crates/pdd-infra/src/test_paths.rs",
+          "runtime-jit/runtime-runner.mjs",
+          "contracts/verification-records.md",
+          "prompts/cli/verification-records.prompt.md",
+          "test/runtime/verification-records.json",
+          "user_stories/verification-records.md"
+        ],
+        "needs": ["cargo", "node", "python3"],
+        "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli verification_records && cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 pd_lf_reruns_only_the_last_failed_story_and_refuses_fresh"
+      },
+      {
         "id": "affected-story-cli",
         "name": "Affected Story CLI selection and runtime dispatch",
         "when": [

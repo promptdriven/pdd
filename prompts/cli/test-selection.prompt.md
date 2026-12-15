@@ -38,7 +38,7 @@ Large repositories hold many non-PDD JSON fixtures and tooling configs alongside
 
 ## One discovery run from start to finish
 
-Sam runs `pdd test ledger` in a repository with `user_stories/ledger.md`, `tests/ledger.json`, `tests/ledger.edge.json`, and `tests/fixtures/sample.json`. Filename matching pairs both `tests/ledger.json` and `tests/ledger.edge.json` with `user_stories/ledger.md` without opening either file, and ignores `tests/fixtures/sample.json` because it sits inside `fixtures`. Selector resolution matches `ledger` to that Story's two scenario files in discovery order with zero duplicates. **A single matching Story pairs strictly by filename and folder at any size up to the `10 MB` / `10,000`-file upload limit.**
+Sam runs `pdd test ledger` in a repository with `user_stories/ledger.md`, `tests/ledger.json`, `tests/ledger.edge.json`, and `tests/fixtures/sample.json`. Filename matching pairs both `tests/ledger.json` and `tests/ledger.edge.json` with `user_stories/ledger.md` without opening either file, and ignores `tests/fixtures/sample.json` because it sits inside `fixtures`. Selector resolution matches `ledger` to that Story's two scenario files in discovery order with zero duplicates. **A single matching Story pairs strictly by filename and folder at any size up to the `10 MB` / `10,000`-file upload limit.** Generated JSON under `.pdd/records/` is outside scenario discovery, even when its path contains a `test` or `tests` folder.
 
 ## Pairing Stories and scenarios by name
 

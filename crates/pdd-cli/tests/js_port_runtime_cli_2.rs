@@ -1694,6 +1694,18 @@ fn pd_fail_only_citations_keep_check_citation_without_uncited_summary() {
 #[test]
 fn pd_lf_reruns_only_the_last_failed_story_and_refuses_fresh() {
     let repo = pd_calc_repo(true);
+    let second = repo.path().join("tests/calc2.json");
+    let contents = fs::read_to_string(&second).unwrap();
+    fs::write(
+        second,
+        contents.replace("prompts/calc.prompt.md", "prompts/calc2.prompt.md"),
+    )
+    .unwrap();
+    fs::copy(
+        repo.path().join("prompts/calc.prompt.md"),
+        repo.path().join("prompts/calc2.prompt.md"),
+    )
+    .unwrap();
     let (home, state, gh) = (
         tempdir().unwrap(),
         tempdir().unwrap(),
@@ -1739,6 +1751,11 @@ fn pd_lf_reruns_only_the_last_failed_story_and_refuses_fresh() {
         &srv.origin,
     );
     assert_eq!(lf.code, 0, "{}", lf.err);
+    assert!(!repo.path().join(".pdd/records").exists());
+    assert!(!repo
+        .path()
+        .join(".pdd/cache/verification-records.lock")
+        .exists());
     let sent = checks();
     assert_eq!(sent.len(), 3, "only the failed Story runs again");
     assert!(sent[2].to_string().contains("calc2"));

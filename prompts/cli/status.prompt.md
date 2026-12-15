@@ -18,7 +18,7 @@ Developers run `pdd status` constantly to check what is tracked and whether code
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `inspect_status` | `{ cwd: text, paths?: text[], files: bool, changed: bool, from?: text, branch: bool, all: bool, check: bool }` | `{ schema_version: "pdd.status.v1", root, has_pdd_block: bool, counts, prompts, stories, tests, orphans, verify, changed_map? }` | `git_required`, `invalid_flags`, `path_outside_repo` | `changed-map.evaluate_changed_map`, `file-owner.resolve_owners`, `git.root`, `fs.read` |
+| `inspect_status` | `{ cwd: text, paths?: text[], files: bool, changed: bool, from?: text, branch: bool, all: bool, check: bool }` | `{ schema_version: "pdd.status.v1", root, has_pdd_block: bool, counts, prompts, stories, tests, orphans, verify, staleness, changed_map? }` | `git_required`, `invalid_flags`, `path_outside_repo` | `changed-map.evaluate_changed_map`, `file-owner.resolve_owners`, `verification-records.inspect_staleness`, `git.root`, `fs.read` |
 | `run_status` | `{ cwd: text, paths?: text[], files: bool, changed: bool, from?: text, branch: bool, all: bool, check: bool, json: bool }` | `{ exit_code: int, stdout, stderr }` | `git_required`, `invalid_flags` | `inspect_status` |
 
 ## External ports
@@ -30,6 +30,8 @@ Developers run `pdd status` constantly to check what is tracked and whether code
 
 - [Changed-file ownership map](changed-map.prompt.md)
 - [File owner lookup](file-owner.prompt.md)
+- [Verification records](verification-records.prompt.md)
+- [StalenessWarning](../../contracts/verification-records.md#stalenesswarning)
 - [PromptSpine](../../contracts/lint-and-prove.md#promptspine)
 - [VerifyPath](../../contracts/lint-and-prove.md#verifypath)
 - [RepoInstructionBlock](../../contracts/setup.md#repoinstructionblock)
@@ -44,7 +46,7 @@ Hannah runs `pdd status` inside `~/work/pocket`. It finds the Git root, spots th
 
 ### `inspect_status`
 
-Validates the Git workspace and flags, scans the repository read-only, and returns the `pdd.status.v1` payload (`root`, `has_pdd_block`, `counts`, `prompts`, `stories`, `tests`, `orphans`, `verify`, `discovery_warnings`, and optional `changed_map`).
+Validates the Git workspace and flags, scans the repository read-only, and returns the `pdd.status.v1` payload (`root`, `has_pdd_block`, `counts`, `prompts`, `stories`, `tests`, `orphans`, `verify`, `discovery_warnings`, the `staleness` warning list, and optional `changed_map`).
 
 **Passing `--from`, `--branch`, or `--check` automatically turns on `--changed`, and conflicting mode flags stop immediately before scanning.**
 
@@ -61,6 +63,8 @@ For example: passing `--files --branch` says no with `invalid_flags`, and passin
 
 In overview mode, `has_pdd_block` checks repo-root `CLAUDE.md` and `AGENTS.md` (including in-repo symlinks resolving to regular files). It loads `pdd.json` `verify` safely and preserves the full `discovery_warnings` list in the returned payload. In changed mode, it delegates directly to `evaluate_changed_map` and includes `changed`, `changed_map`, and optional `check: { ok, exit_code, drifted, reminders }`.
 
+For overview status, including `--json`, compare the current files with verification records for the discovered prompts in scope. Return `staleness: []` when there are no warnings. Sort warnings by prompt path and emit each prompt's warnings in the order defined by the verification records prompt.
+
 ## Rendering output and exit codes
 
 ### `run_status`
@@ -73,6 +77,7 @@ Human output follows three clean views:
 
 - Overview mode prints `Repo init: ready (<file>)` or `Repo init: optional (run pdd init to add the 4-line PDD block)`, hides the `Verify paths` line when neither `verify.paths`, `verify.test`, nor config errors exist, and prints at most `20` discovery warnings followed by a `+M more` hint pointing to `--json` and `pdd lint`.
 - Files mode (`--files`) prints `Prompts`, `Stories`, `Tests`, and non-empty `Orphans`. Without `--all`, any section with more than `20` entries groups alphabetically by parent folder with counts and suggests `--files --all` or `--json`.
+- The overview prints each staleness warning with its prompt path and action. These warnings preserve exit code `0` on a successful status inspection.
 - Changed mode (`--changed`) prints the changed-code ownership map and drift reminders.
 
 Exit codes: `0` on clean success, `1` when `--check` detects drift or a structural error occurs, and `2` on `git_required` (writing `pdd status needs a Git repository.\nFix: run it inside your project, or run \`git init\`.` to `stderr`), `invalid_flags`, or an escaping path.

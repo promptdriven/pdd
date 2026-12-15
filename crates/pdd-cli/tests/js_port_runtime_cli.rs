@@ -9,6 +9,9 @@
 #[path = "parity/mock_lint.rs"]
 mod mock_lint;
 
+#[path = "parity/verification_records.rs"]
+mod verification_records;
+
 use pdd_cli::parse_argv;
 use pdd_cli::parser::ResolvedDirectTarget;
 use serde_json::{json, Value};
@@ -159,7 +162,8 @@ where
                         (
                             "200 OK",
                             json!({"id": rid, "requestId": rid, "command": "check", "state": state,
-                                "result": {"passed": state == "passed", "checks": checks, "failed_checks": failed},
+                                "result": {"passed": state == "passed", "checks": checks, "failed_checks": failed,
+                                    "report": checks.is_object().then_some(checks)},
                                 "usage": {"calls": 1, "accounting_complete": true}}),
                         )
                     }
@@ -741,22 +745,23 @@ fn target_code_expected_error_launch_failure_and_untested_story() {
     );
 }
 
-/// JS: compiled-story-tests. Two runs in a repo without a root `.gitignore` both stay clean;
-/// a `.pdd/.gitignore` symlink is refused (exit 1) and its target is never written.
+/// A passing run leaves committable records. Repeating it after committing the record stays
+/// clean. A `.pdd/.gitignore` symlink is refused and its target is never written.
 #[test]
 fn target_code_reports_clean_and_refuses_gitignore_symlink() {
     let sb = sandbox();
     let root = tempdir().unwrap();
     code_project(root.path(), Some("python3 app.py"), |_| {});
-    for _ in 0..2 {
-        let (code, data, err) = code_run(root.path(), &sb, &["demo"]);
-        assert_eq!(code, 0, "{err}");
-        assert_eq!(data["dirty"], false);
-    }
-    assert_eq!(
-        fs::read_to_string(root.path().join(".pdd/.gitignore")).unwrap(),
-        "*\n!/cards/\n!/cards/**\n"
-    );
+    let (code, data, err) = code_run(root.path(), &sb, &["demo"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(data["dirty"], false);
+    let record_path = root.path().join(".pdd/records/prompts/app.json");
+    let first = fs::read(&record_path).unwrap();
+    commit_all(root.path());
+    let (code, data, err) = code_run(root.path(), &sb, &["demo"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(data["dirty"], false);
+    assert_eq!(fs::read(&record_path).unwrap(), first);
     let (code, text, _) = pdd(
         root.path(),
         &sb,

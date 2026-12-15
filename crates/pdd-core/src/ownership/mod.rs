@@ -1390,6 +1390,20 @@ pub fn find_owners(
     ctx.resolve_paths(paths, HashMap::new())
 }
 
+pub(crate) fn explicit_code_owners(
+    root: &Path,
+    visible: &[String],
+    candidates: &[String],
+) -> impl Iterator<Item = (String, Vec<String>)> {
+    let no_prompts = HashSet::new();
+    let ctx =
+        OwnerContext::load_with_prompt_filter(root, Some(visible.to_vec()), Some(&no_prompts));
+    ctx.resolve_explicit_owners_only(candidates, true)
+        .into_iter()
+        .filter(|row| !row.prompts.is_empty())
+        .map(|row| (row.path, row.prompts))
+}
+
 pub fn find_test_prompt_violations(
     root: &Path,
     prompt_paths: &[String],

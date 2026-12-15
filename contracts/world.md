@@ -17,6 +17,7 @@
 | prompt_spines | Parsed `.prompt.md` I/O spines for offline lint and SVG cards ([PromptSpine](lint-and-prove.md#promptspine)) | prompts/cli/prompt-draw.prompt.md | cli | Derived deterministically from `prompts/**/*.prompt.md` during `pdd draw` and `pdd lint`. |
 | scenarios | Authored Short JSON and compiled Story scenarios ([ScenarioSpec](lint-and-prove.md#scenariospec)) | prompts/cli/scenario-compile.prompt.md | cli, jit-host | Compiled in memory during `pdd lint`/`pdd test` or written by `pdd vector export --write`. |
 | verify_paths | Repository `pdd.json` verification recipes and proof receipts ([VerifyPath](lint-and-prove.md#verifypath), [ProveReceipt](lint-and-prove.md#provereceipt)) | prompts/cli/prove.prompt.md | cli | Read from `pdd.json` (merge-base by default, or working tree under `--trust-worktree`) and emitted as `pdd.prove.v2` receipts. |
+| verification_records | Repository verification evidence ([VerificationRecord](verification-records.md#verificationrecord)) | prompts/cli/verification-records.prompt.md | cli | Saved atomically under `.pdd/records/` after a passing check. |
 
 ## Contract files
 
@@ -32,3 +33,6 @@
 - [Offline lint, SVG prompt cards, scenarios, screen comparison, and stateless proofs](lint-and-prove.md)
   - Records: [PromptSpine](lint-and-prove.md#promptspine), [ScenarioSpec](lint-and-prove.md#scenariospec), [VerifyPath](lint-and-prove.md#verifypath), [ProveReceipt](lint-and-prove.md#provereceipt)
   - Messages: [LintFinding](lint-and-prove.md#lintfinding), [PromptCardSvg](lint-and-prove.md#promptcardsvg), [ScreenCompareResult](lint-and-prove.md#screencompareresult), [ArchGraphSnapshot](lint-and-prove.md#archgraphsnapshot)
+- [Verification records and staleness](verification-records.md)
+  - Records: [VerificationRecord](verification-records.md#verificationrecord), [VerificationSnapshot](verification-records.md#verificationsnapshot)
+  - Messages: [StalenessWarning](verification-records.md#stalenesswarning)

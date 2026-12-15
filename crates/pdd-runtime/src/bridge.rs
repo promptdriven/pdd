@@ -7,6 +7,8 @@
 //! through the single managed `@promptdriven/runtime-client@2.2.0+` package while preserving
 //! secret redaction, clean exit codes, and server-hinted non-blocking refresh.
 
+pub(crate) mod verification;
+
 use crate::client::auth::CLIENT_VERSION;
 use crate::jit::{check_node, NodeCheck, NODE_EXEC_PATH_ENV};
 use crate::manager::{
@@ -16,18 +18,22 @@ use crate::manager::{
 use crate::runners::{
     collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_RUNTIME_RUNNER,
 };
+use pdd_core::discovery::discover_project;
 use pdd_core::discovery::story_plan::{summarize, ReportingPlan, RunResults, Verdict};
+use pdd_core::verification_records::{VerificationRun, VerificationScope};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::redact_secrets;
 use pdd_infra::subprocess::{lookup_env_ci, lookup_path_env, write_stdout_epipe_safe};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use verification::is_verification;
 
 pub const RUNTIME_RUNNER_PATH_ENV: &str = "PDD_RUNTIME_RUNNER_PATH";
 pub const RUNTIME_RUNNER_RELATIVE_PATH: &str = "runtime-jit/runtime-runner.mjs";
@@ -260,10 +266,13 @@ pub fn locate_runtime_runner(
     })
 }
 
+type CheckOutput = Arc<Mutex<Option<String>>>;
+
 struct BridgeEnv {
     node: PathBuf,
     runner: PathBuf,
     child_env: BTreeMap<String, String>,
+    check_output: Option<CheckOutput>,
     report_plan: Option<ReportingPlan>,
 }
 
@@ -348,6 +357,7 @@ fn prepare_bridge(
         node,
         runner,
         child_env,
+        check_output: None,
         report_plan: None,
     })
 }
@@ -755,14 +765,17 @@ fn spawn_runner(
     let capture_story_rows = bridge.report_plan.is_some();
     let stderr_thread = thread::spawn(move || capture_story_results(stderr, capture_story_rows));
     let stdout = child.stdout.take().expect("piped stdout");
+    let capture_check_output = bridge.check_output.is_some();
     let stdout_thread = thread::spawn(move || {
         let mut reader = stdout;
-        if suppress_stdout {
-            let _ = io::copy(&mut reader, &mut io::sink());
-        } else if capture_story_rows || json_stdout {
+        if (json_stdout && (!suppress_stdout || capture_check_output))
+            || (!suppress_stdout && capture_story_rows)
+        {
             let mut raw = Vec::new();
             let _ = reader.read_to_end(&mut raw);
             return raw;
+        } else if suppress_stdout {
+            let _ = io::copy(&mut reader, &mut io::sink());
         } else {
             forward_lines(reader, io::stdout());
         }
@@ -781,6 +794,13 @@ fn spawn_runner(
     let mut output = stdout;
     if let (Some(plan), Some(rows)) = (bridge.report_plan.as_ref(), receipt) {
         output = report_story_results(plan, &rows, code, json_stdout, output, &mut code);
+    }
+    if json_stdout {
+        if let Some(slot) = bridge.check_output.as_ref() {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = String::from_utf8(output.clone()).ok();
+            }
+        }
     }
     if !suppress_stdout && !output.is_empty() {
         let mut writer = io::stdout().lock();
@@ -982,6 +1002,63 @@ pub fn run_check_ext(
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
 ) -> i32 {
+    let verification = if !ext.suppress_stdout && is_verification(ext) {
+        git_root(cwd).and_then(|root| {
+            let exclude_fixture_projects = words.is_empty();
+            let found = discover_project(&root, exclude_fixture_projects).ok()?;
+            Some(VerificationRun::capture(
+                &found,
+                found.tests(),
+                false,
+                exclude_fixture_projects,
+            ))
+        })
+    } else {
+        None
+    };
+    let receipt = verification.as_ref().and_then(|_| {
+        let path =
+            std::env::temp_dir().join(format!("pdd-verification-{}.json", uuid::Uuid::new_v4()));
+        write_private_payload_file(&path, b"").ok()?;
+        Some(PayloadTempFile(path))
+    });
+    let code = run_check_command(cwd, words, ext, env, receipt.as_ref(), None);
+    if code == 0 {
+        if let (Some(verification), Some(receipt)) = (verification, receipt) {
+            let tests: BTreeSet<String> = fs::read(&receipt.0)
+                .ok()
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default();
+            verification.save_passed(VerificationScope::Prompt, &tests);
+        }
+    }
+    code
+}
+
+pub(crate) fn run_check_for_comparison(
+    cwd: &Path,
+    words: &[String],
+    ext: &CheckOptionsExt,
+    env: &BTreeMap<String, String>,
+) -> (i32, Option<String>) {
+    let output = CheckOutput::default();
+    let code = run_check_command(cwd, words, ext, env, None, Some(output.clone()));
+    (
+        code,
+        Arc::into_inner(output)
+            .and_then(|slot| slot.into_inner().ok())
+            .flatten(),
+    )
+}
+
+fn run_check_command(
+    cwd: &Path,
+    words: &[String],
+    ext: &CheckOptionsExt,
+    env: &BTreeMap<String, String>,
+    receipt: Option<&PayloadTempFile>,
+    check_output: Option<CheckOutput>,
+) -> i32 {
     if ext.retry_unresolved.is_some() {
         write_err(RETRY_UNRESOLVED_UNSUPPORTED);
         return 2;
@@ -997,6 +1074,7 @@ pub fn run_check_ext(
             return code;
         }
     };
+    bridge.check_output = check_output;
     let (options_map, extra_word) = build_check_options_json(ext);
     let mut final_words = words.to_vec();
     if let Some(w) = extra_word {
@@ -1143,6 +1221,7 @@ pub fn run_check_ext(
         "cache": cache,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "verification_receipt": receipt.map(|receipt| &receipt.0),
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
