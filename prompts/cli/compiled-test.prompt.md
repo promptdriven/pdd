@@ -18,7 +18,7 @@ Developers need fast offline proof that real compiled code satisfies the same St
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `execute_code_test_report` | `{ root: text, words: text[], implementation_root?, dry: bool, ports: "sim" \| "real" }` | `{ exit: int, report, runs, error? }` | `git_required`, `selection_error` | `story-lint.validate_story_coverage`, `scenario-compile.compileScenario`, `test-ergonomics.classify_targeted_scenario_criteria`, `code-binding.resolve_code_binding`, `code-checks.evaluate_code_check`, `code-transports.run_cli_step`, `code-transports.create_http_session`, `code-transports.create_mcp_session` |
+| `execute_code_test_report` | `{ root: text, words: text[], implementation_root?, dry: bool, ports: "sim" \| "real" }` | `{ exit: int, report, runs, error? }` | `git_required`, `selection_error` | `story-test-plan.plan`, `story-test-plan.summarize`, `code-binding.resolve_code_binding`, `code-checks.evaluate_code_check`, `code-transports.run_cli_step`, `code-transports.create_http_session`, `code-transports.create_mcp_session` |
 | `run_compiled_test` | `{ root: text, words: text[], json: bool, verbose: bool, ports: "sim" \| "real" }` | `{ exit_code: int }` | `git_required`, `selection_error` | `execute_code_test_report`, `fs.write` |
 
 ## External ports
@@ -29,9 +29,7 @@ Developers need fast offline proof that real compiled code satisfies the same St
 ## Dependencies
 
 - [Verification records](verification-records.prompt.md)
-- [Story structural lint](story-lint.prompt.md)
-- [Short scenario compiler](scenario-compile.prompt.md)
-- [Test ergonomics decision core](test-ergonomics.prompt.md)
+- [Story test plan](story-test-plan.prompt.md)
 - [Code target binding resolver](code-binding.prompt.md)
 - [Local code check evaluator](code-checks.prompt.md)
 - [Language-agnostic code transports](code-transports.prompt.md)
@@ -70,7 +68,7 @@ For example: Maya runs `pdd test --target code` in default `sim` mode on a Story
 
 Runs selected scenarios in memory and returns `{ exit, report, runs, error? }` without printing or writing files, so `target-both` and `blind-build` can compare exact-integer results. **Preflight runs in one batched pass across selected scenarios, and every HTTP or MCP server started for a scenario is always closed when that scenario finishes.**
 
-- Compiles Short JSON through `compileScenario`, checks Story coverage through `validate_story_coverage`, and reconciles targeted single-scenario slices through `classify_targeted_scenario_criteria`. `kind: native-only` targets and malformed or stale scenarios stay honestly `not run`.
+- Executes only the selected scenarios in the shared plan. The plan reads sibling definitions for Story coverage. The shared summary reports results by criterion name. A passing file can exit `0` with a partial Story when the Story has full planned coverage. `kind: native-only` targets and malformed or stale scenarios stay honestly `not run`.
 - Resolves `cli`, `http`, `mcp`, and `door` bindings through `resolve_code_binding` (`shell: false`). A `door` binding stays honestly `not run` until a door kernel runtime is attached.
 - Resolves nested `$step_result` references from earlier passing steps and reuses one HTTP or MCP session per `(binding, cwd)` inside each scenario.
 - Populates `runs` with every runnable `cli` and `http` step.

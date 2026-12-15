@@ -50,8 +50,49 @@ impl GitOutput {
 }
 
 pub fn git_exec(cwd: &Path, args: &[&str]) -> GitOutput {
-    match Command::new("git")
-        .args(args)
+    let mut git = Command::new("git");
+    let mut args = args;
+    // Keep Git's global options before the hardening overrides and the verb.
+    loop {
+        let count = match args {
+            ["--literal-pathspecs", ..] => 1,
+            ["-c", _, ..] => 2,
+            _ => break,
+        };
+        git.args(&args[..count]);
+        args = &args[count..];
+    }
+    match args.split_first() {
+        Some((&verb @ ("diff" | "show" | "log"), options)) => {
+            git.args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                verb,
+                "--no-ext-diff",
+                "--no-textconv",
+            ])
+            .args(options);
+        }
+        Some((
+            &("rev-parse" | "ls-files" | "grep" | "merge-base" | "rev-list" | "status"
+            | "symbolic-ref" | "ls-tree" | "cat-file" | "for-each-ref" | "name-rev"),
+            _,
+        )) => {
+            git.args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+            ])
+            .args(args);
+        }
+        _ => {
+            git.args(args);
+        }
+    }
+    match git
         .current_dir(cwd)
         .env("LC_ALL", "C")
         .env("LANGUAGE", "C")
@@ -384,4 +425,45 @@ pub fn walk_workspace_files_filtered(
     let mut out = BTreeSet::new();
     walk_dir_recursive(&real_root, "", &[], &mut out, &descend);
     Ok(out.into_iter().collect())
+}
+
+#[cfg(test)]
+#[test]
+fn audit_literal_diff_disables_external_converters_and_monitors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "diff.demo.textconv", "false"],
+    ] {
+        assert!(git_exec(root, args).ok());
+    }
+    std::fs::write(root.join(".gitattributes"), "demo diff=demo\n").unwrap();
+    std::fs::write(root.join("demo"), "before\n").unwrap();
+    assert!(git_exec(root, &["add", "demo"]).ok());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let monitor = root.join("monitor");
+        std::fs::write(&monitor, "#!/bin/sh\ntouch monitor-ran\n").unwrap();
+        std::fs::set_permissions(&monitor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(git_exec(root, &["config", "core.fsmonitor", "./monitor"]).ok());
+    }
+    std::fs::write(root.join("demo"), "after\n").unwrap();
+    for prefix in [
+        &["--literal-pathspecs"][..],
+        &[
+            "--literal-pathspecs",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "diff.noprefix=false",
+        ],
+    ] {
+        let args = [prefix, &["diff", "--", "demo"]].concat();
+        let output = git_exec(root, &args);
+        assert!(output.ok() && output.stdout_utf8().contains("+after"));
+        let status = git_exec(root, &[prefix, &["status", "--porcelain"]].concat());
+        assert!(status.ok() && !root.join("monitor-ran").exists());
+    }
 }

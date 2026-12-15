@@ -6,7 +6,7 @@ use pdd_infra::path::{is_canonical_repo_path, join_posix, posix_basename, posix_
 use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() {
@@ -97,7 +97,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
             kind: None,
             reason: None,
             prompt_svg: None,
-            error: Some("interface-kind-invalid"),
+            error: Some("frontmatter-invalid"),
         };
     };
     let body = &rest[..close_m.start()];
@@ -120,7 +120,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
                 kind,
                 reason,
                 prompt_svg,
-                error: Some("interface-kind-invalid"),
+                error: Some("frontmatter-invalid"),
             };
         };
         let key = &cap[1];
@@ -139,7 +139,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
                         kind,
                         reason,
                         prompt_svg,
-                        error: Some("interface-kind-invalid"),
+                        error: Some("frontmatter-invalid"),
                     };
                 }
             }
@@ -149,7 +149,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
                     kind,
                     reason,
                     prompt_svg,
-                    error: Some("interface-kind-invalid"),
+                    error: Some("frontmatter-invalid"),
                 };
             }
         }
@@ -169,7 +169,7 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
             kind,
             reason,
             prompt_svg,
-            error: Some("interface-kind-invalid"),
+            error: Some("frontmatter-invalid"),
         };
     }
     let clean_reason = reason
@@ -1293,10 +1293,6 @@ pub fn plain_prose_section_calls(
     Vec::new()
 }
 
-const PROMPT_PROSE_LINE_LIMIT: usize = 500;
-const PROMPT_PROSE_ELEVATED_LIMIT: usize = 1000;
-const STORY_CLOSURE_PROMPT_LIMIT: usize = 6;
-const STORY_CLOSURE_CONTRACT_BYTES_LIMIT: usize = 48 * 1024;
 const STORY_STEP_LIMIT: usize = 15;
 const STORY_LINE_LIMIT: usize = 1000;
 
@@ -1309,22 +1305,6 @@ pub fn prompt_prose_line_count(text: &str) -> usize {
     } else {
         trimmed.split('\n').count()
     }
-}
-
-/// Port of `@promptdriven/runtime-client` `promptProseWarningLine`.
-pub fn prompt_prose_warning_line(prompt_path: &str, prompt_text: &str) -> Option<String> {
-    let prose_lines = prompt_prose_line_count(prompt_text);
-    if prose_lines > PROMPT_PROSE_ELEVATED_LIMIT {
-        return Some(format!(
-            "Warning: oversized prompt (elevated): {prompt_path} has {prose_lines} prose lines (limit: {PROMPT_PROSE_LINE_LIMIT}; elevated above {PROMPT_PROSE_ELEVATED_LIMIT}). Split the module into focused contracts or mark native-only YAML frontmatter (kind: native-only) with deterministic code tests."
-        ));
-    }
-    if prose_lines > PROMPT_PROSE_LINE_LIMIT {
-        return Some(format!(
-            "Warning: oversized prompt: {prompt_path} has {prose_lines} prose lines (limit: {PROMPT_PROSE_LINE_LIMIT}). Keep prompt prose focused on WHAT, WHY and failure boundaries; let shared $contract schemas own field inventories."
-        ));
-    }
-    None
 }
 
 /// Port of `@promptdriven/runtime-client` `storyComplexityWarningLine`.
@@ -1370,427 +1350,4 @@ pub fn story_complexity_warning_line(
         "Warning: oversized Story: {story_label} ({test_path}) has {}. Keep prompt scenarios focused on policy and authority boundaries and move multi-step state-machine or wire-protocol sequences to native tests (see the pdd skill references stories.md and verification.md, or run pdd help prompting).",
         reasons.join(" and ")
     ))
-}
-
-fn extract_pdd_boundary(story_text: &str) -> Option<Vec<String>> {
-    if !story_text.contains("pdd-boundary") {
-        return None;
-    }
-    let lines: Vec<&str> = story_text
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-    static MARKER_RE: OnceLock<Regex> = OnceLock::new();
-    let marker_re =
-        MARKER_RE.get_or_init(|| Regex::new(r"[`~]{3,}[ \t]*pdd-boundary\b").expect("re"));
-    let markers: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| marker_re.is_match(l).then_some(i))
-        .collect();
-    if markers.len() != 1 {
-        return None;
-    }
-    let start = markers[0];
-    if lines[start] != "```pdd-boundary" {
-        return None;
-    }
-    let end = lines[start + 1..]
-        .iter()
-        .position(|&l| l == "```")
-        .map(|rel| start + 1 + rel)?;
-    let mut paths = BTreeSet::new();
-    for p in &lines[start + 1..end] {
-        if !p.ends_with(".prompt.md") || !is_canonical_repo_path(p) {
-            return None;
-        }
-        paths.insert((*p).to_string());
-    }
-    (!paths.is_empty()).then(|| paths.into_iter().collect())
-}
-
-#[derive(Default)]
-struct ClosureSim {
-    prompt_targets: Vec<String>,
-    prompt_target_set: HashSet<String>,
-    mocked_keys: HashSet<String>,
-    norm_mocked_keys: HashSet<String>,
-    mocked_resources: HashSet<String>,
-    norm_mocked_resources: HashSet<String>,
-}
-
-fn record_sim_entry(sim: &mut ClosureSim, key: &str, binding: &serde_json::Value) {
-    let Some(bo) = binding.as_object() else {
-        return;
-    };
-    let target = bo
-        .get("target")
-        .or_else(|| bo.get("prompt_path"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| s.ends_with(".prompt.md"));
-    if let Some(t) = target {
-        if sim.prompt_target_set.insert(t.to_string()) {
-            sim.prompt_targets.push(t.to_string());
-        }
-    }
-    sim.mocked_keys.insert(key.to_string());
-    if let Some(dot) = key.rfind('.') {
-        if dot > 0 {
-            let res = &key[..dot];
-            let op = &key[dot + 1..];
-            let norm = res.replace('-', "_");
-            sim.norm_mocked_keys.insert(format!("{norm}.{op}"));
-            sim.mocked_resources.insert(res.to_string());
-            sim.norm_mocked_resources.insert(norm);
-        }
-    }
-}
-
-fn collect_closure_sim(
-    base: Option<&serde_json::Value>,
-    overrides: Option<&serde_json::Value>,
-) -> ClosureSim {
-    // Borrow base + override bindings directly without deep-cloning `simulation` JSON trees.
-    let mut effective: HashMap<&str, &serde_json::Value> = HashMap::new();
-    if let Some(base_obj) = base.and_then(serde_json::Value::as_object) {
-        for (k, v) in base_obj {
-            effective.insert(k.as_str(), v);
-        }
-    }
-    if let Some(arr) = overrides.and_then(serde_json::Value::as_array) {
-        for row in arr {
-            if let (Some(op), Some(binding)) = (
-                row.get("operation").and_then(serde_json::Value::as_str),
-                row.get("binding"),
-            ) {
-                if !op.is_empty() {
-                    effective.insert(op, binding);
-                }
-            }
-        }
-    } else if let Some(obj) = overrides.and_then(serde_json::Value::as_object) {
-        for (k, v) in obj {
-            effective.insert(k.as_str(), v);
-        }
-    }
-    let mut sim = ClosureSim::default();
-    for (key, binding) in effective {
-        record_sim_entry(&mut sim, key, binding);
-    }
-    sim
-}
-
-fn closure_call_mocked(op: &str, target: &str, target_op: &str, sim: &ClosureSim) -> bool {
-    if sim.prompt_target_set.contains(target) {
-        return false;
-    }
-    let stem = prompt_stem(target);
-    let norm_op = op.replace('-', "_");
-    let norm_stem = stem.replace('-', "_");
-    if !op.is_empty() && sim.mocked_keys.contains(op) {
-        return true;
-    }
-    if !op.is_empty()
-        && !target_op.is_empty()
-        && (sim.mocked_keys.contains(&format!("{op}.{target_op}"))
-            || sim
-                .norm_mocked_keys
-                .contains(&format!("{norm_op}.{target_op}")))
-    {
-        return true;
-    }
-    if !stem.is_empty()
-        && !target_op.is_empty()
-        && (sim.mocked_keys.contains(&format!("{stem}.{target_op}"))
-            || sim
-                .norm_mocked_keys
-                .contains(&format!("{norm_stem}.{target_op}")))
-    {
-        return true;
-    }
-    if target_op.is_empty() {
-        if !op.is_empty()
-            && (sim.mocked_resources.contains(op) || sim.norm_mocked_resources.contains(&norm_op))
-        {
-            return true;
-        }
-        if !stem.is_empty()
-            && (sim.mocked_resources.contains(stem)
-                || sim.norm_mocked_resources.contains(&norm_stem))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Reusable memo across multiple tests in `inspect_project_files` so prompt calls,
-/// Story boundaries, and contract references are parsed at most once per file.
-#[derive(Default)]
-pub(crate) struct ClosureMemo {
-    prompt_calls: HashMap<String, Vec<(String, String, String)>>,
-    contract_refs: HashMap<String, Vec<String>>,
-    story_boundaries: HashMap<String, Option<Vec<String>>>,
-}
-
-fn json_has_contract_or_md_link(val: &serde_json::Value) -> bool {
-    match val {
-        serde_json::Value::String(s) => s.contains("$contract") || s.contains("]("),
-        serde_json::Value::Array(arr) => arr.iter().any(json_has_contract_or_md_link),
-        serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
-            k == "$contract"
-                || k.contains("$contract")
-                || k.contains("](")
-                || json_has_contract_or_md_link(v)
-        }),
-        _ => false,
-    }
-}
-
-fn extract_prompt_closure_calls(
-    text: &str,
-    prompt_path: &str,
-    visible_set: &HashSet<String>,
-) -> Vec<(String, String, String)> {
-    let blocks = interface_blocks(text);
-    let mut calls: Vec<(String, String, String)> = Vec::new();
-    if !blocks.is_empty() {
-        let raw = &text[blocks[0].json_start()..blocks[0].json_end()];
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) {
-            for c in parsed
-                .get("calls")
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(t) = c.get("target").and_then(serde_json::Value::as_str) {
-                    let op = c
-                        .get("operation")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let top = c
-                        .get("target_operation")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    calls.push((op, t.to_string(), top));
-                }
-            }
-        }
-    } else {
-        let fm = parse_prompt_frontmatter(text);
-        if !(fm.has_frontmatter && fm.kind.as_deref() == Some("native-only")) {
-            for c in plain_prose_section_calls(text, prompt_path, visible_set) {
-                calls.push((
-                    c.operation,
-                    c.target,
-                    c.target_operation.unwrap_or_default(),
-                ));
-            }
-        }
-    }
-    calls
-}
-
-/// Cached variant of `story_closure_warning_line` sharing file reads and parsed
-/// metadata across tests in a single `inspect_project_files` pass.
-pub(crate) fn story_closure_warning_line_with_memo<F>(
-    test_path: &str,
-    story_path: Option<&str>,
-    doc: &serde_json::Value,
-    doc_may_have_contract_or_link: bool,
-    visible_set: &HashSet<String>,
-    memo: &mut ClosureMemo,
-    mut read_text: F,
-) -> Option<String>
-where
-    F: FnMut(&str) -> Option<Arc<str>>,
-{
-    let obj = doc.as_object()?;
-    if let Some(sv) = obj.get("schema_version") {
-        if sv.as_str() != Some(crate::scenario::V1_SCENARIO_SCHEMA) {
-            return None;
-        }
-    }
-    let steps = obj.get("steps").and_then(serde_json::Value::as_array)?;
-    if steps.is_empty() {
-        return None;
-    }
-    let effective_story_path = story_path.or_else(|| {
-        obj.get("story_path")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    });
-    let boundary = effective_story_path.and_then(|sp| {
-        if let Some(cached) = memo.story_boundaries.get(sp) {
-            return cached.clone();
-        }
-        let parsed = read_text(sp).and_then(|txt| extract_pdd_boundary(&txt));
-        memo.story_boundaries.insert(sp.to_string(), parsed.clone());
-        parsed
-    });
-
-    let base_sim = collect_closure_sim(obj.get("simulation"), None);
-    let mut story_prompts: BTreeSet<String> = BTreeSet::new();
-    let mut visited_base_entries: HashSet<&str> = HashSet::new();
-    for step in steps {
-        let Some(entry_path) = step
-            .get("entry_path")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let step_override = step.get("simulation_overrides").filter(|v| {
-            !v.is_null()
-                && v.as_array().is_none_or(|a| !a.is_empty())
-                && v.as_object().is_none_or(|o| !o.is_empty())
-        });
-        if step_override.is_none() && !visited_base_entries.insert(entry_path) {
-            continue;
-        }
-        let step_override_sim =
-            step_override.map(|ov| collect_closure_sim(obj.get("simulation"), Some(ov)));
-        let sim = step_override_sim.as_ref().unwrap_or(&base_sim);
-        let mut step_seen: HashSet<String> = HashSet::new();
-        let mut pending: Vec<String> = if let Some(ref b) = boundary {
-            let mut v = Vec::with_capacity(1 + b.len());
-            v.push(entry_path.to_string());
-            v.extend(b.iter().cloned());
-            v
-        } else {
-            let mut v = Vec::with_capacity(1 + sim.prompt_targets.len());
-            v.push(entry_path.to_string());
-            v.extend(sim.prompt_targets.iter().cloned());
-            v
-        };
-        let mut idx = 0usize;
-        while idx < pending.len() {
-            let current = pending[idx].clone();
-            idx += 1;
-            if current.is_empty() || !step_seen.insert(current.clone()) {
-                continue;
-            }
-            story_prompts.insert(current.clone());
-            if let Some(ref b) = boundary {
-                if !b.iter().any(|p| p == &current) {
-                    continue;
-                }
-            }
-            if !memo.prompt_calls.contains_key(&current) {
-                let Some(text) = read_text(&current) else {
-                    continue;
-                };
-                let parsed = extract_prompt_closure_calls(&text, &current, visible_set);
-                memo.prompt_calls.insert(current.clone(), parsed);
-            }
-            if let Some(calls) = memo.prompt_calls.get(&current) {
-                for (op, target, top) in calls {
-                    if boundary.is_none()
-                        && target != entry_path
-                        && closure_call_mocked(op, target, top, sim)
-                    {
-                        continue;
-                    }
-                    pending.push(target.clone());
-                }
-            }
-        }
-    }
-
-    let mut contract_queue: Vec<String> = Vec::new();
-    for pp in &story_prompts {
-        if let Some(cached) = memo.contract_refs.get(pp) {
-            contract_queue.extend(cached.iter().cloned());
-        } else if let Some(text) = read_text(pp) {
-            let refs = contract_refs_from_text(&text, pp, visible_set);
-            contract_queue.extend(refs.iter().cloned());
-            memo.contract_refs.insert(pp.clone(), refs);
-        }
-    }
-    if doc_may_have_contract_or_link && json_has_contract_or_md_link(doc) {
-        if let Ok(doc_json) = serde_json::to_string(doc) {
-            contract_queue.extend(contract_refs_from_text(&doc_json, test_path, visible_set));
-        }
-    }
-
-    let mut seen_contracts: HashSet<String> = HashSet::new();
-    let mut contract_bytes = 0usize;
-    let mut idx = 0usize;
-    while idx < contract_queue.len() {
-        let cp = contract_queue[idx].clone();
-        idx += 1;
-        if !seen_contracts.insert(cp.clone()) {
-            continue;
-        }
-        let Some(content) = read_text(&cp) else {
-            continue;
-        };
-        contract_bytes += content.len();
-        if cp.ends_with(".md") {
-            if let Some(cached) = memo.contract_refs.get(&cp) {
-                contract_queue.extend(cached.iter().cloned());
-            } else {
-                let refs = contract_refs_from_text(&content, &cp, visible_set);
-                contract_queue.extend(refs.iter().cloned());
-                memo.contract_refs.insert(cp, refs);
-            }
-        }
-    }
-
-    let prompt_count = story_prompts.len();
-    if prompt_count <= STORY_CLOSURE_PROMPT_LIMIT
-        && contract_bytes <= STORY_CLOSURE_CONTRACT_BYTES_LIMIT
-    {
-        return None;
-    }
-    let mut reasons = Vec::new();
-    if prompt_count > STORY_CLOSURE_PROMPT_LIMIT {
-        reasons.push(format!(
-            "{prompt_count} prompts in closure (limit: {STORY_CLOSURE_PROMPT_LIMIT})"
-        ));
-    }
-    if contract_bytes > STORY_CLOSURE_CONTRACT_BYTES_LIMIT {
-        let raw_kib = format!("{:.1}", contract_bytes as f64 / 1024.0);
-        let kib = raw_kib.strip_suffix(".0").unwrap_or(&raw_kib);
-        reasons.push(format!("{kib} KiB of referenced contracts (limit: 48 KiB)"));
-    }
-    let story_label = effective_story_path.unwrap_or(test_path);
-    Some(format!(
-        "Warning: large Story closure: {story_label} ({test_path}) reaches {}. Narrow the Story with a ```pdd-boundary block, mock downstream ports in simulation, or split shared contracts to reduce prefill tokens and stay under the 64 KiB contract cap.",
-        reasons.join(" and ")
-    ))
-}
-
-/// Port of `@promptdriven/runtime-client` `storyClosureWarningLine`.
-pub fn story_closure_warning_line<F>(
-    test_path: &str,
-    story_path: Option<&str>,
-    doc: &serde_json::Value,
-    visible_set: &HashSet<String>,
-    mut read_text: F,
-) -> Option<String>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    let mut local_cache: HashMap<String, Option<Arc<str>>> = HashMap::new();
-    let mut memo = ClosureMemo::default();
-    story_closure_warning_line_with_memo(
-        test_path,
-        story_path,
-        doc,
-        true,
-        visible_set,
-        &mut memo,
-        |p| {
-            if let Some(cached) = local_cache.get(p) {
-                return cached.clone();
-            }
-            let loaded: Option<Arc<str>> = read_text(p).map(Arc::<str>::from);
-            local_cache.insert(p.to_string(), loaded.clone());
-            loaded
-        },
-    )
 }

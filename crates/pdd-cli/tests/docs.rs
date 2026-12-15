@@ -25,7 +25,7 @@ fn route_group(route: &RouteSpec) -> &'static str {
     match id {
         "setup" | "uninstall" | "request-access" | "init" | "status" | "owner" | "migrate"
         | "update" | "install" | "doctor" => "setup",
-        "check" | "lint" | "draw" | "prove" | "run" | "try" => "interpreter",
+        "check" | "lint" | "draw" | "prove" | "prove.contrast" | "run" | "try" => "interpreter",
         "autopilot" | "metrics" => "autopilot",
         "mcp" => "mcp",
         _ if id.starts_with("autopilot.") => "autopilot",

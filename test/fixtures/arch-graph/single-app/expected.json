@@ -4,10 +4,6 @@
   "architecture_docs": [],
   "nodes": [
     {
-      "id": "app-map.json",
-      "kind": "app_map"
-    },
-    {
       "id": "contracts/units.md",
       "kind": "contract",
       "title": "Units"
@@ -57,21 +53,6 @@
     }
   ],
   "edges": [
-    {
-      "from": "app-map.json",
-      "to": "drawings/main.ui.svg",
-      "kind": "maps"
-    },
-    {
-      "from": "app-map.json",
-      "to": "prompts/tempconv.prompt.md",
-      "kind": "maps"
-    },
-    {
-      "from": "app-map.json",
-      "to": "user_stories/tempconv.md",
-      "kind": "maps"
-    },
     {
       "from": "prompts/format.prompt.md",
       "to": "src/format.mjs",

@@ -283,6 +283,28 @@ jobs:
           export PATH="$RUNNER_TEMP/venv/bin:$PATH"
           test "$(pdd --version)" = "$(node -p 'require("./package.json").version')"
           for cmd in pdd-codex pdd-claude pdd-agy; do "$cmd" --pdd-help >/dev/null; done
+      - name: Smoke-test pdd prove with a merge-base check
+        run: |
+          set -euo pipefail
+          pdd_bin="$PWD/target/debug/pdd"
+          proof_dir=$(mktemp -d)
+          trap 'rm -rf "$proof_dir"' EXIT
+          cd "$proof_dir"
+          git init -q
+          git config user.name "PDD CI"
+          git config user.email "pdd-ci@example.com"
+          cat > pdd.json <<'JSON'
+          {"verify":{"checks":[{"id":"cli-smoke","when":["app.sh"],"run":"test \"$(sh app.sh)\" = ready"}]}}
+          JSON
+          printf 'echo waiting\n' > app.sh
+          git add pdd.json app.sh
+          git commit -qm base
+          printf 'echo ready\n' > app.sh
+          git commit -qam ready
+          "$pdd_bin" prove --base HEAD^ --trust-base --require-clean --focused --isolated --timeout 1 --json |
+            tee "$RUNNER_TEMP/pdd-prove-smoke.json"
+          jq -e '.outcome == "Proved" and .trustMode == "base" and .isolated and any(.checks[]; .id == "cli-smoke" and .exitCode == 0)' \
+            "$RUNNER_TEMP/pdd-prove-smoke.json"
       - run: deslop-please
 
   pdd-offline:

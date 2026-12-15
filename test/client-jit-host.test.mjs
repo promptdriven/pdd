@@ -780,8 +780,8 @@ test('loadRuntimeClient resolves the bundled package, honors PDD_PACKAGE_ROOT la
 
   // Explicit PDD_RUNTIME_CLIENT_PATH always wins and stops looking when invalid.
   const emptyDir = scratch(t);
-  assert.equal(await loadRuntimeClient({ env: { PDD_RUNTIME_CLIENT_PATH: emptyDir } }), null);
-  const explicit = await loadRuntimeClient({ env: { PDD_RUNTIME_CLIENT_PATH: loaded.dir } });
+  assert.equal(await loadRuntimeClient({ env: { ...env, PDD_RUNTIME_CLIENT_PATH: emptyDir } }), null);
+  const explicit = await loadRuntimeClient({ env: { ...env, PDD_RUNTIME_CLIENT_PATH: loaded.dir } });
   assert.equal(explicit?.source, 'env');
   assert.equal(explicit?.dir, loaded.dir);
 

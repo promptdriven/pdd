@@ -387,9 +387,6 @@ pub fn select_review_checklists(
     if targets.iter().any(|t| t.kind == "svg") {
         add("interfaces", "target_svg".to_string());
     }
-    if targets.iter().any(|t| t.kind == "app-map") {
-        add("interfaces", "target_app_map".to_string());
-    }
     if targets.iter().any(|t| t.kind == "code") {
         add("interfaces", "target_code".to_string());
     }

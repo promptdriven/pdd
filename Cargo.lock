@@ -946,6 +946,7 @@ dependencies = [
 name = "pdd-prove"
 version = "0.2.2"
 dependencies = [
+ "libc",
  "pdd-core",
  "pdd-infra",
  "pdd-lint",
@@ -984,6 +985,7 @@ dependencies = [
  "dirs",
  "hex",
  "pdd-accounts",
+ "pdd-core",
  "pdd-infra",
  "regex",
  "reqwest",

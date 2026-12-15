@@ -734,6 +734,50 @@ fn run_try_ext_rejects_retired_app_map_operands_before_spawning_bridge() {
 
 #[cfg(unix)]
 #[test]
+fn check_uses_an_extra_descriptor_and_ignores_fixture_projects() {
+    use pdd_runtime::bridge::{run_check, CheckOptions};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let client = root.join("client");
+    write_fake_runtime_client(&client, "2.2.0");
+    let runner = root.join("probe.mjs");
+    fs::write(&runner,r#"import fs from 'node:fs';
+const fd=Number(process.env.PDD_RUNTIME_PAYLOAD_FD);
+if (!(fd > 2) || process.env.PDD_RUNTIME_PAYLOAD_STDIN) process.exit(41);
+const payload=JSON.parse(fs.readFileSync(fd,'utf8'));
+const files=Object.keys(payload.compiled_scenarios);
+if (!files.some(p=>p.endsWith('/tests/main.json')) || files.some(p=>p.includes('/fixtures/'))) process.exit(42);
+"#).unwrap();
+    for (prefix, name) in [("", "main"), ("test/fixtures/nested/", "demo")] {
+        for (path,text) in [(format!("user_stories/{name}.md"),"# Story\n\n## Acceptance criteria\n\n1. **ok** Return red.\n".into()),(format!("prompts/{name}.prompt.md"),"# Echo\n\n### `echo`\n\nReturn red.\n".into()),(format!("tests/{name}.json"),serde_json::json!({"entry_path":format!("{prefix}prompts/{name}.prompt.md"),"steps":[{"id":"red","op":"echo","input":{},"checks":{"ok":[["result","/label","=","red"]]}}]}).to_string())]{
+            let path=root.join(prefix).join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path,text).unwrap();
+        }
+    }
+    for args in [["init", "-q"], ["add", "."]] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let env = BTreeMap::from([
+        (
+            RUNTIME_CLIENT_PATH_ENV.to_string(),
+            client.display().to_string(),
+        ),
+        (
+            RUNTIME_RUNNER_PATH_ENV.to_string(),
+            runner.display().to_string(),
+        ),
+    ]);
+    assert_eq!(run_check(root, &[], &CheckOptions::default(), &env), 0);
+}
+
+#[cfg(unix)]
+#[test]
 fn daily_worker_rechecks_the_active_client_and_validates_the_download() {
     let dir = tempdir().unwrap();
     let base = dir.path();

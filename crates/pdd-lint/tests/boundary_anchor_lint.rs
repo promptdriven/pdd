@@ -1,6 +1,6 @@
 //! #3897: offline contract section links (`contract-anchor-missing`, with `--diff` reverse
 //! scope) and product boundary facts (`product-boundary-violation`,
-//! `boundary-contract-one-sided`, `world-key-undeclared`).
+//! `product-prompt-inventory-drift`).
 
 use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
 use serde_json::Value;
@@ -47,10 +47,7 @@ fn lint(root: &Path, diff: Option<Option<&str>>) -> (i32, Value, String) {
             json: true,
             diff,
             base_ref: None,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
         &mut out,
         &mut err,
@@ -182,7 +179,7 @@ fn plan(rows: &str, runs: &str) -> String {
     )
 }
 
-const ROWS: &str = "| phone | server | order_in | contracts/phone-server.md |\n| server | barista | ticket | contracts/server-barista.md |\n| server | browser | status page | contracts/status.md |\n";
+const ROWS: &str = "| phone | server | order_in | contracts/phone-server.md |\n| server | barista | ticket | Uses [order](../contracts/server-barista.md#order) on submit |\n| server | browser | status page | contracts/status.md |\n";
 
 fn deps(title: &str, links: &[&str]) -> String {
     let lines: Vec<String> = links.iter().map(|l| format!("- [Dep]({l})")).collect();
@@ -251,13 +248,10 @@ fn a_clean_multi_part_product_has_no_boundary_findings() {
     let dir = product_repo();
     let (rc, doc, _) = lint(dir.path(), None);
     assert_eq!(rc, 0, "{doc}");
-    for code in [
-        "product-boundary-violation",
-        "boundary-contract-one-sided",
-        "world-key-undeclared",
-    ] {
-        assert!(found(&doc, code).is_empty(), "{code}: {doc}");
-    }
+    assert!(
+        found(&doc, "product-boundary-violation").is_empty(),
+        "{doc}"
+    );
 }
 
 #[test]
@@ -339,42 +333,6 @@ fn wildcard_rows_and_outside_actors_are_handled() {
         found(&doc, "product-boundary-violation").is_empty(),
         "{doc}"
     );
-    assert!(
-        found(&doc, "boundary-contract-one-sided").is_empty(),
-        "{doc}"
-    );
-}
-
-#[test]
-fn a_contract_linked_by_only_one_side_of_its_row_is_reported() {
-    let dir = product_repo();
-    let root = dir.path();
-    // The phone stops linking the phone/server contract and the server prompt.
-    write(
-        root,
-        "prompts/phone/app.prompt.md",
-        &deps("App", &["../../contracts/world.md"]),
-    );
-    let (rc, doc, _) = lint(root, None);
-    assert_eq!(rc, 0, "{doc}");
-    assert_eq!(
-        found(&doc, "boundary-contract-one-sided"),
-        vec![("product/plan.md".to_string(), 6)],
-        "{doc}"
-    );
-    assert!(doc["warnings"].to_string().contains("no prompt in phone"));
-
-    // Linking the server prompt that links the contract is enough for the phone side.
-    write(
-        root,
-        "prompts/phone/app.prompt.md",
-        &deps("App", &["../server/orders.prompt.md"]),
-    );
-    let (_, doc, _) = lint(root, None);
-    assert!(
-        found(&doc, "boundary-contract-one-sided").is_empty(),
-        "{doc}"
-    );
 }
 
 #[test]
@@ -395,141 +353,6 @@ fn single_app_repos_get_no_boundary_findings() {
     let (rc, doc, _) = lint(root, None);
     assert_eq!(rc, 0, "{doc}");
     assert_eq!(doc["warnings"], serde_json::json!([]), "{doc}");
-}
-
-// ---------- world-key-undeclared ----------
-
-const WORLD: &str = "# World\n\n| Key | What it holds | Writer | Readers | How it is written |\n|---|---|---|---|---|\n| orders | Orders | server | phone | Add. |\n| `tickets` | Tickets | barista | server | Add. |\n";
-
-fn binding(action: &str, pointer: &str) -> String {
-    format!(
-        r#"{{"action": "{action}", "world_pointer": "{pointer}", "key_argument_pointer": "/key", "value_argument_pointer": "/value", "item_key_pointer": null, "item_value_pointer": null, "result_template": {{"value": []}}, "result_value_pointer": "/value"}}"#
-    )
-}
-
-#[test]
-fn simulation_writes_to_undeclared_unseeded_world_keys_are_reported() {
-    let dir = product_repo();
-    let root = dir.path();
-    write(root, "contracts/world.md", WORLD);
-    write(
-        root,
-        "contracts/seed-world.json",
-        r#"{"orders": [], "tickets": [], "menu": []}"#,
-    );
-    write(
-        root,
-        "user_stories/s01.md",
-        "# S01\n\n1. The server keeps an order.\n",
-    );
-    let scenario = format!(
-        r#"{{
-  "entry_path": "prompts/server/orders.prompt.md",
-  "initial_world": {{"$seed": "contracts/seed-world.json", "local_cache": {{}}, "set": {{"/drafts": []}}}},
-  "simulation": {{
-    "orders.save": {},
-    "tickets.save": {},
-    "menu.save": {},
-    "cache.save": {},
-    "drafts.save": {},
-    "order.save": {},
-    "audit.write": {},
-    "whole.save": {}
-  }},
-  "steps": [{{"id": "a", "op": "main", "input": {{}}, "checks": {{"1": [["calls", "orders.save", "=", 0]]}}}}]
-}}
-"#,
-        binding("key-value.put", "/orders"),
-        binding("collection.merge", "/tickets/open"),
-        binding("key-value.put", "/menu"),
-        binding("key-value.put", "/local_cache"),
-        binding("blob.write", "/drafts"),
-        binding("key-value.put", "/order"),
-        binding("port.write", "/audit"),
-        binding("key-value.put", ""),
-    );
-    write(root, "tests/s01.json", &scenario);
-    let (_, doc, _) = lint(root, None);
-    // Only the typo `/order` is neither declared in world.md nor started by the scenario.
-    assert_eq!(
-        found(&doc, "world-key-undeclared"),
-        vec![("tests/s01.json".to_string(), 10)],
-        "{doc}"
-    );
-    assert!(
-        doc["warnings"].to_string().contains("\\\"order\\\""),
-        "{doc}"
-    );
-}
-
-#[test]
-fn simulation_shorthands_and_world_write_sql_execute_catch_undeclared_world_keys() {
-    let dir = product_repo();
-    let root = dir.path();
-    write(root, "contracts/world.md", WORLD);
-    write(
-        root,
-        "user_stories/s02.md",
-        "# S02\n\n## Acceptance criteria\n\n1. Writes world data safely.\n",
-    );
-    let scenario = r#"{
-  "entry_path": "prompts/server/orders.prompt.md",
-  "initial_world": {
-    "local_db": {"schema": ["CREATE TABLE t (id TEXT)"], "rows": {"t": []}}
-  },
-  "simulation": {
-    "orders.write_ok": "world.write(/orders, value=/o)",
-    "local_db.exec_ok": "sql.exec(/local_db)",
-    "bad.world_short": "world.write(/phantom_world, value=/o)",
-    "bad.sql_short": "sql.exec(/phantom_sql)",
-    "bad.kv_short": "kv.put(/phantom_kv, key=/k, value=/v)",
-    "bad.world_explicit": {
-      "action": "world.write",
-      "world_pointer": "/explicit_world",
-      "value_argument_pointer": "/v",
-      "result_template": {"ok": true},
-      "result_value_pointer": null
-    },
-    "bad.sql_explicit": {
-      "action": "sql.execute",
-      "world_pointer": "/explicit_sql",
-      "statement_argument_pointer": "/sql",
-      "parameters_argument_pointer": null,
-      "result_mode": "empty",
-      "result_template": {"ok": true},
-      "result_value_pointer": null
-    }
-  },
-  "steps": [{"id": "a", "op": "main", "input": {}, "checks": {"1": [["calls", "orders.write_ok", "=", 0]]}}]
-}
-"#;
-    write(root, "tests/s02.json", scenario);
-    let (_, doc, _) = lint(root, None);
-    let undeclared: Vec<String> = doc["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|f| f["code"] == "world-key-undeclared")
-        .map(|f| f["message"].as_str().unwrap().to_string())
-        .collect();
-    for expected_key in [
-        "phantom_world",
-        "phantom_sql",
-        "phantom_kv",
-        "explicit_world",
-        "explicit_sql",
-    ] {
-        assert!(
-            undeclared.iter().any(|m| m.contains(expected_key)),
-            "expected world-key-undeclared for {expected_key} in {undeclared:?}"
-        );
-    }
-    for ok_key in ["\"orders\"", "\"local_db\""] {
-        assert!(
-            !undeclared.iter().any(|m| m.contains(ok_key)),
-            "unexpected world-key-undeclared for declared/seeded {ok_key} in {undeclared:?}"
-        );
-    }
 }
 
 #[test]

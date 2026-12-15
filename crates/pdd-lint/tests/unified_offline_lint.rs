@@ -83,7 +83,7 @@ fn unified_offline_runner_reports_unchecked_criteria_and_ignores_legacy_prompt_h
         "deleted story-unbound-criteria must not fire: {codes:?}"
     );
     assert!(
-        !codes.contains(&"lint-config-invalid"),
+        !codes.contains(&"pdd-config-invalid"),
         "legacy lint.prompt_health must be ignored gracefully: {codes:?}"
     );
     assert!(

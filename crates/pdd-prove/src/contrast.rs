@@ -6,18 +6,19 @@
 //! modified tests onto base) and explicit `--expect-match` (`substring` | `regex` | `exit-nonzero`).
 
 use crate::detect::symlink_local_dependency_dirs;
-use crate::exec::{exec_shell, format_tail_snippet, CommandResult, ExecConfig};
+use crate::exec::{exec_shell_with_label, format_tail_snippet, CommandResult, ExecConfig};
 use crate::types::{
     format_require_clean_reason, inspect_worktree_status, list_tracked_diff_files,
-    list_untracked_files, resolve_timeout_ms, ProveOptions, ProveOutput, ProveRequest, EXIT_FAILED,
-    EXIT_NOT_PROVED, EXIT_PROVED, EXIT_USAGE, OUTCOME_FAILED, OUTCOME_NOT_PROVED, OUTCOME_PROVED,
+    resolve_timeout_ms, untracked_overlay_files, ProveOptions, ProveOutput, ProveRequest,
+    EXIT_FAILED, EXIT_NOT_PROVED, EXIT_PROVED, EXIT_USAGE, OUTCOME_FAILED, OUTCOME_NOT_PROVED,
+    OUTCOME_PROVED,
 };
+use crate::worktree::{copy_working_tree_overlay, execution_env, ProofWorktrees};
 use pdd_core::cli_version::{check_repo_cli_version, current_cli_version};
 use pdd_core::ownership::is_test_owned_path;
 use pdd_infra::fs_safe::remove_symlink_cross_platform;
-use pdd_infra::git::{git_exec, merge_base, resolve_commit, resolve_default_base_ref};
+use pdd_infra::git::{merge_base, resolve_commit, resolve_default_base_ref};
 use pdd_infra::glob_regex::compile_glob_matcher;
-use pdd_infra::path::is_canonical_repo_path;
 use pdd_infra::redact::cause_text;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_infra::test_paths::{
@@ -26,7 +27,6 @@ use pdd_infra::test_paths::{
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,112 +57,6 @@ impl ExpectMatchMode {
     }
 }
 
-fn assert_dir_within(base_real: &Path, full_path: &Path, rel_path: &str) -> Result<(), String> {
-    let parent = full_path
-        .parent()
-        .ok_or_else(|| format!("Refused escaping parent directory for overlay path: {rel_path}"))?;
-    let dir_real = fs::canonicalize(parent).map_err(|e| e.to_string())?;
-    if dir_real != base_real && !dir_real.starts_with(base_real) {
-        return Err(format!(
-            "Refused escaping parent directory for overlay path: {rel_path}"
-        ));
-    }
-    Ok(())
-}
-
-fn walk_checked_segments(
-    base_real: &Path,
-    rel_path: &str,
-    create_dirs: bool,
-) -> Result<(PathBuf, Option<fs::Metadata>), String> {
-    let parts: Vec<&str> = rel_path.split('/').collect();
-    let mut cur = base_real.to_path_buf();
-    for i in 0..parts.len().saturating_sub(1) {
-        cur.push(parts[i]);
-        let st = match fs::symlink_metadata(&cur) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if !create_dirs {
-                    return Ok((base_real.join(rel_path), None));
-                }
-                fs::create_dir(&cur).map_err(|e| e.to_string())?;
-                fs::symlink_metadata(&cur).map_err(|e| e.to_string())?
-            }
-            Err(e) => return Err(e.to_string()),
-        };
-        if st.file_type().is_symlink() || !st.file_type().is_dir() {
-            return Err(format!(
-                "Refused symlink or non-directory path segment: {}",
-                parts[..=i].join("/")
-            ));
-        }
-    }
-    let full_path = cur.join(parts.last().copied().unwrap_or(""));
-    assert_dir_within(base_real, &full_path, rel_path)?;
-    let leaf_meta = match fs::symlink_metadata(&full_path) {
-        Ok(m) => Some(m),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.to_string()),
-    };
-    if leaf_meta
-        .as_ref()
-        .is_some_and(|m| m.file_type().is_symlink())
-    {
-        return Err(format!("Refused symlinked overlay path: {rel_path}"));
-    }
-    Ok((full_path, leaf_meta))
-}
-
-fn copy_working_tree_overlay(
-    root: &Path,
-    worktree: &Path,
-    rel_paths: &[String],
-    delete_missing: bool,
-) -> Result<Vec<String>, String> {
-    let root_real = fs::canonicalize(root).map_err(|e| e.to_string())?;
-    let wt_real = fs::canonicalize(worktree).map_err(|e| e.to_string())?;
-    let mut mirrored = Vec::new();
-    for rel in rel_paths {
-        if !is_canonical_repo_path(rel) {
-            return Err(format!("Unsafe overlay path: {rel}"));
-        }
-        let (src_full, src_meta) = walk_checked_segments(&root_real, rel, false)?;
-        let Some(src_m) = src_meta else {
-            if delete_missing {
-                let (dst_full, dst_meta) = walk_checked_segments(&wt_real, rel, false)?;
-                if let Some(dm) = dst_meta {
-                    if !dm.file_type().is_file() {
-                        return Err(format!(
-                            "Refused non-regular deletion target in worktree: {rel}"
-                        ));
-                    }
-                    assert_dir_within(&wt_real, &dst_full, rel)?;
-                    let _ = fs::remove_file(&dst_full);
-                    mirrored.push(rel.clone());
-                }
-            }
-            continue;
-        };
-        if !src_m.file_type().is_file() {
-            return Err(format!("Refused non-regular overlay file: {rel}"));
-        }
-        assert_dir_within(&root_real, &src_full, rel)?;
-        let bytes = fs::read(&src_full).map_err(|e| e.to_string())?;
-        let perms = src_m.permissions();
-        let (dst_full, dst_meta) = walk_checked_segments(&wt_real, rel, true)?;
-        if dst_meta.as_ref().is_some_and(|m| !m.file_type().is_file()) {
-            return Err(format!(
-                "Refused non-regular destination in worktree: {rel}"
-            ));
-        }
-        assert_dir_within(&wt_real, &dst_full, rel)?;
-        fs::write(&dst_full, &bytes).map_err(|e| e.to_string())?;
-        let _ = fs::set_permissions(&dst_full, perms);
-        mirrored.push(rel.clone());
-    }
-    Ok(mirrored)
-}
-
 fn phase_json(phase: Option<&CommandResult>, expected_found: Option<bool>) -> Value {
     let Some(p) = phase else {
         return Value::Null;
@@ -190,7 +84,7 @@ fn phase_json(phase: Option<&CommandResult>, expected_found: Option<bool>) -> Va
     Value::Object(map)
 }
 
-fn require_clean_failure(root: &Path, json_mode: bool) -> Option<ProveOutput> {
+fn require_clean_failure(root: &Path, base_ref: &str, json_mode: bool) -> Option<ProveOutput> {
     let (status_failed, dirty, dirty_files, proof_scope) = inspect_worktree_status(root);
     if !dirty && !status_failed {
         return None;
@@ -201,6 +95,10 @@ fn require_clean_failure(root: &Path, json_mode: bool) -> Option<ProveOutput> {
     rec.insert("mode".into(), json!("bug-contrast"));
     rec.insert("outcome".into(), json!(OUTCOME_NOT_PROVED));
     rec.insert("reason".into(), json!("dirty-worktree"));
+    rec.insert("baseRef".into(), json!(base_ref));
+    rec.insert("touchedFiles".into(), json!([]));
+    rec.insert("checks".into(), json!([]));
+    rec.insert("lint".into(), Value::Null);
     rec.insert("exit_code".into(), json!(EXIT_NOT_PROVED));
     rec.insert("dirty".into(), json!(dirty));
     rec.insert("proofScope".into(), json!(proof_scope));
@@ -305,18 +203,19 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
         Err(out) => return out,
     };
 
-    if opts.require_clean {
-        if let Some(out) = require_clean_failure(root, req.json) {
-            return out;
-        }
-    }
-
     let head_sha = resolve_commit(root, "HEAD");
     let requested_base = req
         .base
         .map(String::from)
         .or_else(|| resolve_default_base_ref(root))
         .unwrap_or_else(|| "HEAD~1".to_string());
+    if opts.require_clean {
+        if let Some(out) = require_clean_failure(root, &requested_base, req.json) {
+            return out;
+        }
+    }
+
+    let (_, _, _, proof_scope) = inspect_worktree_status(root);
     let resolved_base_commit = resolve_commit(root, &requested_base);
     let base_sha = if opts.exact_base {
         resolved_base_commit
@@ -333,6 +232,10 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
             "mode": "bug-contrast",
             "outcome": OUTCOME_NOT_PROVED,
             "reason": "base-unavailable",
+            "proofScope": proof_scope,
+            "touchedFiles": [],
+            "checks": [],
+            "lint": null,
             "exit_code": EXIT_NOT_PROVED,
             "baseRef": requested_base,
             "baseSha": Value::Null,
@@ -365,20 +268,8 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
     };
 
     let exec_cfg = ExecConfig::with_timeout_ms(timeout_ms, false);
-    let worktree_parent = match tempfile::Builder::new().prefix("pdd-prove-").tempdir() {
-        Ok(d) => d,
-        Err(e) => {
-            write_stderr_safe(&format!("pdd prove could not create temp dir: {e}\n"));
-            return ProveOutput {
-                exit_code: EXIT_NOT_PROVED,
-                outcome: OUTCOME_NOT_PROVED.to_string(),
-                receipt: None,
-            };
-        }
-    };
-    let base_worktree = worktree_parent.path().join("base");
-    let head_worktree = worktree_parent.path().join("head");
-    let mut created_worktrees: Vec<PathBuf> = Vec::new();
+    let mut worktrees = None;
+    let mut touched_files = BTreeSet::new();
     let mut linked_dep_links: Vec<PathBuf> = Vec::new();
     let mut linked_dep_dirs: Vec<String> = Vec::new();
     let mut base_phase: Option<CommandResult> = None;
@@ -388,7 +279,12 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
 
     let run_res: Result<(), String> = (|| {
         let tracked_from_base = list_tracked_diff_files(root, &base_sha)?;
-        let untracked_all = list_untracked_files(root)?;
+        let untracked_all = untracked_overlay_files(root)?;
+        touched_files.extend(tracked_from_base.iter().cloned());
+        if opts.include_untracked {
+            touched_files.extend(untracked_all.iter().cloned());
+        }
+        let worktrees = worktrees.insert(ProofWorktrees::new(root)?);
         let configured_testpaths = read_pytest_testpaths(root, Some(&base_sha));
 
         let is_overlay_candidate = |f: &str| {
@@ -415,30 +311,12 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
             set.into_iter().collect()
         };
 
-        let base_str = base_worktree.to_string_lossy().into_owned();
-        let wt_base = git_exec(root, &["worktree", "add", "--detach", &base_str, &base_sha]);
-        if !wt_base.ok() {
-            return Err(if !wt_base.stderr_utf8().is_empty() {
-                wt_base.stderr_utf8()
-            } else {
-                "git worktree add base failed".to_string()
-            });
-        }
-        created_worktrees.push(base_worktree.clone());
+        touched_files.extend(overlay_paths.iter().cloned());
+        let base_worktree = worktrees.add("base", &base_sha)?;
         if !overlay_paths.is_empty() {
             copied_paths = copy_working_tree_overlay(root, &base_worktree, &overlay_paths, true)?;
         }
-
-        let head_str = head_worktree.to_string_lossy().into_owned();
-        let wt_head = git_exec(root, &["worktree", "add", "--detach", &head_str, &head_sha]);
-        if !wt_head.ok() {
-            return Err(if !wt_head.stderr_utf8().is_empty() {
-                wt_head.stderr_utf8()
-            } else {
-                "git worktree add head failed".to_string()
-            });
-        }
-        created_worktrees.push(head_worktree.clone());
+        let head_worktree = worktrees.add("head", &head_sha)?;
 
         // Mirror tracked uncommitted changes onto head worktree, plus overlay candidates
         // (and all untracked files if `--include-untracked` was opted into).
@@ -458,8 +336,29 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
             let _ = copy_working_tree_overlay(root, &head_worktree, &head_mirror_vec, true)?;
         }
 
-        if let Some(setup_cmd) = req.setup.filter(|s| !s.trim().is_empty()) {
-            let bs = exec_shell(setup_cmd, &base_worktree, req.env, &exec_cfg);
+        let setup = req.setup.filter(|s| !s.trim().is_empty());
+        if !opts.exact_base && setup.is_none() {
+            // Under `--exact-base`, never symlink caller's local dependency directories into
+            // either worktree so base and head run under symmetric dependency isolation
+            // (preventing false `Proved` on zero-diff branches when caller deps exist).
+            let mut changes = tracked_from_base;
+            changes.extend(untracked_all);
+            let target_wts = [base_worktree.as_path(), head_worktree.as_path()];
+            let (links, dirs) = symlink_local_dependency_dirs(root, &target_wts, &changes);
+            linked_dep_links = links;
+            linked_dep_dirs = dirs;
+        }
+
+        let base_env = execution_env(root, &base_worktree, req.env);
+        let head_env = execution_env(root, &head_worktree, req.env);
+        if let Some(setup_cmd) = setup {
+            let bs = exec_shell_with_label(
+                setup_cmd,
+                &base_worktree,
+                &base_env,
+                &exec_cfg,
+                "base setup",
+            );
             if !bs.ok {
                 return Err(format!(
                     "base --setup failed (exit {}): {}",
@@ -469,7 +368,13 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
                     bs.summary
                 ));
             }
-            let hs = exec_shell(setup_cmd, &head_worktree, req.env, &exec_cfg);
+            let hs = exec_shell_with_label(
+                setup_cmd,
+                &head_worktree,
+                &head_env,
+                &exec_cfg,
+                "head setup",
+            );
             if !hs.ok {
                 return Err(format!(
                     "head --setup failed (exit {}): {}",
@@ -479,19 +384,22 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
                     hs.summary
                 ));
             }
-        } else if !opts.exact_base {
-            // Under `--exact-base`, never symlink caller's local dependency directories into
-            // either worktree so base and head run under symmetric dependency isolation
-            // (preventing false `Proved` on zero-diff branches when caller deps exist).
-            let target_wts = [base_worktree.as_path(), head_worktree.as_path()];
-            let (links, dirs) =
-                symlink_local_dependency_dirs(root, &target_wts, &tracked_from_base);
-            linked_dep_links = links;
-            linked_dep_dirs = dirs;
         }
 
-        base_phase = Some(exec_shell(test, &base_worktree, req.env, &exec_cfg));
-        head_phase = Some(exec_shell(test, &head_worktree, req.env, &exec_cfg));
+        base_phase = Some(exec_shell_with_label(
+            test,
+            &base_worktree,
+            &base_env,
+            &exec_cfg,
+            "base test",
+        ));
+        head_phase = Some(exec_shell_with_label(
+            test,
+            &head_worktree,
+            &head_env,
+            &exec_cfg,
+            "head test",
+        ));
         Ok(())
     })();
 
@@ -501,11 +409,7 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
     for link_path in &linked_dep_links {
         let _ = remove_symlink_cross_platform(link_path);
     }
-    for wt in &created_worktrees {
-        let s = wt.to_string_lossy();
-        let _ = git_exec(root, &["worktree", "remove", "--force", &s]);
-    }
-    drop(worktree_parent);
+    drop(worktrees);
 
     let expected_found = base_phase.as_ref().is_some_and(|bp| {
         !bp.ok
@@ -627,6 +531,11 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
     rec.insert("exactBase".into(), json!(opts.exact_base));
     rec.insert("noOverlay".into(), json!(skip_overlay));
     rec.insert("expectMatch".into(), json!(match_mode.as_str()));
+    rec.insert("proofScope".into(), json!(proof_scope));
+    rec.insert("touchedFiles".into(), json!(touched_files));
+    rec.insert("checks".into(), json!([]));
+    rec.insert("lint".into(), Value::Null);
+    rec.insert("timeoutMinutes".into(), json!(timeout_label_mins));
     rec.insert("overlayPaths".into(), json!(copied_paths));
     if !linked_dep_dirs.is_empty() {
         rec.insert("linkedDependencyDirs".into(), json!(linked_dep_dirs));

@@ -4,7 +4,7 @@
 //!   multi-line Python `from ... import (...)`, cross-language subprocesses, and declared `verify.formal_targets`
 //! - Item 3 (#3825): `pdd vector export` root help visibility, focused `--help` `pdd.formal-vectors.v1` schema docs,
 //!   stateful 0-`$step` warning, and chain-aware `--split` `$step` preservation
-//! - Item 4 (#3821 & #3823): offline `pdd lint` preflight parity (`interface-stale`, `integer_relation` AST,
+//! - Item 4 (#3821 & #3823): offline `pdd lint` preflight parity (`integer_relation` AST,
 //!   nested missing `story_path`) and `pdd test --screen --full-page` with axis-aligned SVG `<line>`
 //! - Item 5 (#3829): `--maintenance-timeout` & `--fail-fast` parser, help, offline guard, and live loopback HTTP
 //!   maintenance fail-fast/timeout verification.
@@ -13,7 +13,6 @@
 mod mock_lint;
 
 use pdd_cli::{parse_argv, render_help};
-use pdd_core::prompt_meta::prose_sha256;
 use pdd_lint::vector_export::{export_formal_vectors, VectorExportOptions};
 use serde_json::{json, Value};
 use std::fs;
@@ -444,40 +443,14 @@ fn lint_refuses_invalid_workspace_policy() {
 }
 
 #[test]
-fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_story() {
+fn item4_3821_offline_lint_catches_integer_relation_and_nested_story() {
     let tmp = tempdir().unwrap();
     let dir = fs::canonicalize(tmp.path()).unwrap();
-
-    let make_prompt = |sha: &str| {
-        format!(
-            "# Invoice\n\nComputes exact integer totals.\n\n## Dependencies\nNone.\n\n<details><summary>Runtime interface</summary>\n\n```json\n{}\n```\n</details>\n",
-            serde_json::to_string_pretty(&json!({
-                "status": "draft",
-                "prose_sha256": sha,
-                "entries": [{
-                    "operation": "calc",
-                    "input_schema": { "type": "object", "properties": {}, "required": [], "additionalProperties": false },
-                    "result_schema": {
-                        "type": "object",
-                        "properties": { "ok": { "type": "boolean" }, "subtotal": { "type": "integer" }, "total": { "type": "integer" } },
-                        "required": ["ok", "subtotal", "total"],
-                        "additionalProperties": false
-                    },
-                    "errors": []
-                }],
-                "calls": [],
-                "resources": [],
-                "limits": { "max_steps": 1, "max_model_calls": 1 }
-            }))
-            .unwrap()
-        )
-    };
-    let real_sha = prose_sha256(&make_prompt(&"0".repeat(64)));
 
     write_file(
         &dir,
         "prompts/invoice.prompt.md",
-        &make_prompt(&"a".repeat(64)),
+        "# Invoice\n\nComputes exact integer totals.\n",
     );
     write_file(
         &dir,
@@ -565,7 +538,6 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
     assert_eq!(code_bad, 1, "expected exit 1: out={out_bad} err={err_bad}");
     let bad_doc: Value = serde_json::from_str(out_bad.trim()).unwrap();
     let problems = bad_doc.get("problems").and_then(Value::as_array).unwrap();
-    assert!(out_bad.contains("interface-stale"), "{out_bad}");
     assert!(out_bad.contains("integer_relation"), "{out_bad}");
     assert!(
         problems.iter().any(|p| {
@@ -584,7 +556,7 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         assert!(
             findings.iter().any(|f| {
                 f["path"] == path
-                    && f["code"] == "compact-scenario-compile"
+                    && f["code"] == "invalid-check"
                     && f["message"]
                         .as_str()
                         .is_some_and(|message| message.contains("integer_relation"))
@@ -597,7 +569,6 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
     compiled_invoice["steps"][0]["checks"][0]["value"]["left"]["sum"] =
         json!([{ "field": "/subtotal" }, { "integer": "1" }]);
     write_file(&dir, "tests/invoice.json", &compiled_invoice.to_string());
-    write_file(&dir, "prompts/invoice.prompt.md", &make_prompt(&real_sha));
     write_file(
         &dir,
         "runtime/tests/nested.json",

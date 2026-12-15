@@ -10,7 +10,6 @@ pub(super) fn is_verification(ext: &CheckOptionsExt) -> bool {
     !(opts.lint_only
         || opts.local_only
         || opts.remote
-        || opts.bind_criteria
         || opts.files
         || opts.explain_bindings
         || opts.last_failed

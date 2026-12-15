@@ -6,7 +6,6 @@ use super::ai_lint::dispatch_adaptive_ai_lint;
 use crate::catalog::{NAME_LINT, NAME_TEST};
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
-use pdd_core::discovery::scenario_cmds::run_bind_criteria;
 use pdd_core::discovery::{
     discover_project, is_story_path, is_test_folder_json, prompt_markdown_targets, read_prompt,
     DiscoveredProject, MatchedTest,
@@ -18,7 +17,7 @@ use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, s
 use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::redact::cause_text;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
-use pdd_lint::runner::{run_local_lint_with_options, LocalLintRequest};
+use pdd_lint::runner::{run_local_lint_with_warning_limit, LocalLintRequest};
 use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_with_options};
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
@@ -62,7 +61,6 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--max-total-calls",
     "--no-restart-replacement",
     "--request",
-    "--bind-criteria",
 ];
 
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
@@ -83,7 +81,6 @@ const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
     "--drawing",
     "--look",
     "--full-page",
-    "--bind-criteria",
     "--affected",
     "--journeys",
     "--lf",
@@ -232,7 +229,6 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         lint_only: false,
         local_only: false,
         remote: false,
-        bind_criteria: has_flag(&plan.options, "--bind-criteria"),
         affected: has_flag(&plan.options, "--affected"),
         affected_base_sha: None,
         journeys: journeys_opt,
@@ -343,6 +339,8 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         env: opts.env,
     };
     let prove_opts = ProveOptions {
+        contrast: plan.command_id == "prove.contrast",
+        isolated: has_flag(&plan.options, "--isolated"),
         focused,
         focused_command,
         include_untracked: has_flag(&plan.options, "--include-untracked"),
@@ -369,6 +367,13 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         ));
         return 2;
     }
+
+    let max_warnings = if has_flag(&plan.options, "--fail-on-warning") {
+        Some(0)
+    } else {
+        opt_u64(&plan.options, "--max-warnings")
+            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+    };
 
     if has_flag(&plan.options, "--graph") {
         let extra = plan
@@ -438,15 +443,17 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                     | "--base"
                     | "--json"
                     | "--timeout"
+                    | "--fail-on-warning"
+                    | "--max-warnings"
             )
         });
         if disallowed {
             write_stderr_safe(&format!(
-                "pdd {NAME_LINT} --ai accepts target paths, --diff [BASE], --base REF, --provider NAME (or --agent NAME), --json, and --timeout MIN.\n"
+                "pdd {NAME_LINT} --ai accepts target paths, --diff [BASE], --base REF, --provider NAME (or --agent NAME), --fail-on-warning, --max-warnings <N>, --json, and --timeout MIN.\n"
             ));
             return 2;
         }
-        return dispatch_adaptive_ai_lint(plan, opts);
+        return dispatch_adaptive_ai_lint(plan, opts, max_warnings);
     }
 
     let is_remote = has_flag(&plan.options, "--remote");
@@ -492,6 +499,12 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     }
 
     if is_remote {
+        if max_warnings.is_some() {
+            write_stderr_safe(&format!(
+                "pdd {NAME_LINT} --remote does not support --fail-on-warning or --max-warnings. Use offline pdd {NAME_LINT} with these flags.\n"
+            ));
+            return 2;
+        }
         let check_opts = build_lint_remote_check_options(plan);
         return run_check(opts.cwd, &plan.operands, &check_opts, opts.env);
     }
@@ -528,12 +541,14 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         json: has_flag(&plan.options, "--json"),
         diff,
         base_ref,
-        run_commands: false,
-        trust_working_tree: false,
         include_svg: true,
-        include_upstream: false,
     };
-    run_local_lint_with_options(&req, no_git, has_flag(&plan.options, "--metrics"))
+    run_local_lint_with_warning_limit(
+        &req,
+        no_git,
+        has_flag(&plan.options, "--metrics"),
+        max_warnings,
+    )
 }
 
 pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
@@ -782,10 +797,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     if plan.options.contains_key("--ports") {
         write_stderr_safe("--ports requires --target code or --target both.\n");
         return 2;
-    }
-
-    if has_flag(&plan.options, "--bind-criteria") {
-        return run_bind_criteria(opts.cwd, &plan.operands, has_flag(&plan.options, "--json"));
     }
 
     if has_flag(&plan.options, "--affected") && has_flag(&plan.options, "--files") {

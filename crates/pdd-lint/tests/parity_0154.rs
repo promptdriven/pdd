@@ -231,7 +231,7 @@ fn vector_export_keeps_js_key_order_and_skips_step_warning_for_independent_cases
 }
 
 #[test]
-fn lint_repo_project_has_no_c1_false_positive_on_rust_src_test_modules() {
+fn lint_accepts_an_owned_module_in_a_rust_src_directory() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -261,17 +261,11 @@ fn lint_repo_project_has_no_c1_false_positive_on_rust_src_test_modules() {
         trust_base_ref: None,
         enforce_base_trust: false,
     });
-    assert!(
-        !res.findings()
-            .iter()
-            .any(|f| f.code() == "misplaced-test-prompt"),
-        "unexpected misplaced-test-prompt: {:?}",
-        res.findings()
-    );
+    assert!(res.findings().is_empty(), "{:?}", res.findings());
 }
 
 #[test]
-fn scoped_local_lint_emits_single_clean_warning_for_compact_error_and_isolates_siblings() {
+fn scoped_lint_reports_one_compact_check_error_and_isolates_siblings() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     fs::create_dir_all(root.join("prompts")).unwrap();
@@ -341,10 +335,7 @@ fn scoped_local_lint_emits_single_clean_warning_for_compact_error_and_isolates_s
             json: true,
             diff: None,
             base_ref: None,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
         &mut clean_out,
         &mut clean_err,
@@ -369,10 +360,7 @@ fn scoped_local_lint_emits_single_clean_warning_for_compact_error_and_isolates_s
             json: true,
             diff: None,
             base_ref: None,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
         &mut broken_out,
         &mut broken_err,
@@ -383,7 +371,7 @@ fn scoped_local_lint_emits_single_clean_warning_for_compact_error_and_isolates_s
     assert!(problems.iter().any(|p| {
         let s = p.as_str().unwrap_or("");
         s.contains("tests/broken-story.json")
-            && s.contains("compact-scenario-compile")
+            && s.contains("invalid-check")
             && s.contains("Fix:")
             && s.contains("Rerun: `pdd lint`")
     }));

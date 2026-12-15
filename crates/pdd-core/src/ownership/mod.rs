@@ -50,6 +50,10 @@ impl HeaderEntry {
         &self.prompt
     }
 
+    pub fn line(&self) -> usize {
+        self.line
+    }
+
     pub fn sha256(&self) -> Option<&str> {
         self.sha256.as_deref()
     }

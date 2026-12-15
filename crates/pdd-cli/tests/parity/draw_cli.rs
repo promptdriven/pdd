@@ -635,8 +635,8 @@ fn missing_generated_card_is_a_lint_warning_and_untracked_card_is_visible() {
         "{}",
         plain.stdout
     );
-    let broken =
-        fs::read_to_string(root.join("prompts/a.prompt.md")).unwrap() + "\n[Other](missing.txt)\n";
+    let broken = fs::read_to_string(root.join("prompts/a.prompt.md")).unwrap()
+        + "\n[Other](missing.prompt.md)\n";
     put(root, "prompts/a.prompt.md", &broken);
     let other = pdd(root, home.path(), &["lint", "--json"]);
     assert_eq!(other.code, 1, "{}{}", other.stdout, other.stderr);

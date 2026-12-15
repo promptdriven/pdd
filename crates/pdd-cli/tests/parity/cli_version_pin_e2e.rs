@@ -72,11 +72,11 @@ fn compiled_pdd_binary_checks_version_pin_across_doctor_lint_and_prove() {
         "99.0.0"
     );
 
-    // 2. `pdd lint --json` reports cli-version-drift warning
+    // 2. `pdd lint --json` passes without a CLI version finding
     let (lint_code, lint_out, lint_err) = run_pdd(&repo, &home, &["lint", "--json"]);
     assert_eq!(lint_code, 0, "stderr={lint_err}");
     let lint_json: Value = serde_json::from_str(&lint_out).unwrap();
-    assert!(lint_json["findings"]
+    assert!(!lint_json["findings"]
         .as_array()
         .unwrap()
         .iter()

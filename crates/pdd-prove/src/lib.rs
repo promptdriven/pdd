@@ -3,8 +3,13 @@
 pub mod contrast;
 pub mod detect;
 pub mod exec;
+mod gates;
+mod lock;
 pub mod runner;
+#[cfg(unix)]
+mod termination;
 pub mod types;
+mod worktree;
 
 pub use contrast::run_bug_contrast;
 pub use detect::{

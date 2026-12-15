@@ -6,8 +6,7 @@
 use crate::client::auth::sha256_hex;
 use crate::manager::managed_runtime_client_base;
 use pdd_core::discovery::discover_project;
-use pdd_core::scenario::{compile_scenario_text, needs_scenario_compile};
-use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
+use pdd_core::discovery::story_plan::{plan, PlanOptions};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -184,54 +183,53 @@ pub fn materialize_embedded_runner(
     }
 }
 
-/// Compile any Short-JSON scenarios under `root` into canonical v1 JSON strings keyed by
-/// canonical absolute file path, for the read-only Node runner scenario overlay.
+/// Collect changed scenario documents for the managed client's in-memory source reader.
 pub(crate) fn collect_compiled_scenarios_for_root(root: &Path) -> Map<String, Value> {
-    let mut out = Map::new();
-    let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let Ok(found) = discover_project(&real_root, false) else {
-        return out;
+    scenario_overlay(root, false)
+}
+
+/// MCP must offer every named promise, including those still awaiting a check.
+pub(crate) fn scenario_overlay(root: &Path, for_save: bool) -> Map<String, Value> {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let Ok(found) = discover_project(&root, false) else {
+        return Map::new();
     };
-    for test in found.tests() {
-        let ReadStatus::Ok(raw_bytes) =
-            read_regular_bytes(&real_root, test.path(), DEFAULT_MAX_FILE_BYTES, false)
-        else {
-            continue;
-        };
-        let Ok(raw_text) = String::from_utf8(raw_bytes) else {
-            continue;
-        };
-        let Ok(raw_doc) = serde_json::from_str::<Value>(&raw_text) else {
-            continue;
-        };
-        // Skip scenarios that are already canonical v1 with no shorthands or macros.
-        if !needs_scenario_compile(&raw_doc) {
-            continue;
-        }
-        let story_source = test.story_path().and_then(|sp| {
-            found.visible_set().contains(sp).then(|| {
-                match read_regular_bytes(&real_root, sp, DEFAULT_MAX_FILE_BYTES, false) {
-                    ReadStatus::Ok(b) => String::from_utf8(b).ok(),
-                    _ => None,
-                }
-            })?
-        });
-        if let Ok(compiled) = compile_scenario_text(
-            &raw_text,
-            test.path(),
-            test.story_path(),
-            story_source.as_deref(),
-        ) {
-            if compiled.refusal().is_none() {
-                let abs = real_root.join(test.path());
-                out.insert(
-                    abs.to_string_lossy().into_owned(),
-                    Value::String(compiled.text().to_string()),
-                );
+    let selected: Vec<_> = found.tests().iter().collect();
+    let plan = plan(
+        &found,
+        &selected,
+        PlanOptions {
+            include_documents: true,
+            explicit_file: false,
+        },
+    );
+    let mut documents: Map<String, Value> = plan
+        .files
+        .into_iter()
+        .filter_map(|(path, file)| {
+            let compiled = if for_save && !file.legacy() {
+                file.compiled.clone()?
+            } else {
+                file.hosted_document()?
+            };
+            if Some(compiled.as_str()) == file.authored.as_deref() {
+                return None;
             }
+            Some((
+                root.join(path).to_string_lossy().into_owned(),
+                Value::String(compiled),
+            ))
+        })
+        .collect();
+    for (path, story) in plan.stories {
+        if let Some(source) = story.hosted_text {
+            documents.insert(
+                root.join(path).to_string_lossy().into_owned(),
+                Value::String(source),
+            );
         }
     }
-    out
+    documents
 }
 
 #[cfg(test)]
@@ -242,7 +240,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn collects_compiled_v1_scenarios_with_shorthands_and_skips_pure_v1() {
+    fn compiles_shorthands_and_binds_legacy_v1_with_no_source_write() {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
         assert!(Command::new("git")
@@ -386,9 +384,18 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        assert!(
-            !compiled_map.contains_key(&pure_key),
-            "pure canonical v1 scenario must not be recompiled: {compiled_map:?}"
+        let compatibility: Value =
+            serde_json::from_str(compiled_map[&pure_key].as_str().unwrap()).unwrap();
+        let wire_id =
+            pdd_core::scenario::criterion_content_id("Returns ok.", "user_stories/pure.md");
+        assert_eq!(compatibility["criteria"][0]["id"], wire_id);
+        assert_eq!(
+            compatibility["steps"][0]["checks"][0]["criterion_id"],
+            wire_id
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("tests/pure.json")).unwrap(),
+            serde_json::to_string_pretty(&pure_v1).unwrap()
         );
         let compiled_str = compiled_map
             .get(&shorthand_key)

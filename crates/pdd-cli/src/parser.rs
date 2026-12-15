@@ -119,6 +119,11 @@ fn sanitize_token(word: &str) -> String {
 }
 
 fn fail_unknown_option(route: &RouteSpec, word: &str) -> CommandInputError {
+    if route.prefix == ["test"] && word == "--bind-criteria" {
+        return CommandInputError::new(
+            "--bind-criteria was removed. Run pdd migrate instead.".to_string(),
+        );
+    }
     if route.prefix.is_empty() || route.prefix[0].starts_with('-') {
         return fail();
     }
@@ -268,7 +273,6 @@ fn help_for(words: &[String], show_all: bool) -> Result<ParsedPlan, CommandInput
 }
 
 fn valid_option_value(spec: &OptionSpec, value: Option<&str>) -> bool {
-    static INT_RE: OnceLock<Regex> = OnceLock::new();
     static UUID_RE: OnceLock<Regex> = OnceLock::new();
     static BATCH_RE: OnceLock<Regex> = OnceLock::new();
 
@@ -277,8 +281,9 @@ fn valid_option_value(spec: &OptionSpec, value: Option<&str>) -> bool {
     };
     match spec.kind {
         OptionKind::Integer { min, max } => {
-            let re = INT_RE.get_or_init(|| Regex::new(r"^(?:0|[1-9][0-9]{0,5})$").expect("re"));
-            re.is_match(val) && val.parse::<i64>().is_ok_and(|n| n >= min && n <= max)
+            val.bytes().all(|byte| byte.is_ascii_digit())
+                && (val == "0" || !val.starts_with('0'))
+                && val.parse::<i64>().is_ok_and(|n| n >= min && n <= max)
         }
         OptionKind::Uuid => UUID_RE
             .get_or_init(|| {

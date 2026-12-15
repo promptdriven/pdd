@@ -1,10 +1,12 @@
 {
   "entry_path": "prompts/cli/owner-migrate.prompt.md",
   "simulation": {
+    "repo.list": "world.read(/visible)",
     "repo.read": "kv.get(/files, key=/path)",
     "repo.write": "kv.put(/files, key=/path, value=/content)"
   },
   "initial_world": {
+    "visible": [],
     "files": {
       "queue.rs": "fn main() {}\n",
       "worker.py": "#!/usr/bin/env python3\nprint(\"ready\")\n",
@@ -23,7 +25,7 @@
         "argv": []
       },
       "checks": {
-        "4": [
+        "invalid-list": [
           ["result", "/exit_code", "=", 2],
           ["result", "/stderr", "=", "Invalid owner list: pdd-bindings.json.\n"],
           ["calls", "repo.write", "=", 0],
