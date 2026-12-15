@@ -9,7 +9,7 @@ The website shows how long a person spent on prompts and on code in each reposit
 - Limits: logs changed in the last `7` days, newest first, a silent gap over `5` minutes counts `0`, at most `500` turns, files over `64` MiB skipped.
 - When it finds nothing: no logs, no matching folder or no changed file in a session gives an empty list, never an error.
 
-![Inputs, outputs and dependencies of cli/agent-timing](agent-timing.prompt.svg)
+![Inputs, outputs and dependencies of cli/agent-timing](../../.pdd/cards/cli/agent-timing.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

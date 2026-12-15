@@ -9,7 +9,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 - Limits: HTTPS only outside loopback (`127.0.0.1`, `localhost`, `[::1]`), exit codes `0` to `5`, and read-only home fallback outside the repository.
 - When it says no: it stops before starting Node or touching the network, or returns the exact exit code (`2` for bad flags, `5` when `gh` sign-in or the service is unavailable).
 
-![Inputs, outputs and dependencies of cli/runtime-seam](runtime-seam.prompt.svg)
+![Inputs, outputs and dependencies of cli/runtime-seam](../../.pdd/cards/cli/runtime-seam.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

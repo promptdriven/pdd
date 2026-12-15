@@ -9,7 +9,7 @@ Shared limits keep patterns predictable across callers. The same bytes yield the
 - Globs allow 256 bytes and 12 wildcards after the applicable normalization. Regular expressions allow 512 bytes and 8 flag bytes.
 - An empty or rejected pattern returns no matcher.
 
-![Inputs, outputs and dependencies of cli/infra-glob-regex](infra-glob-regex.prompt.svg)
+![Inputs, outputs and dependencies of cli/infra-glob-regex](../../.pdd/cards/cli/infra-glob-regex.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

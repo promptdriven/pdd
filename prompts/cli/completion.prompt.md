@@ -9,7 +9,7 @@ Hand-written completion scripts drift behind CLI options and keep suggesting ret
 - Limits: supports only `bash` and `zsh`; performs zero filesystem, Git, or network calls.
 - When it says no: any other shell name returns `unsupported_shell` and exits `2`.
 
-![Inputs, outputs and dependencies of cli/completion](completion.prompt.svg)
+![Inputs, outputs and dependencies of cli/completion](../../.pdd/cards/cli/completion.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

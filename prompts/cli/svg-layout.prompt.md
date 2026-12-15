@@ -9,7 +9,7 @@ Drawings are opened in browsers and editors by teammates and automated checks. A
 - Limits: `viewBox` width and height `>= 1e-3`, aspect ratio `<= 50`, coordinates within `[-1_000_000, 1_000_000]`, exact disk letter case, no symlinks, and 0 AI calls.
 - When it fails: emits coded findings (`svg-invalid-xml`, `svg-unsafe-content`, `svg-invalid-viewbox`, or link advisories) without modifying any file.
 
-![Inputs, outputs and dependencies of cli/svg-layout](svg-layout.prompt.svg)
+![Inputs, outputs and dependencies of cli/svg-layout](../../.pdd/cards/cli/svg-layout.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

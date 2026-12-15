@@ -51,6 +51,8 @@
         "id": "prompt-cards-and-lint",
         "name": "Prompt SVG cards and offline PDD lint",
         "when": [
+          ".pdd/cards/**",
+          ".gitattributes",
           "prompts/**",
           "examples/**",
           "contracts/**",

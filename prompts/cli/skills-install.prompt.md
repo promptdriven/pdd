@@ -9,7 +9,7 @@ Coding agents read skills from user-level folders that also hold a person's own 
 - Limits: 2 bundled skills (`pdd`, `autopilot`), 10 retired split skill names, user-global roots only, never touches repositories or non-PDD folders.
 - When it says no: filesystem failures return `io_error`, and once-per-version sync refuses to stamp the version marker while any error or stranded retired skill remains.
 
-![Inputs, outputs and dependencies of cli/skills-install](skills-install.prompt.svg)
+![Inputs, outputs and dependencies of cli/skills-install](../../.pdd/cards/cli/skills-install.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

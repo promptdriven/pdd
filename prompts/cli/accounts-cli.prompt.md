@@ -9,7 +9,7 @@ Developers often rotate across several coding-agent seats on one machine. Mixing
 - Limits: refuses Claude tokens within 60 seconds of expiry, skips silent sync when a ready lease has more than 15 minutes left, and raises expiry alerts at 24 hours, 3 hours, and 45 minutes. Quota is `old` after more than 15 minutes. Sign-in is `old` after token expiry, or after more than 24 hours when expiry is unknown.
 - When it says no: it exits with `1` or `2`, prints a redacted next step, and leaves personal agent folders untouched.
 
-![Inputs, outputs and dependencies of cli/accounts-cli](accounts-cli.prompt.svg)
+![Inputs, outputs and dependencies of cli/accounts-cli](../../.pdd/cards/cli/accounts-cli.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

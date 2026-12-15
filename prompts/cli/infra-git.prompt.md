@@ -14,7 +14,7 @@ Callers receive a stable file list and can identify the base commit for local ch
 - The filesystem walk reads regular .gitignore files up to 512 KiB and skips symlinks.
 - Git lookup failures return an absent value or diagnostic. A workspace walk skips entries it cannot read.
 
-![Inputs, outputs and dependencies of cli/infra-git](infra-git.prompt.svg)
+![Inputs, outputs and dependencies of cli/infra-git](../../.pdd/cards/cli/infra-git.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

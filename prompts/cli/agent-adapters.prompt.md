@@ -9,7 +9,7 @@ Each agent needs its own read-only settings. A review should receive only the en
 - Accepts four providers and considers up to 16 fenced blocks and 16 balanced objects per scan.
 - Unsupported providers or invalid models return diagnostics. A reply with no accepted object returns no value.
 
-![Inputs, outputs and dependencies of cli/agent-adapters](agent-adapters.prompt.svg)
+![Inputs, outputs and dependencies of cli/agent-adapters](../../.pdd/cards/cli/agent-adapters.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

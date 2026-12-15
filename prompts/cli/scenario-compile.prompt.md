@@ -9,7 +9,7 @@ Hand-written scenarios use shorthands, macros, and large integers that must mean
 - Limits: exact arbitrary-precision integers, `integer_relation` trees of 2 to 8 args, depth at most `8`, and at most `64` nodes; zero network or disk writes.
 - When it says no: it returns a coded refusal (`invalid-document`, `seed-cycle`, `invalid-step-ref`, `story-criterion-mismatch`, and peers) and leaves the input untouched.
 
-![Inputs, outputs and dependencies of cli/scenario-compile](scenario-compile.prompt.svg)
+![Inputs, outputs and dependencies of cli/scenario-compile](../../.pdd/cards/cli/scenario-compile.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

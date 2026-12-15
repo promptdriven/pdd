@@ -9,7 +9,7 @@ Oversized scenarios bundle unrelated behaviors into one brittle run that is slow
 - Limits: default `15` steps and `16384` bytes (`16 KiB`) across compact `initial_world` plus `seeds`.
 - When it fails: `oversized` is `true` with non-blocking `scenario-oversized` (`defaultSeverity: "warn"`) and companion split advice; offline lint still exits `0` unless the repo overrides severity to `"error"`.
 
-![Inputs, outputs and dependencies of cli/scenario-hygiene](scenario-hygiene.prompt.svg)
+![Inputs, outputs and dependencies of cli/scenario-hygiene](../../.pdd/cards/cli/scenario-hygiene.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

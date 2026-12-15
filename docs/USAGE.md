@@ -167,7 +167,7 @@ You stay in control:
 | File | What it is |
 |---|---|
 | `prompts/*.prompt.md` | The source of truth. Each prompt states what one module must do and why. |
-| `prompts/*.prompt.svg` | Deterministic visual cards rendered offline by `pdd draw` from each prompt's I/O table. |
+| `.pdd/cards/**/*.prompt.svg` | Deterministic visual cards rendered offline by `pdd draw` from each prompt's I/O table. |
 | `prompts/.../views/*.ui.svg` | Realistic SVG mockups for UI screen prompts. |
 | `user_stories/*.md` | Stories. Each Story states one cohesive user loop and 1–6 observable criteria. |
 | `tests/*.json` | Concrete test scenarios that check each Story. |
@@ -218,7 +218,7 @@ See the [CLI reference](cli.md) for every command and flag.
 
 ## Optional extras
 
-- **Mark a repo as a PDD repo for teammates:** Run `pdd init` from the Git worktree. It adds or refreshes the four-line Prompt Space first block in `AGENTS.md` (and `CLAUDE.md` when Claude Code is detected or exists), adds `*.prompt.svg linguist-generated=true` to `.gitattributes`, and reports the detected language and test command.
+- **Mark a repo as a PDD repo for teammates:** Run `pdd init` from the Git worktree. It adds or refreshes the four-line Prompt Space first block in `AGENTS.md` (and `CLAUDE.md` when Claude Code is detected or exists), marks `.pdd/cards/**` and `*.prompt.svg` as generated in `.gitattributes`, and reports the detected language and test command.
 - **Cloud account pools (`pdd accounts`):** Enroll, share, and lease Codex, Claude, and Antigravity seats via PDD Cloud while keeping personal logins untouched. Launch wrapped sessions directly with `pdd codex`, `pdd claude`, and `pdd agy` (also `pdd-codex`, `pdd-claude`, `pdd-agy`). See [Cloud accounts](cli-internals.md#cloud-accounts).
 - **Tab completion:** Add `source <(pdd completion zsh)` to `~/.zshrc` (after `compinit`), or `source <(pdd completion bash)` to `~/.bashrc`.
 - **Project rules (`pdd.json`):** Customize lint rules and real-path verification recipes. See [Project lint and verification rules](cli-internals.md#project-lint-and-verification-rules).

@@ -9,7 +9,7 @@ If offline lint misses a peer prompt's operations or treats casual prose mention
 - Limits: runs purely in memory with zero disk or network access, scanning only eligible level-two operation sections when no structured interface table is supplied.
 - When it says no: when a peer declares no operations, it returns an empty list so downstream `Calls` validation refuses any call to a missing operation.
 
-![Inputs, outputs and dependencies of cli/prose-operations](prose-operations.prompt.svg)
+![Inputs, outputs and dependencies of cli/prose-operations](../../.pdd/cards/cli/prose-operations.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

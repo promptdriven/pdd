@@ -26,7 +26,8 @@ Still stuck? Find your message in the tables below.
 
 | You see | Do this |
 |---|---|
-| `pdd draw --check` exits `1` (missing or stale `.prompt.svg`) | Run `pdd draw` to regenerate `<stem>.prompt.svg` cards from each prompt's `<details>` table, then re-run `pdd draw --check`. |
+| `pdd draw --check` exits `1` (missing or stale `.prompt.svg`) | Run `pdd draw` to refresh SVGs in `.pdd/cards/` and update their prompt links, then re-run `pdd draw --check`. |
+| Git ignores `.pdd/cards/` | Use `git check-ignore -v .pdd/cards/` to find the matching rule. Adjust it so Git includes the card directory. |
 | `pdd draw` skips a prompt | Prompts without a `Takes`/`Returns` table under `<details><summary>Inputs, outputs &amp; dependencies</summary>` are skipped cleanly. Add an `## Interface` table if the prompt should emit a card. |
 | `pdd lint` reports `referenced-contract-cap-exceeded` | Every contract link counts toward the 64 KiB cap, and links without a `#section` anchor load the whole file. Link specific `#section` anchors (such as `../../contracts/orders.md#order`) or split oversized contracts by topic. |
 | `pdd lint` reports `svg-unsafe-content` or `svg-invalid-viewbox` | Keep `.ui.svg` drawings within the safe SVG allowlist (no `<script>`, `<foreignObject>`, `<filter>`, or `feDropShadow`) and set explicit unitless numeric `width` and `height` matching `viewBox`. |

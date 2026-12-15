@@ -9,7 +9,7 @@ Argument parsing, completion, and documentation can share route metadata. Termin
 - Generated form lines use an 80-column budget, with a 76-column description budget before indentation.
 - An unmatched focused prefix yields the help heading. Prompting help gives setup guidance when the install path is empty.
 
-![Inputs, outputs and dependencies of cli/public-boundary](public-boundary.prompt.svg)
+![Inputs, outputs and dependencies of cli/public-boundary](../../.pdd/cards/cli/public-boundary.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

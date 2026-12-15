@@ -9,7 +9,7 @@ Several files can exercise the same Story. Reading all companions together lets 
 - Uses one snapshot of the repository and makes zero file writes or network calls.
 - Reports unresolved names and missing exact checks before they can count as evidence.
 
-![Inputs, outputs and dependencies of cli/story-test-plan](story-test-plan.prompt.svg)
+![Inputs, outputs and dependencies of cli/story-test-plan](../../.pdd/cards/cli/story-test-plan.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

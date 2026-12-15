@@ -77,11 +77,11 @@ fn vendored_pocket_prompts_match_v52_reference_byte_for_byte() {
 
     // Verify draw_paths --check passes cleanly on all 8 vendored Pocket prompts with 0 orphans.
     let report = draw_paths(
-        &[pocket_root],
+        std::slice::from_ref(&pocket_root),
         &DrawOptions {
             check: true,
             theme: Theme::Auto,
-            out_dir: None,
+            out_dir: Some(pocket_root.clone()),
         },
     )
     .unwrap();
@@ -484,6 +484,7 @@ fn draw_paths_detects_missing_stale_and_orphan_cards() {
     let dir = tmp.path().join("prompts/demo");
     fs::create_dir_all(&dir).unwrap();
     let prompt = dir.join("calc.prompt.md");
+    let card = tmp.path().join(".pdd/cards/demo/calc.prompt.svg");
     fs::write(
         &prompt,
         "# Calc\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Operations\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `add` | `{ a, b }` | `sum` |\n\n</details>\n",
@@ -509,8 +510,9 @@ fn draw_paths_detects_missing_stale_and_orphan_cards() {
     let r_write = draw_paths(&[tmp.path().to_path_buf()], &DrawOptions::default()).unwrap();
     assert!(r_write.ok);
     assert_eq!(r_write.written, 1);
-    assert!(dir.join("calc.prompt.svg").is_file());
-    assert!(!dir.join("notes.prompt.svg").exists());
+    assert!(card.is_file());
+    assert!(!dir.join("calc.prompt.svg").exists());
+    assert!(!card.with_file_name("notes.prompt.svg").exists());
 
     // Second draw -> unchanged
     let r_unchanged = draw_paths(&[tmp.path().to_path_buf()], &DrawOptions::default()).unwrap();
@@ -531,7 +533,7 @@ fn draw_paths_detects_missing_stale_and_orphan_cards() {
     assert_eq!(r_fresh.fresh, 1);
 
     // Tamper SVG -> --check reports stale
-    fs::write(dir.join("calc.prompt.svg"), "<svg/>").unwrap();
+    fs::write(&card, "<svg/>").unwrap();
     let r_stale = draw_paths(
         &[tmp.path().to_path_buf()],
         &DrawOptions {
@@ -544,7 +546,7 @@ fn draw_paths_detects_missing_stale_and_orphan_cards() {
     assert_eq!(r_stale.stale, 1);
     assert_eq!(r_stale.cards[0].status, CardStatus::Stale);
 
-    // Remove `<details>` table from calc.prompt.md while calc.prompt.svg stays on disk -> ORPHAN!
+    // Remove the I/O table and leave the mapped SVG to check orphan reporting.
     fs::write(&prompt, "# Calc\n\nTable removed.\n").unwrap();
     let r_orphan_removed_table = draw_paths(
         &[tmp.path().to_path_buf()],
@@ -919,12 +921,14 @@ fn draw_refuses_symlinked_prompt_svg_and_leaves_external_target_untouched() {
     assert_eq!(update_report.written, 1);
     assert_eq!(update_report.failed, 0);
     assert_eq!(update_report.cards[0].status, CardStatus::Written);
-    let updated_svg = fs::read_to_string(&regular_svg).unwrap();
+    assert!(!regular_svg.exists());
+    let migrated_svg = repo.path().join(".pdd/cards/foo.prompt.svg");
+    let updated_svg = fs::read_to_string(&migrated_svg).unwrap();
     assert_valid_xml_svg(&updated_svg);
     assert!(updated_svg.contains("go"));
     let actual_mode = {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(&regular_svg).unwrap().permissions().mode() & 0o777
+        fs::metadata(&migrated_svg).unwrap().permissions().mode() & 0o777
     };
     assert_eq!(
         actual_mode, expected_mode,
@@ -939,5 +943,29 @@ fn draw_refuses_symlinked_prompt_svg_and_leaves_external_target_untouched() {
     assert!(
         leftover_tmps.is_empty(),
         "leftover tmp files: {leftover_tmps:?}"
+    );
+}
+
+#[test]
+fn cross_folder_prompt_links_resolve_the_destination_folder() {
+    use pdd_draw::model::prompt_id;
+
+    assert_eq!(
+        prompt_id(
+            Path::new("work/prompts/cli/bar.prompt.md"),
+            "../other/foo.prompt.md#operation",
+        )
+        .as_deref(),
+        Some("other/foo")
+    );
+
+    #[cfg(windows)]
+    assert_eq!(
+        prompt_id(
+            Path::new(r"\\?\C:\work\prompts\cli\bar.prompt.md"),
+            "../other/foo.prompt.md",
+        )
+        .as_deref(),
+        Some("other/foo")
     );
 }

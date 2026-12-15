@@ -697,7 +697,7 @@ fn target_code_reports_clean_and_refuses_gitignore_symlink() {
     }
     assert_eq!(
         fs::read_to_string(root.path().join(".pdd/.gitignore")).unwrap(),
-        "*\n"
+        "*\n!/cards/\n!/cards/**\n"
     );
     let (code, text, _) = pdd(
         root.path(),

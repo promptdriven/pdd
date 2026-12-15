@@ -9,7 +9,7 @@ A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prom
 - Limits: `pdd setup` runs 6 steps, `--yes` answers every machine setup question with or without a terminal, and setup never touches uninstalled agents; every `pdd doctor` probe finishes within 1,500 ms and writes zero files.
 - When it fails: `pdd setup` ends with a `Next` block of exact commands, which tells an AI agent to run them with the person, and the line `Setup incomplete: N steps left.`, and exits `1` only on config or I/O errors; `pdd doctor` reports the steps it can determine offline, exits `1` for actionable issues and `0` for advisories only; `pdd uninstall` returns `io_error` if cleanup cannot write or delete a managed path.
 
-![Inputs, outputs and dependencies of cli/doctor](doctor.prompt.svg)
+![Inputs, outputs and dependencies of cli/doctor](../../.pdd/cards/cli/doctor.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

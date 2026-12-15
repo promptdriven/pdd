@@ -23,7 +23,7 @@ PDD is built as a 10-crate Rust workspace (`crates/pdd-*`) paired with a thin No
 |---|---|---|
 | Shared infrastructure | `crates/pdd-infra` | Atomic private file I/O, subprocess runner, TOML/JSON parsing, path hygiene, CLI version pinning, Git/GitHub helpers, and secret redaction. |
 | Core discovery & ownership | `crates/pdd-core` | Prompt/Story/test/contract discovery, GFM heading section slicing (`MarkdownSections`), 64 KiB contract-cap accounting, `<details>` table parsing, ownership (`pdd owner`, `pdd status --changed`), compact scenario compiler, `pdd.arch-graph.v1` graph, and `verify.paths` metadata. |
-| Visual card renderer | `crates/pdd-draw` | Pure-Rust deterministic `<stem>.prompt.svg` card renderer (`pdd draw` and `pdd draw --check`, `--theme auto\|light\|dark`, `--out-dir`). Zero AI calls and zero external binaries. |
+| Visual card renderer | `crates/pdd-draw` | Pure-Rust deterministic `<stem>.prompt.svg` card renderer (`pdd draw` and `pdd draw --check`, `--theme auto\|light\|dark`, `--out-dir`). Zero AI or network calls. Uses local Git for card migration. |
 | Offline & AI lint | `crates/pdd-lint` | Offline structural, SVG safety/`viewBox`, scenario compile, and `--diff` lint engine (`pdd.local-lint.v1`); advisory read-only AI review (`pdd lint --ai`) with 6 compiled checklists; headless Chrome/Chromium screen-vs-drawing comparator (`pdd test --screen`); and `pdd vector export`. |
 | Setup & host health | `crates/pdd-setup` | `pdd setup`, `pdd init`, `pdd doctor` (`pdd.doctor.v1`), `pdd request-access`, `pdd uninstall`, `pdd update`, `pdd install herdr`, bundled `/pdd` and `/autopilot` skills embedded via `include_str!`, and per-agent MCP registration. |
 | Verification gate | `crates/pdd-prove` | `pdd prove`: diff-scoped offline lint, diff hygiene, merge-base trusted `verify.checks` (alias `verify.paths`) recipes (merge-base trust by default, with `--trust-worktree` opt-out and `--trust-base` explicit alias), repository tests, 10-minute default wall-clock `--timeout` (`1`–`120` minutes) with clean process-group teardown on timeout or interruption, and isolated base-vs-head bug-contrast proofs in temporary Git worktrees. |
@@ -73,7 +73,7 @@ Symlinked agent configs are skipped with a warning and exit `0`, and a failure i
 
 `pdd doctor` exits `0` when required checks pass, `1` when actionable issues are found, and `2` on invalid arguments. `--json` emits `pdd.doctor.v1`.
 
-`pdd init` initializes the current repository without touching user-global skills, MCP configs, or root `.gitignore` (`.pdd/.gitignore` is written automatically whenever `.pdd/` is created). It adds or refreshes the 4-line `<!-- pdd:start -->`...`<!-- pdd:end -->` block in `AGENTS.md` (and `CLAUDE.md` when Claude Code is detected or `CLAUDE.md` exists), appends `*.prompt.svg linguist-generated=true` to `.gitattributes`, preserves LF/CRLF endings, follows in-repo symlinks while refusing out-of-repo symlinks, and reports detected language and test command.
+`pdd init` initializes the current repository without touching user-global skills, MCP configs, or root `.gitignore` (code tests create a local-report ignore file under `.pdd/` when needed). It adds or refreshes the 4-line `<!-- pdd:start -->`...`<!-- pdd:end -->` block in `AGENTS.md` (and `CLAUDE.md` when Claude Code is detected or `CLAUDE.md` exists), marks `.pdd/cards/**` and `*.prompt.svg` as generated in `.gitattributes`, preserves LF/CRLF endings, follows in-repo symlinks while refusing out-of-repo symlinks, and reports detected language and test command.
 
 ### Where the skill goes
 
@@ -295,11 +295,11 @@ Set `PDD_CHROME_PATH` when Chrome/Chromium auto-discovery needs a hint. Comparis
 
 ### Prompt SVG cards
 
-`pdd draw [PATH...] [--check] [--theme auto|light|dark] [--out-dir PATH] [--json]` (`crates/pdd-draw`) parses each prompt's `<details><summary>Inputs, outputs &amp; dependencies</summary>` spine offline and writes a deterministic `<stem>.prompt.svg` card beside the prompt (or into `--out-dir`).
+`pdd draw [PATH...] [--check] [--theme auto|light|dark] [--out-dir PATH] [--json]` (`crates/pdd-draw`) parses each prompt's `<details><summary>Inputs, outputs &amp; dependencies</summary>` spine offline and writes a deterministic `<stem>.prompt.svg` card under `.pdd/cards/` and updates its relative image link. The default path mirrors the project-relative prompt path with the leading `prompts/` removed. `--out-dir` exports cards using its own directory mapping.
 
-- **Zero AI, zero external binaries, byte-for-byte deterministic:** Runs in milliseconds and skips hidden directories, `fixtures/`, `node_modules/`, `target/`, and prompts that have no `Takes`/`Returns` table.
+- **Zero AI, local Git for worktree operations, byte-for-byte deterministic:** Runs in milliseconds and skips hidden directories, `fixtures/`, `node_modules/`, `target/`, and prompts that have no `Takes`/`Returns` table.
 - **Freshness gate (`--check`):** Verifies layout validity and on-disk byte equality without writing files, exiting `1` if any card is missing, stale, or malformed.
-- **Excluded from runtime uploads:** `<stem>.prompt.svg` cards are purely visual documentation for humans and GitHub PRs; `pdd init` marks `*.prompt.svg linguist-generated=true` in `.gitattributes`, and `crates/pdd-core` excludes them from Prompt Interpreter uploads.
+- **Excluded from runtime uploads:** `<stem>.prompt.svg` cards are purely visual documentation for humans and GitHub PRs; `pdd init` marks `.pdd/cards/**` and `*.prompt.svg` as generated in `.gitattributes`, and `crates/pdd-core` excludes them from Prompt Interpreter uploads.
 
 ### Prompt coverage and native-only declarations
 
