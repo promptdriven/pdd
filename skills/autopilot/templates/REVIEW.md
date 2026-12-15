@@ -19,6 +19,13 @@ The blind auditor loads this file from `base_sha`, never from the PR under revie
 - `Live Proof:` matches BEFORE and AFTER receipts from Lane 2 on the real built user surface (CLI, loopback HTTP API, real UI render, or Prompt Interpreter run). Skipping live proof when a local runnable surface exists — or substituting unit mocks — blocks (`P1`, or `P0` if the user flow is broken). Gaps requiring production credentials, paid external APIs, or interactive OAuth/hardware belong under `Not proved:`.
 - Regression fixes explain why the earlier PR failed and add a permanent test for the reopened reproducer.
 
+### Production entrypoint reachability
+
+- Trace each new module from a real production caller. A module exercised solely by tests needs production wiring or removal.
+- Follow optional dependencies through the production constructor. Check that defaults such as `None` and fallback paths leave the feature reachable.
+- Follow the native adapter on a real host. An emulator stub or Robolectric bypass cannot supply evidence for an OS boundary.
+- Trace telemetry fields back to runtime measurements or events. A hardcoded value cannot demonstrate that the feature ran.
+
 ## Prompt-Space-only PRs (`code_space: on_demand`)
 
 A person reviews prompts before code exists. Report open product/UX choices as questions, not P1s. Block on contradictions between `product/{map,plan,architecture}.md`, prompts, and Stories, missing acceptance criteria, broken lint/links, code files in the diff, `Closes #<N>` / `Fixes #<N>` instead of `Refs #<N>`, or skipping `pdd test` / live Prompt Interpreter run (`pdd <PROMPT.md|STORY>` with `--page` for UI, `--cli` for CLI, `--serve` for HTTP) when `pdd` and GitHub sign-in are available.

@@ -72,21 +72,24 @@
 <rect x="634.68" y="520" width="216.64" height="49" rx="7" fill="none" class="s1b"/>
 <rect x="634.68" y="598.25" width="216.64" height="26" rx="13" class="f2 s3"/>
 <circle cx="648.68" cy="611.25" r="8" class="f1"/>
-<rect x="161.68" y="673.5" width="560" height="50" rx="10" class="f1g s1b"/>
-<rect x="324.51" y="685.5" width="121.72" height="26" rx="13" class="f8 s9"/>
-<circle cx="338.51" cy="698.5" r="8" class="f7"/>
-<rect x="454.23" y="685.5" width="121.72" height="26" rx="13" class="f8 s9"/>
-<circle cx="468.23" cy="698.5" r="8" class="f7"/>
-<rect x="583.96" y="685.5" width="121.72" height="26" rx="13" class="f8 s9"/>
-<circle cx="597.96" cy="698.5" r="8" class="f7"/>
+<rect x="20" y="673.5" width="360.53" height="50" rx="10" class="f1g s1b"/>
+<rect x="124.01" y="685.5" width="122.24" height="26" rx="13" class="fe sf"/>
+<circle cx="138.01" cy="698.5" r="8" class="fd"/>
+<rect x="396.53" y="673.5" width="503.47" height="50" rx="10" class="f1g s1b"/>
+<rect x="559.36" y="685.5" width="102.88" height="26" rx="13" class="f8 s9"/>
+<circle cx="573.36" cy="698.5" r="8" class="f7"/>
+<rect x="670.24" y="685.5" width="102.88" height="26" rx="13" class="f8 s9"/>
+<circle cx="684.24" cy="698.5" r="8" class="f7"/>
+<rect x="781.12" y="685.5" width="102.88" height="26" rx="13" class="f8 s9"/>
+<circle cx="795.12" cy="698.5" r="8" class="f7"/>
 <g fill="none" stroke-width="1.5">
 <path d="M596.68 194H626.68M596.68 245H626.68M596.68 611.25H626.68" class="s0"/>
-<path d="M441.68 643.5V665.5" class="s6"/>
-<path d="M248.68 111H278.68M248.68 276C263.68 276 263.68 194 278.68 194M248.68 276C263.68 276 263.68 245 278.68 245M248.68 276C263.68 276 263.68 389 278.68 389M248.68 577.88C263.68 577.88 263.68 544.5 278.68 544.5M248.68 577.88C263.68 577.88 263.68 611.25 278.68 611.25M596.68 111H626.68M596.68 389H626.68M596.68 544.5H626.68" class="s1d"/>
+<path d="M496.61 643.5V665.5" class="s6"/>
+<path d="M248.68 111H278.68M248.68 276C263.68 276 263.68 194 278.68 194M248.68 276C263.68 276 263.68 245 278.68 245M248.68 276C263.68 276 263.68 389 278.68 389M248.68 577.88C263.68 577.88 263.68 544.5 278.68 544.5M248.68 577.88C263.68 577.88 263.68 611.25 278.68 611.25M596.68 111H626.68M596.68 389H626.68M596.68 544.5H626.68M333.61 643.5V665.5" class="s1d"/>
 </g>
 <path d="M633.68 194l-8 -5v10zM633.68 245l-8 -5v10zM633.68 611.25l-8 -5v10z" class="f0"/>
-<path d="M441.68 672.5l-5 -8h10z" class="f6"/>
-<path d="M285.68 111l-8 -5v10zM285.68 194l-8 -5v10zM285.68 245l-8 -5v10zM285.68 389l-8 -5v10zM285.68 544.5l-8 -5v10zM285.68 611.25l-8 -5v10zM633.68 111l-8 -5v10zM633.68 389l-8 -5v10zM633.68 544.5l-8 -5v10z" class="f1d"/>
+<path d="M496.61 672.5l-5 -8h10z" class="f6"/>
+<path d="M285.68 111l-8 -5v10zM285.68 194l-8 -5v10zM285.68 245l-8 -5v10zM285.68 389l-8 -5v10zM285.68 544.5l-8 -5v10zM285.68 611.25l-8 -5v10zM333.61 672.5l-5 -8h10zM633.68 111l-8 -5v10zM633.68 389l-8 -5v10zM633.68 544.5l-8 -5v10z" class="f1d"/>
 <circle cx="248.68" cy="111" r="3" class="f1d"/>
 <circle cx="248.68" cy="276" r="3" class="f1d"/>
 <circle cx="248.68" cy="577.88" r="3" class="f1d"/>
@@ -96,7 +99,8 @@
 <circle cx="596.68" cy="389" r="3" class="f1d"/>
 <circle cx="596.68" cy="544.5" r="3" class="f1d"/>
 <circle cx="596.68" cy="611.25" r="3" class="f0"/>
-<circle cx="441.68" cy="643.5" r="3" class="f6"/>
+<circle cx="333.61" cy="643.5" r="3" class="f1d"/>
+<circle cx="496.61" cy="643.5" r="3" class="f6"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
 <g font-size="11.5" text-anchor="end" class="f12"><text x="580.68" y="43">6 operations</text></g>
 <g font-size="11" font-weight="700" class="f15"><text x="300.68" y="115.5">1</text><text x="300.68" y="185.5">2</text><text x="300.68" y="249.5">3</text><text x="300.68" y="393.5">4</text><text x="300.68" y="549">5</text><text x="300.68" y="607.75">6</text></g>
@@ -106,8 +110,10 @@
 <g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="238.68" y="102">1 req</text><text x="238.68" y="256">2 req</text><text x="238.68" y="546.88">3 req</text><text x="841.32" y="81.5">2 opt</text><text x="841.32" y="293.5">6 req · 2 opt</text><text x="841.32" y="535.5">1 req</text></g>
 <g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="645.68" y="102.8">OPTIONAL (2)</text><text x="645.68" y="446.8">OPTIONAL (2)</text></g>
 <g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="648.68" y="197.5">C</text><text x="648.68" y="248.5">C</text><text x="648.68" y="614.75">C</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="177.68" y="702.5">EXTERNAL PORTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="338.51" y="702">E</text><text x="468.23" y="702">E</text><text x="597.96" y="702">E</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="36" y="702.5">PROMPTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="138.01" y="702">P</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="412.53" y="702.5">EXTERNAL PORTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="573.36" y="702">E</text><text x="684.24" y="702">E</text><text x="795.12" y="702">E</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
 <g font-size="13.5" font-weight="700" class="f11"><text x="302.68" y="43">cli/project-setup</text></g>
@@ -118,6 +124,7 @@
 <g font-size="10.3" class="f1c"><text x="645.68" y="124">language</text><text x="645.68" y="146">test_command</text><text x="645.68" y="468">language</text><text x="645.68" y="490">test_command</text></g>
 <g font-size="11.5" class="f5"><text x="662.68" y="198">SetupPlan</text><text x="662.68" y="249">RepoInstructionBlock</text><text x="662.68" y="615.25">GlobalInstructionOutcome</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="821.82" y="338.7">bool</text><text x="821.82" y="426.7">bool</text></g>
-<g font-size="11.5" class="fb"><text x="352.51" y="702.5">git.root</text><text x="482.23" y="702.5">fs.read</text><text x="611.96" y="702.5">fs.write</text></g>
+<g font-size="11.5" class="fh"><text x="152.01" y="702.5">cli/prove</text></g>
+<g font-size="11.5" class="fb"><text x="587.36" y="702.5">git.root</text><text x="698.24" y="702.5">fs.read</text><text x="809.12" y="702.5">fs.write</text></g>
 </g>
 </svg>

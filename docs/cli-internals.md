@@ -22,11 +22,11 @@ PDD is built as a 10-crate Rust workspace (`crates/pdd-*`) paired with a thin No
 | Component | Path | Responsibility |
 |---|---|---|
 | Shared infrastructure | `crates/pdd-infra` | Atomic private file I/O, subprocess runner, TOML/JSON parsing, path hygiene, CLI version pinning, Git/GitHub helpers, and secret redaction. |
-| Core discovery & ownership | `crates/pdd-core` | Prompt/Story/test/contract discovery, GFM heading section slicing (`MarkdownSections`), 64 KiB contract-cap accounting, `<details>` table parsing, ownership (`pdd owner`, `pdd status --changed`), compact scenario compiler, `pdd.arch-graph.v1` graph, and `verify.paths` metadata. |
+| Core discovery & ownership | `crates/pdd-core` | Prompt/Story/test/contract discovery, GFM heading section slicing (`MarkdownSections`), 64 KiB contract-cap accounting, `<details>` table parsing, ownership (`pdd owner`, `pdd status --changed`), compact scenario compiler, `pdd.arch-graph.v1` graph, and `verify.checks` metadata. |
 | Visual card renderer | `crates/pdd-draw` | Pure-Rust deterministic `<stem>.prompt.svg` card renderer (`pdd draw` and `pdd draw --check`, `--theme auto\|light\|dark`, `--out-dir`). Zero AI or network calls. Uses local Git for card migration. |
 | Offline & AI lint | `crates/pdd-lint` | Offline structural, SVG safety/`viewBox`, scenario compile, and `--diff` lint engine (`pdd.local-lint.v1`); advisory read-only AI review (`pdd lint --ai`) with 6 compiled checklists; headless Chrome/Chromium screen-vs-drawing comparator (`pdd test --screen`); and `pdd vector export`. |
 | Setup & host health | `crates/pdd-setup` | `pdd setup`, `pdd init`, `pdd doctor` (`pdd.doctor.v1`), `pdd request-access`, `pdd uninstall`, `pdd update`, `pdd install herdr`, bundled `/pdd` and `/autopilot` skills embedded via `include_str!`, and per-agent MCP registration. |
-| Verification gate | `crates/pdd-prove` | `pdd prove`: diff-scoped offline lint, diff hygiene, merge-base trusted `verify.checks` (alias `verify.paths`) recipes (merge-base trust by default, with `--trust-worktree` opt-out and `--trust-base` explicit alias), repository tests, 10-minute default wall-clock `--timeout` (`1`–`120` minutes) with clean process-group teardown on timeout or interruption, and isolated base-vs-head bug-contrast proofs in temporary Git worktrees. |
+| Verification gate | `crates/pdd-prove` | `pdd prove` runs diff-scoped offline lint, diff hygiene, matched `verify.checks`, and repository tests. Verification trusts the merge base by default. `--trust-worktree` selects local config and `--isolated` uses a disposable Git worktree. `pdd prove contrast` runs base and head regressions in temporary Git worktrees. |
 | Runtime delegation & local targets | `crates/pdd-runtime` | Thin bridge (`bridge.rs`) to `@promptdriven/runtime-client`, managed version resolver and atomic auto-updater (`manager.rs`, `~/.pdd/runtime-client/current`), `DEFAULT_RUNTIME_URL` (`crates/pdd-runtime/src/client/auth.rs`), local code-target runner (`--target code` / `--target both`), blind-build runner, and Client JIT launcher (`jit.rs`). |
 | Cloud accounts & wrappers | `crates/pdd-accounts` | PDD Cloud account leasing, isolated homes, gateway-grant rotation, seat sharing, and wrapper binaries (`pdd-codex`, `pdd-claude`, `pdd-agy`). |
 | Metrics | `crates/pdd-metrics` | Daily/weekly issue pool, PR throughput, merge conversion, in-review backlog, and regression reporting (`pdd metrics`). |
@@ -151,9 +151,9 @@ Configure repository-specific lint rules, CLI version pin, code targets, and rea
 
 - `"cli_version"`: optional minimum/pinned PDD CLI version checked by `pdd doctor` and `pdd prove`.
 - `"lint"`: tune built-in structural rules (`"off" | "warn" | "error"`) and ignore paths. Offline lint validates `lint` and `verify` settings.
-- `"verify": { "test": "...", "test_paths": [...], "checks": [...], "trust_files": [...] }` (`"paths"` is an alias for `"checks"`): declare repository test commands, scoped `test_paths`, glob-matched real-path verification recipes (CLI, HTTP, browser, or database), and protected `trust_files` globs reported by `pdd status` and run by `pdd prove`.
+- `"verify": { "test": "...", "test_paths": [...], "timeout_minutes": 10, "trust_files": [...], "checks": [...] }` configures repository tests, path-scoped test selection, the per-step time limit, protected harness paths, and glob-matched verification checks. `paths` is an alias for `checks`. Move any `verify.formal_command` into a `verify.checks` entry.
 
-`pdd prove` enforces merge-base trust by default (loading `pdd.json` `verify` config, `verify.trust_files`, and lint overrides from the merge base). Pass `--trust-worktree` to opt out while editing local verification recipes in your working tree; `--trust-base` is an explicit alias for the default merge-base trust mode. Every verification recipe and repository test runs under a 10-minute default wall-clock `--timeout` (accepting `1`–`120` whole minutes) with clean process-group teardown on timeout or interruption.
+`pdd prove` and `pdd prove --trust-base` read `verify`, protected harness globs in `verify.trust_files`, and lint overrides from the merge base. Use `--trust-worktree` to try local recipes or an explicit `--focused CMD`. Changes outside Prompt Space need at least one proof command even when `verify.test_paths` excludes the full suite. A step uses the explicit `--timeout`, the configured `verify.timeout_minutes`, or 10 minutes, in that order. Both timeout settings accept `1`–`120` whole minutes. On timeout or interruption, the runner tears down the process group.
 
 See [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md) and [the CLI reference](cli.md).
 
@@ -365,7 +365,11 @@ Session setup, `pdd test`, and `pdd lint --remote` share the same `PDD_MAX_JOBS`
 
 Virtual CLI and HTTP sessions report session AI call usage on stderr and in HTTP response headers (`x-pdd-ai-calls`, `x-pdd-try-used`, `x-pdd-try-remaining`, `x-pdd-try-cap`, `x-pdd-usage-source`), leaving program stdout, bodies, and exit/status codes intact. `pdd test --read CALL_ID` inspects an authenticated owner call receipt by UUID without re-executing the operation.
 
-`pdd prove --base REF --test CMD --expect TEXT` leaves your checkout untouched and executes base and head snapshots inside isolated temporary Git worktrees under the same 10-minute default wall-clock `--timeout` (`1`–`120` minutes) and clean process-group teardown on timeout or interruption (reusing unchanged local dependency directories such as `node_modules` or `.venv` via temporary symlinks unless `--setup` is passed, and cleaning up temporary worktrees on exit). Reference `verify.checks` (alias `verify.paths`) scripts by repository-relative path and list protected harness globs in `verify.trust_files` so merge-base trust covers them by default (opt out locally with `--trust-worktree`; `--trust-base` is an explicit alias); if `pdd.json` sets `verify.report`, add that generated report path to `.gitignore` so repeated `pdd prove` runs keep a clean `commit` scope.
+## Local verification and bug contrast
+
+In-place branch verification takes an advisory lock in the current worktree's Git metadata. `--isolated` uses a disposable detached worktree populated with tracked local changes. Add `--include-untracked` to include non-ignored untracked files. Treat linked dependency directories as read-only. Writes through these links affect the original installation. Reference verification scripts by repository-relative path and protect them with `verify.trust_files` for runs that use `--trust-base`.
+
+`pdd prove contrast --base REF --test CMD --expect TEXT` runs the same regression in temporary base and head worktrees. It cleans up both on exit, with a default wall-clock limit of 10 minutes per step. Use `--setup CMD` when both snapshots need their own dependency setup.
 
 ## Whole-product Prompt Interpreter
 
@@ -375,7 +379,7 @@ Verify cross-part product journeys across decoupled parts with:
 pdd test --journeys [JOURNEY] [--max-calls N] [--fresh] [--batch-timeout MIN]
 ```
 
-Cross-part journey Stories live under `user_stories/journeys/J1-<slug>.md` with paired `tests/J1.json` chaining participating part prompts via per-step `"entry_path"` and shared starting state from `contracts/seed-world.json` (`{"$seed": "contracts/seed-world.json", "set": {...}}`). Journey names match exact IDs (`J1` does not match `J10`). Run `pdd run .` to open the project interactively on the Prompt Interpreter, and run `pdd prove --base origin/main` with an unmocked cross-part `verify.paths` recipe to verify the built implementation.
+Cross-part journey Stories live under `user_stories/journeys/J1-<slug>.md` with paired `tests/J1.json` chaining participating part prompts via per-step `"entry_path"` and shared starting state from `contracts/seed-world.json` (`{"$seed": "contracts/seed-world.json", "set": {...}}`). Journey names match exact IDs (`J1` does not match `J10`). Run `pdd run .` to open the project interactively on the Prompt Interpreter, and run `pdd prove --base origin/main` with an unmocked cross-part `verify.checks` recipe to verify the built implementation.
 
 <a id="try-tools-for-your-agent"></a>
 ## Prompt Interpreter MCP tools

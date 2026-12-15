@@ -19,7 +19,7 @@ erDiagram
     VerifyPath {
         string id PK "unique verify recipe id"
         string scope "nullable integration or part scope"
-        string tier "nullable simulated real-host adversarial"
+        string tier "nullable simulated local-live real-host adversarial"
     }
     ProveReceipt {
         string schema_version "pdd.prove.v2"
@@ -95,12 +95,12 @@ Writer: prompts/cli/prove.prompt.md. One verification recipe under `verify.check
 | Field | Type | Req | Rules |
 |---|---|---|---|
 | id | text | yes | Unique identifier matching `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$`. |
-| name | text | yes | Check label; `scope: "integration"` or integration labels satisfy multi-part wiring checks. |
+| name | text | no | Check label. Defaults to the ID. |
 | when | array | yes | Non-empty repo-relative globs matching touched production surfaces. |
 | run | text | yes | Non-blank shell command executed when `when` matches. |
-| needs | array | yes | Required host capabilities (`cargo`, `node`, `npm`, `python3`); missing caps yield `Not proved` (`exit 3`). |
+| needs | array | no | Required host capabilities (`cargo`, `node`, `npm`, `python3`); missing caps yield `Not proved` (`exit 3`). |
 | scope | text | no | Optional scope tag (`integration`, `cross-part`, `journey`, `e2e`). |
-| tier | text | no | `simulated`, `real-host`, or `adversarial`. |
+| tier | text | no | `simulated`, `local-live`, `real-host`, or `adversarial`. |
 
 ### ProveReceipt
 Writer: prompts/cli/prove.prompt.md. Deterministic JSON receipt (`pdd.prove.v2`) emitted by `pdd prove` for diff-scoped verification or isolated base-vs-head bug-contrast proofs.
@@ -111,15 +111,21 @@ Writer: prompts/cli/prove.prompt.md. Deterministic JSON receipt (`pdd.prove.v2`)
 | mode | text | yes | `verify` or `bug-contrast`. |
 | outcome | text | yes | `Proved`, `Failed`, or `Not proved`. |
 | exit_code | integer | yes | `0` Proved, `1` Failed, `2` Usage, `3` Not proved. |
-| base_ref | text | yes | Base Git ref compared against current head. |
-| base_sha | text | no | 40-char merge-base commit SHA. |
-| head_sha | text | no | 40-char HEAD commit SHA. |
-| proof_scope | text | yes | `commit`, `working-tree`, or `unknown`; `--require-clean` fails closed (`exit 3`) when dirty. |
-| trust_base | bool | yes | True by default when merge-base `pdd.json` `verify`, `verify.trust_files`, and lint overrides apply (`false` under `--trust-worktree`). |
-| touched_files | array | yes | Canonical diff-scoped file paths against `base_ref`. |
+| baseRef | text | yes | Base Git ref compared against current head. |
+| baseSha | text | no | 40-char merge-base commit SHA or the exact base commit in exact contrast mode. |
+| headSha | text | no | 40-char HEAD commit SHA. |
+| proofScope | text | yes | `commit`, `working-tree`, or `unknown`; `--require-clean` fails closed (`exit 3`) when dirty. |
+| trustMode | text | no | `base` by default or with `--trust-base`. `worktree` only with `--trust-worktree`. Applies to branch verification. |
+| touchedFiles | array | yes | Canonical diff-scoped file paths against `base_ref`. |
 | checks | array | yes | Executed [VerifyPath](#verifypath) outcomes, exit codes, durations, and proof tiers. |
+| timeoutMinutes | integer | no | Per-step wall-clock limit selected for branch verification. |
+| isolated | bool | no | True when branch isolation was requested, including lint-only runs. |
+| lockWaitMs | integer | no | Milliseconds spent waiting for the worktree lock, zero for uncontended or isolated verification. |
+| summary | text | no | `Lint clean · no code files changed` for successful prompt-only proof. |
+| liveTestRunbook | text | no | `.pdd/live-test.md` when the runbook exists. |
+| test | object | no | Selected test command, exit code, duration, and execution summary. |
 | lint | object | yes | Offline lint `{ ok, errors, warnings }` summarized from [LintFinding](#lintfinding). |
-| not_proved_reasons | array | yes | Coded reasons whenever `outcome` is `Not proved`. |
+| notProvedReasons | array | yes | Coded reasons whenever `outcome` is `Not proved`. |
 
 ## Messages
 

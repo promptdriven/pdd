@@ -93,7 +93,7 @@ A person asks for root help, focused command help, `help all`, or `help promptin
   - `pdd update --help` and `pdd upgrade --help` show `pdd update` and `cargo install --locked --git https://github.com/promptdriven/pdd`.
   - `pdd test --help` lists `pdd test [STORY...]`, `pdd test --target code`, `pdd test --files`, `pdd test --read`, `pdd test --screen`, `Prompt Interpreter`, and `pdd test --help --all`.
   - `pdd lint --help` lists `pdd lint [TARGET...]`, `pdd lint --ai`, `pdd lint --graph`, `--fail-on-warning`, and `--max-warnings <N>`; `pdd lint --help --all` states that `pdd lint --remote` runs hosted `Prompt Interpreter` cross-prompt lint with `0 AI calls`.
-  - `pdd draw --help` shows `Usage: pdd draw` and `--check`; `pdd prove --help` shows `Usage: pdd prove` and `--base REF`.
+  - `pdd draw --help` shows `Usage: pdd draw` and `--check`; `pdd prove --help` shows `Usage: pdd prove`, `--base REF`, `--isolated`, and `pdd prove contrast`. Both contrast forms reject verify-only flags with exit `2`.
   - `pdd run --help` and `pdd . --help` show `pdd run [options] <PROMPT.md|STORY|.> [args...]`, `Prompt Interpreter`, and `gh sign-in`.
 
 For example: requesting the `prompting` topic under install folder `/opt/pdd` prints `/opt/pdd/skills/pdd/SKILL.md` and `/opt/pdd/skills/pdd/references/prompting.md`, while root help omits `/skills/pdd/SKILL.md`.

@@ -4,7 +4,7 @@
 //! - Diff-scoped offline lint
 //! - `verify.checks[]` & alias `verify.paths[]`, declarative `tier` metadata, `verify.test_paths`, `verify.formal_command`
 //! - Clean `--focused` (bare) and `--focused <cmd>` execution
-//! - Default merge-base trust (`--trust-base` explicit alias; `--trust-worktree` opt-out that still refuses `Proved` on untrusted `verify` / `trust_files`)
+//! - Merge-base trust by default and explicit working-tree opt-in
 //! - `--require-clean` & dirty-worktree warnings
 //! - Wall-clock timeout, exit `126/127`, and signal (`128+N`) classification
 //! - Bug-contrast mode with `--exact-base` / `--no-overlay` (`#3941`) and `--expect-match`
@@ -13,7 +13,7 @@ use pdd_prove::{
     run_prove_with_options, ProveOptions, ProveOutput, ProveRequest, EXIT_FAILED, EXIT_NOT_PROVED,
     EXIT_PROVED, EXIT_USAGE, OUTCOME_FAILED, OUTCOME_PROVED,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -75,6 +75,18 @@ fn prove(root: &Path, opts: ProveOptions) -> ProveOutput {
         env: &env,
     };
     run_prove_with_options(&req, &opts)
+}
+
+fn assert_reason(receipt: &Value, code: &str) {
+    assert!(
+        receipt["notProvedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|reason| reason.contains(code)),
+        "missing {code} in {receipt}"
+    );
 }
 
 #[test]
@@ -247,10 +259,7 @@ fn verify_test_paths_skips_repo_test_when_no_touched_files_match() {
     assert_eq!(out.exit_code, EXIT_PROVED);
     let rec = out.receipt.unwrap();
     assert!(rec["test"].is_null());
-    assert_eq!(
-        rec["testSkippedReason"],
-        json!("no touched files matched verify.test_paths")
-    );
+    assert_eq!(rec["summary"], json!("Lint clean · no code files changed"));
 
     // Editing a file matching `verify.test_paths` runs `verify.test` (which exits 42 -> Failed).
     write_file(repo.path(), "crates/lib.rs", "fn a() { let _ = 1; }\n");
@@ -263,11 +272,15 @@ fn verify_test_paths_skips_repo_test_when_no_touched_files_match() {
 }
 
 #[test]
-fn focused_requires_evidence_for_changed_tests_and_allows_explicit_focused_cmd() {
+fn focused_runs_matched_checks_or_an_explicit_local_command() {
     let repo = make_repo(&[
         (
             "pdd.json",
-            r#"{"verify":{"test":"exit 99","checks":[{"id":"src-check","when":["src/**"],"run":"true"}]}}"#,
+            r#"{"verify":{"test":"exit 99","checks":[{"id":"src-check","when":["src/**","tests/**"],"run":"sh scripts/run_tests.sh"}]}}"#,
+        ),
+        (
+            "scripts/run_tests.sh",
+            "#!/bin/sh\necho wrapper-ran > wrapper.txt\n",
         ),
         ("src/app.py", "x = 1\n"),
         ("tests/test_app.py", "def test_a(): pass\n"),
@@ -282,180 +295,96 @@ fn focused_requires_evidence_for_changed_tests_and_allows_explicit_focused_cmd()
     git(repo.path(), &["add", "-A"]);
     git(repo.path(), &["commit", "-q", "-m", "update app and test"]);
 
-    // 1. Bare `--focused` MUST fail closed (exit 3) when a changed test file is skipped
-    //    and no executed check covers it (even if `src-check` passed).
-    let out_bare = prove(
+    let bare = prove(
         repo.path(),
         ProveOptions {
             focused: true,
             ..Default::default()
         },
     );
-    assert_eq!(out_bare.exit_code, EXIT_NOT_PROVED);
-    let rec_bare = out_bare.receipt.unwrap();
-    assert!(rec_bare["test"].is_null());
+    assert_eq!(bare.exit_code, EXIT_PROVED, "{:?}", bare.receipt);
+    let rec = bare.receipt.unwrap();
+    assert!(rec["test"].is_null());
+    assert_eq!(rec["checks"].as_array().unwrap().len(), 1);
     assert_eq!(
-        rec_bare["unverifiedChangedTests"],
-        json!(["tests/test_app.py"])
+        rec["checks"][0]["matchedFiles"],
+        json!(["src/app.py", "tests/test_app.py"])
     );
-    assert!(rec_bare["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r
-            .as_str()
-            .unwrap_or("")
-            .contains("[unverified-changed-tests]")));
+    assert_eq!(rec["checks"][0]["run"], json!("sh scripts/run_tests.sh"));
+    assert_eq!(rec["checks"][0]["exitCode"], json!(0));
+    assert_eq!(
+        fs::read_to_string(repo.path().join("wrapper.txt"))
+            .unwrap()
+            .trim(),
+        "wrapper-ran"
+    );
 
-    // 2. Under default merge-base trust (and explicit `--trust-base`), custom `--focused <cmd>`
-    //    overrides are rejected fail-closed.
-    for opts in [
+    let focused_command = "echo custom-ran > custom.txt";
+    let strict = prove(
+        repo.path(),
         ProveOptions {
             focused: true,
-            focused_command: Some("true".to_string()),
-            ..Default::default()
-        },
-        ProveOptions {
-            focused: true,
-            focused_command: Some("true".to_string()),
+            focused_command: Some(focused_command.to_string()),
             trust_base: true,
             ..Default::default()
         },
-    ] {
-        let out_tb_cmd = prove(repo.path(), opts);
-        assert_eq!(out_tb_cmd.exit_code, EXIT_NOT_PROVED);
-        assert!(out_tb_cmd.receipt.unwrap()["notProvedReasons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r
-                .as_str()
-                .unwrap_or("")
-                .contains("[trust-base-focused-command]")));
-    }
+    );
+    assert_eq!(strict.exit_code, EXIT_NOT_PROVED);
+    let rec = strict.receipt.unwrap();
+    assert!(rec["test"].is_null());
+    assert_reason(&rec, "[trust-base-focused-command]");
+    assert!(!repo.path().join("custom.txt").exists());
 
-    // 3. Explicit `--trust-worktree --focused <cmd>` runs the developer's command cleanly
-    //    without shell lexing for local iteration.
-    let out_cmd = prove(
+    {
+        let trust_worktree = true;
+        let local = prove(
+            repo.path(),
+            ProveOptions {
+                focused: true,
+                focused_command: Some(focused_command.to_string()),
+                trust_worktree,
+                ..Default::default()
+            },
+        );
+        assert_eq!(local.exit_code, EXIT_PROVED, "{:?}", local.receipt);
+        let rec = local.receipt.unwrap();
+        assert_eq!(rec["test"]["command"], json!(focused_command));
+        assert_eq!(rec["test"]["focused"], json!(true));
+        assert_eq!(rec["test"]["exitCode"], json!(0));
+        assert_eq!(rec["trustMode"], json!("worktree"));
+        assert_eq!(rec["trustWorktree"], json!(trust_worktree));
+        assert_eq!(
+            fs::read_to_string(repo.path().join("custom.txt"))
+                .unwrap()
+                .trim(),
+            "custom-ran"
+        );
+        fs::remove_file(repo.path().join("custom.txt")).unwrap();
+    }
+}
+
+#[test]
+fn focused_without_matches_reports_that_no_check_ran() {
+    let repo = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"verify":{"test":"exit 99","checks":[{"id":"ui-only","when":["ui/**"],"run":"exit 98"}]}}"#,
+        ),
+        ("src/app.py", "x = 1\n"),
+    ]);
+    write_file(repo.path(), "src/app.py", "x = 2\n");
+    let out = prove(
         repo.path(),
         ProveOptions {
             focused: true,
-            focused_command: Some("echo running-custom-wrapper && true".to_string()),
-            trust_worktree: true,
             ..Default::default()
         },
     );
-    assert_eq!(
-        out_cmd.exit_code, EXIT_PROVED,
-        "receipt={:?}",
-        out_cmd.receipt
-    );
-    let rec_cmd = out_cmd.receipt.unwrap();
-    assert_eq!(rec_cmd["test"]["focused"], json!(true));
-    assert_eq!(rec_cmd["test"]["ok"], json!(true));
-    assert_eq!(rec_cmd["trustBase"], json!(false));
-    assert_eq!(rec_cmd["trustWorktree"], json!(true));
-
-    // 4a. A no-op check (`"run": "true"`) whose `when` globs match `tests/test_app.py` MUST NOT
-    //     count as verifying the changed test file under bare `--focused`!
-    let noop_repo = make_repo(&[
-        (
-            "pdd.json",
-            r#"{"verify":{"test":"exit 99","checks":[{"id":"src-and-tests","when":["src/**","tests/**"],"run":"true"}]}}"#,
-        ),
-        ("src/app.py", "x = 1\n"),
-        ("tests/test_app.py", "def test_a(): pass\n"),
-    ]);
-    git(noop_repo.path(), &["checkout", "-q", "-b", "feat"]);
-    write_file(noop_repo.path(), "src/app.py", "x = 2\n");
-    write_file(
-        noop_repo.path(),
-        "tests/test_app.py",
-        "def test_a(): assert 1 == 1\n",
-    );
-    git(noop_repo.path(), &["add", "-A"]);
-    git(
-        noop_repo.path(),
-        &["commit", "-q", "-m", "update app and test"],
-    );
-    let out_noop = prove(
-        noop_repo.path(),
-        ProveOptions {
-            focused: true,
-            ..Default::default()
-        },
-    );
-    assert_eq!(out_noop.exit_code, EXIT_NOT_PROVED);
-    let rec_noop = out_noop.receipt.unwrap();
-    assert_eq!(
-        rec_noop["unverifiedChangedTests"],
-        json!(["tests/test_app.py"])
-    );
-    assert!(rec_noop["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r
-            .as_str()
-            .unwrap_or("")
-            .contains("[unverified-changed-tests]")));
-
-    // 4b. When a real test-executing check on merge-base explicitly covers `tests/test_app.py`,
-    //     bare `--focused` proves.
-    let covered_repo = make_repo(&[
-        (
-            "pdd.json",
-            r#"{"verify":{"test":"exit 99","checks":[{"id":"src-and-tests","when":["src/**","tests/**"],"run":"sh scripts/run_tests.sh"}]}}"#,
-        ),
-        ("scripts/run_tests.sh", "#!/bin/sh\nexit 0\n"),
-        ("src/app.py", "x = 1\n"),
-        ("tests/test_app.py", "def test_a(): pass\n"),
-    ]);
-    git(covered_repo.path(), &["checkout", "-q", "-b", "feat"]);
-    write_file(covered_repo.path(), "src/app.py", "x = 2\n");
-    write_file(
-        covered_repo.path(),
-        "tests/test_app.py",
-        "def test_a(): assert 1 == 1\n",
-    );
-    git(covered_repo.path(), &["add", "-A"]);
-    git(
-        covered_repo.path(),
-        &["commit", "-q", "-m", "update app and test"],
-    );
-    let out_covered = prove(
-        covered_repo.path(),
-        ProveOptions {
-            focused: true,
-            ..Default::default()
-        },
-    );
-    assert_eq!(
-        out_covered.exit_code, EXIT_PROVED,
-        "receipt={:?}",
-        out_covered.receipt
-    );
-
-    // 5. Bare `--focused` with zero matched checks on changed code fails closed.
-    let none_repo = make_repo(&[
-        (
-            "pdd.json",
-            r#"{"verify":{"test":"true","checks":[{"id":"ui-only","when":["ui/**"],"run":"true"}]}}"#,
-        ),
-        ("src/app.py", "x = 1\n"),
-    ]);
-    git(none_repo.path(), &["checkout", "-q", "-b", "feat"]);
-    write_file(none_repo.path(), "src/app.py", "x = 2\n");
-    git(none_repo.path(), &["add", "-A"]);
-    git(none_repo.path(), &["commit", "-q", "-m", "update app"]);
-    let out_none = prove(
-        none_repo.path(),
-        ProveOptions {
-            focused: true,
-            ..Default::default()
-        },
-    );
-    assert_eq!(out_none.exit_code, EXIT_NOT_PROVED);
+    assert_eq!(out.exit_code, EXIT_NOT_PROVED);
+    let rec = out.receipt.unwrap();
+    assert!(rec["test"].is_null());
+    assert_eq!(rec["checks"], json!([]));
+    assert_reason(&rec, "[focused-no-checks-matched]");
 }
 
 #[test]
@@ -522,8 +451,7 @@ fn prove_runs_same_offline_lint_gate_including_story_coverage_unchecked_criteria
 }
 
 #[test]
-fn default_merge_base_trust_enforces_verify_config_and_trust_files_while_trust_worktree_refuses_proved(
-) {
+fn strict_base_trust_withholds_protected_scripts_while_local_proofs_run_them() {
     let repo = make_repo(&[
         (
             "pdd.json",
@@ -533,107 +461,63 @@ fn default_merge_base_trust_enforces_verify_config_and_trust_files_while_trust_w
         ("src/app.txt", "v1\n"),
     ]);
     git(repo.path(), &["checkout", "-q", "-b", "feat"]);
-
-    // 1. Clean edit to src/app.txt passes BOTH default and explicit `--trust-base`.
     write_file(repo.path(), "src/app.txt", "v2\n");
-    git(repo.path(), &["add", "-A"]);
-    git(repo.path(), &["commit", "-q", "-m", "edit src"]);
-    let out_clean_default = prove(repo.path(), ProveOptions::default());
-    assert_eq!(out_clean_default.exit_code, EXIT_PROVED);
-    let rec_clean = out_clean_default.receipt.unwrap();
-    assert_eq!(rec_clean["trustBase"], json!(true));
-    assert_eq!(rec_clean["trustWorktree"], json!(false));
+    git(repo.path(), &["commit", "-qam", "edit src"]);
 
-    assert_eq!(
-        prove(
+    for (trust_base, mode) in [(false, "base"), (true, "base")] {
+        let clean = prove(
             repo.path(),
             ProveOptions {
-                trust_base: true,
+                trust_base,
                 ..Default::default()
-            }
-        )
-        .exit_code,
-        EXIT_PROVED
-    );
+            },
+        );
+        assert_eq!(clean.exit_code, EXIT_PROVED);
+        let rec = clean.receipt.unwrap();
+        assert_eq!(rec["trustMode"], json!(mode));
+        assert_eq!(rec["test"]["exitCode"], json!(0));
+    }
 
-    // 2. Editing a declared `verify.trust_files` script:
-    //    - default mode (and explicit `--trust-base`) withholds execution and returns Not proved (exit 3)
-    //    - `--trust-worktree` executes locally for iteration, but STILL returns Not proved (exit 3)
     write_file(
         repo.path(),
         "scripts/test.sh",
-        "#!/bin/sh\necho tampered > ran.txt\nexit 0\n",
+        "#!/bin/sh\necho changed > ran.txt\n",
     );
-    git(repo.path(), &["add", "-A"]);
-    git(repo.path(), &["commit", "-q", "-m", "edit trusted script"]);
-
-    for opts in [
-        ProveOptions::default(),
+    git(repo.path(), &["commit", "-qam", "edit trusted script"]);
+    let strict = prove(
+        repo.path(),
         ProveOptions {
             trust_base: true,
             ..Default::default()
         },
-    ] {
-        let out_trusted = prove(repo.path(), opts);
-        assert_eq!(out_trusted.exit_code, EXIT_NOT_PROVED);
-        assert!(
-            !repo.path().join("ran.txt").exists(),
-            "untrusted script must not execute under default merge-base trust"
+    );
+    assert_eq!(strict.exit_code, EXIT_NOT_PROVED);
+    assert!(!repo.path().join("ran.txt").exists());
+    let rec = strict.receipt.unwrap();
+    assert_eq!(rec["trustMode"], json!("base"));
+    assert_eq!(rec["untrustedFiles"], json!(["scripts/test.sh"]));
+    assert!(rec["test"].is_null());
+    assert_reason(&rec, "[trust-base-files]");
+
+    {
+        let trust_worktree = true;
+        let local = prove(
+            repo.path(),
+            ProveOptions {
+                trust_worktree,
+                ..Default::default()
+            },
         );
-        let rec_t = out_trusted.receipt.unwrap();
-        assert_eq!(rec_t["trustBase"], json!(true));
-        assert_eq!(rec_t["trustWorktree"], json!(false));
-        assert_eq!(rec_t["untrustedFiles"], json!(["scripts/test.sh"]));
-        assert!(rec_t["notProvedReasons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r.as_str().unwrap_or("").contains("[trust-base-files]")));
+        assert_eq!(local.exit_code, EXIT_PROVED, "{:?}", local.receipt);
+        assert!(repo.path().join("ran.txt").exists());
+        let rec = local.receipt.unwrap();
+        assert_eq!(rec["trustMode"], json!("worktree"));
+        assert_eq!(rec["trustWorktree"], json!(trust_worktree));
+        assert_eq!(rec["test"]["exitCode"], json!(0));
+        fs::remove_file(repo.path().join("ran.txt")).unwrap();
     }
 
-    // Opt-out `--trust-worktree` runs locally for developer iteration, yet STILL refuses Proved.
-    let out_wt = prove(
-        repo.path(),
-        ProveOptions {
-            trust_worktree: true,
-            ..Default::default()
-        },
-    );
-    assert_eq!(
-        out_wt.exit_code, EXIT_NOT_PROVED,
-        "receipt={:?}",
-        out_wt.receipt
-    );
-    assert!(
-        repo.path().join("ran.txt").exists(),
-        "--trust-worktree should execute local command for iteration"
-    );
-    let rec_wt = out_wt.receipt.unwrap();
-    assert_eq!(rec_wt["trustBase"], json!(false));
-    assert_eq!(rec_wt["trustWorktree"], json!(true));
-    assert_eq!(rec_wt["test"]["ok"], json!(true));
-    assert_eq!(rec_wt["untrustedFiles"], json!(["scripts/test.sh"]));
-    assert!(rec_wt["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r.as_str().unwrap_or("").contains("[trust-worktree-files]")));
-
-    // 3. Editing `pdd.json` `verify` fails closed under default, `--trust-base`, and `--trust-worktree`.
-    write_file(repo.path(), "pdd.json", r#"{"verify":{"test":"true"}}"#);
-    let out_cfg = prove(repo.path(), ProveOptions::default());
-    assert_eq!(out_cfg.exit_code, EXIT_NOT_PROVED);
-    assert!(out_cfg.receipt.unwrap()["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r
-            .as_str()
-            .unwrap_or("")
-            .contains("[trust-base-verify-config]")));
-
-    // 4. Combining `--trust-base` and `--trust-worktree` is rejected with exit 2 (usage error).
-    let out_conflict = prove(
+    let conflict = prove(
         repo.path(),
         ProveOptions {
             trust_base: true,
@@ -641,9 +525,9 @@ fn default_merge_base_trust_enforces_verify_config_and_trust_files_while_trust_w
             ..Default::default()
         },
     );
-    assert_eq!(out_conflict.exit_code, EXIT_USAGE);
-    assert_eq!(out_conflict.outcome, OUTCOME_FAILED);
-    assert!(out_conflict.receipt.is_none());
+    assert_eq!(conflict.exit_code, EXIT_USAGE);
+    assert_eq!(conflict.outcome, OUTCOME_FAILED);
+    assert!(conflict.receipt.is_none());
 }
 
 #[test]
@@ -989,7 +873,7 @@ fn bug_contrast_require_clean_and_setup_failure() {
 }
 
 #[test]
-fn focused_rejects_cargo_lib_doc_and_non_test_checks_for_changed_rust_integration_tests() {
+fn focused_runs_declared_cargo_commands_without_inferring_test_coverage() {
     let fake_bin = TempDir::new().unwrap();
     let fake_cargo = fake_bin.path().join("cargo");
     fs::write(&fake_cargo, "#!/bin/sh\nexit 0\n").unwrap();
@@ -1048,57 +932,37 @@ fn focused_rejects_cargo_lib_doc_and_non_test_checks_for_changed_rust_integratio
         ("clippy", "cargo clippy --workspace --all-targets"),
         ("check", "cargo check --workspace --tests"),
         (
-            "mismatched-target",
+            "other-target",
             "cargo test --locked -p demo --test other_suite",
         ),
-    ] {
-        let cfg = format!(
-            r#"{{"verify":{{"test":"exit 99","checks":[{{"id":"chk","when":["crates/**"],"run":"{cmd}"}}]}}}}"#
-        );
-        let out = run_focused(&cfg);
-        assert_eq!(
-            out.exit_code, EXIT_NOT_PROVED,
-            "{label} (`{cmd}`) must not verify changed integration test: {:?}",
-            out.receipt
-        );
-        let rec = out.receipt.unwrap();
-        assert_eq!(
-            rec["unverifiedChangedTests"],
-            json!(["crates/demo/tests/integration.rs"]),
-            "{label}"
-        );
-        assert!(
-            rec["notProvedReasons"].as_array().unwrap().iter().any(|r| r
-                .as_str()
-                .unwrap_or("")
-                .contains("[unverified-changed-tests]")),
-            "{label}: {:?}",
-            rec["notProvedReasons"]
-        );
-    }
-
-    for (label, cmd) in [
         (
             "matching-target",
             "cargo test --locked -p demo --test integration",
         ),
-        ("full-workspace", "cargo test --locked --workspace"),
+        ("workspace", "cargo test --locked --workspace"),
     ] {
-        let cfg = format!(
-            r#"{{"verify":{{"test":"exit 99","checks":[{{"id":"chk","when":["crates/**"],"run":"{cmd}"}}]}}}}"#
-        );
-        let out = run_focused(&cfg);
+        let cfg = json!({"verify": {"test": "exit 99", "checks": [
+            {"id": "chk", "when": ["crates/**"], "run": cmd}
+        ]}});
+        let out = run_focused(&cfg.to_string());
+        assert_eq!(out.exit_code, EXIT_PROVED, "{label}: {:?}", out.receipt);
+        let rec = out.receipt.unwrap();
+        assert!(rec["test"].is_null(), "{label}: {rec}");
+        let checks = rec["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 1, "{label}: {rec}");
+        assert_eq!(checks[0]["run"], json!(cmd), "{label}");
+        assert_eq!(checks[0]["exitCode"], json!(0), "{label}");
         assert_eq!(
-            out.exit_code, EXIT_PROVED,
-            "{label} (`{cmd}`) should verify changed integration test: {:?}",
-            out.receipt
+            checks[0]["matchedFiles"],
+            json!(["crates/demo/tests/integration.rs"]),
+            "{label}"
         );
+        assert!(checks[0]["durationMs"].is_number(), "{label}: {rec}");
     }
 }
 
 #[test]
-fn focused_rejects_uncovered_code_files_and_deleted_test_files() {
-    // 1. Editing matched `src/a.py` + unmatched `src/b.py` must return NotProved under bare `--focused`.
+fn focused_matches_declared_paths_even_with_unmatched_changes_and_deletions() {
     let repo = make_repo(&[
         (
             "pdd.json",
@@ -1123,22 +987,17 @@ fn focused_rejects_uncovered_code_files_and_deleted_test_files() {
     );
     assert_eq!(
         out_partial.exit_code, EXIT_NOT_PROVED,
-        "receipt={:?}",
+        "{:?}",
         out_partial.receipt
     );
-    let rec_p = out_partial.receipt.unwrap();
-    assert_eq!(rec_p["uncoveredFocusedFiles"], json!(["src/b.py"]));
-    assert!(rec_p["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r
-            .as_str()
-            .unwrap_or("")
-            .contains("[focused-uncovered-files]")));
+    let rec = out_partial.receipt.unwrap();
+    assert!(rec["test"].is_null());
+    assert_eq!(rec["touchedFiles"], json!(["src/a.py", "src/b.py"]));
+    assert_eq!(rec["checks"][0]["matchedFiles"], json!(["src/a.py"]));
+    assert_eq!(rec["checks"][0]["exitCode"], json!(0));
+    assert_reason(&rec, "[uncovered-files]");
+    assert_reason(&rec, "src/b.py");
 
-    // 2. A commit that ONLY deletes a test file MUST NOT pass bare `--focused` as Proved,
-    //    even if a check matches `tests/**`.
     let del_repo = make_repo(&[
         (
             "pdd.json",
@@ -1159,23 +1018,17 @@ fn focused_rejects_uncovered_code_files_and_deleted_test_files() {
         },
     );
     assert_eq!(
-        out_del_focused.exit_code, EXIT_NOT_PROVED,
-        "deleting a test file must fail closed under bare --focused: {:?}",
+        out_del_focused.exit_code, EXIT_PROVED,
+        "{:?}",
         out_del_focused.receipt
     );
-    let rec_d = out_del_focused.receipt.unwrap();
+    let rec = out_del_focused.receipt.unwrap();
+    assert!(rec["test"].is_null());
     assert_eq!(
-        rec_d["unverifiedChangedTests"],
+        rec["checks"][0]["matchedFiles"],
         json!(["tests/test_app.py"])
     );
-    assert!(rec_d["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r
-            .as_str()
-            .unwrap_or("")
-            .contains("[unverified-changed-tests]")));
+    assert_eq!(rec["checks"][0]["exitCode"], json!(0));
 
     // Running full `pdd prove` (without `--focused`) executes `verify.test` and proves.
     let out_del_full = prove(del_repo.path(), ProveOptions::default());
@@ -1184,6 +1037,7 @@ fn focused_rejects_uncovered_code_files_and_deleted_test_files() {
         "receipt={:?}",
         out_del_full.receipt
     );
+    assert_eq!(out_del_full.receipt.unwrap()["test"]["exitCode"], json!(0));
 }
 
 #[test]
@@ -1262,10 +1116,7 @@ fn invalid_and_unreadable_pdd_json_fail_closed_with_and_without_trust_base() {
         "invalid pdd.json must not execute fallback repo tests"
     );
 
-    // 2. Invalid JSON on merge-base, even when fixed in working tree, fails closed under default
-    //    merge-base trust AND explicit `--trust-base`, reporting merge-base `active_verify.errors()`.
-    //    Under `--trust-worktree`, it executes the branch command for local iteration but STILL
-    //    returns `Not proved` because merge-base `pdd.json` is invalid.
+    // A branch can repair invalid base config for local use. Strict trust still refuses execution.
     write_file(
         invalid_repo.path(),
         "pdd.json",
@@ -1277,67 +1128,45 @@ fn invalid_and_unreadable_pdd_json_fail_closed_with_and_without_trust_base() {
         &["commit", "-q", "-m", "fix pdd.json in branch"],
     );
 
-    for opts in [
-        ProveOptions::default(),
+    let strict = prove(
+        invalid_repo.path(),
         ProveOptions {
             trust_base: true,
             ..Default::default()
         },
-    ] {
-        let out_inv_tb = prove(invalid_repo.path(), opts);
-        assert_eq!(
-            out_inv_tb.exit_code, EXIT_FAILED,
-            "receipt={:?}",
-            out_inv_tb.receipt
-        );
-        let rec_inv_tb = out_inv_tb.receipt.unwrap();
-        assert!(rec_inv_tb["test"].is_null());
-        assert!(
-            rec_inv_tb["configErrors"]
-                .as_array()
-                .is_some_and(|errs| errs
-                    .iter()
-                    .any(|e| e.as_str().unwrap_or("").contains("invalid JSON"))),
-            "expected merge-base invalid JSON error in configErrors: {rec_inv_tb:?}"
-        );
-        assert!(rec_inv_tb["notProvedReasons"]
+    );
+    assert_eq!(strict.exit_code, EXIT_FAILED, "{:?}", strict.receipt);
+    let rec = strict.receipt.unwrap();
+    assert!(rec["test"].is_null());
+    assert!(
+        rec["configErrors"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|r| r
-                .as_str()
-                .unwrap_or("")
-                .contains("[trust-base-verify-config]")));
-        assert!(
-            !invalid_repo.path().join("ran_fallback.txt").exists(),
-            "invalid merge-base pdd.json must not execute commands under merge-base trust"
+            .filter_map(Value::as_str)
+            .any(|error| error.contains("invalid JSON")),
+        "{rec}"
+    );
+    assert_reason(&rec, "[trust-base-verify-config]");
+    assert!(!invalid_repo.path().join("ran_fallback.txt").exists());
+
+    {
+        let trust_worktree = true;
+        let local = prove(
+            invalid_repo.path(),
+            ProveOptions {
+                trust_worktree,
+                ..Default::default()
+            },
         );
+        assert_eq!(local.exit_code, EXIT_PROVED, "{:?}", local.receipt);
+        assert_eq!(local.receipt.unwrap()["test"]["exitCode"], json!(0));
+        let marker = invalid_repo.path().join("ran_fallback.txt");
+        assert!(marker.exists());
+        fs::remove_file(marker).unwrap();
     }
 
-    let out_inv_wt = prove(
-        invalid_repo.path(),
-        ProveOptions {
-            trust_worktree: true,
-            ..Default::default()
-        },
-    );
-    assert_eq!(
-        out_inv_wt.exit_code, EXIT_NOT_PROVED,
-        "receipt={:?}",
-        out_inv_wt.receipt
-    );
-    assert!(invalid_repo.path().join("ran_fallback.txt").exists());
-    assert!(out_inv_wt.receipt.unwrap()["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r
-            .as_str()
-            .unwrap_or("")
-            .contains("[trust-worktree-verify-config]")));
-
-    // 3. Unreadable `pdd.json` (non-UTF8 bytes, cross-platform) fails closed under default
-    //    merge-base trust AND under `--trust-worktree`, never falling back to `detect_repo_test_command`.
+    // Non-UTF-8 configuration must fail closed before an auto-detected package script can run.
     let bad_utf8_repo = make_repo(&[
         (
             "package.json",
@@ -1356,53 +1185,7 @@ fn invalid_and_unreadable_pdd_json_fail_closed_with_and_without_trust_base() {
     git(bad_utf8_repo.path(), &["add", "src/app.txt"]);
     git(bad_utf8_repo.path(), &["commit", "-q", "-m", "edit src"]);
 
-    let out_bin_default = prove(bad_utf8_repo.path(), ProveOptions::default());
-    assert!(
-        matches!(out_bin_default.exit_code, EXIT_FAILED | EXIT_NOT_PROVED),
-        "unreadable binary pdd.json under default merge-base trust must fail closed: {:?}",
-        out_bin_default.receipt
-    );
-    let rec_bin_default = out_bin_default.receipt.unwrap();
-    assert!(rec_bin_default["test"].is_null());
-    assert!(rec_bin_default["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r
-            .as_str()
-            .unwrap_or("")
-            .contains("[trust-base-verify-config]")));
-    assert!(
-        !bad_utf8_repo.path().join("ran_fallback.txt").exists(),
-        "unreadable pdd.json must not fall back to detect_repo_test_command"
-    );
-
-    let out_bin_wt = prove(
-        bad_utf8_repo.path(),
-        ProveOptions {
-            trust_worktree: true,
-            ..Default::default()
-        },
-    );
-    assert!(
-        matches!(out_bin_wt.exit_code, EXIT_FAILED | EXIT_NOT_PROVED),
-        "unreadable binary pdd.json under --trust-worktree must fail closed: {:?}",
-        out_bin_wt.receipt
-    );
-    let rec_bin_wt = out_bin_wt.receipt.unwrap();
-    assert!(rec_bin_wt["test"].is_null());
-    assert!(rec_bin_wt["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r
-            .as_str()
-            .unwrap_or("")
-            .contains("[verify-config-unreadable]")));
-    assert!(
-        !bad_utf8_repo.path().join("ran_fallback.txt").exists(),
-        "unreadable pdd.json must not fall back to detect_repo_test_command"
-    );
+    assert_unreadable_config_blocks_runner(bad_utf8_repo.path());
 
     // 4. Unreadable `pdd.json` (symlink refused by safe reader) fails closed under default,
     //    `--trust-base`, and `--trust-worktree` (never falls back to `detect_repo_test_command`).
@@ -1427,191 +1210,106 @@ fn invalid_and_unreadable_pdd_json_fail_closed_with_and_without_trust_base() {
         git(sym_repo.path(), &["add", "src/app.txt"]);
         git(sym_repo.path(), &["commit", "-q", "-m", "edit src"]);
 
-        for opts in [
-            ProveOptions::default(),
+        assert_unreadable_config_blocks_runner(sym_repo.path());
+    }
+}
+
+fn assert_unreadable_config_blocks_runner(root: &Path) {
+    for (opts, reason) in [
+        (ProveOptions::default(), "[trust-base-verify-config]"),
+        (
             ProveOptions {
                 trust_base: true,
                 ..Default::default()
             },
-        ] {
-            let out_unr_tb = prove(sym_repo.path(), opts);
-            assert!(
-                matches!(out_unr_tb.exit_code, EXIT_FAILED | EXIT_NOT_PROVED),
-                "unreadable merge-base pdd.json under merge-base trust must fail closed: {:?}",
-                out_unr_tb.receipt
-            );
-            let rec_unr_tb = out_unr_tb.receipt.unwrap();
-            assert!(rec_unr_tb["test"].is_null());
-            assert!(rec_unr_tb["notProvedReasons"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| r
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("[trust-base-verify-config]")));
-            assert!(!sym_repo.path().join("ran_fallback.txt").exists());
-        }
-
-        let out_unr_wt = prove(
-            sym_repo.path(),
+            "[trust-base-verify-config]",
+        ),
+        (
             ProveOptions {
                 trust_worktree: true,
                 ..Default::default()
             },
-        );
+            "[verify-config-unreadable]",
+        ),
+    ] {
+        let out = prove(root, opts);
         assert!(
-            matches!(out_unr_wt.exit_code, EXIT_FAILED | EXIT_NOT_PROVED),
-            "unreadable symlink pdd.json under --trust-worktree must fail closed: {:?}",
-            out_unr_wt.receipt
+            matches!(out.exit_code, EXIT_FAILED | EXIT_NOT_PROVED),
+            "{:?}",
+            out.receipt
         );
-        let rec_unr_wt = out_unr_wt.receipt.unwrap();
-        assert!(rec_unr_wt["test"].is_null());
-        assert!(rec_unr_wt["notProvedReasons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r
-                .as_str()
-                .unwrap_or("")
-                .contains("[verify-config-unreadable]")));
-        assert!(
-            !sym_repo.path().join("ran_fallback.txt").exists(),
-            "unreadable pdd.json must not fall back to detect_repo_test_command"
-        );
+        let rec = out.receipt.unwrap();
+        assert!(rec["test"].is_null());
+        assert_reason(&rec, reason);
+        assert!(!root.join("ran_fallback.txt").exists());
     }
 }
 
 #[test]
-fn default_merge_base_trust_blocks_pdd_json_verify_tampering_and_trust_worktree_refuses_proved() {
-    // Opus exact tamper regression: base commit has `verify.test = "exit 1"`,
-    // branch edits `src/app.py` AND rewrites `pdd.json` `verify.test` to `"exit 0"`.
-    let repo = make_repo(&[
-        ("pdd.json", r#"{"verify":{"test":"exit 1"}}"#),
-        ("src/app.py", "x = 1\n"),
-    ]);
-    git(repo.path(), &["checkout", "-q", "-b", "feat"]);
-    write_file(repo.path(), "src/app.py", "x = 2\n");
-    write_file(repo.path(), "pdd.json", r#"{"verify":{"test":"exit 0"}}"#);
-    git(repo.path(), &["add", "-A"]);
-    git(
-        repo.path(),
-        &["commit", "-q", "-m", "edit app and tamper pdd.json"],
-    );
+fn strict_trust_withholds_changed_and_new_verify_commands_while_local_proofs_run_them() {
+    for base_config in [
+        Some(r#"{"verify":{"test":"echo base > ran.txt && exit 1"}}"#),
+        None,
+    ] {
+        let mut files = vec![("src/app.py", "x = 1\n")];
+        files.extend(base_config.map(|cfg| ("pdd.json", cfg)));
+        let repo = make_repo(&files);
+        git(repo.path(), &["checkout", "-q", "-b", "feat"]);
+        write_file(repo.path(), "src/app.py", "x = 2\n");
+        let local_cmd = "echo branch > ran.txt";
+        write_file(
+            repo.path(),
+            "pdd.json",
+            &json!({"verify": {"test": local_cmd}}).to_string(),
+        );
+        git(repo.path(), &["add", "-A"]);
+        git(
+            repo.path(),
+            &["commit", "-q", "-m", "change verify command"],
+        );
 
-    // 1. Default `pdd prove --base main` (trust_base: false, trust_worktree: false)
-    //    MUST execute merge-base `verify.test` ("exit 1") and fail (never Proved).
-    let out_default = prove(repo.path(), ProveOptions::default());
-    assert_eq!(
-        out_default.exit_code, EXIT_FAILED,
-        "tampering pdd.json must never prove under default merge-base trust: {:?}",
-        out_default.receipt
-    );
-    let rec_def = out_default.receipt.unwrap();
-    assert_eq!(rec_def["trustBase"], json!(true));
-    assert_eq!(rec_def["trustWorktree"], json!(false));
-    assert_eq!(rec_def["test"]["command"], json!("exit 1"));
-    assert_eq!(rec_def["test"]["exitCode"], json!(1));
-    assert!(rec_def["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r
-            .as_str()
-            .unwrap_or("")
-            .contains("[trust-base-verify-config]")));
+        let strict = prove(
+            repo.path(),
+            ProveOptions {
+                trust_base: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(strict.exit_code, EXIT_NOT_PROVED, "{:?}", strict.receipt);
+        let rec = strict.receipt.unwrap();
+        assert_eq!(rec["trustMode"], json!("base"));
+        assert!(rec["test"].is_null());
+        assert_reason(&rec, "[trust-base-verify-config]");
+        assert!(!repo.path().join("ran.txt").exists());
 
-    // 2. Explicit `--trust-worktree` executes working-tree `"exit 0"` for local iteration,
-    //    but STILL returns Not proved (exit 3) because working-tree `verify` differs from base.
-    let out_wt = prove(
-        repo.path(),
-        ProveOptions {
-            trust_worktree: true,
-            ..Default::default()
-        },
-    );
-    assert_eq!(
-        out_wt.exit_code, EXIT_NOT_PROVED,
-        "--trust-worktree with tampered verify must return NotProved: {:?}",
-        out_wt.receipt
-    );
-    let rec_wt = out_wt.receipt.unwrap();
-    assert_eq!(rec_wt["trustBase"], json!(false));
-    assert_eq!(rec_wt["trustWorktree"], json!(true));
-    assert_eq!(rec_wt["test"]["command"], json!("exit 0"));
-    assert_eq!(rec_wt["test"]["ok"], json!(true));
-    assert!(rec_wt["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r
-            .as_str()
-            .unwrap_or("")
-            .contains("[trust-worktree-verify-config]")));
-
-    // 3. Base has NO `pdd.json` and branch adds a brand-new `pdd.json`:
-    //    - default refuses to execute untrusted branch `pdd.json` and returns NotProved
-    //    - `--trust-worktree` runs the new config locally but STILL returns NotProved
-    let fresh_repo = make_repo(&[("src/app.py", "x = 1\n")]);
-    git(fresh_repo.path(), &["checkout", "-q", "-b", "add-pdd"]);
-    write_file(
-        fresh_repo.path(),
-        "pdd.json",
-        r#"{"verify":{"test":"touch ran_branch_cfg.txt"}}"#,
-    );
-    write_file(fresh_repo.path(), "src/app.py", "x = 2\n");
-    git(fresh_repo.path(), &["add", "-A"]);
-    git(
-        fresh_repo.path(),
-        &["commit", "-q", "-m", "add branch-only pdd.json"],
-    );
-
-    let out_new_default = prove(fresh_repo.path(), ProveOptions::default());
-    assert_eq!(
-        out_new_default.exit_code, EXIT_NOT_PROVED,
-        "receipt={:?}",
-        out_new_default.receipt
-    );
-    assert!(
-        !fresh_repo.path().join("ran_branch_cfg.txt").exists(),
-        "branch-only pdd.json must not execute under default merge-base trust"
-    );
-    assert!(out_new_default.receipt.unwrap()["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r
-            .as_str()
-            .unwrap_or("")
-            .contains("[trust-base-verify-config]")));
-
-    let out_new_wt = prove(
-        fresh_repo.path(),
-        ProveOptions {
-            trust_worktree: true,
-            ..Default::default()
-        },
-    );
-    assert_eq!(
-        out_new_wt.exit_code, EXIT_NOT_PROVED,
-        "receipt={:?}",
-        out_new_wt.receipt
-    );
-    assert!(fresh_repo.path().join("ran_branch_cfg.txt").exists());
-    assert!(out_new_wt.receipt.unwrap()["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r
-            .as_str()
-            .unwrap_or("")
-            .contains("[trust-worktree-verify-config]")));
+        {
+            let trust_worktree = true;
+            let local = prove(
+                repo.path(),
+                ProveOptions {
+                    trust_worktree,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(local.exit_code, EXIT_PROVED, "{:?}", local.receipt);
+            let rec = local.receipt.unwrap();
+            assert_eq!(rec["trustMode"], json!("worktree"));
+            assert_eq!(rec["trustWorktree"], json!(trust_worktree));
+            assert_eq!(rec["test"]["command"], json!(local_cmd));
+            assert_eq!(rec["test"]["exitCode"], json!(0));
+            assert_eq!(
+                fs::read_to_string(repo.path().join("ran.txt"))
+                    .unwrap()
+                    .trim(),
+                "branch"
+            );
+            fs::remove_file(repo.path().join("ran.txt")).unwrap();
+        }
+    }
 }
 
 #[test]
-fn uncovered_changed_code_outside_verify_test_paths_returns_not_proved() {
-    // Codex false-green #1: `verify.test_paths` matches only `src/api/**`,
-    // branch modifies `src/billing/calc.py` with zero matching `verify.checks`.
+fn paths_select_repo_tests_and_matched_checks_without_inferred_coverage() {
     let repo = make_repo(&[
         (
             "pdd.json",
@@ -1630,21 +1328,17 @@ fn uncovered_changed_code_outside_verify_test_paths_returns_not_proved() {
     git(repo.path(), &["commit", "-q", "-m", "edit billing"]);
 
     let out = prove(repo.path(), ProveOptions::default());
-    assert_eq!(
-        out.exit_code, EXIT_NOT_PROVED,
-        "uncovered production code outside verify.test_paths must NEVER prove: {:?}",
-        out.receipt
-    );
+    assert_eq!(out.exit_code, EXIT_NOT_PROVED, "{:?}", out.receipt);
+    assert_reason(out.receipt.as_ref().unwrap(), "[no-proof-commands]");
     let rec = out.receipt.unwrap();
     assert!(rec["test"].is_null());
-    assert_eq!(rec["uncoveredChangedFiles"], json!(["src/billing/calc.py"]));
-    assert!(rec["notProvedReasons"].as_array().unwrap().iter().any(|r| r
-        .as_str()
-        .unwrap_or("")
-        .contains("[uncovered-changed-files]")));
+    assert_eq!(
+        rec["testSkippedReason"],
+        json!("no touched files matched verify.test_paths")
+    );
+    assert_eq!(rec["checks"], json!([]));
+    assert_eq!(rec["touchedFiles"], json!(["src/billing/calc.py"]));
 
-    // When a matching `verify.checks` entry covers `src/billing/**`, editing ONLY `src/billing/calc.py`
-    // proves; adding an uncovered second code file `src/payments/charge.py` returns NotProved.
     let repo_with_check = make_repo(&[
         (
             "pdd.json",
@@ -1686,22 +1380,28 @@ fn uncovered_changed_code_outside_verify_test_paths_returns_not_proved() {
     let out_partial = prove(repo_with_check.path(), ProveOptions::default());
     assert_eq!(
         out_partial.exit_code, EXIT_NOT_PROVED,
-        "receipt={:?}",
+        "{:?}",
         out_partial.receipt
     );
-    let rec_partial = out_partial.receipt.unwrap();
+    let rec = out_partial.receipt.unwrap();
+    assert!(rec["test"].is_null());
     assert_eq!(
-        rec_partial["uncoveredChangedFiles"],
-        json!(["src/payments/charge.py"])
+        rec["testSkippedReason"],
+        json!("no touched files matched verify.test_paths")
     );
-    assert!(rec_partial["notProvedReasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r
-            .as_str()
-            .unwrap_or("")
-            .contains("[uncovered-changed-files]")));
+    assert_eq!(
+        rec["touchedFiles"],
+        json!(["src/billing/calc.py", "src/payments/charge.py"])
+    );
+    assert_eq!(rec["checks"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rec["checks"][0]["matchedFiles"],
+        json!(["src/billing/calc.py"])
+    );
+    assert_eq!(rec["checks"][0]["run"], json!("echo billing-ok"));
+    assert_eq!(rec["checks"][0]["exitCode"], json!(0));
+    assert_reason(&rec, "[uncovered-files]");
+    assert_reason(&rec, "src/payments/charge.py");
 }
 
 #[test]
@@ -1735,7 +1435,7 @@ fn verify_formal_command_executes_and_never_silently_skips() {
         .unwrap()
         .contains(&json!({"phase": "formal", "status": "failed"})));
 
-    // 2. Branch cannot bypass merge-base `verify.formal_command` by deleting it in `pdd.json`.
+    // Removing the formal command withholds execution under strict trust.
     write_file(
         fail_repo.path(),
         "pdd.json",
@@ -1746,12 +1446,22 @@ fn verify_formal_command_executes_and_never_silently_skips() {
         fail_repo.path(),
         &["commit", "-q", "-m", "remove formal_command"],
     );
-    let out_tamper = prove(fail_repo.path(), ProveOptions::default());
+    let out_tamper = prove(
+        fail_repo.path(),
+        ProveOptions {
+            trust_base: true,
+            ..Default::default()
+        },
+    );
     assert_eq!(
-        out_tamper.exit_code, EXIT_FAILED,
-        "removing formal_command on branch must still run merge-base formal_command: {:?}",
+        out_tamper.exit_code, EXIT_NOT_PROVED,
+        "{:?}",
         out_tamper.receipt
     );
+    let rec_tamper = out_tamper.receipt.unwrap();
+    assert!(rec_tamper["test"].is_null());
+    assert!(rec_tamper["formal"].is_null());
+    assert_reason(&rec_tamper, "[trust-base-verify-config]");
 
     // 3. Passing `verify.formal_command` executes and records receipt metadata.
     let pass_repo = make_repo(&[
@@ -1891,4 +1601,144 @@ fn prove_resolves_cli_tool_needs_on_path_and_bug_contrast_cleans_linked_dep_dir_
     );
     let rec = contrast_out.receipt.unwrap();
     assert_eq!(rec["linkedDependencyDirs"], json!(["node_modules"]));
+}
+
+#[test]
+fn audit_default_blocks_branch_config_and_keeps_hard_failures() {
+    let repo = make_repo(&[
+        ("app.py", "a = 1"),
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+    ]);
+    write_file(
+        repo.path(),
+        "pdd.json",
+        r#"{"verify":{"test":"touch ran"}}"#,
+    );
+    let out = prove(repo.path(), ProveOptions::default());
+    assert_eq!(out.exit_code, EXIT_NOT_PROVED);
+    assert_eq!(out.receipt.unwrap()["trustMode"], "base");
+    assert!(!repo.path().join("ran").exists());
+    write_file(
+        repo.path(),
+        "app.py",
+        "<<<<<<< HEAD\nconflict\n=======\nother\n>>>>>>> topic\n",
+    );
+    assert_eq!(
+        prove(repo.path(), ProveOptions::default()).exit_code,
+        EXIT_FAILED
+    );
+}
+
+#[test]
+fn audit_no_command_for_code_or_deleted_test_cannot_prove() {
+    for (path, deleted) in [
+        ("app.py", false),
+        ("page.mdx", false),
+        ("tests/test_app.py", true),
+    ] {
+        let repo = make_repo(&[
+            (path, "before"),
+            (
+                "pdd.json",
+                r#"{"verify":{"test":"true","test_paths":["other/**"]}}"#,
+            ),
+        ]);
+        if deleted {
+            fs::remove_file(repo.path().join(path)).unwrap();
+        } else {
+            write_file(repo.path(), path, "after");
+        }
+        let out = prove(
+            repo.path(),
+            ProveOptions {
+                focused: deleted,
+                ..Default::default()
+            },
+        );
+        assert_eq!(out.exit_code, EXIT_NOT_PROVED, "{path}");
+        let rec = out.receipt.unwrap();
+        assert!(rec["test"].is_null());
+        assert_eq!(rec["checks"], json!([]));
+    }
+}
+
+#[test]
+fn audit_records_are_lint_only_even_in_isolated_mode() {
+    let repo = make_repo(&[(".pdd/.gitignore", "old"), (".pdd/records/a.json", "{}")]);
+    write_file(repo.path(), ".pdd/.gitignore", "new");
+    write_file(repo.path(), ".pdd/records/a.json", "[]");
+    let out = prove(
+        repo.path(),
+        ProveOptions {
+            isolated: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(out.exit_code, EXIT_PROVED, "{:?}", out.receipt);
+    let rec = out.receipt.unwrap();
+    assert_eq!(rec["isolated"], true);
+    assert_eq!(rec["lockWaitMs"], 0);
+    assert_eq!(rec["summary"], "Lint clean · no code files changed");
+}
+
+#[test]
+fn audit_untracked_runner_inputs_block_discovery_without_expanding_scope() {
+    let repo = make_repo(&[
+        ("package.json", r#"{"scripts":{"test":"touch ran"}}"#),
+        ("app.js", "before"),
+    ]);
+    write_file(repo.path(), "app.js", "after");
+    for input in [
+        ".npmrc",
+        ".cargo/config.toml",
+        ".mvn/maven.config",
+        "jest.config.ts",
+        "tox.ini",
+        "build.gradle.kts",
+    ] {
+        write_file(repo.path(), input, "");
+        let out = prove(repo.path(), ProveOptions::default());
+        assert_eq!(out.exit_code, EXIT_NOT_PROVED, "{input}");
+        let rec = out.receipt.unwrap();
+        assert_reason(&rec, "[trust-base-test-discovery]");
+        assert_eq!(rec["touchedFiles"], json!(["app.js"]));
+        assert!(!repo.path().join("ran").exists());
+        fs::remove_file(repo.path().join(input)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_local_python_works_in_all_trust_and_isolation_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = make_repo(&[
+        ("pytest.ini", "[pytest]"),
+        ("app.py", "before"),
+        (".gitignore", ".venv/"),
+    ]);
+    write_file(repo.path(), "app.py", "after");
+    write_file(
+        repo.path(),
+        ".venv/bin/pytest",
+        "#!/bin/sh\ngrep after app.py && echo local-python\n",
+    );
+    fs::set_permissions(
+        repo.path().join(".venv/bin/pytest"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    for isolated in [false, true] {
+        for trust_worktree in [false, true] {
+            let out = prove(
+                repo.path(),
+                ProveOptions {
+                    isolated,
+                    trust_worktree,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(out.exit_code, EXIT_PROVED, "{:?}", out.receipt);
+            assert_eq!(out.receipt.unwrap()["test"]["command"], ".venv/bin/pytest");
+        }
+    }
 }

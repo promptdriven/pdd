@@ -339,6 +339,8 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         env: opts.env,
     };
     let prove_opts = ProveOptions {
+        contrast: plan.command_id == "prove.contrast",
+        isolated: has_flag(&plan.options, "--isolated"),
         focused,
         focused_command,
         include_untracked: has_flag(&plan.options, "--include-untracked"),

@@ -33,6 +33,8 @@ Coding agents follow Prompt Space rules only when their repository or global ins
 
 ## Dependencies
 
+- [Repository test command detection](prove.prompt.md#detect_repo_test_command)
+
 - [Global PDD skill installation and automatic sync](skills-install.prompt.md)
 - [RepoInstructionBlock](../../contracts/setup.md#repoinstructionblock)
 - [SetupPlan](../../contracts/setup.md#setupplan)
@@ -67,7 +69,7 @@ Targets are inspected before following symlinks. An in-repo symlink is accepted 
 
 Inspects repository manifests in fixed priority order and returns the detected language and test command, or empty values when none match.
 
-It checks manifests in order: Node (`package.json`, distinguishing TypeScript and pnpm, Yarn, Bun, or npm lockfiles, and ignoring blank or default placeholder test scripts), Python, Go, Rust, Ruby, Maven, and Gradle. **The first matching ecosystem wins, and placeholder Node test scripts are ignored.** For example: a repository with `package.json`, `tsconfig.json`, `pnpm-lock.yaml`, and a real `scripts.test` returns `{ language: "typescript", test_command: "pnpm test" }`.
+It checks manifests in order: Node (`package.json`, distinguishing TypeScript and pnpm, Yarn, Bun, or npm lockfiles, and ignoring blank or default placeholder test scripts), Python, Go, Rust, Ruby, Maven, and Gradle. **Language reporting uses the first matching manifest. Test command detection shares the same rules as branch verification.** For example: a repository with `package.json`, `tsconfig.json`, `pnpm-lock.yaml`, and a real `scripts.test` returns `{ language: "typescript", test_command: "pnpm test" }`.
 
 ### `plan_project_setup`
 

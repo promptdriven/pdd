@@ -74,7 +74,7 @@ fn retired_formal_target_keys_are_rejected_after_bad_integration_exclude() {
     assert_eq!(bad.load_status(), &VerifyLoadStatus::Invalid);
     let errors = bad.errors();
     assert!(
-        errors
+        bad.warnings()
             .iter()
             .any(|e| e.contains("integration_exclude_parts")),
         "{errors:?}"
@@ -453,4 +453,42 @@ fn detect_host_capabilities_probes_bare_cli_tools_on_path_case_insensitively() {
     negated_env.insert("PDD_CAPABILITIES".to_string(), "!cargo".to_string());
     let negated = detect_host_capabilities(&["cargo".to_string()], Some(&negated_env));
     assert_eq!(negated.checked().get("cargo"), Some(&false));
+}
+
+#[test]
+fn validates_timeout_and_compatibility_in_project_config() {
+    let config = validate_verify_config(
+        &serde_json::json!({"verify": {"timeout_minutes": 25, "paths": [
+            {"id": "legacy", "when": ["src/**"], "run": "echo legacy", "tier": "local-live"}
+        ], "formal_command": "echo formal"}}),
+        "pdd.json",
+    );
+    assert!(config.errors().is_empty());
+    assert_eq!(config.timeout_minutes(), Some(25));
+    assert_eq!(config.formal_command(), Some("echo formal"));
+    assert_eq!(config.checks()[0].tier(), Some("local-live"));
+
+    for timeout in [0, 121] {
+        let config = validate_verify_config(
+            &serde_json::json!({"verify": {"timeout_minutes": timeout}}),
+            "pdd.json",
+        );
+        assert_eq!(config.load_status(), &VerifyLoadStatus::Invalid);
+        assert!(config.errors()[0].contains("verify.timeout_minutes"));
+    }
+}
+
+#[test]
+fn retired_recipes_warn_without_disabling_active_checks_or_accepting_typos() {
+    let config = parse_verify_config(
+        Some(
+            &json!({"verify":{"test":"true","report":"proof.json","perf":[],"external":[],"mutation_command":"false","integration_exclude_parts":[]}}),
+        ),
+        "pdd.json",
+    );
+    assert_eq!(config.warnings().len(), 5);
+    assert!(config.errors().is_empty());
+    assert_eq!(config.test_cmd(), Some("true"));
+    let typo = parse_verify_config(Some(&json!({"verify":{"test_path":[]}})), "pdd.json");
+    assert_eq!(typo.load_status(), &VerifyLoadStatus::Invalid);
 }

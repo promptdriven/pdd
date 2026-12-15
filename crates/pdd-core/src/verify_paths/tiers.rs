@@ -9,6 +9,7 @@ pub fn classify_verify_path_tier(tier: Option<&str>, scope: Option<&str>) -> &'s
         match raw.trim().to_ascii_lowercase().as_str() {
             "simulated" => return "simulated",
             "real-host" => return "real-host",
+            "local-live" => return "local-live",
             "adversarial" => return "adversarial",
             _ => {}
         }
@@ -49,6 +50,8 @@ impl ProofTierGroup {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProofTiersSummary {
     simulated: ProofTierGroup,
+    #[serde(rename = "localLive", skip_serializing_if = "Option::is_none")]
+    local_live: Option<ProofTierGroup>,
     #[serde(rename = "realHost")]
     real_host: ProofTierGroup,
     adversarial: ProofTierGroup,
@@ -133,17 +136,21 @@ pub fn summarize_proof_tiers(
     path_results: &[ProofTierPathInput<'_>],
 ) -> ProofTiersSummary {
     let mut simulated_paths = Vec::new();
+    let mut local_live_paths = Vec::new();
     let mut real_host_paths = Vec::new();
     let mut adversarial_paths = Vec::new();
     for entry in path_results {
         match classify_verify_path_tier(entry.tier, entry.scope) {
             "adversarial" => adversarial_paths.push(entry),
             "simulated" => simulated_paths.push(entry),
+            "local-live" => local_live_paths.push(entry),
             _ => real_host_paths.push(entry),
         }
     }
     ProofTiersSummary {
         simulated: summarize_tier_group("simulated", test_result, &simulated_paths),
+        local_live: (!local_live_paths.is_empty())
+            .then(|| summarize_tier_group("local-live", None, &local_live_paths)),
         real_host: summarize_tier_group("real-host run", None, &real_host_paths),
         adversarial: summarize_tier_group("adversarial run", None, &adversarial_paths),
     }

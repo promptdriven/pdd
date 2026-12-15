@@ -41,7 +41,7 @@ use std::fs;
 use std::path::Path;
 
 fn is_non_suppressible_config_code(code: &str) -> bool {
-    matches!(code, "pdd-config-invalid" | "lint-config-untrusted")
+    code == "pdd-config-invalid"
 }
 
 #[derive(Debug, Clone)]
@@ -342,6 +342,7 @@ impl ProjectLintResult {
         &self.policy.severities
     }
 
+    /// Working-tree override settings ignored by the effective base policy.
     pub fn untrusted_config_overrides(&self) -> &[String] {
         &self.policy.untrusted
     }
@@ -611,25 +612,6 @@ pub fn lint_repo_project_with_svg(
     let mut raw_findings: Vec<RawFinding> = Vec::new();
     raw_findings.extend(lint_config.json_errors().iter().cloned());
     raw_findings.extend(lint_config.config_errors().iter().cloned());
-    if !lint_policy.untrusted.is_empty() {
-        raw_findings.push(RawFinding::new(
-            "pdd.json",
-            1,
-            0,
-            "lint-config-untrusted",
-            "lint config",
-            "warn",
-            format_teaching_detail(
-                &format!(
-                    "Working-tree/branch lint overrides ({}) are not yet trusted on merge base and were ignored",
-                    lint_policy.untrusted.join(", ")
-                ),
-                "Fix the underlying lint errors instead of disabling or weakening lint rules in pdd.json",
-                "pdd prove",
-            ),
-            None,
-        ));
-    }
 
     let mut broken_header_candidates: Vec<(String, usize, String)> = Vec::new();
     let mut owners_by_code: HashMap<String, Vec<String>> = HashMap::new();

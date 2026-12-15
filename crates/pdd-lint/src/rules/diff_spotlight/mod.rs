@@ -2,11 +2,7 @@
 
 mod inventory;
 
-pub use inventory::{
-    detect_shadow_binaries, find_conflict_markers, find_executable_only_markers,
-    format_shadow_binary_error_parts, match_shadow_bin_path, ConflictHit, FocusHit, ShadowBinMatch,
-    ShadowBinaryHit, SHADOW_RUNTIME_BINS,
-};
+pub use inventory::{find_conflict_markers, find_executable_only_markers, ConflictHit, FocusHit};
 
 use crate::rules::scope::DiffEntryLite;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
@@ -62,20 +58,6 @@ impl DiffErrorItem {
 
     pub fn formatted(&self) -> &str {
         &self.formatted
-    }
-}
-
-pub fn format_shadow_binary_error(
-    rel_path: &str,
-    source: Option<&str>,
-    rerun: &str,
-) -> DiffErrorItem {
-    let (path, formatted) = format_shadow_binary_error_parts(rel_path, source, rerun);
-    DiffErrorItem {
-        path,
-        line: 1,
-        code: "diff-shadow-bin".to_string(),
-        formatted,
     }
 }
 
