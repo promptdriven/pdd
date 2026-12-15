@@ -12,7 +12,7 @@ mod mock_lint;
 use pdd_core::ownership::changed_map::reminder_for_module;
 use pdd_core::ownership::git_diff::extract_diff_summary;
 use pdd_core::ownership::{
-    find_owners, find_test_prompt_violations, header_entries, header_hash_state, header_prompts,
+    find_test_prompt_violations, header_entries, header_hash_state, header_prompts,
     is_test_owned_path, is_test_prompt_path, module_content_hash, prompt_claims,
     prompt_header_hash, update_header_hash,
 };
@@ -134,20 +134,6 @@ impl Repo {
     }
 }
 
-fn bindings(modules: &[(&str, &str)]) -> String {
-    let rows: Vec<Value> = modules
-        .iter()
-        .map(|(m, p)| json!({"module": m, "prompt": p}))
-        .collect();
-    format!(
-        "{}\n",
-        serde_json::to_string_pretty(
-            &json!({"schema_version": "pdd.bindings.v1", "modules": rows})
-        )
-        .unwrap()
-    )
-}
-
 fn by_path<'a>(map: &'a Value, path: &str) -> &'a Value {
     map["modules"]
         .as_array()
@@ -181,7 +167,7 @@ fn owner_prints_text_and_json_and_refuses_paths_outside_the_repo() {
     assert_eq!(
         out,
         "src/b.mjs: prompts/b.prompt.md (header)\n\
-         src/a.mjs: no owner\n  named only in the opening sentence of prompts/a.prompt.md; add a // Prompt: header or a pdd-bindings.json entry\n\
+         src/a.mjs: no owner\n  named only in the opening sentence of prompts/a.prompt.md; add a // Prompt: header\n\
          docs/none.md: no owner\n"
     );
 
@@ -221,9 +207,9 @@ fn owner_prints_text_and_json_and_refuses_paths_outside_the_repo() {
 }
 
 #[test]
-fn owner_only_bindings_and_headers_own_files_and_other_matches_are_advisory_notes() {
+fn owner_only_headers_own_files_and_other_matches_are_advisory_notes() {
     let prose = |names: &str| {
-        format!("named only in the opening sentence of {names}; add a // Prompt: header or a pdd-bindings.json entry")
+        format!("named only in the opening sentence of {names}; add a // Prompt: header")
     };
     let mut files: Vec<(String, String)> = ["a", "b", "c"]
         .iter()
@@ -234,21 +220,13 @@ fn owner_only_bindings_and_headers_own_files_and_other_matches_are_advisory_note
             )
         })
         .collect();
-    let binding_doc = json!({"schema_version": "pdd.bindings.v1", "modules": [
-        {"module": "src/bound.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/a.prompt.md"},
-        {"module": "src/both.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/a.prompt.md"},
-        {"module": "src/unbound.mjs", "stories": ["user_stories/s.md"], "reason": "device", "port_attempt": "tried"},
-        {"module": "src/gone.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/gone.prompt.md"},
-        "junk"
-    ]});
     for (p, t) in [
-        ("pdd-bindings.json", binding_doc.to_string()),
         (
             "src/b.mjs",
             "// Generated from prompts/b.prompt.md.\n".into(),
         ),
         (
-            "src/both.mjs",
+            "src/ordered.mjs",
             "// Generated from prompts/b.prompt.md.\n// Generated from prompts/a.prompt.md.\n"
                 .into(),
         ),
@@ -283,15 +261,12 @@ fn owner_only_bindings_and_headers_own_files_and_other_matches_are_advisory_note
 
     let row = |path: &str, owners: &[&str], source: Option<&str>, certain: bool, note: &str| json!({"path": path, "owner": owners.first(), "owners": owners, "source": source, "certain": certain, "note": note});
     let query = [
-        "src/bound.mjs",
         "src/b.mjs",
-        "src/both.mjs",
+        "src/ordered.mjs",
         "src/two.mjs",
         "src/a.mjs",
         "src/shared.mjs",
         "src/dangling.mjs",
-        "src/gone.mjs",
-        "src/unbound.mjs",
         "docs/x.md",
         "src/b.mjs",
         "src/verify-token.mjs",
@@ -316,50 +291,27 @@ fn owner_only_bindings_and_headers_own_files_and_other_matches_are_advisory_note
     assert_eq!(
         got,
         vec![
-            row("src/bound.mjs", &["prompts/a.prompt.md"], Some("binding"), true, ""),
             row("src/b.mjs", &["prompts/b.prompt.md"], Some("header"), true, ""),
-            row("src/both.mjs", &["prompts/a.prompt.md", "prompts/b.prompt.md"], Some("binding"), true, ""),
+            row("src/ordered.mjs", &["prompts/b.prompt.md", "prompts/a.prompt.md"], Some("header"), true, ""),
             row("src/two.mjs", &["prompts/c.prompt.md", "prompts/b.prompt.md"], Some("header"), true, ""),
             row("src/a.mjs", &[], None, true, &prose("prompts/a.prompt.md")),
             row("src/shared.mjs", &[], None, true, &prose("prompts/a.prompt.md, prompts/b.prompt.md, prompts/c.prompt.md")),
             row("src/dangling.mjs", &["prompts/none.prompt.md"], Some("header"), false, &not_visible("prompts/none.prompt.md")),
-            row("src/gone.mjs", &["prompts/gone.prompt.md"], Some("binding"), false, &not_visible("prompts/gone.prompt.md")),
-            row("src/unbound.mjs", &[], Some("binding"), true, "pdd-bindings.json declares it with no prompt"),
             row("docs/x.md", &[], None, true, ""),
-            row("src/verify-token.mjs", &[], None, true, "matched by file name to prompts/cli/verify-token.prompt.md; add a // Prompt: header or a pdd-bindings.json entry"),
+            row("src/verify-token.mjs", &[], None, true, "matched by file name to prompts/cli/verify-token.prompt.md; add a // Prompt: header"),
             row("src/x/index.mjs", &[], None, true, ""),
         ]
     );
-
-    // Unreadable or wrong-schema bindings make unowned rows uncertain; header owners stay certain.
-    for bad in [
-        "{".to_string(),
-        json!({"schema_version": "pdd.bindings.v2", "modules": []}).to_string(),
-        json!({"schema_version": "pdd.bindings.v1"}).to_string(),
-    ] {
-        repo.write("pdd-bindings.json", &bad);
-        let (_, out, _) = repo.pdd(&["owner", "--json", "docs/x.md", "src/b.mjs"]);
-        let doc: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(doc["files"][0]["certain"], false, "{bad}");
-        assert_eq!(
-            doc["files"][0]["note"],
-            "pdd-bindings.json could not be read, so a binding may be missing",
-            "{bad}"
-        );
-        assert_eq!(doc["files"][1]["source"], "header", "{bad}");
-        assert_eq!(doc["files"][1]["certain"], true, "{bad}");
-    }
 }
 
 #[test]
-fn owner_reads_headers_in_first_4kib_and_refuses_oversized_or_ignored_bindings() {
+fn owner_reads_headers_in_first_4kib() {
     let cut = "// Generated from prompts/cut-header.prompt.md";
     let repo = Repo::new(&[
-        ("pdd-bindings.json", &bindings(&[("src/bound.mjs", "prompts/bound.prompt.md")])),
         ("prompts/bound.prompt.md", "# Bound\n"),
         ("prompts/late.prompt.md", "# Late\n"),
         ("src/late.mjs", &format!("{}// Generated from prompts/late.prompt.md (sha256: {HEX}).\nexport const x = 1;\n", "// license\n".repeat(11))),
-        ("src/bound.mjs", "export {};\n"),
+        ("src/bound.mjs", "// Prompt: prompts/bound.prompt.md\n\nexport {};\n"),
         ("prompts/cut-header.prompt.md", "# Cut\n"),
         ("src/cut.mjs", &format!("{}\n{cut} (sha256: {HEX}).\n", " ".repeat(4096 - cut.len() - 1))),
     ]);
@@ -390,50 +342,6 @@ fn owner_reads_headers_in_first_4kib_and_refuses_oversized_or_ignored_bindings()
             ),
             (json!("src/cut.mjs"), Value::Null, json!(true)),
         ]
-    );
-
-    // pdd-bindings.json over 64 KiB (up to 1 MiB) is read cleanly (matching changed-map & runtime-client 2.1.0).
-    let medium_padded = format!(
-        "{}{}",
-        bindings(&[("src/bound.mjs", "prompts/bound.prompt.md")]),
-        " ".repeat(70 * 1024)
-    );
-    repo.write("pdd-bindings.json", &medium_padded);
-    assert_eq!(
-        summary(&repo, &["src/bound.mjs"]),
-        vec![(
-            json!("src/bound.mjs"),
-            json!("prompts/bound.prompt.md"),
-            json!(true)
-        )]
-    );
-
-    // pdd-bindings.json over 1 MiB is not read: unowned rows become uncertain.
-    let padded = format!("{}{}", bindings(&[]), " ".repeat(1024 * 1024 + 1024));
-    repo.write("pdd-bindings.json", &padded);
-    let (_, out, _) = repo.pdd(&["owner", "--json", "README.md"]);
-    let doc: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(doc["files"][0]["certain"], false);
-    assert!(doc["files"][0]["note"]
-        .as_str()
-        .unwrap()
-        .contains("pdd-bindings.json could not be read"));
-
-    // A gitignored pdd-bindings.json does not count.
-    let ignored = Repo::new(&[
-        (".gitignore", "pdd-bindings.json\n"),
-        (
-            "pdd-bindings.json",
-            &bindings(&[("src/a.mjs", "prompts/a.prompt.md")]),
-        ),
-        ("prompts/a.prompt.md", "# A\n"),
-        ("src/a.mjs", "export {};\n"),
-    ]);
-    assert_eq!(summary(&ignored, &["src/a.mjs"])[0].1, Value::Null);
-    assert!(
-        find_owners(&ignored.root(), &["src/a.mjs".to_string()], None).files()[0]
-            .owner()
-            .is_none()
     );
 }
 
@@ -506,20 +414,28 @@ fn owner_flags_test_prompts_and_test_file_claims_without_following_symlinks() {
     assert!(is_test_owned_path("test/ok.test.mjs"));
 
     let repo = Repo::new(&[
-        ("pdd-bindings.json", &json!({"schema_version": "pdd.bindings.v1", "modules": [
-            {"module": "test/bound.e2e.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/bound.prompt.md"},
-            {"module": "test/mixed.test.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/tests/bad.prompt.md"}
-        ]}).to_string()),
         ("prompts/prod.prompt.md", "# Prod\n\nOwn `src/prod.mjs`.\n"),
-        ("prompts/clean.prompt.md", "# Clean\n\nOwn `src/clean.mjs`.\n"),
+        (
+            "prompts/clean.prompt.md",
+            "# Clean\n\nOwn `src/clean.mjs`.\n",
+        ),
         ("prompts/bound.prompt.md", "# Bound test\n\nVerify suite.\n"),
-        ("prompts/header.prompt.md", "# Header test\n\nVerify suite.\n"),
-        ("prompts/prose.prompt.md", "# Prose test\n\nOwn `src/unit.test.mjs`.\n"),
+        (
+            "prompts/header.prompt.md",
+            "# Header test\n\nVerify suite.\n",
+        ),
+        (
+            "prompts/prose.prompt.md",
+            "# Prose test\n\nOwn `src/unit.test.mjs`.\n",
+        ),
         ("prompts/tests/bad.prompt.md", "# Bad test prompt\n"),
         ("src/prod.mjs", "// Prompt: prompts/prod.prompt.md\n"),
-        ("test/bound.e2e.mjs", "export {};\n"),
+        ("test/bound.e2e.mjs", "// Prompt: prompts/bound.prompt.md\n"),
         ("tests/header.mjs", "// Prompt: prompts/header.prompt.md\n"),
-        ("test/mixed.test.mjs", "// Prompt: prompts/prod.prompt.md\n"),
+        (
+            "test/mixed.test.mjs",
+            "// Prompt: prompts/tests/bad.prompt.md\n// Prompt: prompts/prod.prompt.md\n",
+        ),
         ("src/unit.test.mjs", "export {};\n"),
     ]);
     let (code, _, err) = repo.pdd(&["owner", "src/prod.mjs"]);
@@ -527,7 +443,7 @@ fn owner_flags_test_prompts_and_test_file_claims_without_following_symlinks() {
     let (code, _, err) = repo.pdd(&["owner", "test/bound.e2e.mjs", "tests/header.mjs"]);
     assert_eq!(code, 0);
     for want in [
-        "Warning: misplaced prompt owner: test/bound.e2e.mjs is claimed by prompts/bound.prompt.md (binding)",
+        "Warning: misplaced prompt owner: test/bound.e2e.mjs is claimed by prompts/bound.prompt.md (header)",
         "Warning: misplaced prompt owner: tests/header.mjs is claimed by prompts/header.prompt.md (header)",
     ] {
         assert!(err.contains(want), "{want}\n{err}");
@@ -583,14 +499,15 @@ fn owner_flags_test_prompts_and_test_file_claims_without_following_symlinks() {
     .unwrap();
     let guarded = Repo::new(&[
         (".gitignore", "test/ignored.test.mjs\n"),
-        ("pdd-bindings.json", &json!({"schema_version": "pdd.bindings.v1", "modules": [
-            {"module": "../outside.test.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/bound.prompt.md"},
-            {"module": "test/ignored.test.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/bound.prompt.md"},
-            {"module": "test/link.test.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/bound.prompt.md"}
-        ]}).to_string()),
-        ("prompts/bound.prompt.md", "# Bound\n\nOwn `test/prose-absent.test.mjs`.\n"),
+        (
+            "prompts/bound.prompt.md",
+            "# Bound\n\nOwn `test/prose-absent.test.mjs`.\n",
+        ),
         ("prompts/leak.prompt.md", "# Leak\n\nVerify nothing.\n"),
-        ("test/ignored.test.mjs", "// Generated from prompts/leak.prompt.md.\n"),
+        (
+            "test/ignored.test.mjs",
+            "// Generated from prompts/leak.prompt.md.\n",
+        ),
     ]);
     symlink(
         outside.path().join("outside.test.mjs"),
@@ -600,7 +517,7 @@ fn owner_flags_test_prompts_and_test_file_claims_without_following_symlinks() {
     let (code, _, err) =
         guarded.pdd(&["owner", "prompts/bound.prompt.md", "prompts/leak.prompt.md"]);
     assert_eq!(code, 0);
-    assert_eq!(err, "Warning: misplaced prompt owner: prompts/bound.prompt.md claims test/ignored.test.mjs, test/link.test.mjs, test/prose-absent.test.mjs. Prompts own production modules, not test files.\n");
+    assert_eq!(err, "Warning: misplaced prompt owner: prompts/bound.prompt.md claims test/prose-absent.test.mjs. Prompts own production modules, not test files.\n");
 }
 
 // ---------------------------------------------------------------- owner helpers (public API)
@@ -629,9 +546,9 @@ fn header_prompts_read_every_strict_form_in_the_first_4kib_only() {
         .map(|c| format!("prompts/{c}.prompt.md"))
         .collect();
     assert_eq!(header_prompts(&forms), want);
-    assert_eq!(
-        header_prompts("---\ntitle: Docs\nprompt: prompts/page.prompt.md\n---\n# Hello\n"),
-        ["prompts/page.prompt.md"]
+    assert!(
+        header_prompts("---\ntitle: Docs\nprompt: prompts/page.prompt.md\n---\n# Hello\n")
+            .is_empty()
     );
     let cut = "// Generated from prompts/cut.prompt.md";
     for (text, why) in [
