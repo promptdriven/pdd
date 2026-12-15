@@ -761,7 +761,14 @@ fn runtime_findings(
             )
         })
         .collect();
-    if story_plan.migration_warning() {
+    let legacy_severity = project
+        .effective_severities()
+        .get("legacy-criteria")
+        .map_or("warn", String::as_str);
+    if story_plan.migration_warning()
+        && legacy_severity != "off"
+        && !project.effective_disabled().contains("legacy-criteria")
+    {
         let path = story_plan
             .files
             .values()
@@ -774,9 +781,16 @@ fn runtime_findings(
             1,
             "legacy-criteria",
             "Story coverage",
-            "warn",
+            legacy_severity,
             MIGRATION_WARNING,
-            format!("Warning: {MIGRATION_WARNING}"),
+            format!(
+                "{}: {MIGRATION_WARNING}",
+                if legacy_severity == "error" {
+                    "Error"
+                } else {
+                    "Warning"
+                }
+            ),
         ));
     }
     let code = "unchecked-criteria";

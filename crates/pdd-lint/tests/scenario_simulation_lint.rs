@@ -727,6 +727,15 @@ fn offline_lint_accepts_legacy_v1_and_rejects_broken_references() {
         legacy_doc["warnings"],
         json!(["Warning: Run pdd migrate to switch to named criteria"])
     );
+    write(
+        legacy_dir.path(),
+        "pdd.json",
+        r#"{"lint":{"disable":["legacy-criteria"]}}"#,
+    );
+    let (code, suppressed) = lint_json(legacy_dir.path());
+    assert_eq!(code, 0, "{suppressed}");
+    assert_eq!(suppressed["warnings"], json!([]));
+    std::fs::remove_file(legacy_dir.path().join("pdd.json")).unwrap();
     let mut refused_v1 = legacy_v1.clone();
     refused_v1["steps"][0]["checks"][0]["criterion_id"] = json!("missing");
     write(

@@ -244,9 +244,17 @@ fn add_owner_line(path: &str, text: &str, prompt: &str, style: (&str, &str)) -> 
 }
 
 pub fn migrate(root: &Path) -> Result<Migration, MigrationError> {
+    migrate_with_stories(root, || Ok(0)).map(|(owners, _)| owners)
+}
+
+/// Validate the list first. Commit owner changes only after Story writes succeed.
+pub fn migrate_with_stories(
+    root: &Path,
+    apply: impl FnOnce() -> Result<usize, MigrationError>,
+) -> Result<(Migration, usize), MigrationError> {
     let invalid = |message: &str| MigrationError::Invalid(message.to_owned());
     let bytes = match read_regular_bytes(root, OWNER_LIST, LIST_LIMIT, false) {
-        ReadStatus::Missing => return Ok(Migration::NoList),
+        ReadStatus::Missing => return Ok((Migration::NoList, apply()?)),
         ReadStatus::Ok(bytes) => bytes,
         _ => return Err(invalid(INVALID_LIST)),
     };
@@ -331,6 +339,7 @@ pub fn migrate(root: &Path) -> Result<Migration, MigrationError> {
         edits.push((module, original, updated));
     }
 
+    let changed = apply()?;
     let mut prepared = Vec::new();
     for (module, original, updated) in &edits {
         let path = root.join(module);
@@ -385,5 +394,5 @@ pub fn migrate(root: &Path) -> Result<Migration, MigrationError> {
             ))
         }
     }
-    Ok(Migration::Migrated { unowned })
+    Ok((Migration::Migrated { unowned }, changed))
 }

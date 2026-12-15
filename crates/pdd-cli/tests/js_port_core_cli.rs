@@ -1863,3 +1863,125 @@ fn migration_list_with(second_module: &str) -> String {
     })
     .to_string()
 }
+
+#[test]
+fn migrate_isolates_bad_calls_and_skips_fixture_projects() {
+    let scenario: Value = serde_json::from_str(include_str!(
+        "../../../test/runtime/owner-migrate.groups.json"
+    ))
+    .unwrap();
+    let files = scenario["initial_world"]["files"].as_object().unwrap();
+    let mut inputs: Vec<_> = files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str().unwrap()))
+        .collect();
+    let fixture = "test/fixtures/nested/user_stories/demo.md";
+    let source = "# Demo\n\n## Acceptance criteria\n\n1. Keep me.\n";
+    inputs.extend([
+        (fixture, source),
+        ("test/fixtures/nested/tests/demo.json", "{}"),
+        ("test/fixtures/nested/prompts/demo.prompt.md", "# Demo\n"),
+    ]);
+    let repo = Repo::new(&inputs);
+    let (code, out, err) = repo.pdd(&["migrate"]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(err.contains("tests/broken.json"), "{err}");
+    for path in [
+        "pdd-bindings.json",
+        "user_stories/broken.md",
+        "tests/broken.json",
+    ] {
+        assert_eq!(fs::read_to_string(repo.path(path)).unwrap(), files[path]);
+    }
+    assert_eq!(fs::read_to_string(repo.path(fixture)).unwrap(), source);
+    assert!(fs::read_to_string(repo.path("user_stories/echo.md"))
+        .unwrap()
+        .contains("**return-red**"));
+    assert!(fs::read_to_string(repo.path("tests/echo.json"))
+        .unwrap()
+        .contains("return-red"));
+}
+
+#[test]
+fn migrate_preserves_story_markup_and_pure_long_v1_links() {
+    let doc = json!({"schema_version":"prompt-runtime.program-scenario.v1","story_path":"user_stories/demo.md","initial_world":{},"criteria":[{"id":"AC1","text":"Return red."}],"steps":[{"step_id":"red","operation":"echo","entry_path":"prompts/demo.prompt.md","input":{},"checks":[{"criterion_id":"AC1","target":"result","path":"/label","op":"equals","value":"red"}]}]});
+    for marker in ["-", "*", "+", "1."] {
+        let source=format!("\u{feff}---\r\ntitle: Demo\r\n---\r\n# Demo\r\n\r\n### Acceptance criteria\r\n\r\n{marker} Return red.\r\n\r\n## Examples\r\n1. Leave this alone.\r\n");
+        let repo = Repo::new(&[
+            ("user_stories/demo.md", &source),
+            ("tests/demo.json", &doc.to_string()),
+            (
+                "prompts/demo.prompt.md",
+                "# Demo\n\n### `echo`\n\nReturn red.\n",
+            ),
+        ]);
+        let (code, out, err) = repo.pdd(&["migrate"]);
+        assert_eq!(code, 0, "{out}{err}");
+        assert_eq!(
+            fs::read_to_string(repo.path("user_stories/demo.md")).unwrap(),
+            source.replace("Return red.", "**return-red** Return red.")
+        );
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(repo.path("tests/demo.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["steps"][0]["checks"]["return-red"][0][3], "red");
+        assert_eq!(repo.pdd(&["migrate"]).0, 0);
+    }
+}
+
+#[test]
+fn retired_binding_flag_directs_authors_to_migrate() {
+    let (code, _, err) = Repo::new(&[]).pdd(&["test", "--bind-criteria"]);
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("--bind-criteria was removed. Run pdd migrate instead."),
+        "{err}"
+    );
+}
+
+#[test]
+fn story_apply_failure_preserves_owner_list_and_concurrent_edit() {
+    use pdd_core::{
+        discovery::story_migrate,
+        ownership::migrate::{migrate_with_stories, MigrationError},
+    };
+    let list = r#"{"schema_version":"pdd.bindings.v1","modules":[]}"#;
+    let story = "user_stories/edit.md";
+    let repo = Repo::new(&[
+        ("pdd-bindings.json", list),
+        (story, "# Edit\n\n## Acceptance criteria\n\n1. Save.\n"),
+    ]);
+    let plan = story_migrate::prepare(&repo.root()).unwrap();
+    repo.write(story, "concurrent edit");
+    let result = migrate_with_stories(&repo.root(), || plan.apply(&repo.root()));
+    assert!(matches!(result, Err(MigrationError::Write(_))));
+    assert_eq!(
+        fs::read_to_string(repo.path(story)).unwrap(),
+        "concurrent edit"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path("pdd-bindings.json")).unwrap(),
+        list
+    );
+}
+
+#[test]
+fn duplicate_companions_block_owner_removal_even_for_named_stories() {
+    let list = r#"{"schema_version":"pdd.bindings.v1","modules":[]}"#;
+    let repo = Repo::new(&[
+        ("pdd-bindings.json", list),
+        (
+            "user_stories/demo.md",
+            "# Demo\n\n## Acceptance criteria\n\n1. **keep** Keep.\n",
+        ),
+        ("test/demo.json", "{}"),
+        ("tests/demo.json", "{}"),
+    ]);
+    let (code, _, err) = repo.pdd(&["migrate"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("2 files named demo.json"), "{err}");
+    assert_eq!(
+        fs::read_to_string(repo.path("pdd-bindings.json")).unwrap(),
+        list
+    );
+}

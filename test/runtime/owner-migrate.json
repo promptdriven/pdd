@@ -25,7 +25,7 @@
         "argv": []
       },
       "checks": {
-        "1": [
+        "move-owners": [
           ["result", "/exit_code", "=", 0],
           ["world", "/files/pdd-bindings.json", "=", null],
           ["world", "/files/queue.rs", "=", "// Prompt: prompts/queue.prompt.md\n\nfn main() {}\n"],
@@ -33,7 +33,7 @@
           ["world", "/files/site.css", "=", "/* Prompt: prompts/queue.prompt.md */\n\nbody { margin: 0; }\n"],
           ["world", "/files/service.toml", "=", "# Prompt: prompts/queue.prompt.md\n\nname = \"queue\"\n"]
         ],
-        "2": [
+        "unowned-file": [
           ["result", "/stdout", "=", "Unowned: settings.json\n"],
           ["world", "/files/settings.json", "=", "{}\n"]
         ]
@@ -46,7 +46,7 @@
         "argv": []
       },
       "checks": {
-        "3": [
+        "repeat-run": [
           ["result", "/exit_code", "=", 0],
           ["result", "/stdout", "=", "No pdd-bindings.json found.\n"],
           ["calls", "repo.write", "=", 0]

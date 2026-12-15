@@ -1328,3 +1328,27 @@ exit 0
   await new Promise(r => setTimeout(r, 150));
   assert.equal(existsSync(majorMarker), false, '3.0.0 hint must not spawn background refresh');
 });
+
+test('Save as Test reloads names on each save, even when MCP started empty', async () => {
+  let revision = 0;
+  const latest = () => ({
+    '/repo/tests/echo.json': JSON.stringify({
+      story_path: 'user_stories/echo.md',
+      criteria: [{id: 'blue-' + ++revision, text: '**return-blue** Return blue.'}],
+      steps: [],
+    }),
+  });
+  const request = JSON.stringify({method:'tools/call', params:{
+    name:'try_save_case', arguments:{story:'echo', criterion_id:'return-blue'},
+  }});
+  const input = Readable.from([Buffer.from(request + '\n' + request + '\n')]);
+  let text = '';
+  for await (const chunk of namedCaseInput({parseScenarioJson:JSON.parse}, {}, input, latest)) text += chunk;
+  assert.deepEqual(text.trim().split('\n').map(line => JSON.parse(line).params.arguments.criterion_id), ['blue-1','blue-2']);
+});
+
+test('live-local declines a write without an interactive terminal', async () => {
+  const { liveLocal } = buildHostPorts({liveLocal:true, terminalOutput:false});
+  assert.equal(liveLocal.terminal, false);
+  assert.deepEqual(await liveLocal.confirm({binding_id:'demo', argv:['demo']}), {confirmed:false});
+});

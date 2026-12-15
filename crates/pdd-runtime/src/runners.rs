@@ -238,6 +238,11 @@ pub fn materialize_embedded_runner(
 
 /// Collect changed scenario documents for the managed client's in-memory source reader.
 pub(crate) fn collect_compiled_scenarios_for_root(root: &Path) -> Map<String, Value> {
+    scenario_overlay(root, false)
+}
+
+/// MCP must offer every named promise, including those still awaiting a check.
+pub(crate) fn scenario_overlay(root: &Path, for_save: bool) -> Map<String, Value> {
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let Ok(found) = discover_project(&root, false) else {
         return Map::new();
@@ -255,7 +260,11 @@ pub(crate) fn collect_compiled_scenarios_for_root(root: &Path) -> Map<String, Va
         .files
         .into_iter()
         .filter_map(|(path, file)| {
-            let compiled = file.hosted_document()?;
+            let compiled = if for_save && !file.legacy() {
+                file.compiled.clone()?
+            } else {
+                file.hosted_document()?
+            };
             if Some(compiled.as_str()) == file.authored.as_deref() {
                 return None;
             }

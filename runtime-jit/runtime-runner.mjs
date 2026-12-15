@@ -9,6 +9,7 @@ import fs, {
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
+import { createInterface } from 'node:readline/promises';
 import { Transform } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -421,8 +422,8 @@ function parseProductDocsSimple(input) {
   return { product, ...product };
 }
 
-function createLiveLocalHost(env) {
-  const isTty = Boolean(process.stdin?.isTTY && process.stdout?.isTTY);
+function createLiveLocalHost(env, terminalOutput) {
+  const isTty = Boolean(process.stdin?.isTTY && (terminalOutput ?? process.stdout?.isTTY));
   const journalMem = new Map();
   return {
     readManifest: input => {
@@ -458,7 +459,19 @@ function createLiveLocalHost(env) {
         timedOut: res.error?.code === 'ETIMEDOUT',
       };
     },
-    confirm: async () => false,
+    async confirm({ binding_id, argv, signal }) {
+      if (!isTty || signal?.aborted) return { confirmed: false };
+      const reader = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
+      try {
+        const question = `Allow local write ${JSON.stringify(binding_id)} ${JSON.stringify(argv)}? [y/N]\n`;
+        const answer = await reader.question(question, { signal });
+        return { confirmed: /^(y|yes)$/i.test(answer.trim()) };
+      } catch {
+        return { confirmed: false };
+      } finally {
+        reader.close();
+      }
+    },
     randomUUID: () => randomUUID(),
     sleep: ms => new Promise(r => setTimeout(r, ms)),
     redact: text => String(text ?? ''),
@@ -610,7 +623,7 @@ export function namedCaseFiles(runtime, root) {
   };
 }
 
-export function namedCaseInput(runtime, compiled, input = process.stdin) {
+function scenarioNames(runtime, compiled) {
   const scenarios = [];
   for (const [path, text] of Object.entries(compiled)) {
     if (!path.endsWith('.json')) continue;
@@ -618,12 +631,21 @@ export function namedCaseInput(runtime, compiled, input = process.stdin) {
     const names = new Map((doc.criteria ?? []).filter(storyCriterionName).map(item => [storyCriterionName(item), item.id]));
     if (names.size) scenarios.push({ path, story: doc.story_path, names });
   }
-  if (!scenarios.length) return input;
+  return scenarios;
+}
+
+export function namedCaseInput(runtime, compiled, input = process.stdin, reload) {
+  let scenarios = scenarioNames(runtime, compiled);
+  if (!scenarios.length && !reload) return input;
   function rewrite(line) {
     try {
       const message = JSON.parse(line);
       const args = message.params?.arguments;
-      if (message.method !== 'tools/call' || message.params?.name !== 'try_save_case'
+      if (message.method !== 'tools/call') return line;
+      if (reload && ['try_open', 'try_save_case'].includes(message.params?.name)) {
+        scenarios = scenarioNames(runtime, reload());
+      }
+      if (message.params?.name !== 'try_save_case'
         || !args || args.pending_id !== undefined) return line;
       const selector = args.story?.replaceAll('\\', '/');
       const candidates = scenarios.filter(({ path, story }) => !selector || selector === story
@@ -1200,6 +1222,7 @@ export function buildHostPorts({
   activeVersion = null,
   clientVersion = null,
   liveLocal = false,
+  terminalOutput,
   runtimeMod = null,
   payloadOptions = null,
   payloadCwd = null,
@@ -1378,7 +1401,7 @@ export function buildHostPorts({
     parseProductDocuments: parseProductDocsSimple,
     parseProductWorldWriters: () => [],
     evidenceEligibility: () => ({ state: 'eligible' }),
-    ...(liveLocal ? { liveLocal: createLiveLocalHost(env) } : {}),
+    ...(liveLocal ? { liveLocal: createLiveLocalHost(env, terminalOutput) } : {}),
   };
   if (typeof runtimeMod?.captureSource === 'function') {
     // Wrap captureSource (without isDefaultCapture, because runtime-door.mjs directCapture
@@ -1599,9 +1622,7 @@ async function main() {
     payload = JSON.parse(env.PDD_RUNTIME_PAYLOAD);
   }
 
-  if (payload.compiled_scenarios) {
-    installCompiledScenarioOverlay(payload.compiled_scenarios);
-  }
+  let restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios);
 
   const { mod, located } = await loadRuntimeEntry(env);
   const liveLocal = Boolean(payload.options?.['--live-local']);
@@ -1610,6 +1631,7 @@ async function main() {
     activeVersion: located.version,
     clientVersion: payload.client_version ?? null,
     liveLocal,
+    terminalOutput: payload.terminal_output,
     runtimeMod: mod,
     payloadOptions: payload.options ?? null,
     payloadCwd: payload.cwd ?? process.cwd(),
@@ -1691,7 +1713,21 @@ async function main() {
 
   if (command === 'mcp') {
     if (payload.root && payload.compiled_scenarios && typeof mod.parseScenarioJson === 'function') {
-      ports.stdin = namedCaseInput(mod, payload.compiled_scenarios);
+      const reload = payload.snapshot_executable && (() => {
+        const snapshot = spawnSync(payload.snapshot_executable, ['mcp'], {
+          cwd: payload.root, env: { ...env, PDD_INTERNAL_MCP_SNAPSHOT: '1' },
+          encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30000,
+        });
+        restoreOverlay();
+        const documents = snapshot.status === 0 ? JSON.parse(snapshot.stdout) : {};
+        restoreOverlay = installCompiledScenarioOverlay(documents);
+        return documents;
+      });
+      ports.stdin = namedCaseInput(mod, payload.compiled_scenarios, process.stdin, reload);
+      if (reload && typeof mod.readTryOwner === 'function') {
+        // Re-read through the current overlay, retaining the client's drift checks.
+        ports.readTryOwner = (...args) => mod.readTryOwner(...args);
+      }
       if (typeof mod.applyPendingCaseWithHandoff === 'function' && typeof mod.stringifyScenarioJson === 'function') {
         ports.applyPendingCaseWithHandoff = (input, runtimePorts) =>
           mod.applyPendingCaseWithHandoff(input, { ...runtimePorts, files: namedCaseFiles(mod, payload.root) });

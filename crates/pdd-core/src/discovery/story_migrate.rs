@@ -26,11 +26,11 @@ struct Edit {
 }
 
 pub struct StoryMigration {
-    groups: Vec<Vec<Edit>>,
+    groups: Vec<Result<Vec<Edit>, MigrationError>>,
 }
 
 pub fn prepare(root: &Path) -> Result<StoryMigration, MigrationError> {
-    let found = discover_project(root, false)
+    let found = discover_project(root, true)
         .map_err(|err| MigrationError::Invalid(err.message().to_string()))?;
     let selection: Vec<_> = found.tests().iter().collect();
     let plan = plan(
@@ -41,85 +41,96 @@ pub fn prepare(root: &Path) -> Result<StoryMigration, MigrationError> {
             explicit_file: false,
         },
     );
+    let mut groups = Vec::new();
+    let mut ambiguous = BTreeSet::new();
     for file in plan.files.values() {
         if let Some(problem) = file.test.problem() {
-            return Err(invalid(file.test.path(), problem));
+            ambiguous.extend(file.test.story_paths());
+            groups.push(Err(invalid(file.test.path(), problem)));
         }
     }
-    let mut groups = Vec::new();
     let ordered_stories: BTreeMap<_, _> = found.story_texts().iter().collect();
     for (path, source) in ordered_stories {
-        let story = plan.stories.get(path.as_str());
-        let updated = match name_story_criteria(source) {
-            Ok(updated) => updated,
-            Err(_) if story.is_none() => continue,
-            Err(message) => return Err(invalid(path, &message)),
-        };
-        let mut edits = Vec::new();
-        if let Some(story) = story {
-            let old_items = extract_story_criteria(Some(source));
-            let new_items = extract_story_criteria(Some(&updated));
-            let story_changed = updated != source.as_ref();
-            let needs_migration = story_changed
-                || story
-                    .members
-                    .iter()
-                    .any(|member| plan.files[member].legacy());
-            if needs_migration {
-                let mut coverage = story.coverage.clone();
-                for member in &story.members {
-                    let file = &plan.files[member];
-                    // An already named companion can compile once all Story items have names.
-                    let rechecked = (story_changed
-                        && !file.legacy()
-                        && !file.inspection.refusals().is_empty())
-                    .then(|| {
-                        found.inspect_test_streaming_with_cache(
-                            file.test,
-                            &mut HashMap::from([(path.clone(), Some(Arc::from(updated.as_str())))]),
-                            &mut ClosureMemo::default(),
-                            &mut PreflightCache::default(),
-                            true,
-                        )
-                    });
-                    let inspection = rechecked.as_ref().unwrap_or(&file.inspection);
-                    if let Some(problem) = inspection.refusals().first() {
-                        return Err(invalid(member, problem.message()));
-                    }
-                    if let Some(rechecked) = rechecked {
-                        if let Some((_, compiled)) = &rechecked.documents {
-                            validate_existing_links(member, path, compiled, &old_items)?;
-                        }
-                        if let Some(additional) = rechecked.coverage() {
-                            match &mut coverage {
-                                Some(coverage) => coverage.include(additional),
-                                None => coverage = Some(additional.clone()),
-                            }
-                        }
-                    }
-                    if file.legacy() {
-                        edits.push(convert(file, path, &updated, &old_items, &new_items)?);
-                    }
-                }
-                if let Some(problem) =
-                    coverage.and_then(|coverage| coverage.lost_exemption_coverage(path))
-                {
-                    return Err(invalid(path, problem.message()));
-                }
-            }
-        }
-        if updated != source.as_ref() {
-            edits.push(Edit {
-                path: path.clone(),
-                original: source.to_string(),
-                updated,
-            });
-        }
-        if !edits.is_empty() {
-            groups.push(edits);
+        if !ambiguous.contains(path) {
+            groups.push(prepare_group(&found, &plan, path, source));
         }
     }
     Ok(StoryMigration { groups })
+}
+
+fn prepare_group(
+    found: &super::DiscoveredProject,
+    plan: &super::story_plan::StoryPlan<'_>,
+    path: &str,
+    source: &str,
+) -> Result<Vec<Edit>, MigrationError> {
+    let story = plan.stories.get(path);
+    let updated = match name_story_criteria(source) {
+        Ok(updated) => updated,
+        Err(_) if story.is_none() => return Ok(Vec::new()),
+        Err(message) => return Err(invalid(path, &message)),
+    };
+    let mut edits = Vec::new();
+    if let Some(story) = story {
+        let old_items = extract_story_criteria(Some(source));
+        let new_items = extract_story_criteria(Some(&updated));
+        let story_changed = updated != source;
+        let needs_migration = story_changed
+            || story
+                .members
+                .iter()
+                .any(|member| plan.files[member].legacy());
+        if needs_migration {
+            let mut coverage = story.coverage.clone();
+            for member in &story.members {
+                let file = &plan.files[member];
+                // An already named companion can compile once all Story items have names.
+                let rechecked = (story_changed
+                    && !file.legacy()
+                    && !file.inspection.refusals().is_empty())
+                .then(|| {
+                    found.inspect_test_streaming_with_cache(
+                        file.test,
+                        &mut HashMap::from([(path.to_string(), Some(Arc::from(updated.as_str())))]),
+                        &mut ClosureMemo::default(),
+                        &mut PreflightCache::default(),
+                        true,
+                    )
+                });
+                let inspection = rechecked.as_ref().unwrap_or(&file.inspection);
+                if let Some(problem) = inspection.refusals().first() {
+                    return Err(invalid(member, problem.message()));
+                }
+                if let Some(rechecked) = rechecked {
+                    if let Some((_, compiled)) = &rechecked.documents {
+                        validate_existing_links(member, path, compiled, &old_items)?;
+                    }
+                    if let Some(additional) = rechecked.coverage() {
+                        match &mut coverage {
+                            Some(coverage) => coverage.include(additional),
+                            None => coverage = Some(additional.clone()),
+                        }
+                    }
+                }
+                if file.legacy() {
+                    edits.push(convert(file, path, &updated, &old_items, &new_items)?);
+                }
+            }
+            if let Some(problem) =
+                coverage.and_then(|coverage| coverage.lost_exemption_coverage(path))
+            {
+                return Err(invalid(path, problem.message()));
+            }
+        }
+    }
+    if updated != source {
+        edits.push(Edit {
+            path: path.to_string(),
+            original: source.to_string(),
+            updated,
+        });
+    }
+    Ok(edits)
 }
 
 fn invalid(path: &str, message: &str) -> MigrationError {
@@ -464,11 +475,25 @@ fn comparable(mut document: ExactJson, names: &BTreeMap<String, String>) -> Opti
 impl StoryMigration {
     pub fn apply(self, root: &Path) -> Result<usize, MigrationError> {
         let mut count = 0;
-        for edits in self.groups {
-            apply_group(root, &edits)?;
-            count += edits.len();
+        let mut errors = Vec::new();
+        let mut write_failed = false;
+        for group in self.groups {
+            match group.and_then(|edits| apply_group(root, &edits).map(|()| edits.len())) {
+                Ok(n) => count += n,
+                Err(MigrationError::Invalid(reason)) => errors.push(reason),
+                Err(MigrationError::Write(reason)) => {
+                    write_failed = true;
+                    errors.push(reason);
+                }
+            }
         }
-        Ok(count)
+        if write_failed {
+            Err(MigrationError::Write(errors.join("\n")))
+        } else if !errors.is_empty() {
+            Err(MigrationError::Invalid(errors.join("\n")))
+        } else {
+            Ok(count)
+        }
     }
 }
 

@@ -81,4 +81,6 @@ For example: Sam passes `--max-calls 010` where `max-calls` is an `integer` opti
 
 It says no when:
 
+`pdd test --bind-criteria` exits `2` before dispatch and explains `--bind-criteria was removed. Run pdd migrate instead.`
+
 - `argv` contains a non-string entry, a NUL byte, a retired command, an unknown command, an unknown option, a duplicate non-repeating option, a bad typed value, or missing or extra operands → `command_input_error`

@@ -500,7 +500,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "migrate" | "file-owner" | "status" | "runtime-check"
     ) {
         use pdd_core::ownership::migrate::{
-            has_owner_list, migrate, Migration, MigrationError, MIGRATION_REQUIRED,
+            has_owner_list, migrate_with_stories, Migration, MigrationError, MIGRATION_REQUIRED,
         };
 
         let root = find_local_project_root(opts.cwd).unwrap_or_else(|| opts.cwd.to_path_buf());
@@ -508,9 +508,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             use pdd_core::discovery::story_migrate;
             let result = (|| {
                 let stories = story_migrate::prepare(&root)?;
-                let owners = migrate(&root)?;
-                let changed = stories.apply(&root)?;
-                Ok((owners, changed))
+                migrate_with_stories(&root, || stories.apply(&root))
             })();
             return match result {
                 Ok((owners, changed)) => {
