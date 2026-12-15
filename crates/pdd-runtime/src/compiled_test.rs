@@ -1506,6 +1506,7 @@ pub fn run_compiled_test_with_verbose(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use exact_json::parse_exact_json;
     use std::process::Command;
     use tempfile::tempdir;
 
