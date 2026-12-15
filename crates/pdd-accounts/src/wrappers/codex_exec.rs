@@ -7,8 +7,8 @@
 use super::codex_session::{
     acquire_shared_codex_session_with_options, build_clean_codex_child_env,
     evict_shared_codex_lease, normalize_writeback_under_lock, release_pinned_codex_session,
-    release_shared_codex_session, release_shared_codex_session_pid, start_codex_heartbeat,
-    CodexRuntimeSession,
+    release_shared_codex_session_for_lease, release_shared_codex_session_pid,
+    start_codex_heartbeat, CodexRuntimeSession,
 };
 use super::session::{
     is_auto_fail_open_lease_error, spawn_wrapped_binary_tee, CapturedStdinState, TeeStdinMode,
@@ -563,9 +563,10 @@ fn release_session(
     if session.pinned() {
         release_pinned_codex_session(session, cwd, env);
     } else {
-        let _ = release_shared_codex_session(
+        let _ = release_shared_codex_session_for_lease(
             session.runtime_dir(),
             session.pid(),
+            session.lease_id(),
             cwd,
             env,
             Some(codex_bin),

@@ -161,8 +161,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.platform_key }}
-          save-if: ${{ github.event_name == 'release' }}
+          key: ${{ matrix.platform_key }}
+          save-if: false
 
       - name: Install musl-tools (Linux static musl builds)
         if: ${{ matrix.static_musl }}
