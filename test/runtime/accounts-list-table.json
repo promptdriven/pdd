@@ -18,7 +18,18 @@
       "result_template": {
         "status": 200,
         "accounts": [
-          {"account_id": "agy-seat", "label": "agy-seat", "provider": "agy", "state": "ready", "is_owner": true},
+          {
+            "account_id": "agy-seat",
+            "label": "agy-seat",
+            "provider": "agy",
+            "state": "ready",
+            "is_owner": true,
+            "agy_quota_groups": [
+              {"name": " Gemini Models ", "buckets": [{"window": "weekly", "remaining_percent": 80}]},
+              {"name": "claude and gpt models", "buckets": [{"window": "weekly", "remaining_percent": 60}]},
+              {"name": "unrecognized group", "buckets": [{"window": "weekly", "remaining_percent": 40}]}
+            ]
+          },
           {"account_id": "claude-seat", "label": "claude-seat", "provider": "claude", "state": "ready", "is_owner": true},
           {
             "account_id": "active-seat",
@@ -77,7 +88,18 @@
       "op": "render_accounts_table",
       "input": {
         "accounts": [
-          {"account_id": "agy-seat", "label": "agy-seat", "provider": "agy", "state": "ready", "is_owner": true},
+          {
+            "account_id": "agy-seat",
+            "label": "agy-seat",
+            "provider": "agy",
+            "state": "ready",
+            "is_owner": true,
+            "agy_quota_groups": [
+              {"name": " Gemini Models ", "buckets": [{"window": "weekly", "remaining_percent": 80}]},
+              {"name": "claude and gpt models", "buckets": [{"window": "weekly", "remaining_percent": 60}]},
+              {"name": "unrecognized group", "buckets": [{"window": "weekly", "remaining_percent": 40}]}
+            ]
+          },
           {"account_id": "claude-seat", "label": "claude-seat", "provider": "claude", "state": "ready", "is_owner": true},
           {
             "account_id": "active-seat",
@@ -113,22 +135,26 @@
         "color": false
       },
       "checks": {
-        "1": [
+        "provider-order": [
           ["result", "/text", "contains", "Codex"],
           ["result", "/text", "contains", "Claude"],
           ["result", "/text", "contains", "Antigravity"],
           ["result", "/text", "contains", "* active-seat"],
           ["result", "/text", "!=", ""]
         ],
-        "3": [
+        "table-details": [
           ["result", "/text", "contains", "SHARED WITH"],
           ["result", "/text", "contains", "100%"],
           ["result", "/text", "contains", "sign in"],
           ["result", "/text", "contains", "CREDITS"],
           ["result", "/text", "contains", "INTERPRETER"],
-          ["result", "/text", "not_contains", "reauth_required"]
+          ["result", "/text", "not_contains", "reauth_required"],
+          ["result", "/text", "contains", "Gemini"],
+          ["result", "/text", "contains", "Claude/GPT"],
+          ["result", "/text", "contains", "Other"],
+          ["result", "/text", "not_contains", "unrecognized group"]
         ],
-        "4": [["result", "/text", "not_contains", "\u001b"]]
+        "terminal-colors": [["result", "/text", "not_contains", "\u001b"]]
       }
     },
     {
@@ -180,7 +206,7 @@
         "color": false
       },
       "checks": {
-        "2": [
+        "quota-order": [
           ["result", "/text", "contains", "tuesday-high"],
           ["result", "/text", "contains", "tuesday-low"],
           ["result", "/text", "contains", "friday"],
@@ -222,7 +248,7 @@
         "color": true
       },
       "checks": {
-        "4": [
+        "terminal-colors": [
           ["result", "/text", "contains", "\u001b["],
           ["result", "/text", "contains", "100%"],
           ["result", "/text", "contains", "active-seat"]
@@ -234,10 +260,13 @@
       "op": "run_accounts_cli",
       "input": {"command_id": "accounts.list", "operands": [], "options": {"--json": true}, "cwd": "/work", "env": {"TZ": "UTC"}},
       "checks": {
-        "5": [["result", "/exit_code", "=", 0], ["result", "/message#json:/list_source", "=", "live"]],
-        "6": [
+        "live-list": [["result", "/exit_code", "=", 0], ["result", "/message#json:/list_source", "=", "live"]],
+        "json-fields": [
           ["result", "/message#json:/pending_invites/0/label", "=", "invited-seat"],
           ["result", "/message#json:/accounts", "count", 4],
+          ["result", "/message#json:/accounts/0/agy_quota_groups/0/name", "=", "Gemini"],
+          ["result", "/message#json:/accounts/0/agy_quota_groups/1/name", "=", "Claude/GPT"],
+          ["result", "/message#json:/accounts/0/agy_quota_groups/2/name", "=", "Other"],
           ["result", "/message#json:/active/codex/account_id", "=", "active-seat"]
         ]
       }

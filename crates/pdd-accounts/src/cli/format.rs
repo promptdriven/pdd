@@ -59,11 +59,47 @@ pub fn format_account_quota_summary(acc: &Value) -> String {
     }
 }
 
+pub(super) fn public_quota_family(group: &Value) -> Option<&'static str> {
+    let name = group.get("name")?.as_str()?.trim();
+    if sanitize_status_text(Some(name)).is_empty() {
+        return None;
+    }
+    let family =
+        if name.eq_ignore_ascii_case("Gemini") || name.eq_ignore_ascii_case("Gemini Models") {
+            "Gemini"
+        } else if name.eq_ignore_ascii_case("Claude/GPT")
+            || name.eq_ignore_ascii_case("Claude and GPT models")
+        {
+            "Claude/GPT"
+        } else {
+            "Other"
+        };
+    Some(family)
+}
+
+pub(super) fn normalize_quota_groups(account: &mut Map<String, Value>) {
+    let Some(groups) = account.get_mut("agy_quota_groups") else {
+        return;
+    };
+    if let Some(groups) = groups.as_array_mut() {
+        groups.retain_mut(|group| {
+            let Some(name) = public_quota_family(group) else {
+                return false;
+            };
+            group["name"] = Value::from(name);
+            true
+        });
+    } else {
+        *groups = Value::Null;
+    }
+}
+
 pub fn with_left_percent_fields(entry: &Value) -> Value {
     let Some(obj) = entry.as_object() else {
         return entry.clone();
     };
     let mut out = obj.clone();
+    normalize_quota_groups(&mut out);
     let five = compute_left_percent(obj.get("five_hour_used_percent").and_then(Value::as_f64));
     let weekly = compute_left_percent(obj.get("weekly_used_percent").and_then(Value::as_f64));
     out.insert(

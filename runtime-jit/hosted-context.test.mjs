@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   allowedWebOrigin,
+  billingOpenUrl,
   buildHostedEmbedOpenUrl,
   finishTryExit,
   openerCommand,
@@ -16,6 +17,47 @@ import {
   storyTitleForScenario,
   withJobContextHeaders,
 } from './hosted-context.mjs';
+
+const billingUrl = 'https://promptdriven.ai/account?tab=billing';
+
+test('billing accepts only the canonical HTTPS destination', () => {
+  const terminal = { stdoutIsTTY: true, stderrIsTTY: true, env: {} };
+  assert.equal(billingOpenUrl(billingUrl, terminal), billingUrl);
+  for (const url of [
+    'http://promptdriven.ai/account?tab=billing',
+    'https://promptdriven.ai:8443/account?tab=billing',
+    'https://promptdriven.ai.example/account?tab=billing',
+    'https://example.org/account?tab=billing',
+    'https://promptdriven.ai@example.org/account?tab=billing',
+    'https://example@promptdriven.ai/account?tab=billing',
+    'https://promptdriven.ai/account?tab=interpreter',
+    'https://promptdriven.ai/s/example',
+    `${billingUrl}&next=https://example.org`,
+    `${billingUrl}#example`,
+    'javascript:alert(1)',
+    'file:///example',
+    '/account?tab=billing',
+    null,
+  ]) {
+    assert.equal(billingOpenUrl(url, terminal), null, String(url));
+  }
+});
+
+test('billing requires both TTYs and every browser guard to permit opening', () => {
+  for (let mask = 0; mask < 256; mask++) {
+    const env = {};
+    for (const [i, name] of ['CI', 'CODEX_THREAD_ID', 'CLAUDECODE', 'PDD_NO_OPEN'].entries()) {
+      env[name] = mask & (1 << (i + 4)) ? '1' : '';
+    }
+    const context = {
+      stdoutIsTTY: !(mask & 1),
+      stderrIsTTY: !(mask & 2),
+      options: { '--json': Boolean(mask & 4), '--no-open': Boolean(mask & 8) },
+      env,
+    };
+    assert.equal(billingOpenUrl(billingUrl, context), mask === 0 ? billingUrl : null, `mask ${mask}`);
+  }
+});
 
 /** A minimal ustar archive holding `paths` (empty files). */
 function makeTar(paths) {

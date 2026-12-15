@@ -25,6 +25,7 @@ A developer can open a session inside the trusted website, see its context in Cl
 |---|---|---|---|---|
 | `slugFromRemote`, `detectRepoSlug` | GitHub origin URL or working directory | Repository slug or empty text | — | Git |
 | `allowedWebOrigin`, `storyLabel`, `buildHostedEmbedOpenUrl` | Origin, label or link with direct flag, environment and labels | Validated origin, label or browser URL | — | — |
+| `billingOpenUrl` | URL, terminal flags, command options and environment | Validated billing URL or no URL | — | — |
 | `watchTryClosedFromWebsite`, `finishTryExit` | Fetch and optional timeout, or exit code and closure verdict | Wrapped fetch and lookup, or code and message | — | HTTPS fetch |
 | `openerCommand` | URL and platform | `{cmd, args}` | — | — |
 | `storyPathForScenario`, `storyTitleForScenario` | Scenario or seed, and repository root for title lookup | Story path or title, or empty text | — | Filesystem |
@@ -42,6 +43,8 @@ Maya runs `pdd run` in a checkout whose origin is `git@github.com:owner/demo.git
 **Only a trusted origin receives the session or run token.** Accept HTTPS on the default port for `promptdriven.ai` and its subdomains. Accept HTTP or HTTPS for loopback `localhost`, `127.0.0.1` and `[::1]`, including custom ports. Reject parsed credentials, query, fragment and non-root paths. Trim input and return the normalized origin. A true direct option or a trimmed, case-insensitive environment value of `1`, `true` or `yes` leaves the trimmed input URL intact.
 
 The path must be `/s/<token>` or `/r/<token>`, optionally with a trailing slash. The token is `4` to `160` ASCII letters, digits, underscores or hyphens. Put it in the corresponding `s` or `r` fragment parameter. Add `repo` and `label` only when valid and nonempty. A label is the last nonempty path part after changing backslashes to slashes. Remove its final `.md` or `.json` without regard to ASCII case, retain ASCII letters, digits, underscore, period, space and hyphen, and cap it at `80` characters. The opener uses `open` on macOS, `cmd /c start` on Windows with an empty title and a quoted URL stripped of double quotes, and `xdg-open` elsewhere.
+
+An explicit `{ direct: true }` from the runtime client accepts only `https://promptdriven.ai/account?tab=billing`. The billing link goes straight to the browser without adding session or repository data. Reject other schemes and destinations, embedded credentials, custom ports, extra parameters, and fragments. This path requires both stdout and stderr to be terminals. It is disabled by `--json`, `--no-open`, or a nonempty `CI`, `CODEX_THREAD_ID`, `CLAUDECODE`, or `PDD_NO_OPEN` value.
 
 After a fetch of `/v1/try/<id>/tests` returns `401`, `403` or `410`, the closure lookup can fetch the latest observed run’s `/v1/runs/<id>` on the same origin with `Accept: application/json` and the observed Authorization header if present. A `200` JSON reply with `ended_by: "website"` confirms the closure. A lookup timeout aborts the request and returns false. Without confirmation the exit helper returns the input numeric code or `0` for a non-number, with an empty message.
 

@@ -915,7 +915,7 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
     let port = listener.local_addr().unwrap().port();
     let origin = format!("http://127.0.0.1:{port}");
     let server = thread::spawn(move || {
-        for _ in 0..3 {
+        for _ in 0..6 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
@@ -942,7 +942,7 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
                 (
                     "200 OK",
                     format!(
-                        r#"{{"id":"{passed_uuid}","requestId":"{passed_uuid}","command":"check","state":"passed","scenario":"tests/calc.json","story":"calc","usage":{{"calls":2,"accounting_complete":true}},"result":{{"checks":[],"failed_checks":[]}}}}"#
+                        r#"{{"id":"{passed_uuid}","requestId":"{passed_uuid}","command":"check","state":"passed","scenario":"tests/calc.json","story":"calc","usage":{{"calls":2,"accounting_complete":true,"model":"fixture-model"}},"result":{{"checks":[],"failed_checks":[]}}}}"#
                     ),
                 )
             } else {
@@ -961,13 +961,14 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
     });
 
     let pdd_bin = env!("CARGO_BIN_EXE_pdd");
-    let run_in = |dir: &Path, args: &[&str]| {
+    let run_in = |dir: &Path, args: &[&str], telemetry: &str| {
         Command::new(pdd_bin)
             .args(args)
             .current_dir(dir)
             .env("HOME", home.path())
             .env("PDD_STATE_DIR", state.path())
             .env("PDD_RUNTIME_URL", &origin)
+            .env("PDD_INTERNAL_TELEMETRY", telemetry)
             .env("GH_TOKEN", "ghp_mock_request_token")
             .envs(mock_lint::HOSTED_TEST_ENV)
             .output()
@@ -993,7 +994,7 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
     .into_iter()
     .enumerate()
     {
-        let out = run_in(tmp.path(), bad);
+        let out = run_in(tmp.path(), bad, "");
         assert_eq!(
             out.status.code(),
             Some(2),
@@ -1008,7 +1009,11 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
     );
 
     // 2. Missing UUID lookup inside repo -> exit 3, batch=null, 0 AI calls, ZERO batches created, ONLY GET.
-    let miss = run_in(tmp.path(), &["test", "--request", missing_req_id, "--json"]);
+    let miss = run_in(
+        tmp.path(),
+        &["test", "--request", missing_req_id, "--json"],
+        "",
+    );
     assert_eq!(
         miss.status.code(),
         Some(3),
@@ -1034,7 +1039,11 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
     );
 
     // 3. Passed UUID lookup inside repo -> exit 0, batch=null, ONLY GET.
-    let hit = run_in(tmp.path(), &["test", "--request", passed_uuid, "--json"]);
+    let hit = run_in(
+        tmp.path(),
+        &["test", "--request", passed_uuid, "--json"],
+        "",
+    );
     assert_eq!(
         hit.status.code(),
         Some(0),
@@ -1048,10 +1057,40 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
     assert_eq!(hit_json["rows"][0]["state"], "passed");
     assert_eq!(hit_json["rows"][0]["calls"], 2);
 
+    assert!(hit_json["rows"][0].get("requested_model").is_none());
+    assert!(!String::from_utf8_lossy(&hit.stdout).contains("fixture-model"));
+
+    for (telemetry, expected) in [("true", None), ("1", Some("fixture-model"))] {
+        let out = run_in(
+            tmp.path(),
+            &["test", "--request", passed_uuid, "--json"],
+            telemetry,
+        );
+        assert_eq!(out.status.code(), Some(0));
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            result["rows"][0]
+                .get("requested_model")
+                .and_then(Value::as_str),
+            expected
+        );
+    }
+    let text = run_in(tmp.path(), &["test", "--request", passed_uuid], "");
+    assert_eq!(
+        text.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("calc"));
+    assert!(!text.contains("fixture-model"));
+
     // 4. Passed UUID lookup OUTSIDE a Git repository also succeeds cleanly (0.1.54 parity).
     let outside = run_in(
         non_git.path(),
         &["test", "--request", passed_uuid, "--json"],
+        "",
     );
     assert_eq!(
         outside.status.code(),
@@ -1065,7 +1104,7 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
 
     server.join().unwrap();
     let log = recorded.lock().unwrap();
-    assert_eq!(log.len(), 3);
+    assert_eq!(log.len(), 6);
     assert!(
         log.iter()
             .all(|(m, p)| m == "GET" && p.starts_with("/v1/runs/")),

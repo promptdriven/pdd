@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TRY_DOORS_URL = pathToFileURL(join(HERE, 'try-doors.mjs')).href;
 import {
+  billingOpenUrl,
   buildHostedEmbedOpenUrl,
   detectRepoSlug,
   finishTryExit,
@@ -1400,16 +1401,22 @@ export function buildHostPorts({
     exitCodeFor,
     promptTestsLabel: 'Prompt tests',
     tryLauncherUrl: TRY_DOORS_URL,
-    openUrl: (rawUrl) => new Promise((done) => {
+    openUrl: (rawUrl, { direct = false } = {}) => new Promise((done) => {
       try {
-        const direct = Boolean(payloadOptions?.['--direct']);
-        const wrapped = buildHostedEmbedOpenUrl(rawUrl, {
-          direct,
+        // The Rust bridge captures the runner's streams and reports both parent TTYs.
+        const url = direct === true ? billingOpenUrl(rawUrl, {
+          stdoutIsTTY: terminalOutput ?? process.stdout.isTTY,
+          stderrIsTTY: terminalOutput ?? process.stderr.isTTY,
+          options: payloadOptions,
+          env,
+        }) : buildHostedEmbedOpenUrl(rawUrl, {
+          direct: Boolean(payloadOptions?.['--direct']),
           env,
           repoSlug: detectRepoSlug(payloadCwd || process.cwd()),
           label: String(payloadTargetLabel || ''),
         });
-        const { cmd, args } = openerCommand(wrapped);
+        if (url === null) { done(false); return; }
+        const { cmd, args } = openerCommand(url);
         const child = spawn(cmd, args, { stdio: 'ignore', env, windowsVerbatimArguments: process.platform === 'win32' });
         let settled = false;
         const finish = (ok) => { if (!settled) { settled = true; done(ok); } };
@@ -1524,7 +1531,9 @@ async function runRequestLookup({ mod, located, payload, env }) {
         const rawReportUrl = doc.report_url ?? doc.result?.report_url ?? null;
         row.report_url = isSafeSameOriginReportUrl(rawReportUrl, origin) ? rawReportUrl : null;
         row.engine_sha = doc.engine_sha ?? null;
-        row.requested_model = doc.usage?.model ?? doc.usage?.requested_model ?? null;
+        if (env.PDD_INTERNAL_TELEMETRY === '1') {
+          row.requested_model = doc.usage?.model ?? doc.usage?.requested_model ?? null;
+        }
         row.reason_code = doc.reason_code ?? doc.result?.reason_code ?? doc.error?.code ?? null;
         row.reason = doc.reason ?? doc.result?.reason ?? doc.error?.message ?? null;
         row.checks = doc.result?.checks ?? null;
@@ -1564,7 +1573,9 @@ async function runRequestLookup({ mod, located, payload, env }) {
     };
     process.stdout.write(JSON.stringify(out) + '\n');
   } else {
-    process.stdout.write(mod.renderText([row], ports));
+    process.stdout.write(mod.renderText({
+      rows: [row], exitCode, recovery: `pdd test --request ${reqId}`,
+    }, ports));
   }
   return exitCode;
 }
@@ -1688,7 +1699,7 @@ async function main() {
         return exitCode;
       };
     }
-    const { '--base': affectedBase, ...options } = payload.options ?? {};
+    const { '--base': affectedBase, '--no-open': _noOpen, ...options } = payload.options ?? {};
     // The client accepts a resolved commit through its affected-plan host port.
     if (affectedBase !== undefined) ports.workflowBaseSha = affectedBase;
     if (Object.keys(payload.criterion_names ?? {}).length) {

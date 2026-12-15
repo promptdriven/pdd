@@ -141,6 +141,10 @@ The bridge attaches PDD's shared secret redactor, the shared Story test plan (ke
 
 Bare `pdd test` skips fixture subprojects. Explicit paths can still select them. On Unix, send check requests separately from standard input so `--live-local --allow-live-writes` can ask for confirmation at the terminal. Keep the Windows transport available. Redact secrets from human output even when collecting a Story summary.
 
+When `pdd test --request` reads a saved check, omit `requested_model` from the row sent to the human renderer and from the public JSON row. Include the value for internal telemetry only when `PDD_INTERNAL_TELEMETRY` is exactly `1`.
+
+The runtime client's `openUrl` port accepts `{ direct: true }` to open the validated billing URL unchanged. A billing open requires terminal output on both stdout and stderr of the invoking CLI. Skip it with `--json` or `--no-open`, or when `CI`, `CODEX_THREAD_ID`, `CLAUDECODE`, or `PDD_NO_OPEN` has a nonempty value. The port returns `false` without starting a browser when any of these checks disallows the open. `pdd test` keeps `--no-open` in the local browser port options.
+
 The hosted request includes the selected scenarios as in-memory `prompt-runtime.program-scenario.v1` documents. The bridge uses the planner’s mapping to report criterion names in terminal and JSON results. It retains incomplete Story results when a file is selected on its own.
 
 When `try_save_case` saves a check for an established Story, it writes grouped Short JSON using the criterion name the author selected. Read the current Story for each save, including promises with no check yet and edits made since MCP started. Ask for a name when it is missing or ambiguous. A draft can propose a new Story criterion with its checks for review. Saving a test does not silently choose a criterion, introduce copied criteria or hashes, or change an approved Story.

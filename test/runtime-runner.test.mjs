@@ -389,6 +389,32 @@ test('text reports show named criteria before line breaks and at the end of outp
 
 const RUNNER_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime-jit', 'runtime-runner.mjs');
 
+test('the billing port launches the exact URL only when the parent terminal allows it', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const dir = makeTmp(t);
+  const log = join(dir, 'opened');
+  const opener = join(dir, process.platform === 'darwin' ? 'open' : 'xdg-open');
+  writeFileSync(opener, '#!/bin/sh\nprintf "%s\\n" "$@" >> "$OPEN_LOG"\n', { mode: 0o755 });
+  const env = { PATH: dir, OPEN_LOG: log, PDD_WEB_ORIGIN: 'https://promptdriven.ai' };
+  const billingUrl = 'https://promptdriven.ai/account?tab=billing';
+  const direct = { direct: true };
+  for (const overrides of [
+    { terminalOutput: false },
+    { payloadOptions: { '--json': true } },
+    { payloadOptions: { '--no-open': true } },
+    ...['CI', 'CODEX_THREAD_ID', 'CLAUDECODE', 'PDD_NO_OPEN'].map(name => ({ env: { ...env, [name]: '1' } })),
+  ]) {
+    const ports = buildHostPorts({ env, terminalOutput: true, ...overrides });
+    assert.equal(await ports.openUrl(billingUrl, direct), false);
+  }
+  const ports = buildHostPorts({ env, terminalOutput: true });
+  assert.equal(await ports.openUrl('https://example.org/account?tab=billing', direct), false);
+  assert.equal(existsSync(log), false);
+  assert.equal(await ports.openUrl(billingUrl, direct), true);
+  assert.equal(readFileSync(log, 'utf8'), `${billingUrl}\n`);
+});
+
 function writeLargePayloadFakeClient(dir) {
   mkdirSync(join(dir, 'src', 'runtime'), { recursive: true });
   writeFileSync(

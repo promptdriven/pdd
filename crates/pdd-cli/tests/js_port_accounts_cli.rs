@@ -559,6 +559,8 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
     );
     let payload = without_check_ages(payload);
     let mut expected = record;
+    expected["agy_quota_groups"][0]["name"] = json!("Gemini");
+    expected["agy_quota_groups"][1]["name"] = json!("Claude/GPT");
     expected["interpreter_enabled"] = json!(false);
     expected["access_token_expires_at"] = json!("[redacted]");
     expected["five_hour_left_percent"] = json!(27);
@@ -613,22 +615,39 @@ fn accounts_list_falls_back_and_masks_antigravity_group_quotas() {
 
 #[test]
 fn accounts_list_sanitizes_future_group_names_before_coloring() {
-    let fx = TableFixture::new(vec![seat(
+    let account = seat(
         "seat-a",
         json!({ "provider": "agy", "agy_quota_groups": [
             { "name": "\x1b[31mPreview\x1b[0m\r\n\tModels Authorization: Bearer ghp_SYNTHETIC_FIXTURE",
               "buckets": [{ "window": "5_HOUR", "remaining_percent": 12 }] }
         ] }),
-    )]);
+    );
+    let fx = TableFixture::with_cloud(FakeCloud::start(move |req, _| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts/seat-a") => (200, json!({"account": account})),
+            ("GET", "/v1/accounts" | "/v1/accounts?refresh=true") => {
+                (200, json!({"accounts": [account]}))
+            }
+            _ => (501, json!({})),
+        }
+    }));
     let colored = run_on_pty(&["accounts", "list"], &fx.cwd, &fx.env);
     let lines: Vec<_> = colored.lines().collect();
-    let group = row(&lines, "Preview Models Authorization=[redacted]");
-    assert_match(
-        group,
-        r"^ {4}Preview Models Authorization=\[redacted\]\s+\x1b\[31m12%\x1b\[0m\s+—\s+—$",
+    let group = row(&lines, "Other");
+    assert_match(group, r"^ {4}Other\s+\x1b\[31m12%\x1b\[0m\s+—\s+—$");
+    assert!(!colored.contains("Preview"));
+    let raw = fx.invoke(&["accounts", "--json"], &[]);
+    assert!(!raw.contains("Preview"));
+    let payload: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        payload["accounts"][0]["agy_quota_groups"][0]["name"],
+        "Other"
     );
-    assert!(!colored.contains("SYNTHETIC_FIXTURE"));
-    fx.assert_only_refresh_gets(1);
+    fx.assert_only_refresh_gets(2);
+    let raw = fx.invoke(&["accounts", "show", "seat-a", "--json"], &[]);
+    assert!(!raw.contains("Preview"));
+    let payload: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(payload["account"]["agy_quota_groups"][0]["name"], "Other");
 }
 
 #[test]

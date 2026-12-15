@@ -89,6 +89,14 @@ export function storyLabel(word) {
   return last.replace(/\.(md|json)$/i, '').replace(/[^A-Za-z0-9_. -]/g, '').slice(0, 80);
 }
 
+export function billingOpenUrl(url, { stdoutIsTTY, stderrIsTTY, options, env }) {
+  if (!stdoutIsTTY || !stderrIsTTY || options?.['--json'] || options?.['--no-open']
+    || env.CI || env.CODEX_THREAD_ID || env.CLAUDECODE || env.PDD_NO_OPEN) {
+    return null;
+  }
+  return url === 'https://promptdriven.ai/account?tab=billing' ? url : null;
+}
+
 /**
  * Wrap a hosted `/s/<token>/` runtime URL into `${webOrigin}/account?tab=interpreter#s=<token>&repo=...&label=...`
  * only when `PDD_WEB_ORIGIN` names a trusted origin (see allowedWebOrigin) and neither `--direct`

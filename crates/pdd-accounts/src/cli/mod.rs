@@ -977,6 +977,7 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
     if opt_flag(input.options, "--json") {
         if let Some(obj) = account.as_object_mut() {
             checked.insert_json_fields(obj);
+            format::normalize_quota_groups(obj);
         }
         let payload = serde_json::to_string_pretty(&redact_json_value(&details, &[]))
             .unwrap_or_else(|_| "{}".to_string());
