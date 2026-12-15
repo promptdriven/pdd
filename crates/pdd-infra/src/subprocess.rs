@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/infra-subprocess.prompt.md
+
 use crate::redact::scrub_child_env;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
