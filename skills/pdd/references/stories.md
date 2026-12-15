@@ -117,6 +117,8 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
 
 **Record or author cleanly:** once the prompt exists (parallel Wave-1 workers draft from the locked contract), you may record clicks with `pdd mcp` (`try_open` → `try_run` → `try_save_case`) and trim, or author scenario JSON directly when MCP is unavailable. Open with `render` (`{"state": {}}`) and send actions via `handle_event` (`button`, `key`, `submit`, `link`, `tick`). Assert rendered `html_*` (`html_exists`, `html_text`, `html_attr`, `html_count`) on initial render, view/screen/status switches, errors/modals, and key promised visible outcomes (such as an updated score or message); use `/state/...` for internal or intermediate state changes rather than repeating unchanged labels or redundant steps (`5–8` focused steps typical). HTML selectors must target a single element with a tag prefix (write `tag#id` like `span#score` or `div.cell` — never bare `#score` or CSS combinators like `#board .cell` or `div#board > div.cell`).
 
+**Icon and directional buttons (`html_text` vs `html_attr` / `contains`):** `html_text` evaluates an element’s full concatenated text content, including `aria-hidden` icon spans and decorative Unicode glyphs (so a play or arrow button rendered as `<button id="play"><span aria-hidden="true">▶</span>Start</button>` or `←Left` reports `"▶Start"` / `"←Left"`, not `"Start"` / `"Left"`). Reserve exact `["html_text", ..., "=", "..."]` for plain readouts (`span#status`, `span#score`, board cells) or controls whose prompt explicitly requires exact glyph-free text. For action or directional buttons that may render an icon beside the label (`Start`, `Pause`, `Up`/`Down`/`Left`/`Right`), assert wiring with exact `["html_exists", "button#start"]` and/or `["html_attr", "button#start", "value", "=", "start"]`, and pair with `["html_text", "button#start", "contains", "Start"]` if checking the visible label word — or assert the full icon+label text verbatim when the Story and mockup explicitly specify that glyph.
+
 ```json
 {
   "entry_path": "prompts/counter.prompt.md",
@@ -126,7 +128,7 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
       "op": "render",
       "input": {"state": {}},
       "checks": {
-        "render-controls": [["html_exists", "button#start"], ["html_text", "span#score", "=", "0"], ["html_count", "button", "=", 2]]
+        "render-controls": [["html_exists", "button#start"], ["html_attr", "button#start", "value", "=", "start"], ["html_text", "button#start", "contains", "Start"], ["html_text", "span#score", "=", "0"], ["html_count", "button", "=", 2]]
       }
     },
     {"id": "start", "op": "handle_event", "input": {"state": {"$step": "open#/state"}, "event": {"kind": "button", "target": "start", "value": "start"}}},
