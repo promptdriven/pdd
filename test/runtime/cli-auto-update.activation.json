@@ -201,7 +201,7 @@
         {
           "operation": "install.activate",
           "criterion_id": "keep-working",
-          "failure_quote": "An offline source, a checksum mismatch, an install or permission error, or any other failure leaves `installed_version` at `current_version`, discards staged files, and adds no automatic-update output.",
+          "failure_quote": "installation fails for lack of permission",
           "reason": "The destination becomes unwritable after the executable has been verified.",
           "binding": {
             "action": "port.write",
