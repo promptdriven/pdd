@@ -15,12 +15,12 @@ use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Files that select or define automatic test commands in a repository root.
+/// Files that select, configure, or hook into automatic test commands.
 pub fn is_test_runner_input(path: &str) -> bool {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
     matches!(
         path,
         "package.json"
-            | ".npmrc"
             | ".cargo/config.toml"
             | ".cargo/config"
             | ".mvn/maven.config"
@@ -34,9 +34,7 @@ pub fn is_test_runner_input(path: &str) -> bool {
             | "go.mod"
             | "Cargo.toml"
             | "pyproject.toml"
-            | "pytest.ini"
             | "setup.cfg"
-            | "conftest.py"
             | "uv.lock"
             | "poetry.lock"
             | "setup.py"
@@ -50,9 +48,22 @@ pub fn is_test_runner_input(path: &str) -> bool {
             | "pom.xml"
             | "CTestTestfile.cmake"
             | "CMakeLists.txt"
-    ) || VITEST_CONFIG_NAMES.contains(&path)
-        || (!path.contains('/')
-            && (path.starts_with("jest.config.") || path.starts_with("build.gradle")))
+    ) || path.ends_with("/.cargo/config.toml")
+        || path.ends_with("/.cargo/config")
+        || matches!(
+            file_name,
+            "conftest.py"
+                | "pytest.ini"
+                | ".pytest.ini"
+                | "sitecustomize.py"
+                | "usercustomize.py"
+                | ".npmrc"
+                | "settings.gradle"
+                | "settings.gradle.kts"
+        )
+        || VITEST_CONFIG_NAMES.contains(&file_name)
+        || file_name.starts_with("jest.config.")
+        || file_name.starts_with("build.gradle")
 }
 
 pub fn resolve_local_venv_pytest(root: &Path) -> Option<String> {

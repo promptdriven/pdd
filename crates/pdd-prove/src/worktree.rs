@@ -2,6 +2,7 @@
 
 use crate::detect::symlink_local_dependency_dirs;
 use crate::types::{list_tracked_diff_files, untracked_overlay_files};
+use pdd_infra::fs_safe::remove_symlink_cross_platform;
 use pdd_infra::git::git_exec;
 use pdd_infra::path::is_canonical_repo_path;
 use pdd_infra::redact::{cause_text, redact_secrets};
@@ -17,6 +18,7 @@ pub(crate) struct ProofWorktrees {
     root: PathBuf,
     parent: TempDir,
     paths: Vec<PathBuf>,
+    linked_deps: Vec<PathBuf>,
     #[cfg(unix)]
     _signals: crate::termination::Guard,
 }
@@ -33,6 +35,7 @@ impl ProofWorktrees {
             root: root.to_path_buf(),
             parent,
             paths: Vec::new(),
+            linked_deps: Vec::new(),
             #[cfg(unix)]
             _signals: signals,
         })
@@ -84,7 +87,8 @@ impl ProofWorktrees {
             copy_working_tree_overlay(&self.root, &worktree, &untracked, false)?;
         }
         changed.extend(untracked);
-        symlink_local_dependency_dirs(&self.root, &[&worktree], &changed);
+        let (links, _) = symlink_local_dependency_dirs(&self.root, &[&worktree], &changed);
+        self.linked_deps.extend(links);
         Ok(worktree)
     }
 
@@ -143,6 +147,9 @@ impl ProofWorktrees {
 
 impl Drop for ProofWorktrees {
     fn drop(&mut self) {
+        for link_path in self.linked_deps.drain(..) {
+            let _ = remove_symlink_cross_platform(&link_path);
+        }
         for path in self.paths.iter().rev() {
             let path = path.to_string_lossy();
             let output = git_exec(

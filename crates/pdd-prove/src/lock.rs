@@ -90,8 +90,10 @@ impl WorktreeLock {
 impl Drop for WorktreeLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.holder_path);
-        // Closing the handle releases the lock. Keep the file so every waiter locks the
-        // same inode, including a waiter that opened it before the current holder exited.
+        // Explicitly unlock before closing so a child forked on another thread before
+        // execve cannot keep the flock held past Drop. Keep the file so every waiter
+        // locks the same inode, including a waiter that opened it before exit.
+        let _ = self._lock.unlock();
     }
 }
 

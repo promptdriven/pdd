@@ -43,7 +43,7 @@ Open **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** in your repo
    - Share the 1-screen Story/cases summary and real check/live results in chat or GitHub PR review, then wait for the person's approval before Code Space. Never invent a person's decision.
 6. **Build, prove, and review:**
    - Implement code from the approved prompts and keep top-of-file owner lines current (`pdd status --changed --check`).
-   - Run `pdd prove --base origin/main` for offline diff lint, diff hygiene, matched `verify.checks`, and native repository tests. Use `--isolated` to run in a disposable Git worktree. CI and Autopilot can enforce merge-base config with `--trust-base`. For bug fixes, run `pdd prove contrast --base origin/main --test "CMD" --expect "DEFECT_TEXT"`.
+   - Run `pdd prove --base origin/main` for offline diff lint, diff hygiene, matched `verify.checks`, and native repository tests. It trusts merge-base configuration by default (`--trust-base`); pass `--trust-worktree` to opt into local configuration, or `--isolated` to run in a disposable Git worktree. For bug fixes, run `pdd prove contrast --base origin/main --test "CMD" --expect "DEFECT_TEXT"`.
    - On non-trivial changes, run a writable Fresh Verifier (with a Deliberate-Break Probe) plus a Blind Read-Only Reviewer using clean file paths only.
    - Open one PR when ready (or a staged prompt PR when `product/plan.md` sets `Through: prompt-pr`); merge only on an explicit human request under [Prompting guide §5](../skills/pdd/references/prompting.md#5-expected-values-approvals-and-merges).
 

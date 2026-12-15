@@ -276,7 +276,7 @@ fn focused_runs_matched_checks_or_an_explicit_local_command() {
     let repo = make_repo(&[
         (
             "pdd.json",
-            r#"{"verify":{"test":"exit 99","checks":[{"id":"src-check","when":["src/**"],"run":"sh scripts/run_tests.sh"}]}}"#,
+            r#"{"verify":{"test":"exit 99","checks":[{"id":"src-check","when":["src/**","tests/**"],"run":"sh scripts/run_tests.sh"}]}}"#,
         ),
         (
             "scripts/run_tests.sh",
@@ -306,7 +306,10 @@ fn focused_runs_matched_checks_or_an_explicit_local_command() {
     let rec = bare.receipt.unwrap();
     assert!(rec["test"].is_null());
     assert_eq!(rec["checks"].as_array().unwrap().len(), 1);
-    assert_eq!(rec["checks"][0]["matchedFiles"], json!(["src/app.py"]));
+    assert_eq!(
+        rec["checks"][0]["matchedFiles"],
+        json!(["src/app.py", "tests/test_app.py"])
+    );
     assert_eq!(rec["checks"][0]["run"], json!("sh scripts/run_tests.sh"));
     assert_eq!(rec["checks"][0]["exitCode"], json!(0));
     assert_eq!(
@@ -983,7 +986,7 @@ fn focused_matches_declared_paths_even_with_unmatched_changes_and_deletions() {
         },
     );
     assert_eq!(
-        out_partial.exit_code, EXIT_PROVED,
+        out_partial.exit_code, EXIT_NOT_PROVED,
         "{:?}",
         out_partial.receipt
     );
@@ -992,6 +995,8 @@ fn focused_matches_declared_paths_even_with_unmatched_changes_and_deletions() {
     assert_eq!(rec["touchedFiles"], json!(["src/a.py", "src/b.py"]));
     assert_eq!(rec["checks"][0]["matchedFiles"], json!(["src/a.py"]));
     assert_eq!(rec["checks"][0]["exitCode"], json!(0));
+    assert_reason(&rec, "[uncovered-files]");
+    assert_reason(&rec, "src/b.py");
 
     let del_repo = make_repo(&[
         (
@@ -1374,7 +1379,7 @@ fn paths_select_repo_tests_and_matched_checks_without_inferred_coverage() {
 
     let out_partial = prove(repo_with_check.path(), ProveOptions::default());
     assert_eq!(
-        out_partial.exit_code, EXIT_PROVED,
+        out_partial.exit_code, EXIT_NOT_PROVED,
         "{:?}",
         out_partial.receipt
     );
@@ -1395,6 +1400,8 @@ fn paths_select_repo_tests_and_matched_checks_without_inferred_coverage() {
     );
     assert_eq!(rec["checks"][0]["run"], json!("echo billing-ok"));
     assert_eq!(rec["checks"][0]["exitCode"], json!(0));
+    assert_reason(&rec, "[uncovered-files]");
+    assert_reason(&rec, "src/payments/charge.py");
 }
 
 #[test]

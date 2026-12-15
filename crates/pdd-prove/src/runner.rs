@@ -1104,12 +1104,34 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     if !prompt_only
         && !collected.touched_files.is_empty()
         && test_result.is_none()
-        && formal_result.is_none()
-        && check_results.is_empty()
         && failed_errors.is_empty()
         && not_proved_reasons.is_empty()
     {
-        not_proved_reasons.push("[no-proof-commands] No command covered this diff. Run a matching check or expand verify.test_paths.".into());
+        let covered: HashSet<&str> = check_results
+            .iter()
+            .filter(|c| c.status == "proved")
+            .flat_map(|c| c.matched_files.iter().map(String::as_str))
+            .collect();
+        let uncovered: Vec<&str> = collected
+            .touched_files
+            .iter()
+            .filter(|path| {
+                !is_prompt_space_file(&root, &base_sha, path, deleted_set.contains(path.as_str()))
+                    && !covered.contains(path.as_str())
+            })
+            .map(String::as_str)
+            .collect();
+        if !uncovered.is_empty() {
+            let code = if check_results.is_empty() {
+                "no-proof-commands"
+            } else {
+                "uncovered-files"
+            };
+            not_proved_reasons.push(format!(
+                "[{code}] Changed files not covered by any passing verify.checks entry ({}). Run a matching check or expand verify.test_paths.",
+                uncovered.join(", ")
+            ));
+        }
     }
     let (outcome, exit_code) = if !failed_errors.is_empty() {
         (OUTCOME_FAILED, EXIT_FAILED)
