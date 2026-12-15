@@ -1,0 +1,209 @@
+{
+  "entry_path": "prompts/cli/screen-compare.prompt.md",
+  "simulation": {
+    "fs.read": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "prompts/views/search.ui.svg"},
+          "result": {
+            "text": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 400\"><g><rect id=\"search-box\" x=\"10\" y=\"10\" width=\"180\" height=\"110\"/><text x=\"20\" y=\"40\">Search</text></g></svg>",
+            "content": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 400\"><g><rect id=\"search-box\" x=\"10\" y=\"10\" width=\"180\" height=\"110\"/><text x=\"20\" y=\"40\">Search</text></g></svg>"
+          }
+        },
+        {
+          "args": {"path": "prompts/views/search-query.ui.svg"},
+          "result": {
+            "text": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 400\"><g><rect id=\"search-box\" x=\"10\" y=\"10\" width=\"180\" height=\"110\"/><text x=\"20\" y=\"40\">Search</text><text x=\"20\" y=\"80\">Search query</text></g></svg>",
+            "content": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 400\"><g><rect id=\"search-box\" x=\"10\" y=\"10\" width=\"180\" height=\"110\"/><text x=\"20\" y=\"40\">Search</text><text x=\"20\" y=\"80\">Search query</text></g></svg>"
+          }
+        }
+      ]
+    },
+    "browser.snapshot": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "prompts/views/search.ui.svg"},
+          "result": {
+            "parts": [
+              {
+                "kind": "id",
+                "value": "search-box",
+                "node": 1,
+                "ancestors": [],
+                "box": {"x": 10, "y": 10, "width": 180, "height": 110},
+                "visible": true
+              },
+              {
+                "kind": "text",
+                "value": "Search",
+                "node": 2,
+                "ancestors": [1],
+                "box": {"x": 20, "y": 20, "width": 60, "height": 20},
+                "visible": true
+              }
+            ]
+          }
+        },
+        {
+          "args": {"path": "prompts/views/search-query.ui.svg"},
+          "result": {
+            "parts": [
+              {
+                "kind": "id",
+                "value": "search-box",
+                "node": 1,
+                "ancestors": [],
+                "box": {"x": 10, "y": 10, "width": 180, "height": 110},
+                "visible": true
+              },
+              {
+                "kind": "text",
+                "value": "Search",
+                "node": 2,
+                "ancestors": [1],
+                "box": {"x": 20, "y": 20, "width": 60, "height": 20},
+                "visible": true
+              },
+              {
+                "kind": "text",
+                "value": "Search query",
+                "node": 3,
+                "ancestors": [1],
+                "box": {"x": 20, "y": 60, "width": 80, "height": 20},
+                "visible": true
+              }
+            ]
+          }
+        },
+        {
+          "args": {"url": "http://127.0.0.1:4173/collapsed-inset"},
+          "result": {
+            "parts": [
+              {
+                "kind": "id",
+                "value": "search-box",
+                "node": 1,
+                "ancestors": [],
+                "box": {"x": 10, "y": 10, "width": 180, "height": 110},
+                "visible": true
+              },
+              {
+                "kind": "text",
+                "value": "Search",
+                "node": 2,
+                "ancestors": [1],
+                "box": {"x": 20, "y": 20, "width": 60, "height": 20},
+                "visible": true
+              },
+              {
+                "kind": "text",
+                "value": "Search query",
+                "node": 3,
+                "ancestors": [1],
+                "box": {"x": 20, "y": 60, "width": 80, "height": 20},
+                "visible": false
+              }
+            ]
+          }
+        },
+        {
+          "args": {"url": "http://127.0.0.1:4173/collapsed-rect"},
+          "result": {
+            "parts": [
+              {
+                "kind": "id",
+                "value": "search-box",
+                "node": 1,
+                "ancestors": [],
+                "box": {"x": 10, "y": 10, "width": 180, "height": 110},
+                "visible": true
+              },
+              {
+                "kind": "text",
+                "value": "Search",
+                "node": 2,
+                "ancestors": [1],
+                "box": {"x": 20, "y": 20, "width": 60, "height": 20},
+                "visible": true
+              },
+              {
+                "kind": "text",
+                "value": "Search query",
+                "node": 3,
+                "ancestors": [1],
+                "box": {"x": 20, "y": 60, "width": 80, "height": 20},
+                "visible": false
+              }
+            ]
+          }
+        },
+        {"args": {"url": "http://127.0.0.1:4173/partial-inset"}, "result": {"error": "unsupported_visibility"}},
+        {"args": {"url": "http://127.0.0.1:4173/masked"}, "result": {"error": "unsupported_visibility"}}
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "collapsed-inset-keeps-visible-parts",
+      "op": "compare_screen",
+      "input": {
+        "url": "http://127.0.0.1:4173/collapsed-inset",
+        "drawing_path": "prompts/views/search.ui.svg",
+        "cwd": "/work",
+        "look": false,
+        "full_page": false
+      },
+      "checks": {"1": [["result", "/passed", "=", true], ["result", "/rows/0/status", "=", "pass"], ["result", "/rows/1/status", "=", "pass"]]}
+    },
+    {
+      "id": "collapsed-rect-keeps-visible-parts",
+      "op": "compare_screen",
+      "input": {
+        "url": "http://127.0.0.1:4173/collapsed-rect",
+        "drawing_path": "prompts/views/search.ui.svg",
+        "cwd": "/work",
+        "look": false,
+        "full_page": false
+      },
+      "checks": {"1": [["result", "/passed", "=", true]]}
+    },
+    {
+      "id": "required-query-stays-hidden",
+      "op": "compare_screen",
+      "input": {
+        "url": "http://127.0.0.1:4173/collapsed-inset",
+        "drawing_path": "prompts/views/search-query.ui.svg",
+        "cwd": "/work",
+        "look": false,
+        "full_page": false
+      },
+      "checks": {"2": [["result", "/passed", "=", false], ["result", "/rows/2/status", "=", "hidden"]]}
+    },
+    {
+      "id": "partial-clip-is-unsupported",
+      "op": "compare_screen",
+      "input": {
+        "url": "http://127.0.0.1:4173/partial-inset",
+        "drawing_path": "prompts/views/search.ui.svg",
+        "cwd": "/work",
+        "look": false,
+        "full_page": false
+      },
+      "checks": {"3": [["error", "/code", "=", "unsupported_visibility"]]}
+    },
+    {
+      "id": "mask-remains-unsupported",
+      "op": "compare_screen",
+      "input": {
+        "url": "http://127.0.0.1:4173/masked",
+        "drawing_path": "prompts/views/search.ui.svg",
+        "cwd": "/work",
+        "look": false,
+        "full_page": false
+      },
+      "checks": {"4": [["error", "/code", "=", "unsupported_visibility"]]}
+    }
+  ]
+}

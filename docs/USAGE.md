@@ -2,12 +2,12 @@
 
 You talk to your coding agent. Your agent runs PDD. This page shows the full path, from install to pull request, in five steps.
 
-**Have 2 minutes?** Do step 1 and step 3. You get a first result offline without an account.
+For offline authoring and checks, start with steps 1 and 3. To run live previews or hosted tests, complete step 2.
 
 | Step | You do | You get |
 |---|---|---|
 | [1. Install](#1-install) | Paste one line into your agent | The `pdd` command and the `/pdd` and `/autopilot` skills |
-| [2. Sign in](#2-sign-in-for-live-previews-optional) (optional) | Authenticate with GitHub | Live runs and hosted `pdd test` on the Prompt Interpreter |
+| [2. Sign in](#2-sign-in-for-pdd-cloud) | Authenticate with GitHub and get PDD Cloud access | Live runs and hosted `pdd test` on the Prompt Interpreter |
 | [3. Ask](#3-ask-your-agent) | Type `/pdd` and what you want | Prompts, `.prompt.svg` cards, `.ui.svg` mockups, Stories, and tests |
 | [4. Run](#4-run-it-before-code-exists) | Run the live preview | The right behavior, before code exists |
 | [5. Ship](#5-review-and-ship) | Tell the agent to continue | Tested code, `pdd prove` verification, and one pull request |
@@ -17,7 +17,7 @@ You talk to your coding agent. Your agent runs PDD. This page shows the full pat
 
 ## 1. Install
 
-**Prerequisite:** Install [Node.js](https://nodejs.org) **>= 22.16.0** before installing via npm or running hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`) and Client JIT (`pdd test --jit`). PDD is tested on macOS and Linux.
+PDD is tested on macOS and Linux. Use [Node.js](https://nodejs.org) **22.16.0 or later** to install PDD via npm, run hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`), or use Client JIT (`pdd test --jit`).
 
 Do this one time on each machine. Paste this line into **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity**:
 
@@ -41,21 +41,19 @@ uv tool install pdd-cli && pdd setup
 
 ### Set up with an AI agent
 
-An agent sets up the machine with one command:
+Run this command to set up PDD and install Codex and Claude Code.
 
 ```sh
 pdd setup --yes --agent codex,claude
 ```
 
-It installs everything that needs no person. Setup then lists the steps that need you (GitHub sign-in, Prompt Interpreter access, and PDD Cloud accounts) and tells the agent to run them with you, one at a time. The agent shows you each code and link and waits while you finish each step. It asks you to agree to the Terms of Service before it requests access.
+Download Antigravity (`agy`) from [Google Antigravity](https://antigravity.google), then run `pdd setup` to configure it for PDD. Run `pdd agy` to launch Antigravity with a PDD Cloud account. Setup also configures the PDD skills for detected Gemini CLI installations.
 
-`pdd setup [--yes] [--agent LIST] [--prompt-space] [--skip-repo] [--skills-dir PATH]` checks and installs prerequisites (`git`, `Node >= 22.16.0`, `gh`), checks PDD Cloud access, installs the coding agents you pick, installs the `/pdd` and `/autopilot` skills globally for Codex, Claude Code, Gemini CLI, and Antigravity, pre-stages `@promptdriven/runtime-client`, offers to register Prompt Interpreter MCP tools, and writes the Prompt Space notes for detected agents even when access is unavailable. It ends with the steps that still need you, such as `gh auth login` and `pdd request-access`. `--yes` answers yes to every machine setup question, with or without a terminal, so a coding agent can run `pdd setup --yes --agent codex,claude` for you and then run the remaining steps with you. `--prompt-space` reapplies the Prompt Space notes for detected agents. `--skills-dir PATH` selects a custom skill folder.
+`pdd setup` checks and installs prerequisites (`git`, Node.js 22.16.0 or later, and `gh`), installs the `/pdd` and `/autopilot` skills, and offers to register the Prompt Interpreter MCP tools and write Prompt Space notes. `--yes` accepts the machine setup prompts. Setup lists any steps that need your participation, such as GitHub sign-in, PDD Cloud access, and account connections. If your agent runs setup, it walks you through those steps one at a time. See the [CLI reference](cli.md#set-up-your-machine-and-repo) for setup options.
 
 With stdin and stdout on a terminal inside a Git worktree and `CI` unset or empty, setup lists the repository files it would create or update (`AGENTS.md`, `CLAUDE.md`, `.gitattributes`) and asks `Apply repository setup? [Y/n]`. Press Enter to apply or type `n` to skip. Use `--skip-repo` to omit the offer. For scripts and CI, run `pdd init` explicitly.
 
-`pdd` ships as a compiled native Rust binary. **Offline commands** (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) run locally with zero network, zero AI, and zero Node calls. Native Rust **Cloud & network commands** (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) also run natively without Node. Installing via npm or running hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`) and Client JIT requires [Node.js](https://nodejs.org) **>= 22.16.0**.
-
-Check that everything is healthy:
+Run the local setup check:
 
 ```sh
 pdd doctor
@@ -64,11 +62,13 @@ pdd doctor
 > [!IMPORTANT]
 > The package is `@promptdriven/pdd` on npm and `pdd-cli` on PyPI. The unscoped npm package `pdd` is a different project. When installing a Git tag or branch directly (for example `github:promptdriven/pdd`), npm 12+ requires `--allow-git=root`.
 
-## 2. Sign in for live previews (optional)
+<a id="2-sign-in-for-live-previews-optional"></a>
+
+## 2. Sign in for PDD Cloud
 
 Offline commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`, and authoring with `/pdd`) work locally with zero network calls and no account.
 
-You need PDD Cloud access for live runs (`pdd run`), hosted prompt tests (`pdd test`), `pdd lint --remote`, and `pdd mcp` on the **Prompt Interpreter**:
+The **Prompt Interpreter** requires GitHub sign-in and approved PDD Cloud access for live runs (`pdd run`), hosted prompt tests (`pdd test`), `pdd lint --remote`, and `pdd mcp`.
 
 1. Run `gh auth login` (install the [GitHub CLI](https://cli.github.com) first if needed).
 2. Apply for PDD Cloud access with `pdd request-access`, and check your approval status with `pdd request-access --status` (or sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account):
@@ -116,7 +116,7 @@ Your agent asks a question only when a product decision is yours. See the [Promp
 
 ## 4. Run it before code exists
 
-Before writing code, your agent runs `pdd draw`, `pdd lint`, and `pdd test`, then pauses with a short summary of the Story and its test cases plus a command to open a live preview on the **Prompt Interpreter**:
+Before writing code, your agent runs `pdd draw`, `pdd lint`, and `pdd test`, then pauses with a short summary of the Story and its test cases plus a command to open a live preview on the **Prompt Interpreter**.
 
 Run the whole project:
 
@@ -229,7 +229,7 @@ See the [CLI reference](cli.md) for every command and flag.
 
 ## Autopilot
 
-Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent, defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`). It opens one verified, reviewed pull request per issue in an isolated Git worktree and waits for you to merge by default (`observe` mode). Run `pdd autopilot` for a quick offline guide and `pdd metrics` for your PR scorecard. See the [Autopilot guide](AUTOPILOT.md).
+Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent. It uses native subagents by default and selects Herdr Mission-Control when `herdr` is installed (`pdd install herdr`). It opens one verified, reviewed pull request per issue in an isolated Git worktree and waits for you to merge by default (`observe` mode). Run `pdd autopilot` for a quick offline guide and `pdd metrics` for your PR scorecard. See the [Autopilot guide](AUTOPILOT.md).
 
 <a id="update-and-uninstall"></a>
 
@@ -255,8 +255,7 @@ Then uninstall the package (`npm uninstall -g @promptdriven/pdd` or `uv tool uni
 
 ## Known limits
 
-- PDD is tested on macOS and Linux.
-- Hosted `pdd test`, `pdd run`, `pdd lint --remote`, and `pdd mcp` require Node.js >= 22.16.0 and an approved PDD Cloud account. Native Rust Cloud & network commands (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) use network, GitHub, or PDD Cloud without requiring Node. Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) work locally with zero network calls and without Node.
+- The offline commands and all Cloud & network commands except the hosted Prompt Interpreter commands run without Node.js. See [Install](#1-install) for commands that require Node.js.
 - Without `--provider NAME`, `pdd lint --ai` picks the first ready agent automatically.
 - Read the test results and `pdd prove` output before merging a pull request.
 
