@@ -18,14 +18,13 @@ Boundary tables and model-checker counterexamples often use large integers, chai
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `exportFormalVectors` | `{ inputDoc, options?: { entryPath?, storyPath?, defaultOp?, defaultCriterion?, storySource?, maxSteps?, split?, outputBasePath? } }` | `{ ok: bool, schema_version?, files?, warnings?, refusal? }` | `missing-cases`, `missing-checks`, `invalid-pointer`, `max-steps-exceeded`, `step-chain-exceeds-max-steps`, `invalid-step-ref` | `scenario-compile.compileScenario`, `scenario.compile` |
+| `exportFormalVectors` | `{ inputDoc, options?: { entryPath?, storyPath?, defaultOp?, defaultCriterion?, storySource?, maxSteps?, split?, outputBasePath? } }` | `{ ok: bool, schema_version?, files?, warnings?, refusal? }` | `missing-cases`, `missing-checks`, `invalid-pointer`, `max-steps-exceeded`, `step-chain-exceeds-max-steps`, `invalid-step-ref`, `patch-null-deletes-key` | `scenario-compile.compileScenario` |
 | `normalize_itf_value` | `{ value }` | `{ value }` | — | — |
 | `convert_itf_trace` | `{ input, story_path?, entry_path?, default_op?, default_criterion?, initial_world?, simulation? }` | `{ spec }` | `invalid-itf` | — |
-| `run_vector_export_with_io` | `{ request, stdin_text? }` | `{ exit_code: int, stdout, stderr }` | `usage_error`, `io_error` | `fs.read`, `fs.write`, `scenario.compile` |
+| `run_vector_export_with_io` | `{ request, stdin_text? }` | `{ exit_code: int, stdout, stderr }` | `usage_error`, `io_error` | `fs.read`, `fs.write` |
 
 ## External ports
 
-- `scenario.compile`
 - `fs.read`
 - `fs.write`
 
@@ -38,23 +37,25 @@ Boundary tables and model-checker counterexamples often use large integers, chai
 
 ## One export from start to finish
 
-Dev has a `pdd.formal-vectors.v1` file for `prompts/option-grant.prompt.md` with `2` boundary cases: a valid grant with `shares: 10` and `strike_cents: 4200`, and a `0`-share case expecting error `pool_exhausted` and `0` calls to `ledger.save`. He runs `pdd vector export` without `--write`. The exporter validates both cases, checks every RFC 6901 JSON Pointer, formats idiomatic Short JSON preserving exact integers and authored key order, and compiles the chunk through `scenario.compile`. It prints the verified preview (`step_count: 2`), writes zero files on disk, and exits `0`. **Every exported file compiles cleanly before anything is returned or written.**
+Dev has a `pdd.formal-vectors.v1` file for `prompts/option-grant.prompt.md` with `2` boundary cases: a valid grant with `shares: 10` and `strike_cents: 4200`, and a `0`-share case expecting error `pool_exhausted` and `0` calls to `ledger.save`. He runs `pdd vector export` without `--write`. The exporter validates both cases, checks every RFC 6901 JSON Pointer, formats idiomatic Short JSON preserving exact integers and authored key order, and verifies the chunk through `scenario-compile.compileScenario`. It prints the verified preview (`step_count: 2`), writes zero files on disk, and exits `0`. **Every exported file compiles cleanly before anything is returned or written.**
 
 ## Converting formal specs and ITF traces
 
 ### `exportFormalVectors`
 
-Converts a `pdd.formal-vectors.v1` document or Quint ITF trace into compiled Short JSON file objects and returns `{ ok: true, schema_version: "pdd.formal-vectors-export.v1", files: [{ path, text, doc, step_count, check_count }], warnings }` or `{ ok: false, refusal: { code, section, message, hint } }`.
+Converts a `pdd.formal-vectors.v1` document or Quint ITF trace into verified Short JSON file objects and returns `{ ok: true, schema_version: "pdd.formal-vectors-export.v1", files: [{ path, text, doc, step_count, check_count }], warnings }` or `{ ok: false, refusal: { code, section, message, hint } }`.
 
-**Every emitted chunk is compiled through `scenario.compile` and must pass with zero refusals and zero `patch-null-deletes-key` warnings.**
+**Every emitted Short JSON chunk is verified through `scenario-compile.compileScenario` and must pass with zero refusals and zero `patch-null-deletes-key` warnings.**
 
 Callers may pass options inside `options` (or at the top level). An input is detected as an ITF trace when it has an array `states` with `#meta` on the root or any state.
 
-Validation checks all cases and IDs across the whole input before filtering: it requires an object input, a non-blank effective `entry_path`, a non-empty `cases` array, known keys only, unique step IDs, RFC 6901 pointers starting with `/`, and at least one check per case (built from `error`, `expect`, `expect_world`, and explicit `checks` tuples). When cases declare per-case `entry_path` and `entryPath` (`--entry PATH`) is set, it keeps only cases whose trimmed effective entry equals `PATH`, preserving original order and default `"case-1"` IDs.
+Validation checks all cases and IDs across the whole input before filtering: it requires an object input, a non-blank effective `entry_path`, a non-empty `cases` array, known keys only, unique step IDs, RFC 6901 pointers starting with `/`, and at least one check per case. When cases declare per-case `entry_path` and `entryPath` (`--entry PATH`) is set, it keeps only cases whose trimmed effective entry equals `PATH`, preserving original order and default `"case-1"` IDs.
 
-Emitted Short JSON stays idiomatic: it preserves exact integers outside IEEE-754 safe precision (`9007199254740993`), preserves insertion key order (numeric array-index keys first ascending), omits `schema_version`, `criteria`, and empty `initial_world`, `simulation`, or `seeds`, and never emits `criteria_scope` or `check_exemptions`. It emits an advisory warning only when `"kind": "stateful"` or `"stateful": true` is set on a multi-step export with zero `$step` references.
+Each exported file carries the idiomatic Short JSON `doc` (not the expanded canonical v1 output), its pretty-printed JSON `text`, its `path`, `step_count` (the number of steps in `doc.steps`), and `check_count` (the total number of check tuples across those steps). Top-level `doc` preserves exact integers outside IEEE-754 safe precision (`9007199254740993`), keeps insertion key order (numeric array-index keys first ascending), omits `schema_version`, `criteria`, and empty `initial_world`, `simulation`, or `seeds`, and never emits `criteria_scope` or `check_exemptions`. Each case becomes a Short JSON step with `id` (default `"case-1"`, `"case-2"`, …), `op` (falling back to `options.defaultOp` then `inputDoc.default_op`), optional per-step `entry_path` only when it differs from the top-level `entry_path`, `from` or `input` (default `{}`), optional `patch` and `set`, optional `error`, and `checks` as a map `{ "<criterion>": [...] }` keyed by the case criterion (default `options.defaultCriterion`, then `inputDoc.default_criterion`, then `"1"`). The check list appends in order: `["error", "=", error]` when `error` is set, `["result", pointer, "=", expected]` for each `expect` entry, `["world", pointer, "=", expected]` for each `expect_world` entry, and each explicit tuple from `case.checks`.
 
-Step limits default to `maxSteps: 15` (allowed range `1..1000`). When `split` is `true`, connected `$step` intervals stay together in one chunk so no `$step` crosses a file boundary, and multi-chunk outputs are named `dir/name-01.json`, `dir/name-02.json`, … (zero-padded to at least `2` digits).
+Before returning, each Short JSON chunk `doc` is passed to `scenario-compile.compileScenario` with `path`, optional `storyPath`, and optional `storySource`. Any compiler refusal is returned as `{ ok: false, refusal }`, and any `patch-null-deletes-key` warning fails the export. An advisory warning is added to `warnings` only when `"kind": "stateful"` or `"stateful": true` is set on a multi-step export with zero `$step` references.
+
+Step limits default to `maxSteps: 15` (allowed range `1..1000`). Output paths default to `outputBasePath: "tests/formal-export.json"`, keeping `dir/name.json` unchanged for a single chunk. When `split` is `true`, connected `$step` intervals stay together in one chunk so no `$step` crosses a file boundary, and multi-chunk outputs are named `dir/name-01.json`, `dir/name-02.json`, … (zero-padded to at least `2` digits).
 
 It says no when:
 
@@ -64,6 +65,7 @@ It says no when:
 - selected steps exceed `maxSteps` with `split` false → `max-steps-exceeded`
 - a single connected `$step` chain exceeds `maxSteps` even with `split` true → `step-chain-exceeds-max-steps`
 - a retained `$step` points outside the selected cases → `invalid-step-ref`
+- compiling a chunk reports a `patch-null-deletes-key` warning → `patch-null-deletes-key`
 
 For example: exporting `3` cases with `maxSteps: 2` and `split: false` returns `ok: false` with `refusal.code: "max-steps-exceeded"`, whereas setting `split: true` and `outputBasePath: "tests/ledger.formal.json"` returns `ok: true` with `tests/ledger.formal-01.json` (`2` steps) and `tests/ledger.formal-02.json` (`1` step).
 
@@ -83,7 +85,7 @@ Converts a Quint/Apalache ITF trace into a `pdd.formal-vectors.v1` spec using st
 
 **An ITF trace needs at least `2` states so state `0` seeds `initial_world` and states `1..n` produce at least one checked transition step.**
 
-Malformed ITF structures or traces with fewer than `2` states say no → `invalid-itf`.
+State `0` populates `initial_world` with every key except `#meta`, `action`, `op`, `input`, `result`, and `error` (unless the caller supplies `initial_world`). Each transition state `i` becomes case `"case-<i>"` with `op` from `action`, `op`, or `default_op`, `criterion` from `default_criterion` (default `"1"`), `input` (default `{}`), and checks from nonblank `error`, else non-empty object `result` (`expect` entries `/<key>`), else changed non-meta state keys (or all non-meta state keys if none changed). Malformed ITF structures or traces with fewer than `2` states say no → `invalid-itf`.
 
 For example: a 2-state trace starting at `balance: { "#bigint": "100" }` and stepping to `action: "withdraw"`, `input: { amount: { "#bigint": "25" } }`, `balance: { "#bigint": "75" }` emits `initial_world.balance: 100` and `1` `withdraw` step with `input.amount: 25`.
 

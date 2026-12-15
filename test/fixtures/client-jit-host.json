@@ -1,6 +1,4 @@
 {
-  "schema_version": "prompt-runtime.program-scenario.v1",
-  "story_path": "user_stories/client-jit-host.md",
   "criteria": [
     {"id": "ac-sha256-ea746b987f038c741b1cea668e0f016bf9c4d61ecfd62ca0", "text": "After a hosted Prompt Interpreter run of `prompts/increment.prompt.md` sends a compile hint, `pdd jit status` shows 1 validated artifact and the run took 1 hosted AI call."},
     {"id": "ac-sha256-72ee95d98a4479cd7ebbd4477ed72374253b7b404e88dd8a", "text": "A later `pdd test --jit` run with the new input `{\"value\": 4}` and expected result 5 passes on my machine, its step reports `local-jit`, and the Prompt Interpreter gets 0 new calls."},
@@ -11,12 +9,9 @@
     {"id": "ac-sha256-d9bb5ddb61cc87b72cace706d8017b3782a4eaee4e2efa96", "text": "With a hosted server set, `pdd test --jit` runs the first 2 passes on the Prompt Interpreter, compiles 1 local artifact after the third pass's hint, and runs the fourth pass and a new Story input on my machine (`local-jit`, 0 hosted calls, 0 new AI generations). After I edit `contracts/increment.md`, it falls back to the Prompt Interpreter and passes."},
     {"id": "ac-sha256-70875e8a513e6261ba51c0ee31ed1c079a9e49b561de4483", "text": "`pdd test --jit --offline` makes 0 network calls, and the sign-in token never appears in output or in the environment of the local agent."}
   ],
-  "initial_world": {},
-  "context": [],
   "steps": [
     {
       "step_id": "cold-check",
-      "entry_path": "prompts/cli/client-jit-host.prompt.md",
       "operation": "check",
       "input": {"value": 1, "expected": 2},
       "checks": [
@@ -28,7 +23,6 @@
     },
     {
       "step_id": "fresh-input",
-      "entry_path": "prompts/cli/client-jit-host.prompt.md",
       "operation": "check",
       "input": {"value": 4, "expected": 5},
       "checks": [
@@ -40,7 +34,6 @@
     },
     {
       "step_id": "wrong-artifact",
-      "entry_path": "prompts/cli/client-jit-host.prompt.md",
       "operation": "compile_wrong",
       "input": {"source": "def increment(inp):\n    return 2\n"},
       "checks": [
@@ -50,7 +43,6 @@
     },
     {
       "step_id": "contract-edit",
-      "entry_path": "prompts/cli/client-jit-host.prompt.md",
       "operation": "edit_contract",
       "input": {"text": "# Increment rule\n\nAdd one to the input, a whole number.\n", "value": 4, "expected": 5},
       "checks": [
@@ -61,7 +53,6 @@
     },
     {
       "step_id": "forever-loop",
-      "entry_path": "prompts/cli/client-jit-host.prompt.md",
       "operation": "execute",
       "input": {"source": "def increment(inp):\n    n = 0\n    while True:\n        n = n + 1\n", "value": 1, "time_ms": 500},
       "checks": [
@@ -70,7 +61,6 @@
     },
     {
       "step_id": "restart",
-      "entry_path": "prompts/cli/client-jit-host.prompt.md",
       "operation": "restart_check",
       "input": {"value": 7, "expected": 8},
       "checks": [
@@ -81,7 +71,6 @@
     },
     {
       "step_id": "hosted-loop",
-      "entry_path": "prompts/cli/client-jit-host.prompt.md",
       "operation": "hosted_loop",
       "input": {},
       "checks": [

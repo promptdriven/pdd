@@ -472,6 +472,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "\n",
             "Inspect & enroll seats:\n",
             "  pdd accounts [list] [--json]            List seats, quota & interpreter\n",
+            "  pdd accounts [list] --verify [--json]   Check live quota and sign-in\n",
             "  pdd accounts status [--json]            Show enrollment, leases & alerts\n",
             "  pdd accounts why [--provider P]         Explain seat rotation ranking\n",
             "  pdd accounts show LABEL                 Show seat details & sign-in email\n",

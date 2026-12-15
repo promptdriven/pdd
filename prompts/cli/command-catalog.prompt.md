@@ -49,6 +49,7 @@ The catalog groups commands for the lean 10-crate CLI:
 - Autopilot and throughput: `pdd autopilot` is a lean offline pointer directing people to the `/autopilot` agent skill, `pdd install herdr` for unattended multi-issue runs, and `pdd metrics` for issue and PR throughput. `pdd install herdr` and `pdd metrics` are first-class routes in the catalog.
 - Opt-in Client JIT: `jit status`, `jit compile`, and `jit invalidate`, shown under `Advanced & plumbing` in `pdd help all` (the JIT routes require `Node.js >= 22.16.0`).
 - Cloud accounts and agent wrappers: `codex`, `claude`, `agy` (forwarding the entire argument tail) and `accounts` (`list`, `show`, `status`, `why`, `add`, `import`, `use`, `next`, `policy`, `reset`, `codex`, `sync`, `auto off|status`, `pause`, `unpause`, `interpreter`, `share`, `accept`, `unshare`, `leave`, `remove`, `log`).
+- Account verification is a list option. The forms are `pdd accounts [--verify] [--json]` and `pdd accounts list [--verify] [--json]`. Account help explains that `--verify` requests a live quota and sign-in check. Only the two list forms accept it.
 - Quiet aliases: `-V` parses identically to `--version` and `upgrade` parses identically to `update`, while staying omitted from shell completion.
 
 Help for `pdd draw` names `.pdd/cards/` as the default card destination and explains that write mode updates the prompt's image link. Help for `pdd init` names the generated-card attributes for `.pdd/cards/**` and `*.prompt.svg`.

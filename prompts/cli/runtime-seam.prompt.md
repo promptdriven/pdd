@@ -49,7 +49,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 
 ## One hosted check from start to finish
 
-At 09:15 Maya runs `pdd test` in `~/work/ledger`. The bridge checks `PDD_RUNTIME_URL`, sees it is unset, and uses `https://runtime.promptdriven.ai`. It compares the managed client `1.5.0` against the bundled `1.4.2` and picks `1.5.0`. Next it finds the packaged runner beside `PDD_PACKAGE_ROOT` without searching Maya's working folder. It binds secret redaction, Story test selection, and Short JSON compilation, then forwards the run to Node with Maya's `gh` token. Every check passes, and the bridge returns exit code `0`. **No hosted command leaves the machine before its address, flags, and client package pass these checks.**
+At 09:15 Maya runs `pdd test` in `~/work/ledger`. The bridge checks `PDD_RUNTIME_URL`, sees it is unset, and uses `https://runtime.promptdriven.ai`. It compares the managed client `2.4.0` against the bundled `2.4.1` and picks `2.4.1`. Next it finds the packaged runner beside `PDD_PACKAGE_ROOT` without searching Maya's working folder. It binds secret redaction, Story test selection, and Short JSON compilation, then forwards the run to Node with Maya's `gh` token. Every check passes, and the bridge returns exit code `0`. **No hosted command leaves the machine before its address, flags, and client package pass these checks.**
 
 ## Finding the client and runner
 
@@ -66,7 +66,9 @@ Finds or installs the highest valid `@promptdriven/runtime-client` folder and re
 | 3 | Neither exists, Node and npm are available, and `offline` is `false` | Stage in a lockfile-guarded folder, verify it, swap atomically into `current`, return `installed` |
 | 4 | None of the above | `runtime_client_missing` |
 
-For example: Maya's machine has managed client `1.4.2` and bundled client `1.4.2`. Because their versions tie, the bridge chooses `bundled`.
+The npm package depends on `@promptdriven/runtime-client@^2.4.1`. The repository lockfile resolves that dependency to `2.4.1`.
+
+If Maya's managed and bundled clients are both `2.4.1`, the bridge chooses `bundled`.
 
 When a hosted reply announces a strictly higher SemVer in `x-pdd-latest-runtime-client` or `latest_runtime_client`, the bridge starts a detached background refresh into `~/.pdd/runtime-client/current` without delaying the current command. Explicit `pdd update` refreshes `@promptdriven/runtime-client@latest` synchronously and stays green when offline.
 

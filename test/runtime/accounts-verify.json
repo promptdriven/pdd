@@ -1,0 +1,131 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {
+    "side_effects": [],
+    "clock": [],
+    "state": {
+      "active": {},
+      "reauth": {}
+    },
+    "list_calls": []
+  },
+  "simulation": {
+    "credentials.read_bundle": "port.write(/side_effects)",
+    "fs.clear_reauth": "port.write(/side_effects)",
+    "fs.lock": "port.write(/side_effects)",
+    "fs.unlink_shared_lease": "port.write(/side_effects)",
+    "fs.read": "port.write(/side_effects)",
+    "fs.write": "port.write(/side_effects)",
+    "process.spawn": "port.write(/side_effects)",
+    "agy.sign_in": "port.write(/side_effects)",
+    "accounts_cloud.upload": "port.write(/side_effects)",
+    "clock.now": {
+      "action": "port.write",
+      "world_pointer": "/clock",
+      "result_template": {
+        "now_ms": 1797249600000
+      }
+    },
+    "http.accounts_request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {"args": {"method": "POST", "path": "/v1/accounts/verify", "env": {"PDD_STATE_DIR": "/state/verify-live", "NO_COLOR": "1", "TZ": "UTC"}, "body": {}}, "result": {"status": 200, "data": {"accounts": [{"account_id": "maya-agy", "label": "maya-agy", "provider": "agy", "state": "ready", "is_owner": true, "quota_checked_at": "2026-12-14T11:57:00Z", "signin_verified_at": "2026-12-14T11:57:00Z", "stale": false, "verify_status": "verified", "verify_error_code": null, "verify_error_message": null}]}}},
+        {"args": {"method": "POST", "path": "/v1/accounts/verify", "env": {"PDD_STATE_DIR": "/state/timeout-with-success", "NO_COLOR": "1", "TZ": "UTC"}, "body": {}}, "result": {"status": 200, "data": {"accounts": [{"account_id": "slow-agy", "label": "slow-agy", "provider": "agy", "state": "ready", "is_owner": true, "quota_checked_at": "2026-12-14T11:57:00Z", "signin_verified_at": "2026-12-14T11:57:00Z", "stale": true, "verify_status": "unverifiable", "verify_error_code": "verification_unavailable", "verify_error_message": "Could not complete the live check."}, {"account_id": "maya-agy", "label": "maya-agy", "provider": "agy", "state": "ready", "is_owner": true, "quota_checked_at": "2026-12-14T11:57:00Z", "signin_verified_at": "2026-12-14T11:57:00Z", "stale": false, "verify_status": "verified", "verify_error_code": null, "verify_error_message": null}]}}},
+        {"args": {"method": "POST", "path": "/v1/accounts/verify", "env": {"PDD_STATE_DIR": "/state/rejection-and-cooldown", "NO_COLOR": "1", "TZ": "UTC"}, "body": {}}, "result": {"status": 200, "data": {"accounts": [{"account_id": "old-agy", "label": "old-agy", "provider": "agy", "state": "reauth_required", "is_owner": true, "quota_checked_at": "2026-12-14T11:57:00Z", "signin_verified_at": "2026-12-14T11:57:00Z", "stale": true, "verify_status": "refused", "verify_error_code": "agy_oauth_invalid_grant", "verify_error_message": "Provider rejected sign-in. Sign in again."}, {"account_id": "cool-agy", "label": "cool-agy", "provider": "agy", "state": "cooling", "is_owner": true, "quota_checked_at": "2026-12-14T11:57:00Z", "signin_verified_at": "2026-12-14T11:57:00Z", "stale": false, "verify_status": "cooldown", "verify_error_code": "quota_cooldown", "verify_error_message": "Provider quota or rate limit is active."}]}}},
+        {"args": {"method": "POST", "path": "/v1/accounts/verify", "env": {"PDD_STATE_DIR": "/state/recent-cache-and-rejection", "NO_COLOR": "1", "TZ": "UTC"}, "body": {}}, "result": {"status": 200, "data": {"accounts": [{"account_id": "slow-agy", "label": "slow-agy", "provider": "agy", "state": "ready", "is_owner": true, "quota_checked_at": "2026-12-14T11:58:00Z", "signin_verified_at": "2026-12-14T11:57:00Z", "stale": true, "verify_status": "unverifiable", "verify_error_code": "verification_unavailable", "verify_error_message": "Could not complete the live check."}, {"account_id": "old-agy", "label": "old-agy", "provider": "agy", "state": "reauth_required", "is_owner": true, "quota_checked_at": "2026-12-14T11:57:00Z", "signin_verified_at": "2026-12-14T11:57:00Z", "stale": true, "verify_status": "refused", "verify_error_code": "agy_oauth_invalid_grant", "verify_error_message": "Provider rejected sign-in. Sign in again."}]}}},
+        {"args": {"method": "POST", "path": "/v1/accounts/verify", "env": {"PDD_STATE_DIR": "/state/service-unavailable", "NO_COLOR": "1", "TZ": "UTC"}, "body": {}}, "result": {"status": 503, "data": {}}},
+        {"args": {"method": "POST", "path": "/v1/accounts/verify", "env": {"PDD_STATE_DIR": "/state/no-signin-evidence", "NO_COLOR": "1", "TZ": "UTC"}, "body": {}}, "result": {"status": 200, "data": {"accounts": [{"account_id": "unknown-agy", "label": "unknown-agy", "provider": "agy", "state": "ready", "is_owner": true, "quota_checked_at": "2026-12-14T11:57:00Z", "signin_verified_at": null, "stale": false, "verify_status": "unverifiable", "verify_error_code": "verification_skipped", "verify_error_message": "This seat is unavailable for a live check.", "last_refresh_at": "2026-12-14T11:58:00Z"}]}}}
+      ]
+    },
+    "accounts_cloud.list": "port.write(/list_calls)",
+    "accounts_state.read": "world.read(/state, result=/state)",
+    "accounts_state.write": "world.write(/state, value=/state, result=/state)"
+  },
+  "steps": [
+    {
+      "id": "verify-live",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts", "operands": [], "options": {"--verify": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/verify-live", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "1": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Live quota and sign-in check"],
+          ["result", "/message", "contains", "maya-agy"],
+          ["result", "/message", "contains", "verified"],
+          ["calls", "http.accounts_request", "=", 1],
+          ["calls", "accounts_state.write", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "timeout-with-success",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.list", "operands": [], "options": {"--verify": true, "--json": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/timeout-with-success", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "2": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/accounts/0/verify_status", "=", "unverifiable"],
+          ["result", "/message#json:/accounts/0/verify_error_code", "=", "verification_unavailable"],
+          ["result", "/message#json:/accounts/0/state", "=", "ready"],
+          ["result", "/message#json:/accounts/0/quota_checked_at", "=", "2026-12-14T11:57:00.000Z"],
+          ["result", "/message#json:/accounts/0/stale", "=", true],
+          ["result", "/message#json:/accounts/1/verify_status", "=", "verified"]
+        ]
+      }
+    },
+    {
+      "id": "rejection-and-cooldown",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts", "operands": [], "options": {"--verify": true, "--json": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/rejection-and-cooldown", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "3": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/accounts/0/verify_status", "=", "refused"],
+          ["result", "/message#json:/accounts/0/verify_error_code", "=", "agy_oauth_invalid_grant"],
+          ["result", "/message#json:/accounts/0/state", "=", "reauth_required"],
+          ["result", "/message#json:/accounts/1/verify_status", "=", "cooldown"],
+          ["result", "/message#json:/accounts/1/verify_error_code", "=", "quota_cooldown"]
+        ]
+      }
+    },
+    {
+      "id": "recent-cache-and-rejection",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.list", "operands": [], "options": {"--verify": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/recent-cache-and-rejection", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "4": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "quota 2m"],
+          ["result", "/message", "contains", "cached quota"],
+          ["result", "/message", "contains", "sign in"]
+        ]
+      }
+    },
+    {
+      "id": "service-unavailable",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts", "operands": [], "options": {"--verify": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/service-unavailable", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "5": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/message", "=", ""],
+          ["result", "/stderr", "contains", "Could not verify Cloud accounts."],
+          ["calls", "http.accounts_request", "=", 1],
+          ["calls", "accounts_cloud.list", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "no-signin-evidence",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts", "operands": [], "options": {"--verify": true, "--json": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/no-signin-evidence", "NO_COLOR": "1", "TZ": "UTC"}},
+      "checks": {
+        "6": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/accounts/0/signin_verified_at", "=", null],
+          ["result", "/message#json:/accounts/0/signin_age_seconds", "=", null]
+        ]
+      }
+    }
+  ]
+}

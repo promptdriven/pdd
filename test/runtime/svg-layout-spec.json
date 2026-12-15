@@ -1,0 +1,106 @@
+{
+  "entry_path": "prompts/cli/svg-layout.prompt.md",
+  "simulation": {
+    "fs.read": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "prompts/search.prompt.md"},
+          "result": {"text": "![Search layout](views/search.ui.svg)", "content": "![Search layout](views/search.ui.svg)"}
+        },
+        {
+          "args": {"path": "prompts/plain.prompt.md"},
+          "result": {"text": "[Search layout](views/search.ui.svg)", "content": "[Search layout](views/search.ui.svg)"}
+        },
+        {
+          "args": {"path": "prompts/case.prompt.md"},
+          "result": {"text": "![Search layout](views/Search.ui.svg)", "content": "![Search layout](views/Search.ui.svg)"}
+        },
+        {
+          "args": {"path": "prompts/views/search.ui.svg"},
+          "result": {
+            "text": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 400\"><rect id=\"search-box\" x=\"10\" y=\"10\" width=\"180\" height=\"110\"/></svg>",
+            "content": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 400\"><rect id=\"search-box\" x=\"10\" y=\"10\" width=\"180\" height=\"110\"/></svg>"
+          }
+        }
+      ]
+    },
+    "browser.snapshot": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "prompts/views/search.ui.svg"},
+          "result": {
+            "parts": [
+              {
+                "kind": "id",
+                "value": "search-box",
+                "node": 1,
+                "ancestors": [],
+                "box": {"x": 10, "y": 10, "width": 180, "height": 110},
+                "visible": true
+              }
+            ]
+          }
+        },
+        {"args": {"url": "http://127.0.0.1:4173"}, "result": {"parts": []}}
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "valid-linked-drawing",
+      "op": "collect_svg_layout_findings",
+      "input": {
+        "root": "/work",
+        "files": ["prompts/search.prompt.md", "prompts/views/search.ui.svg", "prompts/plain.prompt.md"],
+        "prompt_paths": ["prompts/search.prompt.md"]
+      },
+      "checks": {"1": [["result", "/drawings_count", "=", 1], ["result", "/findings", "=", []]]}
+    },
+    {
+      "id": "wrong-case-link",
+      "op": "collect_svg_layout_findings",
+      "input": {"root": "/work", "files": ["prompts/case.prompt.md", "prompts/views/search.ui.svg"], "prompt_paths": ["prompts/case.prompt.md"]},
+      "checks": {"2": [["result", "/findings", "count", 1], ["result", "/findings/0/message", "contains", "SVG layout"]]}
+    },
+    {
+      "id": "plain-markdown-link",
+      "op": "collect_svg_layout_findings",
+      "input": {
+        "root": "/work",
+        "files": ["prompts/search.prompt.md", "prompts/views/search.ui.svg", "prompts/plain.prompt.md"],
+        "prompt_paths": ["prompts/plain.prompt.md"]
+      },
+      "checks": {"3": [["result", "/findings", "count", 1], ["result", "/findings/0/message", "contains", "scoped uploads"]]}
+    },
+    {
+      "id": "external-resource",
+      "op": "validate_svg_xml",
+      "input": {
+        "path": "prompts/views/search.ui.svg",
+        "svg_text": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 400\"><image href=\"https://example.com/icon.png\"/></svg>"
+      },
+      "checks": {"2": [["result", "/findings/0/code", "=", "svg-unsafe-content"]]}
+    },
+    {
+      "id": "broken-xml",
+      "op": "validate_svg_xml",
+      "input": {"path": "prompts/views/search.ui.svg", "svg_text": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 400\"><rect></svg>"},
+      "checks": {"2": [["result", "/findings/0/code", "=", "svg-invalid-xml"]]}
+    },
+    {
+      "id": "extreme-aspect",
+      "op": "validate_svg_xml",
+      "input": {"path": "prompts/views/search.ui.svg", "svg_text": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 10\"></svg>"},
+      "checks": {"2": [["result", "/findings/0/code", "=", "svg-invalid-viewbox"]]}
+    },
+    {
+      "id": "missing-visible-region",
+      "entry_path": "prompts/cli/screen-compare.prompt.md",
+      "op": "compare_screen",
+      "input": {"url": "http://127.0.0.1:4173", "drawing_path": "prompts/views/search.ui.svg", "cwd": "/work", "look": false, "full_page": false},
+      "checks": {"4": [["result", "/passed", "=", false], ["result", "/rows/0/status", "=", "missing"]]}
+    }
+  ]
+}

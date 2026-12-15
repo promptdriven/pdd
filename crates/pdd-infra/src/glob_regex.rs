@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/infra-glob-regex.prompt.md
+
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;

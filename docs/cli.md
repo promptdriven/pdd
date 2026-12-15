@@ -220,8 +220,8 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd claude [ARGS...]` | Launch claude through PDD Cloud. |
 | `pdd agy [ARGS...]` | Launch agy through PDD Cloud. |
 | `pdd agy --account LABEL [AGY_ARGS...]` | Launch agy pinned to an enrolled agy account. Put --account before Antigravity flags such as --conversation. |
-| `pdd accounts [--json]` | List Cloud accounts by provider with quota left, reset credits, Prompt Interpreter access, and pending invites. |
-| `pdd accounts list [--json]` | List Cloud accounts by provider with quota left, reset credits, Prompt Interpreter access, and pending invites. |
+| `pdd accounts [--verify] [--json]` | List Cloud seats. Use --verify for a live quota and sign-in check. |
+| `pdd accounts list [--verify] [--json]` | List Cloud seats. Use --verify for a live quota and sign-in check. |
 | `pdd accounts show LABEL [--provider codex\|claude\|agy] [--json]` | Show account metadata, including the owner's sign-in email. |
 | `pdd accounts status [--json]` | Show Cloud account enrollment, isolated Codex home, active leases, and token refresh/expiry health. |
 | `pdd accounts why [--provider codex\|claude\|agy] [--json]` | Explain how PDD ranks accounts for rotation, including badges, optional scores, funding mode, and reset policy. |

@@ -21,7 +21,7 @@ Static rules catch broken links and missing anchors, but ambiguous requirements 
 | `select_review_checklists` | `{ targets, manifest, graph_facts }` | `{ checklists: text[] }` | — | — |
 | `verify_candidate_findings` | `{ findings, root: text }` | `{ verified: LintFinding[], dropped: int }` | — | `fs.read` |
 | `should_run_second_eyes_verifier` | `{ verified_findings, verify_min_override? }` | `{ run_verifier: bool }` | — | — |
-| `run_adaptive_ai_lint` | `{ cwd: text, targets: text[], diff_base?, provider?, mode?, json: bool, timeout_min? }` | `{ exit_code: int, ai_status, findings: LintFinding[], offline_result }` | `invalid_args`, `invalid_mode`, `invalid_diff_base` | `repo-hygiene-lint.run_offline_lint`, `arch-graph.derive_arch_graph`, `story-lint.is_lintable_story_path`, `agent-adapters.run_step_agent_process`, `agent-config.load_agent_definitions`, `secret-redaction.redactSecrets`, `fs.read`, `fs.write` |
+| `run_adaptive_ai_lint` | `{ cwd: text, targets: text[], diff_base?, provider?, mode?, json: bool, timeout_min? }` | `{ exit_code: int, ai_status, findings: LintFinding[], offline_result }` | `invalid_args`, `invalid_mode`, `invalid_diff_base` | `repo-hygiene-lint.run_offline_lint`, `arch-graph.derive_arch_graph`, `story-lint.is_lintable_story_path`, `agent-adapters.build_readonly_agent_args`, `agent-adapters.scrub_readonly_env`, `agent-adapters.extract_json_object`, `agent-config.load_agent_definitions`, `secret-redaction.redactSecrets`, `fs.read`, `fs.write` |
 
 ## External ports
 
@@ -33,7 +33,7 @@ Static rules catch broken links and missing anchors, but ambiguous requirements 
 - [Architecture graph](arch-graph.prompt.md)
 - [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md)
 - [Story structural lint](story-lint.prompt.md)
-- [Own-agent adapters](agent-adapters.prompt.md)
+- [Read-only agent arguments and replies](agent-adapters.prompt.md)
 - [Named local agents](agent-config.prompt.md)
 - [Shared secret redaction](secret-redaction.prompt.md)
 - [LintFinding](../../contracts/lint-and-prove.md#lintfinding)

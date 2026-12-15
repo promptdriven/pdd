@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/infra-git.prompt.md
+
 use crate::glob_regex::{compile_glob_matcher, GlobMatcher};
 use std::collections::BTreeSet;
 use std::fs;
