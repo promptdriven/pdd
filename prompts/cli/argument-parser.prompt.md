@@ -9,7 +9,7 @@ Loose argument parsing lets typos run the wrong command, lets a trailing `--help
 - Limits: zero filesystem, Git, or network I/O; never changes `argv`; every invalid or retired command exits `2`.
 - When it says no: it returns `command_input_error` (exit `2`) with a clean guidance line and never echoes raw unsafe bytes.
 
-![Inputs, outputs and dependencies of cli/argument-parser](argument-parser.prompt.svg)
+![Inputs, outputs and dependencies of cli/argument-parser](../../.pdd/cards/cli/argument-parser.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -80,5 +80,7 @@ Catalog option types:
 For example: Sam passes `--max-calls 010` where `max-calls` is an `integer` option; because `010` has a leading zero, `parseArgv` says no with `command_input_error` and exit `2`.
 
 It says no when:
+
+`pdd test --bind-criteria` exits `2` before dispatch and explains `--bind-criteria was removed. Run pdd migrate instead.`
 
 - `argv` contains a non-string entry, a NUL byte, a retired command, an unknown command, an unknown option, a duplicate non-repeating option, a bad typed value, or missing or extra operands → `command_input_error`

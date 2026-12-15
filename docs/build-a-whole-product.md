@@ -26,7 +26,7 @@ The [product reference](../skills/pdd/references/product.md) defines every table
 | `contracts/world.md` | Index of shared state (`## Who writes what`, with exactly one writer per key) and `## Contract files` linking each topic's records and messages by section. |
 | `contracts/<topic>.md` | 3–8 related entities per topic: compact Mermaid `erDiagram` under `## Entity map`, saved records (`Writer:`) under `## Records`, and unsaved messages under `## Messages` using four-column tables (`Field \| Type \| Req \| Rules`). |
 | `contracts/seed-world.json` | Realistic starting data for runs and tests (every top-level key matches a `Key` row in `contracts/world.md`). |
-| `prompts/<part>/*.prompt.md` | Plain-English module prompts with `<stem>.prompt.svg` cards rendered by `pdd draw` and exact contract `#section` links under `## Dependencies`. |
+| `prompts/<part>/*.prompt.md` | Plain-English module prompts with cards rendered into `.pdd/cards/` by `pdd draw` and exact contract `#section` links under `## Dependencies`. |
 | `prompts/<part>/views/*.ui.svg` | Realistic SVG mockups next to each user-facing screen prompt (optional shared `product/design.md` for multi-screen UIs, never linked from prompts or contracts). |
 | `user_stories/journeys/J1-<slug>.md` | Cross-part journey Story paired with `tests/J1.json`. |
 

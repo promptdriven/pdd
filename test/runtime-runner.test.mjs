@@ -29,6 +29,7 @@ import {
   resolveRuntimeClientLocation,
   stripExcludedPromptSvgsFromCapture,
 } from '../runtime-jit/runtime-runner.mjs';
+import { createClientJitHost } from '../runtime-jit/bridge.mjs';
 import { runShim } from '../runtime-jit/try-doors.mjs';
 import { captureRepository, dependencyLinks } from '../runtime-jit/operations.mjs';
 
@@ -102,7 +103,12 @@ test('extractServerHint reads x-pdd-latest-runtime-client header and latest_runt
   assert.equal(extractServerHintFromJson({ ok: true }), null);
 });
 
-test('createHintAwareFetch triggers detached background refresh only on strictly higher server hint', async t => {
+for (const source of ['header', 'json']) {
+  test(`createHintAwareFetch refreshes on a strictly higher ${source} hint with a fresh daily marker`,
+    t => checkServerHint(t, source));
+}
+
+async function checkServerHint(t, source) {
   const work = makeTmp(t);
   const managedHome = join(work, 'managed');
   const fakeNpm = join(work, 'fake-npm');
@@ -140,17 +146,38 @@ exit 0
   await new Promise(r => setTimeout(r, 150));
   assert.equal(existsSync(marker), false);
 
-  // Strictly higher JSON hint triggers non-blocking detached background refresh.
+  // A fresh daily marker leaves server hints independent of the npm timer.
+  mkdirSync(managedHome, { recursive: true });
+  const stamp = String(Math.floor(Date.now() / 1000));
+  writeFileSync(join(managedHome, 'last-npm-check'), stamp);
+  const body = source === 'json' ? { latest_runtime_client: '2.9.0' } : {};
+  const headers = { 'content-type': 'application/json' };
+  if (source === 'header') headers['x-pdd-latest-runtime-client'] = '2.9.0';
+  const hinted = async () => new Response(JSON.stringify(body), { headers });
+  for (const [key, val] of [
+    ['PDD_RUNTIME_CLIENT_NO_BG_REFRESH', '1'],
+    ['PDD_RUNTIME_CLIENT_NO_BG_REFRESH', 'true'],
+    ['PDD_RUNTIME_CLIENT_NO_BG_REFRESH', 'TRUE'],
+    ['PDD_RUNTIME_CLIENT_NO_BG_REFRESH', 'True'],
+    ['PDD_RUNTIME_CLIENT_NO_INSTALL', '1'],
+    ['PDD_RUNTIME_CLIENT_NO_INSTALL', 'TRUE'],
+  ]) {
+    const disabled = createHintAwareFetch({
+      activeVersion: '2.2.0', env: { ...env, [key]: val }, baseFetch: hinted,
+    });
+    await disabled('https://runtime.promptdriven.ai/v1/capacity');
+  }
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(existsSync(marker), false);
+
   const upgradeFetch = createHintAwareFetch({
     activeVersion: '2.2.0',
-    env,
-    baseFetch: async () => new Response(JSON.stringify({ ok: true, latest_runtime_client: '2.9.0' }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    }),
+    env: { ...env, PDD_RUNTIME_CLIENT_NO_BG_REFRESH: 'false', PDD_RUNTIME_CLIENT_NO_INSTALL: '0' },
+    baseFetch: hinted,
   });
   const res = await upgradeFetch('https://runtime.promptdriven.ai/v1/capacity');
-  assert.equal((await res.json()).ok, true);
+  assert.deepEqual(await res.json(), body);
+  assert.equal(readFileSync(join(managedHome, 'last-npm-check'), 'utf8'), stamp);
 
   for (let i = 0; i < 60 && !existsSync(marker); i += 1) {
     await new Promise(r => setTimeout(r, 50));
@@ -167,25 +194,29 @@ exit 0
   const active = resolveRuntimeClientLocation({ PDD_RUNTIME_CLIENT_HOME: managedHome });
   assert.equal(active?.version, '2.9.0');
   assert.equal(active?.source, 'managed');
-});
+}
 
 test('refreshManagedRuntimeClient fails open offline without breaking existing managed copy', t => {
   const work = makeTmp(t);
   const managedHome = join(work, 'managed');
-  const packageRoot = join(work, 'package');
+  const pkgRoot = join(work, 'pkg');
   const existing = join(managedHome, 'current', 'node_modules', '@promptdriven', 'runtime-client');
   writeFakeClient(existing, '2.3.0');
-  writeFakeClient(join(packageRoot, 'node_modules', '@promptdriven', 'runtime-client'), '2.2.0');
+  writeFakeClient(join(pkgRoot, 'node_modules', '@promptdriven', 'runtime-client'), '2.2.0');
 
   const failingNpm = join(work, 'fail-npm');
   writeFileSync(failingNpm, '#!/bin/sh\necho "ENOTFOUND registry.npmjs.org" >&2\nexit 1\n');
   chmodSync(failingNpm, 0o755);
 
-  const env = { PDD_RUNTIME_CLIENT_HOME: managedHome, PDD_PACKAGE_ROOT: packageRoot };
-  const outcome = refreshManagedRuntimeClient({ env: { ...process.env, ...env, PDD_NPM_BIN: failingNpm } });
+  const env = { PDD_PACKAGE_ROOT: pkgRoot, PDD_RUNTIME_CLIENT_HOME: managedHome };
+  const outcome = refreshManagedRuntimeClient({
+    env: { ...process.env, ...env, PDD_NPM_BIN: failingNpm },
+  });
   assert.equal(outcome.ok, false);
   assert.equal(outcome.active?.version, '2.3.0');
-  assert.equal(resolveRuntimeClientLocation(env)?.version, '2.3.0');
+  const active = resolveRuntimeClientLocation(env);
+  assert.equal(active?.dir, existing);
+  assert.equal(active?.version, '2.3.0');
 });
 
 test('installCompiledScenarioOverlay serves compiled v1 JSON read-only and restores fs cleanly', t => {
@@ -1323,4 +1354,90 @@ exit 0
   await majorFetch('https://runtime.promptdriven.ai/v1/capacity');
   await new Promise(r => setTimeout(r, 150));
   assert.equal(existsSync(majorMarker), false, '3.0.0 hint must not spawn background refresh');
+});
+
+test('Save as Test reloads names on each save, even when MCP started empty', async () => {
+  let revision = 0;
+  const latest = () => ({
+    '/repo/tests/echo.json': JSON.stringify({
+      story_path: 'user_stories/echo.md',
+      criteria: [{id: 'blue-' + ++revision, text: '**return-blue** Return blue.'}],
+      steps: [],
+    }),
+  });
+  const request = JSON.stringify({method:'tools/call', params:{
+    name:'try_save_case', arguments:{story:'echo', criterion_id:'return-blue'},
+  }});
+  const input = Readable.from([Buffer.from(request + '\n' + request + '\n')]);
+  let text = '';
+  for await (const chunk of namedCaseInput({parseScenarioJson:JSON.parse}, {}, input, latest)) text += chunk;
+  assert.deepEqual(text.trim().split('\n').map(line => JSON.parse(line).params.arguments.criterion_id), ['blue-1','blue-2']);
+});
+
+test('live-local declines a write without an interactive terminal', async () => {
+  const { liveLocal } = buildHostPorts({liveLocal:true, terminalOutput:false});
+  assert.equal(liveLocal.terminal, false);
+  assert.deepEqual(await liveLocal.confirm({binding_id:'demo', argv:['demo']}), {confirmed:false});
+});
+
+test('Client JIT filters the environment of a real compiler child', async t => {
+  const home = makeTmp(t);
+  const fixture = join(home, 'claude');
+  const log = join(home, 'child-env.json');
+  writeFileSync(fixture, [
+    '#!' + process.execPath,
+    "const fs = require('node:fs');",
+    "process.stdin.resume();",
+    "process.stdin.on('end', () => {",
+    '  fs.writeFileSync(' + JSON.stringify(log) + ', JSON.stringify(process.env));',
+    '  process.stdout.write(JSON.stringify(' + JSON.stringify({
+      schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1',
+      classification: 'compilable', operations: { op: { mode: 'ast', entry_fn: 'op' } },
+      python_source: 'def op(inp):\n    return 1\n',
+    }) + '));',
+    '});',
+  ].join('\n'));
+  chmodSync(fixture, 0o755);
+  const allowed = {
+    HOME: home, PATH: home, LANG: 'C', TZ: 'UTC',
+    OPENAI_API_KEY: 'fixture-openai-key',
+    ANTHROPIC_API_KEY: 'fixture-anthropic-key',
+    AWS_PROFILE: 'fixture-profile',
+    AWS_ACCESS_KEY_ID: 'fixture-aws-key',
+    aws_session_token: 'fixture-aws-session',
+    GOOGLE_APPLICATION_CREDENTIALS: join(home, 'vertex.json'),
+    GEMINI_API_KEY: 'fixture-gemini-key',
+    CLAUDE_CODE_USE_VERTEX: '1',
+    CLAUDE_CONFIG_DIR: join(home, 'claude-home'),
+    CODEX_HOME: join(home, 'codex-home'),
+    PDD_STATE_DIR: join(home, 'pdd-state'),
+    PDD_NATIVE_BIN_DIR: join(home, 'native'),
+    PDD_CLAUDE_BIN: join(home, 'custom-claude'),
+    PDD_CODEX_RUNTIME_ROOT: join(home, 'codex-runtime'),
+    GH_TOKEN: 'fixture-gh-token',
+    GITHUB_TOKEN: 'fixture-github-token',
+  };
+  const blocked = [
+    'SSH_AUTH_SOCK', 'NPM_TOKEN', 'BASH_ENV', 'ENV', 'NODE_OPTIONS', 'FIXTURE_TOKEN',
+    'fixture_secret', 'FIXTURE_PASSWORD', 'fixture_API_key', 'CODEX_THREAD_ID',
+    'CLAUDECODE', 'PDD_RUNTIME_URL', 'PDD_COMPILED_SCENARIOS_FILE',
+    'PDD_RUNTIME_TOKEN', 'PDD_ACCESS_TOKEN', 'PDD_AUTH_TOKEN', 'STRIPE_KEY', 'DATABASE_URL',
+  ];
+  const env = { ...allowed, ...Object.fromEntries(blocked.map(name => [name, 'synthetic-value'])) };
+  const host = await createClientJitHost({
+    root: home, stateDir: home, provider: 'claude', env,
+    runtime: { inventory: { createArtifactInventory: () => ({}) } },
+  });
+  t.after(host.close);
+  const artifact = await host.moduleHost.generate({
+    project_id: 'fixture',
+    target: { path: 'prompts/op.prompt.md', operation: 'op', semantic_digest: 'a'.repeat(64) },
+    compiler_id: 'fixture', toolchain_id: 'fixture', execution_abi: 'fixture',
+    platform: process.platform, prompt: '# Op\n\nReturn one.', sources: [], interfaces: [], declared_ports: [],
+  });
+  assert.equal(JSON.parse(Buffer.from(artifact)).operations.op.entry_fn, 'op');
+  const child = JSON.parse(readFileSync(log, 'utf8'));
+  for (const [name, value] of Object.entries(allowed)) assert.equal(child[name], value, name);
+  for (const name of blocked) assert.equal(child[name], undefined, name);
+  assert.equal(env.FIXTURE_TOKEN, 'synthetic-value');
 });

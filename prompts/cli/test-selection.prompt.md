@@ -9,7 +9,7 @@ Large repositories hold many non-PDD JSON fixtures and tooling configs alongside
 - Limits: matches Stories by filename up to the `10 MB` / `10,000`-file upload limit, caps empty-suite hints at `5` lines, and caps reverse-import dispatcher hubs at `>= 12` imports.
 - When it says no: `whyNoTests` says no with `unbound_port` if workspace filtering is unbound, ambiguous pairs report both conflicting paths or Stories, and unsafe diffs fall back to `mode: "full"`.
 
-![Inputs, outputs and dependencies of cli/test-selection](test-selection.prompt.svg)
+![Inputs, outputs and dependencies of cli/test-selection](../../.pdd/cards/cli/test-selection.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -78,7 +78,7 @@ If `workspace.allows_path` is not bound, it says no → `unbound_port`. Otherwis
 
 For example: a repository with `7` untested Stories prints the first `5` lines followed by `…and 2 more`.
 
-When offline lint checks a selected test, scenario preflight checks declared prompt calls using `## Interface (Calls)`. A Calls table can name a declared operation in the same prompt by its bare name. Peer, Child, or Prompt call headings may include a suffix such as `from dispatch`. These headings use module-qualified peer targets and lint checks their targets even without a scenario. It validates Story coverage with `story-missing-criteria`, `unchecked-criteria`, and `criterion-needs-exact-check`. For the last code, the fix names the exact operators accepted for coverage. A missing prompt dependency reports `source-missing`. A missing or unreadable paired Story reports `story-missing`.
+When offline lint checks a selected test, scenario preflight checks declared prompt calls using `## Interface (Calls)`. A Calls table can name a declared operation in the same prompt by its bare name. Peer, Child, or Prompt call headings may include a suffix such as `from dispatch`. These headings use module-qualified peer targets and lint checks their targets even without a scenario. It validates Story coverage with `story-missing-criteria`, `unchecked-criteria`, and `criterion-needs-exact-check`. Accept exact checks from any valid sibling and honor `check_exemptions` before reporting weak checks. Recognize bold operation names such as `**render**`. Optional ports need no binding unless required by the selected operation. Preserve mixed case and dots in selector attributes such as `viewBox` and `data-x.y`. Ignore prose headings such as `## Calls to action` and parenthetical mentions in table cells. For the last code, the fix names the exact operators accepted for coverage. A missing prompt dependency reports `source-missing`. A missing or unreadable paired Story reports `story-missing`.
 
 ## Choosing affected native tests from a diff
 

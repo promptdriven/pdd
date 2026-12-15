@@ -2,9 +2,14 @@
   "entry_path": "prompts/cli/doctor.prompt.md",
   "initial_world": {
     "files": {
+      "/home/sam/.codex": {"kind": "directory", "entries": ["AGENTS.md", "config.toml"]},
       "/home/sam/.codex/AGENTS.md": {"kind": "symlink", "target": "/home/sam/dotfiles/AGENTS.md"},
+      "/home/sam/.codex/config.toml": {"kind": "file", "owned_by_user": true, "mode": 384, "content": "# Codex configuration\n"},
       "/home/sam/dotfiles/AGENTS.md": {"kind": "file", "owned_by_user": true, "content": "# Sam's dotfiles\n"},
+      "/home/kai/.codex": {"kind": "directory", "entries": ["config.toml"]},
+      "/home/kai/.codex/config.toml": {"kind": "file", "owned_by_user": true, "mode": 384, "content": "# Codex configuration\n"},
       "/home/lee/.codex/AGENTS.md": {"kind": "symlink", "target": "/home/lee/missing/AGENTS.md"},
+      "/opt/pdd/bin/pdd.mjs": {"kind": "file", "executable": true, "mode": 493},
       "/opt/pdd/package.json": {"kind": "file", "content": "{\"name\":\"@promptdriven/pdd\",\"version\":\"0.2.1\"}"},
       "/opt/pdd/skills": {"kind": "directory", "entries": ["pdd", "autopilot"]},
       "/opt/pdd/skills/pdd": {"kind": "directory", "entries": ["SKILL.md"]},
@@ -87,7 +92,7 @@
     },
     {
       "id": "three-failed-checks",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
+      "entry_path": "prompts/cli/doctor.prompt.md",
       "op": "check_setup_access",
       "input": {"env": {}},
       "checks": {
@@ -100,7 +105,7 @@
     },
     {
       "id": "approval-after-retry",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
+      "entry_path": "prompts/cli/doctor.prompt.md",
       "op": "check_setup_access",
       "input": {"env": {}},
       "checks": {
@@ -112,7 +117,7 @@
     },
     {
       "id": "rejected-check",
-      "entry_path": "prompts/cli/pdd-cli.prompt.md",
+      "entry_path": "prompts/cli/doctor.prompt.md",
       "op": "check_setup_access",
       "input": {"env": {}},
       "checks": {

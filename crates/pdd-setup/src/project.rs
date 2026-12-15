@@ -3,6 +3,7 @@
 use pdd_core::test_runner::detect_repo_test_command;
 use pdd_infra::fs_safe::open_options_mode;
 use pdd_infra::git::git_root;
+use pdd_infra::project_ignore::{upgrade_project_ignore, IgnoreUpgrade};
 use pdd_infra::subprocess::lookup_env_ci;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -14,7 +15,7 @@ mod global_file;
 const START: &str = "<!-- pdd:start -->";
 const END: &str = "<!-- pdd:end -->";
 
-pub const GITATTRIBUTES_PROMPT_SVG_RULE: &str = "*.prompt.svg linguist-generated=true eol=lf";
+const GITATTRIBUTES_PROMPT_SVG_RULE: &str = "*.prompt.svg linguist-generated=true eol=lf";
 
 pub const PDD_BLOCK: &str = concat!(
     "<!-- pdd:start -->\n",
@@ -48,6 +49,7 @@ pub struct InitProjectOutcome {
     pub updated_files: Vec<PathBuf>,
     pub changed: bool,
     pub gitattributes_changed: bool,
+    pub project_ignore: IgnoreUpgrade,
     pub language: Option<String>,
     pub test_command: Option<String>,
 }
@@ -452,24 +454,28 @@ pub fn setup_project(cwd: &Path) -> Result<SetupProjectOutcome, String> {
 }
 
 fn plan_gitattributes_content(old: &[u8]) -> Vec<u8> {
-    let has_rule = old
-        .split(|&b| b == b'\n')
-        .map(|raw| raw.strip_suffix(b"\r").unwrap_or(raw))
-        .any(|line| {
-            let Ok(text) = std::str::from_utf8(line) else {
-                return false;
-            };
-            let trimmed = text.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                return false;
-            }
-            let mut parts = trimmed.split_whitespace();
-            let pattern = parts.next();
-            pattern == Some("*.prompt.svg")
-                && parts
-                    .any(|attr| attr == "linguist-generated=true" || attr == "linguist-generated")
-        });
-    if has_rule {
+    let missing_rules = [
+        ("*.prompt.svg", GITATTRIBUTES_PROMPT_SVG_RULE),
+        (
+            ".pdd/cards/**",
+            ".pdd/cards/** linguist-generated=true eol=lf",
+        ),
+    ]
+    .into_iter()
+    .filter(|(pattern, _)| {
+        !old.split(|&b| b == b'\n')
+            .filter_map(|line| std::str::from_utf8(line).ok())
+            .any(|line| {
+                let mut parts = line.split_whitespace();
+                parts.next() == Some(pattern)
+                    && parts.any(|attr| {
+                        matches!(attr, "linguist-generated=true" | "linguist-generated")
+                    })
+            })
+    })
+    .map(|(_, rule)| rule)
+    .collect::<Vec<_>>();
+    if missing_rules.is_empty() {
         return old.to_vec();
     }
     let complete_crlf = old.ends_with(b"\r");
@@ -487,8 +493,10 @@ fn plan_gitattributes_content(old: &[u8]) -> Vec<u8> {
             text.extend_from_slice(eol.as_bytes());
         }
     }
-    text.extend_from_slice(GITATTRIBUTES_PROMPT_SVG_RULE.as_bytes());
-    text.extend_from_slice(eol.as_bytes());
+    for rule in missing_rules {
+        text.extend_from_slice(rule.as_bytes());
+        text.extend_from_slice(eol.as_bytes());
+    }
     text
 }
 
@@ -528,6 +536,7 @@ pub fn init_project_with_env(
         let mode = gitattributes.state.map_or(0o644, |state| state.mode);
         write_atomic_regular(&gitattributes.path, &gitattributes.content, mode)?;
     }
+    let project_ignore = upgrade_project_ignore(&root)?;
     let stack = detect_project_stack(&root);
     Ok(InitProjectOutcome {
         root,
@@ -535,8 +544,9 @@ pub fn init_project_with_env(
         file: setup.file,
         files: setup.files,
         updated_files: setup.updated_files,
-        changed: setup.changed || gitattributes_changed,
+        changed: setup.changed || gitattributes_changed || project_ignore == IgnoreUpgrade::Updated,
         gitattributes_changed,
+        project_ignore,
         language: stack.language,
         test_command: stack.test_command,
     })

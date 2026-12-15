@@ -25,7 +25,7 @@
         "argv": []
       },
       "checks": {
-        "5": [
+        "name-checks": [
           [
             "result",
             "/exit_code",
@@ -61,7 +61,7 @@
         "argv": []
       },
       "checks": {
-        "5": [
+        "name-checks": [
           [
             "result",
             "/exit_code",

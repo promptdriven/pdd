@@ -894,6 +894,9 @@ exit 0
 if [ "$1" = "app-server" ] && [ "$2" = "daemon" ] && [ "$3" = "stop" ]; then
   exit 0
 fi
+if [ -n "${{CODEX_CONNECTORS_TOKEN+x}}" ] || [ -n "${{PDD_CODEX_GATEWAY_GRANT+x}}" ]; then
+  exit 97
+fi
 SESS_DIR="$CODEX_HOME/sessions"
 mkdir -p "$SESS_DIR"
 ROLLOUT="$SESS_DIR/rollout-2026-{sid}.jsonl"
@@ -910,6 +913,9 @@ exit 1
         ),
     );
     let mut rot_env = env.clone();
+    for variable in ["CODEX_CONNECTORS_TOKEN", "PDD_CODEX_GATEWAY_GRANT"] {
+        rot_env.insert(variable.into(), "synthetic-ambient".into());
+    }
     rot_env.insert(
         "PDD_CODEX_BIN".to_string(),
         rotating_codex.to_string_lossy().into_owned(),

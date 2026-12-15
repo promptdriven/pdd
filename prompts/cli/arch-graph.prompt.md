@@ -9,7 +9,7 @@ Offline lint, AI review, and human reviewers all need the same ground-truth map 
 - Limits: reads up to 2 MiB per file and 4 KiB per ownership header, and skips `.pdd/` and `fixtures/` trees.
 - When it says no: extra targets or unknown flags exit `2`, and a failed file listing returns `list_files_failed` with exit `2`.
 
-![Inputs, outputs and dependencies of cli/arch-graph](arch-graph.prompt.svg)
+![Inputs, outputs and dependencies of cli/arch-graph](../../.pdd/cards/cli/arch-graph.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -59,9 +59,9 @@ Unowned code files are omitted. Each node takes `title` from its first `# Headin
 
 Edges are emitted only when both endpoints are nodes: `depends_prompt` (`## Dependencies` prompt links), `uses_contract` (`## Dependencies` contract links plus `anchor`), `uses_drawing` (any drawing link), `owns_code` (`via: header`), `tests_scenario`, `verifies_story`, `maps`, and `world_writer` (from `contracts/world.md` `Key | Writer`). Duplicate `(from, to, kind, anchor)` edges collapse to one edge keeping the lowest `source_line`.
 
-For example: `prompts/orders.prompt.md` links `contracts/orders.md#order` on line 18 and again on line 42; the graph has one `contract` node `contracts/orders.md` and one `uses_contract` edge with `anchor: "order"` and `source_line: 18`.
+For example: `prompts/orders.prompt.md` links to the `order` section of `contracts/orders.md` on lines 18 and 42. The graph has one `contract` node for the file and one `uses_contract` edge with `anchor: "order"` and `source_line: 18`.
 
-Resolve a boundary contract's Markdown destination relative to `product/plan.md`, including parent segments that stay inside the repository. Read every link in a cell with surrounding text and keep each section anchor. A bare path identifies a repository file. When a cell names several contracts, the graph includes them in cell order and keeps the first one in `contract`. For example, `Uses [LintFinding](../contracts/lint-and-prove.md#lintfinding) in CI` yields `contracts/lint-and-prove.md#lintfinding`.
+Resolve a boundary contract's Markdown destination relative to `product/plan.md`, including parent segments that stay inside the repository. Read every link in a cell with surrounding text and keep each section anchor. A bare path or a Markdown destination starting with `contracts/` identifies a repository file. When a cell names several contracts, the graph includes them in cell order and keeps the first one in `contract`. For example, `Uses [LintFinding](../contracts/lint-and-prove.md#lintfinding) in CI` yields `contracts/lint-and-prove.md#lintfinding`.
 
 ## Building, formatting, and printing the graph
 

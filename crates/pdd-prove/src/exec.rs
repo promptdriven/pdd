@@ -538,7 +538,7 @@ pub(crate) fn exec_shell_with_label(
     };
 
     #[cfg(unix)]
-    if let Some(sig) = pdd_infra::subprocess::termination::pending() {
+    if let Some(sig) = crate::termination::pending() {
         let name = signal_name_for_number(sig);
         return CommandResult {
             ok: false,
@@ -599,7 +599,7 @@ pub(crate) fn exec_shell_with_label(
     let mut timed_out = false;
     let status = loop {
         #[cfg(unix)]
-        if pdd_infra::subprocess::termination::pending().is_some() {
+        if crate::termination::pending().is_some() {
             break terminate_process_group(&mut child, &guard, &out_eof, &err_eof);
         }
         match child.try_wait() {
@@ -648,7 +648,7 @@ pub(crate) fn exec_shell_with_label(
     };
 
     #[cfg(unix)]
-    let (exit_code, signal) = match pdd_infra::subprocess::termination::pending() {
+    let (exit_code, signal) = match crate::termination::pending() {
         Some(sig) => (None, Some(signal_name_for_number(sig))),
         None => (exit_code, signal),
     };

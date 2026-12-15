@@ -76,7 +76,7 @@ pub(super) fn missing_simulation_binding(
         let Ok(prompt) = cache.load_prompt(root, visible, &current, workspace) else {
             continue;
         };
-        if cache.frontmatter(&prompt).kind.as_deref() == Some("native-only") {
+        if prompt.native_only() {
             continue;
         }
 
@@ -84,8 +84,11 @@ pub(super) fn missing_simulation_binding(
         let calls = cache.plain_calls_for_prompt(&current, prompt.text());
         let mut external = BTreeSet::new();
         let mut declared_for_operation = BTreeSet::new();
-        if calls.is_empty() && super::extract_prose_operations(prompt.text()).len() <= 1 {
-            external.extend(ports.iter().filter(|port| port.contains('.')).cloned());
+        // A port inventory alone does not establish which input branch uses it.
+        for port in ports.iter().filter(|port| port.contains('.')) {
+            if call_assertions(step, &current, port).0 {
+                external.insert(port.clone());
+            }
         }
         for call in calls.into_iter().filter(|call| {
             call.valid

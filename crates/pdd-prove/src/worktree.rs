@@ -18,14 +18,13 @@ pub(crate) struct ProofWorktrees {
     parent: TempDir,
     paths: Vec<PathBuf>,
     #[cfg(unix)]
-    _signals: pdd_infra::subprocess::termination::Guard,
+    _signals: crate::termination::Guard,
 }
 
 impl ProofWorktrees {
     pub(crate) fn new(root: &Path) -> Result<Self, String> {
         #[cfg(unix)]
-        let signals =
-            pdd_infra::subprocess::termination::Guard::install().map_err(|err| err.to_string())?;
+        let signals = crate::termination::Guard::install().map_err(|err| err.to_string())?;
         let parent = tempfile::Builder::new()
             .prefix("pdd-prove-")
             .tempdir()

@@ -9,7 +9,7 @@ Drawings are opened in browsers and editors by teammates and automated checks. A
 - Limits: `viewBox` width and height `>= 1e-3`, aspect ratio `<= 50`, coordinates within `[-1_000_000, 1_000_000]`, exact disk letter case, no symlinks, and 0 AI calls.
 - When it fails: emits coded findings (`svg-invalid-xml`, `svg-unsafe-content`, `svg-invalid-viewbox`, or link advisories) without modifying any file.
 
-![Inputs, outputs and dependencies of cli/svg-layout](svg-layout.prompt.svg)
+![Inputs, outputs and dependencies of cli/svg-layout](../../.pdd/cards/cli/svg-layout.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -48,7 +48,7 @@ If a prompt links a `.ui.svg` file outside `## Dependencies` as a plain Markdown
 
 For example: on macOS, linking `views/Ledger.ui.svg` when disk holds `views/ledger.ui.svg` reports a wrong-case finding so Linux checkouts do not break later.
 
-Lint also checks standalone `.ui.svg` files inside the reporting scope. A missing `viewBox` emits `svg-invalid-viewbox`, the same warning used for invalid geometry.
+Lint also checks standalone `.ui.svg` files inside the reporting scope. Skip drawings under `.pdd/` and fixture subprojects. A missing `viewBox` emits `svg-invalid-viewbox`, the same warning used for invalid geometry.
 
 ## Validating XML safety and geometry
 

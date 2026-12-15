@@ -9,7 +9,7 @@ Running target commands through a shell lets shell characters inject unintended 
 - Limits: supports 4 target kinds (`cli`, `http`, `mcp`, `door`), 2 port modes (`sim`, `real`), and zero shell execution (`shell: false`).
 - When it says no: shell metacharacters, URL credentials, ambiguous HTTP targets, or malformed `pdd.json` bindings fail closed with a descriptive `reason` or `error`.
 
-![Inputs, outputs and dependencies of cli/code-binding](code-binding.prompt.svg)
+![Inputs, outputs and dependencies of cli/code-binding](../../.pdd/cards/cli/code-binding.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

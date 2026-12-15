@@ -677,10 +677,17 @@ fn spawn_runner(
         .env_clear()
         .envs(&bridge.child_env)
         .current_dir(cwd);
-    let input_payload = subcommand == "check";
+    for key in [
+        "PDD_RUNTIME_PAYLOAD_FD",
+        "PDD_RUNTIME_PAYLOAD_STDIN",
+        "PDD_RUNTIME_PAYLOAD_FILE",
+        "PDD_RUNTIME_PAYLOAD",
+    ] {
+        cmd.env_remove(key);
+    }
     #[cfg(unix)]
-    let (payload_reader, payload_writer) = if !input_payload
-        && payload["compiled_scenarios"]
+    let (payload_reader, payload_writer) = if subcommand == "check"
+        || payload["compiled_scenarios"]
             .as_object()
             .is_some_and(|files| !files.is_empty())
     {
@@ -699,10 +706,7 @@ fn spawn_runner(
     #[cfg(not(unix))]
     let (payload_reader, payload_writer): (Option<io::PipeReader>, Option<io::PipeWriter>) =
         (None, None);
-    let _payload_guard = if input_payload {
-        cmd.env("PDD_RUNTIME_PAYLOAD_STDIN", "1");
-        None
-    } else if payload_writer.is_none() {
+    let _payload_guard = if payload_writer.is_none() {
         attach_payload_env(&mut cmd, payload_str.clone())
     } else {
         None
@@ -713,13 +717,9 @@ fn spawn_runner(
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
     } else {
-        cmd.stdin(if input_payload {
-            Stdio::piped()
-        } else {
-            Stdio::inherit()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -733,10 +733,13 @@ fn spawn_runner(
     };
 
     drop(payload_reader);
-    if let Some(mut pipe) = payload_writer {
-        let _ = pipe.write_all(payload_str.as_bytes());
-    }
+    // Drain both output streams while the child reads large snapshots.
+    let sender = payload_writer
+        .map(|mut pipe| thread::spawn(move || pipe.write_all(payload_str.as_bytes())));
     if inherit_all_stdio {
+        if let Some(sender) = sender {
+            let _ = sender.join();
+        }
         return child
             .wait()
             .ok()
@@ -761,8 +764,8 @@ fn spawn_runner(
         }
         Vec::new()
     });
-    if let Some(mut input) = child.stdin.take() {
-        let _ = input.write_all(payload_str.as_bytes());
+    if let Some(sender) = sender {
+        let _ = sender.join();
     }
     let mut code = child
         .wait()
@@ -777,7 +780,11 @@ fn spawn_runner(
     }
     if !suppress_stdout && !output.is_empty() {
         let mut writer = io::stdout().lock();
-        let _ = writer.write_all(&output);
+        if json_stdout {
+            let _ = writer.write_all(&output);
+        } else {
+            forward_lines(output.as_slice(), &mut writer);
+        }
         let _ = writer.flush();
     }
     code
@@ -844,8 +851,12 @@ fn report_story_results(
         for check in checks {
             let matches = |result: &Value| {
                 result["step_id"].as_str() == Some(check.step_id.as_str())
-                    && result["target"].as_str() == Some(check.target.as_str())
-                    && result["path"].as_str() == Some(check.path.as_str())
+                    && ((result["target"].as_str() == Some(check.target.as_str())
+                        && result["path"].as_str() == Some(check.path.as_str()))
+                        || (check.html
+                            && result["target"].as_str().is_some_and(|target| {
+                                target == "result" || target.starts_with("html")
+                            })))
                     && result["criterion_id"]
                         .as_str()
                         .is_some_and(|id| id == check.wire_id || id == check.name)
@@ -997,7 +1008,7 @@ pub fn run_check_ext(
         use pdd_core::discovery::story_plan::{plan, PlanOptions, MIGRATION_WARNING};
         use pdd_core::discovery::{discover_project, select_tests};
         let root = fs::canonicalize(&root).unwrap_or(root);
-        if let Ok(found) = discover_project(&root, false) {
+        if let Ok(found) = discover_project(&root, final_words.is_empty()) {
             let normalized = normalize_selection_words(&final_words, cwd, &root, &found);
             let selection = select_tests(&found, &normalized);
             let selected: Vec<_> = selection.selected().iter().collect();
@@ -1130,6 +1141,7 @@ pub fn run_check_ext(
         "compiled_scenarios": compiled_scenarios,
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
+        "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
     });
     // Agent timing reads its logs while the test runs, and sends them only if the runner
     // really submitted a hosted check (it creates the marker file then).
@@ -1248,6 +1260,22 @@ pub fn run_try_ext(
 }
 
 pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
+    let root = git_root(cwd);
+    let compiled_scenarios = root
+        .as_deref()
+        .map(|path| crate::runners::scenario_overlay(path, true))
+        .unwrap_or_default();
+    // The running MCP host requests a fresh offline snapshot before saving.
+    if env
+        .get("PDD_INTERNAL_MCP_SNAPSHOT")
+        .is_some_and(|v| v == "1")
+    {
+        return if serde_json::to_writer(io::stdout().lock(), &compiled_scenarios).is_ok() {
+            0
+        } else {
+            1
+        };
+    }
     let bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
@@ -1255,13 +1283,9 @@ pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
             return code;
         }
     };
-    let root = git_root(cwd);
-    let compiled_scenarios = root
-        .as_deref()
-        .map(collect_compiled_scenarios_for_root)
-        .unwrap_or_default();
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
+        "snapshot_executable": std::env::current_exe().ok(),
         "root": root,
         "words": [],
         "client_version": CLIENT_VERSION,

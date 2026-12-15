@@ -9,7 +9,7 @@ Static rules catch broken links and missing anchors, but ambiguous requirements 
 - Limits: bare runs past 12 targets auto-scope to `--diff`, explicit folders run in batches of 6, verified quotes need at least 8 characters, terminal output caps at 7 items (all `high` up to 15), Pass 2 reserves 40% of the 5-minute default timeout, and caches prune past 30 days or 500 entries.
 - When it says no: invalid flags or diff refs exit `2`, offline lint errors exit `1`, and AI warnings or an unavailable provider stay advisory with exit `0`.
 
-![Inputs, outputs and dependencies of cli/ai-lint](ai-lint.prompt.svg)
+![Inputs, outputs and dependencies of cli/ai-lint](../../.pdd/cards/cli/ai-lint.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -21,7 +21,7 @@ Static rules catch broken links and missing anchors, but ambiguous requirements 
 | `select_review_checklists` | `{ targets, manifest, graph_facts }` | `{ checklists: text[] }` | — | — |
 | `verify_candidate_findings` | `{ findings, root: text }` | `{ verified: LintFinding[], dropped: int }` | — | `fs.read` |
 | `should_run_second_eyes_verifier` | `{ verified_findings, verify_min_override? }` | `{ run_verifier: bool }` | — | — |
-| `run_adaptive_ai_lint` | `{ cwd: text, targets: text[], diff_base?, provider?, mode?, json: bool, timeout_min? }` | `{ exit_code: int, ai_status, findings: LintFinding[], offline_result }` | `invalid_args`, `invalid_mode`, `invalid_diff_base` | `repo-hygiene-lint.run_offline_lint`, `arch-graph.derive_arch_graph`, `story-lint.is_lintable_story_path`, `agent-adapters.run_step_agent_process`, `agent-config.load_agent_definitions`, `secret-redaction.redactSecrets`, `fs.read`, `fs.write` |
+| `run_adaptive_ai_lint` | `{ cwd: text, targets: text[], diff_base?, provider?, mode?, json: bool, timeout_min? }` | `{ exit_code: int, ai_status, findings: LintFinding[], offline_result }` | `invalid_args`, `invalid_mode`, `invalid_diff_base` | `repo-hygiene-lint.run_offline_lint`, `arch-graph.derive_arch_graph`, `story-lint.is_lintable_story_path`, `agent-adapters.build_readonly_agent_args`, `agent-adapters.scrub_readonly_env`, `agent-adapters.extract_json_object`, `agent-config.load_agent_definitions`, `secret-redaction.redactSecrets`, `fs.read`, `fs.write` |
 
 ## External ports
 
@@ -33,7 +33,7 @@ Static rules catch broken links and missing anchors, but ambiguous requirements 
 - [Architecture graph](arch-graph.prompt.md)
 - [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md)
 - [Story structural lint](story-lint.prompt.md)
-- [Own-agent adapters](agent-adapters.prompt.md)
+- [Read-only agent arguments and replies](agent-adapters.prompt.md)
 - [Named local agents](agent-config.prompt.md)
 - [Shared secret redaction](secret-redaction.prompt.md)
 - [LintFinding](../../contracts/lint-and-prove.md#lintfinding)
@@ -57,7 +57,7 @@ Provider resolution picks from `auto` (default), personal CLIs (`codex`, `claude
 4. Installed personal CLI (`codex`, `claude`, `gemini`).
 5. Friendly `unavailable` advisory with exit `0`.
 
-Select `agy` or a Cloud provider explicitly.
+Select `agy` or a Cloud provider explicitly. Both `--provider agy` and `--agent agy` run one non-interactive, read-only review per request with MCP disabled.
 
 Reviewers run in the real repository root with read-only tools (`Read`, `Glob`, `Grep` for Claude; `--sandbox read-only` for Codex; plan mode for Gemini) and scrubbed child environments, unwrapping provider envelopes cleanly. Cache files live strictly outside user repos in the first available folder of `PDD_CACHE_DIR/lint`, `XDG_CACHE_HOME/pdd/lint`, `PDD_STATE_DIR/cache/lint`, or `~/.cache/pdd/lint` (`0700` dir, `0600` files, pruned past 30 days or 500 entries, keyed on the rendered Pass-1 prompt, provider, mode, model, and linked file hashes). Hidden host-plumbing modes (`--ai-emit-pack`, `--ai-emit-verify`, `--ai-apply`) remain supported.
 

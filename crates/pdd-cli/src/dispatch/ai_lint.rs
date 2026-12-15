@@ -67,12 +67,22 @@ impl CliAiLintRunner<'_> {
         for (k, v) in self.extra_env {
             clean_env.insert(k.clone(), v.clone());
         }
+        let event;
+        let input = if self.kind == "agy" {
+            event = format!(
+                "{}\n",
+                serde_json::json!({"event":"user","message":{"content":prompt}})
+            );
+            event.as_str()
+        } else {
+            prompt
+        };
         let res = run_command_with_stdin(
             bin,
             &args,
             self.repo_root,
             &clean_env,
-            Some(prompt.as_bytes()),
+            Some(input.as_bytes()),
             self.timeout_ms,
         );
         if !res.ok() {
@@ -93,6 +103,24 @@ impl CliAiLintRunner<'_> {
             .and_then(|p| fs::read_to_string(p).ok())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| res.stdout().to_string());
+        let raw_text = if self.kind == "agy" {
+            // Custom launchers may already have extracted the final review.
+            if let Ok(Value::Object(review)) = serde_json::from_str(&raw_text) {
+                if !review.contains_key("event") && review.contains_key(key) {
+                    return Ok(Value::Object(review));
+                }
+            }
+            raw_text
+                .lines()
+                .rev()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|event| event["event"] == "result")
+                .filter(|event| event["result"]["status"] == "SUCCESS")
+                .and_then(|event| event["result"]["response"].as_str().map(str::to_owned))
+                .ok_or_else(|| "Antigravity returned no successful result.".to_owned())?
+        } else {
+            raw_text
+        };
         let map = extract_json_object(&raw_text, |obj| obj.contains_key(key))
             .ok_or_else(|| "AI lint provider returned non-JSON output.".to_string())?;
         Ok(Value::Object(map))

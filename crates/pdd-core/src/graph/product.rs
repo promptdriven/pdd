@@ -106,7 +106,10 @@ fn cell_path(raw: &str) -> Option<String> {
 fn boundary_contracts(cell: &str) -> Vec<String> {
     let mut links = Vec::new();
     scan_markdown_links_linear(cell, |_, _, _, target| {
-        if let Some(path) = normalize_boundary_contract_path(target, Some("product")) {
+        if let Some(path) = normalize_boundary_contract_path(
+            target,
+            (!target.starts_with("contracts/")).then_some("product"),
+        ) {
             if !links.contains(&path) {
                 links.push(path);
             }

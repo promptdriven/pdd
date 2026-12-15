@@ -1,15 +1,15 @@
 # Deterministic prompt card renderer
 
-Reads each prompt's collapsed inputs, outputs, and dependencies block offline and draws a matching SVG card with zero AI calls and zero external tools.
+Reads each prompt's collapsed inputs, outputs, and dependencies block offline and draws a matching SVG card with zero AI calls and only local Git for worktree operations.
 
 Reviewers grasp module boundaries much faster from a diagram than from raw Markdown. Identical bytes on every machine keep Git diffs quiet, and strict layout checks stop broken cards from reaching disk.
 
 **In short**
 - Starts when a person or check runs `pdd draw` or `pdd draw --check` on prompt files or folders.
 - Limits: plain cards are `920` px wide and cards with structured object tables expand up to `1120` px, every field renders in full with zero `+N more` truncation, text contrast is at least `4.5` in both light and dark themes, and zero AI, network, or browser calls occur.
-- When it says no: missing paths, output collisions, broken `<details>` blocks, or layout problems fail closed without writing to disk; `--check` exits `1` on stale, missing, orphan, or failed cards.
+- When it says no: missing paths, output collisions, broken `<details>` blocks, or layout problems fail closed without writing to disk; `--check` exits `1` on stale, missing, orphan, failed, or incorrectly linked cards.
 
-![Inputs, outputs and dependencies of cli/prompt-draw](prompt-draw.prompt.svg)
+![Inputs, outputs and dependencies of cli/prompt-draw](../../.pdd/cards/cli/prompt-draw.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -20,14 +20,18 @@ Reviewers grasp module boundaries much faster from a diagram than from raw Markd
 |---|---|---|---|---|
 | `load_prompt` | `{ path: text }` | `{ outcome: "loaded" \| "skip", model?, reason? }` | `not_prompt_file`, `unclosed_details`, `duplicate_details`, `io_error` | `fs.read` |
 | `render_model` | `{ model, theme: "auto" \| "light" \| "dark" }` | [PromptCardSvg](../../contracts/lint-and-prove.md#promptcardsvg) | `layout_problem` | — |
-| `draw_paths_in` | `{ cwd, paths: text[], check: bool, theme, out_dir? }` | `{ ok, cards, skipped, written, unchanged, fresh, stale, missing, orphan, failed }` | `path_not_found`, `output_collision`, `io_error` | `fs.walk`, `fs.read`, `fs.write` |
-| `collect_prompts_in` | `{ cwd, paths: text[] }` | `{ prompts: text[], skipped }` | `path_not_found` | `fs.walk` |
+| `draw_paths_in` | `{ cwd, paths: text[], check: bool, theme, out_dir? }` | `{ ok, cards, skipped, written, unchanged, fresh, stale, missing, orphan, failed, warnings }` | `path_not_found`, `output_collision`, `io_error` | `directories.walk`, `fs.read`, `fs.write`, `local_files.move`, `git.move`, `git_index.tracked`, `git_ignore.check` |
+| `collect_prompts_in` | `{ cwd, paths: text[] }` | `{ prompts: text[], skipped }` | `path_not_found` | `directories.walk` |
 
 ## External ports
 
-- `fs.walk`
-- `fs.read`
-- `fs.write`
+- `directories.walk({ path })` returns `{ paths }` of absolute files under the absolute input path. A file argument returns itself when it exists.
+- `fs.read({ path })` returns `{ value }`. A regular file has `value: { kind: "file", content: text }`. An absent path has a null value or `{ kind: "missing" }`.
+- `fs.write({ path, file })` saves `file: { kind: "file", content: text }`.
+- `local_files.move({ from, to, file })` moves an untracked or non-Git sibling card and leaves `file: { kind: "missing" }` at its original path in a simulated file inventory. It moves only the original card; the normal card write supplies the final rendered bytes at `to`.
+- `git.move({ from, to, file })` moves a tracked sibling card and leaves `file: { kind: "missing" }` at its original path in a simulated file inventory. It moves only the original card; the normal card write supplies the final rendered bytes at `to`.
+- `git_index.tracked({ path })` returns `{ tracked }` for an absolute sibling card path. Only a tracked sibling uses `git.move`.
+- `git_ignore.check({ path })` returns `{ ignored }` for the absolute card directory path with a trailing slash. The file ports take absolute paths.
 
 ## Dependencies
 
@@ -38,7 +42,7 @@ Reviewers grasp module boundaries much faster from a diagram than from raw Markd
 
 ## Drawing a prompt card with Ben
 
-Ben updates the interface table in `prompts/cli/orders.prompt.md` so `create_item` takes `{ item_id: string, actor_id: string, max_uses?: integer or null } (from item_record)` and runs `pdd draw prompts/cli/orders.prompt.md`. The renderer reads the single collapsed `Inputs, outputs & dependencies` block and the nearest `contracts/world.md` writer table. It lays out the three-column diagram in `auto` theme, draws the typed input as a grouped two-column field/type table with a teal `from item_record` header pill, a `2 req · 1 opt` count badge, an `OPTIONAL (1)` divider band above `max_uses`, and compact color-coded type pills (`str`, `int`), checks every box and contrast ratio, and writes `prompts/cli/orders.prompt.svg`. Next Ben runs `pdd draw --check prompts/cli/orders.prompt.md`. It compares the rendered bytes with disk without writing anything, reports `fresh`, and exits `0`.
+Ben adds an interface table to `prompts/cli/orders.prompt.md`. He runs `pdd draw prompts/cli/orders.prompt.md`. The SVG appears at `.pdd/cards/cli/orders.prompt.svg`, and the prompt links to `../../.pdd/cards/cli/orders.prompt.svg`. He runs `pdd draw --check prompts/cli/orders.prompt.md` and sees `fresh` with exit `0`.
 
 ## Structured object tables
 
@@ -71,7 +75,7 @@ Completeness validation checks every structured cell by its parsed parts rather 
 
 Finds every `.prompt.md` file across explicit paths and walked folders while skipping hidden, fixture, and build trees.
 
-Folder walks skip symlinks, dot-prefixed folders (such as `.git` and `.pdd`), `fixtures`, `node_modules`, and `target`. Explicit files that do not end in `.prompt.md` or live inside skipped folders go into `skipped` instead of failing the run. **An explicit path that does not exist stops the run right away.**
+Folder walks honor `.gitignore` and skip symlinks, dot-prefixed folders (such as `.git` and `.pdd`), `fixtures`, `build`, `dist`, `node_modules`, `target`, and `vendor`. Bare `pdd draw` and `pdd draw --check` also skip `examples/`. Name an example prompt or folder explicitly to draw or check it. Explicit files that do not end in `.prompt.md` or live inside hidden, fixture, or build folders go into `skipped`. **An explicit path that does not exist stops the run right away.**
 
 For example: passing `prompts/` skips `prompts/fixtures/demo.prompt.md`, while passing `prompts/missing.prompt.md` says no with `path_not_found`.
 
@@ -87,7 +91,7 @@ It reads the single collapsed `<details>` block titled `Inputs, outputs & depend
 
 - Reads the first interface table inside the block, merges adjacent identical inputs or outputs into one flow node, and omits empty cells (`—`, `-`, `none`, `n/a`).
 - Parses every `{ field, ... }` or `{ field: type, ... }` cell with 1 or more fields and optional trailing qualifiers into a structured table model while keeping contract link keys recorded for deduplication; non-object, empty `{}`, or malformed cells stay plain text or contract pills.
-- Reads external ports, port bindings, shared state, peer prompt links, and contract links only from inside that block.
+- Reads external ports, port bindings, shared state, peer prompt links, and contract links only from inside that block. A peer link such as `../other/foo.prompt.md` identifies `other/foo` on every platform.
 - Tags each shared state key against `contracts/world.md` as `r/w`, `reads`, `stores`, or `not in world.md`.
 
 **An unclosed or repeated `Inputs, outputs & dependencies` block always fails so broken prompts never generate silent partial diagrams.**
@@ -121,20 +125,19 @@ It says no when:
 
 ### `draw_paths_in`
 
-Renders or checks `<stem>.prompt.svg` cards across explicit files and walked folders, stopping before writing if two cards collide or an orphan SVG exists.
+Renders or checks cards across explicit files and walked folders. Empty `paths` selects the working directory’s project and applies the bare command’s scan rules.
 
-With `out_dir`, cards keep their relative folder paths and collisions are checked before writing any file. In walked folders or `out_dir`, any `<stem>.prompt.svg` whose prompt was deleted or skipped counts as `orphan` and sets `ok` to `false`.
+**The default card path starts at `.pdd/cards/` and mirrors the prompt's project-relative path with a leading `prompts/` removed.** For example, `prompts/cli/status.prompt.md` maps to `.pdd/cards/cli/status.prompt.svg` and `examples/demo/start.prompt.md` maps to `.pdd/cards/examples/demo/start.prompt.svg`. Each target uses its own Git worktree root. Outside Git, use the nearest ancestor with a `pdd.json` file or a `prompts/` directory. With neither marker, use the working directory for a target within it, or the target directory or file’s parent for an external target. A route through a symlink to the worktree uses the same card paths and orphan checks as the worktree itself. File operations and reported card paths use resolved absolute paths, including the stored path spelling on case-insensitive filesystems. On Windows, ordinary drive paths use standard drive spelling for file operations and Git. Paths that require verbatim spelling keep it. Git receives worktree-relative paths with `/` separators. Reports sort cards by prompt path. With `--out-dir`, the command keeps its existing folder mapping and writes an export.
 
-- Write mode saves only cards whose bytes changed (`written` vs `unchanged`) and never overwrites disk when `render_model` reports a problem.
-- Check mode writes nothing and labels each card `fresh`, `stale`, `missing`, `orphan`, or `failed`.
-- The CLI `pdd draw` defaults to `prompts/`, supports `--check`, `--theme`, `--out-dir`, and `--json` (`pdd.draw.v1`), and exits `0` when clean, `1` on stale, missing, orphan, or failed cards, or `2` on bad flags or missing paths.
-
-**Check mode writes nothing to disk, and doing write mode twice writes zero files the second time.**
-
-For example: running `pdd draw --check prompts/` when `prompts/cli/old.prompt.svg` has no matching `old.prompt.md` reports `orphan: 1`, `ok: false`, and exit `1`.
+- In default write mode, the command adds or corrects the card image immediately before the prompt's I/O block. It recognizes existing card links by their local card destination even when the alt text has changed. It preserves other images and prose, including text after a card image on the same line. Running it again on the same files changes nothing.
+- When a sibling card exists, default write mode moves it to the new path using `git mv` for a tracked card or a filesystem move for an untracked card or a project outside Git. When both copies exist, the regenerated card remains in `.pdd/cards/` and the obsolete sibling is removed. Rendering must succeed before moving a card or editing its link.
+- Before drawing in a Git worktree, the default write upgrades the generated `.pdd/.gitignore` forms containing just `*` or `*`, `!/cards/` and `!/cards/**`. Both LF and CRLF are recognized and preserved. The updated rules are `*`, `!/cards/`, `!/cards/**`, `!/records/`, `!/records/**`, `!/live-test.md` and `!.gitignore`, in that order. Draw leaves a missing ignore file absent and leaves a customized file untouched with `Warning: .pdd/.gitignore has custom rules and was left unchanged.`
+- In a Git worktree the default write reports `Warning: Git ignores .pdd/cards/; update your Git ignore rules so prompt cards can be committed.` when `git check-ignore` finds that the directory or a generated card is ignored. The draw still runs and leaves the root `.gitignore` untouched.
+- Check mode writes nothing and labels cards `fresh`, `stale`, `missing`, `orphan`, or `failed`. A missing or incorrect image link makes an existing default card `stale`. Orphan checks in the selected folder scope use the mapped card tree and report a card whose prompt was deleted or no longer draws. A sibling card left beside a drawable prompt fails the default check until migrated. A legacy `*.prompt.svg` in a selected folder under `prompts/` whose prompt is gone or no longer draws is an `orphan`. The check names the file and tells the maintainer to remove the obsolete card or restore its prompt and run `pdd draw`.
+- The CLI supports `--check`, `--theme`, `--out-dir`, and `--json` (`pdd.draw.v1`). It exits `0` when clean, `1` for stale, missing, orphan, or failed cards, and `2` for bad flags or missing paths.
 
 It says no when:
 
 - an explicit path does not exist → `path_not_found`
-- two prompts map to the same output SVG path under `--out-dir` → `output_collision`
-- reading a prompt or writing an SVG fails → `io_error`
+- two drawable prompts map to the same output path, including aliases on a case-insensitive filesystem or `prompts/a/x.prompt.md` and `a/x.prompt.md` in one project → `output_collision` before writing any file
+- a prompt or card cannot be read, moved, or written → `io_error`

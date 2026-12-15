@@ -9,7 +9,7 @@ When code changes without reviewing its prompt—or when an owning prompt disapp
 - Limits: strictly read-only with zero AI or network calls; rejects `--from` refs past 256 characters, config files past 1 MiB, and probes the first 8 KiB for binary files.
 - When it says no: running outside Git, mixing incompatible scopes, unsafe paths, or invalid configuration files exit `2`; `--check` exits `1` only on structural drift (`deleted`, `prompt-missing`, `prompt-stale`).
 
-![Inputs, outputs and dependencies of cli/changed-map](changed-map.prompt.svg)
+![Inputs, outputs and dependencies of cli/changed-map](../../.pdd/cards/cli/changed-map.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

@@ -9,7 +9,7 @@ If a Story has no acceptance criteria or if companion scenarios skip a criterion
 - Limits: Story paths at most `1000` characters, finding `excerpt` capped at `140` characters, zero I/O, and zero AI calls.
 - When it says no: paired Stories with zero criteria fail with `story-missing-criteria`, and missing Story coverage fails with `unchecked-criteria`.
 
-![Inputs, outputs and dependencies of cli/story-lint](story-lint.prompt.svg)
+![Inputs, outputs and dependencies of cli/story-lint](../../.pdd/cards/cli/story-lint.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

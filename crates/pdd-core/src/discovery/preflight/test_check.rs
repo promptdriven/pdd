@@ -310,10 +310,18 @@ fn coverage_references<'a>(
     Ok(references)
 }
 
+fn exact_problem(path: &str, name: &str) -> PreflightProblem {
+    PreflightProblem::new(path, "criterion-needs-exact-check", "criteria",
+        format!("The checks for {name} do not establish valid criterion coverage."))
+        .with_hint(format!("Use an exact check: {}. An HTML selector existence or layout check also counts. Pair ordinary exists or contains checks with an exact check.",
+            EXACT_BASE_OPS.iter().chain(RULE_OPS).copied().collect::<Vec<_>>().join(", ")))
+}
+
 #[derive(Debug, Clone)]
 pub struct StoryCoverage {
     covered: Vec<bool>,
     exact: Vec<bool>,
+    supplemental: Vec<bool>,
     names: Vec<String>,
     pub authored: bool,
 }
@@ -326,6 +334,9 @@ impl StoryCoverage {
         for (covered, sibling) in self.exact.iter_mut().zip(&other.exact) {
             *covered |= sibling;
         }
+        for (weak, sibling) in self.supplemental.iter_mut().zip(&other.supplemental) {
+            *weak |= sibling;
+        }
         self.authored |= other.authored;
     }
 
@@ -336,20 +347,41 @@ impl StoryCoverage {
             .zip(self.covered.iter().copied())
     }
 
+    pub fn supplemental_problem(&self, story_path: &str) -> Option<PreflightProblem> {
+        self.names()
+            .zip(&self.supplemental)
+            .find_map(|((name, covered), weak)| {
+                (!covered && *weak).then(|| exact_problem(story_path, name))
+            })
+    }
+
     pub fn unchecked(&self, story_path: &str) -> Option<PreflightProblem> {
-        self.unchecked_with(story_path, &self.covered)
+        self.unchecked_with(story_path, self.covered.iter().copied())
     }
 
     pub fn missing_exact(&self, story_path: &str) -> Option<PreflightProblem> {
-        self.unchecked_with(story_path, &self.exact)
+        self.unchecked_with(story_path, self.exact.iter().copied())
     }
 
-    fn unchecked_with(&self, story_path: &str, coverage: &[bool]) -> Option<PreflightProblem> {
+    pub(crate) fn lost_exemption_coverage(&self, story_path: &str) -> Option<PreflightProblem> {
+        let preserved = self
+            .covered
+            .iter()
+            .zip(&self.exact)
+            .map(|(&covered, &exact)| !covered || exact);
+        self.unchecked_with(story_path, preserved)
+    }
+
+    fn unchecked_with(
+        &self,
+        story_path: &str,
+        coverage: impl Iterator<Item = bool>,
+    ) -> Option<PreflightProblem> {
         let missing: Vec<_> = self
             .names
             .iter()
             .map(String::as_str)
-            .zip(coverage.iter().copied())
+            .zip(coverage)
             .filter_map(|(name, covered)| (!covered).then_some(name))
             .collect();
         if missing.is_empty() {
@@ -1050,6 +1082,7 @@ fn check_test_inner(
         .iter()
         .any(|p| cache.get_prompt_ok(p).is_some_and(|pr| pr.native_only()));
     let mut exact: HashSet<&str> = HashSet::new();
+    let mut supplemental = HashSet::new();
     let mut checked_schema_entries: HashSet<&str> = HashSet::new();
     let doc_sim: HashSet<&str> = resolved_doc
         .get("simulation")
@@ -1424,17 +1457,12 @@ fn check_test_inner(
                         .get("criterion_id")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    if !exact.contains(cid) && (local_lint || !ordinary_inexact_check(chk)) {
-                        return vec![PreflightProblem::new(
-                            test_path,
-                            "criterion-needs-exact-check",
-                            "criteria",
-                            format!("The checks for {cid} do not establish valid criterion coverage."),
-                        )
-                        .with_hint(format!(
-                            "Use an exact check: {}. An HTML selector existence or layout check also counts. Pair ordinary exists or contains checks with an exact check.",
-                            EXACT_BASE_OPS.iter().chain(RULE_OPS).copied().collect::<Vec<_>>().join(", "),
-                        ))];
+                    if !exact.contains(cid) && !(local_lint && exemptions.contains(&cid)) {
+                        if local_lint {
+                            supplemental.insert(cid);
+                        } else if !ordinary_inexact_check(chk) {
+                            return vec![exact_problem(test_path, cid)];
+                        }
                     }
                 }
             }
@@ -1456,7 +1484,11 @@ fn check_test_inner(
             ),
         )];
     }
+    // A companion still needs one exact check of its own to enter the union.
     if exact.is_empty() {
+        if let Some(id) = supplemental.iter().min() {
+            return vec![exact_problem(test_path, id)];
+        }
         return vec![PreflightProblem::new(
             test_path,
             "unchecked-criteria",
@@ -1469,6 +1501,7 @@ fn check_test_inner(
     let mut assigned = vec![false; story.len()];
     let mut covered = vec![false; story.len()];
     let mut exact_coverage = vec![false; story.len()];
+    let mut weak = vec![false; story.len()];
     for criterion in criteria_arr {
         let id = criterion["id"].as_str().expect("resolved criterion ID");
         let text = criterion["text"].as_str().expect("resolved criterion text");
@@ -1479,6 +1512,7 @@ fn check_test_inner(
             .or_else(|| (0..story.len()).find(|&index| matches(index)))
             .expect("resolved criteria match the Story");
         assigned[index] = true;
+        weak[index] = supplemental.contains(id);
         exact_coverage[index] = exact.contains(id);
         covered[index] = exact_coverage[index] || exemptions.contains(&id);
     }
@@ -1492,6 +1526,7 @@ fn check_test_inner(
             .collect(),
         covered,
         exact: exact_coverage,
+        supplemental: weak,
         authored: !scope.is_empty() || !exemptions.is_empty(),
     });
     Vec::new()

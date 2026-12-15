@@ -9,7 +9,7 @@ An agent sees the owner when it opens a file. Keeping the owner beside the code 
 - Reads a `pdd.bindings.v1` list of up to 1 MiB and keeps each owner line inside the first 4 KiB.
 - Reports files that will be unowned. A failed migration keeps the list so the maintainer can fix the issue and retry.
 
-![Inputs, outputs and dependencies of cli/owner-migrate](owner-migrate.prompt.svg)
+![Inputs, outputs and dependencies of cli/owner-migrate](../../.pdd/cards/cli/owner-migrate.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -37,7 +37,7 @@ Entry: `main({ argv, stdin? })`
 
 ## Moving the owner list
 
-Sam runs `pdd migrate` in his checkout. PDD adds `// Prompt: prompts/queue.prompt.md` to `queue.rs`. It adds `# Prompt: prompts/queue.prompt.md` after the shebang in `worker.py`. It lists `settings.json` as `Unowned: settings.json` and removes `pdd-bindings.json`. Later, `pdd owner` finds the owners from the file comments. **The owner list is removed only after all owner lines have been saved.**
+Sam runs `pdd migrate` in his checkout. PDD adds `// Prompt: prompts/queue.prompt.md` to `queue.rs`. It adds `# Prompt: prompts/queue.prompt.md` after the shebang in `worker.py`. It lists `settings.json` as `Unowned: settings.json` and removes `pdd-bindings.json`. Later, `pdd owner` finds the owners from the file comments. **The owner list is removed only after all Story groups and owner lines have been saved. Keep the list unchanged if any group fails.**
 
 ### `main`
 
@@ -51,6 +51,6 @@ Invalid arguments or an invalid owner list exit `2` with a single diagnostic lin
 
 ## Giving existing checks a name
 
-**A Story and its companion tests migrate together when their prior criterion links can be resolved.** Keep existing names. Give each unnamed promise a short, unique name from its wording. Preserve the text and order. For example, give the promise `Return red.` the name `return-red`. The Story line becomes `1. **return-red** Return red.`. Resolve old numbers, IDs, and labeled rows through their existing binding. An `AC2` subset keeps its link to the second Story promise. Use its new name for each check and override. Remove `schema_version`, `story_path`, `criteria`, `criteria_scope`, and `check_exemptions` from the scenario. Keep assertion values, step references, seeds, and simulation fixtures intact.
+**A Story and its companion tests migrate together when their prior criterion links can be resolved.** Skip fixture subprojects. Keep existing names. Recognize numbered and bulleted items under second- or third-level acceptance headings. Preserve a leading UTF-8 byte-order mark, YAML front matter, list markers and line endings. Convert standalone Long v1 tests even when no Short companion exists. Give each unnamed promise a short, unique name from its wording. Preserve the text and order. For example, give the promise `Return red.` the name `return-red`. The Story line becomes `1. **return-red** Return red.`. Resolve old numbers, IDs, and labeled rows through their existing binding. An `AC2` subset keeps its link to the second Story promise. Use its new name for each check and override. Remove `schema_version`, `story_path`, `criteria`, `criteria_scope`, and `check_exemptions` from the scenario. Keep assertion values, step references, seeds, and simulation fixtures intact.
 
-An ambiguous or stale link, a conflicting path, or a conversion that would change behavior exits `2` with the affected file and reason. The affected group stays as it was. An exemption that hides a gap leaves an uncovered criterion for the maintainer to resolve. A write failure exits `1` and restores the affected Story group. A second run on already converted files makes zero writes.
+An ambiguous or stale link, a conflicting path, or a conversion that would change behavior exits `2` with the affected file and reason. The affected group stays as it was. Report each broken group on stderr and continue with independent groups. For example, an unresolved Calls target in `tests/broken.json` leaves that group unchanged while `Return red.` still becomes `return-red`. An exemption that hides a gap leaves an uncovered criterion for the maintainer to resolve. A write failure exits `1` and restores the affected Story group. A second run on already converted files makes zero writes.

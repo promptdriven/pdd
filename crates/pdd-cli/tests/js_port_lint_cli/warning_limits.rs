@@ -96,7 +96,12 @@ fn lint_ai_warning_limit_gates_agy_provider() {
     s.fake_tool(
         "agy",
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat >/dev/null\necho '{{\"findings\":[]}}'\n",
+            r#"#!/bin/sh
+printf '%s\n' "$@" > '{}'
+grep -q '"event":"user"' || exit 2
+echo '{{"event":"init"}}'
+printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"{{\"findings\":[]}}"}}}}'
+"#,
             calls.display()
         ),
     );
@@ -117,7 +122,11 @@ fn lint_ai_warning_limit_gates_agy_provider() {
     assert_eq!(out.json()["provider"], "agy");
     assert_eq!(out.json()["provider_mode"], "personal");
     assert_eq!(out.json()["ai_status"], "ok");
-    assert!(fs::read_to_string(calls).unwrap().contains("--sandbox"));
+    let argv = fs::read_to_string(&calls).unwrap();
+    assert!(argv.contains("--sandbox") && argv.contains("--print") && argv.contains("mcp(*)"));
+    s.write("prompts/ok.prompt.md", "# Updated\n");
+    let alias = s.run(&["lint", "--ai", "--agent", "agy", "--json"]);
+    assert_eq!(alias.json()["ai_status"], "ok", "{alias:?}");
 }
 
 // test/lint-compact-and-hints.test.mjs

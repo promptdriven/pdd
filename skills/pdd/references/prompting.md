@@ -6,7 +6,7 @@ A prompt has two readers. A person must understand the module in 30 seconds. `pd
 
 ## 1. The page: a fixed top and a plain body
 
-```markdown
+````markdown
 # Order placement
 
 Takes coffee orders at the counter and keeps them for the kitchen.
@@ -18,7 +18,7 @@ The kitchen cooks from this list. A bad order or a repeated order must never rea
 - Limits: 1 to 10 items in one order.
 - When it says no: the barista gets one code, and nothing is saved.
 
-![Inputs, outputs and dependencies of server/orders](orders.prompt.svg)
+<!-- Run pdd draw to insert the prompt card image here. -->
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -54,13 +54,26 @@ When an operation says no, it saves nothing. It answers `ok: false` with one cod
 
 ### `place_order`
 
-**A barista sends a new order with a customer name and 1 to 10 items, and it is saved as `Ordered`.** The limit of 10 keeps the kitchen queue short. For example: Mia sends `ord-2` with 11 items. The answer is no, with `invalid_items`.
+**A barista sends a new order with a customer name and 1 to 10 items, and it is saved as `Ordered`.**
 
-It says no when:
+```mermaid
+flowchart TD
+  A["A barista sends an order"] --> B{"Customer name given?"}
+  B -- No --> N1["Refuse a blank name"]
+  B -- Yes --> C{"Item count allowed?"}
+  C -- No --> N2["Refuse the item count"]
+  C -- Yes --> D{"Order identifier in use?"}
+  D -- Yes --> N3["Refuse a repeated order"]
+  D -- No --> E["Save the order"]
+```
 
-- the name is blank after trimming → `empty_customer`
-- there are no items, or more than 10 → `invalid_items`
-- the `id` is already used → `duplicate_order`
+It says no in the first of these cases that is true:
+
+1. the name is blank after trimming → `empty_customer`
+2. there are no items, or more than 10 → `invalid_items`
+3. the `id` is already used → `duplicate_order`
+
+The limit of 10 keeps the kitchen queue short. Mia sends `ord-2` with 11 items and gets `invalid_items`.
 
 ### `mark_ready`
 
@@ -70,11 +83,11 @@ It says no when:
 
 - no order has this `id` → `not_found`
 - the order is already `Ready` → `already_ready`
-```
+````
 
 ### The top is fixed. Five rules keep the tools correct.
 
-1. **Top order.** `# Title`. One plain sentence that says what the module does. Then the reason, as one or two plain sentences with no label in front. Then `**In short**` with three short bullets (what starts the module, its key limits with numbers, what a person notices when the main thing fails). The card image (`pdd draw` generates `<stem>.prompt.svg`; never edit it by hand). Then ONE `<details>` block with `<summary>Inputs, outputs &amp; dependencies</summary>`. A small helper with nothing for a table has no card and no block.
+1. **Top order.** `# Title`. One plain sentence that says what the module does. Then the reason, as one or two plain sentences with no label in front. Then `**In short**` with three short bullets (what starts the module, its key limits with numbers, what a person notices when the main thing fails). The card image (`pdd draw` generates `<stem>.prompt.svg` under `.pdd/cards/` and inserts the relative image link). Then ONE `<details>` block with `<summary>Inputs, outputs &amp; dependencies</summary>`. A small helper with nothing for a table has no card and no block.
    - The first sentence needs no other page. If a part's name does not explain itself, say what it is ("the relay is the server between the phone and the computers"). Do not open with `Own <file>`.
    - The reason names the harm that the rules prevent. Never write "Why:" in front of it.
 2. **The block holds names, shapes and links. It holds no rule.** A sentence with "never", "must" or "only when" is a rule, and it goes in the body.
@@ -111,9 +124,16 @@ Everything below `</details>` is yours: headings, order, paragraphs, lists and t
 - **Say the fact, not the plan label.** Replace internal labels ("Slice 1", "Premise P1", "bound ports") with the plain fact they mean.
 - **Say what, never how.** No load-and-save steps, pseudocode, `===`, `&&`, helper names or port signatures. `native-only` adapters are the one exception: keep wire formats, SQL and locking, and say in one plain sentence what each is for.
 
+### When to draw a Mermaid diagram
+
+- **Use one clean `flowchart TD` (4–10 boxes) — at most one per prompt.** Prefer `flowchart TD` over `stateDiagram-v2` (state diagrams crowd labels and cross arrows on GitHub).
+- **When to draw it (non-UI only):** draw one `flowchart TD` for **3+ states**, **fallback/multi-tier routing**, or **4+ ordered checks**. Put it right after the main operation's bold sentence with crisp diamonds, 1–2 word arrow labels (`Yes`/`No`), and grouped checks (`"Request valid?"`).
+- **No codes, numbers or field names in boxes** (plain words and state names are fine). Use short IDs (`A`, `B`, `N1`, never `end`), quote punctuation, omit styles/`classDef`.
+- **Skip UI screens (`.ui.svg`) and simple helpers** (< 3 states and < 4 ordered checks, even with 2 refusals).
+
 ### Four tests before you finish
 
-1. **The 30-second test.** Read only headings, bold sentences and the first sentence of each section. If you still miss what the module does or never does, move the good path up and cut paragraphs a person would not miss.
+1. **The 30-second test.** Read only headings, bold sentences, diagrams, and the first sentence of each section. If you still miss what the module does or never does, move the good path up and cut paragraphs a person would not miss.
 2. **The stranger test.** Does a new teammate grasp every sentence on first read without the block or code? Cut sentences that only fill fields or speak only to engineers.
 3. **The test-writer test.** Can someone write every Story expected value from this page and its linked contract sections alone? Replace vague lines ("handles bad input") with the exact case and answer.
 4. **The twin test.** Cut sentences that repeat the block, a contract or the line before. If every section has the same skeleton, merge small ones and give space to the hard one.
@@ -123,12 +143,11 @@ The stranger test strips machine detail; the test-writer test stops you from cut
 ## 2. 100% Truth Rule, top-of-file headers, and Hybrid Brownfield PRs
 
 - **100% Truth Rule.** A `.prompt.md` owns **100%** of its code file — never write half-prompts and never force whole-repo rewrites. Either adopt a small clean module (at most **3** external ports and no direct ORM/SDK singletons), extract a pure decision core into a new PDD file, or make a plain code fix with a failing-first test. Non-behavioral logs, metrics and traces do not need port mocks unless observability output is part of the user contract.
-- **Top-of-file ownership headers.** Put the ownership header in the first 4 KiB of every owned code file, after any required preamble (shebang, directive, build tag or license), followed by one blank line:
-  - JS/TS/Go/Rust/C/Java: `// Prompt: prompts/<name>.prompt.md`
-  - Python/Shell/Ruby/YAML/TOML/systemd `.service` and `.timer`/Caddyfile: `# Prompt: prompts/<name>.prompt.md`
-  - CSS: `/* Prompt: prompts/<name>.prompt.md */`
+- **Top-of-file ownership headers.** Put the header in the first 4 KiB of each owned file, after any preamble (shebang, directive, build tag or license), followed by a blank line:
+  - JS/TS/Go/Rust/C/Java: `// Prompt: prompts/<name>.prompt.md` · CSS: `/* Prompt: prompts/<name>.prompt.md */`
+  - Python/Shell/Ruby/YAML/TOML/Caddyfile/systemd `.service` & `.timer`: `# Prompt: prompts/<name>.prompt.md`
   - HTML/Markdown/XML: `<!-- Prompt: prompts/<name>.prompt.md -->` · MDX/JSX: `{/* Prompt: prompts/<name>.prompt.md */}`
-  - The owner line is the sole source of ownership. JSON, plain text, CSV, and binary files have no owner line and are ordinary unowned files.
+  - The owner line is the sole ownership source; JSON, plain text, CSV and binary files have none and stay unowned.
 - **Hybrid Brownfield PRs.** A brownfield PR may pair prompt-owned PDD modules (100% Truth) with small surgical edits to unowned legacy wiring, routes, ORM adapters or migrations verified natively. Never give `.prompt.md` owners to tests (`test/`, `tests/`, `*.test.*`), fixtures, CI configs, manifests or docs.
 
 ## 3. Dependency declarations and `kind: native-only`

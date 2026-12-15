@@ -9,7 +9,7 @@ A prompt can look clear to its author while hiding unspoken assumptions that onl
 - Limits: fresh builders and probers work in temp folders with zero access to `user_stories/`, `tests/`, scenarios, existing code, Git history, or chat.
 - When it says no: missing Git, unknown agent, invalid `--resume`, or a changed prompt packet exits `2`; failing cases, disagreements, unfinished builds, or harness errors exit `1`.
 
-![Inputs, outputs and dependencies of cli/blind-build](blind-build.prompt.svg)
+![Inputs, outputs and dependencies of cli/blind-build](../../.pdd/cards/cli/blind-build.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -20,10 +20,11 @@ A prompt can look clear to its author while hiding unspoken assumptions that onl
 |---|---|---|---|---|
 | `is_harness_or_infra_failure` | `{ result }` | `{ inconclusive: bool }` | — | `code-transports.is_transport_or_harness_error` |
 | `compare_builds` | `{ builds, collected_inputs }` | `{ inputs: int, agreed: int, differences, inconclusive, dropped }` | — | `code-transports.run_cli_step`, `code-transports.create_http_session` |
-| `run_blind_build` | `{ root: text, words: text[], builds: int, agent?, timeout_min: int, resume?, json: bool }` | `{ exit_code: int }` | `git_required`, `unknown_agent`, `invalid_resume`, `packet_changed` | `compiled-test.execute_code_test_report`, `agent-adapters.run_step_agent_process`, `agent-config.load_agent_definitions`, `source.capture`, `fs.write` |
+| `run_blind_build` | `{ root: text, words: text[], builds: int, agent?, timeout_min: int, resume?, json: bool }` | `{ exit_code: int }` | `git_required`, `unknown_agent`, `invalid_resume`, `packet_changed` | `compiled-test.execute_code_test_report`, `process.spawn`, `agent-config.load_agent_definitions`, `source.capture`, `fs.write` |
 
 ## External ports
 
+- `process.spawn`
 - `source.capture`
 - `fs.write`
 
@@ -31,7 +32,6 @@ A prompt can look clear to its author while hiding unspoken assumptions that onl
 
 - [Compiled Story checks](compiled-test.prompt.md)
 - [Language-agnostic code transports](code-transports.prompt.md)
-- [Own-agent adapters](agent-adapters.prompt.md)
 - [Named local agents](agent-config.prompt.md)
 - [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
 - [RuntimeBinding](../../contracts/cli.md#runtimebinding)

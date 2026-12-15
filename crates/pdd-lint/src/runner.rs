@@ -511,8 +511,12 @@ fn run_lint(
         );
     }
 
-    let exit_code = lint_exit_status(problems.len(), warnings.len(), max_warnings);
-    if let Some(limit) = max_warnings.filter(|&limit| warnings.len() > limit) {
+    let counted_warnings = findings
+        .iter()
+        .filter(|f| f.severity() == "warn" && f.code() != "legacy-criteria")
+        .count();
+    let exit_code = lint_exit_status(problems.len(), counted_warnings, max_warnings);
+    if let Some(limit) = max_warnings.filter(|&limit| counted_warnings > limit) {
         notes.push(format!("Offline warning limit exceeded ({limit} allowed)."));
     }
     let counts = project.counts();
@@ -773,14 +777,20 @@ fn runtime_findings(
             ));
         }
     }
-    let code = "unchecked-criteria";
-    if let Some(severity) = runtime_severity(project, code) {
-        for story in story_plan
-            .stories
-            .keys()
-            .filter(|story| !project.ignores_path(story))
+    for (story, planned) in &story_plan.stories {
+        if project.ignores_path(story) {
+            continue;
+        }
+        let supplemental = planned
+            .coverage
+            .as_ref()
+            .and_then(|coverage| coverage.supplemental_problem(story));
+        for problem in supplemental
+            .into_iter()
+            .chain(story_plan.coverage_problem(story))
         {
-            let Some(problem) = story_plan.coverage_problem(story) else {
+            let code = problem.code();
+            let Some(severity) = runtime_severity(project, code) else {
                 continue;
             };
             let spec = DiagnosticSpec {

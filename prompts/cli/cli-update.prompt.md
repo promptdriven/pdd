@@ -9,7 +9,7 @@ Running an updater against a Git checkout, a root-owned prefix, or the wrong pac
 - Limits: post-update `setup --update` times out at 60 seconds; companion installs time out at 180 seconds; `pdd install` accepts `herdr` only; `pdd update` refuses Git checkouts, plain `pip`, `pnpm`, `npx`, local `node_modules/`, foreign/root prefixes, and `--main`.
 - When it says no: `pdd update` exits `1` with four-part remediation (never suggesting `sudo pdd update`), unsupported tools or flags like `--main` exit `2`, and failed companion installs exit `1` with a manual retry command.
 
-![Inputs, outputs and dependencies of cli/cli-update](cli-update.prompt.svg)
+![Inputs, outputs and dependencies of cli/cli-update](../../.pdd/cards/cli/cli-update.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -53,7 +53,9 @@ Read how each install kind is handled:
 | Foreign or root-owned prefix, `pnpm` global store, `npx` cache, local `node_modules/`, or plain `pip` wheel | Refused with exit `1` and four-part remediation (`pip install -U pdd-cli` for plain `pip`; user-prefix migration defaults to `~/.npm-global`, or `~/.local/npm-global` if already at `~/.npm-global`) |
 | User-owned `uv tool` or `pipx` wheel | Runs `uv tool upgrade pdd-cli` or `pipx upgrade pdd-cli` (or prints the exact command on `--dry-run`); never overwrites a wheel binary with a standalone release asset |
 | User-owned npm or Volta | Checks GitHub via `pick_latest_release`, confirms npm `latest` via `npm view @promptdriven/pdd@latest version --json --prefer-online` (accepting a JSON string or 1-element array), and installs with `--include=optional` |
-| Standalone native binary | Updates the user-owned standalone binary from the published release |
+| Standalone native binary | Updates the user-owned standalone binary from a verified direct `pdd` release asset for this platform |
+
+A release can list `pdd-codex`, `pdd-claude`, and `pdd-agy` assets before the main binary. Skip all wrapper assets when choosing the standalone `pdd` binary. Automatic replacement requires a direct binary for the current OS and architecture, with a download URL at a trusted release host. The downloaded file must have a recognized executable format and match the release SHA-256 digest. If verification fails or the release has only an archive for this platform, show manual download instructions and leave the installed executable in place.
 
 If npm still lags behind a brand-new GitHub release, the updater reports that the release is still publishing rather than falling back to a Git source install. Volta installs omit `--prefix`, scrub Volta environment variables, and migrate legacy unscoped Volta `pdd` by uninstalling `pdd` before installing `@promptdriven/pdd`. On `EEXIST`, the updater prints four-part remediation naming the conflicting `bin/pdd` path and `npm uninstall -g pdd`. Passing `--main` exits `2` with the one-line `cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts` hint.
 

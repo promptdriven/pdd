@@ -9,7 +9,7 @@ Silently falling back to a stale script, leaking parent launcher variables, or d
 - Limits: prebuilt packages cover 5 targets (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`); only Node built-ins are used, with zero JavaScript CLI fallback.
 - When it fails: it writes a reinstall or build command to `stderr`, leaves `stdout` empty, and exits with `1` (or `128 + signal_number` if a signal ends the child).
 
-![Inputs, outputs and dependencies of cli/bin-entry](bin-entry.prompt.svg)
+![Inputs, outputs and dependencies of cli/bin-entry](../../.pdd/cards/cli/bin-entry.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

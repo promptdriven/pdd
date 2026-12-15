@@ -233,7 +233,43 @@ where
         for link in links {
             let target_clean = link.target().trim_end_matches('/');
             let target_lower = target_clean.to_ascii_lowercase();
-            if !link.in_dependencies()
+            let generated_card = link.is_canonical()
+                && link.is_image()
+                && !link.in_dependencies()
+                && target_clean.ends_with(".prompt.svg")
+                && (target_clean.starts_with(".pdd/cards/")
+                    || prompt_path.strip_suffix(".prompt.md")
+                        == target_clean.strip_suffix(".prompt.svg"));
+            if generated_card {
+                if let Some(root) = real_root {
+                    let card = root.join(target_clean);
+                    let (exact, actual) =
+                        find_exact_case_on_disk(root, target_clean, &mut dir_cache);
+                    if exact && fs::symlink_metadata(&card).is_ok_and(|meta| meta.is_file()) {
+                        continue;
+                    }
+                    if actual.is_none()
+                        && fs::symlink_metadata(&card)
+                            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        findings.push(RawFinding::new(
+                            prompt_path,
+                            link.line(),
+                            2,
+                            "prompt-card-missing",
+                            "prompt link",
+                            "warn",
+                            format_teaching_detail(
+                                &format!("Generated prompt card \"{target_clean}\" is missing"),
+                                "Restore the card or run pdd draw",
+                                "pdd lint",
+                            ),
+                            None,
+                        ));
+                        continue;
+                    }
+                }
+            } else if !link.in_dependencies()
                 && !(target_lower.ends_with(".prompt.md")
                     || target_lower.ends_with(".ui.svg")
                     || is_contract_doc_path(&target_lower)

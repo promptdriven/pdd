@@ -57,15 +57,16 @@
       }
     },
     {
-      "id": "allow-clean-run",
+      "id": "allow-advisory-reminder",
       "op": "lint_exit_status",
       "input": {
         "errors": 0,
         "warnings": 0,
+        "advisory_warnings": 1,
         "fail_on_warning": true
       },
       "checks": {
-        "allow-clean-run": [
+        "allow-advisory-reminder": [
           ["result","/exit_code","=",0]
         ]
       }

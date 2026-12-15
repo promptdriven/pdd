@@ -9,7 +9,7 @@ A screen can compile and still drop labels, hide boxes behind broken CSS, or ren
 - Limits: 60-second browser limit, 10,000 ms Screen door readiness deadline, `0.15` normalized region tolerance, and `> 2` CSS pixel order threshold; 0 AI calls.
 - When it says no: missing or broken parts exit `1`, unsupported clipping exits `5`, and an unready Screen door exits `6` (`screen-not-ready`) with no fake missing-part table.
 
-![Inputs, outputs and dependencies of cli/screen-compare](screen-compare.prompt.svg)
+![Inputs, outputs and dependencies of cli/screen-compare](../../.pdd/cards/cli/screen-compare.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

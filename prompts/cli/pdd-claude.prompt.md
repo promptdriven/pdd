@@ -9,7 +9,7 @@ Editing personal Claude config files breaks existing chats, plugins, and hooks, 
 - Limits: runtime folders use mode `0700`, settings overlays use mode `0600`, and detached `--bg` or `--background` runs are refused with exit `2`.
 - When it says no: invalid arguments or settings JSON exit `2`, missing `claude` exits `127`, and the per-session settings file is always unlinked before exiting.
 
-![Inputs, outputs and dependencies of cli/pdd-claude](pdd-claude.prompt.svg)
+![Inputs, outputs and dependencies of cli/pdd-claude](../../.pdd/cards/cli/pdd-claude.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -92,7 +92,9 @@ For example, Priya closes her last Claude window abruptly and leaves behind a le
 
 A fresh shared request uses the current seat selection and the existing Cloud rotation rules. Reuse relies on locally known seat state and existing heartbeat results. A transient service or list-fetch error alone does not establish revocation.
 
-Cache invalidation leaves each live session's private settings in place. A heartbeat or exit from an older lease cannot recreate that cached lease or change its replacement. When the last live holder exits normally, the launcher unlinks its cached lease and releases the Cloud lease. Pinned `pdd claude --account LABEL` requests a fresh lease for `LABEL` without reading or writing the shared cache. Its isolated `0700` `pdd-claude-pin-*` folder still uses `auto_rotate: false` and is removed on exit when the pinned lease is released.
+Cache invalidation leaves each live session's private settings in place. A heartbeat or exit from an older lease cannot recreate that cached lease or change its replacement. When the last live holder exits normally, the launcher unlinks its cached lease and releases the Cloud lease. An explicit `--account LABEL` takes priority over a saved pin. A plain launch also uses a private pinned lease when the saved seat has a nonempty label, `state: "cooling"`, `auto_rotate: false`, and boolean `pinned_while_cooling: true`. Without that marker, a cooling seat uses normal ready-account selection. The private `0700` `pdd-claude-pin-*` folder is removed on exit when the pinned lease is released.
+
+When a heartbeat moves the lease to a different account, the cached lease records the new account ID, label, ownership, and owner login. Missing seat details on the new account clear the old values. A heartbeat that keeps or omits the account ID preserves details that the reply omits or sets to `null`.
 
 It says no when:
 
@@ -103,7 +105,7 @@ It says no when:
 
 ### `acquire_pinned_claude_session`
 
-**A person who passes `--account LABEL` gets a fresh Cloud lease for that label in a private pinned runtime.** The request sets `preferred_label` to the requested label and `auto_rotate` to `false`. It keeps any explicit credits setting and uses the same safety and Cloud refusal rules as shared acquisition. The shared lease is untouched.
+**A person who pins a label gets a fresh Cloud lease for that label in a private pinned runtime.** The request sets `preferred_label` to the requested label, `auto_rotate` to `false`, and `allow_cooling` to `true`. It keeps any explicit credits setting and uses the same safety and Cloud refusal rules as shared acquisition. The shared lease is untouched.
 
 ### `release_shared_claude_session`
 
@@ -118,6 +120,8 @@ After acquiring a lease, if the server returned `preferred_unavailable_fallback`
 When `PDD_CLAUDE_AUTO_FAIL_OPEN=1` is set and no `--account` pin was requested, it falls back to stock `claude` (stripping `PDD_*`) only on transient or unavailable lease errors, never on security, validation, or `reauth_required` errors.
 
 For foreground runs whose final `--output-format` is `json` (unless `PDD_CLAUDE_PRESERVE_JSON=1` is set), if effort was requested via `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, or explicit `--settings` `effortLevel`, and stdout is a single valid JSON object without `pdd_effort`, the launcher inserts top-level `pdd_effort: { requested_effort, source }` (`"flag"`, `"environment"`, or `"settings"`), releases session files before printing, and leaves all other bytes, stderr, and exit status unchanged.
+
+Whenever the spawned `claude` process runs and exits non-zero (with no spawn error and no interrupting signal) and any leading-only PDD wrapper flag (`--account`, `--account=*`, `--allow-credits`, `--no-credits`, or `--pdd-help`) appeared in the forwarded arguments before `--`, write a single-line hint to `stderr` for the first such flag: `Hint: put <flag> right after pdd claude, before claude flags.` (showing `--account <label>` for `--account` or `--account=*` without echoing the supplied value). Do not print the hint when `claude` exits `0`, fails to spawn, is interrupted by a signal, or when the wrapper flag was leading or appeared after `--`.
 
 For example: running `pdd claude --settings '{bad'` says no with `invalid_settings` and exit `2` before spawning `claude`, and running when `claude` is absent on `PATH` returns exit `127`.
 

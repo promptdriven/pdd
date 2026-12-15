@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/infra-subprocess.prompt.md
+
 use crate::redact::scrub_child_env;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -140,25 +142,14 @@ fn read_bounded<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<V
     })
 }
 
-fn spawn_isolated_child(
-    bin: &str,
-    args: &[String],
-    cwd: &Path,
-    env: &BTreeMap<String, String>,
-    pipe_stdin: bool,
-) -> io::Result<std::process::Child> {
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env)
-        .stdin(if pipe_stdin {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+fn spawn_isolated_child(mut cmd: Command, pipe_stdin: bool) -> io::Result<std::process::Child> {
+    cmd.stdin(if pipe_stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     #[cfg(unix)]
     cmd.process_group(0);
     cmd.spawn()
@@ -218,8 +209,19 @@ fn run_command_impl(
     stdin_data: Option<&[u8]>,
     timeout_ms: u64,
 ) -> ExecResult {
+    let mut cmd = Command::new(bin);
+    cmd.args(args).current_dir(cwd).env_clear().envs(env);
+    run_prepared_command(cmd, stdin_data, timeout_ms)
+}
+
+/// Run a configured command with bounded capture, isolated process group and timeout.
+pub fn run_prepared_command(
+    cmd: Command,
+    stdin_data: Option<&[u8]>,
+    timeout_ms: u64,
+) -> ExecResult {
     let started = Instant::now();
-    let mut child = match spawn_isolated_child(bin, args, cwd, env, stdin_data.is_some()) {
+    let mut child = match spawn_isolated_child(cmd, stdin_data.is_some()) {
         Ok(c) => c,
         Err(err) => {
             let code = if err.kind() == io::ErrorKind::NotFound {
@@ -286,13 +288,12 @@ pub fn spawn_shell_isolated(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> io::Result<std::process::Child> {
-    spawn_isolated_child(
-        "/bin/sh",
-        &["-c".to_string(), command.to_string()],
-        cwd,
-        env,
-        false,
-    )
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", command])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env);
+    spawn_isolated_child(cmd, false)
 }
 
 /// Send SIGTERM (or SIGKILL when `force_kill` is true) to a process group led by `pid`.
@@ -535,72 +536,5 @@ mod path_probe_tests {
         assert_eq!(find_executable_on_path("sample-tool", &env), Some(tool));
         assert!(!executable_missing("sample-tool", tmp.path(), &env));
         assert!(executable_missing("no-such-pdd-tool-xyz", tmp.path(), &env));
-    }
-}
-
-/// Defer termination while a command owns disposable resources. The handler only
-/// records a signal. Normal control flow can then reap children and run destructors.
-#[cfg(unix)]
-pub mod termination {
-    use std::sync::{
-        atomic::{AtomicI32, Ordering},
-        Mutex,
-    };
-
-    static SIGNAL: AtomicI32 = AtomicI32::new(0);
-    static HANDLERS: Mutex<(usize, [libc::sigaction; 2])> =
-        Mutex::new((0, unsafe { std::mem::zeroed() }));
-    const SIGNALS: [i32; 2] = [libc::SIGINT, libc::SIGTERM];
-
-    extern "C" fn notify(signal: i32) {
-        SIGNAL.store(signal, Ordering::Relaxed);
-    }
-
-    pub struct Guard(());
-    impl Guard {
-        pub fn install() -> std::io::Result<Self> {
-            let mut state = HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
-            if state.0 == 0 {
-                SIGNAL.store(0, Ordering::Relaxed);
-                // SAFETY: sigaction receives initialized storage and the callback only
-                // writes a lock-free atomic. The mutex serializes install and restore.
-                unsafe {
-                    let mut action: libc::sigaction = std::mem::zeroed();
-                    action.sa_sigaction = notify as *const () as libc::sighandler_t;
-                    libc::sigemptyset(&mut action.sa_mask);
-                    action.sa_flags = libc::SA_RESTART;
-                    for (i, signal) in SIGNALS.into_iter().enumerate() {
-                        if libc::sigaction(signal, &action, &mut state.1[i]) != 0 {
-                            let err = std::io::Error::last_os_error();
-                            if i > 0 {
-                                libc::sigaction(SIGNALS[0], &state.1[0], std::ptr::null_mut());
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-            state.0 += 1;
-            Ok(Self(()))
-        }
-    }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let mut state = HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
-            state.0 -= 1;
-            if state.0 == 0 {
-                for (signal, old) in SIGNALS.into_iter().zip(&state.1) {
-                    // SAFETY: the saved actions outlive both restoration calls.
-                    unsafe {
-                        libc::sigaction(signal, old, std::ptr::null_mut());
-                    }
-                }
-                SIGNAL.store(0, Ordering::Relaxed);
-            }
-        }
-    }
-    pub fn pending() -> Option<i32> {
-        let sig = SIGNAL.load(Ordering::Relaxed);
-        (sig != 0).then_some(sig)
     }
 }

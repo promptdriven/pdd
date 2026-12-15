@@ -9,7 +9,7 @@ Passing tests on a branch mean little if the branch weakened its own checks, bro
 - Limits: up to `100` configured checks, `10`-minute default per-step wall-clock timeout (`--timeout` accepts `1` to `120` whole minutes), and tracked files only unless `--include-untracked` is passed.
 - When proof stops, the terminal explains the cause. Usage errors exit `2`, failures exit `1`, and incomplete proof exits `3`.
 
-![Inputs, outputs and dependencies of cli/prove](prove.prompt.svg)
+![Inputs, outputs and dependencies of cli/prove](../../.pdd/cards/cli/prove.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

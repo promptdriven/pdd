@@ -9,7 +9,7 @@ A malformed test should fail locally with a fix that identifies the scenario and
 - Uses the local Story, scenario, declared calls, and seed files with zero network or AI calls.
 - When it says no, lint reports a diagnostic at the file and line where the author can fix the problem.
 
-![Inputs, outputs and dependencies of cli/scenario-hygiene](scenario-hygiene.prompt.svg)
+![Inputs, outputs and dependencies of cli/scenario-hygiene](../../.pdd/cards/cli/scenario-hygiene.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

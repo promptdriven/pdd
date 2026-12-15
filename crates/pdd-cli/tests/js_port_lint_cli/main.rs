@@ -926,6 +926,10 @@ fn lint_summary_counts_drawings_and_ignores_ordinary_json() {
         "Warning: Run pdd migrate to switch to named criteria\nLint OK: 1 prompt, 1 Story, 1 test, 1 drawing (0 errors, 1 warning)\n"
     );
 
+    let strict = s.run(&["lint", "--fail-on-warning", "--json"]);
+    assert_eq!(strict.code, 0, "{strict:?}");
+    assert_eq!(codes_at(&strict.json(), "legacy-criteria").len(), 1);
+
     s.write(
         "prompts/app.prompt.md",
         "# App\n\n```json\n{\"cut\": true\n",
@@ -1396,6 +1400,7 @@ fn lint_native_only_inversion_svg_reference_delete_and_rename_replacement() {
     assert!(!r.stderr.contains("[broken-prompt-header]"), "{r:?}");
 }
 
+mod lint_graph;
 mod warning_limits;
 
 #[test]

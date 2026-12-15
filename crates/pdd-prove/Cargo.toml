@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libc.workspace = true
 pdd-core = { path = "../pdd-core" }
 pdd-infra = { path = "../pdd-infra" }
 pdd-lint = { path = "../pdd-lint" }

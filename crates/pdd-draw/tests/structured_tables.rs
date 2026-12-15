@@ -599,7 +599,7 @@ fn ac5_mixed_typed_untyped_trailing_unions_stress_and_check_roundtrip() {
     assert_eq!(check_rep.fresh, 1);
     assert_eq!(check_rep.stale, 0);
 
-    let svg = fs::read_to_string(tmp.path().join("prompts/app/edge.prompt.svg")).unwrap();
+    let svg = fs::read_to_string(tmp.path().join(".pdd/cards/app/edge.prompt.svg")).unwrap();
     assert_github_safe_svg(&svg);
     assert!(svg.contains("cwd"));
     assert!(svg.contains("str[]"));

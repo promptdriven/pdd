@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/infra-git.prompt.md
+
 use crate::glob_regex::{compile_glob_matcher, GlobMatcher};
 use std::collections::BTreeSet;
 use std::fs;
@@ -49,6 +51,17 @@ impl GitOutput {
 
 pub fn git_exec(cwd: &Path, args: &[&str]) -> GitOutput {
     let mut git = Command::new("git");
+    let mut args = args;
+    // Keep Git's global options before the hardening overrides and the verb.
+    loop {
+        let count = match args {
+            ["--literal-pathspecs", ..] => 1,
+            ["-c", _, ..] => 2,
+            _ => break,
+        };
+        git.args(&args[..count]);
+        args = &args[count..];
+    }
     match args.split_first() {
         Some((&verb @ ("diff" | "show" | "log"), options)) => {
             git.args([
@@ -351,6 +364,7 @@ fn walk_dir_recursive(
     rel_dir: &str,
     inherited: &[GitignoreRule],
     out: &mut BTreeSet<String>,
+    descend: &impl Fn(&str) -> bool,
 ) {
     let local = parse_gitignore_file(&abs_dir.join(".gitignore"), rel_dir);
     let merged: Vec<GitignoreRule>;
@@ -382,13 +396,13 @@ fn walk_dir_recursive(
             format!("{rel_dir}/{name}")
         };
         if ft.is_dir() {
-            if DEFAULT_IGNORED_DIRS.contains(&name.as_str()) {
+            if DEFAULT_IGNORED_DIRS.contains(&name.as_str()) || !descend(&rel) {
                 continue;
             }
             if is_ignored_by_rules(&rel, true, rules) {
                 continue;
             }
-            walk_dir_recursive(&path, &rel, rules, out);
+            walk_dir_recursive(&path, &rel, rules, out, descend);
         } else if ft.is_file() {
             if name != ".gitignore" && is_ignored_by_rules(&rel, false, rules) {
                 continue;
@@ -400,8 +414,56 @@ fn walk_dir_recursive(
 
 /// Symlink-safe, `.gitignore`-aware filesystem walk fallback for non-`.git` / air-gapped workspaces.
 pub fn walk_workspace_files(root: &Path) -> Result<Vec<String>, String> {
+    walk_workspace_files_filtered(root, |_| true)
+}
+
+pub fn walk_workspace_files_filtered(
+    root: &Path,
+    descend: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, String> {
     let real_root = fs::canonicalize(root).map_err(|e| e.to_string())?;
     let mut out = BTreeSet::new();
-    walk_dir_recursive(&real_root, "", &[], &mut out);
+    walk_dir_recursive(&real_root, "", &[], &mut out, &descend);
     Ok(out.into_iter().collect())
+}
+
+#[cfg(test)]
+#[test]
+fn audit_literal_diff_disables_external_converters_and_monitors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "diff.demo.textconv", "false"],
+    ] {
+        assert!(git_exec(root, args).ok());
+    }
+    std::fs::write(root.join(".gitattributes"), "demo diff=demo\n").unwrap();
+    std::fs::write(root.join("demo"), "before\n").unwrap();
+    assert!(git_exec(root, &["add", "demo"]).ok());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let monitor = root.join("monitor");
+        std::fs::write(&monitor, "#!/bin/sh\ntouch monitor-ran\n").unwrap();
+        std::fs::set_permissions(&monitor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(git_exec(root, &["config", "core.fsmonitor", "./monitor"]).ok());
+    }
+    std::fs::write(root.join("demo"), "after\n").unwrap();
+    for prefix in [
+        &["--literal-pathspecs"][..],
+        &[
+            "--literal-pathspecs",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "diff.noprefix=false",
+        ],
+    ] {
+        let args = [prefix, &["diff", "--", "demo"]].concat();
+        let output = git_exec(root, &args);
+        assert!(output.ok() && output.stdout_utf8().contains("+after"));
+        let status = git_exec(root, &[prefix, &["status", "--porcelain"]].concat());
+        assert!(status.ok() && !root.join("monitor-ran").exists());
+    }
 }
