@@ -134,6 +134,8 @@ Delegates one hosted command (`test`, `run`, `lint`, `jobs`, or `mcp`) through t
 
 **Flags are checked before starting Node or touching the network. A passing explicitly selected test file exits `0` when its Story has complete planned coverage, even when the Story is still partial.**
 
+With `pdd test --affected --base REF`, the hosted check uses the same Git merge-base anchor as the offline preview. The runner passes that commit to the runtime client's affected planner. The planner keeps its historical baseline report and conservative full-coverage fallback. For example, a comparison with `origin/release` uses the shared ancestor even if new commits have advanced that branch.
+
 The bridge attaches PDD's shared secret redactor, the shared Story test plan (keeping raw authored line counts for complexity checks and keeping unselected sibling tests out of upload archives), `--affected --files`, bounded fail-open stale-reservation auto-reconciliation, `--fresh`, `--reconcile`, `--reconcile-stale`, `--serve [PORT]`, uncited-clause reporting after check batches, and stable launcher paths for `.pdd/try/bin/<program>` shims. It never rewrites MCP JSON-RPC `stdout` or user program `stdout`.
 
 Bare `pdd test` skips fixture subprojects. Explicit paths can still select them. On Unix, send check requests separately from standard input so `--live-local --allow-live-writes` can ask for confirmation at the terminal. Keep the Windows transport available. Redact secrets from human output even when collecting a Story summary.

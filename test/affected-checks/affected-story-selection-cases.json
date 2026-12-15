@@ -763,7 +763,7 @@
       "criterion_id": "AC3",
       "given": {
         "boundary": "actual local CLI help/parser/completion",
-        "new_form": "pdd test --affected [--cache-clear] [--json] [--details] [--timeout MIN] [--max-calls N]"
+        "new_form": "pdd test --affected [--base REF] [--cache-clear] [--json] [--details] [--timeout MIN] [--max-calls N]"
       },
       "expected": {
         "flag_accepted": true,
