@@ -6,6 +6,9 @@
 //! Part 2 of the tests ported from JS; shared helpers are repeated in each part.
 #![allow(dead_code, unused_imports)]
 
+#[path = "parity/mock_lint.rs"]
+mod mock_lint;
+
 use pdd_core::ownership::changed_map::reminder_for_module;
 use pdd_core::ownership::git_diff::extract_diff_summary;
 use pdd_core::ownership::{
@@ -812,7 +815,7 @@ fn scen_pdd(dir: &Path, args: &[&str]) -> (i32, String, String) {
         .env("HOME", dir.join("home"))
         .env("PDD_STATE_DIR", dir.join("home/state"))
         .env("PDD_RUNTIME_URL", "http://127.0.0.1:9")
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PDD_NO_SKILL_SYNC", "1")
         .output()
         .expect("run pdd");

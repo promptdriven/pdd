@@ -9,7 +9,7 @@ Hand-written scenarios use shorthands, macros, and large integers that must mean
 - Limits: exact arbitrary-precision integers, `integer_relation` trees of 2 to 8 args, depth at most `8`, and at most `64` nodes; zero network or disk writes.
 - When it says no: it returns a coded refusal (`invalid-document`, `seed-cycle`, `invalid-step-ref`, `story-criterion-mismatch`, and peers) and leaves the input untouched.
 
-![Inputs, outputs and dependencies of cli/scenario-compile](scenario-compile.prompt.svg)
+![Inputs, outputs and dependencies of cli/scenario-compile](../../.pdd/cards/cli/scenario-compile.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -63,7 +63,7 @@ For example: parsing `{"balance": 9007199254740993}` keeps `9007199254740993` in
 
 ### `compileScenario`
 
-Compiles a Short JSON scenario or an omitted-`criteria` `program-scenario.v1` document into a canonical [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec) and returns `{ doc, changed, refusal?, warnings }`.
+Compiles a Short JSON scenario or an omitted-`criteria` `program-scenario.v1` document into a canonical [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec) and returns `{ doc, changed, refusal?, warnings }` (with `refusal: null` and `warnings: []` on a clean compile).
 
 **Canonical `program-scenario.v1` documents that already declare explicit `criteria` pass through unchanged with `changed: false`.**
 
@@ -75,7 +75,7 @@ For named files, a step uses grouped Short JSON such as `"checks": { "exact-bala
 
 Seeds resolve lazily. Local value macros `{"$use" | "$from", "patch"?, "set"?}` apply RFC 7396 Merge Patch and then RFC 6901 Pointer `set`. Compilation leaves external file references like `{"$seed": "path.json"}` untouched. An external file seed wrapper accepts `$seed` and optional `set`. The seed names a repository-root `.json` file without a fragment. Its pointer assignments require existing parent containers and may replace existing array items. Whenever any `patch` sets a property to `null`, the compiler emits the non-breaking warning `patch-null-deletes-key` reminding authors to use `"set": { "/ptr": null }` for nullable fields. `{"$json": inner}` expands to exact JSON text. `{"$step": spec}` expands to `{"$step_result": { step_id, path }}` inside `step.input` only.
 
-Steps normalize `id`, `op`, and `error`, auto-infer `expected_error` from a single `/code = "..."` error check, and normalize operator aliases (`=`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `len>=`, `len<=`, `contains_all`, `includes_all`). Offline `integer_relation` ASTs require `left`, `compare` in `eq`, `le`, or `ge`, `right`, valid leaf pointers, signed 64-bit base-10 string integers, `sum` or `product` with `2` to `8` arguments, depth at most `8`, and at most `64` nodes.
+Steps normalize `id`, `op`, and `error`, auto-infer `expected_error` from a single `/code = "..."` error check, and accept `checks` as a criterion-keyed map `{ "<criterion>": [tuple, ...] }` or an array of `[criterion, ...]` tuples or check objects. Valid check tuples cover `["result" | "world", "/<ptr>", <op>, <expected>]`, `["error", <op>, "<code>"]` (compiled to `target: "error", path: "/code"`), and `["calls", "<resource>.<op>" | "internal:<node>" | "<node>.<resource>.<op>", <op>, <count>]`, normalizing operator aliases (`=`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `len>=`, `len<=`, `contains_all`, `includes_all`). Offline `integer_relation` ASTs require `left`, `compare` in `eq`, `le`, or `ge`, `right`, valid leaf pointers, signed 64-bit base-10 string integers, `sum` or `product` with `2` to `8` arguments, depth at most `8`, and at most `64` nodes.
 
 It says no when:
 
@@ -84,7 +84,7 @@ It says no when:
 - `seeds` contain a circular reference → `seed-cycle`
 - `$step` or `$step_result` appears inside `checks` → `invalid-step-ref`
 - a check operator, pointer, or `integer_relation` AST breaks its bounds → `invalid-check`
-- a check, override, exemption, or scope points to a criterion that does not exist → `unknown-criterion`
+- `storySource` has criteria and a positional check, override, exemption, or scope reference exceeds the Story criterion count → `unknown-criterion`
 - a `: label` suffix disagrees with the Story's criterion text → `story-criterion-mismatch`
 
 For example: an `integer_relation` node with `9` arguments inside `sum`, or a `checks` entry containing `{"$step": "s1#/id"}`, fails offline with `invalid-check` or `invalid-step-ref` before any test runs.

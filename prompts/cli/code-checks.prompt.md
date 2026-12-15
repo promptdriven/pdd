@@ -9,7 +9,7 @@ Floating-point rounding can hide off-by-one bugs on large integers, and faking a
 - Limits: runs 100% in memory across all 16 official operators with arbitrary-precision integers and strict duplicate-key JSON parsing.
 - When it says no: unsupported checks, DOM checks, or unavailable `world` or `calls` surfaces return `status: "not run"` with a clear `reason`, never a fake pass or fail.
 
-![Inputs, outputs and dependencies of cli/code-checks](code-checks.prompt.svg)
+![Inputs, outputs and dependencies of cli/code-checks](../../.pdd/cards/cli/code-checks.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

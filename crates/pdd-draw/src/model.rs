@@ -9,10 +9,11 @@ use crate::markdown::{
     ParsedObjectField, CALLS_COLS, EMPTY_CELLS, ERROR_COLS, EXIT_COLS, RETURNS_COLS, SUMMARY_COLS,
     TAG_COLS, TAKES_COLS,
 };
+use crate::paths::{join_normalized, normalize_lexical};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub type ContractKey = (String, String);
@@ -156,7 +157,7 @@ pub fn find_world(path: &Path) -> Option<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().ok()?.join(path)
+        join_normalized(&std::env::current_dir().ok()?, path)
     };
     let mut dir = abs.parent()?;
     loop {
@@ -463,22 +464,6 @@ pub fn norm(name: &str) -> String {
     name.to_lowercase().replace('-', "_")
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 pub fn prompt_id(path: &Path, target: &str) -> Option<String> {
     if has_scheme(target) {
         return None;
@@ -489,8 +474,7 @@ pub fn prompt_id(path: &Path, target: &str) -> Option<String> {
         return None;
     }
     let dir = path.parent().unwrap_or_else(|| Path::new(""));
-    let joined = dir.join(file);
-    let full = normalize_path(&joined);
+    let full = join_normalized(dir, Path::new(file));
     let parent_name = full
         .parent()
         .and_then(|p| p.file_name())
@@ -533,15 +517,13 @@ pub fn state_tag(
 
 pub fn load_prompt(path: &Path) -> Result<LoadOutcome, DrawError> {
     let abs = if path.is_absolute() {
-        path.to_path_buf()
+        normalize_lexical(path)
     } else {
-        std::env::current_dir()
-            .map_err(|e| DrawError {
-                message: format!("cannot resolve cwd: {e}"),
-            })?
-            .join(path)
+        let cwd = std::env::current_dir().map_err(|e| DrawError {
+            message: format!("cannot resolve cwd: {e}"),
+        })?;
+        join_normalized(&cwd, path)
     };
-    let abs = normalize_path(&abs);
     let raw = fs::read_to_string(&abs).map_err(|e| DrawError {
         message: format!("{}: {e}", abs.display()),
     })?;

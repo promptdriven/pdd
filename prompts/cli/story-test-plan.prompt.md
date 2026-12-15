@@ -9,7 +9,7 @@ Several files can exercise the same Story. Reading all companions together lets 
 - Uses one snapshot of the repository and makes zero file writes or network calls.
 - Reports unresolved names and missing exact checks before they can count as evidence.
 
-![Inputs, outputs and dependencies of cli/story-test-plan](story-test-plan.prompt.svg)
+![Inputs, outputs and dependencies of cli/story-test-plan](../../.pdd/cards/cli/story-test-plan.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -38,7 +38,7 @@ Kai names two promises `return-red` and `return-blue` in `user_stories/echo.md`.
 
 A caller supplies Story text and scenario documents keyed by repository-relative path, with the required prompt sources. The plan retains all companion files, the selected paths, the ordered steps and checks, source locations, required inputs and findings. A Story row reports `path`, `members`, `covered`, and `uncovered`. Criterion name lists follow the Story’s order. File lists follow lexical path order. For this example the selected list is `["tests/echo.json"]` and the Story’s member list is `["tests/echo.blue.json", "tests/echo.json"]`.
 
-**Exact checks in any valid companion count toward the Story’s coverage.** A setup step, supplemental check or simulation override by itself adds no coverage. Keep the existing requirement for a companion to have an exact check. A Story selection runs all companions. A file selection reads its siblings for coverage and runs only the selected file.
+**Exact checks in any valid companion count toward the Story’s coverage.** For hosted execution, include the criterion rows used by each companion’s checks and overrides. Keep their references consistent after translating legacy Long v1 IDs, even for a subset. A setup step, supplemental check or simulation override by itself adds no coverage. Keep the existing requirement for a companion to have an exact check. A Story selection runs all companions. A file selection reads its siblings for coverage and runs only the selected file.
 
 Names identify promises within one Story and match literally. Reordering criteria changes the display order and preserves each check’s link. Report a duplicate name as `duplicate-criterion` and a dangling check as `unknown-criterion` with its source. Report a missing exact check as `unchecked-criteria` with the affected name. Ambiguous filenames retain the existing pairing refusal.
 
@@ -48,4 +48,4 @@ Valid older numbered Short JSON, long v1, and legacy scoped files keep their exi
 
 A caller supplies results from the current run, identified by planned file, step, and check location. Match each result to its plan once and keep missing files and checks visible.
 
-**A failed check makes its criterion fail even if another file passed a check for the same name.** Otherwise a criterion is incomplete while a required check is missing or no exact check passed. A successful explicit file selection with complete planned coverage exits `0` even when the Story remains `partial`. A failure, refusal or real coverage gap exits nonzero. An empty run never passes. Only a full successful Story run can count as a reusable full result.
+**A failed check makes its criterion fail even if another file passed a check for the same name.** A failed HTML assertion counts as `failed` even when its location is a selector instead of a JSON path. Otherwise a criterion is incomplete while a required check is missing or no exact check passed. A successful explicit file selection with complete planned coverage exits `0` even when the Story remains `partial`. A failure, refusal or real coverage gap exits nonzero. An empty run never passes. Only a full successful Story run can count as a reusable full result.

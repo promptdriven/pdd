@@ -9,7 +9,7 @@ Teams can keep warnings visible in everyday runs and fail a build when the count
 - Allows any number of warnings by default or a nonnegative limit supplied by the caller.
 - A failed check returns `ok: false` and `exit_code: 1`.
 
-![Inputs, outputs and dependencies of cli/lint-exit-status](lint-exit-status.prompt.svg)
+![Inputs, outputs and dependencies of cli/lint-exit-status](../../.pdd/cards/cli/lint-exit-status.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

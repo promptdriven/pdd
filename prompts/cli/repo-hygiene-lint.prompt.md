@@ -9,7 +9,7 @@ Broken dependency links, missing contract anchors, or boundary crossings waste t
 - Limits: scans the first `4 KiB` of code files for `Prompt:` headers, validates `contracts/` links and `#section` anchors, checks `.ui.svg` drawings and scenario compilation, and runs with `0` AI or network calls.
 - When it says no: lint errors go to `stderr`. Errors or an exceeded warning limit give `Lint FAILED: ...` on `stdout` and exit `1`. Invalid flags, bad `--diff REF`, unmatched targets, or discovery failures exit `2`.
 
-![Inputs, outputs and dependencies of cli/repo-hygiene-lint](repo-hygiene-lint.prompt.svg)
+![Inputs, outputs and dependencies of cli/repo-hygiene-lint](../../.pdd/cards/cli/repo-hygiene-lint.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -19,13 +19,13 @@ Broken dependency links, missing contract anchors, or boundary crossings waste t
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `load_project_lint_config` | `{ root: text, enforce_base_trust: bool, base_ref? }` | `{ rules, disable, deny, ignore_paths, notes }` | `pdd-config-invalid` | `fs.read`, `git.exec` |
-| `resolve_lint_scope` | `{ root: text, targets: text[], diff_base?, no_git: bool }` | `{ visible_files, scoped_prompts, scoped_stories, scoped_scenarios, diff_info? }` | `invalid_diff_base`, `unmatched_target` | `git.exec`, `fs.walk` |
+| `resolve_lint_scope` | `{ root: text, targets: text[], diff_base?, no_git: bool }` | `{ visible_files, scoped_prompts, scoped_stories, scoped_scenarios, diff_info? }` | `invalid_diff_base`, `unmatched_target` | `git.exec`, `lint_files.walk` |
 | `run_offline_lint` | `{ cwd: text, targets: text[], diff_base?, no_git: bool, json: bool, metrics: bool, max_warnings? }` | `{ ok: bool, exit_code: int, summary_line, counts, findings: LintFinding[], problems, warnings, metrics? }` | `discovery_failed`, `invalid_args` | `lint-exit-status.lint_exit_status`, `story-lint.lint_story`, `scenario-compile.compileScenario`, `svg-layout.collect_svg_layout_findings`, `arch-graph.derive_arch_graph`, `fs.read` |
 
 ## External ports
 
-- `fs.read`
-- `fs.walk`
+- `fs.read` takes `{ path }` with an absolute file path and returns `{ value }`. A regular file has `value: { kind: "file", content: text }`. An absent file returns null as the value.
+- `lint_files.walk` takes the absolute root as `{ path }` and returns `{ paths }` with absolute file paths when `no_git` is true. Lint reports paths relative to the root.
 - `git.exec`
 
 ## Dependencies
@@ -62,6 +62,8 @@ Clara edits a record heading in `contracts/cli.md` and runs `pdd lint --diff mai
 - Check `Calls` syntax and targets using declared interfaces. Recognize headings such as `### Peer calls from dispatch`. Report malformed references against `## Interface (Calls)`.
 - In `--diff`, report focused tests in changed files and an unavailable Git base. Read Git data with hooks, fsmonitor, external diff, and text conversion disabled.
 
+A local generated card link in a prompt whose SVG is missing produces a `prompt-card-missing` warning with `run pdd draw` as the fix. Plain `pdd lint` exits `0` when that warning is its only finding. Other broken relative links keep their normal severity. For prompt-card images, lint can find an existing card under `.pdd/cards/` even before it is added to Git.
+
 For example: if a prompt links `../../contracts/cli.md#missing` on line `22`, lint emits `prompts/cli/demo.prompt.md:22 [contract-anchor-missing]` with `Fix:` and `Rerun: pdd lint`.
 
 ## Loading config, scoping files, and running checks
@@ -95,6 +97,8 @@ It says no when:
 **Plain lint, advisory AI lint, and prove share the offline structural checks.**
 
 The summary is `Lint OK: ...` on a pass and `Lint FAILED: ...` on a failed check. Errors always fail with exit `1`. Warnings allow exit `0` by default. With `--max-warnings <N>`, the command exits `1` once the count of non-advisory offline warnings exceeds the nonnegative integer `N`. `--fail-on-warning` sets a limit of `0`. When both flags are supplied, the stricter limit applies. Warnings retain their severity, and the limit applies before AI review starts. Hidden `--metrics --json` adds per-prompt byte and line counts.
+
+The `legacy-criteria` warning follows the same `pdd.json` rule suppression as other lint warnings. Suppressing it leaves coverage errors visible.
 
 For example, one offline warning passes with `--max-warnings 1` and fails with `--fail-on-warning`. With `--json`, the failed gate reports `ok: false` in the `pdd.local-lint.v1` object alongside the warning count.
 

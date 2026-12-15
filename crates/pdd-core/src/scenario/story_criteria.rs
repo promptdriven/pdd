@@ -132,8 +132,26 @@ pub fn normalize_line_endings(text: &str) -> String {
     without_bom.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+// Keep metadata byte-for-byte when writing, and ignore Markdown examples
+// inside it when identifying the actual acceptance section.
+fn story_body(source: &str) -> &str {
+    let text = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut lines = text.split_inclusive(['\r', '\n']);
+    let Some(first) = lines.next().filter(|line| line.trim_end() == "---") else {
+        return text;
+    };
+    let mut offset = first.len();
+    for line in lines {
+        offset += line.len();
+        if matches!(line.trim_end(), "---" | "...") {
+            return &text[offset..];
+        }
+    }
+    text
+}
+
 pub fn has_acceptance_heading(text: &str) -> bool {
-    let normalized = normalize_line_endings(text);
+    let normalized = normalize_line_endings(story_body(text));
     if normalized.is_empty() {
         return false;
     }
@@ -144,16 +162,19 @@ pub fn numbered_story_criteria(source: Option<&str>, require_heading: bool) -> V
     let Some(src) = source else {
         return Vec::new();
     };
-    let normalized = normalize_line_endings(src);
+    let normalized = normalize_line_endings(story_body(src));
     if normalized.is_empty() {
         return Vec::new();
     }
-    let heading_end = find_ac_heading_end(&normalized);
+    let heading_end = find_ac_heading_end_with_level(&normalized);
     if require_heading && heading_end.is_none() {
         return Vec::new();
     }
     let body = match heading_end {
-        Some(idx) => &normalized[idx..],
+        Some((idx, level)) => {
+            let body = &normalized[idx..];
+            &body[..find_next_heading_offset(body, level).unwrap_or(body.len())]
+        }
         None => normalized.as_str(),
     };
 
@@ -214,7 +235,8 @@ fn parse_bullet_line(line: &str) -> Option<&str> {
     let trimmed = line.trim_start_matches([' ', '\t']);
     let after_marker = trimmed
         .strip_prefix('-')
-        .or_else(|| trimmed.strip_prefix('*'))?;
+        .or_else(|| trimmed.strip_prefix('*'))
+        .or_else(|| trimmed.strip_prefix('+'))?;
     let rest = after_marker.trim_start_matches([' ', '\t']);
     if rest.len() == after_marker.len() || rest.is_empty() {
         return None;
@@ -226,7 +248,7 @@ pub fn extract_story_criteria(source: Option<&str>) -> Vec<String> {
     let Some(src) = source else {
         return Vec::new();
     };
-    let normalized = normalize_line_endings(src);
+    let normalized = normalize_line_endings(story_body(src));
     if normalized.is_empty() {
         return Vec::new();
     }
@@ -470,21 +492,24 @@ pub(crate) fn name_story_criteria(source: &str) -> Result<String, String> {
         return Ok(source.to_string());
     }
     let mut output = String::with_capacity(source.len());
-    let mut in_criteria = false;
+    let body = story_body(source);
+    output.push_str(&source[..source.len() - body.len()]);
+    let mut heading = None;
     let mut index = 0;
-    for line in source.split_inclusive(['\r', '\n']) {
+    for line in body.split_inclusive(['\r', '\n']) {
         let content = line
             .trim_end_matches(['\r', '\n'])
             .trim_start_matches('\u{feff}');
-        if !in_criteria {
-            if ac_heading_level(content).is_some() {
-                in_criteria = true;
-            }
-        } else if find_next_heading_offset(content, 3) == Some(0) {
-            in_criteria = false;
-        } else if let (Some((_, first)), Some(item)) =
-            (parse_numbered_item_line(content), items.get(index))
-        {
+        if heading.is_none() {
+            heading = ac_heading_level(content);
+        } else if heading.is_some_and(|level| find_next_heading_offset(content, level) == Some(0)) {
+            heading = None;
+        } else if let (Some(first), Some(item)) = (
+            parse_numbered_item_line(content)
+                .map(|(_, text)| text)
+                .or_else(|| parse_bullet_line(content)),
+            items.get(index),
+        ) {
             if item.starts_with(py_strip(first)) {
                 index += 1;
                 if criterion_name(item).is_none() {

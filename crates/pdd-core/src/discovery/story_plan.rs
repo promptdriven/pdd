@@ -38,7 +38,7 @@ impl PlannedFile<'_> {
         let path = self.test.story_path()?;
         let wire =
             crate::scenario::bind_legacy_wire_ids(text, path).unwrap_or_else(|| text.to_string());
-        scope_wire_document(&wire, &self.names_by_id, self.inspection.coverage()).or(Some(wire))
+        scope_wire_document(&wire).or(Some(wire))
     }
 
     pub fn legacy(&self) -> bool {
@@ -46,14 +46,13 @@ impl PlannedFile<'_> {
     }
 }
 
-fn scope_wire_document(
-    wire: &str,
-    ids: &BTreeMap<String, String>,
-    coverage: Option<&StoryCoverage>,
-) -> Option<String> {
+fn scope_wire_document(wire: &str) -> Option<String> {
     let mut doc = parse_scenario_exact_json(wire).ok()?;
     let doc = doc.as_object_mut()?;
-    if doc.contains_key("check_exemptions") {
+    if doc
+        .get("check_exemptions")
+        .is_some_and(|items| items.as_array().is_none_or(|rows| !rows.is_empty()))
+    {
         return None;
     }
     let referenced: BTreeSet<_> = doc
@@ -72,22 +71,16 @@ fn scope_wire_document(
                 .map(str::to_string)
         })
         .collect();
-    let scoped: BTreeSet<_> =
-        if let Some(scope) = doc.get("criteria_scope").and_then(ExactJson::as_array) {
-            scope
-                .iter()
-                .filter_map(ExactJson::as_str)
-                .map(str::to_string)
-                .collect()
-        } else {
-            let covered: BTreeSet<_> = coverage?
-                .names()
-                .filter_map(|(name, covered)| covered.then_some(name))
-                .collect();
-            ids.iter()
-                .filter_map(|(id, name)| covered.contains(name.as_str()).then_some(id.clone()))
-                .collect()
-        };
+    // References already use wire IDs here. A legacy AC number in the
+    // planner cannot be compared with the translated content hash.
+    let scoped = match doc.get("criteria_scope").and_then(ExactJson::as_array) {
+        Some(scope) => scope
+            .iter()
+            .filter_map(ExactJson::as_str)
+            .map(str::to_string)
+            .collect(),
+        None => referenced.clone(),
+    };
     if referenced.is_empty() || !referenced.is_subset(&scoped) {
         return None;
     }
@@ -337,6 +330,7 @@ pub struct PlannedCheck {
     pub wire_id: String,
     pub step_id: String,
     pub target: String,
+    pub html: bool,
     pub path: String,
     exact: bool,
 }
@@ -403,6 +397,7 @@ impl StoryPlan<'_> {
                             name: name.clone(),
                             wire_id,
                             step_id: step_id.to_string(),
+                            html: value.get("html").is_some(),
                             target: value["target"].as_str().unwrap_or_default().to_string(),
                             path: value["path"].as_str().unwrap_or_default().to_string(),
                             exact: value.as_object().is_some_and(super::preflight::exact_check),
@@ -490,5 +485,28 @@ fn merge_verdict(left: Verdict, right: Verdict) -> Verdict {
         (Verdict::Failed, _) | (_, Verdict::Failed) => Verdict::Failed,
         (Verdict::Partial, _) | (_, Verdict::Partial) => Verdict::Partial,
         _ => Verdict::Passed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn split_wire_scope_follows_translated_long_ids_and_overrides() {
+        let story = "user_stories/split.md";
+        let doc = json!({"criteria":[{"id":"AC1","text":"A"},{"id":"AC2","text":"B"},{"id":"AC3","text":"C"}],
+            "check_exemptions":[],"steps":[{"checks":[{"criterion_id":"AC2"}],"simulation_overrides":[{"criterion_id":"AC3"}]}]});
+        let wire = crate::scenario::bind_legacy_wire_ids(&doc.to_string(), story).unwrap();
+        let scoped: Value = serde_json::from_str(&scope_wire_document(&wire).unwrap()).unwrap();
+        let ids = ["B", "C"].map(|item| crate::scenario::criterion_content_id(item, story));
+        assert_eq!(scoped["criteria_scope"], json!(ids));
+        assert_eq!(scoped["criteria"].as_array().unwrap().len(), 2);
+        assert_eq!(scoped["steps"][0]["checks"][0]["criterion_id"], ids[0]);
+        assert_eq!(
+            scoped["steps"][0]["simulation_overrides"][0]["criterion_id"],
+            ids[1]
+        );
     }
 }

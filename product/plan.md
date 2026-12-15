@@ -32,17 +32,24 @@ Never crosses: Client JIT never executes a `runtime-jit/` folder inside the targ
 
 ### `crates/pdd-infra` (part: `cli`)
 - `prompts/cli/secret-redaction.prompt.md` — shared secret redaction and bounded teaching diagnostics
-- `prompts/cli/github-calls.prompt.md` — GitHub API call counting, budgets, and conditional reads
+- `prompts/cli/github-calls.prompt.md` — GitHub repository names, origin URLs, and HTTP reply parsing
+- `prompts/cli/infra-fs-safe.prompt.md` — bounded file reads, worktree overlays, and private state writes
+- `prompts/cli/infra-subprocess.prompt.md` — local subprocess execution, executable lookup, and terminal I/O
+- `prompts/cli/infra-git.prompt.md` — local Git queries and workspace file listing
+- `prompts/cli/infra-glob-regex.prompt.md` — bounded pattern matchers and SHA-256 digests
+- `prompts/cli/infra-path.prompt.md` — path rules and installed skill lookup
+- `prompts/cli/infra-toml.prompt.md` — TOML to JSON value conversion
 
-### `crates/pdd-cli` and `bin/` (part: `cli`)
-- `prompts/cli/bin-entry.prompt.md` — npm/PyPI binary launchers (`bin/launcher.mjs`, `bin/pdd.mjs`, `bin/pdd-codex.mjs`, `bin/pdd-claude.mjs`, `bin/pdd-agy.mjs`)
+### `crates/pdd-cli`, `bin/`, and `python/` (part: `cli`)
+- `prompts/cli/bin-entry.prompt.md` — npm binary launchers (`bin/launcher.mjs`, `bin/pdd.mjs`, `bin/pdd-codex.mjs`, `bin/pdd-claude.mjs`, `bin/pdd-agy.mjs`)
+- `prompts/cli/python-launcher.prompt.md` — PyPI platform-wheel binary launcher
 - `prompts/cli/pdd-cli.prompt.md` — top-level CLI dispatcher, lean offline `pdd autopilot` guide, post-command skill sync, and release notices
 - `prompts/cli/command-catalog.prompt.md` — canonical CLI command catalog, help text, and `docs/cli.md` export
 - `prompts/cli/argument-parser.prompt.md` — strict CLI argument parser and retired command refusals
-- `prompts/cli/public-boundary.prompt.md` — local authoring-kit command boundary
+- `prompts/cli/public-boundary.prompt.md` — public route records and terminal help rendering
 - `prompts/cli/completion.prompt.md` — bash and zsh shell completion generator
 - `prompts/cli/agent-config.prompt.md` — `~/.config/pdd/agents.json` named local agent configuration
-- `prompts/cli/agent-adapters.prompt.md` — own-agent adapters for Codex, Claude Code, Gemini, and Antigravity
+- `prompts/cli/agent-adapters.prompt.md` — read-only review arguments, environment filtering, and JSON reply extraction
 - `prompts/cli/interpreter-version.prompt.md` — `pdd -VV` bounded `/v1/version` metadata check
 - `prompts/cli/status.prompt.md` — offline `pdd status`, `--files`, and `--changed` inspection
 
@@ -58,7 +65,6 @@ Never crosses: Client JIT never executes a `runtime-jit/` folder inside the targ
 - `prompts/cli/lint-exit-status.prompt.md` — offline lint warning limits and exit status
 - `prompts/cli/scenario-hygiene.prompt.md` — offline scenario admission checks
 - `prompts/cli/test-selection.prompt.md` — Story and affected dependency-graph test selection
-- `prompts/cli/test-ergonomics.prompt.md` — `--lf`, batch recovery, and single-scenario targeting rules
 
 ### `crates/pdd-draw` (part: `cli`)
 - `prompts/cli/prompt-draw.prompt.md` — offline deterministic `<stem>.prompt.svg` card renderer and `--check` freshness verifier
@@ -90,10 +96,14 @@ Never crosses: Client JIT never executes a `runtime-jit/` folder inside the targ
 - `prompts/cli/code-binding.prompt.md` — declared CLI, HTTP, and MCP code target binding resolver
 - `prompts/cli/code-checks.prompt.md` — local code target check evaluator
 - `prompts/cli/code-transports.prompt.md` — language-agnostic CLI, HTTP, and MCP code transports
+- `prompts/cli/test-ergonomics.prompt.md` — targeted scenario criteria and authored-suite preflight
 - `prompts/cli/compiled-test.prompt.md` — `pdd test --target code` compiled Story test runner
 - `prompts/cli/target-both.prompt.md` — `pdd test --target both` code-vs-interpreter parity runner
 - `prompts/cli/blind-build.prompt.md` — `pdd test --blind-build` fresh-agent independent build comparison
 - `prompts/cli/client-jit-cli.prompt.md` — `pdd jit` and `pdd test --jit` Rust CLI bridge to `runtime-jit/bridge.mjs`
+
+### Hosted runner in `runtime-jit/` (part: `cli`)
+- `prompts/cli/hosted-embed.prompt.md` — Interpreter browser handoff, job context headers, and website closure status
 
 ### `runtime-jit/` (part: `jit-host`)
 - `prompts/cli/client-jit-host.prompt.md` (`kind: native-only`) — `Node.js >= 22.16.0` + Python `sim-ast` sandbox, SQLite artifact inventory, and `runtime-jit/bridge.mjs`

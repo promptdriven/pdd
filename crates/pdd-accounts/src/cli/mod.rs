@@ -2,13 +2,13 @@
 
 //! Top-level `pdd accounts ...` subcommand dispatch matching `src/accounts/cli-dispatch.mjs`.
 
-mod accounts_table;
 pub mod agy_auth;
 pub mod auto_switch;
 pub mod enroll;
 mod enroll_upload;
 pub mod format;
 pub mod import_auth;
+mod listing;
 pub mod policy;
 pub mod pty_rotate;
 pub mod reset;
@@ -17,7 +17,6 @@ pub mod share;
 pub mod status_sync;
 pub mod why;
 
-use accounts_table::render_accounts_table;
 use auto_switch::{
     cleanup_installed_auto_switch_blocks, format_auto_switch_cleanup_notice, run_auto_command,
 };
@@ -31,6 +30,7 @@ use format::{
     quote_shell_arg_portable, sanitize_label, sanitize_status_text, with_left_percent_active_map,
     with_left_percent_fields, SeatCheckAges,
 };
+use listing::render_accounts_table;
 use policy::{run_policy_command, PolicyCommandInput};
 use pty_rotate::run_interactive_codex_with_auto_rotate;
 use reset::{run_reset_command, ResetCommandInput};
@@ -63,6 +63,7 @@ use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError
 use crate::leases::{lease_cloud_account, LeaseRequest};
 use crate::wrappers::agy::invalidate_shared_agy_lease;
 use crate::wrappers::claude::invalidate_shared_claude_lease;
+use crate::wrappers::codex_session::invalidate_shared_codex_lease;
 use pdd_infra::redact::{redact_json_value, redact_secrets};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -134,10 +135,17 @@ fn invalidate_seat_runtime(provider: &str, env: &BTreeMap<String, String>) {
     let result = match provider {
         "agy" => invalidate_shared_agy_lease(env),
         "claude" => invalidate_shared_claude_lease(env),
+        "codex" => invalidate_shared_codex_lease(env),
         _ => return,
     };
     if result.is_err() {
         eprintln!("Warning: could not clear the shared {provider} lease cache.");
+    }
+}
+
+fn invalidate_all_seat_runtimes(env: &BTreeMap<String, String>) {
+    for provider in crate::core::types::CLOUD_PROVIDERS {
+        invalidate_seat_runtime(provider, env);
     }
 }
 
@@ -896,8 +904,7 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
     if let Some(provider) = provider.as_deref() {
         invalidate_seat_runtime(provider, input.env);
     } else {
-        invalidate_seat_runtime("agy", input.env);
-        invalidate_seat_runtime("claude", input.env);
+        invalidate_all_seat_runtimes(input.env);
     }
     let desc = match accepted_acc.and_then(|a| a.get("label").and_then(Value::as_str)) {
         Some(lbl) => format!(" \"{lbl}\""),
@@ -1707,6 +1714,9 @@ pub fn run_accounts_cli(input: &AccountsCliInput<'_>) -> AccountsCliResult {
             .strip_prefix("accounts.")
             .unwrap_or(input.command_id)
     };
+    if sub == "list" && opt_flag(input.options, "--verify") {
+        return listing::verify::run_verify(input);
+    }
     let is_json = opt_flag(input.options, "--json");
     if !is_json && AUTO_CLEANUP_SUBCOMMANDS.contains(&sub) {
         let ver = env!("CARGO_PKG_VERSION");

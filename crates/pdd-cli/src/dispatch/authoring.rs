@@ -1054,29 +1054,19 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         ));
         return 2;
     };
-    let out_dir = opt_str(&plan.options, "--out-dir").map(|p| {
-        let pb = Path::new(p);
-        if pb.is_absolute() {
-            pb.to_path_buf()
-        } else {
-            opts.cwd.join(pb)
-        }
-    });
+    let out_dir = opt_str(&plan.options, "--out-dir").map(std::path::PathBuf::from);
 
-    let targets: Vec<std::path::PathBuf> = if plan.operands.is_empty() {
+    let targets: Vec<std::path::PathBuf> = if plan.operands.is_empty() && out_dir.is_some() {
+        let root = git_root(opts.cwd).unwrap_or_else(|| opts.cwd.to_path_buf());
         let local_prompts = opts.cwd.join("prompts");
-        if local_prompts.is_dir() {
-            vec![local_prompts]
-        } else if let Some(root) = git_root(opts.cwd) {
-            let repo_prompts = root.join("prompts");
-            if repo_prompts.is_dir() {
-                vec![repo_prompts]
-            } else {
-                vec![opts.cwd.to_path_buf()]
-            }
+        let repo_prompts = root.join("prompts");
+        vec![if local_prompts.is_dir() {
+            local_prompts
+        } else if repo_prompts.is_dir() {
+            repo_prompts
         } else {
-            vec![opts.cwd.to_path_buf()]
-        }
+            opts.cwd.to_path_buf()
+        }]
     } else {
         plan.operands.iter().map(std::path::PathBuf::from).collect()
     };
@@ -1106,6 +1096,10 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             return 2;
         }
     };
+
+    for warning in &report.warnings {
+        write_stderr_safe(&format!("{warning}\n"));
+    }
 
     if json {
         let payload = serde_json::json!({

@@ -1,0 +1,208 @@
+{
+  "entry_path": "prompts/cli/prompt-draw.prompt.md",
+  "initial_world": {
+    "files": {
+      "/fresh/prompts/cli/status.prompt.md": {
+        "kind": "file",
+        "content": "# Status\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `status` | `{ path: text }` | `{ ready: bool }` |\n\n</details>\n"
+      },
+      "/fresh/examples/demo/start.prompt.md": {
+        "kind": "file",
+        "content": "# Start\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `status` | `{ path: text }` | `{ ready: bool }` |\n\n</details>\n"
+      },
+      "/migration/pdd.json": {"kind": "file", "content": "{}"},
+      "/migration/.pdd/.gitignore": {"kind": "file", "content": "*\r\n"},
+      "/migration/prompts/cli/status.prompt.md": {
+        "kind": "file",
+        "content": "# Status\n\n![Inputs, outputs and dependencies of cli/status](status.prompt.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `status` | `{ path: text }` | `{ ready: bool }` |\n\n</details>\n"
+      },
+      "/migration/prompts/cli/status.prompt.svg": {"kind": "file", "content": "<svg xmlns=\"http://www.w3.org/2000/svg\"/>\n"},
+      "/missing/prompts/cli/status.prompt.md": {
+        "kind": "file",
+        "content": "# Status\n\n![Inputs, outputs and dependencies of cli/status](../../.pdd/cards/cli/status.prompt.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `status` | `{ path: text }` | `{ ready: bool }` |\n\n</details>\n"
+      },
+      "/ignored/prompts/cli/status.prompt.md": {
+        "kind": "file",
+        "content": "# Status\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `status` | `{ path: text }` | `{ ready: bool }` |\n\n</details>\n"
+      },
+      "/ignored/.gitignore": {"kind": "file", "content": ".pdd/cards/\n"}
+    },
+    "peer_calls": []
+  },
+  "simulation": {
+    "fs.read": "kv.get(/files, key=/path)",
+    "fs.write": "kv.put(/files, key=/path, value=/file)",
+    "git_index.tracked": {
+      "action": "fixture.lookup",
+      "cases": [{"args": {"path": "/migration/prompts/cli/status.prompt.svg"}, "result": {"tracked": true}}]
+    },
+    "git.move": "kv.put(/files, key=/from, value=/file)",
+    "directories.walk": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "/fresh"},
+          "result": {"paths": ["/fresh/examples/demo/start.prompt.md", "/fresh/prompts/cli/status.prompt.md"]}
+        },
+        {
+          "args": {"path": "/fresh/examples/demo/start.prompt.md"},
+          "result": {"paths": ["/fresh/examples/demo/start.prompt.md"]}
+        },
+        {
+          "args": {"path": "/migration/prompts/cli/status.prompt.md"},
+          "result": {"paths": ["/migration/prompts/cli/status.prompt.md"]}
+        },
+        {
+          "args": {"path": "/missing/prompts/cli/status.prompt.md"},
+          "result": {"paths": ["/missing/prompts/cli/status.prompt.md"]}
+        },
+        {
+          "args": {"path": "/ignored/prompts/cli/status.prompt.md"},
+          "result": {"paths": ["/ignored/prompts/cli/status.prompt.md"]}
+        },
+        {"args": {"path": "/migration/.pdd/cards"}, "result": {"paths": []}},
+        {"args": {"path": "/missing/.pdd/cards"}, "result": {"paths": []}},
+        {"args": {"path": "/fresh/.pdd/cards"}, "result": {"paths": []}},
+        {"args": {"path": "/ignored/.pdd/cards"}, "result": {"paths": []}}
+      ]
+    },
+    "arch-graph.derive_arch_graph": {"action": "port.write", "world_pointer": "/peer_calls", "result_template": null},
+    "story-lint.lint_story": {"action": "port.write", "world_pointer": "/peer_calls", "result_template": null},
+    "scenario-compile.compileScenario": {"action": "port.write", "world_pointer": "/peer_calls", "result_template": null},
+    "scenario-hygiene.evaluateScenarioHygiene": {"action": "port.write", "world_pointer": "/peer_calls", "result_template": null},
+    "file-owner.find_test_prompt_violations": {"action": "port.write", "world_pointer": "/peer_calls", "result_template": null},
+    "svg-layout.collect_svg_layout_findings": {"action": "port.write", "world_pointer": "/peer_calls", "result_template": null},
+    "git.exec": "port.write(/peer_calls)",
+    "local_files.move": "kv.put(/files, key=/from, value=/file)",
+    "git_ignore.check": {
+      "action": "fixture.lookup",
+      "cases": [
+        {"args": {"path": "/fresh/.pdd/cards/"}, "result": {"ignored": false}},
+        {"args": {"path": "/migration/.pdd/cards/"}, "result": {"ignored": false}},
+        {"args": {"path": "/ignored/.pdd/cards/"}, "result": {"ignored": true}}
+      ]
+    },
+    "lint_files.walk": {
+      "action": "fixture.lookup",
+      "cases": [{"args": {"path": "/missing"}, "result": {"paths": ["/missing/prompts/cli/status.prompt.md"]}}]
+    }
+  },
+  "steps": [
+    {
+      "id": "generate",
+      "op": "draw_paths_in",
+      "input": {"cwd": "/fresh", "paths": [], "check": false, "theme": "auto"},
+      "checks": {
+        "1": [
+          ["result", "/written", "=", 1],
+          ["result", "/cards/0/svg_path", "=", "/fresh/.pdd/cards/cli/status.prompt.svg"],
+          [
+            "world",
+            "/files/~1fresh~1prompts~1cli~1status.prompt.md/content",
+            "contains",
+            "![Inputs, outputs and dependencies of cli/status](../../.pdd/cards/cli/status.prompt.svg)"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "generate-explicit-example",
+      "op": "draw_paths_in",
+      "input": {
+        "cwd": "/fresh",
+        "paths": ["/fresh/examples/demo/start.prompt.md"],
+        "check": false,
+        "theme": "auto"
+      },
+      "checks": {
+        "1": [["result", "/cards/0/svg_path", "=", "/fresh/.pdd/cards/examples/demo/start.prompt.svg"]]
+      }
+    },
+    {
+      "id": "migrate",
+      "op": "draw_paths_in",
+      "input": {"cwd": "/outside", "paths": ["/migration/prompts/cli/status.prompt.md"], "check": false, "theme": "auto"},
+      "checks": {
+        "2": [
+          ["result", "/ok", "=", true],
+          ["result", "/cards/0/svg_path", "=", "/migration/.pdd/cards/cli/status.prompt.svg"],
+          ["calls", "git.move", "=", 1],
+          ["calls", "local_files.move", "=", 0],
+          [
+            "world",
+            "/files/~1migration~1prompts~1cli~1status.prompt.md/content",
+            "contains",
+            "![Inputs, outputs and dependencies of cli/status](../../.pdd/cards/cli/status.prompt.svg)"
+          ],
+          ["world", "/files/~1migration~1prompts~1cli~1status.prompt.svg/kind", "=", "missing"]
+        ],
+        "6": [
+          [
+            "world",
+            "/files/~1migration~1.pdd~1.gitignore/content",
+            "=",
+            "*\r\n!/cards/\r\n!/cards/**\r\n!/records/\r\n!/records/**\r\n!/live-test.md\r\n!.gitignore\r\n"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "check-migrated",
+      "op": "draw_paths_in",
+      "input": {"cwd": "/migration", "paths": ["/migration/prompts/cli/status.prompt.md"], "check": true, "theme": "auto"},
+      "checks": {
+        "3": [["result", "/ok", "=", true], ["result", "/cards/0/status", "=", "fresh"], ["calls", "fs.write", "=", 0]]
+      }
+    },
+    {
+      "id": "check-missing",
+      "op": "draw_paths_in",
+      "input": {"cwd": "/missing", "paths": ["/missing/prompts/cli/status.prompt.md"], "check": true, "theme": "auto"},
+      "checks": {
+        "3": [
+          ["result", "/ok", "=", false],
+          ["result", "/cards/0/status", "=", "missing"],
+          ["calls", "fs.write", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "hint-for-missing-card",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/missing",
+        "targets": ["/missing/prompts/cli/status.prompt.md"],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "with_preflight": false
+      },
+      "checks": {
+        "4": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/findings/0/code", "=", "prompt-card-missing"],
+          ["result", "/findings/0/message", "contains", "run pdd draw"]
+        ]
+      },
+      "entry_path": "prompts/cli/repo-hygiene-lint.prompt.md"
+    },
+    {
+      "id": "warn-ignored",
+      "op": "draw_paths_in",
+      "input": {"cwd": "/ignored", "paths": ["/ignored/prompts/cli/status.prompt.md"], "check": false, "theme": "auto"},
+      "checks": {
+        "5": [
+          ["result", "/ok", "=", true],
+          [
+            "result",
+            "/warnings/0",
+            "=",
+            "Warning: Git ignores .pdd/cards/; update your Git ignore rules so prompt cards can be committed."
+          ],
+          ["result", "/cards/0/svg_path", "=", "/ignored/.pdd/cards/cli/status.prompt.svg"],
+          ["world", "/files/~1ignored~1.gitignore/content", "=", ".pdd/cards/\n"]
+        ]
+      }
+    }
+  ]
+}

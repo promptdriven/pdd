@@ -378,15 +378,8 @@ pub fn prepare_cloud_step_execution(
 
     if provider == "codex" {
         let scrub = |env: &mut BTreeMap<String, String>| {
-            for k in [
-                "OPENAI_API_KEY",
-                "CODEX_API_KEY",
-                "CODEX_ACCESS_TOKEN",
-                "CODEX_CONNECTORS_TOKEN",
-                "OPENAI_BASE_URL",
-                "PDD_CODEX_GATEWAY_GRANT",
-            ] {
-                env.remove(k);
+            for &key in pdd_infra::redact::CODEX_CHILD_ENV_KEYS {
+                env.remove(key);
             }
         };
         if lease.get("delivery_mode").and_then(Value::as_str) == Some("gateway_grant") {

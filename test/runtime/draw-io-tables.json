@@ -1,0 +1,98 @@
+{
+  "entry_path": "prompts/cli/prompt-draw.prompt.md",
+  "initial_world": {"writes": {}},
+  "simulation": {
+    "fs.read": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "prompts/demo.prompt.md"},
+          "result": {
+            "text": "# Demo\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Summary |\n|---|---|---|---|\n| `read_room` | `{ room_id: string, board_seq?: integer or null, day_consent_requests?: array<open object> or null } (from room_state_record)` | `{ closed_at: string or null }` | Read one room. |\n| `summarize` | `{ summary: { agree: int, note?: text }, filter: \"a, b: c\", pairs: Map<string, int> }` | { receipt?: [ProveReceipt](../contracts/lint-and-prove.md#provereceipt) } | |\n| `render` | `{ lease, env }` | `{ cwd, paths: text[], out_dir? }` | |\n\n</details>\n",
+            "content": "# Demo\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Summary |\n|---|---|---|---|\n| `read_room` | `{ room_id: string, board_seq?: integer or null, day_consent_requests?: array<open object> or null } (from room_state_record)` | `{ closed_at: string or null }` | Read one room. |\n| `summarize` | `{ summary: { agree: int, note?: text }, filter: \"a, b: c\", pairs: Map<string, int> }` | { receipt?: [ProveReceipt](../contracts/lint-and-prove.md#provereceipt) } | |\n| `render` | `{ lease, env }` | `{ cwd, paths: text[], out_dir? }` | |\n\n</details>\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/plain.prompt.md"},
+          "result": {
+            "text": "# Demo\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Summary |\n|---|---|---|---|\n| `explain` | Ready? | `{}` | |\n\n</details>\n",
+            "content": "# Demo\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Summary |\n|---|---|---|---|\n| `explain` | Ready? | `{}` | |\n\n</details>\n"
+          }
+        },
+        {"args": {"path": "prompts/demo.prompt.svg"}, "result": {"content": "<svg/>", "text": "<svg/>"}}
+      ]
+    },
+    "fs.walk": {"action": "fixture.lookup", "cases": [{"args": {}, "result": {"files": ["prompts/demo.prompt.md", "prompts/plain.prompt.md"]}}]},
+    "fs.write": "blob.write(/writes)"
+  },
+  "steps": [
+    {
+      "id": "load-structured",
+      "op": "load_prompt",
+      "input": {"path": "prompts/demo.prompt.md"},
+      "checks": {"1": [["result", "/outcome", "=", "loaded"]]}
+    },
+    {
+      "id": "render-structured",
+      "op": "render_model",
+      "input": {"model": {"$step": "load-structured#/model"}, "theme": "auto"},
+      "checks": {
+        "1": [
+          ["result", "/metrics/width", "<=", 1120],
+          ["result", "/svg", "contains", "room_id"],
+          ["result", "/svg", "contains", "board_seq"],
+          ["result", "/svg", "contains", "day_consent_requests"],
+          ["result", "/svg", "contains", "from room_state_record"],
+          ["result", "/svg", "contains", "1 req · 2 opt"],
+          ["result", "/svg", "contains", "OPTIONAL (2)"],
+          ["result", "/svg", "contains", "str or null"],
+          ["result", "/svg", "not_contains", "board_seq?"],
+          ["result", "/svg", "not_contains", "+N more"]
+        ],
+        "2": [
+          ["result", "/metrics/crossings", "=", 0],
+          ["result", "/svg", "contains", "summary"],
+          ["result", "/svg", "contains", "↳"],
+          ["result", "/svg", "contains", "note"],
+          ["result", "/svg", "contains", "a, b: c"],
+          ["result", "/svg", "contains", "Map&lt;string, int&gt;"],
+          ["result", "/svg", "not_contains", "note?"]
+        ],
+        "3": [
+          ["result", "/svg", "contains", "Read one room."],
+          ["result", "/svg", "contains", "ProveReceipt"],
+          ["result", "/svg", "not_contains", "CONTRACTS"]
+        ],
+        "4": [
+          ["result", "/metrics/width", ">", 920],
+          ["result", "/svg", "contains", "2 req"],
+          ["result", "/svg", "contains", "lease"],
+          ["result", "/svg", "contains", "env"],
+          ["result", "/svg", "contains", "cwd"],
+          ["result", "/svg", "contains", "paths"],
+          ["result", "/svg", "contains", "out_dir"],
+          ["result", "/svg", "contains", "OPTIONAL (1)"]
+        ],
+        "5": [["result", "/problems", "=", []], ["result", "/metrics/crossings", "=", 0]]
+      }
+    },
+    {
+      "id": "load-plain",
+      "op": "load_prompt",
+      "input": {"path": "prompts/plain.prompt.md"},
+      "checks": {"4": [["result", "/outcome", "=", "loaded"]]}
+    },
+    {
+      "id": "render-plain",
+      "op": "render_model",
+      "input": {"model": {"$step": "load-plain#/model"}, "theme": "auto"},
+      "checks": {"4": [["result", "/metrics/width", "=", 920], ["result", "/svg", "contains", "Ready?"], ["result", "/svg", "contains", "{}"]]}
+    },
+    {
+      "id": "check-existing-card",
+      "op": "draw_paths_in",
+      "input": {"cwd": "/work", "paths": ["prompts/demo.prompt.md"], "theme": "auto", "check": true},
+      "checks": {"5": [["result", "/ok", "=", false], ["result", "/stale", "=", 1], ["result", "/written", "=", 0], ["calls", "fs.write", "=", 0]]}
+    }
+  ]
+}

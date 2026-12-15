@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/infra-fs-safe.prompt.md
+
 use crate::path::{is_canonical_repo_path, sanitize_one_line};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Read;
@@ -103,7 +105,7 @@ fn metadata_uid(meta: &fs::Metadata) -> u32 {
     }
 }
 
-fn metadata_mode(meta: &fs::Metadata) -> u32 {
+pub(crate) fn metadata_mode(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         meta.permissions().mode() & 0o777

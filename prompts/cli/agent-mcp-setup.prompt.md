@@ -9,7 +9,7 @@ Editing an agent's config file without consent, following a hostile symlink, or 
 - Limits: Codex and Gemini entries set a 600-second tool timeout; newly created files use mode `0600` inside `0700` parent folders.
 - When it says no: it isolates the failing agent, keeps healthy agents working, and exits with `1` on conflicts or malformed files.
 
-![Inputs, outputs and dependencies of cli/agent-mcp-setup](agent-mcp-setup.prompt.svg)
+![Inputs, outputs and dependencies of cli/agent-mcp-setup](../../.pdd/cards/cli/agent-mcp-setup.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -72,7 +72,7 @@ Previews planned edits, asks for explicit consent when required, and writes each
 
 **Consent requires an explicit `y` in interactive mode or `--yes`, and every write rechecks symlink safety and unchanged original bytes first.**
 
-The preview prints one compact `~/` line per agent. Changes apply without prompting only when `yes` is `true` or `update_only` is `true`. In a non-interactive run without `yes`, setup skips writes cleanly and exits `0`. In an interactive run without `yes`, setup asks `[y/N/d]`: answering `d` or `details` prints the exact raw JSON and TOML diffs, then `Only the PDD server is approved to run on your intent.`, adding `Claude Code keeps its normal tool approval controls.` only when Claude Code is one of the planned configs, and asks `[y/N]`, accepting only trimmed case-insensitive `y` (empty Enter and EOF decline). New files get mode `0600` (existing files keep their mode) inside `0700` parent folders. The command exits `0` when all eligible updates succeed or were declined cleanly, and `1` when any agent hits a conflict, parse error, or write error.
+The preview prints one compact `~/` line per agent. Changes apply without prompting only when `yes` is `true` or `update_only` is `true`. In a non-interactive run without `yes`, setup keeps all agent MCP configs read-only, prints ``PDD MCP registration skipped in non-interactive mode. No config change. Run `pdd setup --yes` to apply these MCP config updates.``, and exits `0`. In an interactive run without `yes`, setup asks `[y/N/d]`: answering `d` or `details` prints the exact raw JSON and TOML diffs, then `Only the PDD server is approved to run on your intent.`, adding `Claude Code keeps its normal tool approval controls.` only when Claude Code is one of the planned configs, and asks `[y/N]`, accepting only trimmed case-insensitive `y` (empty Enter and EOF decline). New files get mode `0600` (existing files keep their mode) inside `0700` parent folders. The command exits `0` when all eligible updates succeed or were declined cleanly, and `1` when any agent hits a conflict, parse error, or write error.
 
 For example: Alex runs `pdd setup` interactively and presses Enter at `[y/N/d]`; nothing is written and `exit_code` is `0`.
 

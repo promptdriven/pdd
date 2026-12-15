@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="962" height="485" viewBox="0 0 962 485" role="img"><title>Inputs, outputs and dependencies of cli/test-ergonomics</title><style>.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.s3{stroke:#99F6E4}.sf{stroke:#BFDBFE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.s3{stroke:#115E59}.sf{stroke:#1E3A8A}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="961" height="484" rx="12" class="f14 s1a"/>
+<rect x="349.08" y="23" width="308" height="315" rx="10" class="f10" opacity="0.07"/>
+<rect x="348.08" y="20" width="310" height="315" rx="10" class="f1g s1b"/>
+<path d="M348.08 56V30A10 10 0 0 1 358.08 20H648.08A10 10 0 0 1 658.08 30V56Z" class="f10"/>
+<line x1="348.08" y1="213" x2="658.08" y2="213" class="s1a"/>
+<line x1="348.08" y1="259" x2="658.08" y2="259" class="s1a"/>
+<rect x="30.48" y="66" width="279.6" height="137" rx="7" class="f1h"/>
+<path d="M30.48 90V73A7 7 0 0 1 37.48 66H303.08A7 7 0 0 1 310.08 73V90Z" class="f1j"/>
+<line x1="30.48" y1="90" x2="310.08" y2="90" class="s1b"/>
+<rect x="30.48" y="90" width="279.6" height="22" class="f1h"/>
+<rect x="30.48" y="112" width="279.6" height="22" class="f1i"/>
+<rect x="30.48" y="134" width="279.6" height="22" class="f1h"/>
+<rect x="30.48" y="156" width="279.6" height="22" class="f1i"/>
+<path d="M30.48 178H310.08V196A7 7 0 0 1 303.08 203H37.48A7 7 0 0 1 30.48 196Z" class="f1h"/>
+<rect x="30.48" y="66" width="279.6" height="137" rx="7" fill="none" class="s1b"/>
+<rect x="30.48" y="223" width="279.6" height="26" rx="6" class="f1e s1b"/>
+<rect x="30.48" y="269" width="279.6" height="56" rx="6" class="f1e s1b"/>
+<rect x="696.08" y="66" width="235.44" height="137" rx="7" class="f1g"/>
+<path d="M696.08 90V73A7 7 0 0 1 703.08 66H924.52A7 7 0 0 1 931.52 73V90Z" class="f1m"/>
+<line x1="696.08" y1="90" x2="931.52" y2="90" class="s1b"/>
+<rect x="696.08" y="90" width="235.44" height="22" class="f1g"/>
+<rect x="696.08" y="112" width="235.44" height="22" class="f1l"/>
+<rect x="696.08" y="134" width="235.44" height="22" class="f1g"/>
+<rect x="696.08" y="156" width="235.44" height="22" class="f1l"/>
+<path d="M696.08 178H931.52V196A7 7 0 0 1 924.52 203H703.08A7 7 0 0 1 696.08 196Z" class="f1g"/>
+<rect x="696.08" y="66" width="235.44" height="137" rx="7" fill="none" class="s1b"/>
+<rect x="696.08" y="223" width="235.44" height="26" rx="6" class="f1g s1b"/>
+<rect x="696.08" y="284" width="235.44" height="26" rx="6" class="f1g s1b"/>
+<rect x="303.08" y="365" width="400" height="100" rx="10" class="f1g s1b"/>
+<rect x="425.38" y="377" width="188.48" height="26" rx="13" class="fe sf"/>
+<circle cx="439.38" cy="390" r="8" class="fd"/>
+<line x1="303.08" y1="415" x2="703.08" y2="415" class="s1a"/>
+<rect x="425.38" y="427" width="144.32" height="26" rx="13" class="f2 s3"/>
+<circle cx="439.38" cy="440" r="8" class="f1"/>
+<g fill="none" stroke-width="1.5">
+<path d="M310.08 134.5H340.08M310.08 236H340.08M310.08 297H340.08M658.08 134.5H688.08M658.08 236H688.08M658.08 297H688.08M503.08 335V357" class="s1d"/>
+</g>
+<path d="M347.08 134.5l-8 -5v10zM347.08 236l-8 -5v10zM347.08 297l-8 -5v10zM503.08 364l-5 -8h10zM695.08 134.5l-8 -5v10zM695.08 236l-8 -5v10zM695.08 297l-8 -5v10z" class="f1d"/>
+<circle cx="310.08" cy="134.5" r="3" class="f1d"/>
+<circle cx="310.08" cy="236" r="3" class="f1d"/>
+<circle cx="310.08" cy="297" r="3" class="f1d"/>
+<circle cx="658.08" cy="134.5" r="3" class="f1d"/>
+<circle cx="658.08" cy="236" r="3" class="f1d"/>
+<circle cx="658.08" cy="297" r="3" class="f1d"/>
+<circle cx="503.08" cy="335" r="3" class="f1d"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11.5" text-anchor="end" class="f12"><text x="642.08" y="43">3 operations</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="362.08" y="131">1</text><text x="362.08" y="240.5">2</text><text x="362.08" y="301.5">3</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="30.48" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="696.08" y="43">OUTPUTS</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="300.08" y="81.5">5 req</text><text x="921.52" y="81.5">5 req</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="319.08" y="394">PROMPTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="439.38" y="393.5">P</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="319.08" y="444">CONTRACTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="439.38" y="443.5">C</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="364.08" y="43">cli/test-ergonomics</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="384.08" y="131">classify_targeted_scenario_</text><text x="384.08" y="147">criteria</text><text x="384.08" y="240.5">scenario_checked_criterion_ids</text><text x="384.08" y="301.5">preflight_authored_suites</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="41.48" y="105">explicit_scenario_paths</text><text x="41.48" y="127">target_test_path</text><text x="41.48" y="149">story_criteria_ids</text><text x="41.48" y="171">own_checked_ids</text><text x="41.48" y="193">sibling_checked_ids</text><text x="707.08" y="105">is_targeted_slice</text><text x="707.08" y="127">own_checked_count</text><text x="707.08" y="149">sibling_covered_ids</text><text x="707.08" y="171">uncovered_ids</text><text x="707.08" y="193">can_pass_as_targeted_slice</text></g>
+<g font-size="11.5" class="f13"><text x="41.48" y="240">A compiled scenario document</text><text x="41.48" y="286">Discovered project, selected tests,</text><text x="41.48" y="301">explicit-selection predicate, union</text><text x="41.48" y="316">flag, preflight cache</text><text x="707.08" y="240">Set of criterion IDs</text><text x="707.08" y="301">{files, stories} problem maps</text></g>
+<g font-size="11.5" class="fh"><text x="453.38" y="394">cli/test-selection</text></g>
+<g font-size="11.5" class="f5"><text x="453.38" y="444">ScenarioSpec</text></g>
+</g>
+</svg>

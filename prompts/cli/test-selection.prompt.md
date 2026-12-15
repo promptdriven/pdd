@@ -9,7 +9,7 @@ Large repositories hold many non-PDD JSON fixtures and tooling configs alongside
 - Limits: matches Stories by filename up to the `10 MB` / `10,000`-file upload limit, caps empty-suite hints at `5` lines, and caps reverse-import dispatcher hubs at `>= 12` imports.
 - When it says no: `whyNoTests` says no with `unbound_port` if workspace filtering is unbound, ambiguous pairs report both conflicting paths or Stories, and unsafe diffs fall back to `mode: "full"`.
 
-![Inputs, outputs and dependencies of cli/test-selection](test-selection.prompt.svg)
+![Inputs, outputs and dependencies of cli/test-selection](../../.pdd/cards/cli/test-selection.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

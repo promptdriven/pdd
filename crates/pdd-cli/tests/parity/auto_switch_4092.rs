@@ -327,6 +327,7 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
         .env("HOME", &setup_home)
         .env_remove("XDG_CONFIG_HOME")
         .env("PDD_STATE_DIR", &setup_state)
+        .env("PDD_RUNTIME_CLIENT_NO_INSTALL", "1")
         .env("PDD_NO_UPDATE_CHECK", "1")
         .output()
         .unwrap();

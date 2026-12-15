@@ -9,7 +9,7 @@ Guessing ownership from filenames or prose comments creates false links and send
 - Limits: reads only complete lines inside the first 4,096 UTF-8 bytes (skipping lines over 1,100 characters) in files that can hold an owner comment.
 - When it says no: exits `2` outside a Git repository (`git_required`) or when a requested path falls outside the repo (`path_outside_repo`).
 
-![Inputs, outputs and dependencies of cli/file-owner](file-owner.prompt.svg)
+![Inputs, outputs and dependencies of cli/file-owner](../../.pdd/cards/cli/file-owner.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

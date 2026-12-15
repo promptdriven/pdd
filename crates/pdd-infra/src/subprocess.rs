@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/infra-subprocess.prompt.md
+
 use crate::redact::scrub_child_env;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -140,25 +142,14 @@ fn read_bounded<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<V
     })
 }
 
-fn spawn_isolated_child(
-    bin: &str,
-    args: &[String],
-    cwd: &Path,
-    env: &BTreeMap<String, String>,
-    pipe_stdin: bool,
-) -> io::Result<std::process::Child> {
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env)
-        .stdin(if pipe_stdin {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+fn spawn_isolated_child(mut cmd: Command, pipe_stdin: bool) -> io::Result<std::process::Child> {
+    cmd.stdin(if pipe_stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     #[cfg(unix)]
     cmd.process_group(0);
     cmd.spawn()
@@ -218,8 +209,19 @@ fn run_command_impl(
     stdin_data: Option<&[u8]>,
     timeout_ms: u64,
 ) -> ExecResult {
+    let mut cmd = Command::new(bin);
+    cmd.args(args).current_dir(cwd).env_clear().envs(env);
+    run_prepared_command(cmd, stdin_data, timeout_ms)
+}
+
+/// Run a configured command with bounded capture, isolated process group and timeout.
+pub fn run_prepared_command(
+    cmd: Command,
+    stdin_data: Option<&[u8]>,
+    timeout_ms: u64,
+) -> ExecResult {
     let started = Instant::now();
-    let mut child = match spawn_isolated_child(bin, args, cwd, env, stdin_data.is_some()) {
+    let mut child = match spawn_isolated_child(cmd, stdin_data.is_some()) {
         Ok(c) => c,
         Err(err) => {
             let code = if err.kind() == io::ErrorKind::NotFound {
@@ -286,13 +288,12 @@ pub fn spawn_shell_isolated(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> io::Result<std::process::Child> {
-    spawn_isolated_child(
-        "/bin/sh",
-        &["-c".to_string(), command.to_string()],
-        cwd,
-        env,
-        false,
-    )
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", command])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env);
+    spawn_isolated_child(cmd, false)
 }
 
 /// Send SIGTERM (or SIGKILL when `force_kill` is true) to a process group led by `pid`.

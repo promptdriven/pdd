@@ -2,14 +2,14 @@
 
 Plans, previews, and writes the managed Prompt Space instruction block in repository `AGENTS.md` (and `CLAUDE.md` when present or Claude Code is detected) or user-global agent instruction files, updates `.gitattributes` for generated prompt cards, and detects the repository's language and test command.
 
-Coding agents follow Prompt Space rules only when their repository or global instruction files say so. Checking symlinks, markers, and concurrent edits before writing ensures PDD never damages existing instructions, never touches `.gitignore`, and never copies skills into a repository.
+Coding agents follow Prompt Space rules only when their repository or global instruction files say so. Checking symlinks, markers, and concurrent edits before writing ensures PDD never damages existing instructions, preserves the root `.gitignore`, and never copies skills into a repository.
 
 **In short**
 - Starts when a person runs `pdd init`, confirms the interactive repository step in `pdd setup`, or turns on the global Prompt Space default in `pdd setup` Step 5 (at any access status).
-- Limits: edits only the `<!-- pdd:start -->` to `<!-- pdd:end -->` span in regular files (new files use mode `0644`) and appends `*.prompt.svg linguist-generated=true` to `.gitattributes` when absent.
+- Limits: edits only the `<!-- pdd:start -->` to `<!-- pdd:end -->` span in regular files (new files use mode `0644`) and marks `.pdd/cards/**` and `*.prompt.svg` as generated in `.gitattributes`.
 - When it says no: unsafe targets, malformed markers, or concurrent edits after preview stop repository writes. A global file error leaves other agent files eligible for updates.
 
-![Inputs, outputs and dependencies of cli/project-setup](project-setup.prompt.svg)
+![Inputs, outputs and dependencies of cli/project-setup](../../.pdd/cards/cli/project-setup.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -42,11 +42,11 @@ Coding agents follow Prompt Space rules only when their repository or global ins
 
 ## Initializing a repository with Nora
 
-Nora runs `pdd init` inside her TypeScript repository `~/work/billing` on a laptop with Claude Code installed. The module finds the Git worktree root, detects `typescript` and `pnpm test`, and targets both `AGENTS.md` and `CLAUDE.md`. Because `AGENTS.md` already has team rules with `LF` endings, it appends one blank line followed by the 4-line `<!-- pdd:start -->` block without disturbing any existing line. It creates `CLAUDE.md` with mode `0644`, appends `*.prompt.svg linguist-generated=true` to `.gitattributes`, and leaves `.gitignore` and global skills untouched. Running `pdd init` a second time matches byte for byte and writes nothing.
+Nora runs `pdd init` inside her TypeScript repository `~/work/billing` on a laptop with Claude Code installed. The module finds the Git worktree root, detects `typescript` and `pnpm test`, and targets both `AGENTS.md` and `CLAUDE.md`. Because `AGENTS.md` already has team rules with `LF` endings, it appends one blank line followed by the 4-line `<!-- pdd:start -->` block without disturbing any existing line. It creates `CLAUDE.md` with mode `0644`, marks `.pdd/cards/**` and `*.prompt.svg` as generated in `.gitattributes`, and leaves the root `.gitignore` and global skills untouched. Running `pdd init` a second time matches byte for byte and writes nothing.
 
 ## The Prompt Space instruction block and target safety
 
-**Every repository write touches only regular files inside the resolved project root and never creates `pdd.json`, edits `.gitignore`, installs skills, or edits MCP config.**
+**Every repository write touches only regular files inside the resolved project root and never creates `pdd.json`, edits the root `.gitignore`, installs skills, or edits MCP config.**
 
 The canonical instruction block (`PDD_BLOCK`, shared between `pdd init` and the global Prompt Space default in `pdd setup`) contains:
 
@@ -96,6 +96,10 @@ It says no when:
 
 Applies the canonical repository instruction block and `.gitattributes` rule directly for `pdd init`, returning worktree status, detected stack, and written files.
 
+`.gitattributes` gets `.pdd/cards/** linguist-generated=true eol=lf` and `*.prompt.svg linguist-generated=true eol=lf` when their respective generated rules are absent. Existing rules stay in place.
+
+`pdd init` upgrades an existing generated `.pdd/.gitignore` that contains just `*` or `*`, `!/cards/` and `!/cards/**`. It recognizes and preserves LF or CRLF. The updated rules are `*`, `!/cards/`, `!/cards/**`, `!/records/`, `!/records/**`, `!/live-test.md` and `!.gitignore`, in that order. A missing file stays absent. A customized file stays untouched, and the command prints `Warning: .pdd/.gitignore has custom rules and was left unchanged.`
+
 **Untouched files stay unmodified, and writes never escape the resolved project root.**
 
 It says no when:
@@ -126,6 +130,6 @@ Each failed target is reported in `errors` with its configured path and its own 
 | A file or its path changes after validation | `instruction file changed during setup` | Close other writers for this file and retry. |
 | The file cannot be read or written | `io_error` | Fix the reported directory, path, or permissions. |
 
-The global diagnostic reports the exact configured path with the reason and fix. It directs the person back to `pdd setup --prompt-space`.
+Each structured error returns the exact reason and fix shown in the table. The calling setup command displays the configured path, reason, and fix, with `Rerun: pdd setup --prompt-space` on a separate line.
 
 For example: when only `codex` is detected, `apply_global_prompt_space_default` creates or updates `~/.codex/AGENTS.md` and never touches `~/.claude/CLAUDE.md` or `~/.gemini/GEMINI.md`.

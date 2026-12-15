@@ -636,25 +636,38 @@ pub struct StateUpdate {
     pub managed_claude_token_hashes: Option<Vec<String>>,
 }
 
+fn saved_active_entry<'a>(
+    raw: &'a Map<String, Value>,
+    provider: &str,
+) -> Option<&'a Map<String, Value>> {
+    let entry = raw.get("active")?.as_object()?.get(provider)?.as_object()?;
+    entry
+        .get("account_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    Some(entry)
+}
+
+/// Returns the stored selection before filling any display defaults.
+pub(crate) fn read_saved_active_entry(
+    env: &BTreeMap<String, String>,
+    provider: &str,
+) -> Option<Map<String, Value>> {
+    let raw = read_json_object_quiet(&accounts_state_path(env))?;
+    saved_active_entry(&raw, provider).cloned()
+}
+
 pub fn read_cloud_accounts_state(env: &BTreeMap<String, String>) -> CloudAccountsState {
     let Some(raw) = read_json_object_quiet(&accounts_state_path(env)) else {
         return CloudAccountsState::empty();
     };
     let mut active = Map::new();
-    if let Some(active_obj) = raw.get("active").and_then(Value::as_object) {
-        for provider in CLOUD_PROVIDERS {
-            if let Some(entry) = active_obj.get(*provider).and_then(Value::as_object) {
-                if entry
-                    .get("account_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-                {
-                    active.insert(
-                        (*provider).to_string(),
-                        normalize_active_entry(provider, entry),
-                    );
-                }
-            }
+    for provider in CLOUD_PROVIDERS {
+        if let Some(entry) = saved_active_entry(&raw, provider) {
+            active.insert(
+                (*provider).to_string(),
+                normalize_active_entry(provider, entry),
+            );
         }
     }
     let mut provider_set: Vec<String> = Vec::new();

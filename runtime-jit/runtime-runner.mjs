@@ -9,6 +9,7 @@ import fs, {
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
+import { createInterface } from 'node:readline/promises';
 import { Transform } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -240,7 +241,9 @@ function acquireRefreshLock(baseDir) {
         const parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
         stale = !isPidAlive(parsed?.pid) || ageMs > LOCK_STALE_MS;
       } catch {
-        stale = true;
+        // A concurrent installer may still be writing the lock metadata.
+        try { stale = Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS; }
+        catch { return null; }
       }
       if (!stale) return null;
       try { unlinkSync(lockPath); } catch { return null; }
@@ -266,7 +269,7 @@ export function refreshManagedRuntimeClient({ env = process.env, spec = null } =
     const res = spawnSync(
       npmBin,
       ['install', '--no-audit', '--no-fund', '--ignore-scripts', '--prefix', staging, effectiveSpec],
-      { encoding: 'utf8', env, timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] },
+      { encoding: 'utf8', env, windowsHide: true, timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     if (res.error || res.status !== 0) {
       return {
@@ -286,6 +289,13 @@ export function refreshManagedRuntimeClient({ env = process.env, spec = null } =
         reason: `Downloaded ${RUNTIME_CLIENT_PACKAGE_NAME}@${valid.version} exceeds supported ceiling (<${RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE}.0.0); upgrade pdd first.`,
         active: resolveRuntimeClientLocation(env),
       };
+    }
+    const hint = env.PDD_RUNTIME_CLIENT_HINT_VERSION;
+    if (hint && effectiveSpec === `${RUNTIME_CLIENT_PACKAGE_NAME}@${hint}`) {
+      const active = findManagedRuntimeClient(env);
+      if (valid.version !== hint || !isEligibleHint(hint, active?.version)) {
+        return { ok: false, skipped: true, reason: 'no eligible upgrade', active };
+      }
     }
     let swappedOld = false;
     if (existsSync(current)) {
@@ -324,6 +334,17 @@ export function extractServerHintFromJson(payload) {
   return parseSemver(candidate)?.raw ?? null;
 }
 
+function isEligibleHint(hint, active) {
+  const parsed = parseSemver(hint);
+  return parsed && /^2\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(hint)
+    && isWithinSemverCeiling(parsed)
+    && compareSemver(parsed, RUNTIME_CLIENT_MIN_VERSION) >= 0 && isHigherSemver(hint, active);
+}
+
+function isEnvTruthy(value) {
+  return value === '1' || (typeof value === 'string' && value.toLowerCase() === 'true');
+}
+
 export function createHintAwareFetch({
   activeVersion,
   env = process.env,
@@ -331,13 +352,19 @@ export function createHintAwareFetch({
 } = {}) {
   let triggered = false;
   const maybeTrigger = hint => {
-    if (triggered || !hint || env.PDD_RUNTIME_CLIENT_NO_BG_REFRESH === '1') return;
-    if (!isWithinSemverCeiling(hint) || !isHigherSemver(hint, activeVersion)) return;
+    if (
+      triggered
+      || !hint
+      || isEnvTruthy(env.PDD_RUNTIME_CLIENT_NO_BG_REFRESH)
+      || isEnvTruthy(env.PDD_RUNTIME_CLIENT_NO_INSTALL)
+    ) return;
+    if (!isEligibleHint(hint, activeVersion)) return;
     triggered = true;
     try {
       const child = spawn(process.execPath, [RUNNER_PATH, 'refresh-managed'], {
         env: { ...env, PDD_RUNTIME_CLIENT_HINT_VERSION: hint },
         detached: true,
+        windowsHide: true,
         stdio: 'ignore',
       });
       child.unref();
@@ -421,8 +448,8 @@ function parseProductDocsSimple(input) {
   return { product, ...product };
 }
 
-function createLiveLocalHost(env) {
-  const isTty = Boolean(process.stdin?.isTTY && process.stdout?.isTTY);
+function createLiveLocalHost(env, terminalOutput) {
+  const isTty = Boolean(process.stdin?.isTTY && (terminalOutput ?? process.stdout?.isTTY));
   const journalMem = new Map();
   return {
     readManifest: input => {
@@ -458,7 +485,19 @@ function createLiveLocalHost(env) {
         timedOut: res.error?.code === 'ETIMEDOUT',
       };
     },
-    confirm: async () => false,
+    async confirm({ binding_id, argv, signal }) {
+      if (!isTty || signal?.aborted) return { confirmed: false };
+      const reader = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
+      try {
+        const question = `Allow local write ${JSON.stringify(binding_id)} ${JSON.stringify(argv)}? [y/N]\n`;
+        const answer = await reader.question(question, { signal });
+        return { confirmed: /^(y|yes)$/i.test(answer.trim()) };
+      } catch {
+        return { confirmed: false };
+      } finally {
+        reader.close();
+      }
+    },
     randomUUID: () => randomUUID(),
     sleep: ms => new Promise(r => setTimeout(r, ms)),
     redact: text => String(text ?? ''),
@@ -610,7 +649,7 @@ export function namedCaseFiles(runtime, root) {
   };
 }
 
-export function namedCaseInput(runtime, compiled, input = process.stdin) {
+function scenarioNames(runtime, compiled) {
   const scenarios = [];
   for (const [path, text] of Object.entries(compiled)) {
     if (!path.endsWith('.json')) continue;
@@ -618,12 +657,21 @@ export function namedCaseInput(runtime, compiled, input = process.stdin) {
     const names = new Map((doc.criteria ?? []).filter(storyCriterionName).map(item => [storyCriterionName(item), item.id]));
     if (names.size) scenarios.push({ path, story: doc.story_path, names });
   }
-  if (!scenarios.length) return input;
+  return scenarios;
+}
+
+export function namedCaseInput(runtime, compiled, input = process.stdin, reload) {
+  let scenarios = scenarioNames(runtime, compiled);
+  if (!scenarios.length && !reload) return input;
   function rewrite(line) {
     try {
       const message = JSON.parse(line);
       const args = message.params?.arguments;
-      if (message.method !== 'tools/call' || message.params?.name !== 'try_save_case'
+      if (message.method !== 'tools/call') return line;
+      if (reload && ['try_open', 'try_save_case'].includes(message.params?.name)) {
+        scenarios = scenarioNames(runtime, reload());
+      }
+      if (message.params?.name !== 'try_save_case'
         || !args || args.pending_id !== undefined) return line;
       const selector = args.story?.replaceAll('\\', '/');
       const candidates = scenarios.filter(({ path, story }) => !selector || selector === story
@@ -1200,6 +1248,7 @@ export function buildHostPorts({
   activeVersion = null,
   clientVersion = null,
   liveLocal = false,
+  terminalOutput,
   runtimeMod = null,
   payloadOptions = null,
   payloadCwd = null,
@@ -1378,7 +1427,7 @@ export function buildHostPorts({
     parseProductDocuments: parseProductDocsSimple,
     parseProductWorldWriters: () => [],
     evidenceEligibility: () => ({ state: 'eligible' }),
-    ...(liveLocal ? { liveLocal: createLiveLocalHost(env) } : {}),
+    ...(liveLocal ? { liveLocal: createLiveLocalHost(env, terminalOutput) } : {}),
   };
   if (typeof runtimeMod?.captureSource === 'function') {
     // Wrap captureSource (without isDefaultCapture, because runtime-door.mjs directCapture
@@ -1576,7 +1625,14 @@ async function main() {
 
   if (command === 'refresh-managed') {
     const spec = resolveRefreshSpec({ env, spec: process.argv[3] || null });
-    const result = refreshManagedRuntimeClient({ env, spec });
+    let result = refreshManagedRuntimeClient({ env, spec });
+    // A daily install may hold the lock when a newer server hint arrives.
+    const deadline = Date.now() + 120_000;
+    while (env.PDD_RUNTIME_CLIENT_HINT_VERSION && result.reason === 'lock-busy'
+      && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      result = refreshManagedRuntimeClient({ env, spec });
+    }
     if (env.PDD_REFRESH_PRINT_JSON === '1') {
       process.stdout.write(JSON.stringify(result) + '\n');
     }
@@ -1599,9 +1655,7 @@ async function main() {
     payload = JSON.parse(env.PDD_RUNTIME_PAYLOAD);
   }
 
-  if (payload.compiled_scenarios) {
-    installCompiledScenarioOverlay(payload.compiled_scenarios);
-  }
+  let restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios);
 
   const { mod, located } = await loadRuntimeEntry(env);
   const liveLocal = Boolean(payload.options?.['--live-local']);
@@ -1610,6 +1664,7 @@ async function main() {
     activeVersion: located.version,
     clientVersion: payload.client_version ?? null,
     liveLocal,
+    terminalOutput: payload.terminal_output,
     runtimeMod: mod,
     payloadOptions: payload.options ?? null,
     payloadCwd: payload.cwd ?? process.cwd(),
@@ -1691,7 +1746,21 @@ async function main() {
 
   if (command === 'mcp') {
     if (payload.root && payload.compiled_scenarios && typeof mod.parseScenarioJson === 'function') {
-      ports.stdin = namedCaseInput(mod, payload.compiled_scenarios);
+      const reload = payload.snapshot_executable && (() => {
+        const snapshot = spawnSync(payload.snapshot_executable, ['mcp'], {
+          cwd: payload.root, env: { ...env, PDD_INTERNAL_MCP_SNAPSHOT: '1' },
+          encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30000,
+        });
+        restoreOverlay();
+        const documents = snapshot.status === 0 ? JSON.parse(snapshot.stdout) : {};
+        restoreOverlay = installCompiledScenarioOverlay(documents);
+        return documents;
+      });
+      ports.stdin = namedCaseInput(mod, payload.compiled_scenarios, process.stdin, reload);
+      if (reload && typeof mod.readTryOwner === 'function') {
+        // Re-read through the current overlay, retaining the client's drift checks.
+        ports.readTryOwner = (...args) => mod.readTryOwner(...args);
+      }
       if (typeof mod.applyPendingCaseWithHandoff === 'function' && typeof mod.stringifyScenarioJson === 'function') {
         ports.applyPendingCaseWithHandoff = (input, runtimePorts) =>
           mod.applyPendingCaseWithHandoff(input, { ...runtimePorts, files: namedCaseFiles(mod, payload.root) });

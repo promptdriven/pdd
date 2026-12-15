@@ -1400,6 +1400,7 @@ fn lint_native_only_inversion_svg_reference_delete_and_rename_replacement() {
     assert!(!r.stderr.contains("[broken-prompt-header]"), "{r:?}");
 }
 
+mod lint_graph;
 mod warning_limits;
 
 #[test]

@@ -9,7 +9,7 @@ An HTML screen can match every ID and label while silently dropping its styleshe
 - Limits: Euclidean RGB distance `<= 80` for canvas and `<= 90` for box fills, sibling gaps `>= 6px` in the reference, zero I/O and zero AI calls.
 - When it fails: lint returns sorted advisory warnings, and `--look` returns `passed: false` with `status: "look"` rows naming what dropped.
 
-![Inputs, outputs and dependencies of cli/screen-design-check](screen-design-check.prompt.svg)
+![Inputs, outputs and dependencies of cli/screen-design-check](../../.pdd/cards/cli/screen-design-check.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -72,13 +72,13 @@ Then, for each `ref` in `reference.boxes`, emit `part: "#<ref.id> look"` with `e
 
 Otherwise collect failures in this exact order:
 
-| # | Check | Rule to pass | Failure text |
+| # | Check | When it fails | Failure text |
 |---|---|---|---|
-| 1 | Paint | `hit.painted` is `true` | `unpainted box` |
-| 2 | Fill color | When `ref.fill` is non-null and differs from `reference.canvasColor` by `> 12`: skip on active/selected controls while `hit.painted` is `true`; else `hit.fill` within RGB distance `<= 90`, or non-null when `ref.stroke` is `null` and `ref.fill` differs from canvas by `> 40` | `color #<hex(hit.fill)>` or `missing fill` |
-| 3 | Dimensions | `hit.box.width` within `[max(12, ref.w * 0.5 - 12), ref.w * 1.8 + 24]` and same rule for height | `size <round(w)>×<round(h)>` |
-| 4 | Spacing | When a spacing target exists and its earlier box has a single visible match in `actual.boxes`, `actualGap` stays within `[min(2, gap * 0.25), max(gap * 3 + 24, 48)]` | `gap <round(actualGap)>px` |
+| 1 | Paint | `hit.painted` is `false` | `unpainted box` |
+| 2 | Fill color | Skip when `ref.fill` is `null`, when `reference.canvasColor` is non-null and within RGB distance `<= 12` of `ref.fill`, or on active/selected controls while `hit.painted` is `true`. Otherwise: fail with `color #<hex(hit.fill)>` when `hit.fill` is non-null and its RGB distance from `ref.fill` is `> 90`; or when `hit.fill` is `null`, fail with `missing fill` only when `ref.stroke` is `null` and `reference.canvasColor` is either `null` or more than `40` away from `ref.fill` (emit no fill failure when `hit.fill` is `null` and either `ref.stroke` is non-null or `ref.fill` is within `<= 40` of `reference.canvasColor`) | `color #<hex(hit.fill)>` or `missing fill` |
+| 3 | Dimensions | `hit.box.width` is outside `[max(12, ref.box.width * 0.5 - 12), ref.box.width * 1.8 + 24]`, or `hit.box.height` is outside `[max(12, ref.box.height * 0.5 - 12), ref.box.height * 1.8 + 24]` | `size <round(w)>×<round(h)>` |
+| 4 | Spacing | A spacing target exists, its earlier box has a single visible match in `actual.boxes`, and `actualGap` is outside `[min(2, gap * 0.25), max(gap * 3 + 24, 48)]` | `gap <round(actualGap)>px` |
 
-With zero failures, emit `status: "pass"` and `actual: "painted <round(w)>×<round(h)>[ #<hex(hit.fill)>][, gap <round(actualGap)>px]"`. With one or more failures, emit `status: "look"` and join the failure texts with `"; "`.
+With zero failures, emit `status: "pass"` and `actual: "painted <round(w)>×<round(h)>[ #<hex(hit.fill)>][, gap <round(actualGap)>px]"` (include the gap clause only when `actualGap` was measured). With one or more failures, emit `status: "look"` and join the recorded failure texts with `"; "`.
 
-For example: dropping the stylesheet turns the canvas to `#ffffff` and leaves `#balance-card` and `#entry-list` unpainted with `0px` gap, producing `passed: false` with `canvas #ffffff`, `unpainted box`, and `unpainted box; gap 0px`.
+For example: dropping the stylesheet turns the canvas to `#ffffff` and leaves `#balance-card` and `#entry-list` unpainted (`hit.painted` is `false`, `hit.fill` is `null`) with `0px` gap. Because both reference cards declare a non-null `stroke` and a `#1e293b` fill within `40` of the `#0f172a` canvas, neither records `missing fill`; the result is `passed: false` with `canvas #ffffff`, `unpainted box`, and `unpainted box; gap 0px`.

@@ -319,3 +319,55 @@ fn accounts_list_falls_back_to_saved_list_when_refresh_keeps_failing() {
         "a 400 is not retried and does not fall back"
     );
 }
+
+#[test]
+fn authenticated_cloud_requests_stop_at_a_redirect() {
+    let home = tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut connection, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(connection.try_clone().unwrap());
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            headers.push_str(&line);
+        }
+        assert!(headers.starts_with("GET /v1/accounts "));
+        assert!(headers
+            .to_ascii_lowercase()
+            .contains("authorization: bearer "));
+        let body = r#"{"code":"reauth_required","account_id":"fixture-unrelated"}"#;
+        write!(connection,
+            "HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        ).unwrap();
+        listener
+    });
+
+    let error = cloud_accounts_request(
+        "GET",
+        "/v1/accounts",
+        &CloudRequestOptions {
+            cwd: home.path(),
+            env: &env_for(&origin, home.path()),
+            body: None,
+            timeout_ms: 1000,
+            max_retries: Some(1),
+            deadline_ms: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.status(), 302);
+    assert_eq!(error.code(), "http_error");
+    let listener = server.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

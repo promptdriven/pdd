@@ -86,7 +86,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[],
-        forms: &[HelpForm { form: "pdd init", description: "Add or refresh the four-line Prompt Space first block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists), add *.prompt.svg linguist-generated=true eol=lf to .gitattributes, and report detected language and test command; never edits root .gitignore." }],
+        forms: &[HelpForm { form: "pdd init", description: "Add or refresh the four-line Prompt Space first block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists), mark .pdd/cards/** and *.prompt.svg as generated in .gitattributes, and report detected language and test command; never edits root .gitignore." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -142,7 +142,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[OperandSpec { name: "path", ty: OperandType::Text, optional: true, repeat: true }],
         options: &[OptionSpec::flag("--check"), OptionSpec::value("--theme", DRAW_THEMES), OptionSpec::text("--out-dir"), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd draw [PATH...] [--check] [--theme auto|light|dark] [--out-dir PATH] [--json]", description: "Render deterministic <stem>.prompt.svg visual cards from each prompt's Inputs, outputs & dependencies table offline (0 AI, 0 network). --check verifies layout validity and on-disk freshness without writing files (exits 1 when a card is missing, stale, or invalid). Prompts without an I/O table are skipped cleanly." }],
+        forms: &[HelpForm { form: "pdd draw [PATH...] [--check] [--theme auto|light|dark] [--out-dir PATH] [--json]", description: "Render deterministic SVG cards into .pdd/cards/ and update the prompt image links offline (0 AI, 0 network). --check verifies layout validity, links, and freshness without writing files (exits 1 on missing, stale, orphan, or invalid cards). Prompts without an I/O table are skipped cleanly." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -448,8 +448,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd accounts [--json]", description: "List Cloud accounts by provider with quota left, reset credits, Prompt Interpreter access, and pending invites." }],
+        options: &[OptionSpec::flag("--verify"), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd accounts [--verify] [--json]", description: "List Cloud seats. Use --verify for a live quota and sign-in check." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -462,8 +462,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd accounts list [--json]", description: "List Cloud accounts by provider with quota left, reset credits, Prompt Interpreter access, and pending invites." }],
+        options: &[OptionSpec::flag("--verify"), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd accounts list [--verify] [--json]", description: "List Cloud seats. Use --verify for a live quota and sign-in check." }],
         hidden_forms: &[],
     },
     RouteSpec {

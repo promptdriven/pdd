@@ -68,7 +68,7 @@ fn run_pdd(cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, Strin
     let mut cmd = Command::new(pdd_bin());
     cmd.args(args)
         .current_dir(cwd)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env_remove("GH_TOKEN")
         .env_remove("PDD_RUNTIME_TOKEN");
     for (k, v) in extra_env {

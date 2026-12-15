@@ -889,6 +889,7 @@ dependencies = [
 name = "pdd-draw"
 version = "0.2.2"
 dependencies = [
+ "pdd-infra",
  "regex",
  "roxmltree",
  "serde",
@@ -903,6 +904,7 @@ dependencies = [
  "hex",
  "libc",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -981,6 +983,7 @@ dependencies = [
  "chrono",
  "dirs",
  "hex",
+ "pdd-accounts",
  "pdd-infra",
  "regex",
  "reqwest",

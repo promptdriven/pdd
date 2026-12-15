@@ -1,6 +1,6 @@
 # Cloud accounts CLI
 
-Runs the `pdd accounts` commands to add, import, list, inspect, switch, configure policy, explain rotation, reset, share, and sync Codex, Claude Code, and Antigravity (`agy`) Cloud seats.
+Runs the `pdd accounts` commands to add, import, list, verify, inspect, switch, configure policy, explain rotation, reset, share, and sync Codex, Claude Code, and Antigravity (`agy`) Cloud seats.
 
 Developers often rotate across several coding-agent seats on one machine. Mixing Cloud credentials into personal agent folders, spending a reset credit by mistake, or printing a token can break a personal setup or waste quota.
 
@@ -9,7 +9,7 @@ Developers often rotate across several coding-agent seats on one machine. Mixing
 - Limits: refuses Claude tokens within 60 seconds of expiry, skips silent sync when a ready lease has more than 15 minutes left, and raises expiry alerts at 24 hours, 3 hours, and 45 minutes. Quota is `old` after more than 15 minutes. Sign-in is `old` after token expiry, or after more than 24 hours when expiry is unknown.
 - When it says no: it exits with `1` or `2`, prints a redacted next step, and leaves personal agent folders untouched.
 
-![Inputs, outputs and dependencies of cli/accounts-cli](accounts-cli.prompt.svg)
+![Inputs, outputs and dependencies of cli/accounts-cli](../../.pdd/cards/cli/accounts-cli.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -44,6 +44,7 @@ Developers often rotate across several coding-agent seats on one machine. Mixing
 
 - [Cloud accounts and login pool](login-pool.prompt.md)
 - [Claude launcher shared lease](pdd-claude.prompt.md#acquire_shared_claude_session)
+- [Codex launcher shared lease](pdd-codex.prompt.md#acquire_shared_runtime_session)
 - [Codex active seat visibility](codex-seat-visibility.prompt.md)
 - [Shared secret redaction](secret-redaction.prompt.md)
 - [AccountPool](../../contracts/accounts.md#accountpool)
@@ -80,7 +81,30 @@ For either resolver error, `run_accounts_cli` returns a normal CLI result with `
 
 ### `run_accounts_cli`
 
-A person runs one `pdd accounts` command to enroll, inspect, choose, sync, share, or reset Cloud seats, or to clean up old shell hooks. The answer includes `{ exit_code, message, stderr }`. `stdout` stays empty when `message` is empty (such as during `sync --quiet`). The enrollment source supplies the validated credential bundle. The Cloud request carries the HTTP method, path, optional body, and environment. Interactive duplicate resolution reads the choice from the terminal input.
+A person runs one `pdd accounts` command to check or manage Cloud seats. Both the bare `accounts` route and `accounts.list` are list commands. For either route, `--verify: true` selects the verification below before ordinary list handling. The answer includes `{ exit_code, message, stderr }`. `stdout` stays empty when `message` is empty (such as during `sync --quiet`). The enrollment source supplies the validated credential bundle. The Cloud request carries the HTTP method, path, optional body, and environment. Interactive duplicate resolution reads the choice from the terminal input.
+
+#### Verifying enrolled seats now
+
+**`pdd accounts --verify` and `pdd accounts list --verify` ask Cloud for live evidence for every visible enrolled seat.** Both forms accept `--json`. Other account subcommands reject `--verify` with exit `2`.
+
+In `run_accounts_cli`, both `command_id: accounts` and `command_id: accounts.list` use this path when `options` contains `--verify: true`. Send one `POST /v1/accounts/verify` through `http.accounts_request` with body `{}` and a `30000` ms timeout. For the port call, pass `method: POST`, `path: /v1/accounts/verify`, `body: {}`, and `env` unchanged from the command input. The port returns the HTTP status in `status` and the reply object in `data`. The default checks live provider quota and credential use. Cloud may renew a credential as part of this check. The CLI does not request forced renewal, retry the verification request, fall back to a saved list, or write local account state. Verification uses the caller's existing access and keeps seats enrolled.
+
+HTTP `200` with a valid `accounts` array exits `0`, including mixed outcomes and an empty array. Report each row in reply order. Use the Cloud outcome even when a local sign-in mark exists. A temporary failure leaves the reported account state as supplied. Only `refused` is a confirmed sign-in rejection. The four outcomes use these terminal labels and diagnostics:
+
+| Cloud outcome | Terminal label | Diagnostic |
+|---|---|---|
+| `verified` | `verified` | none |
+| `cooldown` | `cooldown` | `Provider quota or rate limit is active.` |
+| `unverifiable` | `unverifiable` | `Could not complete the live check.` or, when skipped, `This seat is unavailable for a live check.` |
+| `refused` | `sign in` | `Provider rejected sign-in. Sign in again.` |
+
+The terminal output starts with `Live quota and sign-in check`. Each seat line shows its provider, label, outcome, and both check ages. Append `cached quota` to a seat line when Cloud marks the observation stale, even when the quota age is under 15 minutes. Apply the shared age units and `unknown` display to these times. An empty array prints `No enrolled seats to verify.` after the heading. Normalize provider and label to one line and apply the same secret redaction as the list.
+
+JSON emits one object with an `accounts` array and no explanatory text on stdout. Use the [account summary](../../contracts/accounts.md#accountseat) with the four outcome values above in `verify_status`. Include `verify_error_code` and `verify_error_message` as `null` for success and the Cloud diagnostic category for any other result. The allowed codes are `quota_cooldown`, `verification_unavailable`, `verification_skipped`, `agy_oauth_invalid_grant`, `codex_invalid_grant`, and `credential_refused`. Render the static diagnostics from the table. Preserve the server's `stale` flag and use its `quota_checked_at` and `signin_verified_at` as the source for the two age fields. An explicit `null` remains unknown even when older legacy metadata has a timestamp. Normalize known times to UTC ISO form with milliseconds. Redact the output as on ordinary list and apply its owner-only email rule.
+
+A transport failure or non-200 reply exits `1` and prints an error containing `Could not verify Cloud accounts.` to stderr with empty stdout. Keep the shared HTTP `401` recovery hint. HTTP `200` with a malformed verification result also exits `1` with the same error. Require each row to be an object with a nonempty account ID, label, provider and state, a recognized status, both nullable check times, and a boolean stale flag. Never turn an unknown status into a successful check.
+
+#### Listing, enrolling, and managing seats
 
 The Cloud list port represents the accounts endpoint with `refresh: true` for a live read and `refresh: false` for a saved read. A successful response supplies `accounts` and `pending_invites` at the top level. The upload port represents credential enrollment or replacement for the authenticated provider account. When the credential response has `replaced: true` or the enrollment response has `already_enrolled: true`, the Antigravity confirmation reads `Already enrolled as <label> — refreshed credentials. Existing shares remain active.` The local state ports represent `accounts-state.json` as an object with `active` selections keyed by provider and `reauth` marks keyed by seat ID. Each mark carries `marked_at` and may carry the Cloud `last_refresh_at` observed with the rejection.
 
@@ -91,7 +115,7 @@ The Cloud list port represents the accounts endpoint with `refresh: true` for a 
 - If PDD cannot confirm the Codex source was scrubbed after upload, show `Warning: Could not clear refresh_token from {path}. Stock codex may sign this seat out if it refreshes the token.` Replace `{path}` with the source file path. A scrub refusal by itself leaves the exit code at `0`, including in the `Already enrolled as` result. A separate `--with` sharing failure keeps its failure exit code and includes the scrub warning. For a new enrollment whose lease is unavailable, the result still says `lease pending`.
 - `list`, `show`, `status`, and `why`: `list` fetches fresh seat status from PDD Cloud and falls back once to cached status with a staleness note if refresh fails. `list --json` prints one object with `accounts`, `pending_invites`, `active`, and `list_source`: `"live"` after a fresh refresh, `"saved"` after the fallback. In `--json` the staleness note goes to stderr so stdout stays plain JSON. `show` displays one seat's details, showing the provider email only to the owner (`owner only` for borrowed seats, `unavailable` if missing), Codex `Interpreter: on` or `off`, and a `Checked:` line with the same text as the table's `CHECKED` cell. `status` prints sanitized single-line summaries for `PDD Cloud Accounts`, optional `Running pdd-codex`, `Active Seats`, read-only `Reset Credits`, `Expiry Alerts`, and `Action Required` (or JSON with `--json`), including compact extra-credits visibility (showing the balance to everyone who can see the seat, also when extra credits are off) and `reset_credits_mode` when set to `auto` or `expiring_only`. `why [--provider codex|claude|agy] [--json]` calls `GET /v1/accounts` and explains each seat's rotation rank using `rotation_advisory.badge`, optional `rotation_advisory.rotation_score`, `drain_first`, `safe_to_reset`, `funding_mode`, and `reset_credits_mode`.
 - `use`, `next`, `sync`, `policy`, and `interpreter`: `use LABEL [--provider codex|claude|agy] [--pin]` sets a soft preference (`auto_rotate: true`) on a ready seat so future launches auto-rotate if it cools, while refusing `paused` and `reauth_required` seats. Passing `--pin` or selecting an already-cooling seat hard-pins it (`auto_rotate: false` and `pinned_while_cooling: true`, completing omitted reply state from the validated account list). A cooling pin clears when Cloud reports the seat ready again or when switching or removing seats; legacy `auto_rotate: false` entries without a boolean `pinned_while_cooling: true` marker never invent a pin. `next` switches to the next ready Codex or Claude seat; asking for `next` on Antigravity exits `2` and points to `pdd agy --account LABEL`. `sync --quiet` returns immediately with zero network calls when inactive or when the cached ready lease has more than 15 minutes left and intact files. `policy LABEL [--provider codex|claude|agy] [--extra-credits on|off] [--shared-extra-credits on|off] [--reset-credits auto|expiring|manual] [--daily-cap AMOUNT] [--balance-floor AMOUNT] [--json]` displays current policy when no flags are given or sends `PATCH /v1/accounts/{account_id}/policy` (mapping `expiring` to `expiring_only`) when flags are provided. The body nests `--extra-credits`, `--shared-extra-credits`, `--daily-cap`, and `--balance-floor` inside `paid_credits_policy` as `enabled`, `allow_shared_overage`, `max_daily_spend_delta`, and `min_balance_floor`, and puts the mode at the top level as `reset_credits_mode`; Cloud rejects any other top-level field. `interpreter` turns Codex interpreter access `on` or `off` for a seat.
-- `reset` and sharing (`share`, `unshare`, `accept`, `leave`, `remove`, `log`): `reset` is Codex-only, requires terminal confirmation unless `--yes` is passed, supports `--dry-run`, blocks real resets during automated agent steps when policy forbids them, and updates `accounts-state.json` on success. Sharing commands manage invites, access, removal, and audit logs.
+- `reset` and sharing (`share`, `unshare`, `accept`, `leave`, `remove`, `log`): `reset` is Codex-only, requires terminal confirmation unless `--yes` is passed, supports `--dry-run`, blocks real resets during automated agent steps when policy forbids them, and updates `accounts-state.json` on success. A successful real reset clears the shared Codex lease cache only. Claude and Antigravity keep their lease files so live sessions can continue renewing them. Dry runs, declined confirmations, and unsuccessful resets leave the caches in place. Sharing commands manage invites, access, removal, and audit logs.
 - `leave` sends `POST /v1/accounts/{account_id}/leave` with `{}` for the resolved seat. It exits `0` on success and reports `Left shared account "<label>".`. `remove` sends `DELETE /v1/accounts/{account_id}` for the resolved seat. It exits `0` on success and reports `Removed account "<label>".`. Both requests use a `20000` ms timeout.
 - `auto off` and `auto status`: check or remove old shell auto-switch blocks through `cleanup_installed_auto_switch_blocks`.
 
@@ -101,11 +125,11 @@ A saved list is read-only. It can display a rejection in the saved reply and ove
 
 Live list and status updates reconcile against the current local state after the fetch. They preserve a rejection recorded while the request was in flight, including when the returned list omits its seat. Recording a rejection and reconciling the list cannot overwrite one another's local updates.
 
-When an account change takes effect for Claude, the next bare `pdd claude` asks Cloud for a fresh lease. `use`, `next`, `pause`, `unpause`, `leave`, `remove`, `add`, `add --replace`, `import`, and `accept` clear the shared Claude `lease.json` when they affect Claude. The same rule covers other changes to Claude seat eligibility or credit eligibility for this user. A replacement that deletes the old seat clears its cached lease even when the new upload fails. If an accepted invite's provider cannot be resolved, clear the Claude cache as a precaution. An unsuccessful command that made no seat change leaves the cache alone.
+When an account change takes effect, the next unpinned launch for the affected provider asks Cloud for a fresh lease. `use`, `next`, `pause`, `unpause`, `leave`, `remove`, `add`, `add --replace`, `import`, `import --replace`, and `accept` clear the affected provider's shared lease through `fs.unlink_shared_lease`. Cache invalidation leaves running sessions in place. The same rule covers other changes to seat eligibility or credit eligibility for this user. A replacement that deletes the old seat clears its cached lease even when the new upload fails. If an accepted invite's provider cannot be resolved, clear the Antigravity, Claude, and Codex caches as a precaution. An unsuccessful command that made no seat change leaves the cache alone.
 
 `pause LABEL` resolves the label and provider from `GET /v1/accounts` and sends `POST /v1/accounts/{account_id}/pause` with an empty JSON object. A successful pause response may have an empty body. The local cache cleanup follows the successful response.
 
-The account command uses the parent Claude runtime lock and the launcher's safe-path rules to clear both current `v2/lease.json` and legacy `lease.json`. Once invalidation succeeds, a later launch sees the updated seat selection and cannot reuse the invalidated record. If local cache cleanup fails, the command preserves its primary result and prints `Warning: could not clear the shared <provider> lease cache.\n` to `stderr`, substituting `claude` or `agy` and omitting paths and underlying error text. An otherwise successful command exits with `0`. Cache invalidation preserves pinned Claude leases, live session settings files for all providers, and personal settings. Antigravity invalidation still applies independently.
+Each account command uses the provider's runtime lock and safe-path rules before clearing cache files. For Claude, it clears both current `v2/lease.json` and legacy `lease.json`. For Codex, it clears shared `lease.json` and also clears shared `auth.json` when no live Codex session remains, preserving `auth.json` while a live sibling Codex session is running. Once invalidation succeeds, a later launch sees the updated seat selection and cannot reuse the invalidated record. If local cache cleanup fails, the command preserves its primary result and prints `Warning: could not clear the shared <provider> lease cache.\n` to `stderr`, substituting `codex`, `claude`, or `agy` and omitting paths and underlying error text. An otherwise successful command exits with `0`. Cache invalidation preserves pinned leases, live session settings and live sibling runtime auth files, and personal settings. Antigravity invalidation still applies independently.
 
 `add --replace`, `import --replace`, and interactive `[r]eplace` update an existing owned seat of the same provider in place. The command identifies the owned seat before uploading a replacement. It sends `POST /v1/accounts/{account_id}/credentials` with `{ provider, bundle, plan }`, plus `interpreter_enabled` when supplied and `approve_agy_setup: true` on an approved Antigravity setup retry. An HTTP `200` with `{ account, replaced: true }` keeps the same account ID and existing shares. The command sends invitations only for newly requested recipients, clears the local sign-in mark for that account ID, and invalidates the provider's shared runtime lease where applicable.
 
@@ -144,7 +168,7 @@ For example: Maya has two ready Codex seats, one resetting Tuesday with 40% left
 PDD Cloud checks each seat's quota and renews its sign-in on its own schedule. A seat can look fine while its numbers are hours old. **Every seat row ends with a `CHECKED` cell that says how long ago Cloud last checked its quota and last renewed its sign-in.**
 
 - The current workstation time for both the age calculation and the recovery check is `now_ms` from `clock.now`, in Unix epoch milliseconds. Read it after the account list returns.
-- The cell reads `quota <age> · sign-in <age>`, for example `quota 3m · sign-in 2h`. The quota time is the seat's `quota_as_of`. The sign-in time is `last_refresh_at`, or `refreshed_at` when that is missing.
+- The cell reads `quota <age> · sign-in <age>`, for example `quota 3m · sign-in 2h`. Use Cloud's `quota_checked_at` and `signin_verified_at` when supplied, including explicit `null` for unknown. With an older reply that omits these fields, use `quota_as_of` for quota and `last_refresh_at` (or `refreshed_at` when missing) for sign-in.
 - Ages use whole units, rounded down: seconds under a minute (`45s`), minutes under an hour (`3m`), hours under a day (`2h`), then days (`3d`). A time in the future counts as `0s`.
 - A missing or unreadable time shows `unknown`, for example `quota unknown · sign-in unknown`.
 - `old` follows a part that is too old: `quota 20m old · sign-in 2h`. Quota is old after more than 15 minutes. Sign-in is old when the seat's access token expiry (`access_token_expires_at`) has passed. When the expiry is unknown, sign-in is old after more than 24 hours. An `unknown` time is never `old`, because there is nothing to judge.
@@ -154,6 +178,10 @@ PDD Cloud checks each seat's quota and renews its sign-in on its own schedule. A
 For example: at 12:00 Maya's Antigravity seat has `quota_as_of` 11:40, `last_refresh_at` 10:00, and a token that expired at 11:00. Its cell reads `quota 20m old · sign-in 2h old`.
 
 In `list --json` each seat also gets `quota_checked_at` and `signin_verified_at` (the time in UTC ISO form, or `null` when unknown), `quota_age_seconds` and `signin_age_seconds` (whole seconds, or `null` when unknown), and `stale` (`true` when either part is `old`, otherwise `false`). `show --json` adds the same five fields to its `account` object. Every other field keeps its name and meaning.
+
+## Running Codex with terminal rotation
+
+**A managed `pdd accounts codex` session starts with its own Codex home and without ambient Codex or OpenAI credentials.** Before running the child with that home, remove `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `CODEX_CONNECTORS_TOKEN`, and `PDD_CODEX_GATEWAY_GRANT`.
 
 ### `summarize_accounts_reset_status`
 

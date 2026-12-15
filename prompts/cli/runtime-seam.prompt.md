@@ -9,7 +9,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 - Limits: HTTPS only outside loopback (`127.0.0.1`, `localhost`, `[::1]`), exit codes `0` to `5`, and read-only home fallback outside the repository.
 - When it says no: it stops before starting Node or touching the network, or returns the exact exit code (`2` for bad flags, `5` when `gh` sign-in or the service is unavailable).
 
-![Inputs, outputs and dependencies of cli/runtime-seam](runtime-seam.prompt.svg)
+![Inputs, outputs and dependencies of cli/runtime-seam](../../.pdd/cards/cli/runtime-seam.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -19,8 +19,9 @@ Hosted commands send repository prompts and scenarios over the network with the 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `resolve_runtime_client` | `{ env, package_root?, current_exe?, offline: bool }` | [RuntimeBinding](../../contracts/cli.md#runtimebinding) | `runtime_client_missing`, `invalid_override` | `fs.stat`, `npm.install` |
+| `plan_background_refresh` | `{ installed: text, now: int, marker?: text, disabled?: bool, header?: text, versions?: text[], writable?: bool }` | `{ probe: bool, marker: text or null, target: text or null, wait: bool, stderr: text }` | — | — |
 | `resolve_runtime_runner` | `{ env, package_root?, current_exe? }` | `{ runner_path: text, materialized: bool }` | `runner_missing` | `fs.stat`, `fs.write` |
-| `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.planTestErgonomicsOptions`, `story-test-plan.plan`, `story-test-plan.summarize`, `agent-timing-sync.sync_agent_turns` |
+| `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.preflight_authored_suites`, `story-test-plan.plan`, `story-test-plan.summarize`, `agent-timing-sync.sync_agent_turns` |
 | `runtime_origin` | `{ env }` | `{ valid: bool, origin: text }` | `invalid_origin` | — |
 
 ## Shared state
@@ -49,7 +50,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 
 ## One hosted check from start to finish
 
-At 09:15 Maya runs `pdd test` in `~/work/ledger`. The bridge checks `PDD_RUNTIME_URL`, sees it is unset, and uses `https://runtime.promptdriven.ai`. It compares the managed client `1.5.0` against the bundled `1.4.2` and picks `1.5.0`. Next it finds the packaged runner beside `PDD_PACKAGE_ROOT` without searching Maya's working folder. It binds secret redaction, Story test selection, and Short JSON compilation, then forwards the run to Node with Maya's `gh` token. Every check passes, and the bridge returns exit code `0`. **No hosted command leaves the machine before its address, flags, and client package pass these checks.**
+At 09:15 Maya runs `pdd test` in `~/work/ledger`. The bridge checks `PDD_RUNTIME_URL`, sees it is unset, and uses `https://runtime.promptdriven.ai`. It compares the managed client `2.4.0` against the bundled `2.4.1` and picks `2.4.1`. Next it finds the packaged runner beside `PDD_PACKAGE_ROOT` without searching Maya's working folder. It binds secret redaction, Story test selection, and Short JSON compilation, then forwards the run to Node with Maya's `gh` token. Every check passes, and the bridge returns exit code `0`. **No hosted command leaves the machine before its address, flags, and client package pass these checks.**
 
 ## Finding the client and runner
 
@@ -66,9 +67,36 @@ Finds or installs the highest valid `@promptdriven/runtime-client` folder and re
 | 3 | Neither exists, Node and npm are available, and `offline` is `false` | Stage in a lockfile-guarded folder, verify it, swap atomically into `current`, return `installed` |
 | 4 | None of the above | `runtime_client_missing` |
 
-For example: Maya's machine has managed client `1.4.2` and bundled client `1.4.2`. Because their versions tie, the bridge chooses `bundled`.
+The npm package depends on `@promptdriven/runtime-client@^2.4.1`. The repository lockfile resolves that dependency to `2.4.1`.
 
-When a hosted reply announces a strictly higher SemVer in `x-pdd-latest-runtime-client` or `latest_runtime_client`, the bridge starts a detached background refresh into `~/.pdd/runtime-client/current` without delaying the current command. Explicit `pdd update` refreshes `@promptdriven/runtime-client@latest` synchronously and stays green when offline.
+If Maya's managed and bundled clients are both `2.4.1`, the bridge chooses `bundled`.
+
+Explicit `pdd update` refreshes the compatible package synchronously and stays green when offline.
+
+### `plan_background_refresh`
+
+**A hosted command using a cached client can check npm once every `24` hours without waiting for an update.**
+
+```mermaid
+flowchart TD
+  A["Cached client"] --> B{"Refresh enabled?"}
+  B -- No --> C["Keep client"]
+  B -- Yes --> D{"Check due?"}
+  D -- Yes --> E["Claim check and probe in background"]
+  D -- No --> F["Consider server hint alone"]
+  E --> G{"Newer compatible release?"}
+  F --> G
+  G -- Yes --> H["Stage for later commands"]
+  G -- No --> C
+```
+
+Offline commands and explicit client paths skip the daily check. Setting `PDD_RUNTIME_CLIENT_NO_BG_REFRESH` or `PDD_RUNTIME_CLIENT_NO_INSTALL` to `1` or `true` in any case (`disabled: true`) stops both background triggers and leaves the marker alone. By default refresh is enabled.
+
+The single `last-npm-check` file under `PDD_RUNTIME_CLIENT_HOME` (default `~/.pdd/runtime-client/`) holds Unix seconds as decimal text. A missing, corrupt or future timestamp is due. At age `86399` seconds skip the probe. At `86400` seconds or later it is due. Only one concurrent caller can atomically record `now` and request the detached npm check (`probe: true`). Count failed attempts too. If the marker cannot be read or saved (`writable: false`), skip the probe. Otherwise assume writable. A skipped probe returns `probe: false` and the original marker or `null` if absent.
+
+A hosted reply can independently request a detached refresh through `x-pdd-latest-runtime-client` or `latest_runtime_client` (`header`), even with a fresh marker. Consider published `versions` only for a requested probe. Missing results mean npm was unavailable. The `target` is the highest eligible version from either trigger, or `null`. Accept only stable SemVer releases in `>=2.2.0 <3.0.0` strictly newer than `installed`. Ignore invalid versions and prereleases. Verify the staged release against the active client under the managed install lock before swapping it into `current`. Never downgrade.
+
+On Linux, macOS and Windows the detached process has no terminal streams and is reaped without leaving a zombie process while long-lived commands stay open. Startup and exit never wait for background work (`wait: false`). Missing npm, offline or timed out requests, launch failures and file errors add no warnings (`stderr` is `""`) and leave the command result unchanged.
 
 ### `resolve_runtime_runner`
 
@@ -81,6 +109,8 @@ It checks three places in order:
 1. `PDD_RUNTIME_RUNNER_PATH` when set. If that file is missing, it says no → `runner_missing`.
 2. Next to `PDD_PACKAGE_ROOT` and parent folders of the running `pdd` executable.
 3. The embedded runner bundle saved atomically under `~/.pdd/runtime-client/runners/<sha256>/`, or under a private temporary folder outside the repository when `HOME` is read-only.
+
+Every file materialized with the embedded runner, including `hosted-context.mjs`, is a managed runner asset recognized by `pdd uninstall`.
 
 For example: Dev sets `PDD_RUNTIME_RUNNER_PATH=/tmp/missing-runner.mjs`. The bridge stops right away with `runner_missing` instead of falling back to the embedded copy.
 
@@ -106,9 +136,11 @@ Delegates one hosted command (`test`, `run`, `lint`, `jobs`, or `mcp`) through t
 
 The bridge attaches PDD's shared secret redactor, the shared Story test plan (keeping raw authored line counts for complexity checks and keeping unselected sibling tests out of upload archives), `--affected --files`, bounded fail-open stale-reservation auto-reconciliation, `--fresh`, `--reconcile`, `--reconcile-stale`, `--serve [PORT]`, uncited-clause reporting after check batches, and stable launcher paths for `.pdd/try/bin/<program>` shims. It never rewrites MCP JSON-RPC `stdout` or user program `stdout`.
 
+Bare `pdd test` skips fixture subprojects. Explicit paths can still select them. On Unix, send check requests separately from standard input so `--live-local --allow-live-writes` can ask for confirmation at the terminal. Keep the Windows transport available. Redact secrets from human output even when collecting a Story summary.
+
 The hosted request includes the selected scenarios as in-memory `prompt-runtime.program-scenario.v1` documents. The bridge uses the planner’s mapping to report criterion names in terminal and JSON results. It retains incomplete Story results when a file is selected on its own.
 
-When `try_save_case` saves a check for an established Story, it writes grouped Short JSON using the criterion name the author selected. Ask for a name when it is missing or ambiguous. A draft can propose a new Story criterion with its checks for review. Saving a test does not silently choose a criterion, introduce copied criteria or hashes, or change an approved Story.
+When `try_save_case` saves a check for an established Story, it writes grouped Short JSON using the criterion name the author selected. Read the current Story for each save, including promises with no check yet and edits made since MCP started. Ask for a name when it is missing or ambiguous. A draft can propose a new Story criterion with its checks for review. Saving a test does not silently choose a criterion, introduce copied criteria or hashes, or change an approved Story.
 
 - A check `--fresh` goes to the runtime client as `--cache-clear`, which clears `.pdd/cache/test/` and asks for `fresh: true`.
 - `--lf` with `--fresh` or `--cache-clear` exits `2` before Node starts, because clearing the cache would drop `--lf` without a word.

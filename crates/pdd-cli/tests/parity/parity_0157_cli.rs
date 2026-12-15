@@ -6,8 +6,6 @@
 
 use super::mock_lint;
 use pdd_cli::parser::parse_argv;
-use pdd_runtime::manager::{resolve_runtime_client, ResolveOptions, RUNTIME_CLIENT_HOME_ENV};
-use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 use std::fs;
@@ -305,26 +303,8 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
     write_plain_calc_repo(repo.path());
     let home = tempdir().unwrap();
     let state = tempdir().unwrap();
-    let rc_home = tempdir().unwrap();
     let gh = make_stub_gh_dir();
     let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
-
-    // Pre-populate `@promptdriven/runtime-client` in an isolated temp home so tests with
-    // stripped PATH (`empty_bin` containing only `git` + `node`, no `npm`) never rely on
-    // `node_modules/` or the host `~/.pdd/runtime-client/`.
-    let mut rc_env: BTreeMap<String, String> = std::env::vars().collect();
-    rc_env.insert(
-        RUNTIME_CLIENT_HOME_ENV.to_string(),
-        rc_home.path().to_string_lossy().into_owned(),
-    );
-    let _ = resolve_runtime_client(&ResolveOptions {
-        env: &rc_env,
-        cwd: repo.path(),
-        package_root: None,
-        current_exe: std::env::current_exe().ok().as_deref(),
-        allow_first_run_install: true,
-    })
-    .expect("resolve or first-run install @promptdriven/runtime-client");
 
     // ---- #3742: missing gh & signed-out gh on plain Markdown -> exit 5 + valid JSON ----
     let git_bin = Command::new("which")
@@ -349,8 +329,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .current_dir(repo.path())
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
-        .env(RUNTIME_CLIENT_HOME_ENV, rc_home.path())
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", empty_bin.path())
         .output()
         .unwrap();
@@ -376,8 +355,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .current_dir(repo.path())
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
-        .env(RUNTIME_CLIENT_HOME_ENV, rc_home.path())
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", signed_out_bin.path())
         .output()
         .unwrap();
@@ -488,7 +466,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &origin)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();
@@ -506,7 +484,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &origin)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();
@@ -524,7 +502,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &origin)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();
@@ -540,7 +518,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &origin)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();
@@ -558,7 +536,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &origin)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();
@@ -576,7 +554,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &origin)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();
@@ -639,7 +617,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state_3744.path())
         .env("PDD_RUNTIME_URL", &origin44)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();
@@ -656,7 +634,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state_3744.path())
         .env("PDD_RUNTIME_URL", &origin44)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();
@@ -733,7 +711,7 @@ fn matrix85_reconcile_lint_ai_and_direct_try_parity_regressions() {
         .current_dir(repo.path())
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();
@@ -782,7 +760,7 @@ fn matrix85_reconcile_lint_ai_and_direct_try_parity_regressions() {
         .current_dir(repo.path())
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();
@@ -837,7 +815,7 @@ fn matrix85_reconcile_lint_ai_and_direct_try_parity_regressions() {
         .current_dir(repo.path())
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();
@@ -854,7 +832,7 @@ fn matrix85_reconcile_lint_ai_and_direct_try_parity_regressions() {
         .current_dir(repo.path())
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();

@@ -702,9 +702,9 @@ test('a compile that the sandbox refuses names the refused construct', { skip: n
   assert.match(failed.json.results[0].reason, /\(ast-rejected\): is and is not may only compare with None, True or False/);
 });
 
-// The Story's scenario cases, run against the real host, Runtime Client and a loopback server.
-test('Story scenario test/runtime/client-jit-host.json', { skip: needsHostedCheck }, async t => {
-  const story = JSON.parse(readFileSync(join(ROOT, 'test/runtime/client-jit-host.json'), 'utf8'));
+// Run the fixture against the real host, Runtime Client and a loopback server.
+test('Client JIT host fixture', { skip: needsHostedCheck }, async t => {
+  const fixture = JSON.parse(readFileSync(join(ROOT, 'test/fixtures/client-jit-host.json'), 'utf8'));
   const root = makeRepo(scratch(t));
   const stateDir = scratch(t);
   const server = await startRuntimeServer(runtime, { projectId: 'story' });
@@ -752,22 +752,22 @@ test('Story scenario test/runtime/client-jit-host.json', { skip: needsHostedChec
       jit = await createClientJitHost({ root, stateDir, workspace: 'story', projectId: 'story', runtime });
       return operations.check(input);
     },
-    // AC7 and AC8: `node runtime-jit/bridge.mjs test` through the Runtime Client's own Check path.
+    // `node runtime-jit/bridge.mjs test` through the Runtime Client's own Check path.
     async hosted_loop() {
       const steps = await proveOptionA(runtime, scratch(t));
       return Object.fromEntries(steps.map(({ step, ok, ...details }) => [step, ok || JSON.stringify(details)]));
     },
   };
   const at = (value, path) => path.split('/').slice(1).reduce((item, key) => item?.[key], value);
-  for (const step of story.steps) {
+  for (const step of fixture.steps) {
     const result = await operations[step.operation](step.input);
     for (const check of step.checks) {
       assert.equal(check.op, 'equals');
       assert.deepEqual(at(result, check.path), check.value, step.step_id + ' ' + check.path + ' ' + JSON.stringify(result));
     }
   }
-  assert.deepEqual(new Set(story.steps.flatMap(step => step.checks.map(check => check.criterion_id))),
-    new Set(story.criteria.map(item => item.id)));
+  assert.deepEqual(new Set(fixture.steps.flatMap(step => step.checks.map(check => check.criterion_id))),
+    new Set(fixture.criteria.map(item => item.id)));
 });
 
 test('loadRuntimeClient resolves the bundled package, honors PDD_PACKAGE_ROOT layouts, and fails closed on a bad override', { skip: needsRuntime }, async t => {

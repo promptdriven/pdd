@@ -91,7 +91,7 @@ Writer: prompts/cli/project-setup.prompt.md. Four instruction lines shared with 
 |---|---|---|---|
 | repo_root | text | yes | Canonical Git worktree root, or cwd outside Git. |
 | target_files | array | yes | `AGENTS.md`, plus `CLAUDE.md` when Claude Code is detected or `CLAUDE.md` exists; regular files inside `repo_root` only. |
-| gitattributes_rule | text | yes | `*.prompt.svg linguist-generated=true` appended to `.gitattributes` when absent. |
+| gitattributes_rule | text | yes | `.pdd/cards/** linguist-generated=true eol=lf` and `*.prompt.svg linguist-generated=true eol=lf` appended to `.gitattributes` when their respective generated rules are absent. |
 | detected_language | text | no | `rust`, `typescript`, `javascript`, `python`, `go`, `ruby`, or `java`. |
 | detected_test_command | text | no | Auto-detected test command (`cargo test`, `npm test`, `pytest`, `go test ./...`). |
 | changed | bool | yes | True when any target file or `.gitattributes` was created or updated. |
