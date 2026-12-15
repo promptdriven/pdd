@@ -3,15 +3,16 @@
 use crate::discovery::{contract_refs_from_text, discover_project, DiscoveredProject, MatchedTest};
 use crate::ownership::{explicit_code_owners, is_test_owned_path};
 use pdd_infra::fs_safe::{
-    read_regular_bytes, sha256_lf, sha256_regular_file, ReadStatus, DEFAULT_MAX_FILE_BYTES,
+    open_options_nofollow, read_regular_bytes, sha256_lf, sha256_regular_file, ReadStatus,
+    DEFAULT_MAX_FILE_BYTES,
 };
 use pdd_infra::git::git_exec;
 use pdd_infra::path::{is_canonical_repo_path, sanitize_one_line};
-use pdd_infra::project_metadata::{ensure_project_metadata_ignore, lock_metadata, metadata_path};
+use pdd_infra::project_ignore::ensure_project_ignore;
 use pdd_infra::subprocess::write_stderr_safe;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
@@ -420,7 +421,7 @@ impl VerificationRun {
         if verified.is_empty() {
             return Ok(());
         }
-        ensure_project_metadata_ignore(&root)?;
+        ensure_project_ignore(&root, false)?;
 
         let mut first_error = None;
         let mut ignored = false;
@@ -496,6 +497,66 @@ fn save_record(
     metadata_path(root, path, false)?;
     temp.persist(&target)?;
     Ok(())
+}
+
+/// Resolve a destination below .pdd without following links. The root must be canonical.
+fn metadata_path(root: &Path, relative: &str, create_dirs: bool) -> io::Result<PathBuf> {
+    if !is_canonical_repo_path(relative) || !relative.starts_with(".pdd/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid .pdd path",
+        ));
+    }
+    let mut path = root.to_path_buf();
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if cfg!(windows) && (part.contains(':') || part.ends_with(['.', ' '])) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Windows path",
+            ));
+        }
+        path.push(part);
+        let is_parent = parts.peek().is_some();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if !is_parent {
+                    return Ok(path);
+                }
+                if !create_dirs {
+                    return Err(err);
+                }
+                match fs::create_dir(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+                fs::symlink_metadata(&path)?
+            }
+            Err(err) => return Err(err),
+        };
+        if (is_parent && !metadata.is_dir())
+            || (!is_parent && !metadata.is_file())
+            || !fs::canonicalize(&path)?.starts_with(root)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "symlink or unexpected file type in .pdd path",
+            ));
+        }
+    }
+    Ok(path)
+}
+
+fn lock_metadata(root: &Path) -> io::Result<File> {
+    let path = metadata_path(root, ".pdd/cache/verification-records.lock", true)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    open_options_nofollow(&mut options);
+    let file = options.open(path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 fn changed_paths(before: &Hashes, after: &Hashes) -> Vec<String> {

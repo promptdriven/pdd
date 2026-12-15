@@ -593,7 +593,7 @@ pub fn write_local_report(repo_root: &Path, rel_parts: &[&str], body: &str) -> b
             return false;
         }
     }
-    let _ = pdd_infra::project_metadata::ensure_local_report_ignore(repo_root);
+    let _ = pdd_infra::project_ignore::ensure_project_ignore(repo_root, true);
     if let Err(e) = fs::write(&target, body) {
         write_stderr_safe(&format!("Could not write local report: {e}\n"));
         return false;
