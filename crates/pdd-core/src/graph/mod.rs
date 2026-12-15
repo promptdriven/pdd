@@ -10,15 +10,12 @@ mod run;
 
 pub use run::run_arch_graph;
 
-use crate::ownership::header_entries;
+use crate::ownership::header_entries_for_path;
 use crate::prompt_meta::{
     extract_relative_markdown_links, is_native_only_prompt, scan_markdown_lines_and_fences,
     strip_frontmatter_preserving_lines,
 };
-use facts::{
-    extract_bound_modules, is_contract_doc_path, is_fixture_dir, is_lintable_story_path,
-    scenario_prompt_refs,
-};
+use facts::{is_contract_doc_path, is_fixture_dir, is_lintable_story_path, scenario_prompt_refs};
 use pdd_infra::path::{
     is_canonical_repo_path, join_posix, normalize_posix_path, posix_basename, posix_dirname,
 };
@@ -35,7 +32,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub const ARCH_GRAPH_SCHEMA: &str = "pdd.arch-graph.v1";
-const BINDINGS_PATH: &str = "pdd-bindings.json";
 const MAX_JSON_DEPTH: usize = 12;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -304,31 +300,7 @@ pub fn derive_arch_graph(
     };
 
     // Code ownership first: owned code files become nodes.
-    let mut owners: Vec<(String, String, BTreeSet<&'static str>)> = Vec::new();
-    let mut owner_index: HashMap<(String, String), usize> = HashMap::new();
-    let mut own = |prompt: &str, code: &str, via: &'static str| {
-        if kinds.get(prompt) != Some(&"prompt")
-            || !file_set.contains(code)
-            || kinds.contains_key(code)
-            || is_skipped(code)
-        {
-            return;
-        }
-        let key = (prompt.to_string(), code.to_string());
-        let idx = *owner_index.entry(key).or_insert_with(|| {
-            owners.push((prompt.to_string(), code.to_string(), BTreeSet::new()));
-            owners.len() - 1
-        });
-        owners[idx].2.insert(via);
-    };
-    if file_set.contains(BINDINGS_PATH) {
-        let raw = text(BINDINGS_PATH).unwrap_or_default();
-        for entry in extract_bound_modules(Some(&raw)) {
-            if !entry.prompt().is_empty() {
-                own(entry.prompt(), entry.module(), "bindings");
-            }
-        }
-    }
+    let mut owners = Vec::new();
     for path in &paths {
         if kinds.contains_key(path) || !is_code_candidate(path) {
             continue;
@@ -336,19 +308,19 @@ pub fn derive_arch_graph(
         let Some(head) = read_head(path).filter(|h| !h.is_empty()) else {
             continue;
         };
-        for entry in header_entries(&head) {
-            own(entry.prompt(), path, "header");
+        for entry in header_entries_for_path(path, head.as_bytes()) {
+            if kinds.get(entry.prompt()) == Some(&"prompt") {
+                owners.push((entry.prompt().to_owned(), path.to_owned()));
+            }
         }
     }
     let mut code_owners: HashMap<String, Vec<String>> = HashMap::new();
-    for (prompt, code, via) in owners {
+    for (prompt, code) in owners {
         kinds.insert(code.clone(), "code");
         code_owners
             .entry(code.clone())
             .or_default()
             .push(prompt.clone());
-        let mut via: Vec<String> = via.into_iter().map(str::to_string).collect();
-        via.sort_by(|a, b| utf16_cmp(a, b));
         edges.insert(
             (prompt.clone(), code.clone(), "owns_code", None),
             ArchEdge {
@@ -357,7 +329,7 @@ pub fn derive_arch_graph(
                 kind: "owns_code",
                 line: None,
                 anchor: None,
-                via: Some(via),
+                via: Some(vec!["header".to_string()]),
             },
         );
     }

@@ -17,7 +17,7 @@ Classify open issues read-only, filter duplicates and already-claimed work, dete
 ## 2. Grouping, file fencing, and ordering (`pick`)
 
 1. Group tightly related `ready` issues (exact duplicates or one shared defect) into a single unit; keep independent features as separate units (1 unit = 1 PR).
-2. **File fence:** For each unit, inspect the repo read-only to list its exact expected file fence (prompts, Stories, source files, tests). On PDD repos, find prompt ownership strictly via `pdd owner <path>`, top-of-file `// Prompt:` headers, or `pdd-bindings.json` (never treat filename grep alone as ownership).
+2. **File fence:** For each unit, inspect the repo read-only to list its exact expected file fence (prompts, Stories, source files, tests). On PDD repos, find prompt ownership strictly via `pdd owner <path>` or top-of-file owner lines (never treat filename grep alone as ownership).
 3. **Disjoint lanes:** Assign units with overlapping files to the same lane with a `blocked_by` edge so two active workers never edit the same file simultaneously.
 4. **Priority order:** Security/data-loss bugs → CI/build blockers → regressions → user-facing bugs → features → polish.
 5. **Parallel width (`max_concurrent: auto`):** When `max_concurrent` is `auto` (default), set window width to `min(16, independent_lanes, machine_budget)` bounded by non-overlapping file lanes and host RAM/CPU/disk headroom; when set to an integer `1..16`, cap at `min(max_concurrent, independent_lanes, machine_budget)`. Lower to `1` when tests bind fixed local ports or shared services.

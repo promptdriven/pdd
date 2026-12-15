@@ -112,23 +112,24 @@ In text mode, sections with 20 or fewer items list every repository-relative pat
 
 `pdd owner <file...> [--json]` shows which prompt owns each file using local working files only (zero sign-in, network, or file writes). `PATH` is relative to the current folder and must stay inside the repository.
 
-PDD reads two explicit ownership records, in order:
+A top-of-file `Prompt: PROMPT` comment assigns ownership. PDD checks the first 4 KiB and recognizes `Generated from PROMPT` comments in the same window. Use the syntax for the file’s format, such as `/* Prompt: ... */` in CSS or `# Prompt: ...` in TOML, systemd units, and Caddyfile. JSON, plain text, CSV, and binary files are unowned. See the [owner-line standard](../skills/pdd/references/prompting.md#2-100-truth-rule-top-of-file-headers-and-hybrid-brownfield-prs).
 
-| Source | Record | Certain |
-|---|---|---|
-| `binding` | An entry of root `pdd-bindings.json` with `module` `PATH` and a `prompt` | yes |
-| `header` | A `Prompt: PROMPT` (or legacy `Generated from PROMPT`) comment line (`//`, `#`, `--`, `/* ... */`, `<!-- ... -->`, MDX `{/* ... */}`, or YAML frontmatter `prompt:`) in the first 4 KiB of the file ([header standard](../skills/pdd/references/prompting.md#2-100-truth-rule-top-of-file-headers-and-hybrid-brownfield-prs)) | yes |
-
-Prose mentions and filename stem matches never claim ownership: when no binding or header exists, `pdd owner` reports `owner: null`, `owners: []`, `source: null`, `certain: true`, and prints an advisory `note` suggesting an explicit `// Prompt: ...` header or `pdd-bindings.json` entry when a prompt mentions the path. `certain` is `false` when a binding or header names a nonexistent prompt, when `pdd-bindings.json` cannot be read and no owner is found, or when the file cannot be read and no binding names a prompt.
+Prose and filename matches can produce an advisory note. An unowned file has `owner: null`, `owners: []`, and `source: null`. PDD reports `certain: false` if a header names a missing prompt or the file could not be read.
 
 ```text
 crates/pdd-draw/src/lib.rs: prompts/cli/prompt-draw.prompt.md (header)
 app/queue.ts: no owner
-  hint: prompts/queue.prompt.md mentions this path; add `// Prompt: prompts/queue.prompt.md` or a pdd-bindings.json entry to claim ownership
+  hint: prompts/queue.prompt.md mentions this path; add `// Prompt: prompts/queue.prompt.md` to claim ownership
 docs/guide.md: no owner
 ```
 
-With `--json`, `pdd owner` prints `{"schema_version":"pdd.owner.v1","files":[...]}` where each row has `path`, `owner`, `owners`, `source` (`binding`, `header`, or `null`), `certain`, `note`, and `headers`. Each `headers` row reports `prompt`, `sha256`, `expected`, `state` (`current`, `stale`, `none`, or `unknown`), and `legacy`. Canonical path-only headers (`none`) add no extra warning line; stale or legacy hashes report the expected hash. If a prompt claims ownership of a test file (`test/**`, `tests/**`, `*.test.*`, `*_test.*`, or `test_*.*`), `pdd owner` writes a non-blocking warning to stderr and keeps exit `0`. Paths outside a Git repository exit `2`.
+With `--json`, `pdd owner` prints `{"schema_version":"pdd.owner.v1","files":[...]}` where each row has `path`, `owner`, `owners`, `source` (`header` or `null`), `certain`, `note`, and `headers`. Each `headers` row reports `prompt`, `sha256`, `expected`, `state` (`current`, `stale`, `none`, or `unknown`), and `legacy`. Canonical path-only headers (`none`) add no extra warning line; stale or legacy hashes report the expected hash. If a prompt claims ownership of a test file (`test/**`, `tests/**`, `*.test.*`, `*_test.*`, or `test_*.*`), `pdd owner` writes a non-blocking warning to stderr and keeps exit `0`. Paths outside a Git repository exit `2`.
+
+## Move owners into file comments
+
+Run `pdd migrate` from anywhere in the checkout to move the owners in `pdd-bindings.json` into file comments. PDD preserves required preambles, prints each file it leaves unowned, and removes the list after saving the owner lines. If a path or owner conflicts, PDD keeps the list for a retry. A checkout without the list prints `No pdd-bindings.json found.` and exits `0`.
+
+`pdd owner`, `pdd status`, and `pdd test` stop with exit `2` when the list is present and direct you to `pdd migrate`.
 
 ## Inspect changed code files against owning prompts
 
@@ -142,7 +143,7 @@ Scope selection:
 - `--all` inspects all prompt-mapped files in the repository.
 - Omitting scope flags inspects staged, unstaged, and untracked non-ignored changes (widening automatically to `--branch` on clean feature branches, or to `--all` during `--check` when no owned modules or prompts are in scope).
 
-Default mode prints each affected prompt's status (`current`, `reconciled`, `changed`, `prompt-changed`, `prompt-missing`, `prompt-stale`, or `deleted`), diff stats, changed exported/top-level symbols, and advisory reminders, exiting `0`. `--check` exits `1` only on broken ownership links (`prompt-missing`, invalid prompt path, misplaced test prompt, dangling deleted binding, or stale legacy hash). `--json` emits `pdd.status.v1` with `changed`, `changed_map`, and optional `check`. Path traversal (`..`), symlinks, secret-looking paths, malformed `pdd-bindings.json`, and binary owned files exit `2`.
+Default mode prints each affected prompt's status (`current`, `reconciled`, `changed`, `prompt-changed`, `prompt-missing`, `prompt-stale`, or `deleted`), diff stats, changed exported/top-level symbols, and advisory reminders, exiting `0`. `--check` exits `1` only on broken ownership links (`prompt-missing`, invalid prompt path, misplaced test prompt, an owned module deleted in the selected scope, or stale legacy hash). `--json` emits `pdd.status.v1` with `changed`, `changed_map`, and optional `check`. Path traversal (`..`), symlinks, secret-looking paths, and binary owned files exit `2`.
 
 ## Project lint and verification rules
 

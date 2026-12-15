@@ -7,7 +7,7 @@ When code changes without reviewing its prompt—or when an owning prompt disapp
 **In short**
 - Starts when a person runs `pdd status --changed` or asks for a changed-file ownership check.
 - Limits: strictly read-only with zero AI or network calls; rejects `--from` refs past 256 characters, config files past 1 MiB, and probes the first 8 KiB for binary files.
-- When it says no: running outside Git, mixing incompatible scopes, unsafe paths, or invalid bindings exit `2`; `--check` exits `1` only on structural drift (`deleted`, `prompt-missing`, `prompt-stale`).
+- When it says no: running outside Git, mixing incompatible scopes, unsafe paths, or invalid configuration files exit `2`; `--check` exits `1` only on structural drift (`deleted`, `prompt-missing`, `prompt-stale`).
 
 ![Inputs, outputs and dependencies of cli/changed-map](../../.pdd/cards/cli/changed-map.prompt.svg)
 
@@ -46,19 +46,19 @@ Hannah edits `src/orders.rs` without changing `prompts/orders.prompt.md` and run
 
 Explicit `files` cannot be combined with `--from`, `--branch`, or `--all` (exit `2`). A `--from` ref must be at most 256 characters with no whitespace, control characters, `...`, or leading `-`. `--branch` diffs `merge-base(defaultBranch, HEAD)..HEAD` plus the working tree. Default working-tree mode widens automatically to `branch` on a clean committed branch ahead of the default branch (`scope.widened_from = "working-tree"`), and working-tree `--check` widens to `--all` when zero owned modules appear in the working tree. An empty scope exits `0` with `ok: true`.
 
-Paths with a leading `-`, backslashes, control characters, `..`, escaping roots, symlinks (`O_NOFOLLOW`), or secret paths exit `2`. Symlinked, oversized (over 1 MiB), or invalid `pdd-bindings.json`, `pdd.json`, or `pdd-workspace.json` files also exit `2`. Binary probing inspects the first 8 KiB: explicit or owned binary files exit `2`, while unowned binaries are skipped during repo scans. Implicit repo scans skip `fixtures/` and `examples/` before ownership lookup unless bound in `pdd-bindings.json`, and keep tests, docs, prompts, Stories, fixtures, examples, `.github/**`, `.pdd/**`, dotfiles, manifests, lockfiles, and ignored globs out of `unowned`, reporting only genuine unowned production source files.
+Paths with a leading `-`, backslashes, control characters, `..`, escaping roots, symlinks (`O_NOFOLLOW`), or secret paths exit `2`. Symlinked, oversized (over 1 MiB), or invalid `pdd.json` or `pdd-workspace.json` files also exit `2`. Binary probing inspects the first 8 KiB: explicit or owned binary files exit `2`, while unowned binaries are skipped during repo scans. Implicit repo scans skip `fixtures/` and `examples/` before ownership lookup, and keep tests, docs, prompts, Stories, fixtures, examples, `.github/**`, `.pdd/**`, dotfiles, manifests, lockfiles, and ignored globs out of `unowned`, reporting only genuine unowned production source files.
 
 Read module statuses from top to bottom. The first matching row decides `status` and `--check`:
 
 | # | Condition | Module `status` | `--check` |
 |---|---|---|---|
-| 1 | Bound module deleted on disk | `deleted` | fail (exit `1`) |
+| 1 | Touched module deleted on disk with an owner line in its prior Git version | `deleted` | fail (exit `1`) |
 | 2 | Owning `.prompt.md` missing or unreadable | `prompt-missing` | fail (exit `1`) |
 | 3 | Legacy `sha256` header disagrees | `prompt-stale` | fail (exit `1`) |
 | 4 | Both code and owning prompt changed | `reconciled` | pass (exit `0`) |
 | 5 | Code changed without owning prompt | `changed` | pass (exit `0`) |
 | 6 | Owning prompt changed without code | `prompt-changed` | pass (exit `0`) |
-| 7 | Valid header or binding, neither changed | `current` | pass (exit `0`) |
+| 7 | Valid owner line, neither changed | `current` | pass (exit `0`) |
 
 A missing prompt on one module records `prompt-missing` without stopping the rest of the scan. For example: a repo has one file with a deleted prompt (`prompt-missing`) and one code-only edit (`changed`); both appear in the report, and `--check` exits `1` because of the `prompt-missing` entry.
 
@@ -77,7 +77,7 @@ It says no when:
 - `cwd` is outside a Git repository → `git_required`
 - incompatible scope options are combined or `--from` is invalid → `invalid_scope`
 - a path fails traversal, control-character, symlink, secret, or explicit binary checks → `unsafe_path`
-- `pdd-bindings.json`, `pdd.json`, or `pdd-workspace.json` is symlinked, larger than 1 MiB, or invalid → `invalid_bindings`
+- `pdd.json` or `pdd-workspace.json` is symlinked, larger than 1 MiB, or invalid → `invalid_bindings`
 
 ### `evaluate_changed_map`
 
