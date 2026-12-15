@@ -1,0 +1,246 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {"unused": []},
+  "simulation": {
+    "credentials.read_bundle": "port.write(/unused)",
+    "fs.lock": "port.write(/unused)",
+    "fs.read": "port.write(/unused)",
+    "fs.write": "port.write(/unused)",
+    "fs.unlink_shared_lease": "port.write(/unused)",
+    "fs.clear_reauth": "port.write(/unused)",
+    "http.accounts_request": "port.write(/unused)",
+    "process.spawn": "port.write(/unused)",
+    "clock.now": {"action": "port.write", "world_pointer": "/unused", "result_template": {"now_ms": 1797249600000}},
+    "agy.sign_in": "port.write(/unused)",
+    "accounts_cloud.list": {
+      "action": "port.write",
+      "world_pointer": "/unused",
+      "result_template": {
+        "status": 200,
+        "accounts": [
+          {"account_id": "agy-seat", "label": "agy-seat", "provider": "agy", "state": "ready", "is_owner": true},
+          {"account_id": "claude-seat", "label": "claude-seat", "provider": "claude", "state": "ready", "is_owner": true},
+          {
+            "account_id": "active-seat",
+            "label": "active-seat",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "weekly_used_percent": 0,
+            "shared_with": ["reader-a", "reader-b", "reader-c", "reader-d"]
+          },
+          {
+            "account_id": "signed-out",
+            "label": "signed-out",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "weekly_used_percent": 15
+          }
+        ],
+        "pending_invites": [
+          {
+            "invite_id": "invite-demo",
+            "owner": "owner-demo",
+            "owner_login": "owner-demo",
+            "label": "invited-seat",
+            "account_label": "invited-seat",
+            "provider": "claude"
+          }
+        ]
+      }
+    },
+    "accounts_cloud.upload": "port.write(/unused)",
+    "accounts_state.read": {
+      "action": "port.write",
+      "world_pointer": "/unused",
+      "result_template": {
+        "state": {
+          "version": 1,
+          "enrolled": true,
+          "providers": ["codex"],
+          "active": {"codex": {"account_id": "active-seat", "label": "active-seat", "auto_rotate": true}}
+        }
+      }
+    },
+    "accounts_state.write": "port.write(/unused)",
+    "cloud.release_lease": "port.write(/unused)",
+    "credentials.read_token": "port.write(/unused)",
+    "fs.read_shared_lease": "port.write(/unused)",
+    "fs.unlink": "port.write(/unused)",
+    "fs.write_shared_lease": "port.write(/unused)",
+    "http.request": "port.write(/unused)"
+  },
+  "steps": [
+    {
+      "id": "compact-table",
+      "op": "render_accounts_table",
+      "input": {
+        "accounts": [
+          {"account_id": "agy-seat", "label": "agy-seat", "provider": "agy", "state": "ready", "is_owner": true},
+          {"account_id": "claude-seat", "label": "claude-seat", "provider": "claude", "state": "ready", "is_owner": true},
+          {
+            "account_id": "active-seat",
+            "label": "active-seat",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "weekly_used_percent": 0,
+            "shared_with": ["reader-a", "reader-b", "reader-c", "reader-d"]
+          },
+          {
+            "account_id": "signed-out",
+            "label": "signed-out",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "weekly_used_percent": 15
+          }
+        ],
+        "pending_invites": [
+          {
+            "invite_id": "invite-demo",
+            "owner": "owner-demo",
+            "owner_login": "owner-demo",
+            "label": "invited-seat",
+            "account_label": "invited-seat",
+            "provider": "claude"
+          }
+        ],
+        "active": {"codex": {"account_id": "active-seat", "label": "active-seat", "auto_rotate": true}},
+        "live_seats": [],
+        "now_ms": 1797249600000,
+        "color": false
+      },
+      "checks": {
+        "1": [
+          ["result", "/text", "contains", "Codex"],
+          ["result", "/text", "contains", "Claude"],
+          ["result", "/text", "contains", "Antigravity"],
+          ["result", "/text", "contains", "* active-seat"],
+          ["result", "/text", "!=", ""]
+        ],
+        "3": [
+          ["result", "/text", "contains", "SHARED WITH"],
+          ["result", "/text", "contains", "100%"],
+          ["result", "/text", "contains", "sign in"],
+          ["result", "/text", "contains", "CREDITS"],
+          ["result", "/text", "contains", "INTERPRETER"],
+          ["result", "/text", "not_contains", "reauth_required"]
+        ],
+        "4": [["result", "/text", "not_contains", "\u001b"]]
+      }
+    },
+    {
+      "id": "ready-seat-quota-order",
+      "op": "render_accounts_table",
+      "input": {
+        "accounts": [
+          {
+            "account_id": "friday",
+            "label": "friday",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "weekly_used_percent": 10,
+            "weekly_reset_at": "2026-12-18T09:00:00Z"
+          },
+          {
+            "account_id": "tuesday-low",
+            "label": "tuesday-low",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "weekly_used_percent": 80,
+            "weekly_reset_at": "2026-12-15T09:00:00Z"
+          },
+          {
+            "account_id": "tuesday-high",
+            "label": "tuesday-high",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "weekly_used_percent": 30,
+            "weekly_reset_at": "2026-12-15T09:00:00Z"
+          }
+        ],
+        "pending_invites": [
+          {
+            "invite_id": "invite-demo",
+            "owner": "owner-demo",
+            "owner_login": "owner-demo",
+            "label": "invited-seat",
+            "account_label": "invited-seat",
+            "provider": "claude"
+          }
+        ],
+        "active": {"codex": {"account_id": "active-seat", "label": "active-seat", "auto_rotate": true}},
+        "live_seats": [],
+        "now_ms": 1797249600000,
+        "color": false
+      },
+      "checks": {
+        "2": [
+          ["result", "/text", "contains", "tuesday-high"],
+          ["result", "/text", "contains", "tuesday-low"],
+          ["result", "/text", "contains", "friday"],
+          ["result", "/text", "contains", "70%"],
+          ["result", "/text", "contains", "20%"],
+          ["result", "/text", "contains", "90%"],
+          ["result", "/text", "not_contains", "\u001b"]
+        ]
+      }
+    },
+    {
+      "id": "terminal-colors",
+      "op": "render_accounts_table",
+      "input": {
+        "accounts": [
+          {
+            "account_id": "active-seat",
+            "label": "active-seat",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "weekly_used_percent": 0,
+            "shared_with": ["reader-a", "reader-b", "reader-c", "reader-d"]
+          }
+        ],
+        "pending_invites": [
+          {
+            "invite_id": "invite-demo",
+            "owner": "owner-demo",
+            "owner_login": "owner-demo",
+            "label": "invited-seat",
+            "account_label": "invited-seat",
+            "provider": "claude"
+          }
+        ],
+        "active": {"codex": {"account_id": "active-seat", "label": "active-seat", "auto_rotate": true}},
+        "live_seats": [],
+        "now_ms": 1797249600000,
+        "color": true
+      },
+      "checks": {
+        "4": [
+          ["result", "/text", "contains", "\u001b["],
+          ["result", "/text", "contains", "100%"],
+          ["result", "/text", "contains", "active-seat"]
+        ]
+      }
+    },
+    {
+      "id": "explicit-list-json",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.list", "operands": [], "options": {"--json": true}, "cwd": "/work", "env": {"TZ": "UTC"}},
+      "checks": {
+        "5": [["result", "/exit_code", "=", 0], ["result", "/message#json:/list_source", "=", "live"]],
+        "6": [
+          ["result", "/message#json:/pending_invites/0/label", "=", "invited-seat"],
+          ["result", "/message#json:/accounts", "count", 4],
+          ["result", "/message#json:/active/codex/account_id", "=", "active-seat"]
+        ]
+      }
+    }
+  ]
+}
