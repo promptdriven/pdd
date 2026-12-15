@@ -15,14 +15,17 @@
 //!   a strictly higher SemVer via `x-pdd-latest-runtime-client` or `latest_runtime_client`
 //! - First-run install when missing
 //!
-//! Strictly zero blind periodic/24h/hourly npm polling. Offline failures fail open.
+//! - Detached daily npm check for cached hosted clients. Offline failures fail open.
 
-use pdd_infra::subprocess::lookup_path_env;
+use pdd_infra::fs_safe::{open_options_mode, open_options_nofollow};
+use pdd_infra::subprocess::{lookup_path_env, run_prepared_command};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -40,6 +43,8 @@ pub const RUNTIME_CLIENT_NO_BG_REFRESH_ENV: &str = "PDD_RUNTIME_CLIENT_NO_BG_REF
 pub const RESOLVED_RUNTIME_CLIENT_DIR_ENV: &str = "PDD_RESOLVED_RUNTIME_CLIENT_DIR";
 pub const RESOLVED_RUNTIME_CLIENT_SOURCE_ENV: &str = "PDD_RESOLVED_RUNTIME_CLIENT_SOURCE";
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 const EXE_ANCESTOR_LEVELS: usize = 8;
 const LOCK_STALE_SECS: u64 = 600;
 const NPM_INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -403,57 +408,41 @@ pub fn resolve_runtime_client(
         };
     }
 
-    let managed = find_managed_runtime_client(opts.env);
-    let bundled = find_bundled_runtime_client(opts.env, opts.package_root, opts.current_exe);
-
-    match (managed, bundled) {
-        (Some(m), Some(b)) => {
-            if compare_semver(&m.version, &b.version) == Ordering::Greater {
-                Ok(m)
-            } else {
-                Ok(b)
+    let no_install = install_disabled(opts.env);
+    if let Some(cached) = current_active(opts.env, opts.package_root, opts.current_exe) {
+        if opts.allow_first_run_install && !no_install {
+            if let Some(exe) = opts.current_exe {
+                schedule_npm_check(opts.env, exe);
             }
         }
-        (Some(m), None) => Ok(m),
-        (None, Some(b)) => Ok(b),
-        (None, None) => {
-            let install_disabled = opts
-                .env
-                .get(RUNTIME_CLIENT_NO_INSTALL_ENV)
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            if opts.allow_first_run_install && !install_disabled {
-                match refresh_managed_runtime_client(
-                    opts.env,
-                    opts.package_root,
-                    opts.current_exe,
-                    None,
-                ) {
-                    RefreshOutcome::Updated { version, dir } => {
-                        return Ok(ResolvedRuntimeClient {
-                            dir,
-                            version,
-                            source: RuntimeClientSource::Managed,
-                        });
+        return Ok(cached);
+    }
+    if opts.allow_first_run_install && !no_install {
+        match refresh_managed_runtime_client(opts.env, opts.package_root, opts.current_exe, None) {
+            RefreshOutcome::Updated { version, dir } => {
+                return Ok(ResolvedRuntimeClient {
+                    dir,
+                    version,
+                    source: RuntimeClientSource::Managed,
+                });
+            }
+            RefreshOutcome::SkippedLockBusy { .. } => {
+                // Another process/thread is running the first-run install;
+                // wait briefly for the atomic swap into `current/`.
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while std::time::Instant::now() < deadline {
+                    if let Some(m) = find_managed_runtime_client(opts.env) {
+                        return Ok(m);
                     }
-                    RefreshOutcome::SkippedLockBusy { .. } => {
-                        // Another process/thread is running the first-run install;
-                        // wait briefly for the atomic swap into `current/`.
-                        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-                        while std::time::Instant::now() < deadline {
-                            if let Some(m) = find_managed_runtime_client(opts.env) {
-                                return Ok(m);
-                            }
-                            std::thread::sleep(Duration::from_millis(150));
-                        }
-                    }
-                    RefreshOutcome::Failed { .. } => {}
+                    std::thread::sleep(Duration::from_millis(150));
                 }
             }
-            Err(RuntimeClientError::NotFound(
-                "The @promptdriven/runtime-client package is not installed. Run `pdd update`, install `@promptdriven/pdd` from npm, or set PDD_RUNTIME_CLIENT_PATH.".to_string(),
-            ))
+            RefreshOutcome::Failed { .. } => {}
         }
     }
+    Err(RuntimeClientError::NotFound(
+        "The @promptdriven/runtime-client package is not installed. Run `pdd update`, install `@promptdriven/pdd` from npm, or set PDD_RUNTIME_CLIENT_PATH.".to_string(),
+    ))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -534,7 +523,13 @@ fn acquire_refresh_lock(base_dir: &Path) -> Option<LockGuard> {
                         !is_pid_alive(meta.pid)
                             || now_secs().saturating_sub(meta.at_secs) > LOCK_STALE_SECS
                     }
-                    None => true,
+                    // The Node runner writes a millisecond timestamp. A newly
+                    // created lock may also still be empty while its owner writes.
+                    None => fs::metadata(&lock_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() > LOCK_STALE_SECS),
                 };
                 if !stale {
                     return None;
@@ -607,6 +602,16 @@ pub fn refresh_managed_runtime_client(
     current_exe: Option<&Path>,
     spec_override: Option<&str>,
 ) -> RefreshOutcome {
+    install_client(env, package_root, current_exe, spec_override, None)
+}
+
+fn install_client(
+    env: &BTreeMap<String, String>,
+    package_root: Option<&Path>,
+    current_exe: Option<&Path>,
+    spec_override: Option<&str>,
+    background_target: Option<&str>,
+) -> RefreshOutcome {
     let Some(base_dir) = managed_runtime_client_base(env) else {
         return RefreshOutcome::Failed {
             reason: "Could not determine HOME directory for ~/.pdd/runtime-client.".to_string(),
@@ -634,7 +639,21 @@ pub fn refresh_managed_runtime_client(
     let staging = base_dir.join(format!(".staging-{}-{nonce}", std::process::id()));
     let current = base_dir.join("current");
     let previous = base_dir.join(format!(".prev-{}-{nonce}", std::process::id()));
-    let spec = resolve_refresh_spec(env, spec_override);
+    let spec = if let Some(target) = background_target {
+        let active = current_active(env, package_root, current_exe);
+        if !active
+            .as_ref()
+            .is_some_and(|a| eligible_release(target, &a.version))
+        {
+            return RefreshOutcome::Failed {
+                reason: "No newer runtime client.".into(),
+                active,
+            };
+        }
+        format!("{RUNTIME_CLIENT_PACKAGE_NAME}@{target}")
+    } else {
+        resolve_refresh_spec(env, spec_override)
+    };
 
     if let Err(err) = fs::create_dir_all(&staging) {
         return RefreshOutcome::Failed {
@@ -646,7 +665,12 @@ pub fn refresh_managed_runtime_client(
     let mut child = {
         let mut attempt = 0u8;
         loop {
-            match Command::new(&npm_bin)
+            let mut npm = Command::new(&npm_bin);
+            #[cfg(windows)]
+            if background_target.is_some() {
+                npm.creation_flags(CREATE_NO_WINDOW);
+            }
+            match npm
                 .args([
                     "install",
                     "--no-audit",
@@ -743,6 +767,14 @@ pub fn refresh_managed_runtime_client(
         };
     }
 
+    if background_target.is_some_and(|target| version != target) {
+        let _ = fs::remove_dir_all(&staging);
+        return RefreshOutcome::Failed {
+            reason: "Downloaded client differs from the requested release.".into(),
+            active: current_active(env, package_root, current_exe),
+        };
+    }
+
     let mut swapped_old = false;
     if current.exists() {
         if let Err(err) = fs::rename(&current, &previous) {
@@ -780,6 +812,170 @@ pub fn refresh_managed_runtime_client(
     }
 }
 
+const CHECK_INTERVAL_SECS: u64 = 86_400;
+pub const NPM_CHECK_ARG: &str = "--internal-runtime-client-npm-check";
+
+fn is_env_truthy(env: &BTreeMap<String, String>, key: &str) -> bool {
+    env.get(key)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn install_disabled(env: &BTreeMap<String, String>) -> bool {
+    is_env_truthy(env, RUNTIME_CLIENT_NO_INSTALL_ENV)
+}
+
+fn background_disabled(env: &BTreeMap<String, String>) -> bool {
+    is_env_truthy(env, RUNTIME_CLIENT_NO_BG_REFRESH_ENV) || install_disabled(env)
+}
+
+// Open the final component without following links. A FIFO must not stall
+// a hosted command before we can check the type of the opened handle.
+fn open_check_file(path: &Path, lock: bool) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(lock).create(lock);
+    open_options_nofollow(&mut opts);
+    open_options_mode(&mut opts, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
+fn check_due(marker: &Path, now: u64) -> std::io::Result<bool> {
+    use std::io::Read;
+    let file = match open_check_file(marker, false) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        other => other?,
+    };
+    let mut bytes = Vec::new();
+    file.take(33).read_to_end(&mut bytes)?;
+    if bytes.len() > 32 {
+        return Ok(true);
+    }
+    let last = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    Ok(last
+        .and_then(|at| now.checked_sub(at))
+        .is_none_or(|age| age >= CHECK_INTERVAL_SECS))
+}
+
+fn claim_check(base: &Path, clock: impl Fn() -> u64) -> Option<()> {
+    let marker = base.join("last-npm-check");
+    if !check_due(&marker, clock()).ok()? {
+        return None;
+    }
+    pdd_infra::fs_safe::create_private_dir_atomic(base, true).ok()?;
+    // Serialize the second read and rename without waiting on npm or the install lock.
+    // Keep the inode stable across callers. Closing the handle releases
+    // the lock even when the process exits before writing the marker.
+    let lock = open_check_file(&base.join(".npm-check.lock"), true).ok()?;
+    lock.try_lock().ok()?;
+    let now = clock();
+    let claimed = matches!(check_due(&marker, now), Ok(true))
+        && pdd_infra::fs_safe::write_atomic_private(
+            &marker,
+            now.to_string().as_bytes(),
+            0o700,
+            0o600,
+        )
+        .is_ok();
+    // A concurrent fork can retain a copy of this descriptor until exec.
+    let _ = lock.unlock();
+    claimed.then_some(())
+}
+
+fn schedule_npm_check(env: &BTreeMap<String, String>, exe: &Path) {
+    if background_disabled(env) {
+        return;
+    }
+    if managed_runtime_client_base(env)
+        .and_then(|base| claim_check(&base, now_secs))
+        .is_some()
+    {
+        let mut cmd = Command::new(exe);
+        cmd.arg(NPM_CHECK_ARG).env_clear().envs(env);
+        spawn_detached(cmd);
+    }
+}
+
+fn eligible_release(version: &str, installed: &str) -> bool {
+    static RELEASE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
+        )
+        .unwrap()
+    });
+    RELEASE.is_match(version)
+        && compare_semver(version, RUNTIME_CLIENT_MIN_VERSION) != Ordering::Less
+        && is_higher_semver(version, installed)
+}
+
+fn newest_release(output: &str, installed: &str) -> Option<String> {
+    use serde_json::Value;
+    match serde_json::from_str(output).ok()? {
+        Value::String(version) => eligible_release(&version, installed).then_some(version),
+        Value::Array(versions) => versions
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|v| eligible_release(v, installed))
+            .max_by(|a, b| compare_semver(a, b))
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// Private CLI child. Probe outside the install lock so a slow registry cannot
+/// prevent a server hint or an explicit update from making progress.
+pub fn run_npm_check(env: &BTreeMap<String, String>, root: Option<&Path>, exe: Option<&Path>) {
+    if background_disabled(env) {
+        return;
+    }
+    let (Some(active), Some(npm), Some(base)) = (
+        current_active(env, root, exe),
+        find_npm(env),
+        managed_runtime_client_base(env),
+    ) else {
+        return;
+    };
+    let mut probe = Command::new(npm);
+    probe
+        .args(["view", RUNTIME_CLIENT_PACKAGE_NAME, "versions", "--json"])
+        .current_dir(base)
+        .env_clear()
+        .envs(env);
+    #[cfg(windows)]
+    probe.creation_flags(CREATE_NO_WINDOW);
+    let result = run_prepared_command(probe, None, 30_000);
+    if !result.ok() {
+        return;
+    }
+    if let Some(target) = newest_release(result.stdout(), &active.version) {
+        // A server hint may be installing a different version. Recheck
+        // under the lock after it finishes, only in this detached worker.
+        let deadline = std::time::Instant::now() + NPM_INSTALL_TIMEOUT;
+        while let RefreshOutcome::SkippedLockBusy { .. } =
+            install_client(env, root, exe, None, Some(&target))
+        {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
 /// Spawn a non-blocking detached background refresh when the server advertises a strictly
 /// higher SemVer version. Returns `true` if a detached refresh process was spawned.
 pub fn maybe_spawn_background_refresh(
@@ -789,13 +985,7 @@ pub fn maybe_spawn_background_refresh(
     runner_path: &Path,
     env: &BTreeMap<String, String>,
 ) -> bool {
-    if env
-        .get(RUNTIME_CLIENT_NO_BG_REFRESH_ENV)
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
-        return false;
-    }
-    if !is_within_semver_ceiling(hint_version) || !is_higher_semver(hint_version, active_version) {
+    if background_disabled(env) || !eligible_release(hint_version, active_version) {
         return false;
     }
     let mut cmd = Command::new(node_path);
@@ -803,8 +993,12 @@ pub fn maybe_spawn_background_refresh(
         .arg("refresh-managed")
         .env_clear()
         .envs(env)
-        .env(RUNTIME_CLIENT_HINT_VERSION_ENV, hint_version)
-        .stdin(Stdio::null())
+        .env(RUNTIME_CLIENT_HINT_VERSION_ENV, hint_version);
+    spawn_detached(cmd)
+}
+
+fn spawn_detached(mut cmd: Command) -> bool {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(unix)]
@@ -817,5 +1011,249 @@ pub fn maybe_spawn_background_refresh(
             });
         }
     }
-    cmd.spawn().is_ok()
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new()
+                .name("pdd-detached-reaper".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod daily_tests {
+    use super::*;
+
+    #[test]
+    fn one_claim_per_day_even_with_concurrent_callers() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let marker = base.join("last-npm-check");
+        for start in [
+            None,
+            Some("0"),
+            Some("broken"),
+            Some("999999"),
+            Some("100000                          junk"),
+        ] {
+            if let Some(value) = start {
+                fs::write(&marker, value).unwrap();
+            }
+            std::thread::scope(|s| {
+                let jobs: Vec<_> = (0..16)
+                    .map(|_| s.spawn(|| claim_check(base, || 100000)))
+                    .collect();
+                assert_eq!(
+                    jobs.into_iter().filter_map(|j| j.join().unwrap()).count(),
+                    1
+                );
+            });
+            assert_eq!(fs::read_to_string(&marker).unwrap(), "100000");
+            assert!(base.join(".npm-check.lock").is_file());
+            assert_eq!(fs::read_dir(base).unwrap().count(), 2);
+            for age in [0, 1, 86398, 86399, 86400, 86401, 90000] {
+                assert_eq!(check_due(&marker, 100000 + age).unwrap(), age >= 86400);
+            }
+            assert!(claim_check(base, || 186399).is_none());
+            assert!(claim_check(base, || 186400).is_some());
+        }
+    }
+
+    #[test]
+    fn single_version_registry_response_uses_the_same_release_rules() {
+        assert_eq!(
+            newest_release(r#""2.10.0""#, "2.9.0").as_deref(),
+            Some("2.10.0")
+        );
+        for raw in [r#""2.9.0""#, r#""2.11.0-rc.1""#, r#""3.0.0""#, "null", "{}"] {
+            assert_eq!(newest_release(raw, "2.9.0"), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daily_check_refuses_symlinks_and_keeps_a_private_lock_inode() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let marker = base.join("last-npm-check");
+        let lock = base.join(".npm-check.lock");
+        let unrelated = base.join("unrelated");
+        fs::write(&unrelated, "0").unwrap();
+        for path in [&marker, &lock] {
+            symlink(&unrelated, path).unwrap();
+            assert!(claim_check(base, || 100_000).is_none());
+            assert!(path.is_symlink());
+            fs::remove_file(path).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&unrelated).unwrap(), "0");
+        claim_check(base, || 100_000).unwrap();
+        let original = lock.metadata().unwrap();
+        assert_eq!(original.mode() & 0o777, 0o600);
+        let held = fs::File::open(&lock).unwrap();
+        held.try_lock().unwrap();
+        assert!(claim_check(base, || 200_000).is_none());
+        held.unlock().unwrap();
+        claim_check(base, || 200_000).unwrap();
+        assert_eq!(original.ino(), lock.metadata().unwrap().ino());
+    }
+
+    #[test]
+    fn only_newer_stable_npm_releases_qualify() {
+        let versions = r#"["2.9.0","2.10.0","2.10.1-rc.1","3.0.0","2.11.0+!","2.12.01","invalid"]"#;
+        assert_eq!(newest_release(versions, "2.2.0").as_deref(), Some("2.10.0"));
+        for installed in ["2.10.0", "2.10.1", "3.0.0"] {
+            assert_eq!(newest_release(versions, installed), None);
+        }
+        assert_eq!(newest_release(r#"["2.1.9"]"#, "1.0.0"), None);
+        assert!(eligible_release("2.2.0", "2.1.9"));
+        assert_eq!(newest_release("offline", "2.2.0"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_child_is_reaped_while_parent_stays_alive() {
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("child.pid");
+        let tmp_file = root.path().join("child.pid.tmp");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf '%s' \"$$\" > \"$1\" && mv \"$1\" \"$2\"", "_"])
+            .arg(&tmp_file)
+            .arg(&pid_file);
+        assert!(spawn_detached(cmd));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let pid: libc::pid_t = loop {
+            if let Ok(raw) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
+                    break pid;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "detached child did not write its pid"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // On Unix, kill(pid, 0) succeeds for both live processes and unreaped zombies.
+        // Once the reaper thread waits on the child, kill returns -1 with ESRCH.
+        let reap_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < reap_deadline,
+                "detached child pid {pid} was not reaped while parent remained alive"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn no_install_suppresses_background_npm_check_and_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let managed_home = root.path().join("managed");
+        let pkg_dir = managed_home
+            .join("current")
+            .join("node_modules")
+            .join("@promptdriven")
+            .join("runtime-client");
+        fs::create_dir_all(pkg_dir.join("src").join("runtime")).unwrap();
+        fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"@promptdriven/runtime-client","version":"2.2.0","type":"module"}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("src").join("index.mjs"),
+            "export * from './runtime/index.mjs';\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("src").join("runtime").join("index.mjs"),
+            "export const ok = true;\n",
+        )
+        .unwrap();
+
+        let spawned = root.path().join("spawned.txt");
+        let fake_exe = root.path().join("fake-exe");
+        let fake_runner = root.path().join("runner.mjs");
+        fs::write(&fake_runner, "// stub\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(
+                &fake_exe,
+                format!("#!/bin/sh\necho called > '{}'\n", spawned.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&fake_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&fake_exe, "").unwrap();
+        }
+
+        for truthy in ["1", "true", "TRUE", "True"] {
+            let mut env = BTreeMap::new();
+            env.insert(
+                RUNTIME_CLIENT_HOME_ENV.to_string(),
+                managed_home.to_string_lossy().into_owned(),
+            );
+            env.insert(
+                RUNTIME_CLIENT_NO_INSTALL_ENV.to_string(),
+                truthy.to_string(),
+            );
+            env.insert(
+                "PDD_NPM_BIN".to_string(),
+                fake_exe.to_string_lossy().into_owned(),
+            );
+
+            assert!(install_disabled(&env));
+            assert!(background_disabled(&env));
+
+            let resolved = resolve_runtime_client(&ResolveOptions {
+                env: &env,
+                cwd: root.path(),
+                package_root: None,
+                current_exe: Some(&fake_exe),
+                allow_first_run_install: true,
+            })
+            .unwrap();
+            assert_eq!(resolved.version, "2.2.0");
+            assert!(!managed_home.join("last-npm-check").exists());
+
+            schedule_npm_check(&env, &fake_exe);
+            assert!(!managed_home.join("last-npm-check").exists());
+
+            run_npm_check(&env, None, None);
+            assert!(!maybe_spawn_background_refresh(
+                "2.3.0",
+                "2.2.0",
+                &fake_exe,
+                &fake_runner,
+                &env
+            ));
+            assert!(!spawned.exists());
+        }
+
+        for falsy in ["0", "false", "FALSE", ""] {
+            let mut env = BTreeMap::new();
+            env.insert(RUNTIME_CLIENT_NO_INSTALL_ENV.to_string(), falsy.to_string());
+            assert!(!install_disabled(&env));
+            assert!(!background_disabled(&env));
+        }
+    }
 }

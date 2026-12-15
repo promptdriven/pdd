@@ -19,6 +19,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `resolve_runtime_client` | `{ env, package_root?, current_exe?, offline: bool }` | [RuntimeBinding](../../contracts/cli.md#runtimebinding) | `runtime_client_missing`, `invalid_override` | `fs.stat`, `npm.install` |
+| `plan_background_refresh` | `{ installed: text, now: int, marker?: text, disabled?: bool, header?: text, versions?: text[], writable?: bool }` | `{ probe: bool, marker: text or null, target: text or null, wait: bool, stderr: text }` | — | — |
 | `resolve_runtime_runner` | `{ env, package_root?, current_exe? }` | `{ runner_path: text, materialized: bool }` | `runner_missing` | `fs.stat`, `fs.write` |
 | `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.planTestErgonomicsOptions`, `scenario-compile.compileScenario`, `agent-timing-sync.sync_agent_turns` |
 | `runtime_origin` | `{ env }` | `{ valid: bool, origin: text }` | `invalid_origin` | — |
@@ -70,7 +71,32 @@ The npm package depends on `@promptdriven/runtime-client@^2.4.1`. The repository
 
 If Maya's managed and bundled clients are both `2.4.1`, the bridge chooses `bundled`.
 
-When a hosted reply announces a strictly higher SemVer in `x-pdd-latest-runtime-client` or `latest_runtime_client`, the bridge starts a detached background refresh into `~/.pdd/runtime-client/current` without delaying the current command. Explicit `pdd update` refreshes `@promptdriven/runtime-client@latest` synchronously and stays green when offline.
+Explicit `pdd update` refreshes the compatible package synchronously and stays green when offline.
+
+### `plan_background_refresh`
+
+**A hosted command using a cached client can check npm once every `24` hours without waiting for an update.**
+
+```mermaid
+flowchart TD
+  A["Cached client"] --> B{"Refresh enabled?"}
+  B -- No --> C["Keep client"]
+  B -- Yes --> D{"Check due?"}
+  D -- Yes --> E["Claim check and probe in background"]
+  D -- No --> F["Consider server hint alone"]
+  E --> G{"Newer compatible release?"}
+  F --> G
+  G -- Yes --> H["Stage for later commands"]
+  G -- No --> C
+```
+
+Offline commands and explicit client paths skip the daily check. Setting `PDD_RUNTIME_CLIENT_NO_BG_REFRESH` or `PDD_RUNTIME_CLIENT_NO_INSTALL` to `1` or `true` in any case (`disabled: true`) stops both background triggers and leaves the marker alone. By default refresh is enabled.
+
+The single `last-npm-check` file under `PDD_RUNTIME_CLIENT_HOME` (default `~/.pdd/runtime-client/`) holds Unix seconds as decimal text. A missing, corrupt or future timestamp is due. At age `86399` seconds skip the probe. At `86400` seconds or later it is due. Only one concurrent caller can atomically record `now` and request the detached npm check (`probe: true`). Count failed attempts too. If the marker cannot be read or saved (`writable: false`), skip the probe. Otherwise assume writable. A skipped probe returns `probe: false` and the original marker or `null` if absent.
+
+A hosted reply can independently request a detached refresh through `x-pdd-latest-runtime-client` or `latest_runtime_client` (`header`), even with a fresh marker. Consider published `versions` only for a requested probe. Missing results mean npm was unavailable. The `target` is the highest eligible version from either trigger, or `null`. Accept only stable SemVer releases in `>=2.2.0 <3.0.0` strictly newer than `installed`. Ignore invalid versions and prereleases. Verify the staged release against the active client under the managed install lock before swapping it into `current`. Never downgrade.
+
+On Linux, macOS and Windows the detached process has no terminal streams and is reaped without leaving a zombie process while long-lived commands stay open. Startup and exit never wait for background work (`wait: false`). Missing npm, offline or timed out requests, launch failures and file errors add no warnings (`stderr` is `""`) and leave the command result unchanged.
 
 ### `resolve_runtime_runner`
 
