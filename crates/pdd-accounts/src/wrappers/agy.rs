@@ -993,6 +993,22 @@ fn sweep_orphaned_runtime_dirs(
     }
 }
 
+fn conversation_id(args: &[String]) -> Option<&str> {
+    let flag = "--conversation";
+    let mut args = args.iter().take_while(|arg| *arg != "--");
+    while let Some(arg) = args.next() {
+        if arg == flag {
+            return args.next().map(String::as_str);
+        }
+        if let Some((name, id)) = arg.split_once('=') {
+            if name == flag {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
 fn run_session(
     parsed: super::session::ParsedLeadingArgs,
     cwd: &Path,
@@ -1082,6 +1098,9 @@ fn run_session(
         .resume_index()
         .map_err(io_error)?
         .unwrap_or_default();
+    if let Some(id) = conversation_id(parsed.rest_args()) {
+        super::herdr_socket::report_resume(env, "agy", id);
+    }
     let (result, resume_result) = std::thread::scope(|scope| {
         let (stop, wake) = mpsc::channel();
         let profile = &profile;
@@ -1095,6 +1114,14 @@ fn run_session(
                 );
                 if let Some(latest) = profile.resume_index().map_err(io_error)? {
                     if latest != previous {
+                        if let Some(workspace) = cwd.to_str() {
+                            if let Some(id) = latest
+                                .get(workspace)
+                                .filter(|id| previous.get(workspace) != Some(id))
+                            {
+                                super::herdr_socket::report_resume(env, "agy", id);
+                            }
+                        }
                         locked(root, || {
                             profile
                                 .merge_resume_index(&previous, &latest)

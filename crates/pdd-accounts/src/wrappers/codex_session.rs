@@ -210,6 +210,26 @@ impl CodexInvocation {
         &self.sub_args
     }
 
+    pub(super) fn resume_id(&self) -> Option<&str> {
+        if self.subcommand != "resume" {
+            return None;
+        }
+        let mut args = self.sub_args.iter();
+        while let Some(arg) = args.next() {
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            if CODEX_GLOBAL_VALUE_FLAGS.contains(&flag) {
+                if flag == arg {
+                    args.next()?;
+                }
+            } else if !CODEX_GLOBAL_BOOL_FLAGS.contains(&flag) && flag != "--all" {
+                // A picker, --last or an unknown option may be followed by a
+                // prompt or option value. Never report it as a conversation.
+                return (!arg.starts_with('-')).then_some(arg);
+            }
+        }
+        None
+    }
+
     pub(crate) fn has_help_or_version(&self) -> bool {
         self.has_help_or_version
     }
@@ -1683,5 +1703,23 @@ mod tests {
             assert_eq!(err.code(), "symlink_refused");
             assert!(outside.exists());
         }
+    }
+}
+
+#[test]
+fn herdr_resume_skips_known_options_and_never_uses_picker_prompts() {
+    for (args, expected) in [
+        ("resume codex-42", Some("codex-42")),
+        (
+            "resume --model example --cd=/tmp codex-42 message",
+            Some("codex-42"),
+        ),
+        ("resume --last message", None),
+        ("resume --unknown value", None),
+        ("resume -- message", None),
+        ("exec resume codex-42", None),
+    ] {
+        let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(inspect_codex_invocation(&args).resume_id(), expected);
     }
 }
