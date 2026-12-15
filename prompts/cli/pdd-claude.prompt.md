@@ -92,7 +92,9 @@ For example, Priya closes her last Claude window abruptly and leaves behind a le
 
 A fresh shared request uses the current seat selection and the existing Cloud rotation rules. Reuse relies on locally known seat state and existing heartbeat results. A transient service or list-fetch error alone does not establish revocation.
 
-Cache invalidation leaves each live session's private settings in place. A heartbeat or exit from an older lease cannot recreate that cached lease or change its replacement. When the last live holder exits normally, the launcher unlinks its cached lease and releases the Cloud lease. Pinned `pdd claude --account LABEL` requests a fresh lease for `LABEL` without reading or writing the shared cache. Its isolated `0700` `pdd-claude-pin-*` folder still uses `auto_rotate: false` and is removed on exit when the pinned lease is released.
+Cache invalidation leaves each live session's private settings in place. A heartbeat or exit from an older lease cannot recreate that cached lease or change its replacement. When the last live holder exits normally, the launcher unlinks its cached lease and releases the Cloud lease. An explicit `--account LABEL` takes priority over a saved pin. A plain launch also uses a private pinned lease when the saved seat has a nonempty label, `state: "cooling"`, `auto_rotate: false`, and boolean `pinned_while_cooling: true`. Without that marker, a cooling seat uses normal ready-account selection. The private `0700` `pdd-claude-pin-*` folder is removed on exit when the pinned lease is released.
+
+When a heartbeat moves the lease to a different account, the cached lease records the new account ID, label, ownership, and owner login. Missing seat details on the new account clear the old values. A heartbeat that keeps or omits the account ID preserves details that the reply omits or sets to `null`.
 
 It says no when:
 
@@ -103,7 +105,7 @@ It says no when:
 
 ### `acquire_pinned_claude_session`
 
-**A person who passes `--account LABEL` gets a fresh Cloud lease for that label in a private pinned runtime.** The request sets `preferred_label` to the requested label and `auto_rotate` to `false`. It keeps any explicit credits setting and uses the same safety and Cloud refusal rules as shared acquisition. The shared lease is untouched.
+**A person who pins a label gets a fresh Cloud lease for that label in a private pinned runtime.** The request sets `preferred_label` to the requested label, `auto_rotate` to `false`, and `allow_cooling` to `true`. It keeps any explicit credits setting and uses the same safety and Cloud refusal rules as shared acquisition. The shared lease is untouched.
 
 ### `release_shared_claude_session`
 

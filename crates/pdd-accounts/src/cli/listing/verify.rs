@@ -25,7 +25,6 @@ pub(in crate::cli) fn run_verify(input: &AccountsCliInput<'_>) -> AccountsCliRes
             max_retries: Some(0),
             deadline_ms: None,
         },
-        false,
     );
     let payload = match response {
         Ok((200, payload)) => payload,

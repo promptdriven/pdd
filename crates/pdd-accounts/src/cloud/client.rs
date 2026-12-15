@@ -18,7 +18,6 @@ const URI_COMPONENT_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'\'')
     .remove(b'(')
     .remove(b')');
-use reqwest::blocking::Client;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -419,14 +418,13 @@ pub fn cloud_accounts_request(
     path: &str,
     opts: &CloudRequestOptions<'_>,
 ) -> Result<Value, CloudAccountsError> {
-    cloud_accounts_request_with_status(method, path, opts, true).map(|(_, body)| body)
+    cloud_accounts_request_with_status(method, path, opts).map(|(_, body)| body)
 }
 
 pub(crate) fn cloud_accounts_request_with_status(
     method: &str,
     path: &str,
     opts: &CloudRequestOptions<'_>,
-    follow_redirects: bool,
 ) -> Result<(u16, Value), CloudAccountsError> {
     let upper_method = method.to_ascii_uppercase();
     let normalized_path = if path.starts_with('/') {
@@ -504,15 +502,13 @@ pub(crate) fn cloud_accounts_request_with_status(
             remaining_ms.max(1) as u64
         };
 
-        let mut client = Client::builder()
+        let client = pdd_infra::http::no_redirect_client_builder()
             .timeout(Duration::from_millis(attempt_limit))
-            .no_proxy();
-        if !follow_redirects {
-            client = client.redirect(reqwest::redirect::Policy::none());
-        }
-        let client = client.build().map_err(|e| {
-            CloudAccountsError::new(format!("HTTP client error: {e}"), "fetch_unavailable")
-        })?;
+            .no_proxy()
+            .build()
+            .map_err(|e| {
+                CloudAccountsError::new(format!("HTTP client error: {e}"), "fetch_unavailable")
+            })?;
 
         let mut req = client
             .request(req_method.clone(), &full_url)
@@ -528,6 +524,13 @@ pub(crate) fn cloud_accounts_request_with_status(
         let (status, body, retry_after, failure, error) = match req.send() {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                if resp.status().is_redirection() {
+                    return Err(CloudAccountsError::new(
+                        format!("Cloud Accounts {upper_method} {path} failed (HTTP {status})"),
+                        "http_error",
+                    )
+                    .with_status(status));
+                }
                 let ok = resp.status().is_success();
                 let retry_after = resp
                     .headers()

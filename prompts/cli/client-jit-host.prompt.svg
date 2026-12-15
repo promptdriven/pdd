@@ -104,13 +104,15 @@
 <path d="M731 740H899V758A7 7 0 0 1 892 765H738A7 7 0 0 1 731 758Z" class="f1l"/>
 <rect x="731" y="694" width="168" height="71" rx="7" fill="none" class="s1b"/>
 <rect x="20" y="805" width="544.64" height="130" rx="10" class="f1g s1b"/>
-<rect x="142.3" y="824.5" width="188.48" height="26" rx="13" class="fe sf"/>
+<rect x="142.3" y="824.5" width="199.17" height="26" rx="13" class="fe sf"/>
 <circle cx="156.3" cy="837.5" r="8" class="fd"/>
+<rect x="349.47" y="824.5" width="199.17" height="26" rx="13" class="fe sf"/>
+<circle cx="363.47" cy="837.5" r="8" class="fd"/>
 <line x1="20" y1="870" x2="564.64" y2="870" class="s1a"/>
-<rect x="142.3" y="889.5" width="159.04" height="26" rx="13" class="f2 s3"/>
+<rect x="142.3" y="889.5" width="199.17" height="26" rx="13" class="f2 s3"/>
 <circle cx="156.3" cy="902.5" r="8" class="f1"/>
-<rect x="309.34" y="889.5" width="159.04" height="26" rx="13" class="f2 s3"/>
-<circle cx="323.34" cy="902.5" r="8" class="f1"/>
+<rect x="349.47" y="889.5" width="199.17" height="26" rx="13" class="f2 s3"/>
+<circle cx="363.47" cy="902.5" r="8" class="f1"/>
 <rect x="580.64" y="805" width="319.36" height="130" rx="10" class="f1g s1b"/>
 <rect x="596.64" y="833" width="139.68" height="26" rx="13" class="f8 s9"/>
 <circle cx="610.64" cy="846" r="8" class="f7"/>
@@ -150,9 +152,9 @@
 <g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="383" y="81.5">1 req · 1 opt</text><text x="383" y="191.5">4 req</text><text x="383" y="326.5">5 req</text><text x="383" y="507">2 opt</text><text x="383" y="640.5">1 req</text><text x="383" y="709.5">2 req</text><text x="889" y="102">1 req</text><text x="889" y="193">2 req · 1 opt</text><text x="889" y="328">1 req · 3 opt</text><text x="889" y="483.5">5 req</text><text x="889" y="640.5">1 req</text><text x="889" y="709.5">2 req</text></g>
 <g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="32" y="124.8">OPTIONAL (1)</text><text x="32" y="528.3">OPTIONAL (2)</text><text x="742" y="258.3">OPTIONAL (1)</text><text x="742" y="371.3">OPTIONAL (3)</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="36" y="841.5">PROMPTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="156.3" y="841">P</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="156.3" y="841">P</text><text x="363.47" y="841">P</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="906.5">CONTRACTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="156.3" y="906">C</text><text x="323.34" y="906">C</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="156.3" y="906">C</text><text x="363.47" y="906">C</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="596.64" y="824">EXTERNAL PORTS</text></g>
 <g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="610.64" y="849.5">E</text><text x="758.32" y="849.5">E</text><text x="610.64" y="881.5">E</text><text x="758.32" y="881.5">E</text><text x="610.64" y="913.5">E</text></g>
 </g>
@@ -164,8 +166,8 @@
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="237" y="732.7">&quot;status&quot; | &quot;compile&quot; | &quot;invalidate&quot; | &quot;test&quot;</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="869.5" y="216.2">bool</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="872.5" y="732.7">int</text></g>
-<g font-size="11.5" class="fh"><text x="170.3" y="841.5">cli/client-jit-cli</text></g>
-<g font-size="11.5" class="f5"><text x="170.3" y="906.5">ScenarioSpec</text><text x="337.34" y="906.5">RuntimeBinding</text></g>
+<g font-size="11.5" class="fh"><text x="170.3" y="841.5">cli/client-jit-cli</text><text x="377.47" y="841.5">cli/secret-redaction</text></g>
+<g font-size="11.5" class="f5"><text x="170.3" y="906.5">ScenarioSpec</text><text x="377.47" y="906.5">RuntimeBinding</text></g>
 <g font-size="11.5" class="fb"><text x="624.64" y="850">vm.exec</text><text x="772.32" y="850">sqlite.sync</text><text x="624.64" y="882">provider.exec</text><text x="772.32" y="882">runtime.check</text><text x="624.64" y="914">fs.read</text></g>
 </g>
 </svg>

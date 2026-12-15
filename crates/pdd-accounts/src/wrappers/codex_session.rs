@@ -45,15 +45,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-const STRIPPED_PROVIDER_ENV_VARS: &[&str] = &[
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-    "CODEX_ACCESS_TOKEN",
-    "OPENAI_BASE_URL",
-    "PDD_CODEX_GATEWAY_GRANT",
-    "CODEX_CONNECTORS_TOKEN",
-];
-
 const NO_LEASE_TOP_FLAGS: &[&str] = &["--version", "-V", "--help", "-h"];
 pub(crate) const NO_LEASE_SUBCOMMANDS: &[&str] = &["help", "completion"];
 pub(crate) const LOCAL_MCP_SUBCOMMANDS: &[&str] = &["add", "remove", "list", "get"];
@@ -1254,13 +1245,8 @@ pub(super) fn acquire_pinned_codex_session_with_options(
     let user_codex_home = local_codex_home(env);
     let res = (|| -> Result<CodexRuntimeSession, CloudAccountsError> {
         assert_codex_home_not_inside_runtime_dir(&user_codex_home, &pin_dir)?;
-        let mut req = LeaseRequest::for_provider("codex");
-        req.preferred_label = Some(preferred_label);
-        req.current_account_id = Some(None);
+        let mut req = LeaseRequest::pinned("codex", preferred_label);
         req.holder_id = "pdd-codex-pin";
-        req.update_state = false;
-        req.auto_rotate = Some(false);
-        req.allow_cooling = true;
         req.allow_paid_credits = allow_paid_credits;
         req.now_ms = Some(now_ms);
         let lease_reply = lease_cloud_account(&req, cwd, env)?;
@@ -1340,7 +1326,7 @@ pub fn build_clean_codex_child_env(
     grant_token: Option<&str>,
 ) -> BTreeMap<String, String> {
     let mut next = strip_pdd_env(base_env);
-    for key in STRIPPED_PROVIDER_ENV_VARS {
+    for key in pdd_infra::redact::CODEX_CHILD_ENV_KEYS {
         next.remove(*key);
     }
     next.insert(
@@ -1453,51 +1439,11 @@ pub fn apply_codex_heartbeat_refresh(
         "last_heartbeat_at".to_string(),
         Value::String(iso_from_epoch_ms(now_ms)),
     );
-    let beat_acc = reply
-        .get("account")
-        .filter(|v| v.is_object())
-        .unwrap_or(reply);
-    let next_acc_id = beat_acc
-        .get("account_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let prev_acc_id = cur
-        .get("account_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let switched = matches!((next_acc_id, prev_acc_id), (Some(n), Some(p)) if n != p);
-    if let Some(nid) = next_acc_id {
-        cur.insert("account_id".to_string(), Value::String(nid.to_string()));
-    }
-    if let Some(lbl) = beat_acc
-        .get("label")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        cur.insert("label".to_string(), Value::String(lbl.to_string()));
-    } else if switched {
-        cur.insert("label".to_string(), Value::Null);
-    }
-    if let Some(owner) = beat_acc.get("is_owner").and_then(Value::as_bool) {
-        cur.insert("is_owner".to_string(), Value::Bool(owner));
-    } else if let Some(shared) = beat_acc.get("shared").and_then(Value::as_bool) {
-        cur.insert("is_owner".to_string(), Value::Bool(!shared));
-    } else if switched {
-        cur.insert("is_owner".to_string(), Value::Null);
-    }
-    if let Some(login) = beat_acc
-        .get("owner_login")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        cur.insert("owner_login".to_string(), Value::String(login.to_string()));
-    } else if switched {
-        cur.insert("owner_login".to_string(), Value::Null);
-    }
+    let updates = super::session::heartbeat_seat_updates(
+        cur.get("account_id").and_then(Value::as_str),
+        reply,
+    );
+    cur.extend(updates);
     let txt = format!(
         "{}\n",
         serde_json::to_string_pretty(&Value::Object(cur)).unwrap_or_else(|_| "{}".to_string())

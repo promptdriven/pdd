@@ -15,64 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
-pub const RUNNER_BRIDGE: &str = "bridge.mjs";
-pub const RUNNER_CACHE: &str = "cache.mjs";
-pub const RUNNER_MODULE_HOST: &str = "module-host.mjs";
-pub const RUNNER_OPERATIONS: &str = "operations.mjs";
-pub const RUNNER_RUNTIME_RUNNER: &str = "runtime-runner.mjs";
-pub const RUNNER_SIM_AST_VM: &str = "sim-ast-vm.py";
-pub const RUNNER_TRY_DOORS: &str = "try-doors.mjs";
-
-const COMPLETE_MARKER: &str = ".complete";
-
-struct EmbeddedRunner {
-    name: &'static str,
-    contents: &'static str,
-    executable: bool,
-}
-
-const EMBEDDED_RUNNERS: &[EmbeddedRunner] = &[
-    EmbeddedRunner {
-        name: RUNNER_BRIDGE,
-        contents: include_str!("../../../runtime-jit/bridge.mjs"),
-        executable: true,
-    },
-    EmbeddedRunner {
-        name: RUNNER_CACHE,
-        contents: include_str!("../../../runtime-jit/cache.mjs"),
-        executable: false,
-    },
-    EmbeddedRunner {
-        name: RUNNER_MODULE_HOST,
-        contents: include_str!("../../../runtime-jit/module-host.mjs"),
-        executable: false,
-    },
-    EmbeddedRunner {
-        name: RUNNER_OPERATIONS,
-        contents: include_str!("../../../runtime-jit/operations.mjs"),
-        executable: false,
-    },
-    EmbeddedRunner {
-        name: RUNNER_RUNTIME_RUNNER,
-        contents: include_str!("../../../runtime-jit/runtime-runner.mjs"),
-        executable: false,
-    },
-    EmbeddedRunner {
-        name: RUNNER_SIM_AST_VM,
-        contents: include_str!("../../../runtime-jit/sim-ast-vm.py"),
-        executable: true,
-    },
-    EmbeddedRunner {
-        name: RUNNER_TRY_DOORS,
-        contents: include_str!("../../../runtime-jit/try-doors.mjs"),
-        executable: false,
-    },
-    EmbeddedRunner {
-        name: "hosted-context.mjs",
-        contents: include_str!("../../../runtime-jit/hosted-context.mjs"),
-        executable: false,
-    },
-];
+use pdd_infra::managed_assets::{COMPLETE_MARKER, EMBEDDED_RUNNERS};
+pub use pdd_infra::managed_assets::{
+    RUNNER_BRIDGE, RUNNER_CACHE, RUNNER_MODULE_HOST, RUNNER_OPERATIONS, RUNNER_RUNTIME_RUNNER,
+    RUNNER_SIM_AST_VM, RUNNER_TRY_DOORS,
+};
 
 /// Deterministic SHA-256 hex digest of all embedded `runtime-jit/` runner files.
 pub fn embedded_runners_digest() -> &'static str {

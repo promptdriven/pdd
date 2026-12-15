@@ -149,6 +149,16 @@ impl<'a> LeaseRequest<'a> {
             now_ms: None,
         }
     }
+    pub(crate) fn pinned(provider: &'a str, label: &'a str) -> Self {
+        Self {
+            current_account_id: Some(None),
+            preferred_label: Some(label),
+            auto_rotate: Some(false),
+            allow_cooling: true,
+            update_state: false,
+            ..Self::for_provider(provider)
+        }
+    }
 }
 
 pub fn lease_cloud_account(
