@@ -88,13 +88,13 @@ flowchart TD
   G -- No --> C
 ```
 
-Offline commands and explicit client paths skip the daily check. `PDD_RUNTIME_CLIENT_NO_BG_REFRESH=1` (`disabled: true`) stops both background triggers and leaves the marker alone. By default refresh is enabled.
+Offline commands and explicit client paths skip the daily check. Setting `PDD_RUNTIME_CLIENT_NO_BG_REFRESH` or `PDD_RUNTIME_CLIENT_NO_INSTALL` to `1` or `true` in any case (`disabled: true`) stops both background triggers and leaves the marker alone. By default refresh is enabled.
 
 The single `last-npm-check` file under `PDD_RUNTIME_CLIENT_HOME` (default `~/.pdd/runtime-client/`) holds Unix seconds as decimal text. A missing, corrupt or future timestamp is due. At age `86399` seconds skip the probe. At `86400` seconds or later it is due. Only one concurrent caller can atomically record `now` and request the detached npm check (`probe: true`). Count failed attempts too. If the marker cannot be read or saved (`writable: false`), skip the probe. Otherwise assume writable. A skipped probe returns `probe: false` and the original marker or `null` if absent.
 
 A hosted reply can independently request a detached refresh through `x-pdd-latest-runtime-client` or `latest_runtime_client` (`header`), even with a fresh marker. Consider published `versions` only for a requested probe. Missing results mean npm was unavailable. The `target` is the highest eligible version from either trigger, or `null`. Accept only stable SemVer releases in `>=2.2.0 <3.0.0` strictly newer than `installed`. Ignore invalid versions and prereleases. Verify the staged release against the active client under the managed install lock before swapping it into `current`. Never downgrade.
 
-On Linux, macOS and Windows the detached process has no terminal streams. Startup and exit never wait for background work (`wait: false`). Missing npm, offline or timed out requests, launch failures and file errors add no warnings (`stderr` is `""`) and leave the command result unchanged.
+On Linux, macOS and Windows the detached process has no terminal streams and is reaped without leaving a zombie process while long-lived commands stay open. Startup and exit never wait for background work (`wait: false`). Missing npm, offline or timed out requests, launch failures and file errors add no warnings (`stderr` is `""`) and leave the command result unchanged.
 
 ### `resolve_runtime_runner`
 

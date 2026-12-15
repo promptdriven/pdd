@@ -338,6 +338,10 @@ function isEligibleHint(hint, active) {
     && compareSemver(parsed, RUNTIME_CLIENT_MIN_VERSION) >= 0 && isHigherSemver(hint, active);
 }
 
+function isEnvTruthy(value) {
+  return value === '1' || (typeof value === 'string' && value.toLowerCase() === 'true');
+}
+
 export function createHintAwareFetch({
   activeVersion,
   env = process.env,
@@ -345,7 +349,12 @@ export function createHintAwareFetch({
 } = {}) {
   let triggered = false;
   const maybeTrigger = hint => {
-    if (triggered || !hint || env.PDD_RUNTIME_CLIENT_NO_BG_REFRESH === '1') return;
+    if (
+      triggered
+      || !hint
+      || isEnvTruthy(env.PDD_RUNTIME_CLIENT_NO_BG_REFRESH)
+      || isEnvTruthy(env.PDD_RUNTIME_CLIENT_NO_INSTALL)
+    ) return;
     if (!isEligibleHint(hint, activeVersion)) return;
     triggered = true;
     try {

@@ -148,16 +148,25 @@ exit 0
   const headers = { 'content-type': 'application/json' };
   if (source === 'header') headers['x-pdd-latest-runtime-client'] = '2.9.0';
   const hinted = async () => new Response(JSON.stringify(body), { headers });
-  const disabled = createHintAwareFetch({
-    activeVersion: '2.2.0', env: { ...env, PDD_RUNTIME_CLIENT_NO_BG_REFRESH: '1' }, baseFetch: hinted,
-  });
-  await disabled('https://runtime.promptdriven.ai/v1/capacity');
+  for (const [key, val] of [
+    ['PDD_RUNTIME_CLIENT_NO_BG_REFRESH', '1'],
+    ['PDD_RUNTIME_CLIENT_NO_BG_REFRESH', 'true'],
+    ['PDD_RUNTIME_CLIENT_NO_BG_REFRESH', 'TRUE'],
+    ['PDD_RUNTIME_CLIENT_NO_BG_REFRESH', 'True'],
+    ['PDD_RUNTIME_CLIENT_NO_INSTALL', '1'],
+    ['PDD_RUNTIME_CLIENT_NO_INSTALL', 'TRUE'],
+  ]) {
+    const disabled = createHintAwareFetch({
+      activeVersion: '2.2.0', env: { ...env, [key]: val }, baseFetch: hinted,
+    });
+    await disabled('https://runtime.promptdriven.ai/v1/capacity');
+  }
   await new Promise(r => setTimeout(r, 150));
   assert.equal(existsSync(marker), false);
 
   const upgradeFetch = createHintAwareFetch({
     activeVersion: '2.2.0',
-    env,
+    env: { ...env, PDD_RUNTIME_CLIENT_NO_BG_REFRESH: 'false', PDD_RUNTIME_CLIENT_NO_INSTALL: '0' },
     baseFetch: hinted,
   });
   const res = await upgradeFetch('https://runtime.promptdriven.ai/v1/capacity');

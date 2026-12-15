@@ -408,19 +408,16 @@ pub fn resolve_runtime_client(
         };
     }
 
+    let no_install = install_disabled(opts.env);
     if let Some(cached) = current_active(opts.env, opts.package_root, opts.current_exe) {
-        if opts.allow_first_run_install {
+        if opts.allow_first_run_install && !no_install {
             if let Some(exe) = opts.current_exe {
                 schedule_npm_check(opts.env, exe);
             }
         }
         return Ok(cached);
     }
-    let install_disabled = opts
-        .env
-        .get(RUNTIME_CLIENT_NO_INSTALL_ENV)
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if opts.allow_first_run_install && !install_disabled {
+    if opts.allow_first_run_install && !no_install {
         match refresh_managed_runtime_client(opts.env, opts.package_root, opts.current_exe, None) {
             RefreshOutcome::Updated { version, dir } => {
                 return Ok(ResolvedRuntimeClient {
@@ -818,9 +815,17 @@ fn install_client(
 const CHECK_INTERVAL_SECS: u64 = 86_400;
 pub const NPM_CHECK_ARG: &str = "--internal-runtime-client-npm-check";
 
-fn background_disabled(env: &BTreeMap<String, String>) -> bool {
-    env.get(RUNTIME_CLIENT_NO_BG_REFRESH_ENV)
+fn is_env_truthy(env: &BTreeMap<String, String>, key: &str) -> bool {
+    env.get(key)
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn install_disabled(env: &BTreeMap<String, String>) -> bool {
+    is_env_truthy(env, RUNTIME_CLIENT_NO_INSTALL_ENV)
+}
+
+fn background_disabled(env: &BTreeMap<String, String>) -> bool {
+    is_env_truthy(env, RUNTIME_CLIENT_NO_BG_REFRESH_ENV) || install_disabled(env)
 }
 
 // Open the final component without following links. A FIFO must not stall
@@ -1011,7 +1016,17 @@ fn spawn_detached(mut cmd: Command) -> bool {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
-    cmd.spawn().is_ok()
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new()
+                .name("pdd-detached-reaper".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -1102,5 +1117,143 @@ mod daily_tests {
         assert_eq!(newest_release(r#"["2.1.9"]"#, "1.0.0"), None);
         assert!(eligible_release("2.2.0", "2.1.9"));
         assert_eq!(newest_release("offline", "2.2.0"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_child_is_reaped_while_parent_stays_alive() {
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("child.pid");
+        let tmp_file = root.path().join("child.pid.tmp");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf '%s' \"$$\" > \"$1\" && mv \"$1\" \"$2\"", "_"])
+            .arg(&tmp_file)
+            .arg(&pid_file);
+        assert!(spawn_detached(cmd));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let pid: libc::pid_t = loop {
+            if let Ok(raw) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
+                    break pid;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "detached child did not write its pid"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // On Unix, kill(pid, 0) succeeds for both live processes and unreaped zombies.
+        // Once the reaper thread waits on the child, kill returns -1 with ESRCH.
+        let reap_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < reap_deadline,
+                "detached child pid {pid} was not reaped while parent remained alive"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn no_install_suppresses_background_npm_check_and_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let managed_home = root.path().join("managed");
+        let pkg_dir = managed_home
+            .join("current")
+            .join("node_modules")
+            .join("@promptdriven")
+            .join("runtime-client");
+        fs::create_dir_all(pkg_dir.join("src").join("runtime")).unwrap();
+        fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"@promptdriven/runtime-client","version":"2.2.0","type":"module"}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("src").join("index.mjs"),
+            "export * from './runtime/index.mjs';\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("src").join("runtime").join("index.mjs"),
+            "export const ok = true;\n",
+        )
+        .unwrap();
+
+        let spawned = root.path().join("spawned.txt");
+        let fake_exe = root.path().join("fake-exe");
+        let fake_runner = root.path().join("runner.mjs");
+        fs::write(&fake_runner, "// stub\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(
+                &fake_exe,
+                format!("#!/bin/sh\necho called > '{}'\n", spawned.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&fake_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&fake_exe, "").unwrap();
+        }
+
+        for truthy in ["1", "true", "TRUE", "True"] {
+            let mut env = BTreeMap::new();
+            env.insert(
+                RUNTIME_CLIENT_HOME_ENV.to_string(),
+                managed_home.to_string_lossy().into_owned(),
+            );
+            env.insert(
+                RUNTIME_CLIENT_NO_INSTALL_ENV.to_string(),
+                truthy.to_string(),
+            );
+            env.insert(
+                "PDD_NPM_BIN".to_string(),
+                fake_exe.to_string_lossy().into_owned(),
+            );
+
+            assert!(install_disabled(&env));
+            assert!(background_disabled(&env));
+
+            let resolved = resolve_runtime_client(&ResolveOptions {
+                env: &env,
+                cwd: root.path(),
+                package_root: None,
+                current_exe: Some(&fake_exe),
+                allow_first_run_install: true,
+            })
+            .unwrap();
+            assert_eq!(resolved.version, "2.2.0");
+            assert!(!managed_home.join("last-npm-check").exists());
+
+            schedule_npm_check(&env, &fake_exe);
+            assert!(!managed_home.join("last-npm-check").exists());
+
+            run_npm_check(&env, None, None);
+            assert!(!maybe_spawn_background_refresh(
+                "2.3.0",
+                "2.2.0",
+                &fake_exe,
+                &fake_runner,
+                &env
+            ));
+            assert!(!spawned.exists());
+        }
+
+        for falsy in ["0", "false", "FALSE", ""] {
+            let mut env = BTreeMap::new();
+            env.insert(RUNTIME_CLIENT_NO_INSTALL_ENV.to_string(), falsy.to_string());
+            assert!(!install_disabled(&env));
+            assert!(!background_disabled(&env));
+        }
     }
 }
