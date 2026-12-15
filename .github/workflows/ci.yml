@@ -67,7 +67,7 @@ jobs:
           # builds and the npm evidence jobs. Pushes to main and the merge queue always build.
           native=true
           if [ "$EVENT_NAME" = "pull_request" ] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-            changed=$(git diff --name-only HEAD^1 HEAD)
+            changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
             if [ -n "$changed" ] && ! grep -vE '\.md$' <<<"$changed" >/dev/null && ! grep -E '^(crates|skills)/' <<<"$changed" >/dev/null; then
               native=false
             fi
@@ -285,10 +285,59 @@ jobs:
           for cmd in pdd-codex pdd-claude pdd-agy; do "$cmd" --pdd-help >/dev/null; done
       - run: deslop-please
 
+  pdd-offline:
+    name: pdd-offline
+    needs: [changes, native]
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success' &&
+          (needs.native.result == 'success' || needs.native.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PDD_NO_UPDATE_CHECK: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        if: needs.changes.outputs.native == 'true'
+        with:
+          name: pdd-native-linux-x64-musl
+          path: ${{ runner.temp }}/pdd-native
+      - name: Use the built binary
+        if: needs.changes.outputs.native == 'true'
+        run: |
+          chmod +x "$RUNNER_TEMP/pdd-native/pdd"
+          echo "$RUNNER_TEMP/pdd-native" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.native == 'false'
+        with:
+          save-if: false
+      - name: Build PDD from HEAD
+        if: needs.changes.outputs.native == 'false'
+        run: |
+          cargo build --locked -p pdd-cli --bin pdd
+          echo "$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_PATH"
+      - name: Check prompt cards and lint
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            git merge-base --is-ancestor "$PR_BASE_SHA" HEAD^1
+            test "$(git rev-parse HEAD^2)" = "$PR_HEAD_SHA"
+          fi
+          pdd draw --check
+          pdd draw --check examples/
+          pdd lint
+          pdd lint --diff origin/main
+
   main-gate:
     name: main-gate
     if: ${{ always() }}
-    needs: [changes, tooling, package, native, evidence-public, rust, release-set]
+    needs: [changes, tooling, package, native, evidence-public, rust, release-set, pdd-offline]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
