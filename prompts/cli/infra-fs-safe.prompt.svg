@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="534" viewBox="0 0 920 534" role="img"><title>Inputs, outputs and dependencies of cli/infra-fs-safe</title><style>.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.sf{stroke:#BFDBFE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.sf{stroke:#1E3A8A}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="533" rx="12" class="f14 s1a"/>
+<rect x="296" y="23" width="328" height="414" rx="10" class="f10" opacity="0.07"/>
+<rect x="295" y="20" width="330" height="414" rx="10" class="f1g s1b"/>
+<path d="M295 56V30A10 10 0 0 1 305 20H615A10 10 0 0 1 625 30V56Z" class="f10"/>
+<line x1="295" y1="122" x2="625" y2="122" class="s1a"/>
+<line x1="295" y1="186" x2="625" y2="186" class="s1a"/>
+<line x1="295" y1="252" x2="625" y2="252" class="s1a"/>
+<line x1="295" y1="318" x2="625" y2="318" class="s1a"/>
+<line x1="295" y1="384" x2="625" y2="384" class="s1a"/>
+<rect x="25.64" y="61" width="213.36" height="56" rx="6" class="f1e s1b"/>
+<rect x="25.64" y="126" width="213.36" height="56" rx="6" class="f1e s1b"/>
+<rect x="25.64" y="191" width="213.36" height="56" rx="6" class="f1e s1b"/>
+<rect x="25.64" y="264.5" width="213.36" height="41" rx="6" class="f1e s1b"/>
+<rect x="25.64" y="338" width="213.36" height="26" rx="6" class="f1e s1b"/>
+<rect x="25.64" y="388.5" width="213.36" height="41" rx="6" class="f1e s1b"/>
+<rect x="681" y="68.5" width="198.64" height="41" rx="6" class="f1g s1b"/>
+<rect x="681" y="133.5" width="198.64" height="41" rx="6" class="f1g s1b"/>
+<rect x="681" y="198.5" width="198.64" height="41" rx="6" class="f1g s1b"/>
+<rect x="681" y="264.5" width="198.64" height="41" rx="6" class="f1g s1b"/>
+<rect x="681" y="330.5" width="198.64" height="41" rx="6" class="f1g s1b"/>
+<rect x="681" y="388.5" width="198.64" height="41" rx="6" class="f1g s1b"/>
+<rect x="180" y="464" width="560" height="50" rx="10" class="f1g s1b"/>
+<rect x="284.01" y="476" width="216" height="26" rx="13" class="fe sf"/>
+<circle cx="298.01" cy="489" r="8" class="fd"/>
+<rect x="508" y="476" width="216" height="26" rx="13" class="fe sf"/>
+<circle cx="522" cy="489" r="8" class="fd"/>
+<g fill="none" stroke-width="1.5">
+<path d="M239 89H287M239 154H287M239 219H287M239 285H287M239 351H287M239 409H287M625 89H673M625 154H673M625 219H673M625 285H673M625 351H673M625 409H673M460 434V456" class="s1d"/>
+</g>
+<path d="M294 154l-8 -5v10zM294 219l-8 -5v10zM294 285l-8 -5v10zM294 351l-8 -5v10zM294 409l-8 -5v10zM294 89l-8 -5v10zM460 463l-5 -8h10zM680 154l-8 -5v10zM680 219l-8 -5v10zM680 285l-8 -5v10zM680 351l-8 -5v10zM680 409l-8 -5v10zM680 89l-8 -5v10z" class="f1d"/>
+<circle cx="239" cy="89" r="3" class="f1d"/>
+<circle cx="239" cy="154" r="3" class="f1d"/>
+<circle cx="239" cy="219" r="3" class="f1d"/>
+<circle cx="239" cy="285" r="3" class="f1d"/>
+<circle cx="239" cy="351" r="3" class="f1d"/>
+<circle cx="239" cy="409" r="3" class="f1d"/>
+<circle cx="625" cy="89" r="3" class="f1d"/>
+<circle cx="625" cy="154" r="3" class="f1d"/>
+<circle cx="625" cy="219" r="3" class="f1d"/>
+<circle cx="625" cy="285" r="3" class="f1d"/>
+<circle cx="625" cy="351" r="3" class="f1d"/>
+<circle cx="625" cy="409" r="3" class="f1d"/>
+<circle cx="460" cy="434" r="3" class="f1d"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11.5" text-anchor="end" class="f12"><text x="609" y="43">6 functions</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="309" y="77.5">1</text><text x="309" y="158.5">2</text><text x="309" y="207.5">3</text><text x="309" y="273.5">4</text><text x="309" y="339.5">5</text><text x="309" y="405.5">6</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="25.64" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="681" y="43">OUTPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="196" y="493">PROMPTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="298.01" y="492.5">P</text><text x="522" y="492.5">P</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="311" y="43">cli/infra-fs-safe</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="331" y="77.5">read_regular_bytes, read_safe_utf8,</text><text x="331" y="93.5">read_safe_head_utf8,</text><text x="331" y="109.5">read_bounded_utf8</text><text x="331" y="158.5">copy_working_tree_overlay</text><text x="331" y="207.5">write_atomic_private,</text><text x="331" y="223.5">create_private_dir_atomic,</text><text x="331" y="239.5">assert_safe_private_dir</text><text x="331" y="273.5">set_unix_mode, open_options_mode,</text><text x="331" y="289.5">open_options_nofollow,</text><text x="331" y="305.5">remove_symlink_cross_platform</text><text x="331" y="339.5">resolve_pdd_state_base,</text><text x="331" y="355.5">resolve_absolute, expand_home,</text><text x="331" y="371.5">is_path_at_or_inside</text><text x="331" y="405.5">short_hash, read_json_object_quiet,</text><text x="331" y="421.5">current_uid, unlink_quiet</text></g>
+<g font-size="11.5" class="f13"><text x="36.64" y="78">Root and relative path or</text><text x="36.64" y="93">direct path, byte limit</text><text x="36.64" y="108">and applicable options</text><text x="36.64" y="143">Root, destination</text><text x="36.64" y="158">worktree, paths and</text><text x="36.64" y="173">delete-missing flag</text><text x="36.64" y="208">Target paths, modes or</text><text x="36.64" y="223">ownership policy, and</text><text x="36.64" y="238">write data as applicable</text><text x="36.64" y="281.5">Path or open options</text><text x="36.64" y="296.5">and optional mode</text><text x="36.64" y="355">Environment or path inputs</text><text x="36.64" y="405.5">Text, path, or</text><text x="36.64" y="420.5">no input for uid</text><text x="692" y="85.5">Read status, optional</text><text x="692" y="100.5">text or text result</text><text x="692" y="150.5">Changed paths</text><text x="692" y="165.5">in input order</text><text x="692" y="215.5">Success or checked</text><text x="692" y="230.5">absolute path</text><text x="692" y="281.5">Updated options</text><text x="692" y="296.5">or OS result</text><text x="692" y="347.5">Path or containment</text><text x="692" y="362.5">decision</text><text x="692" y="405.5">Digest prefix, optional</text><text x="692" y="420.5">object, uid, or no value</text></g>
+<g font-size="11.5" class="fh"><text x="312.01" y="493">cli/infra-path</text><text x="536" y="493">cli/infra-glob-regex</text></g>
+</g>
+</svg>

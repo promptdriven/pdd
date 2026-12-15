@@ -63,6 +63,7 @@ use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError
 use crate::leases::{lease_cloud_account, LeaseRequest};
 use crate::wrappers::agy::invalidate_shared_agy_lease;
 use crate::wrappers::claude::invalidate_shared_claude_lease;
+use crate::wrappers::codex_session::invalidate_shared_codex_lease;
 use pdd_infra::redact::{redact_json_value, redact_secrets};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -134,6 +135,7 @@ fn invalidate_seat_runtime(provider: &str, env: &BTreeMap<String, String>) {
     let result = match provider {
         "agy" => invalidate_shared_agy_lease(env),
         "claude" => invalidate_shared_claude_lease(env),
+        "codex" => invalidate_shared_codex_lease(env),
         _ => return,
     };
     if result.is_err() {
@@ -898,6 +900,7 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
     } else {
         invalidate_seat_runtime("agy", input.env);
         invalidate_seat_runtime("claude", input.env);
+        invalidate_seat_runtime("codex", input.env);
     }
     let desc = match accepted_acc.and_then(|a| a.get("label").and_then(Value::as_str)) {
         Some(lbl) => format!(" \"{lbl}\""),

@@ -18,3 +18,7 @@ As a developer who runs `pdd test --screen`, I want visually hidden accessibilit
 
 - Treat an element on the compared page or selected app surface as hidden without setting the unsupported-visibility error only when every element in its effect chain is an HTML element inside that surface with `mask-image: none` and `filter: none`, and each effect element either has a collapsed `clip-path: inset(...)` (non-negative `%` or `px` insets with top+bottom `>= 100%` or left+right `>= 100%`) or has `position: absolute` or `fixed` with `clip: rect(...)` having numeric `bottom <= top` or `right <= left` (and `clip-path` either `none` or collapsed `inset(...)`). Forbidden: exit code 5 caused solely by such a fully clipped HTML accessibility element, or treating partial clipping, static `clip: rect(...)` without collapsed `clip-path`, SVG clipping, reference clipping, Screen host/shell clipping, masks or filters as hidden.
 - A fully clipped HTML element and its descendants have `visible: false` and contribute no visible rendered text to enclosing elements. Forbidden: a required visible reference `<text>` label or `#id` receiving status `pass` from a fully clipped element, or hidden accessibility text concatenating into an enclosing visible element's label.
+
+```pdd-boundary
+prompts/cli/screen-compare.prompt.md
+```
