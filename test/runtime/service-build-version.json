@@ -67,10 +67,10 @@
     {
       "id": "known-service-build",
       "op": "runDetailedVersion",
-      "input": { "version": "0.1.29", "env": {} },
+      "input": { "version": "0.2.2", "env": {} },
       "checks": {
         "1": [
-          ["result", "/stdout", "contains", "PDD CLI: 0.1.29\nPDD interpreter: 01234567\nPDD service: fedcba09\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\n"],
+          ["result", "/stdout", "contains", "PDD CLI: 0.2.2\nPDD interpreter: 01234567\nPDD service: fedcba09\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\n"],
           ["result", "/stderr", "=", ""],
           ["result", "/exit_code", "=", 0]
         ]
@@ -79,10 +79,10 @@
     {
       "id": "unknown-service-build",
       "op": "runDetailedVersion",
-      "input": { "version": "0.1.29", "env": {} },
+      "input": { "version": "0.2.2", "env": {} },
       "checks": {
         "2": [
-          ["result", "/stdout", "contains", "PDD CLI: 0.1.29\nPDD interpreter: 01234567\nPDD service: unknown\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\n"],
+          ["result", "/stdout", "contains", "PDD CLI: 0.2.2\nPDD interpreter: 01234567\nPDD service: unknown\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\n"],
           ["result", "/stderr", "=", ""],
           ["result", "/exit_code", "=", 0]
         ]
@@ -91,10 +91,10 @@
     {
       "id": "malformed-service-build",
       "op": "runDetailedVersion",
-      "input": { "version": "0.1.29", "env": {} },
+      "input": { "version": "0.2.2", "env": {} },
       "checks": {
         "2": [
-          ["result", "/stdout", "contains", "PDD CLI: 0.1.29\nPDD interpreter: 01234567\nPDD service: unknown\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\n"],
+          ["result", "/stdout", "contains", "PDD CLI: 0.2.2\nPDD interpreter: 01234567\nPDD service: unknown\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\n"],
           ["result", "/stdout", "not_contains", "prose"],
           ["result", "/stderr", "=", ""],
           ["result", "/exit_code", "=", 0]
@@ -104,10 +104,10 @@
     {
       "id": "omitted-service-build",
       "op": "runDetailedVersion",
-      "input": { "version": "0.1.29", "env": {} },
+      "input": { "version": "0.2.2", "env": {} },
       "checks": {
         "3": [
-          ["result", "/stdout", "contains", "PDD CLI: 0.1.29\nPDD interpreter: 01234567\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\n"],
+          ["result", "/stdout", "contains", "PDD CLI: 0.2.2\nPDD interpreter: 01234567\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\n"],
           ["result", "/stdout", "not_contains", "PDD service:"],
           ["result", "/stderr", "=", ""],
           ["result", "/exit_code", "=", 0]
