@@ -299,7 +299,7 @@ fn stale_path_finding(
 /// directory is not part of the repository is treated as an external or
 /// historical layout mention and skipped, except on an `Own ...` line, which
 /// is an explicit artifact claim.
-pub fn collect_native_only_stale_path_findings<F, G>(
+pub(crate) fn collect_native_only_stale_path_findings<F, G>(
     target_prompts: &[String],
     all_visible_files: &[String],
     real_root: &Path,

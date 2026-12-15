@@ -73,7 +73,11 @@ CREATE TABLE counters (workspace TEXT NOT NULL, name TEXT NOT NULL, value INTEGE
 
 Counters track `generations`, `ai_generations`, `local_executions`, `revalidations`, and `invalidated`. Sam runs `pdd jit status` and sees `1` validated artifact in `pdd.client-jit.v1` JSON.
 
-Warm local runs, restart, revalidation, and invalidation (`execute`). Sam runs `pdd test --jit` with a new input `{"value": 4}` (expected `5`), and again after restarting `pdd` with `{"value": 7}` (expected `8`). Both run via `python3 -I -S runtime-jit/sim-ast-vm.py --execute` on her machine (`route: "client"`, `state: "passed"`, `execution_kinds: ["local-jit"]`, `0` hosted AI calls, `0` new generations). When only approved vectors change for the same `(path, operation, semantic_digest)`, the host revalidates the stored artifact in the VM with `0` AI calls (`revalidations`) before triggering generation. When Sam edits the example contract `contracts/increment.md`, the cached artifact no longer matches and answers `artifact-mismatch`, and her next online run falls back to the hosted Prompt Interpreter and stores `1` new artifact. Running `pdd test --jit --offline` runs locally with `0` network calls, and her PDD-specific sign-in token never appears in `stdout`, JSON, local agents, or the VM sandbox.
+Warm local runs, restart, revalidation, and invalidation (`execute`). Sam runs `pdd test --jit` with a new input `{"value": 4}` (expected `5`), and again after restarting `pdd` with `{"value": 7}` (expected `8`). Both run via `python3 -I -S runtime-jit/sim-ast-vm.py --execute` on her machine (`route: "client"`, `state: "passed"`, `execution_kinds: ["local-jit"]`, `0` hosted AI calls, `0` new generations). When only approved vectors change for the same `(path, operation, semantic_digest)`, the host revalidates the stored artifact in the VM with `0` AI calls (`revalidations`) before triggering generation.
+
+When Sam edits the example contract `contracts/increment.md`, the cached artifact no longer matches and answers `artifact-mismatch`, and her next online run falls back to the hosted Prompt Interpreter and stores `1` new artifact.
+
+Running `pdd test --jit --offline` runs locally with `0` network calls, and her PDD-specific sign-in token never appears in `stdout`, JSON, local agents, or the VM sandbox.
 
 Bridge exit codes are `0` (done), `1` (check or compile failed), `2` (usage error), `3` (not proved), `4` (unexpected bridge error `bridge-failed`), and `5` (Runtime Client, hosted auth, or `python3` unavailable).
 
