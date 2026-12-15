@@ -615,11 +615,14 @@ fn missing_generated_card_is_a_lint_warning_and_untracked_card_is_visible() {
     fs::remove_file(root.join(".pdd/cards/a.prompt.svg")).unwrap();
     let missing = pdd(root, home.path(), &["lint", "--json"]);
     assert_eq!(missing.code, 0, "{}{}", missing.stdout, missing.stderr);
-    assert!(
-        missing.stdout.contains("prompt-card-missing"),
-        "{}",
-        missing.stdout
-    );
+    let missing_json: Value = serde_json::from_str(&missing.stdout).unwrap();
+    let card_finding = missing_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"].as_str() == Some("prompt-card-missing"))
+        .unwrap_or_else(|| panic!("expected prompt-card-missing in {}", missing.stdout));
+    assert_eq!(card_finding["severity"].as_str(), Some("warn"));
     assert!(
         missing.stdout.contains("run pdd draw"),
         "{}",
