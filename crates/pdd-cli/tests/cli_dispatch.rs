@@ -1721,3 +1721,115 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
         "already-resolved --reconcile / --reconcile-stale MUST NEVER invoke gh!"
     );
 }
+
+#[test]
+fn cli_post_command_skill_sync_emits_skew_warning_on_tty_and_stays_quiet_non_tty() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let claude_pdd = home.join(".claude/skills/pdd");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&claude_pdd).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        claude_pdd.join("SKILL.md"),
+        "---\nname: pdd\nmetadata:\n  pdd-skills: 9.9.9\n---\nnewer skill\n",
+    )
+    .unwrap();
+    let ver = env!("CARGO_PKG_VERSION");
+    // Exercise cached fast-path as well as fresh state.
+    fs::write(
+        state.join("skills-sync.json"),
+        format!("{{\"version\":\"{ver}\",\"skills\":[\"pdd\",\"autopilot\"]}}\n"),
+    )
+    .unwrap();
+
+    let pdd_bin = env!("CARGO_BIN_EXE_pdd");
+    let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+
+    // 1. Non-TTY run (`pdd test --reconcile-stale` is offline, exits 0, and runs post-command
+    //    skill sync): stdout works cleanly and stderr emits ZERO skew warnings.
+    let mut non_tty_cmd = Command::new(pdd_bin);
+    non_tty_cmd
+        .args(["test", "--reconcile-stale"])
+        .current_dir(&repo)
+        .env_clear()
+        .env("PATH", &sys_path)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PDD_STATE_DIR", &state)
+        .env("PDD_RUNTIME_URL", "http://127.0.0.1:9")
+        .env("PDD_NO_UPDATE_CHECK", "1");
+    for win_key in ["SYSTEMROOT", "PATHEXT", "COMSPEC"] {
+        if let Ok(val) = std::env::var(win_key) {
+            non_tty_cmd.env(win_key, val);
+        }
+    }
+    let non_tty = non_tty_cmd.output().unwrap();
+    assert_eq!(
+        non_tty.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&non_tty.stderr)
+    );
+    let non_tty_err = String::from_utf8_lossy(&non_tty.stderr);
+    assert!(
+        !non_tty_err.contains("is older than installed PDD"),
+        "non-TTY stderr must stay quiet: {non_tty_err}"
+    );
+
+    // 2. Real TTY run emits the deduplicated CLI-older skew warning with `pdd update`.
+    #[cfg(unix)]
+    {
+        use pdd_accounts::core::pty::PtyHandle;
+        use std::time::{Duration, Instant};
+
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), sys_path);
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert(
+            "PDD_STATE_DIR".to_string(),
+            state.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "PDD_RUNTIME_URL".to_string(),
+            "http://127.0.0.1:9".to_string(),
+        );
+        env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+        let args = vec!["test".to_string(), "--reconcile-stale".to_string()];
+        let mut pty = PtyHandle::spawn(pdd_bin, &args, &repo, &env, 50, 400).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut acc = Vec::new();
+        loop {
+            let chunk = pty.read_available(100).unwrap_or_default();
+            acc.extend_from_slice(&chunk);
+            if chunk.is_empty() && pty.try_wait().unwrap().is_some() {
+                loop {
+                    let rest = pty.read_available(50).unwrap_or_default();
+                    if rest.is_empty() {
+                        break;
+                    }
+                    acc.extend_from_slice(&rest);
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline, "pdd on PTY did not exit");
+        }
+        assert_eq!(pty.wait_exit().unwrap(), 0);
+        let pty_out = String::from_utf8_lossy(&acc).replace("\r\n", "\n");
+        assert!(
+            pty_out.contains("Warning: pdd CLI ")
+                && pty_out.contains(ver)
+                && pty_out.contains("9.9.9")
+                && pty_out.contains("pdd update"),
+            "TTY run must emit CLI-older skill skew warning with pdd update:\n{pty_out}"
+        );
+    }
+}

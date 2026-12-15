@@ -46,7 +46,7 @@
     "node": ">=22.16.0"
   },
   "dependencies": {
-    "@promptdriven/runtime-client": "^2.2.0"
+    "@promptdriven/runtime-client": "^2.4.1"
   },
   "license": "MIT",
   "publishConfig": {

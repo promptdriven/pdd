@@ -1,13 +1,13 @@
-# Local PDD command boundary
+# CLI route records and help rendering
 
-Defines the public `pdd` command vocabulary, Prompt Interpreter naming rules, skill ownership boundaries, and exit-code conventions across the CLI.
+Exposes route and option records and formats the built-in help for the terminal.
 
-Developers and coding agents depend on stable command names, honest exit codes, and a strict line between user-global skills, repository files, and hosted calls. Without one enforced policy, retired command wording, silent repository writes, or unapproved network calls creep into the CLI.
+Argument parsing, completion, and documentation can share route metadata. Terminal help can show the forms relevant to the person’s command.
 
 **In short**
-- Starts when CLI boundary verification checks command names, user-facing vocabulary, exit codes, skill locations, and network boundaries.
-- Limits: exit codes use fixed slots `0..5`, exactly `2` bundled skills (`/pdd` and `/autopilot`) live only in user skill roots, and local authoring commands make `0` hosted calls.
-- When it says no: `check_boundary_policy` returns `compliant: false` along with every violation string.
+- Starts when a caller reads the public routes or asks for root, focused, or prompting help.
+- Generated form lines use an 80-column budget, with a 76-column description budget before indentation.
+- An unmatched focused prefix yields the help heading. Prompting help gives setup guidance when the install path is empty.
 
 ![Inputs, outputs and dependencies of cli/public-boundary](public-boundary.prompt.svg)
 
@@ -18,34 +18,37 @@ Developers and coding agents depend on stable command names, honest exit codes, 
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `check_boundary_policy` | [CliConfig](../../contracts/cli.md#cliconfig) | `{ compliant: bool, violations: text[] }` | — | — |
+| `public_command_routes` | — | Public route records in catalog order | — | — |
+| `render_topic` | Topic and package root | Prompting help text | — | — |
+| `render_help` | Command prefix and package root | Help text | — | — |
+| `render_help_with_options` | Command prefix, package root, and show-all flag | Help text | — | — |
 
 ## Dependencies
 
-- [CliConfig](../../contracts/cli.md#cliconfig)
-- [CliCommandSpec](../../contracts/cli.md#clicommandspec)
-- [SetupPlan](../../contracts/setup.md#setupplan)
+- [Route and help data](command-catalog.prompt.md)
 
 </details>
 
-## Reviewing a CLI change with Jordan
+## From the catalog to terminal help
 
-Jordan adds a new option to the command catalog and checks the CLI settings with `check_boundary_policy`. The check verifies that every public route belongs to the canonical `pdd` command set, that user-facing help names the `Prompt Interpreter` rather than internal runtime jargon, and that `pdd lint`, `pdd draw`, and `pdd prove` stay strictly offline. It confirms bundled skills write only to user-global agent folders and never into a repository. Because every boundary rule holds, it returns `{ compliant: true, violations: [] }`.
+Maya opens `pdd help` and finds the quick start and command groups. She asks for focused help on `test`. The renderer gives her the focused template. With `--all`, she can also see compatibility forms. **Help renders from the built-in catalog and templates without reading the filesystem.**
 
-## Command vocabulary, exit codes, and ownership rules
+### `public_command_routes`
 
-**One catalog governs `pdd` help, argument parsing, and completion, and every user-facing message calls the hosted service the `Prompt Interpreter` (or `PDD interpreter`).**
+**The public route records carry the metadata that parsing, completion and help consume.** Each route provides its prefix, aliases by visibility, implied words, passthrough behavior, topics, operands, options, and published and hidden forms. Operands carry optional and repeatable flags. Options describe flags, text, repeatable or optional text, enumerated choices, bounded integers, optional bounded integers, UUIDs, and UUID-or-batch values. Text may supply completion choices without restricting input. Enumerated values also supply their choices to completion. Hidden options retain their parsing shape.
 
-- Public command set: help (`--help`, `-h`, `help`, `help prompting`, `help all`), `--version` (`-V`), `-VV`, `completion bash|zsh`, `setup`, `init`, `doctor`, `uninstall`, `request-access`, `status`, `owner`, `lint`, `draw`, `test`, `run` (and direct `<PROMPT.md|STORY|.>` execution), `prove`, `vector export`, `update`, `jobs`, `mcp`, `jit`, `accounts`, `codex`, `claude`, `agy`, `autopilot` (lean offline pointer to `/autopilot`, `pdd install herdr`, and `pdd metrics`), `install herdr` (optional Herdr Mission-Control installer), and `metrics`.
-- Exit-code convention: `0` success, `1` local check or filesystem failure, `2` invalid CLI syntax or unknown/retired command before any side effect, `3` not proved or unresolved remote state, `4` preflight or contract refusal, and `5` missing authentication or hosted service unavailability. Never echo raw untrusted input.
-- Skills versus repository files: ship `2` bundled skills (`skills/pdd/` and `skills/autopilot/`, installed as `/pdd` and `/autopilot`) and clean up retired PDD skill folders. Skills write strictly to user-global agent skill roots (or explicit `--skills-dir`) and never into a user's repository. Local discovery reads never create project files; only explicit `pdd init` (or the separately confirmed interactive repository step in `pdd setup`) writes the 4-line Prompt Space block into `AGENTS.md` or `CLAUDE.md`.
-- User-facing vocabulary versus wire identifiers: user-facing help and diagnostics name commands `pdd test`, `pdd lint`, `pdd draw`, `pdd prove`, and `pdd run <PROMPT.md|STORY|.>` (or `pdd <PROMPT.md|STORY|.>`), and never call the hosted service "PDD runtime" or "the runtime". Machine-read wire identifiers retain protocol names (`prompt-runtime.*`, `DEFAULT_RUNTIME_URL`, `PDD_RUNTIME_URL`, `~/.pdd/runtime`, `runtime-check`, `runtime-try`, `/v1/try/...`, `x-pdd-try-*`) for compatibility.
-- Credential and network boundary: hosted Prompt Interpreter commands (`test`, `run`, `lint --remote`, `mcp`, and metadata-only `-VV`) authenticate strictly via the user's `gh` token in memory, never writing tokens into files, logs, URLs, or errors. Cloud Accounts commands talk only to PDD Cloud Accounts endpoints. All other local commands (`status`, `owner`, `lint`, `draw`, `prove`, `vector export`, `doctor`, `init`, `autopilot`) make zero hosted calls.
+The command constants expose `test`, `lint` and `run`. Bundled workflow names appear in the order `feature`, `bug`, `small-change`, `product`.
 
-For example: a CLI help string that tells users to call "the runtime" or writes skills inside a repo's `.agents/skills/` fails boundary validation with a clear violation entry.
+### `render_topic`
 
-### `check_boundary_policy`
+**Topic help shows the prompting guide for any topic input.** Trim trailing slash and backslash characters from the package root. When a root remains, include `Skill: <root>/skills/pdd/SKILL.md` and `Prompting guide: <root>/skills/pdd/references/prompting.md`. Otherwise print ``Run `pdd setup` to install the /pdd skill and prompting guide.``
 
-**Checks a `CliConfig` and CLI surface definition against command vocabulary, naming, exit-code, skill-ownership, and network boundaries, returning `compliant: true` only when zero violations exist.**
+### `render_help`
 
-It flags any unapproved external network call, repository-side skill write, invalid exit-code mapping, or non-conforming user-facing wording in `violations`.
+**Ordinary help uses the default visibility.** Its text matches the result of requesting help with the show-all flag set to `false`.
+
+### `render_help_with_options`
+
+**Root help shows the quick start, command groups and focused-help pointers.** Show-all root help adds the advanced group and any compatibility forms. Focused help prefers a built-in template when show-all is off. Otherwise it matches the prefix against the words following `pdd` in each form, keeping their catalog order and including hidden forms when show-all is on. The lone prefixes `.` and `run` show the run and shorthand forms. When rendering catalog forms for the lone `accounts` prefix, insert the Antigravity account selector after the account-use form, or at the end if that form is absent.
+
+Forms indent by `2` spaces and continuations by `6`. Bracketed groups stay together where possible and long choice lists can break at their separators. Descriptions indent by `4` spaces, keep blank lines, and preserve whole lines beginning with `pdd ` or `<`. A single long word or indivisible group can exceed the width budget.
