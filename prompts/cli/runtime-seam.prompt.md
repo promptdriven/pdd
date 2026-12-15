@@ -9,7 +9,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 - Limits: HTTPS only outside loopback (`127.0.0.1`, `localhost`, `[::1]`), exit codes `0` to `5`, and read-only home fallback outside the repository.
 - When it says no: it stops before starting Node or touching the network, or returns the exact exit code (`2` for bad flags, `5` when `gh` sign-in or the service is unavailable).
 
-![Inputs, outputs and dependencies of cli/runtime-seam](runtime-seam.prompt.svg)
+![Inputs, outputs and dependencies of cli/runtime-seam](../../.pdd/cards/cli/runtime-seam.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -21,7 +21,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 | `resolve_runtime_client` | `{ env, package_root?, current_exe?, offline: bool }` | [RuntimeBinding](../../contracts/cli.md#runtimebinding) | `runtime_client_missing`, `invalid_override` | `fs.stat`, `npm.install` |
 | `plan_background_refresh` | `{ installed: text, now: int, marker?: text, disabled?: bool, header?: text, versions?: text[], writable?: bool }` | `{ probe: bool, marker: text or null, target: text or null, wait: bool, stderr: text }` | — | — |
 | `resolve_runtime_runner` | `{ env, package_root?, current_exe? }` | `{ runner_path: text, materialized: bool }` | `runner_missing` | `fs.stat`, `fs.write` |
-| `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.planTestErgonomicsOptions`, `scenario-compile.compileScenario`, `agent-timing-sync.sync_agent_turns` |
+| `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.preflight_authored_suites`, `scenario-compile.compileScenario`, `agent-timing-sync.sync_agent_turns` |
 | `runtime_origin` | `{ env }` | `{ valid: bool, origin: text }` | `invalid_origin` | — |
 
 ## Shared state

@@ -14,7 +14,7 @@ Callers need bounded reads and explicit refusal when a path points somewhere uns
 - The shared limits are 2 MiB for a default full read and 4096 bytes for headers.
 - Path and file refusals report read status or a diagnostic. Atomic writes clean up their temporary file on failure.
 
-![Inputs, outputs and dependencies of cli/infra-fs-safe](infra-fs-safe.prompt.svg)
+![Inputs, outputs and dependencies of cli/infra-fs-safe](../../.pdd/cards/cli/infra-fs-safe.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

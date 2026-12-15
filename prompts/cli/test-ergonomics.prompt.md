@@ -9,7 +9,7 @@ A developer can run one companion file and still see when the entire authored su
 - A targeted slice needs at least one of its own checks on a Story criterion and complete coverage across the companions.
 - The classifier reports uncovered IDs. Authored preflight returns file refusals and any required Story coverage problems.
 
-![Inputs, outputs and dependencies of cli/test-ergonomics](test-ergonomics.prompt.svg)
+![Inputs, outputs and dependencies of cli/test-ergonomics](../../.pdd/cards/cli/test-ergonomics.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

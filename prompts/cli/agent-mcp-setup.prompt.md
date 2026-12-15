@@ -9,7 +9,7 @@ Editing an agent's config file without consent, following a hostile symlink, or 
 - Limits: Codex and Gemini entries set a 600-second tool timeout; newly created files use mode `0600` inside `0700` parent folders.
 - When it says no: it isolates the failing agent, keeps healthy agents working, and exits with `1` on conflicts or malformed files.
 
-![Inputs, outputs and dependencies of cli/agent-mcp-setup](agent-mcp-setup.prompt.svg)
+![Inputs, outputs and dependencies of cli/agent-mcp-setup](../../.pdd/cards/cli/agent-mcp-setup.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

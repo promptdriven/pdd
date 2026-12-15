@@ -9,7 +9,7 @@ An agent sees the owner when it opens a file. Keeping the owner beside the code 
 - Reads a `pdd.bindings.v1` list of up to 1 MiB and keeps each owner line inside the first 4 KiB.
 - Reports files that will be unowned. A failed migration keeps the list so the maintainer can fix the issue and retry.
 
-![Inputs, outputs and dependencies of cli/owner-migrate](owner-migrate.prompt.svg)
+![Inputs, outputs and dependencies of cli/owner-migrate](../../.pdd/cards/cli/owner-migrate.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

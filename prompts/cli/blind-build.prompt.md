@@ -9,7 +9,7 @@ A prompt can look clear to its author while hiding unspoken assumptions that onl
 - Limits: fresh builders and probers work in temp folders with zero access to `user_stories/`, `tests/`, scenarios, existing code, Git history, or chat.
 - When it says no: missing Git, unknown agent, invalid `--resume`, or a changed prompt packet exits `2`; failing cases, disagreements, unfinished builds, or harness errors exit `1`.
 
-![Inputs, outputs and dependencies of cli/blind-build](blind-build.prompt.svg)
+![Inputs, outputs and dependencies of cli/blind-build](../../.pdd/cards/cli/blind-build.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

@@ -140,7 +140,7 @@ Produced by `pdd draw [PATH...] [--check] [--theme auto|light|dark] [--out-dir P
 | Field | Type | Req | Rules |
 |---|---|---|---|
 | prompt_path | text | yes | Source [PromptSpine](#promptspine) path. |
-| svg_path | text | yes | Sibling `<stem>.prompt.svg` or mapped `--out-dir` path (fail-closed on collisions). |
+| svg_path | text | yes | Mapped `<stem>.prompt.svg` under `.pdd/cards/` or `--out-dir` (fail-closed on collisions). |
 | theme | text | yes | `auto`, `light`, or `dark` (WCAG contrast `>= 4.5` verified in light and dark). |
 | status | text | yes | `written`, `unchanged`, `fresh`, `stale`, `missing`, `orphan`, `invalid`, or `skipped`. |
 | svg | text | no | Byte-for-byte deterministic SVG XML payload when valid. |

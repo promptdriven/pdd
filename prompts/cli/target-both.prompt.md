@@ -9,7 +9,7 @@ Code and prompts drift apart when one side accepts an edge case, formats a numbe
 - Limits: runs local code first with `0` AI calls, forces `--no-jit` on the interpreter side, and keeps exact arbitrary-precision integers without float rounding.
 - When it says no: exits `2` on bad test selection before contacting the interpreter, exits `3` when no code report exists, and exits `1` on any disagreement or uncompared check.
 
-![Inputs, outputs and dependencies of cli/target-both](target-both.prompt.svg)
+![Inputs, outputs and dependencies of cli/target-both](../../.pdd/cards/cli/target-both.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

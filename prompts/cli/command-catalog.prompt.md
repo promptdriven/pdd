@@ -9,7 +9,7 @@ When parsing, help, and tab completion each keep their own copy of the command l
 - Limits: root help stays within 80 columns, everyday `pdd test --help` fits within 30 lines and 79 columns, and zero files are read from disk.
 - When it says no: unknown prefixes return `unknown_command`, unknown help topics return `unknown_topic`, and retired words return exit-2 replacement guidance without running anything.
 
-![Inputs, outputs and dependencies of cli/command-catalog](command-catalog.prompt.svg)
+![Inputs, outputs and dependencies of cli/command-catalog](../../.pdd/cards/cli/command-catalog.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
@@ -51,6 +51,8 @@ The catalog groups commands for the lean 10-crate CLI:
 - Cloud accounts and agent wrappers: `codex`, `claude`, `agy` (forwarding the entire argument tail) and `accounts` (`list`, `show`, `status`, `why`, `add`, `import`, `use`, `next`, `policy`, `reset`, `codex`, `sync`, `auto off|status`, `pause`, `unpause`, `interpreter`, `share`, `accept`, `unshare`, `leave`, `remove`, `log`).
 - Account verification is a list option. The forms are `pdd accounts [--verify] [--json]` and `pdd accounts list [--verify] [--json]`. Account help explains that `--verify` requests a live quota and sign-in check. Only the two list forms accept it.
 - Quiet aliases: `-V` parses identically to `--version` and `upgrade` parses identically to `update`, while staying omitted from shell completion.
+
+Help for `pdd draw` names `.pdd/cards/` as the default card destination and explains that write mode updates the prompt's image link. Help for `pdd init` names the generated-card attributes for `.pdd/cards/**` and `*.prompt.svg`.
 
 User-facing help always names the hosted service the `Prompt Interpreter` (or "PDD interpreter").
 

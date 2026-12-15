@@ -9,7 +9,7 @@ Callers can identify the intended repository and read cache and rate-limit heade
 - Repository names have two slash-separated parts. Reply statuses start with three digits.
 - Unrecognized origins and replies return no value. Invalid explicit names get a diagnostic.
 
-![Inputs, outputs and dependencies of cli/github-calls](github-calls.prompt.svg)
+![Inputs, outputs and dependencies of cli/github-calls](../../.pdd/cards/cli/github-calls.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

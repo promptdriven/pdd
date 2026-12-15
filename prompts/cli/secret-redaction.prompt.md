@@ -9,7 +9,7 @@ Command errors, subprocess logs, and HTTP traces often echo headers, URLs, or en
 - Limits: `0` secrets saved to disk or passed in child `argv`, overlap window sized to the longest known secret, 3-segment JWT tokens, and only `3` control bytes kept (tab, CR, LF).
 - When it fails: raw secrets are never written to disk or printed; matched values become `[redacted]` and undecided chunk prefixes wait until the next chunk or `end`.
 
-![Inputs, outputs and dependencies of cli/secret-redaction](secret-redaction.prompt.svg)
+![Inputs, outputs and dependencies of cli/secret-redaction](../../.pdd/cards/cli/secret-redaction.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

@@ -268,6 +268,8 @@ jobs:
       - name: Install the locked runtime client for offline CLI tests
         run: npm ci --ignore-scripts --no-audit --no-fund
       - run: cargo test --locked --workspace
+      - name: Verify committed prompt cards and links
+        run: node scripts/check-prompt-cards.mjs
       - name: Build and smoke-test the Linux x64 pdd-cli wheel from the native binaries
         run: |
           set -euo pipefail

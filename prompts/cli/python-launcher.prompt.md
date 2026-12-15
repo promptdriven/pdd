@@ -14,7 +14,7 @@ Python installations use the same native CLI and agent wrappers as other distrib
 - Launches the matching executable beneath the installed package’s `_bin` directory.
 - A missing or unlaunchable binary prints recovery guidance and exits `1`.
 
-![Inputs, outputs and dependencies of cli/python-launcher](python-launcher.prompt.svg)
+![Inputs, outputs and dependencies of cli/python-launcher](../../.pdd/cards/cli/python-launcher.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

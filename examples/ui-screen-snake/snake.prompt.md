@@ -15,7 +15,7 @@ Fidelity: Relational
 
 ![Snake board](views/ready__board.ui.svg)
 
-![Inputs, outputs and dependencies of ui-screen-snake/snake](snake.prompt.svg)
+![Inputs, outputs and dependencies of ui-screen-snake/snake](../../.pdd/cards/examples/ui-screen-snake/snake.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

@@ -9,7 +9,7 @@ Auto-updating a Git checkout, a local project dependency, or a root-owned direct
 - Limits: checks 8 install kinds in fixed precedence order, refuses foreign or root-owned prefixes, and keeps resolved binary entries inside `package_root`.
 - When it says no: unmanaged installs classify as `git-checkout`, `local-project`, `unowned-prefix`, or `invalid` and print a safe manual command instead of modifying files.
 
-![Inputs, outputs and dependencies of cli/install-kind](install-kind.prompt.svg)
+![Inputs, outputs and dependencies of cli/install-kind](../../.pdd/cards/cli/install-kind.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>

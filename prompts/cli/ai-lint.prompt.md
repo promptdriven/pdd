@@ -9,7 +9,7 @@ Static rules catch broken links and missing anchors, but ambiguous requirements 
 - Limits: bare runs past 12 targets auto-scope to `--diff`, explicit folders run in batches of 6, verified quotes need at least 8 characters, terminal output caps at 7 items (all `high` up to 15), Pass 2 reserves 40% of the 5-minute default timeout, and caches prune past 30 days or 500 entries.
 - When it says no: invalid flags or diff refs exit `2`, offline lint errors exit `1`, and AI warnings or an unavailable provider stay advisory with exit `0`.
 
-![Inputs, outputs and dependencies of cli/ai-lint](ai-lint.prompt.svg)
+![Inputs, outputs and dependencies of cli/ai-lint](../../.pdd/cards/cli/ai-lint.prompt.svg)
 
 <details>
 <summary>Inputs, outputs &amp; dependencies</summary>
