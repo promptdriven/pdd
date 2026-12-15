@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/hosted-embed.prompt.md
+
 // Helpers the hosted runner uses for each job: the Interpreter embed link, the repo and
 // story labels sent with each job, and the "closed from the website" check.
 // Agent timing (prompt and code time) lives in Rust: crates/pdd-runtime/src/agent_timing.rs.

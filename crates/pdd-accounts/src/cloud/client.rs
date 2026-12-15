@@ -4,7 +4,7 @@
 
 use super::classify::normalize_usage_percent_int;
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
-use pdd_infra::redact::{remember_secret, remember_secrets_from_json};
+use pdd_infra::redact::{redact_secrets, remember_secret, remember_secrets_from_json};
 use pdd_infra::subprocess::run_direct_command;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
@@ -418,6 +418,14 @@ pub fn cloud_accounts_request(
     path: &str,
     opts: &CloudRequestOptions<'_>,
 ) -> Result<Value, CloudAccountsError> {
+    cloud_accounts_request_with_status(method, path, opts).map(|(_, body)| body)
+}
+
+pub(crate) fn cloud_accounts_request_with_status(
+    method: &str,
+    path: &str,
+    opts: &CloudRequestOptions<'_>,
+) -> Result<(u16, Value), CloudAccountsError> {
     let upper_method = method.to_ascii_uppercase();
     let normalized_path = if path.starts_with('/') {
         path.to_string()
@@ -549,14 +557,15 @@ pub fn cloud_accounts_request(
                     remember_lease_secrets(p);
                 }
                 if ok {
-                    return Ok(parsed.unwrap_or_else(|| json!({})));
+                    return Ok((status, parsed.unwrap_or_else(|| json!({}))));
                 }
                 let (code, message, payload) = extract_cloud_error_info(parsed.as_ref(), status);
                 let base_message =
                     format!("Cloud Accounts {upper_method} {path} failed ({status}): {message}");
                 let full_message = if status == 401 {
                     format!(
-                        "{base_message}\n{}",
+                        "{}\n{}",
+                        redact_secrets(&base_message, &[]),
                         format_unauthorized_hint(resolved_token.source)
                     )
                 } else {

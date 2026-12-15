@@ -1,6 +1,6 @@
 # Cloud accounts CLI
 
-Runs the `pdd accounts` commands to add, import, list, inspect, switch, configure policy, explain rotation, reset, share, and sync Codex, Claude Code, and Antigravity (`agy`) Cloud seats.
+Runs the `pdd accounts` commands to add, import, list, verify, inspect, switch, configure policy, explain rotation, reset, share, and sync Codex, Claude Code, and Antigravity (`agy`) Cloud seats.
 
 Developers often rotate across several coding-agent seats on one machine. Mixing Cloud credentials into personal agent folders, spending a reset credit by mistake, or printing a token can break a personal setup or waste quota.
 
@@ -81,7 +81,30 @@ For either resolver error, `run_accounts_cli` returns a normal CLI result with `
 
 ### `run_accounts_cli`
 
-A person runs one `pdd accounts` command to enroll, inspect, choose, sync, share, or reset Cloud seats, or to clean up old shell hooks. The answer includes `{ exit_code, message, stderr }`. `stdout` stays empty when `message` is empty (such as during `sync --quiet`). The enrollment source supplies the validated credential bundle. The Cloud request carries the HTTP method, path, optional body, and environment. Interactive duplicate resolution reads the choice from the terminal input.
+A person runs one `pdd accounts` command to check or manage Cloud seats. Both the bare `accounts` route and `accounts.list` are list commands. For either route, `--verify: true` selects the verification below before ordinary list handling. The answer includes `{ exit_code, message, stderr }`. `stdout` stays empty when `message` is empty (such as during `sync --quiet`). The enrollment source supplies the validated credential bundle. The Cloud request carries the HTTP method, path, optional body, and environment. Interactive duplicate resolution reads the choice from the terminal input.
+
+#### Verifying enrolled seats now
+
+**`pdd accounts --verify` and `pdd accounts list --verify` ask Cloud for live evidence for every visible enrolled seat.** Both forms accept `--json`. Other account subcommands reject `--verify` with exit `2`.
+
+In `run_accounts_cli`, both `command_id: accounts` and `command_id: accounts.list` use this path when `options` contains `--verify: true`. Send one `POST /v1/accounts/verify` through `http.accounts_request` with body `{}` and a `30000` ms timeout. For the port call, pass `method: POST`, `path: /v1/accounts/verify`, `body: {}`, and `env` unchanged from the command input. The port returns the HTTP status in `status` and the reply object in `data`. The default checks live provider quota and credential use. Cloud may renew a credential as part of this check. The CLI does not request forced renewal, retry the verification request, fall back to a saved list, or write local account state. Verification uses the caller's existing access and keeps seats enrolled.
+
+HTTP `200` with a valid `accounts` array exits `0`, including mixed outcomes and an empty array. Report each row in reply order. Use the Cloud outcome even when a local sign-in mark exists. A temporary failure leaves the reported account state as supplied. Only `refused` is a confirmed sign-in rejection. The four outcomes use these terminal labels and diagnostics:
+
+| Cloud outcome | Terminal label | Diagnostic |
+|---|---|---|
+| `verified` | `verified` | none |
+| `cooldown` | `cooldown` | `Provider quota or rate limit is active.` |
+| `unverifiable` | `unverifiable` | `Could not complete the live check.` or, when skipped, `This seat is unavailable for a live check.` |
+| `refused` | `sign in` | `Provider rejected sign-in. Sign in again.` |
+
+The terminal output starts with `Live quota and sign-in check`. Each seat line shows its provider, label, outcome, and both check ages. Append `cached quota` to a seat line when Cloud marks the observation stale, even when the quota age is under 15 minutes. Apply the shared age units and `unknown` display to these times. An empty array prints `No enrolled seats to verify.` after the heading. Normalize provider and label to one line and apply the same secret redaction as the list.
+
+JSON emits one object with an `accounts` array and no explanatory text on stdout. Use the [account summary](../../contracts/accounts.md#accountseat) with the four outcome values above in `verify_status`. Include `verify_error_code` and `verify_error_message` as `null` for success and the Cloud diagnostic category for any other result. The allowed codes are `quota_cooldown`, `verification_unavailable`, `verification_skipped`, `agy_oauth_invalid_grant`, `codex_invalid_grant`, and `credential_refused`. Render the static diagnostics from the table. Preserve the server's `stale` flag and use its `quota_checked_at` and `signin_verified_at` as the source for the two age fields. An explicit `null` remains unknown even when older legacy metadata has a timestamp. Normalize known times to UTC ISO form with milliseconds. Redact the output as on ordinary list and apply its owner-only email rule.
+
+A transport failure or non-200 reply exits `1` and prints an error containing `Could not verify Cloud accounts.` to stderr with empty stdout. Keep the shared HTTP `401` recovery hint. HTTP `200` with a malformed verification result also exits `1` with the same error. Require each row to be an object with a nonempty account ID, label, provider and state, a recognized status, both nullable check times, and a boolean stale flag. Never turn an unknown status into a successful check.
+
+#### Listing, enrolling, and managing seats
 
 The Cloud list port represents the accounts endpoint with `refresh: true` for a live read and `refresh: false` for a saved read. A successful response supplies `accounts` and `pending_invites` at the top level. The upload port represents credential enrollment or replacement for the authenticated provider account. When the credential response has `replaced: true` or the enrollment response has `already_enrolled: true`, the Antigravity confirmation reads `Already enrolled as <label> — refreshed credentials. Existing shares remain active.` The local state ports represent `accounts-state.json` as an object with `active` selections keyed by provider and `reauth` marks keyed by seat ID. Each mark carries `marked_at` and may carry the Cloud `last_refresh_at` observed with the rejection.
 
@@ -145,7 +168,7 @@ For example: Maya has two ready Codex seats, one resetting Tuesday with 40% left
 PDD Cloud checks each seat's quota and renews its sign-in on its own schedule. A seat can look fine while its numbers are hours old. **Every seat row ends with a `CHECKED` cell that says how long ago Cloud last checked its quota and last renewed its sign-in.**
 
 - The current workstation time for both the age calculation and the recovery check is `now_ms` from `clock.now`, in Unix epoch milliseconds. Read it after the account list returns.
-- The cell reads `quota <age> · sign-in <age>`, for example `quota 3m · sign-in 2h`. The quota time is the seat's `quota_as_of`. The sign-in time is `last_refresh_at`, or `refreshed_at` when that is missing.
+- The cell reads `quota <age> · sign-in <age>`, for example `quota 3m · sign-in 2h`. Use Cloud's `quota_checked_at` and `signin_verified_at` when supplied, including explicit `null` for unknown. With an older reply that omits these fields, use `quota_as_of` for quota and `last_refresh_at` (or `refreshed_at` when missing) for sign-in.
 - Ages use whole units, rounded down: seconds under a minute (`45s`), minutes under an hour (`3m`), hours under a day (`2h`), then days (`3d`). A time in the future counts as `0s`.
 - A missing or unreadable time shows `unknown`, for example `quota unknown · sign-in unknown`.
 - `old` follows a part that is too old: `quota 20m old · sign-in 2h`. Quota is old after more than 15 minutes. Sign-in is old when the seat's access token expiry (`access_token_expires_at`) has passed. When the expiry is unknown, sign-in is old after more than 24 hours. An `unknown` time is never `old`, because there is nothing to judge.

@@ -230,13 +230,20 @@ pub fn format_compact_age(age_ms: i64) -> String {
 
 impl SeatCheckAges {
     pub fn of(acc: &Value, now_ms: i64) -> Self {
-        let quota_at = account_time(acc, "quota_as_of");
-        let signin_at = acc
-            .get("last_refresh_at")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| acc.get("refreshed_at").and_then(Value::as_str))
-            .and_then(parse_iso_to_epoch_ms);
+        let quota_at = if acc.get("quota_checked_at").is_some() {
+            account_time(acc, "quota_checked_at")
+        } else {
+            account_time(acc, "quota_as_of")
+        };
+        let signin_at = if acc.get("signin_verified_at").is_some() {
+            account_time(acc, "signin_verified_at")
+        } else {
+            acc.get("last_refresh_at")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| acc.get("refreshed_at").and_then(Value::as_str))
+                .and_then(parse_iso_to_epoch_ms)
+        };
         let quota_old = quota_at.is_some_and(|at| now_ms - at > QUOTA_OLD_AFTER_MS);
         let signin_old =
             signin_at.is_some_and(|at| match account_time(acc, "access_token_expires_at") {

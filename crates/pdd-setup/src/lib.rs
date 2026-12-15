@@ -33,9 +33,10 @@ use pdd_infra::path::display_path;
 use pdd_infra::subprocess::{lookup_env_ci, run_direct_command};
 use project::apply_global_prompt_space_default;
 use skills::{
-    canonical_path, executable_on_path, find_skills, has_antigravity_install,
-    has_claude_code_install, is_project_skill_folder, parse_abs_env_path, setup_skills,
-    RetiredSkillEntry, SetupSkillsOptions, StaleSkillEntry, BUNDLED_VERSION,
+    canonical_path, executable_on_path, find_skills, format_cli_skill_skew_warnings,
+    has_antigravity_install, has_claude_code_install, is_project_skill_folder, parse_abs_env_path,
+    setup_skills, NewerSkillEntry, RetiredSkillEntry, SetupSkillsOptions, StaleSkillEntry,
+    BUNDLED_VERSION,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
@@ -461,6 +462,7 @@ where
     let mut node_supported = false;
     let mut next = NextPlan::default();
     let mut mcp_skipped = false;
+    let mut has_newer_skills = false;
     let mut prestage_failed = false;
     let mut detected_agents: Vec<&'static str> = Vec::new();
 
@@ -839,7 +841,9 @@ where
     let mut reported_stale_roots = HashSet::new();
     match setup_skills(&skill_opts) {
         Ok(results) => {
+            let mut all_newer_skills: Vec<NewerSkillEntry> = Vec::new();
             for res in &results {
+                all_newer_skills.extend(res.newer_skills.iter().cloned());
                 if !res.removed.is_empty() {
                     let _ = writeln!(
                         stdout,
@@ -923,6 +927,16 @@ where
                         res.root.display()
                     );
                     code = 1;
+                }
+            }
+            let skew_warnings = format_cli_skill_skew_warnings(
+                &all_newer_skills,
+                (!home_str.is_empty()).then_some(home_str.as_str()),
+            );
+            if !skew_warnings.is_empty() {
+                has_newer_skills = true;
+                for warning in &skew_warnings {
+                    let _ = writeln!(stdout, "{warning}");
                 }
             }
             if opts.update && opts.skills_dir.is_none() {
@@ -1133,6 +1147,9 @@ where
         }
         if mcp_skipped && !opts.interactive && !opts.yes {
             steps.push(NextStep::new("Register PDD MCP tools", "pdd setup --yes"));
+        }
+        if has_newer_skills {
+            steps.push(NextStep::new("Update pdd CLI", "pdd update"));
         }
         if prestage_failed && node_supported {
             steps.push(NextStep::new("Stage the runtime client", "pdd update"));

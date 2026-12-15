@@ -2,13 +2,13 @@
 
 //! Top-level `pdd accounts ...` subcommand dispatch matching `src/accounts/cli-dispatch.mjs`.
 
-mod accounts_table;
 pub mod agy_auth;
 pub mod auto_switch;
 pub mod enroll;
 mod enroll_upload;
 pub mod format;
 pub mod import_auth;
+mod listing;
 pub mod policy;
 pub mod pty_rotate;
 pub mod reset;
@@ -17,7 +17,6 @@ pub mod share;
 pub mod status_sync;
 pub mod why;
 
-use accounts_table::render_accounts_table;
 use auto_switch::{
     cleanup_installed_auto_switch_blocks, format_auto_switch_cleanup_notice, run_auto_command,
 };
@@ -31,6 +30,7 @@ use format::{
     quote_shell_arg_portable, sanitize_label, sanitize_status_text, with_left_percent_active_map,
     with_left_percent_fields, SeatCheckAges,
 };
+use listing::render_accounts_table;
 use policy::{run_policy_command, PolicyCommandInput};
 use pty_rotate::run_interactive_codex_with_auto_rotate;
 use reset::{run_reset_command, ResetCommandInput};
@@ -1714,6 +1714,9 @@ pub fn run_accounts_cli(input: &AccountsCliInput<'_>) -> AccountsCliResult {
             .strip_prefix("accounts.")
             .unwrap_or(input.command_id)
     };
+    if sub == "list" && opt_flag(input.options, "--verify") {
+        return listing::verify::run_verify(input);
+    }
     let is_json = opt_flag(input.options, "--json");
     if !is_json && AUTO_CLEANUP_SUBCOMMANDS.contains(&sub) {
         let ver = env!("CARGO_PKG_VERSION");
