@@ -517,6 +517,11 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
     let allow_auto_switch_cleanup = !is_json
         && AUTO_SWITCH_CLEANUP_ROUTES.contains(&plan.local.as_str())
         && plan.command_id != "accounts.auto"
+        && !(plan.local == "accounts"
+            && plan
+                .options
+                .get("--verify")
+                .is_some_and(OptionValue::is_flag))
         && !(plan.local == "setup"
             && plan
                 .options
