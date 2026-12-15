@@ -1,5 +1,3 @@
-// Prompt: prompts/cli/test-selection.prompt.md
-
 pub use pdd_infra::cli_version;
 
 pub mod discovery;

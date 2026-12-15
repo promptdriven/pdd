@@ -8,6 +8,7 @@
     "setup.setupSkills": "port.write(/unused)",
     "setup.setupProject": "port.write(/unused)",
     "setup.setupAgentMcp": "port.write(/unused)",
+    "access.get": "port.write(/unused)",
     "dispatch.prove": "port.write(/unused)",
     "dispatch.startRun": "port.write(/unused)",
     "dispatch.requestUptake": "port.write(/unused)",
@@ -30,7 +31,8 @@
           ["result", "/stdout", "contains", "pdd prove"],
           ["result", "/stdout", "contains", "pdd update"],
           ["result", "/stderr", "=", ""],
-          ["result", "/exit_code", "=", 0]
+          ["result", "/exit_code", "=", 0],
+          ["calls", "access.get", "=", 0]
         ]
       }
     },
