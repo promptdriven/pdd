@@ -32,7 +32,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
+          git merge-base --is-ancestor "$BASE_SHA" HEAD^1
           test "$(git rev-parse HEAD^2)" = "$HEAD_SHA"
           git diff --name-only --no-renames -z HEAD^1 HEAD > "$RUNNER_TEMP/pdd-paths"
           pdd=false
@@ -97,16 +97,14 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
+          git merge-base --is-ancestor "$BASE_SHA" HEAD^1
           test "$(git rev-parse HEAD^2)" = "$HEAD_SHA"
-          test "$(git merge-base HEAD "origin/$BASE_REF")" = "$BASE_SHA"
+          git merge-base --is-ancestor HEAD^1 "origin/$BASE_REF"
       - name: Select affected checkable Stories
         id: selection
         if: steps.auth.outputs.available == 'true'
-        env:
-          BASE_REF: ${{ github.base_ref }}
         run: |
-          pdd test --affected --base "origin/$BASE_REF" --files --json > "$RUNNER_TEMP/affected.json"
+          pdd test --affected --base HEAD^1 --files --json > "$RUNNER_TEMP/affected.json"
           jq -e '.affected_tests | type == "array"' "$RUNNER_TEMP/affected.json" >/dev/null
           jq -j '.affected_tests[] | . + "\u0000"' "$RUNNER_TEMP/affected.json" > "$RUNNER_TEMP/affected.args"
           mapfile -d '' -t affected < "$RUNNER_TEMP/affected.args"
