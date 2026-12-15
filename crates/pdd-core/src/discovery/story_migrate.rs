@@ -1,8 +1,8 @@
 // Prompt: prompts/cli/owner-migrate.prompt.md
 
+use super::discover_project;
 use super::preflight::PreflightCache;
 use super::story_plan::{plan, PlanOptions, PlannedFile};
-use super::discover_project;
 use crate::ownership::migrate::MigrationError;
 use crate::scenario::exact_json::{
     parse_scenario_exact_json, stringify_scenario_exact_json, ExactJson, ExactObj,
