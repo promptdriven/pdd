@@ -126,6 +126,6 @@ Each failed target is reported in `errors` with its configured path and its own 
 | A file or its path changes after validation | `instruction file changed during setup` | Close other writers for this file and retry. |
 | The file cannot be read or written | `io_error` | Fix the reported directory, path, or permissions. |
 
-The global diagnostic reports the exact configured path with the reason and fix. It directs the person back to `pdd setup --prompt-space`.
+Each structured error returns the exact reason and fix shown in the table. The calling setup command displays the configured path, reason, and fix, with `Rerun: pdd setup --prompt-space` on a separate line.
 
 For example: when only `codex` is detected, `apply_global_prompt_space_default` creates or updates `~/.codex/AGENTS.md` and never touches `~/.claude/CLAUDE.md` or `~/.gemini/GEMINI.md`.

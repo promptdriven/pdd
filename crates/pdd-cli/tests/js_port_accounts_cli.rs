@@ -9,6 +9,9 @@ mod account_replacement;
 #[path = "parity/accounts/accounts_reauth.rs"]
 mod accounts_reauth;
 
+#[path = "parity/accounts/accounts_verify.rs"]
+mod accounts_verify;
+
 #[path = "parity/codex_import_scrub.rs"]
 mod codex_import_scrub;
 
@@ -42,7 +45,7 @@ struct Req {
     body: Value,
 }
 
-type Handler = dyn Fn(&Req, &str) -> (u16, Value) + Send + Sync;
+type Handler = dyn Fn(&Req, &str) -> (u16, Value, String) + Send + Sync;
 
 /// Loopback fake PDD Cloud. Each connection is handled on its own thread.
 struct FakeCloud {
@@ -52,6 +55,15 @@ struct FakeCloud {
 
 impl FakeCloud {
     fn start(handler: impl Fn(&Req, &str) -> (u16, Value) + Send + Sync + 'static) -> Self {
+        Self::start_with_headers(move |req, origin| {
+            let (status, body) = handler(req, origin);
+            (status, body, String::new())
+        })
+    }
+
+    fn start_with_headers(
+        handler: impl Fn(&Req, &str) -> (u16, Value, String) + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -98,11 +110,11 @@ fn serve(mut stream: TcpStream, reqs: &Mutex<Vec<Req>>, handler: &Handler, origi
     let body = serde_json::from_slice(&buf).unwrap_or(Value::Null);
     let req = Req { method, path, body };
     reqs.lock().unwrap().push(req.clone());
-    let (status, payload) = handler(&req, origin);
+    let (status, payload, headers) = handler(&req, origin);
     let text = payload.to_string();
     let _ = write!(
         stream,
-        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{text}",
         text.len()
     );
     let _ = stream.flush();

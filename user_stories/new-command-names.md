@@ -1,10 +1,10 @@
 # Use one name for each command
 
-As a developer using PDD in the terminal, I want one canonical command for each workflow step (`pdd run`, `pdd test`, `pdd lint`, `pdd draw`, `pdd prove`, and `pdd update`), so that every command has one obvious form.
+As a developer using PDD in the terminal, I want help to show the canonical command for each workflow step (`pdd run`, `pdd test`, `pdd lint`, `pdd draw`, `pdd prove`, and `pdd update`), so that every command has one obvious form.
 
 ## Acceptance criteria
 
-1. `pdd --help` lists `pdd run <PROMPT.md|STORY|.>`, `pdd test`, `pdd lint`, `pdd draw`, `pdd prove`, and `pdd update`, prints nothing to stderr, and exits with code 0. `pdd update --help` and `pdd upgrade --help` show `pdd update` and the Rust cargo install command for main.
+1. `pdd --help` lists `pdd run <PROMPT.md|STORY|.>`, `pdd test`, `pdd lint`, `pdd draw`, `pdd prove`, and `pdd update`, prints nothing to stderr, and exits with code 0. `pdd update --help` shows `pdd update` and the Rust cargo install command for main. The compatibility alias `pdd upgrade --help` also shows `pdd update`.
 2. `pdd test --help` lists the everyday `pdd test` modes (`pdd test`, `--target code`, `--files`, `--read`, and `--screen`), names the `Prompt Interpreter`, points to `pdd test --help --all`, prints nothing to stderr, and exits with code 0.
 3. `pdd lint --help` lists `pdd lint`, `pdd lint --ai`, and `pdd lint --graph`, prints nothing to stderr, and exits with code 0.
 4. `pdd draw --help` and `pdd prove --help` show their usage, options, and exit codes offline, print nothing to stderr, and exit with code 0.
@@ -17,6 +17,6 @@ As a developer using PDD in the terminal, I want one canonical command for each 
 
 ## Rules to check
 
-- `pdd upgrade` accepts the same options and shows the same help as `pdd update`, while help and shell completion advertise only `pdd update`.
+- The compatibility alias `pdd upgrade` accepts the same options and shows the same help as `pdd update`. Help and shell completion advertise `pdd update`.
 - `pdd run <PROMPT.md|STORY|.>` and shorthand `pdd <PROMPT.md|STORY|.>` open the Prompt Interpreter without colliding with unknown command typos.
 - Core command names live in one shared command catalog so help, argument parsing, and completion stay aligned.
