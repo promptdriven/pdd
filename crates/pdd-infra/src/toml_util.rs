@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/infra-toml.prompt.md
+
 use serde_json::{Map, Number, Value};
 
 /// Parse a TOML document into a `serde_json::Value` tree.
