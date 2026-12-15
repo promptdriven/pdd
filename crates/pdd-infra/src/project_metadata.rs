@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 
 const ORIGINAL_IGNORE: &[u8] = b"*\n!/cards/\n!/cards/**\n";
 const LOCAL_IGNORE: &[u8] = b"*\n!/cards/\n!/cards/**\n!/records/\n!/records/**\n";
-const PROJECT_IGNORE: &[u8] =
+const PREVIOUS_PROJECT_IGNORE: &[u8] =
     b"*\n!/.gitignore\n!/autopilot/\n!/autopilot/**\n!/cards/\n!/cards/**\n!/records/\n!/records/**\n";
+const PROJECT_IGNORE: &[u8] =
+    b"*\n!/.gitignore\n!/autopilot/\n!/autopilot/**\n!/cards/\n!/cards/**\n!/records/\n!/records/**\n!/live-test.md\n";
 
 /// Resolve a destination below .pdd without following links. The root must be canonical.
 pub fn metadata_path(root: &Path, relative: &str, create_dirs: bool) -> io::Result<PathBuf> {
@@ -80,7 +82,14 @@ pub fn ensure_project_metadata_ignore(root: &Path) -> io::Result<bool> {
         }
         Err(err) => return Err(err),
     };
-    if matches!(old.as_slice(), ORIGINAL_IGNORE | LOCAL_IGNORE) {
+    let normalized = String::from_utf8_lossy(&old).replace("\r\n", "\n");
+    if matches!(
+        normalized.as_bytes(),
+        b"*\n" | ORIGINAL_IGNORE | LOCAL_IGNORE | PREVIOUS_PROJECT_IGNORE
+    ) {
+        if fs::read(&path)? != old {
+            return Ok(false);
+        }
         write_atomic_private(&path, PROJECT_IGNORE, 0o755, 0o644).map_err(io::Error::other)?;
         return Ok(true);
     }
@@ -103,5 +112,36 @@ fn create_ignore(path: &Path, content: &[u8]) -> io::Result<bool> {
         }
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_generated_ignore_rules_with_lf_or_crlf() {
+        for previous in [
+            b"*\n",
+            ORIGINAL_IGNORE,
+            LOCAL_IGNORE,
+            PREVIOUS_PROJECT_IGNORE,
+        ] {
+            let text = std::str::from_utf8(previous).unwrap();
+            for old in [text.to_string(), text.replace('\n', "\r\n")] {
+                let project = tempfile::tempdir().unwrap();
+                let root = project.path().canonicalize().unwrap();
+                let path = metadata_path(&root, ".pdd/.gitignore", true).unwrap();
+                fs::write(&path, old).unwrap();
+                assert!(ensure_project_metadata_ignore(&root).unwrap());
+                assert_eq!(fs::read(&path).unwrap(), PROJECT_IGNORE);
+                assert!(!ensure_project_metadata_ignore(&root).unwrap());
+
+                let custom = b"*\r\n!/custom/\r\n";
+                fs::write(&path, custom).unwrap();
+                assert!(!ensure_project_metadata_ignore(&root).unwrap());
+                assert_eq!(fs::read(path).unwrap(), custom);
+            }
+        }
     }
 }

@@ -3,14 +3,13 @@
 use crate::discovery::{contract_refs_from_text, discover_project, DiscoveredProject, MatchedTest};
 use crate::ownership::{explicit_code_owners, is_test_owned_path};
 use pdd_infra::fs_safe::{
-    read_regular_bytes, sha256_regular_file, ReadStatus, DEFAULT_MAX_FILE_BYTES,
+    read_regular_bytes, sha256_lf, sha256_regular_file, ReadStatus, DEFAULT_MAX_FILE_BYTES,
 };
 use pdd_infra::git::git_exec;
 use pdd_infra::path::{is_canonical_repo_path, sanitize_one_line};
 use pdd_infra::project_metadata::{ensure_project_metadata_ignore, lock_metadata, metadata_path};
 use pdd_infra::subprocess::write_stderr_safe;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
@@ -78,10 +77,6 @@ fn record_path(prompt: &str) -> Option<String> {
     Some(format!(".pdd/records/{stem}.json"))
 }
 
-fn digest(value: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(value))
-}
-
 fn read(root: &Path, path: &str) -> Option<Vec<u8>> {
     if !repo_path(path) {
         return None;
@@ -92,13 +87,43 @@ fn read(root: &Path, path: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn read_record(root: &Path, prompt: &str) -> Option<Record> {
-    let path = record_path(prompt)?;
-    metadata_path(root, &path, false).ok()?;
-    let ReadStatus::Ok(bytes) = read_regular_bytes(root, &path, MAX_RECORD_BYTES, false) else {
-        return None;
+fn read_record(root: &Path, path: &str, prompt: &str) -> io::Result<Option<Record>> {
+    match metadata_path(root, path, false) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let bytes = match read_regular_bytes(root, path, MAX_RECORD_BYTES, false) {
+        ReadStatus::Ok(bytes) => bytes,
+        ReadStatus::Missing => return Ok(None),
+        _ => {
+            return Err(io::Error::other(
+                "could not read the existing verification record",
+            ))
+        }
     };
-    let record: Record = serde_json::from_slice(&bytes).ok()?;
+    if bytes
+        .split(|byte| *byte == b'\n')
+        .any(|line| line.starts_with(b"<<<<<<<"))
+    {
+        return Err(io::Error::other(
+            "verification record has Git conflict markers",
+        ));
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(None);
+    };
+    if value["schema_version"]
+        .as_f64()
+        .is_some_and(|version| version > f64::from(SCHEMA_VERSION))
+    {
+        return Err(io::Error::other(
+            "verification record uses a newer schema version",
+        ));
+    }
+    let Ok(record) = serde_json::from_value::<Record>(value) else {
+        return Ok(None);
+    };
     let valid_prompt = |snapshot: &Snapshot| {
         matches!(
             snapshot.verification_scope,
@@ -112,11 +137,11 @@ fn read_record(root: &Path, prompt: &str) -> Option<Record> {
             VerificationScope::Code | VerificationScope::Both
         ) && valid_hashes(&snapshot.hashes)
     };
-    (record.schema_version == SCHEMA_VERSION
+    Ok((record.schema_version == SCHEMA_VERSION
         && record.prompt == prompt
         && record.prompt_verification.as_ref().is_none_or(valid_prompt)
         && record.code_verification.as_ref().is_none_or(valid_code))
-    .then_some(record)
+    .then_some(record))
 }
 
 fn valid_hashes(hashes: &FileHashes) -> bool {
@@ -145,7 +170,9 @@ pub struct VerificationRun {
     root: PathBuf,
     scenarios: BTreeMap<String, ScenarioInputs>,
     prompts: BTreeMap<String, FileHashes>,
+    required_scenarios: BTreeMap<String, BTreeSet<String>>,
     tracks_code: bool,
+    exclude_fixture_projects: bool,
 }
 
 fn scenario_prompts(test: &MatchedTest) -> BTreeSet<String> {
@@ -164,29 +191,20 @@ fn scenario_prompts(test: &MatchedTest) -> BTreeSet<String> {
     prompts
 }
 
-fn related_stories(
-    found: &DiscoveredProject,
+fn related_stories<'a>(
+    found: &'a DiscoveredProject,
     paths: &BTreeSet<String>,
-) -> BTreeMap<String, Hashes> {
-    let mut related: BTreeMap<String, Hashes> = BTreeMap::new();
-    let mut story_cache = BTreeMap::new();
+) -> BTreeMap<String, BTreeSet<&'a str>> {
+    let mut related = BTreeMap::<_, BTreeSet<_>>::new();
+    if paths.is_empty() {
+        return related;
+    }
     for test in found.tests() {
-        if test.problem().is_some() {
+        let Some(story) = test.story_path().filter(|_| test.problem().is_none()) else {
             continue;
-        }
-        let entries = scenario_prompts(test);
-        for prompt in entries.intersection(paths) {
-            if let Some(story) = test.story_path() {
-                if let Some(hash) = story_cache
-                    .entry(story)
-                    .or_insert_with(|| sha256_regular_file(found.root(), story))
-                {
-                    related
-                        .entry(prompt.clone())
-                        .or_default()
-                        .insert(story.to_string(), hash.clone());
-                }
-            }
+        };
+        for prompt in scenario_prompts(test).intersection(paths) {
+            related.entry(prompt.clone()).or_default().insert(story);
         }
     }
     related
@@ -196,11 +214,12 @@ fn collect_hashes(
     found: &DiscoveredProject,
     paths: &BTreeSet<String>,
     code_paths: &BTreeSet<String>,
+    related: &BTreeMap<String, BTreeSet<&str>>,
 ) -> BTreeMap<String, FileHashes> {
     if paths.is_empty() {
         return BTreeMap::new();
     }
-    let mut stories = related_stories(found, paths);
+    let mut story_cache = BTreeMap::new();
     let mut contract_cache = BTreeMap::new();
     let mut result: BTreeMap<_, _> = paths
         .iter()
@@ -221,12 +240,24 @@ fn collect_hashes(
                     Some((contract, hash))
                 })
                 .collect();
+            let stories = related
+                .get(path)
+                .into_iter()
+                .flatten()
+                .filter_map(|story| {
+                    let hash = story_cache
+                        .entry(*story)
+                        .or_insert_with(|| sha256_regular_file(found.root(), story))
+                        .clone()?;
+                    Some((story.to_string(), hash))
+                })
+                .collect();
             Some((
                 path.clone(),
                 FileHashes {
-                    prompt_sha256: digest(&bytes),
+                    prompt_sha256: sha256_lf(bytes.as_slice()).ok()?,
                     contracts,
-                    stories: stories.remove(path).unwrap_or_default(),
+                    stories,
                     ..FileHashes::default()
                 },
             ))
@@ -267,34 +298,61 @@ fn collect_hashes(
 
 impl VerificationRun {
     /// Capture the working-tree inputs before any verification starts.
-    pub fn capture(found: &DiscoveredProject, selected: &[MatchedTest], tracks_code: bool) -> Self {
+    pub fn capture(
+        found: &DiscoveredProject,
+        selected: &[MatchedTest],
+        tracks_code: bool,
+        exclude_fixture_projects: bool,
+    ) -> Self {
         let scenarios: BTreeMap<_, _> = selected
             .iter()
             .filter_map(|test| {
                 let bytes = read(found.root(), test.path())?;
+                let sha256 = sha256_lf(bytes.as_slice()).ok()?;
                 let prompts = scenario_prompts(test);
-                (!prompts.is_empty()).then(|| {
-                    (
-                        test.path().to_string(),
-                        ScenarioInputs {
-                            prompts,
-                            sha256: digest(&bytes),
-                        },
-                    )
-                })
+                (!prompts.is_empty())
+                    .then(|| (test.path().to_string(), ScenarioInputs { prompts, sha256 }))
             })
             .collect();
         let paths: BTreeSet<String> = scenarios
             .values()
             .flat_map(|entry| entry.prompts.iter().cloned())
             .collect();
+        let related = related_stories(found, &paths);
+        let mut tests_by_story = BTreeMap::<_, BTreeSet<_>>::new();
+        for test in found.tests() {
+            for story in test.story_paths() {
+                tests_by_story
+                    .entry(story.as_str())
+                    .or_default()
+                    .insert(test.path());
+            }
+        }
+        let required_scenarios = related
+            .iter()
+            .map(|(prompt, stories)| {
+                let tests = stories
+                    .iter()
+                    .flat_map(|story| &tests_by_story[story])
+                    .map(|test| (*test).to_string())
+                    .collect();
+                (prompt.clone(), tests)
+            })
+            .collect();
         let empty = BTreeSet::new();
-        let prompts = collect_hashes(found, &paths, if tracks_code { &paths } else { &empty });
+        let prompts = collect_hashes(
+            found,
+            &paths,
+            if tracks_code { &paths } else { &empty },
+            &related,
+        );
         Self {
             root: found.root().to_path_buf(),
             scenarios,
             prompts,
+            required_scenarios,
             tracks_code,
+            exclude_fixture_projects,
         }
     }
 
@@ -311,32 +369,54 @@ impl VerificationRun {
         }
     }
 
-    fn save(self, scope: VerificationScope, tests: &BTreeSet<String>) -> io::Result<()> {
-        let root = fs::canonicalize(&self.root)?;
-        let _lock = lock_metadata(&root)?;
-        let found =
-            discover_project(&root, false).map_err(|err| io::Error::other(err.message()))?;
+    fn verified_inputs(
+        &self,
+        root: &Path,
+        tests: &BTreeSet<String>,
+    ) -> io::Result<BTreeMap<String, FileHashes>> {
+        let found = discover_project(root, self.exclude_fixture_projects)
+            .map_err(|err| io::Error::other(err.message()))?;
         let selected: Vec<_> = found
             .tests()
             .iter()
             .filter(|test| tests.contains(test.path()))
             .cloned()
             .collect();
-        let current = Self::capture(&found, &selected, self.tracks_code);
-        let mut verified = BTreeSet::new();
-        let mut changed = BTreeSet::new();
-        for test in tests {
-            match (self.scenarios.get(test), current.scenarios.get(test)) {
-                (Some(before), Some(after)) if before == after => {
-                    verified.extend(before.prompts.iter().cloned())
-                }
-                (Some(before), _) => changed.extend(before.prompts.iter().cloned()),
-                _ => {}
-            }
+        let current = Self::capture(
+            &found,
+            &selected,
+            self.tracks_code,
+            self.exclude_fixture_projects,
+        );
+        Ok(current
+            .prompts
+            .into_iter()
+            .filter(|(prompt, hashes)| {
+                let Some(required) = self.required_scenarios.get(prompt) else {
+                    return false;
+                };
+                !required.is_empty()
+                    && current.required_scenarios.get(prompt) == Some(required)
+                    && self.prompts.get(prompt) == Some(hashes)
+                    && required.iter().all(|test| {
+                        tests.contains(test)
+                            && self
+                                .scenarios
+                                .get(test)
+                                .is_some_and(|before| current.scenarios.get(test) == Some(before))
+                    })
+            })
+            .collect())
+    }
+
+    fn save(self, scope: VerificationScope, tests: &BTreeSet<String>) -> io::Result<()> {
+        let root = fs::canonicalize(&self.root)?;
+        if self.verified_inputs(&root, tests)?.is_empty() {
+            return Ok(());
         }
-        verified.retain(|prompt| {
-            !changed.contains(prompt) && self.prompts.get(prompt) == current.prompts.get(prompt)
-        });
+        let _lock = lock_metadata(&root)?;
+        // Recheck after waiting for any other writer so an older run cannot replace newer evidence.
+        let verified = self.verified_inputs(&root, tests)?;
         if verified.is_empty() {
             return Ok(());
         }
@@ -344,12 +424,9 @@ impl VerificationRun {
 
         let mut first_error = None;
         let mut ignored = false;
-        for prompt in verified {
-            let Some(hashes) = current.prompts.get(&prompt) else {
-                continue;
-            };
+        for (prompt, hashes) in verified {
             let path = record_path(&prompt).expect("captured prompt path is canonical");
-            if let Err(err) = save_record(&root, &path, &prompt, scope, hashes) {
+            if let Err(err) = save_record(&root, &path, &prompt, scope, &hashes) {
                 first_error.get_or_insert(err);
             }
             ignored |= git_exec(
@@ -372,7 +449,7 @@ fn save_record(
     scope: VerificationScope,
     hashes: &FileHashes,
 ) -> io::Result<()> {
-    let previous = read_record(root, prompt);
+    let previous = read_record(root, path, prompt)?;
     let mut record = previous.clone().unwrap_or_else(|| Record {
         code_verification: None,
         prompt: prompt.to_string(),
@@ -399,7 +476,8 @@ fn save_record(
     }
 
     let target = metadata_path(root, path, true)?;
-    let mut temp = NamedTempFile::new_in(target.parent().expect("record has a parent"))?;
+    let cache = metadata_path(root, ".pdd/cache/verification-records.lock", true)?;
+    let mut temp = NamedTempFile::new_in(cache.parent().expect("lock has a parent"))?;
     // Serializing the JSON value sorts object keys, including keys in the flattened snapshot.
     serde_json::to_writer_pretty(&mut temp, &serde_json::to_value(record)?)?;
     temp.write_all(b"\n")?;
@@ -407,6 +485,12 @@ fn save_record(
         return Err(io::Error::other(
             "verification record exceeds the supported size",
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
     }
     temp.as_file().sync_all()?;
     metadata_path(root, path, false)?;
@@ -434,7 +518,11 @@ pub(crate) fn inspect_staleness(
     };
     let records: BTreeMap<_, _> = paths
         .into_iter()
-        .filter_map(|prompt| read_record(&root, &prompt).map(|record| (prompt, record)))
+        .filter_map(|prompt| {
+            let path = record_path(&prompt)?;
+            let record = read_record(&root, &path, &prompt).ok()??;
+            Some((prompt, record))
+        })
         .collect();
     let paths = records.keys().cloned().collect();
     let code_paths = records
@@ -442,7 +530,8 @@ pub(crate) fn inspect_staleness(
         .filter(|(_, record)| record.code_verification.is_some())
         .map(|(prompt, _)| prompt.clone())
         .collect();
-    let current = collect_hashes(found, &paths, &code_paths);
+    let related = related_stories(found, &paths);
+    let current = collect_hashes(found, &paths, &code_paths, &related);
     let mut warnings = Vec::new();
     for (prompt, record) in records {
         let code = record.code_verification.is_some();

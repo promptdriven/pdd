@@ -736,7 +736,8 @@ fn execute_code_test(
         .clone()
         .unwrap_or_else(|| real_root.clone());
 
-    let found = match discover_project(&real_root, words.is_empty()) {
+    let exclude_fixture_projects = words.is_empty();
+    let found = match discover_project(&real_root, exclude_fixture_projects) {
         Ok(f) => f,
         Err(err) => return fail(err.message().to_string()),
     };
@@ -813,7 +814,9 @@ fn execute_code_test(
     }
 
     let verification = (record_verification && !opts.dry && opts.implementation_root.is_none())
-        .then(|| VerificationRun::capture(&found, selection.selected(), true));
+        .then(|| {
+            VerificationRun::capture(&found, selection.selected(), true, exclude_fixture_projects)
+        });
     let commit = resolve_commit(&real_root, "HEAD");
     let dirty_out = run_direct_command(
         "git",
@@ -1310,7 +1313,7 @@ fn execute_code_test(
 }
 
 fn checked_scenarios(report: &ExactValue) -> BTreeSet<String> {
-    report
+    let steps = report
         .get("stories")
         .and_then(ExactValue::as_array)
         .unwrap_or(&[])
@@ -1320,17 +1323,26 @@ fn checked_scenarios(report: &ExactValue) -> BTreeSet<String> {
                 .get("steps")
                 .and_then(ExactValue::as_array)
                 .unwrap_or(&[])
-        })
-        .filter(|step| {
-            step.get("checks")
-                .and_then(ExactValue::as_array)
-                .is_some_and(|checks| !checks.is_empty())
-        })
-        .filter_map(|step| {
-            step.get("scenario")
-                .and_then(ExactValue::as_str)
-                .map(str::to_string)
-        })
+        });
+    let mut checked = BTreeSet::new();
+    let mut incomplete = BTreeSet::new();
+    for step in steps {
+        let Some(scenario) = step.get("scenario").and_then(ExactValue::as_str) else {
+            continue;
+        };
+        if step.get("status").and_then(ExactValue::as_str) != Some("passed") {
+            incomplete.insert(scenario);
+        } else if step
+            .get("checks")
+            .and_then(ExactValue::as_array)
+            .is_some_and(|checks| !checks.is_empty())
+        {
+            checked.insert(scenario);
+        }
+    }
+    checked
+        .difference(&incomplete)
+        .map(|path| (*path).to_string())
         .collect()
 }
 
@@ -1534,10 +1546,28 @@ pub fn run_compiled_test_with_verbose(
 }
 
 #[cfg(test)]
-mod simulation_override_tests {
+mod tests {
     use super::*;
     use std::process::Command;
     use tempfile::tempdir;
+
+    #[test]
+    fn checked_scenarios_exclude_skipped_steps_even_after_a_passing_check() {
+        let report = parse_exact_json(
+            r#"{"stories":[{"steps":[
+                {"scenario":"partial.json","status":"passed","checks":[{"status":"passed"}]},
+                {"scenario":"complete.json","status":"passed","checks":[]},
+                {"scenario":"complete.json","status":"passed","checks":[{"status":"passed"}]},
+                {"scenario":"unchecked.json","status":"passed","checks":[]},
+                {"scenario":"partial.json","status":"not run"}
+            ]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            checked_scenarios(&report),
+            BTreeSet::from(["complete.json".to_string()])
+        );
+    }
 
     #[cfg(unix)]
     #[test]

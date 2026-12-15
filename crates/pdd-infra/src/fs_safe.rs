@@ -1,6 +1,6 @@
 use crate::path::{is_canonical_repo_path, sanitize_one_line};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::Read;
+use std::io::{self, BufRead, BufReader, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
@@ -259,8 +259,6 @@ pub fn read_regular_bytes(root: &Path, rel_path: &str, limit: usize, truncate: b
 }
 
 pub fn sha256_regular_file(root: &Path, rel_path: &str) -> Option<String> {
-    use sha2::{Digest, Sha256};
-
     if !is_canonical_repo_path(rel_path)
         || (cfg!(windows)
             && rel_path
@@ -270,14 +268,45 @@ pub fn sha256_regular_file(root: &Path, rel_path: &str) -> Option<String> {
         return None;
     }
     let (path, observed) = verify_repo_path_segments(root, rel_path).ok()?;
-    let mut file = open_nofollow_regular(&path).ok()?;
+    let file = open_nofollow_regular(&path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || observed.is_some_and(|id| metadata_dev_ino(&metadata) != id) {
         return None;
     }
+    sha256_lf(BufReader::new(file)).ok()
+}
+
+/// Hash bytes with CRLF line endings normalized to LF, including across buffer boundaries.
+pub fn sha256_lf(mut input: impl BufRead) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+
     let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash).ok()?;
-    Some(format!("{:x}", hash.finalize()))
+    let mut pending_cr = false;
+    loop {
+        let bytes = input.fill_buf()?;
+        if bytes.is_empty() {
+            break;
+        }
+        if pending_cr && !bytes.starts_with(b"\n") {
+            hash.update(b"\r");
+        }
+        pending_cr = bytes.ends_with(b"\r");
+        let complete = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        for line in complete.split_inclusive(|byte| *byte == b'\n') {
+            if let Some(body) = line.strip_suffix(b"\r\n") {
+                hash.update(body);
+                hash.update(b"\n");
+            } else {
+                hash.update(line);
+            }
+        }
+        let consumed = bytes.len();
+        input.consume(consumed);
+    }
+    if pending_cr {
+        hash.update(b"\r");
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 pub fn read_safe_utf8(root: &Path, rel_path: &str, max_bytes: usize) -> Option<String> {
@@ -770,4 +799,32 @@ pub fn assert_safe_private_dir(
     }
     let _ = set_unix_mode(&target, 0o700);
     Ok(target)
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+
+    #[test]
+    fn sha256_regular_file_treats_crlf_and_lf_equally() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        let lf = b"abc\n\ninterior\rbyte\nlast\r";
+        let crlf = b"abc\r\n\r\ninterior\rbyte\r\nlast\r";
+        fs::write(root.join("lf"), lf).unwrap();
+        fs::write(root.join("crlf"), crlf).unwrap();
+        let expected = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(lf));
+        assert_eq!(
+            sha256_regular_file(&root, "lf").as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            sha256_regular_file(&root, "crlf").as_deref(),
+            Some(expected.as_str())
+        );
+        for capacity in 1..=crlf.len() {
+            let input = BufReader::with_capacity(capacity, crlf.as_slice());
+            assert_eq!(sha256_lf(input).unwrap(), expected, "capacity {capacity}");
+        }
+    }
 }

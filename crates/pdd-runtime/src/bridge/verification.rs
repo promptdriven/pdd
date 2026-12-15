@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub(super) fn is_verification(ext: &CheckOptionsExt) -> bool {
+    // Historical --request lookups use run_request_mode and never enter this check path.
     let opts = &ext.base;
     !(opts.lint_only
         || opts.local_only
@@ -12,10 +13,12 @@ pub(super) fn is_verification(ext: &CheckOptionsExt) -> bool {
         || opts.bind_criteria
         || opts.files
         || opts.explain_bindings
+        || opts.last_failed
         || opts.read.is_some()
         || opts.retry.is_some()
         || opts.reconcile.is_some()
-        || opts.reconcile_stale)
+        || opts.reconcile_stale
+        || ext.live_local.enabled)
 }
 
 pub(crate) fn passed_tests(summary: &str) -> BTreeSet<String> {

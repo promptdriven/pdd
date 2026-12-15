@@ -88,7 +88,7 @@ Calls `execute_code_test_report`, saves `.pdd/code-test/latest.json`, prints eit
 
 Before writing `.pdd/code-test/latest.json`, it verifies that neither `.pdd` nor the report path is a symlink. If `.pdd/.gitignore` is absent, the generated rules ignore local reports and leave `cards/` and `records/` visible to Git. An existing ignore file is left as written. The saved JSON includes `target: "code"`, `commit`, `dirty`, `ai_calls: 0`, optional `ports`, and `stories`. Text output groups identical step skip reasons together unless `verbose` is `true`.
 
-After the selected code run passes with executed checks, save eligible verification records with scope `code`. Report generation and its exit codes remain the same for failed and dry runs.
+After the selected code run passes, save eligible verification records with scope `code` for prompts with complete passing Story coverage. A scenario with a skipped step contributes no verification evidence. Report generation and its exit codes remain the same for failed and dry runs.
 
 It says no when:
 

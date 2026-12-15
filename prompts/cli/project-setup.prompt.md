@@ -98,7 +98,7 @@ Applies the canonical repository instruction block and `.gitattributes` rule dir
 
 `.gitattributes` gets `.pdd/cards/** linguist-generated=true eol=lf` and `*.prompt.svg linguist-generated=true eol=lf` when their respective generated rules are absent. Existing rules stay in place.
 
-`pdd init` creates `.pdd/.gitignore` when missing so local cache and report files stay ignored and `.pdd/.gitignore`, `.pdd/cards/`, and `.pdd/records/` are available to commit. PDD refreshes its earlier generated ignore file that exposes only cards. Preserve custom ignore files and the root `.gitignore`.
+`pdd init` creates `.pdd/.gitignore` when missing so local cache and report files stay ignored and `.pdd/.gitignore`, `.pdd/autopilot/`, `.pdd/cards/`, `.pdd/records/`, and `.pdd/live-test.md` are available to commit. PDD upgrades its earlier generated ignore files, including the wildcard-only and cards-only forms with LF or CRLF endings. Preserve custom ignore files and the root `.gitignore`.
 
 **Untouched files stay unmodified, and writes never escape the resolved project root.**
 

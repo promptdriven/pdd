@@ -25,6 +25,7 @@
           "crates/pdd-runtime/src/compiled_test/target_both.rs",
           "crates/pdd-setup/src/project.rs",
           "crates/pdd-cli/tests/js_port_runtime_cli.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli_2.rs",
           "crates/pdd-cli/tests/parity/verification_records.rs",
           "crates/pdd-infra/src/test_paths.rs",
           "runtime-jit/runtime-runner.mjs",
@@ -34,7 +35,7 @@
           "user_stories/verification-records.md"
         ],
         "needs": ["cargo", "node", "python3"],
-        "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli verification_records"
+        "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli verification_records && cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 pd_lf_reruns_only_the_last_failed_story_and_refuses_fresh"
       },
       {
         "id": "pdd-accounts-wrappers",

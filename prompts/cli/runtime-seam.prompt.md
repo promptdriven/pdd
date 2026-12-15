@@ -119,7 +119,7 @@ When `pdd run` opens a hosted session in the browser, it uses `open` on macOS, `
 
 When a hosted `pdd test` starts, the bridge starts the agent time upload, which reads its logs while the test runs. It gives the runner a marker file name in `PDD_HOSTED_CHECK_MARKER`. The runner creates that file only when the Prompt Interpreter accepts a check submit. After the test, the upload sends only when the marker exists and waits at most `1.5` seconds. It never changes the exit code and never prints anything.
 
-After an ordinary hosted `pdd test` batch passes with verified checks, save eligible verification records with scope `prompt` for its verified entries. Reused passing results count when their inputs match. Read-only routes and plans leave records alone.
+After an ordinary hosted `pdd test` batch passes, save eligible verification records with scope `prompt` for prompts with complete passing Story coverage. Reused passing results count when their inputs match. `--lf`, `--request`, `--live-local`, read-only routes, and plans leave records alone.
 
 Exit codes follow one fixed scale: `0` pass, `1` failed, `2` usage, `3` unresolved or not proved, `4` refusal, and `5` auth or runtime unavailable.
 

@@ -26,10 +26,10 @@ Writer: [verification records](../prompts/cli/verification-records.prompt.md). O
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
-| schema_version | integer | yes | `1`. |
+| schema_version | integer | yes | `1` for records this version writes. Leave records with higher versions intact. |
 | prompt | text | yes | Repository-relative path to the prompt, using `/` separators. |
-| code_verification | [VerificationSnapshot](#verificationsnapshot) | no | Evidence from the most recent successful code or combined check. Omit until a code check passes. |
-| prompt_verification | [VerificationSnapshot](#verificationsnapshot) | no | Evidence from the most recent successful hosted or combined check. Omit until a hosted check passes. |
+| code_verification | [VerificationSnapshot](#verificationsnapshot) | no | Evidence from the most recent complete passing code or combined run for the prompt. Omit until such a run passes. |
+| prompt_verification | [VerificationSnapshot](#verificationsnapshot) | no | Evidence from the most recent complete passing hosted or combined run for the prompt. Omit until such a run passes. |
 
 ### VerificationSnapshot
 
@@ -38,12 +38,12 @@ Writer: [verification records](../prompts/cli/verification-records.prompt.md). F
 | Field | Type | Req | Rules |
 |---|---|---|---|
 | verification_scope | text | yes | `code`, `prompt`, or `both` according to the completed command. |
-| prompt_sha256 | text | yes | Lowercase 64-digit hex SHA-256 of the exact prompt file bytes. |
+| prompt_sha256 | text | yes | Lowercase 64-digit hex SHA-256 of the prompt file bytes with each CRLF pair treated as LF. |
 | code_files | map of text to text | yes | Owned code paths and SHA-256 digests. Empty for the prompt snapshot since the hosted check verifies prompt behavior. |
 | contracts | map of text to text | yes | Linked contract paths and SHA-256 digests of whole files, including links with section anchors. Empty when there are none. |
-| stories | map of text to text | yes | Related Story paths and SHA-256 digests of whole Story files. Empty when there are none. A hash is a record of the file's contents at verification time. |
+| stories | map of text to text | yes | Related Story paths and SHA-256 digests of whole Story files verified by the run. Empty when there are none. |
 
-Map keys are repository-relative file paths with `/` separators, sorted lexically. Digests use the same format as `prompt_sha256`. The scope identifies which target verified the snapshot.
+Map keys are repository-relative file paths with `/` separators, sorted lexically. All file digests use the same CRLF normalization and format as `prompt_sha256`. The scope identifies which target verified the snapshot.
 
 ## Messages
 

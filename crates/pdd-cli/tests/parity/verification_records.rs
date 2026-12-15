@@ -1,6 +1,111 @@
 use super::*;
 
 #[test]
+fn verification_records_require_every_story_for_a_shared_prompt() {
+    let sb = sandbox();
+    let project = tempdir().unwrap();
+    let root = project.path();
+    code_project(root, Some("python3 app.py"), |_| {});
+    let second_story = "user_stories/discount.md";
+    write_file(
+        root,
+        second_story,
+        "# Discount\n\n## Acceptance criteria\n\n1. A result.\n",
+    );
+    let doc = fs::read_to_string(root.join("tests/demo.json")).unwrap();
+    write_file(
+        root,
+        "tests/discount.json",
+        &doc.replace("user_stories/demo.md", second_story),
+    );
+    let freshness_lock = root.join(".pdd/cache/verification-records.lock");
+    let record = root.join(".pdd/records/prompts/app.json");
+
+    assert_eq!(code_run(root, &sb, &["demo"]).0, 0);
+    assert!(!record.exists());
+    assert!(!freshness_lock.exists());
+
+    assert_eq!(code_run(root, &sb, &[]).0, 0);
+    let original = fs::read(&record).unwrap();
+    for story in ["user_stories/demo.md", second_story] {
+        let path = root.join(story);
+        let contents = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{contents}\nReviewed the wording.\n")).unwrap();
+    }
+    assert_eq!(code_run(root, &sb, &["demo"]).0, 0);
+    assert_eq!(fs::read(&record).unwrap(), original);
+    let (code, out, err) = pdd(root, &sb, CLOSED, &["status", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        parse_json(&out)["staleness"][0]["paths"],
+        json!(["user_stories/demo.md", second_story])
+    );
+
+    assert_eq!(code_run(root, &sb, &["demo", "discount"]).0, 0);
+    let (_, out, _) = pdd(root, &sb, CLOSED, &["status", "--json"]);
+    assert_eq!(parse_json(&out)["staleness"], json!([]));
+}
+
+#[test]
+fn verification_records_keep_bare_test_fixture_discovery_when_saving() {
+    let sb = sandbox();
+    let project = tempdir().unwrap();
+    let root = project.path();
+    code_project(root, Some("python3 app.py"), |_| {});
+    let fixture_story = "test/fixtures/calc/user_stories/fixture.md";
+    write_file(
+        root,
+        fixture_story,
+        "# Fixture\n\n## Acceptance criteria\n\n1. A result.\n",
+    );
+    let doc = fs::read_to_string(root.join("tests/demo.json")).unwrap();
+    write_file(
+        root,
+        "test/fixtures/calc/tests/fixture.json",
+        &doc.replace("user_stories/demo.md", fixture_story),
+    );
+    assert_eq!(code_run(root, &sb, &[]).0, 0);
+    let record =
+        parse_json(&fs::read_to_string(root.join(".pdd/records/prompts/app.json")).unwrap());
+    let stories = record["code_verification"]["stories"].as_object().unwrap();
+    assert_eq!(stories.keys().collect::<Vec<_>>(), ["user_stories/demo.md"]);
+    let (_, out, _) = pdd(root, &sb, CLOSED, &["status", "--json"]);
+    assert_eq!(parse_json(&out)["staleness"], json!([]));
+}
+
+#[test]
+fn verification_records_stay_stale_after_a_single_companion_or_skipped_step() {
+    let sb = sandbox();
+    let project = tempdir().unwrap();
+    let root = project.path();
+    code_project(root, Some("python3 app.py"), |_| {});
+    let mut companion = parse_json(&fs::read_to_string(root.join("tests/demo.json")).unwrap());
+    companion["steps"][0]["step_id"] = json!("extra");
+    write_file(root, "tests/demo.extra.json", &companion.to_string());
+    assert_eq!(code_run(root, &sb, &["demo"]).0, 0);
+    let record = root.join(".pdd/records/prompts/app.json");
+    let original = fs::read(&record).unwrap();
+
+    write_file(root, "prompts/app.prompt.md", "# app\n\nUpdated prompt.\n");
+    assert_eq!(code_run(root, &sb, &["tests/demo.extra.json"]).0, 0);
+    assert_eq!(fs::read(&record).unwrap(), original);
+
+    companion["steps"][0]["entry_path"] = json!("prompts/unconfigured.prompt.md");
+    write_file(root, "prompts/unconfigured.prompt.md", "# Unconfigured\n");
+    write_file(root, "tests/demo.extra.json", &companion.to_string());
+    let (code, report, err) = code_run(root, &sb, &["demo"]);
+    assert_eq!(code, 1, "{report}\n{err}");
+    assert!(report["stories"][0]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|step| step["status"] == "not run"));
+    assert_eq!(fs::read(&record).unwrap(), original);
+    let (_, out, _) = pdd(root, &sb, CLOSED, &["status", "--json"]);
+    assert_eq!(parse_json(&out)["staleness"][0]["kind"], "prompt");
+}
+
+#[test]
 fn verification_records_follow_passes_and_worktree_changes() {
     let sb = sandbox();
     let project = tempdir().unwrap();
@@ -36,6 +141,14 @@ fn verification_records_follow_passes_and_worktree_changes() {
     assert_eq!(code_run(root, &sb, &["demo"]).0, 0);
     let passed = fs::read_to_string(&record_path).unwrap();
     assert!(passed.ends_with('\n'));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&record_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
     let record = parse_json(&passed);
     assert_eq!(record["schema_version"], 1);
     assert_eq!(record["prompt"], "prompts/app.prompt.md");
@@ -44,6 +157,14 @@ fn verification_records_follow_passes_and_worktree_changes() {
         record["code_verification"]["prompt_sha256"],
         pdd_runtime::client::auth::sha256_hex(prompt.as_bytes())
     );
+    assert_eq!(status(), json!([]));
+    for (path, contents) in [
+        ("prompts/app.prompt.md", prompt),
+        ("contracts/words.md", "# Words\n"),
+        ("owned.py", "# Prompt: prompts/app.prompt.md\nVALUE = 1\n"),
+    ] {
+        write_file(root, path, &contents.replace('\n', "\r\n"));
+    }
     assert_eq!(status(), json!([]));
     let (code, _, err) = pdd(root, &sb, CLOSED, &["test", "--files", "demo"]);
     assert_eq!(code, 0, "{err}");
@@ -104,6 +225,31 @@ fn verification_records_follow_passes_and_worktree_changes() {
         .status()
         .unwrap();
     assert!(ignored.success());
+}
+
+#[test]
+fn verification_records_preserve_future_versions_and_conflicts() {
+    let sb = sandbox();
+    let project = tempdir().unwrap();
+    let root = project.path();
+    code_project(root, Some("python3 app.py"), |_| {});
+    let path = ".pdd/records/prompts/app.json";
+    for (original, warning) in [
+        (
+            r#"{"schema_version":2,"v2_snapshot":{"checks":[]}}"#,
+            "newer schema version",
+        ),
+        (
+            "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> other\n",
+            "Git conflict markers",
+        ),
+    ] {
+        write_file(root, path, original);
+        let (code, _, err) = code_run(root, &sb, &["demo"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains(warning), "{err}");
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), original);
+    }
 }
 
 #[test]

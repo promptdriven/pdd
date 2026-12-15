@@ -5,7 +5,7 @@ Records what was present when a prompt passed verification and identifies change
 A maintainer can commit the records and review the same evidence in another worktree. Working-tree file contents reveal edits even before a commit.
 
 **In short**
-- A passing code, hosted prompt, or combined check can save evidence for the prompts it verified.
+- A passing code, hosted prompt, or combined run can save evidence after it verifies every related Story for a prompt.
 - Each prompt has one JSON record under `.pdd/records/`.
 - Status gives an offline warning for each kind of change and keeps its regular exit code.
 
@@ -34,23 +34,25 @@ A maintainer can commit the records and review the same evidence in another work
 
 ## From a pass to a warning
 
-Maya runs `pdd test --target code quote` and the selected Story passes. PDD saves `.pdd/records/prompts/quote.json` for `prompts/quote.prompt.md`. She runs `pdd status` and sees no warning. After editing the prompt, she runs it again and sees `prompt changed -> update code & re-run pdd test --target code`. **Each warning identifies the change and the next check to run.**
+Maya runs `pdd test --target code quote`. The prompt has one related Story, and all its checks pass. PDD saves `.pdd/records/prompts/quote.json` for `prompts/quote.prompt.md`. She runs `pdd status` and sees no warning. After editing the prompt, she runs status again and sees `prompt changed -> update code & re-run pdd test --target code`. **Each warning identifies the change and the next check to run.**
 
 ## Saving passing evidence
 
 ### `record_verification`
 
-A check provides its verified prompt, scope, outcome, and file snapshots from before and after the run. **A record is eligible for a write only for an actual pass with the same relevant files and hashes before and after verification.**
+A run provides its prompt, scope, outcome, and file snapshots from before and after verification. **PDD saves fresh evidence for a prompt only when every related Story scenario completes with passing checks and the relevant files still match.**
 
 - Map `prompts/quote.prompt.md` to `.pdd/records/prompts/quote.json`, retaining the full repository-relative path and replacing the final `.prompt.md` with `.json`.
 - Use schema version `1`. Save the `code_verification` snapshot for scope `code`, the `prompt_verification` snapshot for scope `prompt`, and both snapshots for scope `both`. Each saved snapshot has the run's scope. A single-scope pass preserves the other snapshot. For `prompt`, ignore code changes during the run and save `code_files: {}`.
-- A `failed`, `dry_run`, or `no_checks` outcome returns `write: false` and preserves the supplied record. Passing with identical evidence also returns `write: false`. A new or changed record from a pass returns `write: true`.
+- A `failed`, `dry_run`, `no_checks`, or `partial` outcome returns `write: false` and preserves the supplied record. Passing with identical evidence also returns `write: false`. A complete pass with new evidence returns `write: true`.
 
-In the project, evidence covers entry prompts used by the executed checks, including per-step entries. Collect current code ownership via the shared owner rules. Include contract files linked by the prompt and Story files associated with it via scenario entries, with each file represented once. Reuse the project discovery and ownership rules for additions and removals. A selection, plan, report lookup, retry of unstarted work, blind build, or Client JIT run leaves verification records alone.
+Relate each Story to its prompt entries, including per-step entries and all scenario companions. Use the same fixture discovery rules before and after the run. One passing Story leaves the record unchanged when another Story for the prompt is unrun. A selected companion that yields a `partial` run and a code run with skipped steps also leave the affected record unchanged. Each verified scenario must execute its steps and have at least one passing check. Collect owned code via the shared owner rules and include linked contract files and related Story files once each. Hash files according to the snapshot contract so LF and CRLF checkouts agree.
 
-Before the first record write, make records visible to Git in a missing or earlier PDD-generated `.pdd/.gitignore`. Preserve custom ignore rules and warn if they hide records.
+Plans, report lookups (including `--request`), `--lf`, retries of unstarted work, `--live-local`, blind builds, and Client JIT runs leave verification records alone.
 
-On disk, replacement of a record is atomic. Format JSON with sorted keys, two-space indentation, and a trailing newline. Use repository-relative paths with forward slashes. Reject traversals and symlinks in the record destination, and restrict source reads to regular files inside the canonical repository root. A failed record write gives a warning and preserves the verification exit code.
+Before a record write, make records visible to Git in a missing or earlier PDD-generated `.pdd/.gitignore`. Preserve custom ignore rules and warn if they hide records. Leave records from newer schema versions and files with Git conflict markers intact.
+
+On disk, replacement of a record is atomic. Create the record lock only when there is eligible evidence to save. Keep temporary files outside the tracked records directory and save records with Unix mode `0644`. Format JSON with sorted keys, two-space indentation, and a trailing newline. Use repository-relative paths with forward slashes. Reject traversals and symlinks in the record destination, and restrict source reads to regular files inside the canonical repository root. A failed record write gives a warning and preserves the verification exit code.
 
 ## Checking for changes
 

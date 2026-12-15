@@ -756,8 +756,14 @@ pub fn run_check_ext(
 ) -> i32 {
     let verification = if !ext.suppress_stdout && is_verification(ext) {
         git_root(cwd).and_then(|root| {
-            let found = discover_project(&root, words.is_empty()).ok()?;
-            Some(VerificationRun::capture(&found, found.tests(), false))
+            let exclude_fixture_projects = words.is_empty();
+            let found = discover_project(&root, exclude_fixture_projects).ok()?;
+            Some(VerificationRun::capture(
+                &found,
+                found.tests(),
+                false,
+                exclude_fixture_projects,
+            ))
         })
     } else {
         None
