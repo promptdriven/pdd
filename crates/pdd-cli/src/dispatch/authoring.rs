@@ -234,6 +234,7 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         remote: false,
         bind_criteria: has_flag(&plan.options, "--bind-criteria"),
         affected: has_flag(&plan.options, "--affected"),
+        affected_base_sha: None,
         journeys: journeys_opt,
         files: has_flag(&plan.options, "--files"),
         explain_bindings: has_flag(&plan.options, "--explain-bindings"),
@@ -547,6 +548,23 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 2;
     }
 
+    let explicit_base = opt_str(&plan.options, "--base");
+    if explicit_base.is_some()
+        && (!has_flag(&plan.options, "--affected")
+            || [
+                "--read",
+                "--retry",
+                "--explain-bindings",
+                "--bind-criteria",
+                "--journeys",
+            ]
+            .iter()
+            .any(|flag| plan.options.contains_key(*flag)))
+    {
+        write_stderr_safe("Use --base only with a new pdd test --affected selection.\n");
+        return 2;
+    }
+
     let live_local = match validate_live_local_plan(plan, opts.cwd, true) {
         Ok(ll) => ll,
         Err(code) => return code,
@@ -776,8 +794,21 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             return 2;
         };
         let real_root = fs::canonicalize(&root).unwrap_or(root);
-        let base_ref = resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
-        let changed = collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default();
+        let changed = if let Some(base_ref) = explicit_base {
+            let result = explicit_affected_anchor(&real_root, base_ref)
+                .and_then(|anchor| collect_changed_files(&real_root, &anchor));
+            match result {
+                Ok(changed) => changed,
+                Err(message) => {
+                    write_stderr_safe(&format!("{message}\n"));
+                    return 2;
+                }
+            }
+        } else {
+            let base_ref =
+                resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
+            collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default()
+        };
         let found = match discover_project(&real_root, true) {
             Ok(f) => f,
             Err(e) => {
@@ -829,7 +860,16 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 0;
     }
 
-    let check_opts = build_test_check_options(plan);
+    let mut check_opts = build_test_check_options(plan);
+    if let Some(base_ref) = explicit_base {
+        match explicit_affected_anchor(opts.cwd, base_ref) {
+            Ok(anchor) => check_opts.affected_base_sha = Some(anchor),
+            Err(message) => {
+                write_stderr_safe(&format!("{message}\n"));
+                return 2;
+            }
+        }
+    }
     let ext = CheckOptionsExt {
         base: check_opts,
         retry_unresolved: None,
@@ -845,6 +885,33 @@ fn dispatch_test_request(req_id: &str, json: bool, opts: &RunCliOptions<'_>) -> 
     run_request_mode(req_id, json, opts.cwd, opts.env)
 }
 
+fn explicit_affected_anchor(cwd: &Path, base_ref: &str) -> Result<String, String> {
+    let root = git_root(cwd).ok_or("No Git project root is available.")?;
+    let verify_target = format!("{base_ref}^{{commit}}");
+    let verified = git_exec(
+        &root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &verify_target,
+        ],
+    );
+    if !verified.ok() {
+        return Err(format!(
+            "Could not resolve base ref \"{}\" locally.",
+            cause_text(base_ref, &[])
+        ));
+    }
+    merge_base(&root, "HEAD", verified.stdout_utf8().trim()).ok_or_else(|| {
+        format!(
+            "No merge base with \"{}\" is available locally.",
+            cause_text(base_ref, &[])
+        )
+    })
+}
+
 fn collect_changed_files_from_base(root: &Path, base_ref: &str) -> Result<Vec<String>, String> {
     let verify_target = format!("{base_ref}^{{commit}}");
     let verified = git_exec(root, &["rev-parse", "--verify", "--quiet", &verify_target]);
@@ -855,6 +922,10 @@ fn collect_changed_files_from_base(root: &Path, base_ref: &str) -> Result<Vec<St
         ));
     }
     let anchor = merge_base(root, "HEAD", base_ref).unwrap_or_else(|| base_ref.to_string());
+    collect_changed_files(root, &anchor)
+}
+
+fn collect_changed_files(root: &Path, anchor: &str) -> Result<Vec<String>, String> {
     let mut changed = BTreeSet::new();
     let base_diff = git_exec(
         root,
@@ -864,14 +935,14 @@ fn collect_changed_files_from_base(root: &Path, base_ref: &str) -> Result<Vec<St
             "--no-renames",
             "--name-only",
             "-z",
-            &anchor,
+            anchor,
             "--",
         ],
     );
     if !base_diff.ok() {
         return Err(format!(
             "Could not diff against base ref \"{}\".",
-            cause_text(base_ref, &[])
+            cause_text(anchor, &[])
         ));
     }
     for p in split_null_tokens(&base_diff.stdout_utf8()) {

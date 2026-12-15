@@ -46,6 +46,7 @@ pub struct CheckOptions {
     pub remote: bool,
     pub bind_criteria: bool,
     pub affected: bool,
+    pub affected_base_sha: Option<String>,
     pub journeys: Option<Option<String>>,
     pub files: bool,
     pub explain_bindings: bool,
@@ -378,6 +379,9 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     }
     if o.affected {
         map.insert("--affected".to_string(), Value::Bool(true));
+        if let Some(ref anchor) = o.affected_base_sha {
+            map.insert("--base".to_string(), Value::String(anchor.clone()));
+        }
     }
     if let Some(ref j) = o.journeys {
         map.insert("--journeys".to_string(), Value::Bool(true));
@@ -1163,6 +1167,21 @@ mod flag_forwarding_tests {
         let (map, _) = build_check_options_json(&ext);
         assert_eq!(map.get("--cache-clear"), Some(&Value::Bool(true)));
         assert!(!map.contains_key("--fresh"));
+    }
+
+    #[test]
+    fn affected_check_forwards_the_resolved_anchor() {
+        let mut ext = CheckOptionsExt::default();
+        ext.base.affected = true;
+        let (flags, _) = build_check_options_json(&ext);
+        assert!(!flags.contains_key("--base"));
+        let anchor = "e7fdf7640066d71ad16a86fbcbb9c6a10a18af4f";
+        ext.base.affected_base_sha = Some(anchor.to_string());
+        let (flags, _) = build_check_options_json(&ext);
+        assert_eq!(
+            flags.get("--base"),
+            Some(&Value::String(anchor.to_string()))
+        );
     }
 
     #[test]
