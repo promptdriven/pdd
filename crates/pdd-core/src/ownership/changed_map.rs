@@ -13,7 +13,7 @@ use crate::ownership::{
 };
 use crate::workspace::{is_valid_allowed_path, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus};
-use pdd_infra::git::{git_files, git_root};
+use pdd_infra::git::{git_exec, git_files, git_root};
 use pdd_infra::glob_regex::{compile_glob_matcher, GlobMatcher};
 use pdd_infra::path::{is_canonical_repo_path, sanitize_one_line};
 use regex::Regex;
@@ -25,7 +25,6 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
-pub const BINDINGS_FILE_LIMIT: usize = super::PROMPT_BINDINGS_LIMIT;
 const MAX_CONFIG_BYTES: usize = 65_536;
 const BINARY_PROBE_BYTES: usize = 8_192;
 
@@ -264,68 +263,6 @@ impl From<(i32, String)> for Stop {
 
 fn is_canonical_changed_path(value: &str) -> bool {
     !value.starts_with('-') && is_canonical_repo_path(value)
-}
-
-struct BindingEntry {
-    module: String,
-    prompt: Option<String>,
-}
-
-fn validate_bindings(root: &Path) -> Result<Option<Vec<BindingEntry>>, Stop> {
-    match read_regular_bytes(root, "pdd-bindings.json", BINDINGS_FILE_LIMIT, false) {
-        ReadStatus::Missing => Ok(None),
-        ReadStatus::Symlink => Err(Stop(
-            2,
-            "Symlinks are not allowed: pdd-bindings.json.".to_string(),
-        )),
-        ReadStatus::Ok(bytes) if !bytes.contains(&0) => {
-            let text = String::from_utf8_lossy(&bytes);
-            let doc: Value = serde_json::from_str(&text).map_err(|_| {
-                Stop(
-                    2,
-                    "pdd-bindings.json is malformed or unreadable; fix it before continuing."
-                        .to_string(),
-                )
-            })?;
-            let Some(obj) = doc.as_object() else {
-                return Err(Stop(
-                    2,
-                    "pdd-bindings.json is malformed or unreadable; fix it before continuing."
-                        .to_string(),
-                ));
-            };
-            if obj.get("schema_version").and_then(Value::as_str) != Some("pdd.bindings.v1") {
-                return Err(Stop(
-                    2,
-                    "pdd-bindings.json is malformed or unreadable; fix it before continuing."
-                        .to_string(),
-                ));
-            }
-            let Some(modules) = obj.get("modules").and_then(Value::as_array) else {
-                return Err(Stop(
-                    2,
-                    "pdd-bindings.json is malformed or unreadable; fix it before continuing."
-                        .to_string(),
-                ));
-            };
-            let mut out = Vec::new();
-            for item in modules {
-                if let Some(m) = item.as_object() {
-                    if let Some(mod_path) = m.get("module").and_then(Value::as_str) {
-                        out.push(BindingEntry {
-                            module: mod_path.to_string(),
-                            prompt: m.get("prompt").and_then(Value::as_str).map(String::from),
-                        });
-                    }
-                }
-            }
-            Ok(Some(out))
-        }
-        _ => Err(Stop(
-            2,
-            "pdd-bindings.json is malformed or unreadable; fix it before continuing.".to_string(),
-        )),
-    }
 }
 
 fn load_workspace_policy_soft(root: &Path) -> Result<WorkspacePolicy, Stop> {
@@ -603,11 +540,6 @@ fn analyze_changed_map_inner(
         .into_iter()
         .filter(|p| !is_blocked_secret_path(p))
         .collect();
-    let bindings_doc = validate_bindings(&root)?;
-    let bound_modules: HashSet<String> = bindings_doc
-        .as_ref()
-        .map(|list| list.iter().map(|b| b.module.clone()).collect())
-        .unwrap_or_default();
     let workspace_policy = load_workspace_policy_soft(&root)?;
     let ignore_matchers = load_ignore_matchers(&root)?;
 
@@ -827,7 +759,7 @@ fn analyze_changed_map_inner(
                     touched_map.insert(raw_path, raw);
                 }
                 ReadStatus::Symlink => {
-                    if scope_kind == "all" && !bound_modules.contains(&raw_path) {
+                    if scope_kind == "all" {
                         if !is_non_prompt_owned_path(&raw_path, &workspace_policy, &ignore_matchers)
                         {
                             unowned_map.insert(
@@ -843,9 +775,6 @@ fn analyze_changed_map_inner(
                     return Err(Stop(2, format!("Symlinks are not allowed: {raw_path}.")));
                 }
                 ReadStatus::NonFile => {
-                    if bound_modules.contains(&raw_path) {
-                        return Err(Stop(2, format!("Not a regular file: {raw_path}.")));
-                    }
                     if !is_non_prompt_owned_path(&raw_path, &workspace_policy, &ignore_matchers) {
                         unowned_map.insert(
                             raw_path.clone(),
@@ -878,12 +807,7 @@ fn analyze_changed_map_inner(
             .collect(),
     };
 
-    let has_bindings = bindings_doc.as_ref().is_some_and(|b| !b.is_empty());
-    let should_audit_bindings = has_bindings
-        && (scope_kind == "all"
-            || (scope_kind != "files" && touched_map.contains_key("pdd-bindings.json")));
-
-    if touched_entries.is_empty() && unowned_map.is_empty() && !should_audit_bindings {
+    if touched_entries.is_empty() && unowned_map.is_empty() {
         return Ok((
             root,
             ChangedMapReport {
@@ -920,9 +844,7 @@ fn analyze_changed_map_inner(
         .iter()
         .filter(|e| {
             !e.path().ends_with(".prompt.md")
-                && (scope_kind == "files"
-                    || bound_modules.contains(e.path())
-                    || !is_fixture_example_dir(e.path()))
+                && (scope_kind == "files" || !is_fixture_example_dir(e.path()))
         })
         .map(|e| (e.path().to_string(), e.clone()))
         .collect();
@@ -951,65 +873,8 @@ fn analyze_changed_map_inner(
         }
     }
 
-    if should_audit_bindings {
-        if let Some(ref bindings) = bindings_doc {
-            for item in bindings {
-                let mod_path = &item.module;
-                if !is_canonical_changed_path(mod_path) {
-                    return Err(Stop(
-                        2,
-                        format!(
-                            "Invalid bound module path in pdd-bindings.json: {}.",
-                            sanitize_one_line(mod_path, 200)
-                        ),
-                    ));
-                }
-                if is_blocked_secret_path(mod_path) {
-                    return Err(Stop(
-                        2,
-                        format!("Secret-looking path is not allowed: {mod_path}."),
-                    ));
-                }
-                let probe = read_regular_bytes(&root, mod_path, BINARY_PROBE_BYTES, true);
-                match probe {
-                    ReadStatus::Symlink => {
-                        return Err(Stop(2, format!("Symlinks are not allowed: {mod_path}.")));
-                    }
-                    ReadStatus::NonFile => {
-                        return Err(Stop(2, format!("Not a regular file: {mod_path}.")));
-                    }
-                    _ => {}
-                }
-                let is_missing = matches!(probe, ReadStatus::Missing);
-                non_prompt_map.entry(mod_path.clone()).or_insert_with(|| {
-                    GitEntry::new(
-                        mod_path.clone(),
-                        if is_missing { 'D' } else { 'M' },
-                        None,
-                        is_missing,
-                        false,
-                        scope_kind == "all",
-                    )
-                });
-            }
-        }
-    }
-
     if !touched_prompt_targets.is_empty() && scope_kind != "all" {
         let mut candidates: BTreeSet<String> = BTreeSet::new();
-        if let Some(ref bindings) = bindings_doc {
-            for item in bindings {
-                if item
-                    .prompt
-                    .as_ref()
-                    .is_some_and(|p| touched_prompt_targets.contains(p))
-                    && is_canonical_changed_path(&item.module)
-                    && !is_blocked_secret_path(&item.module)
-                {
-                    candidates.insert(item.module.clone());
-                }
-            }
-        }
         for (p, txt) in &prompt_text_map {
             for claimed in prompt_claims(p, txt) {
                 if is_canonical_changed_path(&claimed)
@@ -1020,9 +885,17 @@ fn analyze_changed_map_inner(
                 }
             }
         }
-        for p in &safe_visible {
-            if !is_non_candidate_path(p) {
-                candidates.insert(p.clone());
+        for path in &safe_visible {
+            if path.ends_with(".prompt.md") || is_fixture_example_dir(path) {
+                continue;
+            }
+            if !is_non_candidate_path(path)
+                || matches!(
+                    read_regular_bytes(&root, path, super::HEAD_LIMIT + 1, true),
+                    ReadStatus::Ok(bytes) if !super::header_entries_for_path(path, &bytes).is_empty()
+                )
+            {
+                candidates.insert(path.clone());
             }
         }
         if !candidates.is_empty() {
@@ -1075,7 +948,24 @@ fn analyze_changed_map_inner(
     let owner_report = if cand_paths.is_empty() {
         None
     } else {
-        Some(find_owners(&root, &cand_paths, Some(safe_visible)))
+        let base = diff_target_range
+            .as_deref()
+            .map_or("HEAD", |range| range.split("..").next().unwrap_or("HEAD"));
+        let prior_heads = candidate_entries
+            .iter()
+            .filter(|entry| entry.deleted())
+            .filter_map(|entry| {
+                let object = format!("{base}:{}", entry.path());
+                let output = git_exec(&root, &["cat-file", "blob", &object]);
+                output.ok().then(|| {
+                    let mut bytes = output.stdout_utf8().into_bytes();
+                    bytes.truncate(super::HEAD_LIMIT + 1);
+                    (entry.path().to_owned(), super::ReadContent::Text(bytes))
+                })
+            })
+            .collect();
+        let ctx = super::OwnerContext::load(&root, Some(safe_visible));
+        Some(ctx.resolve_paths(&cand_paths, prior_heads))
     };
     let owner_by_path: HashMap<&str, &crate::ownership::FileOwnerRow> = owner_report
         .as_ref()
@@ -1097,15 +987,6 @@ fn analyze_changed_map_inner(
             continue;
         };
         if owner_row.owners().is_empty() {
-            if owner_row.source() == Some("binding") {
-                return Err(Stop(
-                    1,
-                    format!(
-                        "Owning prompt path is invalid or missing in pdd-bindings.json for {}.",
-                        entry.path()
-                    ),
-                ));
-            }
             if scope_kind != "files"
                 && is_non_prompt_owned_path(entry.path(), &workspace_policy, &ignore_matchers)
             {
@@ -1690,7 +1571,7 @@ pub fn evaluate_changed_map(req: ChangedMapEvalRequest<'_>) -> EvaluatedChangedM
                 .collect();
             if !missing.is_empty() {
                 out.push(format!(
-                    "Owning prompt is missing or unreadable: {} (referenced by {}); restore the prompt or update the // Prompt: header / pdd-bindings.json entry.",
+                    "Owning prompt is missing or unreadable: {} (referenced by {}); restore the prompt or update the // Prompt: header.",
                     group.prompt,
                     missing.join(", ")
                 ));
@@ -1714,7 +1595,7 @@ pub fn evaluate_changed_map(req: ChangedMapEvalRequest<'_>) -> EvaluatedChangedM
                 .collect();
             if !deleted.is_empty() {
                 out.push(format!(
-                    "Bound module(s) missing on disk ({}); remove stale entries from pdd-bindings.json or restore the file.",
+                    "Owned module(s) missing on disk ({}); review the deletions with their prompts.",
                     deleted.join(", ")
                 ));
             }
@@ -1851,7 +1732,7 @@ fn format_changed_rows_text(
                     ));
                 } else if m.status == "deleted" {
                     lines.push(format!(
-                        "    error: Bound module is missing on disk; remove stale entry from pdd-bindings.json or restore {}.",
+                        "    error: Owned module is missing on disk; review the deletion of {} with its prompt.",
                         m.path
                     ));
                 }
