@@ -10,7 +10,6 @@ use pdd_core::discovery::{
 };
 use pdd_core::ownership::is_test_owned_path;
 use pdd_core::scenario::checks::PatchNullWarning;
-use pdd_core::scenario::criteria::bind_scenario_criteria_text;
 use pdd_core::scenario::{
     compile_scenario, compile_scenario_text, criterion_content_id, extract_story_criteria,
     numbered_story_criteria, V1_SCENARIO_SCHEMA,
@@ -1265,16 +1264,6 @@ fn compile_and_bind_give_identical_output_for_lf_and_crlf_stories() {
             "Exits with code 0."
         ]
     );
-
-    let lf_b = bind_scenario_criteria_text(
-        &short,
-        "tests/greet.json",
-        sp,
-        Some(STORY_NUMBERED_WITH_FLOW),
-    );
-    let crlf_b = bind_scenario_criteria_text(&short, "tests/greet.json", sp, Some(&crlf));
-    assert!(lf_b.refusal().is_none() && crlf_b.refusal().is_none());
-    assert_eq!(crlf_b.text(), lf_b.text());
 }
 
 // ---------------------------------------------------------------------------

@@ -7,7 +7,7 @@ use crate::rules::{
     ProjectLintResult, PromptMetrics,
 };
 use pdd_core::discovery::discover_project_with_files;
-use pdd_core::discovery::preflight::StoryCoverage;
+use pdd_core::discovery::story_plan::{plan, PlanOptions, MIGRATION_WARNING};
 use pdd_core::workspace::WorkspaceError;
 use pdd_infra::git::{git_files, git_root, walk_workspace_files};
 use pdd_infra::redact::{format_diagnostic_line, DiagnosticSpec};
@@ -643,28 +643,33 @@ fn runtime_findings(
             .map(String::as_str)
             == Some("off");
     let mut causes = BTreeMap::new();
-    let mut story_coverage: BTreeMap<&str, StoryCoverage> = BTreeMap::new();
-    for test in found.tests().iter().filter(|test| {
-        !is_fixture_dir(test.path())
-            && if single_scenario_target {
-                scope.direct_files().contains(test.path())
-            } else {
-                scope.is_full_repo()
-                    || scope.scenarios().contains(test.path())
-                    || test
-                        .story_path()
-                        .is_some_and(|path| scope.stories().contains(path))
-            }
-    }) {
-        let checked = found.inspect_test_streaming(test);
-        if let (Some(story), Some(coverage)) = (test.story_path(), checked.coverage()) {
-            if !single_scenario_target || !coverage.authored {
-                story_coverage
-                    .entry(story)
-                    .and_modify(|union| union.include(coverage))
-                    .or_insert_with(|| coverage.clone());
-            }
-        }
+    let selected: Vec<_> = found
+        .tests()
+        .iter()
+        .filter(|test| {
+            !is_fixture_dir(test.path())
+                && if single_scenario_target {
+                    scope.direct_files().contains(test.path())
+                } else {
+                    scope.is_full_repo()
+                        || scope.scenarios().contains(test.path())
+                        || test
+                            .story_path()
+                            .is_some_and(|path| scope.stories().contains(path))
+                }
+        })
+        .collect();
+    let story_plan = plan(
+        &found,
+        &selected,
+        PlanOptions {
+            explicit_file: single_scenario_target,
+            ..PlanOptions::default()
+        },
+    );
+    for file in story_plan.files.values().filter(|file| file.selected) {
+        let test = file.test;
+        let checked = &file.inspection;
         let mut add = |code: &str, default_severity: &str, message: &str, hint: Option<&str>| {
             if project.effective_disabled().contains(code) {
                 return;
@@ -756,14 +761,46 @@ fn runtime_findings(
             )
         })
         .collect();
+    let legacy_severity = project
+        .effective_severities()
+        .get("legacy-criteria")
+        .map_or("warn", String::as_str);
+    if story_plan.migration_warning()
+        && legacy_severity != "off"
+        && !project.effective_disabled().contains("legacy-criteria")
+    {
+        let path = story_plan
+            .files
+            .values()
+            .find(|file| file.legacy() && file.inspection.refusals().is_empty())
+            .expect("legacy file")
+            .test
+            .path();
+        findings.push(LintFinding::new(
+            path,
+            1,
+            "legacy-criteria",
+            "Story coverage",
+            legacy_severity,
+            MIGRATION_WARNING,
+            format!(
+                "{}: {MIGRATION_WARNING}",
+                if legacy_severity == "error" {
+                    "Error"
+                } else {
+                    "Warning"
+                }
+            ),
+        ));
+    }
     let code = "unchecked-criteria";
     let severity = project
         .effective_severities()
         .get(code)
         .map_or("error", String::as_str);
     if severity != "off" && !project.effective_disabled().contains(code) {
-        for (story, coverage) in story_coverage {
-            let Some(problem) = coverage.unchecked(story) else {
+        for story in story_plan.stories.keys() {
+            let Some(problem) = story_plan.coverage_problem(story) else {
                 continue;
             };
             let spec = DiagnosticSpec {

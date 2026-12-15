@@ -87,6 +87,8 @@ It says no when:
 
 **Runs the unified offline structural, boundary, diff, and optional preflight checks for `pdd lint`, `pdd lint --ai`, and `pdd prove`, emitting `pdd.local-lint.v1` JSON under `--json`.**
 
+The `legacy-criteria` warning follows the same `pdd.json` rule suppression as other lint warnings. Suppressing it leaves coverage errors visible.
+
 Plain `pdd lint` (`with_preflight: true`) runs structural rules plus local runtime preflight, reporting runtime refusals as errors and runtime warnings as `runtime-warning`, while suppressing duplicate preflight refusals on structurally invalid scenarios. Buffered structural runs for `pdd lint --ai` and `pdd prove` set `with_preflight: false`.
 
 Exit status is `0` when zero errors occur (`Lint OK: ...` on `stdout`), `1` when any error occurs (errors on `stderr`, `Lint FAILED: ...` on `stdout`), and `2` on invalid flags, bad `--diff REF`, unmatched targets, or discovery failures. Hidden `--metrics --json` adds per-prompt byte and line counts.

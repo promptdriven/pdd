@@ -119,6 +119,11 @@ fn sanitize_token(word: &str) -> String {
 }
 
 fn fail_unknown_option(route: &RouteSpec, word: &str) -> CommandInputError {
+    if route.prefix == ["test"] && word == "--bind-criteria" {
+        return CommandInputError::new(
+            "--bind-criteria was removed. Run pdd migrate instead.".to_string(),
+        );
+    }
     if route.prefix.is_empty() || route.prefix[0].starts_with('-') {
         return fail();
     }

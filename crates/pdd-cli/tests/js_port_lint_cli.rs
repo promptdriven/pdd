@@ -589,7 +589,7 @@ fn lint_harmless_edit_invariance_fault_control_and_help_forms() {
         help.stdout.contains("pdd lint --ai [TARGET...]"),
         "{help:?}"
     );
-    for hidden in ["--remote", "--codex", "--emit-v1", "--bind-criteria"] {
+    for hidden in ["--remote", "--codex", "--emit-v1"] {
         assert!(!help.stdout.contains(hidden), "{hidden}: {help:?}");
     }
     let all = s.run(&["lint", "--help", "--all"]);
@@ -667,7 +667,7 @@ fn lint_config_disables_promotes_and_refuses_invalid_rules() {
     assert!(has_finding(&r.json(), "invalid-json", "pdd.json"), "{r:?}");
 }
 
-// test/repo-hygiene-lint.test.mjs (3453, bind-criteria, 3574) + test/cli.test.mjs (3578)
+// test/repo-hygiene-lint.test.mjs (3453, 3574) + test/cli.test.mjs (3578)
 #[test]
 fn lint_local_advisory_warnings_story_scope_and_removed_flags() {
     let s = Sandbox::new();
@@ -723,19 +723,14 @@ fn lint_local_advisory_warnings_story_scope_and_removed_flags() {
             && w.contains("prompts/trunc-table.prompt.md:")
             && w.contains("[truncated-markdown-table]")));
 
-    for removed in [
-        &["lint", "--codex"][..],
-        &["lint", "--emit-v1"][..],
-        &["lint", "--bind-criteria", "calc"][..],
-    ] {
+    for removed in [&["lint", "--codex"][..], &["lint", "--emit-v1"][..]] {
         let r = s.run(removed);
         assert_eq!(r.code, 2, "{removed:?}: {r:?}");
     }
 }
 
-// test/repo-hygiene-lint.test.mjs: `pdd test --bind-criteria` binds offline; lint stays read-only.
 #[test]
-fn test_bind_criteria_binds_offline_while_lint_stays_read_only() {
+fn migrate_names_numbered_checks_while_lint_stays_read_only() {
     let s = Sandbox::new();
     s.write("prompts/calc.prompt.md", "# Calc\n\nAdd two integers.\n");
     s.write("user_stories/calc.md", "# Calc\n\nAs a user, I want sums computed.\n\n## Acceptance criteria\n\n1. Adding 2 and 3 returns 5.\n");
@@ -752,14 +747,25 @@ fn test_bind_criteria_binds_offline_while_lint_stays_read_only() {
     s.commit("init");
     let before = fs::read_to_string(s.repo.join("tests/calc.json")).unwrap();
     let r = s.run(&["lint"]);
-    assert!(r.code == 0 || r.code == 1, "{r:?}");
+    assert_eq!(r.code, 0, "{r:?}");
     assert_eq!(
         fs::read_to_string(s.repo.join("tests/calc.json")).unwrap(),
         before
     );
-    let r = s.run(&["test", "--bind-criteria", "calc", "--json"]);
+    let r = s.run(&["migrate"]);
     assert_eq!(r.code, 0, "{r:?}");
-    assert_eq!(r.json()["ok"], true, "{r:?}");
+    let converted = fs::read_to_string(s.repo.join("tests/calc.json")).unwrap();
+    let doc: Value = serde_json::from_str(&converted).unwrap();
+    assert!(doc.get("schema_version").is_none());
+    assert_eq!(
+        doc["steps"][0]["checks"]["adding-2-and"],
+        json!([["result", "/sum", "=", 5]])
+    );
+    assert_eq!(s.run(&["migrate"]).code, 0);
+    assert_eq!(
+        fs::read_to_string(s.repo.join("tests/calc.json")).unwrap(),
+        converted
+    );
 }
 
 // test/core/lint/prompt-hygiene.test.mjs + tier0-structural-lint.test.mjs + test/cli.test.mjs (3578)
@@ -906,7 +912,7 @@ fn lint_summary_counts_drawings_and_invalid_app_map_fails_closed() {
     assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{r:?}");
     assert_eq!(
         r.stdout,
-        "Lint OK: 1 prompt, 1 Story, 1 test, 1 drawing (0 errors, 0 warnings)\n"
+        "Warning: Run pdd migrate to switch to named criteria\nLint OK: 1 prompt, 1 Story, 1 test, 1 drawing (0 errors, 1 warning)\n"
     );
 
     s.write(
@@ -918,7 +924,7 @@ fn lint_summary_counts_drawings_and_invalid_app_map_fails_closed() {
     assert!(r.stderr.contains("[truncated-markdown-fence]"));
     assert!(
         r.stdout
-            .contains("Lint FAILED: 1 prompt, 1 Story, 1 test (1 error, 0 warnings)"),
+            .contains("Lint FAILED: 1 prompt, 1 Story, 1 test (1 error, 1 warning)"),
         "{r:?}"
     );
 
@@ -987,7 +993,10 @@ fn story_lint_domain_story_clean_and_criteria_warn_vs_error() {
     let r = s.run(&["lint", "--local", "--json"]);
     assert_eq!(r.code, 0, "{r:?}");
     assert_eq!(r.json()["problems"], json!([]));
-    assert_eq!(r.json()["warnings"], json!([]));
+    assert_eq!(
+        r.json()["warnings"],
+        json!(["Warning: Run pdd migrate to switch to named criteria"])
+    );
 }
 
 // test/core/lint/story-lint-scope-3642.test.mjs (Test C)
@@ -1443,7 +1452,7 @@ fn scenario_oversized_warns_via_runtime_preflight_and_ignores_retired_lint_scena
     assert!(!r.all().contains("oversized Story"));
     assert!(
         r.stdout
-            .contains("Lint OK: 1 prompt, 1 Story, 1 test (0 errors, 0 warnings)"),
+            .contains("Lint OK: 1 prompt, 1 Story, 1 test (0 errors, 1 warning)"),
         "{r:?}"
     );
 

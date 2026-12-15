@@ -14,7 +14,7 @@
 <circle cx="463" cy="642.5" r="6" class="fd"/>
 <rect x="453" y="655.5" width="127" height="18" rx="9" class="fe sf"/>
 <circle cx="463" cy="664.5" r="6" class="fd"/>
-<rect x="453" y="677.5" width="133.4" height="18" rx="9" class="fe sf"/>
+<rect x="453" y="677.5" width="127" height="18" rx="9" class="fe sf"/>
 <circle cx="463" cy="686.5" r="6" class="fd"/>
 <rect x="453" y="699.5" width="139.8" height="18" rx="9" class="fe sf"/>
 <circle cx="463" cy="708.5" r="6" class="fd"/>
@@ -169,7 +169,7 @@
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
 <g font-size="13.5" font-weight="700" class="f11"><text x="433" y="43">cli/runtime-seam</text></g>
 <g font-size="12" font-weight="700" class="f19"><text x="453" y="137.5">resolve_runtime_client</text><text x="453" y="324.5">plan_background_refresh</text><text x="453" y="500.5">resolve_runtime_runner</text><text x="453" y="581.5">run_runtime_command</text><text x="453" y="778">runtime_origin</text></g>
-<g font-size="10" class="fh"><text x="474" y="602">command-catalog</text><text x="474" y="624">secret-redaction</text><text x="474" y="646">test-selection</text><text x="474" y="668">test-ergonomics</text><text x="474" y="690">scenario-compile</text><text x="474" y="712">agent-timing-sync</text></g>
+<g font-size="10" class="fh"><text x="474" y="602">command-catalog</text><text x="474" y="624">secret-redaction</text><text x="474" y="646">test-selection</text><text x="474" y="668">test-ergonomics</text><text x="474" y="690">story-test-plan</text><text x="474" y="712">agent-timing-sync</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="42" y="105">env</text><text x="42" y="127">offline</text><text x="42" y="259">installed</text><text x="42" y="281">now</text><text x="42" y="479">env</text><text x="42" y="626.5">command</text><text x="42" y="648.5">args</text><text x="42" y="670.5">cwd</text><text x="42" y="692.5">env</text><text x="42" y="788">env</text><text x="732" y="290.5">probe</text><text x="732" y="312.5">marker</text><text x="732" y="334.5">target</text><text x="732" y="356.5">wait</text><text x="732" y="378.5">stderr</text><text x="732" y="499.5">runner_path</text><text x="732" y="521.5">materialized</text><text x="732" y="659.5">exit_code</text><text x="732" y="777">valid</text><text x="732" y="799">origin</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="349.5" y="126.7">bool</text><text x="349.5" y="343.7">bool</text><text x="349.5" y="409.7">bool</text><text x="859.5" y="290.2">bool</text><text x="859.5" y="356.2">bool</text><text x="859.5" y="521.2">bool</text><text x="859.5" y="776.7">bool</text></g>
 <g font-size="10.3" class="f1c"><text x="42" y="168">package_root</text><text x="42" y="190">current_exe</text><text x="42" y="322">marker</text><text x="42" y="344">disabled</text><text x="42" y="366">header</text><text x="42" y="388">versions</text><text x="42" y="410">writable</text><text x="42" y="520">package_root</text><text x="42" y="542">current_exe</text></g>

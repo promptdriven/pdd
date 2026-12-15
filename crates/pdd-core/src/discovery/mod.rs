@@ -5,6 +5,8 @@ pub mod contract_sections;
 pub mod markdown_refs;
 pub mod preflight;
 pub mod scenario_cmds;
+pub mod story_migrate;
+pub mod story_plan;
 
 pub use markdown_refs::{
     contract_alias_context, contract_refs_from_text, markdown_context_paths,
@@ -20,10 +22,10 @@ pub use preflight::{
 use crate::discovery::markdown_refs::{story_closure_warning_line_with_memo, ClosureMemo};
 use crate::prompt_meta::{interface_blocks, prose_sha256_with_blocks};
 use crate::scenario::checks::{PatchNullWarning, ScenarioRefusal};
-use crate::scenario::{
-    compile_scenario_with_raw_hint, has_acceptance_heading, needs_scenario_compile_with_raw_hint,
-    V1_SCENARIO_SCHEMA,
+use crate::scenario::exact_json::{
+    parse_scenario_exact_json, stringify_scenario_exact_json, to_serde_value, ExactJson,
 };
+use crate::scenario::{compile_scenario_exact, has_acceptance_heading, V1_SCENARIO_SCHEMA};
 use crate::workspace::{discovery_visible_files_with_excluded, WorkspaceError, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::path::posix_basename;
@@ -101,6 +103,8 @@ struct LoadedTestState {
     raw_had_non_v1_schema: bool,
     may_have_contract_or_link: bool,
     story_source: Option<String>,
+    legacy: bool,
+    documents: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +287,8 @@ impl MatchedTest {
 
 #[derive(Debug, Clone)]
 pub struct StreamedTestInspection {
+    legacy: bool,
+    documents: Option<(String, String)>,
     entry_paths: Vec<String>,
     refusals: Vec<PreflightProblem>,
     warnings: Vec<String>,
@@ -405,6 +411,7 @@ impl DiscoveredProject {
             &mut file_cache,
             &mut memo,
             &mut preflight_cache,
+            false,
         )
     }
 
@@ -414,6 +421,7 @@ impl DiscoveredProject {
         file_cache: &mut HashMap<String, Option<Arc<str>>>,
         memo: &mut ClosureMemo,
         preflight_cache: &mut preflight::PreflightCache,
+        retain_documents: bool,
     ) -> StreamedTestInspection {
         let mut entry_paths = Vec::new();
         let mut warnings = Vec::new();
@@ -428,6 +436,8 @@ impl DiscoveredProject {
                 "Fix the named test file, make it readable, or keep one file for the Story.",
             )];
             return StreamedTestInspection {
+                legacy: false,
+                documents: None,
                 entry_paths,
                 refusals,
                 warnings,
@@ -440,6 +450,7 @@ impl DiscoveredProject {
             test.path(),
             test.story_path(),
             Some(file_cache),
+            retain_documents,
         );
         for w in &state.short_warnings {
             warnings.push(w.message().to_string());
@@ -515,6 +526,8 @@ impl DiscoveredProject {
         }
         // `state` (and its parsed/compiled JSON DOM) is dropped immediately here.
         StreamedTestInspection {
+            legacy: state.legacy,
+            documents: state.documents,
             entry_paths,
             refusals,
             warnings,
@@ -1048,7 +1061,14 @@ fn load_test_state_from_disk(
     test_path: &str,
     default_story_path: Option<&str>,
 ) -> LoadedTestState {
-    load_test_state_from_disk_cached(root, visible_set, test_path, default_story_path, None)
+    load_test_state_from_disk_cached(
+        root,
+        visible_set,
+        test_path,
+        default_story_path,
+        None,
+        false,
+    )
 }
 
 fn load_test_state_from_disk_cached(
@@ -1057,6 +1077,7 @@ fn load_test_state_from_disk_cached(
     test_path: &str,
     default_story_path: Option<&str>,
     file_cache: Option<&mut HashMap<String, Option<Arc<str>>>>,
+    retain_documents: bool,
 ) -> LoadedTestState {
     let raw_text = match read_text_file(root, test_path) {
         Ok(t) => t,
@@ -1068,8 +1089,8 @@ fn load_test_state_from_disk_cached(
         }
     };
     let raw_line_count = count_text_lines(&raw_text);
-    let parsed: Value = match serde_json::from_str(&raw_text) {
-        Ok(v) => v,
+    let parsed = match parse_scenario_exact_json(&raw_text) {
+        Ok(doc) => doc,
         Err(err) => {
             return LoadedTestState {
                 error: Some(format!("{test_path}: invalid JSON: {err}")),
@@ -1079,139 +1100,96 @@ fn load_test_state_from_disk_cached(
         }
     };
     let raw_had_non_v1_schema = parsed
-        .as_object()
-        .and_then(|o| o.get("schema_version"))
-        .is_some_and(|sv| sv.as_str() != Some(V1_SCENARIO_SCHEMA));
-
+        .get("schema_version")
+        .is_some_and(|schema| schema.as_str() != Some(V1_SCENARIO_SCHEMA));
     let target_story_path = parsed
-        .as_object()
-        .and_then(|o| o.get("story_path"))
-        .and_then(Value::as_str)
+        .get("story_path")
+        .and_then(ExactJson::as_str)
         .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| default_story_path.map(String::from));
-    let raw_has_dollar = raw_text.contains('$');
-    let raw_has_contract_or_link = raw_text.contains("$contract") || raw_text.contains("](");
-    let needs_compile = needs_scenario_compile_with_raw_hint(&parsed, raw_has_dollar);
-    let story_source = target_story_path.as_deref().and_then(|sp| {
-        if !visible_set.contains(sp) {
+        .or(default_story_path);
+    let story_source = target_story_path.and_then(|path| {
+        if !visible_set.contains(path) {
             return None;
         }
         if let Some(cache) = file_cache {
-            if let Some(cached) = cache.get(sp) {
+            if let Some(cached) = cache.get(path) {
                 return cached.as_deref().map(String::from);
             }
-            let loaded = read_text_file(root, sp).ok();
-            cache.insert(sp.to_string(), loaded.as_deref().map(Arc::from));
+            let loaded = read_text_file(root, path).ok();
+            cache.insert(path.to_string(), loaded.as_deref().map(Arc::from));
             loaded
         } else {
-            read_text_file(root, sp).ok()
+            read_text_file(root, path).ok()
         }
     });
-
-    if needs_compile {
-        let may_have_contract_or_link = raw_has_contract_or_link
-            || story_source
-                .as_deref()
-                .is_some_and(|s| s.contains("$contract") || s.contains("]("));
-        let compiled = compile_scenario_with_raw_hint(
-            &parsed,
-            test_path,
-            default_story_path,
-            story_source.as_deref(),
-            raw_has_dollar,
-        );
-        if let Some(refusal) = compiled.refusal() {
-            return LoadedTestState {
-                doc: Some(parsed),
-                error: Some(format!(
-                    "{test_path}: {}: {}",
-                    refusal.section(),
-                    refusal.message()
-                )),
-                short_refusal: Some(refusal.clone()),
-                short_warnings: Vec::new(),
-                raw_line_count,
-                raw_had_non_v1_schema,
-                may_have_contract_or_link,
-                story_source,
+    let legacy =
+        crate::scenario::legacy_criteria(&to_serde_value(&parsed), story_source.as_deref());
+    let (compiled, changed, mut refusal, warnings) = compile_scenario_exact(
+        &parsed,
+        test_path,
+        default_story_path,
+        story_source.as_deref(),
+        raw_text.contains('$'),
+    );
+    let doc = to_serde_value(&compiled);
+    if let Some(source) = story_source.as_deref().filter(|_| refusal.is_none()) {
+        refusal =
+            preflight::detect_story_criterion_mismatch(&doc, default_story_path, source, test_path)
+                .map(|mismatch| {
+                    ScenarioRefusal::new(
+                        mismatch.code(),
+                        mismatch.section(),
+                        mismatch.message(),
+                        None,
+                        mismatch.step(),
+                    )
+                });
+        if refusal.is_none() && legacy && parsed.get("criteria").is_some() {
+            use crate::scenario::criteria::{
+                classify_explicit_criteria_binding, CriteriaBindingClassification,
             };
-        }
-        let (compiled_doc, compiled_warnings) = compiled.into_doc_and_warnings();
-        if let Some(ref sp_src) = story_source {
-            if let Some(mismatch) = preflight::detect_story_criterion_mismatch(
-                &compiled_doc,
-                default_story_path,
-                sp_src,
-                test_path,
-            ) {
-                let sr = ScenarioRefusal::new(
-                    mismatch.code().to_string(),
-                    mismatch.section().to_string(),
-                    mismatch.message().to_string(),
+            if let CriteriaBindingClassification::StaleContentId { criterion_id, .. } =
+                classify_explicit_criteria_binding(&doc, target_story_path, Some(source), true)
+            {
+                let message = format!("Criterion {criterion_id:?} has a stale content-bound ID.");
+                refusal = Some(ScenarioRefusal::new(
+                    "story-criterion-mismatch",
+                    "criteria",
+                    message,
                     None,
                     None,
-                );
-                return LoadedTestState {
-                    doc: Some(compiled_doc),
-                    error: Some(format!("{test_path}: {}", mismatch.message())),
-                    short_refusal: Some(sr),
-                    short_warnings: compiled_warnings,
-                    raw_line_count,
-                    raw_had_non_v1_schema,
-                    may_have_contract_or_link,
-                    story_source,
-                };
+                ));
             }
         }
-        return LoadedTestState {
-            doc: Some(compiled_doc),
-            error: None,
-            short_refusal: None,
-            short_warnings: compiled_warnings,
-            raw_line_count,
-            raw_had_non_v1_schema,
-            may_have_contract_or_link,
-            story_source,
+    }
+    let error = refusal
+        .as_ref()
+        .map(|problem| format!("{test_path}: {}: {}", problem.section(), problem.message()));
+    let may_have_contract_or_link = raw_text.contains("$contract")
+        || raw_text.contains("](")
+        || (changed
+            && story_source
+                .as_deref()
+                .is_some_and(|s| s.contains("$contract") || s.contains("](")));
+    let documents = (retain_documents && error.is_none()).then(|| {
+        let compiled_text = if changed {
+            format!("{}\n", stringify_scenario_exact_json(&compiled, Some(2)))
+        } else {
+            raw_text.clone()
         };
-    }
-
-    if let Some(ref sp_src) = story_source {
-        if let Some(mismatch) = preflight::detect_story_criterion_mismatch(
-            &parsed,
-            default_story_path,
-            sp_src,
-            test_path,
-        ) {
-            let sr = ScenarioRefusal::new(
-                mismatch.code().to_string(),
-                mismatch.section().to_string(),
-                mismatch.message().to_string(),
-                None,
-                None,
-            );
-            return LoadedTestState {
-                doc: Some(parsed),
-                error: Some(format!("{test_path}: {}", mismatch.message())),
-                short_refusal: Some(sr),
-                short_warnings: Vec::new(),
-                raw_line_count,
-                raw_had_non_v1_schema,
-                may_have_contract_or_link: raw_has_contract_or_link,
-                story_source,
-            };
-        }
-    }
-
+        (raw_text, compiled_text)
+    });
     LoadedTestState {
-        doc: Some(parsed),
-        error: None,
-        short_refusal: None,
-        short_warnings: Vec::new(),
+        doc: Some(doc),
+        error,
+        short_refusal: refusal,
+        short_warnings: warnings,
         raw_line_count,
         raw_had_non_v1_schema,
-        may_have_contract_or_link: raw_has_contract_or_link,
+        may_have_contract_or_link,
         story_source,
+        legacy,
+        documents,
     }
 }
 
