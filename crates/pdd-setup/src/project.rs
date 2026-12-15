@@ -3,6 +3,7 @@
 use pdd_infra::fs_safe::open_options_mode;
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::git::git_root;
+use pdd_infra::project_ignore::{upgrade_project_ignore, IgnoreUpgrade};
 use pdd_infra::subprocess::lookup_env_ci;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -48,6 +49,7 @@ pub struct InitProjectOutcome {
     pub updated_files: Vec<PathBuf>,
     pub changed: bool,
     pub gitattributes_changed: bool,
+    pub project_ignore: IgnoreUpgrade,
     pub language: Option<String>,
     pub test_command: Option<String>,
 }
@@ -598,6 +600,7 @@ pub fn init_project_with_env(
         let mode = gitattributes.state.map_or(0o644, |state| state.mode);
         write_atomic_regular(&gitattributes.path, &gitattributes.content, mode)?;
     }
+    let project_ignore = upgrade_project_ignore(&root)?;
     let stack = detect_project_stack(&root);
     Ok(InitProjectOutcome {
         root,
@@ -605,8 +608,9 @@ pub fn init_project_with_env(
         file: setup.file,
         files: setup.files,
         updated_files: setup.updated_files,
-        changed: setup.changed || gitattributes_changed,
+        changed: setup.changed || gitattributes_changed || project_ignore == IgnoreUpgrade::Updated,
         gitattributes_changed,
+        project_ignore,
         language: stack.language,
         test_command: stack.test_command,
     })

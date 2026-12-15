@@ -14,6 +14,7 @@ use pdd_accounts::config::claude_gateway::{
     has_local_claude_gateway_config, restore_local_claude_gateway_config,
 };
 use pdd_infra::fs_safe::read_json_object_quiet;
+use pdd_infra::project_ignore::{IgnoreUpgrade, CUSTOM_PROJECT_IGNORE_WARNING};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_runtime::manager::{
     refresh_managed_runtime_client, resolve_runtime_client, RefreshOutcome, ResolveOptions,
@@ -707,7 +708,7 @@ pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
                 } else {
                     "have"
                 };
-                if res.gitattributes_changed {
+                if res.changed {
                     format!("{shown} already {verb} this PDD block.\n")
                 } else {
                     format!("{shown} already {verb} this PDD block. No change.\n")
@@ -718,6 +719,17 @@ pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
                 let _ = write_stdout_epipe_safe(
                     "Updated .gitattributes with generated prompt-card rules.\n",
                 );
+            }
+            match res.project_ignore {
+                IgnoreUpgrade::Updated => {
+                    let _ = write_stdout_epipe_safe(
+                        "Updated .pdd/.gitignore with generated project rules.\n",
+                    );
+                }
+                IgnoreUpgrade::Custom => {
+                    write_stderr_safe(&format!("{CUSTOM_PROJECT_IGNORE_WARNING}\n"));
+                }
+                IgnoreUpgrade::Unchanged => {}
             }
             if !res.in_git {
                 let _ = write_stdout_epipe_safe(

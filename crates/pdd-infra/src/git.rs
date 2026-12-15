@@ -321,6 +321,7 @@ fn walk_dir_recursive(
     rel_dir: &str,
     inherited: &[GitignoreRule],
     out: &mut BTreeSet<String>,
+    descend: &impl Fn(&str) -> bool,
 ) {
     let local = parse_gitignore_file(&abs_dir.join(".gitignore"), rel_dir);
     let merged: Vec<GitignoreRule>;
@@ -352,13 +353,13 @@ fn walk_dir_recursive(
             format!("{rel_dir}/{name}")
         };
         if ft.is_dir() {
-            if DEFAULT_IGNORED_DIRS.contains(&name.as_str()) {
+            if DEFAULT_IGNORED_DIRS.contains(&name.as_str()) || !descend(&rel) {
                 continue;
             }
             if is_ignored_by_rules(&rel, true, rules) {
                 continue;
             }
-            walk_dir_recursive(&path, &rel, rules, out);
+            walk_dir_recursive(&path, &rel, rules, out, descend);
         } else if ft.is_file() {
             if name != ".gitignore" && is_ignored_by_rules(&rel, false, rules) {
                 continue;
@@ -370,8 +371,15 @@ fn walk_dir_recursive(
 
 /// Symlink-safe, `.gitignore`-aware filesystem walk fallback for non-`.git` / air-gapped workspaces.
 pub fn walk_workspace_files(root: &Path) -> Result<Vec<String>, String> {
+    walk_workspace_files_filtered(root, |_| true)
+}
+
+pub fn walk_workspace_files_filtered(
+    root: &Path,
+    descend: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, String> {
     let real_root = fs::canonicalize(root).map_err(|e| e.to_string())?;
     let mut out = BTreeSet::new();
-    walk_dir_recursive(&real_root, "", &[], &mut out);
+    walk_dir_recursive(&real_root, "", &[], &mut out, &descend);
     Ok(out.into_iter().collect())
 }

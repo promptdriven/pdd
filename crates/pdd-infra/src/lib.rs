@@ -4,6 +4,7 @@ pub mod git;
 pub mod github;
 pub mod glob_regex;
 pub mod path;
+pub mod project_ignore;
 pub mod redact;
 pub mod subprocess;
 pub mod test_paths;

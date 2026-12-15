@@ -10,6 +10,8 @@
         "kind": "file",
         "content": "# Start\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `status` | `{ path: text }` | `{ ready: bool }` |\n\n</details>\n"
       },
+      "/migration/pdd.json": {"kind": "file", "content": "{}"},
+      "/migration/.pdd/.gitignore": {"kind": "file", "content": "*\r\n"},
       "/migration/prompts/cli/status.prompt.md": {
         "kind": "file",
         "content": "# Status\n\n![Inputs, outputs and dependencies of cli/status](status.prompt.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `status` | `{ path: text }` | `{ ready: bool }` |\n\n</details>\n"
@@ -41,6 +43,10 @@
         {
           "args": {"path": "/fresh"},
           "result": {"paths": ["/fresh/examples/demo/start.prompt.md", "/fresh/prompts/cli/status.prompt.md"]}
+        },
+        {
+          "args": {"path": "/fresh/examples/demo/start.prompt.md"},
+          "result": {"paths": ["/fresh/examples/demo/start.prompt.md"]}
         },
         {
           "args": {"path": "/migration/prompts/cli/status.prompt.md"},
@@ -85,12 +91,11 @@
     {
       "id": "generate",
       "op": "draw_paths_in",
-      "input": {"cwd": "/fresh", "paths": ["/fresh"], "check": false, "theme": "auto"},
+      "input": {"cwd": "/fresh", "paths": [], "check": false, "theme": "auto"},
       "checks": {
         "1": [
-          ["result", "/written", "=", 2],
-          ["result", "/cards/0/svg_path", "=", "/fresh/.pdd/cards/examples/demo/start.prompt.svg"],
-          ["result", "/cards/1/svg_path", "=", "/fresh/.pdd/cards/cli/status.prompt.svg"],
+          ["result", "/written", "=", 1],
+          ["result", "/cards/0/svg_path", "=", "/fresh/.pdd/cards/cli/status.prompt.svg"],
           [
             "world",
             "/files/~1fresh~1prompts~1cli~1status.prompt.md/content",
@@ -101,12 +106,26 @@
       }
     },
     {
+      "id": "generate-explicit-example",
+      "op": "draw_paths_in",
+      "input": {
+        "cwd": "/fresh",
+        "paths": ["/fresh/examples/demo/start.prompt.md"],
+        "check": false,
+        "theme": "auto"
+      },
+      "checks": {
+        "1": [["result", "/cards/0/svg_path", "=", "/fresh/.pdd/cards/examples/demo/start.prompt.svg"]]
+      }
+    },
+    {
       "id": "migrate",
       "op": "draw_paths_in",
-      "input": {"cwd": "/migration", "paths": ["/migration/prompts/cli/status.prompt.md"], "check": false, "theme": "auto"},
+      "input": {"cwd": "/outside", "paths": ["/migration/prompts/cli/status.prompt.md"], "check": false, "theme": "auto"},
       "checks": {
         "2": [
           ["result", "/ok", "=", true],
+          ["result", "/cards/0/svg_path", "=", "/migration/.pdd/cards/cli/status.prompt.svg"],
           ["calls", "git.move", "=", 1],
           ["calls", "local_files.move", "=", 0],
           [
@@ -116,6 +135,14 @@
             "![Inputs, outputs and dependencies of cli/status](../../.pdd/cards/cli/status.prompt.svg)"
           ],
           ["world", "/files/~1migration~1prompts~1cli~1status.prompt.svg/kind", "=", "missing"]
+        ],
+        "6": [
+          [
+            "world",
+            "/files/~1migration~1.pdd~1.gitignore/content",
+            "=",
+            "*\r\n!/cards/\r\n!/cards/**\r\n!/records/\r\n!/records/**\r\n!/live-test.md\r\n!.gitignore\r\n"
+          ]
         ]
       }
     },
