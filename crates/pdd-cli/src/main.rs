@@ -14,6 +14,14 @@ fn main() {
     let env_map = current_env_map();
     let current_bin = env::current_exe().ok();
     let package_root = derive_package_root(&env_map, current_bin.as_deref());
+    if args == [pdd_runtime::manager::NPM_CHECK_ARG] {
+        pdd_runtime::manager::run_npm_check(
+            &env_map,
+            package_root.as_deref(),
+            current_bin.as_deref(),
+        );
+        return;
+    }
     let stdin_is_tty = std::io::stdin().is_terminal();
     let stdout_is_tty = std::io::stdout().is_terminal();
     let stderr_is_tty = std::io::stderr().is_terminal();
