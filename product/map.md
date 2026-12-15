@@ -51,7 +51,7 @@ Size: large (14 CORE Stories, 3 parts)
 
 | Id | Owner | Rule | Verified By |
 |---|---|---|---|
-| R1 | cli | Prompts own behavior; code files carry single `// Prompt:` ownership headers and `pdd lint` checks links, contract anchors, world keys, and boundaries offline with zero AI calls. | `pdd lint`, `cargo test -p pdd-lint` |
+| R1 | cli | Prompts own behavior; code files carry single `// Prompt:` ownership headers and `pdd lint` checks links, contract anchors, Stories, and boundaries offline with zero AI calls. | `pdd lint`, `cargo test -p pdd-lint` |
 | R2 | cli | `pdd setup`, `pdd update`, `pdd install herdr`, and `pdd uninstall` never modify non-PDD skills, personal `~/.codex`/`~/.claude`/Antigravity data, or developer git checkout symlinks. | `cargo test -p pdd-setup` |
 | R3 | cli | Only `pdd test`, `pdd lint --remote`, `pdd run`, `pdd -VV`, and `pdd mcp` contact `PDD_RUNTIME_URL` using the caller's `gh` token; `pdd accounts` never spends usage-reset credits automatically. | `cargo test -p pdd-runtime -p pdd-accounts` |
 | R4 | jit-host | Client JIT requires `Node.js >= 22.16.0` and `python3`, never loads `runtime-jit/` from the target repository, keeps only validated artifacts, and makes zero network calls under `--offline`. | `node --test test/client-jit-host.test.mjs test/client-jit-host.formal.test.mjs` |

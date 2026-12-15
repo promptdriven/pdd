@@ -130,9 +130,9 @@ Emitted by offline `pdd lint` and advisory `pdd lint --ai` for one violation wit
 |---|---|---|---|
 | path | text | yes | Canonical repo-relative file path (prompt, Story, [ScenarioSpec](#scenariospec), contract, drawing, or code). |
 | line | integer | yes | 1-based line number. |
-| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `world-key-undeclared`, `broken-prompt-header`, `prompt-dependency-cycle`). |
-| category | text | yes | `prompt dependency`, `product boundary`, `prompt ownership`, `world key`, `Story hygiene`, `svg layout`, `markdown integrity`, or `ai-lint`. |
-| severity | text | yes | `error`, `warn`, or `info`; offline errors exit `1`, AI findings stay advisory (exit `0`). |
+| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `pdd-config-invalid`, `broken-prompt-header`, `prompt-dependency-cycle`). |
+| category | text | yes | `prompt dependency`, `product boundary`, `prompt ownership`, `Story hygiene`, `svg layout`, `markdown integrity`, or `ai-lint`. |
+| severity | text | yes | `error`, `warn`, or `info`; Offline errors exit `1`. Offline warnings exit `1` when the count exceeds the requested limit. AI findings stay advisory. |
 | message | text | yes | Violation detail, invariant, and fix; AI findings require verified file:line quotes. |
 | rerun | text | no | Suggested command (`pdd lint`, `pdd prove`). |
 
@@ -171,7 +171,7 @@ Returned by `pdd lint --graph [--no-git]` as deterministic JSON (`pdd.arch-graph
 | schema_version | text | yes | `pdd.arch-graph.v1`. |
 | parts | array | yes | Declared parts from `product/map.md ## Parts`. |
 | architecture_docs | array | yes | Present architecture docs (`product/architecture.md`). |
-| nodes | array | yes | Sorted nodes (`prompt`, `contract`, `drawing`, `story`, `scenario`, `app_map`, `code`) with [PromptSpine](#promptspine) metadata and `build_module`. |
-| edges | array | yes | Sorted edges (`depends_prompt`, `uses_contract`, `uses_drawing`, `owns_code`, `tests_scenario`, `verifies_story`, `maps`, `world_writer`). |
-| boundaries | array | yes | Parsed `product/plan.md ## Boundaries` rows (`from`, `to`, `what_crosses`, `contract`, `line`). |
+| nodes | array | yes | Sorted nodes (`prompt`, `contract`, `drawing`, `story`, `scenario`, `code`) with [PromptSpine](#promptspine) metadata and `build_module`. |
+| edges | array | yes | Sorted edges (`depends_prompt`, `uses_contract`, `uses_drawing`, `owns_code`, `tests_scenario`, `verifies_story`, `world_writer`). |
+| boundaries | array | yes | Parsed `product/plan.md ## Boundaries` rows (`from`, `to`, `what_crosses`, `contract`, `line`). A row with multiple distinct destinations includes `contracts` in cell order. `contract` is the first destination. |
 | world_writers | array | yes | Single-writer `{ key, writer, source, line }` rows from `contracts/world.md`. |

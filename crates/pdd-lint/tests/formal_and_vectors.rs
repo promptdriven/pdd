@@ -139,7 +139,7 @@ fn svg_layout_reports_hosted_allowlist_refusals_and_allows_css_combinators_and_a
     let mut failures = Vec::new();
     for &(declaration, svg, expected) in cases {
         let source =
-            format!("{declaration}<svg xmlns=\"http://www.w3.org/2000/svg\">\n  {svg}\n</svg>\n");
+            format!("{declaration}<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  {svg}\n</svg>\n");
         fs::write(repo.path().join(&files[1]), source).unwrap();
         let findings = collect_svg_layout_findings(&request, None, None);
         let actual: Vec<_> = findings

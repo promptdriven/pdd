@@ -1,8 +1,8 @@
 // Prompt: prompts/cli/owner-migrate.prompt.md
 
+use super::discover_project;
 use super::preflight::PreflightCache;
 use super::story_plan::{plan, PlanOptions, PlannedFile};
-use super::{discover_project, ClosureMemo};
 use crate::ownership::migrate::MigrationError;
 use crate::scenario::exact_json::{
     parse_scenario_exact_json, stringify_scenario_exact_json, ExactJson, ExactObj,
@@ -92,9 +92,9 @@ fn prepare_group(
                     found.inspect_test_streaming_with_cache(
                         file.test,
                         &mut HashMap::from([(path.to_string(), Some(Arc::from(updated.as_str())))]),
-                        &mut ClosureMemo::default(),
                         &mut PreflightCache::default(),
                         true,
+                        false,
                     )
                 });
                 let inspection = rechecked.as_ref().unwrap_or(&file.inspection);

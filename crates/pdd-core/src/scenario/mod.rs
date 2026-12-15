@@ -3,6 +3,8 @@
 pub mod checks;
 pub mod criteria;
 pub mod exact_json;
+mod html_selector;
+pub use html_selector::validate_html_selector;
 mod macros;
 pub mod simulation;
 pub(crate) mod story_criteria;
@@ -52,7 +54,6 @@ const ALLOWED_TOP_KEYS: &[&str] = &[
     "context_byte_budget",
     "criteria_scope",
     "prompt_mappings",
-    "app_maps",
     "seeds",
     "entry_path",
 ];
@@ -1307,7 +1308,7 @@ fn compile_short_scenario_inner(
                 .collect();
             let msg = if has_prompt_path {
                 format!(
-                    "Step has unknown keys: {}. Did you mean \"entry_path\"? (\"prompt_path\" is only for app-map.json.)",
+                    "Step has unknown keys: {}. Did you mean \"entry_path\"?",
                     quoted.join(", ")
                 )
             } else {

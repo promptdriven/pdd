@@ -24,7 +24,12 @@ Callers need consistent path rules and a skill location based on the installatio
 | `ends_with_ascii_ci`, `strip_suffix_ascii_ci` | Text and suffix | Boolean or optional remaining text | — | — |
 | `is_secret_path` | Path text | Boolean | — | — |
 | `sanitize_one_line`, `display_path` | Text and character limit, or path text and optional home | Display text | — | — |
-| `resolve_package_root_from`, `resolve_package_root_with_fallback`, `resolve_package_root` | Optional executable and environment, or current executable and environment | Optional or resolved installation path | — | Filesystem and home lookup |
+| `resolve_package_root_from`, `resolve_package_root_with_fallback`, `resolve_package_root` | Optional executable and environment, or current executable and environment | Optional or resolved installation path | — | `fs.stat`, `env.home` |
+
+## External ports
+
+- `fs.stat`
+- `env.home`
 
 </details>
 

@@ -17,7 +17,7 @@ use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, s
 use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::redact::cause_text;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
-use pdd_lint::runner::{run_local_lint_with_options, LocalLintRequest};
+use pdd_lint::runner::{run_local_lint_with_warning_limit, LocalLintRequest};
 use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_with_options};
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
@@ -366,6 +366,13 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 2;
     }
 
+    let max_warnings = if has_flag(&plan.options, "--fail-on-warning") {
+        Some(0)
+    } else {
+        opt_u64(&plan.options, "--max-warnings")
+            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+    };
+
     if has_flag(&plan.options, "--graph") {
         let extra = plan
             .options
@@ -434,15 +441,17 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                     | "--base"
                     | "--json"
                     | "--timeout"
+                    | "--fail-on-warning"
+                    | "--max-warnings"
             )
         });
         if disallowed {
             write_stderr_safe(&format!(
-                "pdd {NAME_LINT} --ai accepts target paths, --diff [BASE], --base REF, --provider NAME (or --agent NAME), --json, and --timeout MIN.\n"
+                "pdd {NAME_LINT} --ai accepts target paths, --diff [BASE], --base REF, --provider NAME (or --agent NAME), --fail-on-warning, --max-warnings <N>, --json, and --timeout MIN.\n"
             ));
             return 2;
         }
-        return dispatch_adaptive_ai_lint(plan, opts);
+        return dispatch_adaptive_ai_lint(plan, opts, max_warnings);
     }
 
     let is_remote = has_flag(&plan.options, "--remote");
@@ -488,6 +497,12 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     }
 
     if is_remote {
+        if max_warnings.is_some() {
+            write_stderr_safe(&format!(
+                "pdd {NAME_LINT} --remote does not support --fail-on-warning or --max-warnings. Use offline pdd {NAME_LINT} with these flags.\n"
+            ));
+            return 2;
+        }
         let check_opts = build_lint_remote_check_options(plan);
         return run_check(opts.cwd, &plan.operands, &check_opts, opts.env);
     }
@@ -524,12 +539,14 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         json: has_flag(&plan.options, "--json"),
         diff,
         base_ref,
-        run_commands: false,
-        trust_working_tree: false,
         include_svg: true,
-        include_upstream: false,
     };
-    run_local_lint_with_options(&req, no_git, has_flag(&plan.options, "--metrics"))
+    run_local_lint_with_warning_limit(
+        &req,
+        no_git,
+        has_flag(&plan.options, "--metrics"),
+        max_warnings,
+    )
 }
 
 pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {

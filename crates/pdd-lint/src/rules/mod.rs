@@ -9,7 +9,7 @@ pub mod scope;
 
 use crate::rules::boundary_rules::{
     collect_plan_missing_prompt_findings, collect_product_boundary_findings,
-    collect_world_key_findings, is_boundary_graph_input,
+    is_boundary_graph_input,
 };
 use crate::rules::config::{
     load_base_trusted_lint_overrides, load_project_lint_config,
@@ -19,24 +19,19 @@ use crate::rules::prompt_rules::{
     collect_conflict_marker_findings, collect_markdown_integrity_findings,
     collect_prompt_dependency_findings_with_root,
 };
-use crate::rules::scenario_compile_lint::collect_scenario_compile_findings_with_diff_scope;
 use crate::rules::scope::{
-    extract_bound_modules, is_app_map_path, is_eligible_production_code_file, is_fixture_dir,
-    scenario_prompt_refs, LintScope, ScopeCaches,
+    is_eligible_production_code_file, is_fixture_dir, scenario_prompt_refs, LintScope, ScopeCaches,
 };
-use crate::story::{is_candidate_scenario_json, is_lintable_story_path, lint_story_with_options};
-use crate::ui::{collect_svg_layout_findings, SvgLayoutRequest, SvgLayoutStats};
-use pdd_core::graph::product::{PLAN_PATH, WORLD_PATH};
-use pdd_core::ownership::{
-    find_test_prompt_violations_with_files, header_entries, is_test_owned_path,
-};
+use crate::story::{is_candidate_scenario_json, is_lintable_story_path, lint_story};
+use crate::ui::{collect_svg_layout_findings_with_drawings, SvgLayoutRequest, SvgLayoutStats};
+use pdd_core::discovery::match_tests_for_lint;
+use pdd_core::graph::product::PLAN_PATH;
+use pdd_core::ownership::header_entries;
 use pdd_core::prompt_meta::count_file_lines;
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, read_safe_utf8, ReadStatus, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_exec, git_files, split_null_tokens, walk_workspace_files};
-use pdd_infra::path::{
-    is_canonical_repo_path, is_secret_path, posix_basename, strip_suffix_ascii_ci,
-};
+use pdd_infra::path::{is_canonical_repo_path, is_secret_path};
 use pdd_infra::redact::{format_diagnostic_line, format_teaching_detail, DiagnosticSpec};
 use pdd_infra::test_paths::looks_like_pdd_scenario_text;
 use serde::Serialize;
@@ -46,7 +41,7 @@ use std::fs;
 use std::path::Path;
 
 fn is_non_suppressible_config_code(code: &str) -> bool {
-    matches!(code, "lint-config-invalid" | "lint-config-untrusted")
+    matches!(code, "pdd-config-invalid" | "lint-config-untrusted")
 }
 
 #[derive(Debug, Clone)]
@@ -111,91 +106,6 @@ fn discover_header_candidates(
         .filter(|p| is_eligible_production_code_file(p))
         .cloned()
         .collect()
-}
-
-fn build_paired_story_set<F>(scoped_files: &[String], mut read_file: F) -> HashSet<String>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    let mut by_stem: HashMap<String, Vec<String>> = HashMap::new();
-    for rel in scoped_files {
-        if !is_lintable_story_path(rel) {
-            continue;
-        }
-        let base = posix_basename(rel);
-        let stem = strip_suffix_ascii_ci(base, ".md").unwrap_or(base);
-        by_stem
-            .entry(stem.to_string())
-            .or_default()
-            .push(rel.clone());
-    }
-    let mut paired: HashSet<String> = HashSet::new();
-    for sc in scoped_files
-        .iter()
-        .filter(|p| is_candidate_scenario_json(p))
-    {
-        let file_name = posix_basename(sc);
-        if matches!(
-            file_name.to_ascii_lowercase().as_str(),
-            "package.json"
-                | "package-lock.json"
-                | "tsconfig.json"
-                | "jsconfig.json"
-                | "pdd.json"
-                | "pdd-bindings.json"
-                | "app-map.json"
-                | "composer.json"
-                | "manifest.json"
-        ) {
-            continue;
-        }
-        let base = strip_suffix_ascii_ci(file_name, ".json").unwrap_or(file_name);
-        if base == "cases" || base.ends_with("-cases") {
-            continue;
-        }
-        let doc: Option<Value> = read_file(sc).and_then(|raw| serde_json::from_str(&raw).ok());
-        if let Some(ref d) = doc {
-            if d.get("cases").is_some_and(Value::is_array)
-                || d.get("schema_version")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.starts_with("pdd.native-cases."))
-            {
-                continue;
-            }
-            if let Some(sp) = d
-                .get("story_path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                paired.insert(sp.strip_prefix("./").unwrap_or(sp).to_string());
-                continue;
-            }
-        }
-        let mut owners: Vec<&str> = Vec::new();
-        if by_stem.contains_key(base) {
-            owners.push(base);
-        }
-        let mut end = base.len();
-        while let Some(at) = base[..end].rfind('.') {
-            if at == 0 {
-                break;
-            }
-            let cand = &base[..at];
-            if by_stem.contains_key(cand) {
-                owners.push(cand);
-            }
-            end = at;
-        }
-        if owners.len() == 1 {
-            if let Some(list) = by_stem.get(owners[0]) {
-                if list.len() == 1 {
-                    paired.insert(list[0].clone());
-                }
-            }
-        }
-    }
-    paired
 }
 
 #[derive(Debug, Clone)]
@@ -460,46 +370,24 @@ fn resolve_target_stories(
             .cloned()
             .collect();
     }
-    let mut by_stem: HashMap<String, Vec<String>> = HashMap::new();
-    for f in scoped_files {
-        if !is_lintable_story_path(f) {
-            continue;
-        }
-        let base = posix_basename(f);
-        let stem = strip_suffix_ascii_ci(base, ".md").unwrap_or(base);
-        by_stem.entry(stem.to_string()).or_default().push(f.clone());
-    }
-    let infer_story = |doc: &Value, scenario_path: &str| -> Option<String> {
-        let obj = doc.as_object()?;
-        if let Some(sp) = obj
-            .get("story_path")
+    let story_paths: Vec<_> = scoped_files
+        .iter()
+        .filter(|path| is_lintable_story_path(path))
+        .cloned()
+        .collect();
+    let matching = match_tests_for_lint(&story_paths, scoped_files);
+    let paired: HashMap<_, _> = matching
+        .tests()
+        .iter()
+        .filter_map(|test| Some((test.path(), test.story_path()?)))
+        .collect();
+    let referenced_story = |doc: &Value, scenario_path: &str| {
+        doc.get("story_path")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(sp.strip_prefix("./").unwrap_or(sp).to_string());
-        }
-        let base_name = posix_basename(scenario_path);
-        let base = base_name.strip_suffix(".json").unwrap_or(base_name);
-        let mut owners = Vec::new();
-        if by_stem.contains_key(base) {
-            owners.push(base);
-        }
-        let mut slice = base;
-        while let Some(at) = slice.rfind('.') {
-            if at == 0 {
-                break;
-            }
-            slice = &slice[..at];
-            if by_stem.contains_key(slice) {
-                owners.push(slice);
-            }
-        }
-        if owners.len() == 1 && by_stem[owners[0]].len() == 1 {
-            Some(by_stem[owners[0]][0].clone())
-        } else {
-            None
-        }
+            .filter(|path| !path.is_empty())
+            .map(|path| path.strip_prefix("./").unwrap_or(path).to_owned())
+            .or_else(|| paired.get(scenario_path).map(|path| (*path).to_owned()))
     };
 
     let mut candidates = BTreeSet::new();
@@ -514,7 +402,7 @@ fn resolve_target_stories(
             } else if t_path.ends_with(".json") {
                 if let Some(raw_text) = read_safe_utf8(real_root, t_path, DEFAULT_MAX_FILE_BYTES) {
                     if let Ok(doc) = serde_json::from_str::<Value>(&raw_text) {
-                        if let Some(s) = infer_story(&doc, t_path) {
+                        if let Some(s) = referenced_story(&doc, t_path) {
                             candidates.insert(s);
                         }
                     }
@@ -529,7 +417,7 @@ fn resolve_target_stories(
             }
             if let Some(raw_text) = read_safe_utf8(real_root, sc, DEFAULT_MAX_FILE_BYTES) {
                 if let Ok(doc) = serde_json::from_str::<Value>(&raw_text) {
-                    if let Some(s) = infer_story(&doc, sc) {
+                    if let Some(s) = referenced_story(&doc, sc) {
                         if scenario_prompt_refs(&doc)
                             .iter()
                             .any(|r| p_set.contains(r.as_str()))
@@ -689,19 +577,6 @@ pub fn lint_repo_project_with_svg(
                 .collect()
         })
         .unwrap_or_default();
-    let scope_app_maps: Vec<String> = req
-        .scope
-        .as_ref()
-        .map(|s| {
-            s.app_maps()
-                .iter()
-                .filter(|p| scoped_set.contains(p.as_str()))
-                .cloned()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        })
-        .unwrap_or_default();
     let scope_deleted_prompts: Vec<String> = req
         .scope
         .as_ref()
@@ -736,7 +611,6 @@ pub fn lint_repo_project_with_svg(
     let mut raw_findings: Vec<RawFinding> = Vec::new();
     raw_findings.extend(lint_config.json_errors().iter().cloned());
     raw_findings.extend(lint_config.config_errors().iter().cloned());
-    raw_findings.extend(lint_config.version_findings().iter().cloned());
     if !lint_policy.untrusted.is_empty() {
         raw_findings.push(RawFinding::new(
             "pdd.json",
@@ -757,56 +631,8 @@ pub fn lint_repo_project_with_svg(
         ));
     }
 
-    let raw_bindings = if scoped_set.contains("pdd-bindings.json") {
-        caches.get_full(&real_root, "pdd-bindings.json")
-    } else {
-        None
-    };
-    if let Some(ref rb) = raw_bindings {
-        if (!has_explicit_scope || scope_direct_files.contains("pdd-bindings.json"))
-            && serde_json::from_str::<Value>(rb).is_err()
-        {
-            raw_findings.push(RawFinding::new(
-                "pdd-bindings.json",
-                1,
-                0,
-                "invalid-json",
-                "json syntax",
-                "error",
-                format_teaching_detail(
-                    "pdd-bindings.json contains invalid JSON",
-                    "Repair the JSON syntax in pdd-bindings.json",
-                    "pdd lint",
-                ),
-                None,
-            ));
-        }
-    }
-    let header_cand_set: HashSet<&str> =
-        header_candidate_paths.iter().map(String::as_str).collect();
-    let bound_entries = extract_bound_modules(raw_bindings.as_deref());
-    let mut bound_by_module: HashMap<String, Vec<String>> = HashMap::new();
-    let mut extra_bound_set: BTreeSet<String> = BTreeSet::new();
-    for entry in bound_entries {
-        let mod_path = entry.module().to_string();
-        if !entry.prompt().is_empty() {
-            bound_by_module
-                .entry(mod_path.clone())
-                .or_default()
-                .push(entry.prompt().to_string());
-        }
-        if scoped_set.contains(&mod_path)
-            && !is_test_owned_path(&mod_path)
-            && !mod_path.ends_with(".prompt.md")
-            && !header_cand_set.contains(mod_path.as_str())
-        {
-            extra_bound_set.insert(mod_path);
-        }
-    }
-    let extra_bound_paths: Vec<String> = extra_bound_set.into_iter().collect();
-
     let mut broken_header_candidates: Vec<(String, usize, String)> = Vec::new();
-    let mut header_prompts_by_code: HashMap<String, Vec<String>> = HashMap::new();
+    let mut owners_by_code: HashMap<String, Vec<String>> = HashMap::new();
     for code_path in &header_candidate_paths {
         let Some(head) = caches.get_head(&real_root, code_path) else {
             continue;
@@ -817,89 +643,15 @@ pub fn lint_repo_project_with_svg(
             for entry in entries {
                 let p = entry.prompt();
                 if !allowed_set.contains(p) {
-                    let line = head
-                        .lines()
-                        .position(|l| l.contains(p))
-                        .map_or(1, |idx| idx + 1);
-                    broken_header_candidates.push((code_path.clone(), line, p.to_string()));
+                    broken_header_candidates.push((code_path.clone(), entry.line(), p.to_string()));
                 }
                 prompts_for_code.push(p.to_string());
             }
-            header_prompts_by_code.insert(code_path.clone(), prompts_for_code);
+            prompts_for_code.sort();
+            prompts_for_code.dedup();
+            owners_by_code.insert(code_path.clone(), prompts_for_code);
         }
     }
-    for code_path in &extra_bound_paths {
-        if let Some(head) = caches.get_head(&real_root, code_path) {
-            let entries = header_entries(&head);
-            if !entries.is_empty() {
-                header_prompts_by_code.insert(
-                    code_path.clone(),
-                    entries
-                        .into_iter()
-                        .map(|e| e.prompt().to_string())
-                        .collect(),
-                );
-            }
-        }
-    }
-
-    let ownership_paths: Vec<String> = if extra_bound_paths.is_empty() {
-        header_candidate_paths.clone()
-    } else {
-        let mut all = header_candidate_paths.clone();
-        all.extend(extra_bound_paths);
-        all.sort();
-        all
-    };
-
-    let mut owned_by_prompt: HashMap<String, Vec<String>> = HashMap::new();
-    let mut owners_by_code: HashMap<String, Vec<String>> = HashMap::new();
-    let mut duplicate_owner_rows: Vec<(String, Vec<String>)> = Vec::new();
-    if !all_prompts.is_empty() && !ownership_paths.is_empty() {
-        let mut seen_code = HashSet::new();
-        for code_path in &ownership_paths {
-            if !seen_code.insert(code_path.as_str()) {
-                continue;
-            }
-            let mut owners = Vec::new();
-            let mut seen_owners = HashSet::new();
-            if let Some(b_owners) = bound_by_module.get(code_path) {
-                for o in b_owners {
-                    if seen_owners.insert(o.as_str()) {
-                        owners.push(o.clone());
-                    }
-                }
-            }
-            if let Some(h_owners) = header_prompts_by_code.get(code_path) {
-                for o in h_owners {
-                    if seen_owners.insert(o.as_str()) {
-                        owners.push(o.clone());
-                    }
-                }
-            }
-            if owners.is_empty() {
-                continue;
-            }
-            for o in &owners {
-                owned_by_prompt
-                    .entry(o.clone())
-                    .or_default()
-                    .push(code_path.clone());
-            }
-            let valid_owners: Vec<String> = owners
-                .iter()
-                .filter(|o| all_prompt_set.contains(o.as_str()))
-                .cloned()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            if valid_owners.len() >= 2 {
-                duplicate_owner_rows.push((code_path.clone(), valid_owners));
-            }
-            owners_by_code.insert(code_path.clone(), owners);
-        }
-    }
-
     let is_legacy_scoped =
         !has_explicit_scope && (req.prompt_paths.is_some() || req.test_paths.is_some());
     let is_reporting_scoped = has_explicit_scope || is_legacy_scoped;
@@ -929,7 +681,7 @@ pub fn lint_repo_project_with_svg(
         Some(combined)
     } else if is_legacy_scoped {
         Some(
-            ownership_paths
+            header_candidate_paths
                 .iter()
                 .filter(|p| {
                     owners_by_code
@@ -969,14 +721,22 @@ pub fn lint_repo_project_with_svg(
         ));
     }
 
-    for (dup_path, owners) in duplicate_owner_rows {
+    for (dup_path, owners) in &owners_by_code {
+        let owners: Vec<&str> = owners
+            .iter()
+            .map(String::as_str)
+            .filter(|owner| all_prompt_set.contains(owner))
+            .collect();
+        if owners.len() < 2 {
+            continue;
+        }
         if let Some(ref set) = report_code_set {
-            if !set.contains(&dup_path) && !owners.iter().any(|o| target_prompt_set.contains(o)) {
+            if !set.contains(dup_path) {
                 continue;
             }
         }
         raw_findings.push(RawFinding::new(
-            &dup_path,
+            dup_path,
             1,
             2,
             "duplicate-owner",
@@ -989,7 +749,7 @@ pub fn lint_repo_project_with_svg(
                     owners.join(", ")
                 ),
                 &format!(
-                    "Keep a single owning prompt for {dup_path} by removing duplicate Prompt headers or pdd-bindings.json entries"
+                    "Keep a single owning prompt for {dup_path} by removing duplicate Prompt headers"
                 ),
                 "pdd lint",
             ),
@@ -997,73 +757,6 @@ pub fn lint_repo_project_with_svg(
         ));
     }
 
-    let bindings_selected = scope_direct_files.contains("pdd-bindings.json");
-    let claim_prompts = if bindings_selected
-        || scope_direct_files
-            .iter()
-            .any(|path| is_test_owned_path(path))
-    {
-        &all_prompts
-    } else {
-        &target_prompts
-    };
-    if !claim_prompts.is_empty() {
-        let check = find_test_prompt_violations_with_files(
-            &real_root,
-            claim_prompts,
-            &[],
-            true,
-            Some(allowed_files.clone()),
-        );
-        for v in check.violations() {
-            let prompt = v.prompt();
-            let prompt_selected = target_prompt_set.contains(prompt);
-            let finding = |path: &str, line, message, fix| {
-                RawFinding::with_fix(
-                    path,
-                    line,
-                    1,
-                    "misplaced-test-prompt",
-                    "prompt ownership",
-                    "warn",
-                    message,
-                    fix,
-                )
-            };
-            if v.kind() == "test-prompt-path" && prompt_selected {
-                raw_findings.push(finding(
-                    prompt,
-                    1,
-                    v.message().trim_start_matches("Error: ").to_owned(),
-                    format!("Delete {prompt} and keep test assertions in native test files"),
-                ));
-            }
-            for claim in v.claims() {
-                let test = claim.test_path();
-                if let Some((path, line)) = claim.declaration() {
-                    if lint_policy.ignores(test) {
-                        continue;
-                    }
-                    if !prompt_selected
-                        && !scope_direct_files.contains(test)
-                        && !(bindings_selected && path == "pdd-bindings.json")
-                    {
-                        continue;
-                    }
-                    let fix = if path == test {
-                        format!("Remove the prompt ownership header from {test}")
-                    } else {
-                        format!("Remove the binding for {test} and {prompt} from {path}")
-                    };
-                    raw_findings.push(finding(
-                        path, line,
-                        format!("{test} is claimed by {prompt}. Prompts own production modules, not test files."),
-                        fix,
-                    ));
-                }
-            }
-        }
-    }
     if !target_prompts.is_empty() {
         raw_findings.extend(collect_prompt_dependency_findings_with_root(
             &target_prompts,
@@ -1107,8 +800,6 @@ pub fn lint_repo_project_with_svg(
         }
     }
 
-    let stories_with_scenarios =
-        build_paired_story_set(&scoped_files, |p| caches.get_full(&real_root, p));
     let target_stories: Vec<String> = if has_explicit_scope {
         scope_stories
     } else {
@@ -1121,6 +812,29 @@ pub fn lint_repo_project_with_svg(
             &target_prompts,
         )
     };
+    let all_stories: Vec<_> = scoped_files
+        .iter()
+        .filter(|path| is_lintable_story_path(path))
+        .cloned()
+        .collect();
+    let matching = match_tests_for_lint(&all_stories, &scoped_files);
+    let paired_stories: HashSet<_> = matching
+        .tests()
+        .iter()
+        .filter_map(|test| {
+            let story = test.story_path()?;
+            let native_case = caches
+                .get_full(&real_root, test.path())
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .is_some_and(|doc| {
+                    doc.get("cases").is_some_and(Value::is_array)
+                        || doc["schema_version"]
+                            .as_str()
+                            .is_some_and(|schema| schema.starts_with("pdd.native-cases."))
+                });
+            (!native_case).then_some(story)
+        })
+        .collect();
     for story_path in &target_stories {
         match read_safe_utf8_detailed(&real_root, story_path) {
             DetailedUtf8::NotUtf8 => {
@@ -1144,28 +858,20 @@ pub fn lint_repo_project_with_svg(
             DetailedUtf8::Ok(content) => {
                 raw_findings.extend(collect_conflict_marker_findings(&content, story_path));
                 raw_findings.extend(collect_markdown_integrity_findings(&content, story_path));
-                let has_paired = stories_with_scenarios.contains(story_path);
-                let linted = lint_story_with_options(&content, story_path, true, has_paired);
-                for problem in linted.problems() {
-                    let fix = if !problem.fix().is_empty() {
-                        problem.fix().to_string()
-                    } else {
-                        format!(
-                            "Update {story_path}:{} to satisfy Story hygiene rule \"{}\" (see `pdd help prompting`)",
+                if paired_stories.contains(story_path.as_str()) {
+                    let linted = lint_story(&content, story_path, true);
+                    raw_findings.extend(linted.problems().iter().map(|problem| {
+                        RawFinding::with_fix(
+                            story_path,
                             problem.line(),
-                            problem.code()
+                            10,
+                            problem.code(),
+                            "Story hygiene",
+                            problem.severity(),
+                            problem.message(),
+                            problem.fix(),
                         )
-                    };
-                    raw_findings.push(RawFinding::new(
-                        story_path,
-                        problem.line(),
-                        10,
-                        problem.code(),
-                        "Story hygiene",
-                        problem.severity(),
-                        problem.message(),
-                        Some(fix),
-                    ));
+                    }));
                 }
             }
         }
@@ -1230,83 +936,25 @@ pub fn lint_repo_project_with_svg(
         }
     }
 
-    if !target_scenarios.is_empty() {
-        let diff_direct = is_diff_scope.then_some(&scope_direct_files);
-        raw_findings.extend(collect_scenario_compile_findings_with_diff_scope(
-            &target_scenarios,
-            &scoped_files,
-            diff_direct,
-            |p| caches.get_full(&real_root, p),
-        ));
-    }
-
-    let mut app_map_candidates: BTreeSet<String> = if has_explicit_scope {
-        scope_app_maps.into_iter().collect()
-    } else if let Some(tp) = req.test_paths {
-        tp.iter()
-            .map(|p| p.strip_prefix("./").unwrap_or(p))
-            .filter(|p| is_app_map_path(p) && scoped_set.contains(*p))
-            .map(String::from)
-            .collect()
-    } else if is_legacy_scoped {
-        BTreeSet::new()
-    } else {
-        scoped_files
-            .iter()
-            .filter(|p| is_app_map_path(p))
-            .cloned()
-            .collect()
-    };
-    for sc in &target_scenarios {
-        if let Some(raw) = caches.get_full(&real_root, sc) {
-            if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
-                if let Some(arr) = doc.get("app_maps").and_then(Value::as_array) {
-                    for item in arr {
-                        if let Some(m) = item.as_str() {
-                            let norm = m.strip_prefix("./").unwrap_or(m);
-                            if is_canonical_repo_path(norm) && scoped_set.contains(norm) {
-                                app_map_candidates.insert(norm.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for map_path in app_map_candidates
-        .into_iter()
-        .filter(|p| scoped_set.contains(p))
-    {
-        let Some(raw) = caches.get_full(&real_root, &map_path) else {
-            continue;
-        };
-        if serde_json::from_str::<Value>(&raw).is_err() {
-            raw_findings.push(RawFinding::new(
-                &map_path,
-                1,
-                0,
-                "invalid-json",
-                "json syntax",
-                "error",
-                format_teaching_detail(
-                    &format!("{map_path} contains invalid JSON"),
-                    &format!("Repair the JSON syntax in {map_path}"),
-                    "pdd lint",
-                ),
-                None,
-            ));
-        }
-    }
-
     let mut svg_stats = SvgLayoutStats::default();
-    if include_svg && !target_prompts.is_empty() {
-        for f in collect_svg_layout_findings(
+    if include_svg {
+        let target_drawings: Vec<String> = scoped_files
+            .iter()
+            .filter(|path| {
+                path.to_ascii_lowercase().ends_with(".ui.svg")
+                    && ((!has_explicit_scope && !is_legacy_scoped)
+                        || scope_direct_files.contains(*path))
+            })
+            .cloned()
+            .collect();
+        for f in collect_svg_layout_findings_with_drawings(
             &SvgLayoutRequest {
                 root: &real_root,
                 files: &allowed_files,
                 prompt_paths: Some(&target_prompts),
                 skip_missing_drawing: true,
             },
+            &target_drawings,
             None,
             Some(&mut svg_stats),
         ) {
@@ -1382,20 +1030,6 @@ pub fn lint_repo_project_with_svg(
         }
     }
 
-    if !target_scenarios.is_empty() && scoped_set.contains(WORLD_PATH) {
-        if let Some(world_text) = caches.get_full(&real_root, WORLD_PATH) {
-            let scenarios: Vec<(String, String)> = target_scenarios
-                .iter()
-                .filter_map(|sc| Some((sc.clone(), caches.get_full(&real_root, sc)?)))
-                .collect();
-            raw_findings.extend(collect_world_key_findings(
-                &world_text,
-                &scenarios,
-                &mut |p| caches.get_full(&real_root, p),
-            ));
-        }
-    }
-
     raw_findings.sort_by(|a, b| {
         js_locale_cmp(&a.file_path, &b.file_path)
             .then_with(|| a.line.cmp(&b.line))
@@ -1410,14 +1044,8 @@ pub fn lint_repo_project_with_svg(
     for item in raw_findings {
         let non_suppress = is_non_suppressible_config_code(&item.code)
             || (item.code == "invalid-json" && item.file_path == "pdd.json");
-        let keep_despite_ignore_paths = item.file_path == "pdd.json"
-            && matches!(
-                item.code.as_str(),
-                "cli-version-drift" | "invalid-cli-version-constraint"
-            );
         if !non_suppress
-            && (lint_policy.disabled.contains(&item.code)
-                || (!keep_despite_ignore_paths && lint_policy.ignores(&item.file_path)))
+            && (lint_policy.disabled.contains(&item.code) || lint_policy.ignores(&item.file_path))
         {
             continue;
         }

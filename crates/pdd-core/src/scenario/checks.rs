@@ -1,5 +1,6 @@
 // Prompt: prompts/cli/scenario-compile.prompt.md
 
+use super::html_selector;
 use crate::scenario::exact_json::{
     stringify_scenario_exact_json as stringify_exact_json, ExactJson, ExactObj,
 };
@@ -176,7 +177,7 @@ pub fn validate_integer_relation_value(
 ) -> Result<(), ScenarioRefusal> {
     let Some(obj) = val.as_object() else {
         return Err(ScenarioRefusal::new(
-            "invalid-predicate",
+            "invalid-check",
             section,
             "integer_relation check value must be a JSON object with exact keys \"left\", \"compare\", and \"right\".",
             None,
@@ -204,7 +205,7 @@ pub fn validate_integer_relation_value(
         }
         msg.push('.');
         return Err(ScenarioRefusal::new(
-            "invalid-predicate",
+            "invalid-check",
             section,
             msg,
             None,
@@ -215,7 +216,7 @@ pub fn validate_integer_relation_value(
         Some("eq" | "le" | "ge") => {}
         _ => {
             return Err(ScenarioRefusal::new(
-                "invalid-predicate",
+                "invalid-check",
                 format!("{section}.compare"),
                 format!(
                     "integer_relation \"compare\" must be one of \"eq\", \"le\", or \"ge\", got {}.",
@@ -235,7 +236,7 @@ pub fn validate_integer_relation_value(
     ) -> Result<(), ScenarioRefusal> {
         if depth > INT_REL_MAX_DEPTH {
             return Err(ScenarioRefusal::new(
-                "invalid-predicate",
+                "invalid-check",
                 expr_sec,
                 format!("integer_relation expression exceeds maximum nesting depth of {INT_REL_MAX_DEPTH}."),
                 None,
@@ -245,7 +246,7 @@ pub fn validate_integer_relation_value(
         *nodes += 1;
         if *nodes > INT_REL_MAX_NODES {
             return Err(ScenarioRefusal::new(
-                "invalid-predicate",
+                "invalid-check",
                 expr_sec,
                 format!(
                     "integer_relation expression exceeds maximum of {INT_REL_MAX_NODES} AST nodes."
@@ -256,7 +257,7 @@ pub fn validate_integer_relation_value(
         }
         let Some(eobj) = expr.as_object() else {
             return Err(ScenarioRefusal::new(
-                "invalid-predicate",
+                "invalid-check",
                 expr_sec,
                 "integer_relation operand must be a JSON object ({\"field\": \"/ptr\"}, {\"integer\": \"123\"}, {\"ref_target\": \"...\", \"ref_path\": \"/ptr\"}, {\"sum\": [...]}, or {\"product\": [...]}).",
                 None,
@@ -268,7 +269,7 @@ pub fn validate_integer_relation_value(
                 if !fv.as_str().is_some_and(is_valid_rfc6901_pointer) {
                     let sample = fv.as_str().unwrap_or("count").trim_start_matches('/');
                     return Err(ScenarioRefusal::new(
-                        "invalid-predicate",
+                        "invalid-check",
                         format!("{expr_sec}.field"),
                         format!(
                             "integer_relation \"field\" operand {fv} must be an RFC 6901 JSON Pointer starting with \"/\" (for example \"/{sample}\")."
@@ -282,7 +283,7 @@ pub fn validate_integer_relation_value(
             if let Some(iv) = eobj.get("integer") {
                 let Some(s) = iv.as_str() else {
                     return Err(ScenarioRefusal::new(
-                        "invalid-predicate",
+                        "invalid-check",
                         format!("{expr_sec}.integer"),
                         format!(
                             "integer_relation \"integer\" operand must be a base-10 string (for example \"{iv}\"), not a JSON number or other type."
@@ -295,7 +296,7 @@ pub fn validate_integer_relation_value(
                     Ok(()) => return Ok(()),
                     Err("bounds") => {
                         return Err(ScenarioRefusal::new(
-                            "invalid-predicate",
+                            "invalid-check",
                             format!("{expr_sec}.integer"),
                             format!("integer_relation \"integer\" operand \"{s}\" is outside signed 64-bit integer bounds."),
                             None,
@@ -304,7 +305,7 @@ pub fn validate_integer_relation_value(
                     }
                     Err(_) => {
                         return Err(ScenarioRefusal::new(
-                            "invalid-predicate",
+                            "invalid-check",
                             format!("{expr_sec}.integer"),
                             format!("integer_relation \"integer\" operand \"{s}\" must be a canonical base-10 integer string (matching 0 or -?[1-9][0-9]*)."),
                             None,
@@ -317,7 +318,7 @@ pub fn validate_integer_relation_value(
                 if let Some(arr_val) = eobj.get(op_key) {
                     let Some(items) = arr_val.as_array() else {
                         return Err(ScenarioRefusal::new(
-                            "invalid-predicate",
+                            "invalid-check",
                             format!("{expr_sec}.{op_key}"),
                             format!("integer_relation \"{op_key}\" operand must be an array of 2 to 8 expressions."),
                             None,
@@ -326,7 +327,7 @@ pub fn validate_integer_relation_value(
                     };
                     if !(2..=8).contains(&items.len()) {
                         return Err(ScenarioRefusal::new(
-                            "invalid-predicate",
+                            "invalid-check",
                             format!("{expr_sec}.{op_key}"),
                             format!("integer_relation \"{op_key}\" operand must be an array of 2 to 8 expressions."),
                             None,
@@ -354,7 +355,7 @@ pub fn validate_integer_relation_value(
                 .collect();
             if !bad.is_empty() {
                 return Err(ScenarioRefusal::new(
-                    "invalid-predicate",
+                    "invalid-check",
                     expr_sec,
                     format!(
                         "integer_relation ref operand has unexpected keys: {}.",
@@ -369,7 +370,7 @@ pub fn validate_integer_relation_value(
                 Some("result" | "input" | "world")
             ) {
                 return Err(ScenarioRefusal::new(
-                    "invalid-predicate",
+                    "invalid-check",
                     format!("{expr_sec}.ref_target"),
                     format!(
                         "integer_relation \"ref_target\" must be \"result\", \"input\", or \"world\", got {}.",
@@ -385,7 +386,7 @@ pub fn validate_integer_relation_value(
                 .is_some_and(is_valid_rfc6901_pointer)
             {
                 return Err(ScenarioRefusal::new(
-                    "invalid-predicate",
+                    "invalid-check",
                     format!("{expr_sec}.ref_path"),
                     format!(
                         "integer_relation \"ref_path\" {} must be \"\" or an RFC 6901 JSON Pointer starting with \"/\".",
@@ -399,7 +400,7 @@ pub fn validate_integer_relation_value(
         }
         let keys_desc: Vec<&str> = eobj.keys().map(String::as_str).collect();
         Err(ScenarioRefusal::new(
-            "invalid-predicate",
+            "invalid-check",
             expr_sec,
             format!(
                 "Invalid integer_relation expression keys ({}). Use one of: {{\"field\": \"/ptr\"}}, {{\"integer\": \"123\"}}, {{\"ref_target\": \"result\"|\"input\"|\"world\", \"ref_path\": \"/ptr\"}}, {{\"sum\": [...]}}, or {{\"product\": [...]}}.",
@@ -1050,144 +1051,8 @@ fn parse_html_selector(
     section: &str,
     step: Option<usize>,
 ) -> Result<ExactJson, ScenarioRefusal> {
-    static TAG_OBJ_RE: OnceLock<Regex> = OnceLock::new();
-    static TAG_STR_RE: OnceLock<Regex> = OnceLock::new();
-    static ID_RE: OnceLock<Regex> = OnceLock::new();
-    static CLS_RE: OnceLock<Regex> = OnceLock::new();
-    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
-
-    if let Some(obj) = spec.as_object() {
-        let re = TAG_OBJ_RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9-]*$").expect("valid"));
-        let valid_tag = obj
-            .get("tag")
-            .and_then(ExactJson::as_str)
-            .is_some_and(|t| re.is_match(t));
-        if !valid_tag {
-            return Err(ScenarioRefusal::new(
-                "invalid-check",
-                section,
-                "HTML selector object requires a lowercase \"tag\" name.",
-                None,
-                step,
-            ));
-        }
-        return Ok(spec.clone());
-    }
-    let Some(raw_str) = spec.as_str() else {
-        return Err(ScenarioRefusal::new(
-            "invalid-check",
-            section,
-            "HTML selector must be a tag string (such as \"button\" or \"button#start\") or selector object.",
-            None,
-            step,
-        ));
-    };
-    let mut rest = raw_str.trim();
-    if rest.is_empty() {
-        return Err(ScenarioRefusal::new(
-            "invalid-check",
-            section,
-            "HTML selector must be a tag string (such as \"button\" or \"button#start\") or selector object.",
-            None,
-            step,
-        ));
-    }
-    let tag_re = TAG_STR_RE.get_or_init(|| Regex::new(r"^([a-zA-Z][a-zA-Z0-9-]*)").expect("valid"));
-    let Some(tag_cap) = tag_re.captures(rest) else {
-        let example = if raw_str.starts_with('#') {
-            format!("button{raw_str}")
-        } else {
-            "button#id".to_string()
-        };
-        return Err(ScenarioRefusal::new(
-            "invalid-check",
-            section,
-            format!("HTML selector \"{raw_str}\" needs a tag name, such as \"{example}\"."),
-            None,
-            step,
-        ));
-    };
-    let tag = tag_cap[1].to_ascii_lowercase();
-    rest = &rest[tag_cap[0].len()..];
-
-    let id_re = ID_RE.get_or_init(|| Regex::new(r"^#([A-Za-z0-9_:-]+)").expect("valid"));
-    let cls_re = CLS_RE.get_or_init(|| Regex::new(r"^\.([A-Za-z0-9_:-]+)").expect("valid"));
-    let attr_re = ATTR_RE.get_or_init(|| {
-        Regex::new(r#"^\[([a-zA-Z_:][a-zA-Z0-9_.:-]*)=("([^"]*)"|'([^']*)'|([^\]]*))\]"#)
-            .expect("valid")
-    });
-
-    let mut attrs = ExactObj::new();
-    while !rest.is_empty() {
-        if rest.starts_with('#') {
-            let Some(cap) = id_re.captures(rest) else {
-                return Err(ScenarioRefusal::new(
-                    "invalid-check",
-                    section,
-                    format!("Invalid #id in HTML selector \"{raw_str}\"."),
-                    None,
-                    step,
-                ));
-            };
-            attrs.insert("id".to_string(), ExactJson::Str(cap[1].to_string()));
-            rest = &rest[cap[0].len()..];
-            continue;
-        }
-        if rest.starts_with('.') {
-            let Some(cap) = cls_re.captures(rest) else {
-                return Err(ScenarioRefusal::new(
-                    "invalid-check",
-                    section,
-                    format!("Invalid .class in HTML selector \"{raw_str}\"."),
-                    None,
-                    step,
-                ));
-            };
-            let next_cls = match attrs.get("class").and_then(ExactJson::as_str) {
-                Some(prev) => format!("{prev} {}", &cap[1]),
-                None => cap[1].to_string(),
-            };
-            attrs.insert("class".to_string(), ExactJson::Str(next_cls));
-            rest = &rest[cap[0].len()..];
-            continue;
-        }
-        if rest.starts_with('[') {
-            let Some(cap) = attr_re.captures(rest) else {
-                return Err(ScenarioRefusal::new(
-                    "invalid-check",
-                    section,
-                    format!("Invalid [attr=value] in HTML selector \"{raw_str}\"."),
-                    None,
-                    step,
-                ));
-            };
-            let val = cap
-                .get(3)
-                .or_else(|| cap.get(4))
-                .or_else(|| cap.get(5))
-                .map(|m| m.as_str())
-                .unwrap_or("");
-            attrs.insert(cap[1].to_string(), ExactJson::Str(val.to_string()));
-            rest = &rest[cap[0].len()..];
-            continue;
-        }
-        return Err(ScenarioRefusal::new(
-            "invalid-check",
-            section,
-            format!(
-                "Unsupported HTML selector syntax \"{rest}\" in \"{raw_str}\". Selectors match one element only (tag, tag#id, or tag[attr=val] — no CSS combinators like >, spaces, or :not(); use html_attr for multi-class elements)."
-            ),
-            None,
-            step,
-        ));
-    }
-
-    let mut out = ExactObj::new();
-    out.insert("tag".to_string(), ExactJson::Str(tag));
-    if !attrs.is_empty() {
-        out.insert("attributes".to_string(), ExactJson::Object(attrs));
-    }
-    Ok(ExactJson::Object(out))
+    html_selector::parse_html_selector(spec)
+        .map_err(|detail| ScenarioRefusal::new("invalid-check", section, detail, None, step))
 }
 
 fn normalize_calls_path(

@@ -413,15 +413,15 @@ fn prompt_svg_frontmatter_and_table_or_bold_port_declarations_pass_discovery_and
     assert_eq!(fm_native.error, None);
 
     let fm_bad_val = parse_prompt_frontmatter("---\nprompt_svg: maybe\n---\n\n# Bad\n");
-    assert_eq!(fm_bad_val.error, Some("interface-kind-invalid"));
+    assert_eq!(fm_bad_val.error, Some("frontmatter-invalid"));
 
     let fm_stray_reason =
         parse_prompt_frontmatter("---\nprompt_svg: false\nreason: stray\n---\n\n# Bad\n");
-    assert_eq!(fm_stray_reason.error, Some("interface-kind-invalid"));
+    assert_eq!(fm_stray_reason.error, Some("frontmatter-invalid"));
 
     let fm_dup =
         parse_prompt_frontmatter("---\nprompt_svg: false\nprompt_svg: true\n---\n\n# Bad\n");
-    assert_eq!(fm_dup.error, Some("interface-kind-invalid"));
+    assert_eq!(fm_dup.error, Some("frontmatter-invalid"));
 
     // End-to-end: a normal <details> prompt with `prompt_svg: false` plus Markdown table and
     // `- **port.op**` bold port declarations must be read as an executable prompt (not native-only)

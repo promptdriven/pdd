@@ -91,7 +91,7 @@ sequenceDiagram
     CLI-->>Dev: pdd.prove.v2 receipt (Proved / Failed / Not proved)
 ```
 
-- Prompt Space starts offline: `pdd lint` checks prompts, contract `#section` anchors, world-key writers, boundaries, and Story hygiene with zero AI calls, while `pdd draw` renders deterministic `<stem>.prompt.svg` cards.
+- Prompt Space starts offline: `pdd lint` checks prompts, contract `#section` anchors, boundaries, and Story scenarios with zero AI calls, while `pdd draw` renders deterministic `<stem>.prompt.svg` cards.
 - `pdd run` and `pdd mcp` preview prompts live on the Prompt Interpreter; `pdd test` checks Story scenarios against the interpreter, declared code (`--target code`/`both`), fresh blind builds, or local Client JIT artifacts (`--jit [--offline]`).
 - After human approval and Code Space edits, `pdd prove` runs diff-scoped offline lint, matched `pdd.json` verification recipes, and isolated base-vs-head bug-contrast proofs returning a `pdd.prove.v2` receipt.
 

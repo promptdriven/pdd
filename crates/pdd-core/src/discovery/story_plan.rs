@@ -1,9 +1,7 @@
 // Prompt: prompts/cli/story-test-plan.prompt.md
 
 use super::preflight::{PreflightCache, StoryCoverage};
-use super::{
-    ClosureMemo, DiscoveredProject, MatchedTest, PreflightProblem, StreamedTestInspection,
-};
+use super::{DiscoveredProject, MatchedTest, PreflightProblem, StreamedTestInspection};
 use crate::scenario::exact_json::{
     parse_exact_json, parse_scenario_exact_json, stringify_scenario_exact_json, ExactJson,
     ExactValue,
@@ -160,8 +158,25 @@ impl StoryPlan<'_> {
 /// snapshot, file cache and preflight for all callers.
 pub fn plan<'a>(
     snapshot: &'a DiscoveredProject,
-    selection: &[&MatchedTest],
+    selection: &[&'a MatchedTest],
     options: PlanOptions,
+) -> StoryPlan<'a> {
+    plan_with_preflight(snapshot, selection, options, false)
+}
+
+pub fn plan_for_lint<'a>(
+    snapshot: &'a DiscoveredProject,
+    selection: &[&'a MatchedTest],
+    options: PlanOptions,
+) -> StoryPlan<'a> {
+    plan_with_preflight(snapshot, selection, options, true)
+}
+
+fn plan_with_preflight<'a>(
+    snapshot: &'a DiscoveredProject,
+    selection: &[&'a MatchedTest],
+    options: PlanOptions,
+    local_lint: bool,
 ) -> StoryPlan<'a> {
     let selected: BTreeSet<_> = selection.iter().map(|test| test.path()).collect();
     let selected_stories: BTreeSet<_> = selection
@@ -178,20 +193,24 @@ pub fn plan<'a>(
         .iter()
         .map(|(path, text)| (path.clone(), Some(Arc::clone(text))))
         .collect();
-    let mut memo = ClosureMemo::default();
     let mut preflight = PreflightCache::default();
-    for test in snapshot.tests() {
+    let siblings = snapshot.tests().iter().filter(|test| {
+        !selected.contains(test.path())
+            && test
+                .story_path()
+                .is_some_and(|path| selected_stories.contains(path))
+    });
+    let mut tests: Vec<_> = selection.iter().copied().chain(siblings).collect();
+    tests.sort_by(|a, b| a.path().cmp(b.path()));
+    for test in tests {
         let is_selected = selected.contains(test.path());
         let story_path = test.story_path();
-        if !is_selected && story_path.is_none_or(|path| !selected_stories.contains(path)) {
-            continue;
-        }
         let mut inspection = snapshot.inspect_test_streaming_with_cache(
             test,
             &mut cache,
-            &mut memo,
             &mut preflight,
             options.include_documents,
+            local_lint,
         );
         if let Some(path) = story_path {
             let story = output

@@ -48,7 +48,7 @@ Remove `PDD_AUTOPILOT_CONTEXT`, `PDD_AGENT_SESSION`, `HERDR_*`, `CLAUDECODE`, `C
 | `codex` | `exec --sandbox read-only --skip-git-repo-check --ephemeral --color never --ignore-rules`, then `-c` overrides for approval policy `"never"`, web search `"disabled"`, empty MCP servers, and the disabled features below. Follow with optional `--model` and `--output-last-message`, then `-- -`. |
 | `claude` | `-p --safe-mode --permission-mode plan --tools` with an empty value when tools are disabled or `Read,Glob,Grep` otherwise, then `--permission-prompts none --strict-mcp-config --no-chrome --no-session-persistence --output-format json` and optional `--model`. |
 | `gemini` | `-p` with an empty value, then `--output-format json --sandbox --approval-mode plan --extensions none --allowed-mcp-server-names pdd-disabled-none`, optional `--admin-policy`, and optional `--model`. |
-| `agy` | `--input-format text --output-format json --mode plan --sandbox --disable-slash-commands` and optional `--model`. |
+| `agy` | `--input-format stream-json --output-format stream-json --mode plan --sandbox --disable-slash-commands --settings {"permissions":{"deny":["mcp(*)","write_file(*)","command(*)"]}}`, optional `--model`, then `--print` with an empty value. |
 
 Codex disables `hooks`, `plugins`, `apps`, `browser_use`, `browser_use_external`, `browser_use_full_cdp_access`, `computer_use`, `multi_agent`, `multi_agent_v2`, `shell_tool`, `unified_exec`, `code_mode` and `code_mode_host`, in that order. The Codex output file and Gemini admin policy convert paths lossily to text.
 

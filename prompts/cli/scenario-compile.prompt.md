@@ -73,7 +73,7 @@ On the compatibility path, when `criteria` is omitted and `storySource` has crit
 
 For named files, a step uses grouped Short JSON such as `"checks": { "exact-balance": [["result", "/balance", "=", 9007199254740993]] }`. Simulation overrides use the same name in `criterion_id`. The hosted payload uses v1 criterion IDs and includes the rows for that file’s checks. The caller receives the mapping to the original names. Named scenario files omit `schema_version`, `story_path`, `criteria`, `criteria_scope`, and `check_exemptions`.
 
-Seeds resolve lazily. Value macros `{"$use" | "$from" | "$seed", "patch"?, "set"?}` apply RFC 7396 Merge Patch and then RFC 6901 Pointer `set`, while leaving external file references like `{"$seed": "path.json"}` untouched. Whenever any `patch` sets a property to `null`, the compiler emits the non-breaking warning `patch-null-deletes-key` reminding authors to use `"set": { "/ptr": null }` for nullable fields. `{"$json": inner}` expands to exact JSON text. `{"$step": spec}` expands to `{"$step_result": { step_id, path }}` inside `step.input` only.
+Seeds resolve lazily. Local value macros `{"$use" | "$from", "patch"?, "set"?}` apply RFC 7396 Merge Patch and then RFC 6901 Pointer `set`. Compilation leaves external file references like `{"$seed": "path.json"}` untouched. An external file seed wrapper accepts `$seed` and optional `set`. The seed names a repository-root `.json` file without a fragment. Its pointer assignments require existing parent containers and may replace existing array items. Whenever any `patch` sets a property to `null`, the compiler emits the non-breaking warning `patch-null-deletes-key` reminding authors to use `"set": { "/ptr": null }` for nullable fields. `{"$json": inner}` expands to exact JSON text. `{"$step": spec}` expands to `{"$step_result": { step_id, path }}` inside `step.input` only.
 
 Steps normalize `id`, `op`, and `error`, auto-infer `expected_error` from a single `/code = "..."` error check, and accept `checks` as a criterion-keyed map `{ "<criterion>": [tuple, ...] }` or an array of `[criterion, ...]` tuples or check objects. Valid check tuples cover `["result" | "world", "/<ptr>", <op>, <expected>]`, `["error", <op>, "<code>"]` (compiled to `target: "error", path: "/code"`), and `["calls", "<resource>.<op>" | "internal:<node>" | "<node>.<resource>.<op>", <op>, <count>]`, normalizing operator aliases (`=`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `len>=`, `len<=`, `contains_all`, `includes_all`). Offline `integer_relation` ASTs require `left`, `compare` in `eq`, `le`, or `ge`, `right`, valid leaf pointers, signed 64-bit base-10 string integers, `sum` or `product` with `2` to `8` arguments, depth at most `8`, and at most `64` nodes.
 
@@ -88,6 +88,8 @@ It says no when:
 - a `: label` suffix disagrees with the Story's criterion text → `story-criterion-mismatch`
 
 For example: an `integer_relation` node with `9` arguments inside `sum`, or a `checks` entry containing `{"$step": "s1#/id"}`, fails offline with `invalid-check` or `invalid-step-ref` before any test runs.
+
+For HTML check tuples, validate string selectors and selector objects with the same rules. An object needs a lowercase string `tag`. Its optional `attributes` object accepts up to `64` names with string values. Names preserve case and may contain dots, as in `viewBox` and `data-x.y`. Both `id` and `class` are valid. Report malformed selectors with `invalid-check`.
 
 ## Explicit criterion binding
 

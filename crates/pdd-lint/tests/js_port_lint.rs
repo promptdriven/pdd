@@ -1,6 +1,6 @@
 //! Ports of JS lint tests (test/core/lint/*, test/svg-layout, test/screen-label-ownership.*,
 //! test/story-quality-lint, test/ai-lint-engine) that exercise the pdd-lint public API.
-//! CLI-level behavior lives in crates/pdd-cli/tests/js_port_lint_cli.rs.
+//! CLI-level behavior lives in crates/pdd-cli/tests/js_port_lint_cli/.
 
 use pdd_lint::ai_lint::{load_base_trusted_review_scope, verify_candidate_findings};
 use pdd_lint::rules::config::{load_project_lint_config, load_project_lint_config_from_value};
@@ -12,7 +12,6 @@ use pdd_lint::rules::prompt_rules::{
     collect_markdown_integrity_findings, collect_prompt_dependency_findings_with_root,
 };
 use pdd_lint::rules::{lint_repo_project, ProjectLintRequest};
-use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
 use pdd_lint::story::{is_lintable_story_path, lint_story};
 use pdd_lint::ui::screen_compare::{
     evaluate_screen_comparison, BoundingBox, ScreenPart, ScreenViewport,
@@ -204,7 +203,7 @@ fn diff_spotlight_quiet_on_harness_edits_hard_fails_markers_and_rejects_bad_base
     let failed = run_diff_spotlight(repo, Some("main"), None);
     assert!(!failed.ok());
     let codes: Vec<&str> = failed.errors().iter().map(|e| e.code()).collect();
-    assert!(codes.contains(&"diff-conflict-marker"), "{codes:?}");
+    assert!(codes.contains(&"conflict-marker"), "{codes:?}");
     assert!(codes.contains(&"diff-focus-only"), "{codes:?}");
     for e in failed.errors() {
         assert!(
@@ -222,88 +221,6 @@ fn diff_spotlight_quiet_on_harness_edits_hard_fails_markers_and_rejects_bad_base
         .errors()
         .iter()
         .any(|e| e.code() == "diff-base-unavailable"));
-}
-
-#[test]
-fn lint_diff_warns_on_changed_legacy_prompt_extension_and_stays_quiet_on_prompt_md_or_other_files()
-{
-    let dir = tempdir().unwrap();
-    let repo = dir.path();
-    init_repo(
-        repo,
-        &[
-            ("prompts/legacy.prompt", "Legacy prompt text v1\n"),
-            (
-                "prompts/modern.prompt.md",
-                "# Modern\n\nOwn `src/modern.rs`.\n\n## Dependencies\nNone.\n",
-            ),
-            ("src/other.rs", "pub fn x() -> i32 { 1 }\n"),
-        ],
-    );
-    git(repo, &["checkout", "-q", "-b", "feature"]);
-
-    // Modify a legacy *.prompt file: --diff must warn in both human and JSON modes.
-    write(repo, "prompts/legacy.prompt", "Legacy prompt text v2\n");
-    let words: Vec<String> = Vec::new();
-    let mut text_out = String::new();
-    let mut text_err = String::new();
-    let req_text = LocalLintRequest {
-        diff: Some(Some("main")),
-        ..LocalLintRequest::new(repo, &words)
-    };
-    let code = run_local_lint_buffered(&req_text, &mut text_out, &mut text_err);
-    assert_eq!(code, 0, "out={text_out} err={text_err}");
-    assert!(
-        text_out.contains("[diff-legacy-prompt]")
-            && text_out.contains("prompts/legacy.prompt")
-            && text_out.contains(".prompt.md"),
-        "expected diff-legacy-prompt warning, got out={text_out} err={text_err}"
-    );
-    assert!(text_out.contains("1 warning"), "out={text_out}");
-
-    let mut json_out = String::new();
-    let mut json_err = String::new();
-    let req_json = LocalLintRequest {
-        json: true,
-        diff: Some(Some("main")),
-        ..LocalLintRequest::new(repo, &words)
-    };
-    let code_json = run_local_lint_buffered(&req_json, &mut json_out, &mut json_err);
-    assert_eq!(code_json, 0, "out={json_out} err={json_err}");
-    let doc: Value = serde_json::from_str(&json_out).expect("valid json");
-    assert_eq!(doc["ok"], true);
-    assert!(doc["warnings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|w| w.as_str().unwrap_or("").contains("[diff-legacy-prompt]")));
-    assert!(doc["findings"].as_array().unwrap().iter().any(|f| {
-        f["code"] == "diff-legacy-prompt"
-            && f["severity"] == "warn"
-            && f["path"] == "prompts/legacy.prompt"
-    }));
-
-    // Revert legacy.prompt and edit modern.prompt.md + src/other.rs: zero legacy warnings.
-    git(repo, &["checkout", "--", "prompts/legacy.prompt"]);
-    write(
-        repo,
-        "prompts/modern.prompt.md",
-        "# Modern\n\nOwn `src/modern.rs`. Updated.\n\n## Dependencies\nNone.\n",
-    );
-    write(repo, "src/other.rs", "pub fn x() -> i32 { 2 }\n");
-    let mut clean_json = String::new();
-    let mut clean_err = String::new();
-    let clean_code = run_local_lint_buffered(&req_json, &mut clean_json, &mut clean_err);
-    assert_eq!(clean_code, 0, "out={clean_json} err={clean_err}");
-    let clean_doc: Value = serde_json::from_str(&clean_json).expect("valid json");
-    assert!(
-        !clean_doc["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["code"] == "diff-legacy-prompt"),
-        "modern.prompt.md and unrelated files must not trigger diff-legacy-prompt: {clean_doc}"
-    );
 }
 
 fn svg_setup(prose: &str, svg: Option<&str>) -> tempfile::TempDir {
@@ -688,7 +605,7 @@ fn project_lint_config_loads_rules_disable_notes_and_refuses_invalid() {
     let c = load_project_lint_config_from_value(&bad);
     assert!(c.is_configured());
     assert_eq!(c.config_errors().len(), 1, "{bad}");
-    assert_eq!(c.config_errors()[0].code(), "lint-config-invalid");
+    assert_eq!(c.config_errors()[0].code(), "pdd-config-invalid");
 
     let bad_json = tempdir().unwrap();
     fs::write(bad_json.path().join("pdd.json"), "{ \"lint\": ").unwrap();
@@ -821,26 +738,17 @@ fn markdown_integrity_and_exact_case_relative_links() {
     );
     let table = "# Truncated table\n\n| Operation | Input | Output |\n| --- | --- | --- |\n| create | `{ id }` | `{ ok: true }` |\n| delete | `{ id }` | O";
     let t = collect_markdown_integrity_findings(table, "prompts/cut-table.prompt.md");
-    assert_eq!(t.len(), 1);
-    assert_eq!(
-        (t[0].code(), t[0].default_severity(), t[0].line()),
-        ("truncated-markdown-table", "warn", 6)
-    );
-    assert!(collect_markdown_integrity_findings(
-        &format!("{table}\n\n## Dependencies\nNone.\n"),
-        "p.prompt.md"
-    )
-    .is_empty());
+    assert!(t.is_empty());
     let valid = "# Valid table\n\n| Operation | Pattern | Result |\n| --- | --- | --- |\n| match | `a \\| b` | `true` |\n\n```markdown\n| Ignored | Inside |\n| --- | --- |\n| cut\n```\n\n## Dependencies\nNone.";
     assert!(collect_markdown_integrity_findings(valid, "p.prompt.md").is_empty());
 
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let main = "# Main\n\nSee [valid guide](../docs/Guide.md#intro) and [wrong case](../docs/guide.md) and [missing](../docs/ghost.md).\nInline code `[ignored](../docs/no-such-inline.md)` and:\nUse `foo [also ignored](../docs/no-such-multiline.md)\nbar` safely.\n<!-- [comment ignored](../docs/no-such-comment.md) -->\n```markdown\n[fenced ignored](../docs/no-such-fence.md)\n```\n\n## Dependencies\n- [helper exact](Helper.prompt.md)\n- [helper wrong case](helper.prompt.md)\n";
+    let main = "# Main\n\nSee [valid guide](../contracts/Guide.md#intro) and [wrong case](../contracts/guide.md) and [missing](../contracts/ghost.md).\nInline code `[ignored](../docs/no-such-inline.md)` and:\nUse `foo [also ignored](../docs/no-such-multiline.md)\nbar` safely.\n<!-- [comment ignored](../docs/no-such-comment.md) -->\n```markdown\n[fenced ignored](../docs/no-such-fence.md)\n```\n\n## Dependencies\n- [helper exact](Helper.prompt.md)\n- [helper wrong case](helper.prompt.md)\n";
     init_repo(
         root,
         &[
-            ("docs/Guide.md", "# Guide\n"),
+            ("contracts/Guide.md", "# Guide\n"),
             (
                 "prompts/Helper.prompt.md",
                 "# Helper\n\n## Dependencies\nNone.\n",
@@ -849,7 +757,7 @@ fn markdown_integrity_and_exact_case_relative_links() {
         ],
     );
     let visible: Vec<String> = [
-        "docs/Guide.md",
+        "contracts/Guide.md",
         "prompts/Helper.prompt.md",
         "prompts/main.prompt.md",
     ]
@@ -889,10 +797,14 @@ fn markdown_integrity_and_exact_case_relative_links() {
         "{:?}",
         rels.iter().map(|f| f.detail()).collect::<Vec<_>>()
     );
-    assert!(rels.iter().any(|f| f.detail().contains("docs/guide.md")
-        && f.detail()
-            .contains("actual path on disk is \"docs/Guide.md\"")));
-    assert!(rels.iter().any(|f| f.detail().contains("docs/ghost.md")));
+    assert!(rels
+        .iter()
+        .any(|f| f.detail().contains("contracts/guide.md")
+            && f.detail()
+                .contains("actual path on disk is \"contracts/Guide.md\"")));
+    assert!(rels
+        .iter()
+        .any(|f| f.detail().contains("contracts/ghost.md")));
     assert!(!findings.iter().any(|f| f.detail().contains("no-such-")));
 }
 
@@ -1043,68 +955,6 @@ fn local_lint_combines_validated_checks_and_exemptions_by_story_criterion() {
     }
 }
 
-#[test]
-fn misplaced_test_prompt_reports_the_declaration_location() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    init_repo(
-        root,
-        &[
-            ("prompts/billing.prompt.md", "# Billing\n"),
-            (
-                "tests/test_billing.py",
-                "# See prompts/billing.prompt.md for details.\n\n# Prompt: prompts/billing.prompt.md\n",
-            ),
-            (
-                "tests/test_receipts.py",
-                "# Receipts\r\n# Generated from prompts/billing.prompt.md\r\n",
-            ),
-            ("tests/test_totals.py", "# Totals\n"),
-            (
-                "pdd-bindings.json",
-                r#"{"schema_version":"pdd.bindings.v1","modules":[{"module":"tests/test_totals.py","prompt":"prompts/billing.prompt.md"},{"module":"tests/test_billing.py","prompt":"prompts/billing.prompt.md"}]}"#,
-            ),
-        ],
-    );
-    let result = project(root, None, false);
-    assert!(result.ok(), "{:?}", result.errors());
-    let findings: Vec<_> = result
-        .findings()
-        .iter()
-        .filter(|f| f.code() == "misplaced-test-prompt")
-        .map(|f| (f.path(), f.line(), f.severity(), f.message()))
-        .collect();
-    assert_eq!(findings.len(), 3, "{findings:?}");
-    for (path, line, test) in [
-        ("tests/test_billing.py", 3, "tests/test_billing.py"),
-        ("tests/test_receipts.py", 2, "tests/test_receipts.py"),
-        ("pdd-bindings.json", 1, "tests/test_totals.py"),
-    ] {
-        let &(_, _, severity, message) = findings
-            .iter()
-            .find(|&&(p, l, _, _)| (p, l) == (path, line))
-            .unwrap_or_else(|| panic!("missing {path}:{line} in {findings:?}"));
-        assert_eq!(severity, "warn");
-        assert!(message.contains(test), "{message}");
-        assert!(message.contains("prompts/billing.prompt.md"), "{message}");
-    }
-
-    for (scope, expected, line) in [
-        ("prompts/billing.prompt.md", "tests/test_billing.py", 3),
-        ("tests/test_billing.py", "tests/test_billing.py", 3),
-        ("tests/test_totals.py", "pdd-bindings.json", 1),
-        ("pdd-bindings.json", "pdd-bindings.json", 1),
-    ] {
-        let receipt = lint_json(root, &[scope.to_string()], 0);
-        assert!(
-            receipt["findings"].as_array().unwrap().iter().any(|f| {
-                f["code"] == "misplaced-test-prompt" && f["path"] == expected && f["line"] == line
-            }),
-            "{scope}: {receipt}"
-        );
-    }
-}
-
 fn lint_json(root: &Path, paths: &[String], expected_exit: i32) -> Value {
     let mut request = pdd_lint::runner::LocalLintRequest::new(root, paths);
     request.json = true;
@@ -1121,31 +971,26 @@ fn lint_json(root: &Path, paths: &[String], expected_exit: i32) -> Value {
 fn lint_ignore_paths_and_deny_policy_grid() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    const CURRENT: &str = "tests/test_billing.py";
-    const LEGACY: &str = "legacy/tests/test_old.py";
-    const BOUND: &str = "v1/tests/test_totals.py";
-    let header = "# Billing\n\n# Prompt: prompts/billing.prompt.md\n";
+    const CURRENT: &str = "src/billing.py";
+    const LEGACY: &str = "legacy/src/old.py";
+    let header = "# Prompt: prompts/billing.prompt.md\n# Prompt: prompts/totals.prompt.md\n";
     init_repo(
         root,
         &[
             ("prompts/billing.prompt.md", "# Billing\n"),
+            ("prompts/totals.prompt.md", "# Totals\n"),
             (CURRENT, header),
             (LEGACY, header),
-            (BOUND, "# Totals\n"),
-            (
-                "pdd-bindings.json",
-                r#"{"schema_version":"pdd.bindings.v1","modules":[{"module":"v1/tests/test_totals.py","prompt":"prompts/billing.prompt.md"}]}"#,
-            ),
         ],
     );
     for ignore in [false, true] {
         for deny in [false, true] {
             let mut lint = json!({"future_option": true});
             if ignore {
-                lint["ignore_paths"] = json!(["legacy/**/test_ol?.py", "v1/tests/*.py"]);
+                lint["ignore_paths"] = json!(["legacy/**/ol?.py"]);
             }
             if deny {
-                lint["deny"] = json!(["misplaced-test-prompt"]);
+                lint["deny"] = json!(["duplicate-owner"]);
             }
             write(root, "pdd.json", &json!({"lint": lint}).to_string());
 
@@ -1154,7 +999,7 @@ fn lint_ignore_paths_and_deny_policy_grid() {
             let mut paths: Vec<_> = findings
                 .iter()
                 .map(|f| {
-                    assert_eq!(f["code"], "misplaced-test-prompt", "{lint}: {f}");
+                    assert_eq!(f["code"], "duplicate-owner", "{lint}: {f}");
                     assert_eq!(f["severity"], if deny { "error" } else { "warn" });
                     f["path"].as_str().unwrap()
                 })
@@ -1163,7 +1008,7 @@ fn lint_ignore_paths_and_deny_policy_grid() {
             let expected = if ignore {
                 vec![CURRENT]
             } else {
-                vec![LEGACY, "pdd-bindings.json", CURRENT]
+                vec![LEGACY, CURRENT]
             };
             assert_eq!(paths, expected, "{lint}");
             assert_eq!(
@@ -1178,11 +1023,11 @@ fn lint_ignore_paths_and_deny_policy_grid() {
     }
 
     for rule in [
-        json!({"rules": {"misplaced-test-prompt": "off"}}),
-        json!({"disable": ["misplaced-test-prompt"]}),
+        json!({"rules": {"duplicate-owner": "off"}}),
+        json!({"disable": ["duplicate-owner"]}),
     ] {
         let mut lint = rule;
-        lint["deny"] = json!(["misplaced-test-prompt"]);
+        lint["deny"] = json!(["duplicate-owner"]);
         write(root, "pdd.json", &json!({"lint": lint}).to_string());
         assert_eq!(lint_json(root, &[], 0)["findings"], json!([]));
     }
@@ -1191,82 +1036,15 @@ fn lint_ignore_paths_and_deny_policy_grid() {
         root,
         "pdd.json",
         &json!({"lint": {
-            "ignore_paths": ["legacy/**", "v1/tests/**"],
-            "deny": ["misplaced-test-prompt"]
+            "ignore_paths": ["legacy/**"],
+            "deny": ["duplicate-owner"]
         }})
         .to_string(),
     );
     assert_eq!(
-        lint_json(root, &[LEGACY.to_string(), BOUND.to_string()], 0)["findings"],
+        lint_json(root, &[LEGACY.to_string()], 0)["findings"],
         json!([])
     );
-}
-
-#[test]
-fn ignored_prompt_remains_available_for_resolution_and_prose_uses_prompt_path() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    init_repo(
-        root,
-        &[
-            (
-                "prompts/billing.prompt.md",
-                "# Billing\n\nOwns `tests/test_receipts.py`.\n",
-            ),
-            ("prompts/totals.test.prompt.md", "# Totals\n"),
-            ("tests/test_receipts.py", "# Receipts\n"),
-            (
-                "tests/test_totals.py",
-                "# Prompt: prompts/totals.test.prompt.md\n",
-            ),
-            (
-                "tests/test_billing.py",
-                "# Prompt: prompts/billing.prompt.md\n",
-            ),
-        ],
-    );
-    let baseline = lint_json(root, &[], 0);
-    let findings = baseline["findings"].as_array().unwrap();
-    // Prose-scraping branch removed: only test-prompt-path, Prompt: headers, and bindings fire.
-    assert!(
-        !findings
-            .iter()
-            .any(|f| f["path"] == "prompts/billing.prompt.md"
-                && f["code"] == "misplaced-test-prompt"),
-        "prose-scraping should not fire misplaced-test-prompt: {baseline}"
-    );
-    assert!(
-        findings
-            .iter()
-            .any(|f| f["path"] == "prompts/totals.test.prompt.md"
-                && f["line"] == 1
-                && f["code"] == "misplaced-test-prompt"
-                && f["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("prompts/totals.test.prompt.md")),
-        "{baseline}"
-    );
-
-    write(
-        root,
-        "pdd.json",
-        r#"{"lint":{"ignore_paths":["prompts/**"]}}"#,
-    );
-    let receipt = lint_json(root, &[], 0);
-    let findings = receipt["findings"].as_array().unwrap();
-    assert_eq!(findings.len(), 2, "{receipt}");
-    for path in ["tests/test_billing.py", "tests/test_totals.py"] {
-        assert!(
-            findings.iter().any(|f| f["path"] == path
-                && f["line"] == 1
-                && f["code"] == "misplaced-test-prompt"),
-            "{receipt}"
-        );
-    }
-    let scoped = lint_json(root, &["tests/test_totals.py".to_string()], 0);
-    assert_eq!(scoped["findings"][0]["path"], "tests/test_totals.py");
-    assert_eq!(scoped["findings"][0]["code"], "misplaced-test-prompt");
 }
 
 #[test]
@@ -1279,7 +1057,7 @@ fn lint_path_policy_rejects_malformed_arrays_and_keeps_config_diagnostics() {
         ("ignore_paths", json!(["**", null])),
         ("ignore_paths", json!(["../tests/**"])),
         ("deny", json!(null)),
-        ("deny", json!(["misplaced-test-prompt", 1])),
+        ("deny", json!(["duplicate-owner", 1])),
         ("deny", json!(["invalid rule id"])),
     ] {
         let mut lint = json!({"ignore_paths": ["pdd.json"], "future_option": true});
@@ -1289,7 +1067,7 @@ fn lint_path_policy_rejects_malformed_arrays_and_keeps_config_diagnostics() {
         let findings = receipt["findings"].as_array().unwrap();
         assert_eq!(findings.len(), 1, "{receipt}");
         assert_eq!(findings[0]["path"], "pdd.json");
-        assert_eq!(findings[0]["code"], "lint-config-invalid");
+        assert_eq!(findings[0]["code"], "pdd-config-invalid");
         assert!(findings[0]["message"].as_str().unwrap().contains(key));
     }
     write(root, "pdd.json", r#"{"lint":{"ignore_paths":["**"]"#);
@@ -1306,34 +1084,39 @@ fn lint_path_policy_rejects_malformed_arrays_and_keeps_config_diagnostics() {
 fn proof_lint_retains_base_ignores_and_denials_and_accepts_stronger_denials() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let header = "# Prompt: prompts/billing.prompt.md\n";
+    let header = "# Prompt: prompts/billing.prompt.md\n# Prompt: prompts/totals.prompt.md\n";
     init_repo(
         root,
         &[
             (
                 "pdd.json",
-                r#"{"lint":{"ignore_paths":["legacy/**"],"deny":["misplaced-test-prompt"]}}"#,
+                r#"{"lint":{"ignore_paths":["legacy/**"],"deny":["duplicate-owner"]}}"#,
             ),
             ("prompts/billing.prompt.md", "# Billing\n"),
+            ("prompts/totals.prompt.md", "# Totals\n"),
             (
-                "prompts/trunc.prompt.md",
-                "# Trunc\n\n| A | B |\n|---|---|\n| 1 | 2\n",
+                "prompts/app.prompt.md",
+                "# App\n\n## Dependencies\n- [Native](native.prompt.md)\n",
             ),
-            ("legacy/tests/test_old.py", header),
-            ("tests/test_billing.py", header),
+            (
+                "prompts/native.prompt.md",
+                "---\nkind: native-only\nreason: Writes files\n---\n# Native\n",
+            ),
+            ("legacy/old.py", header),
+            ("src/billing.py", header),
         ],
     );
     git(root, &["checkout", "-q", "-b", "topic"]);
     write(
         root,
         "pdd.json",
-        r#"{"lint":{"ignore_paths":["tests/**"],"deny":["truncated-markdown-table"]}}"#,
+        r#"{"lint":{"ignore_paths":["src/**"],"deny":["inverted-native-only-dependency"]}}"#,
     );
 
     let trusted = project(root, Some("main"), true);
     assert_eq!(
         trusted.untrusted_config_overrides(),
-        ["lint.ignore_paths:tests/**"]
+        ["lint.ignore_paths:src/**"]
     );
     assert!(trusted
         .findings()
@@ -1342,13 +1125,44 @@ fn proof_lint_retains_base_ignores_and_denials_and_accepts_stronger_denials() {
     let ownership: Vec<_> = trusted
         .findings()
         .iter()
-        .filter(|f| f.code() == "misplaced-test-prompt")
+        .filter(|f| f.code() == "duplicate-owner")
         .map(|f| (f.path(), f.severity()))
         .collect();
-    assert_eq!(ownership, [("tests/test_billing.py", "error")]);
+    assert_eq!(ownership, [("src/billing.py", "error")]);
     assert!(trusted.findings().iter().any(|f| {
-        f.path() == "prompts/trunc.prompt.md"
-            && f.code() == "truncated-markdown-table"
+        f.path() == "prompts/app.prompt.md"
+            && f.code() == "inverted-native-only-dependency"
             && f.severity() == "error"
     }));
+}
+
+#[test]
+fn lint_uses_the_verification_recipe_parser_for_both_keys() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_repo(root, &[("pdd.json", "{}")]);
+    for key in ["paths", "checks"] {
+        write(
+            root,
+            "pdd.json",
+            &json!({"verify": {key: [{"id": "smoke", "when": "src/**"}]}}).to_string(),
+        );
+        let receipt = lint_json(root, &[], 1);
+        let findings = receipt["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|finding| {
+                finding["code"] == "pdd-config-invalid"
+                    && finding["path"] == "pdd.json"
+                    && finding["message"].as_str().unwrap().contains("run")
+            }),
+            "{receipt}"
+        );
+        write(
+            root,
+            "pdd.json",
+            &json!({"verify": {key: [{"id": "smoke", "when": "src/**", "run": "true"}]}})
+                .to_string(),
+        );
+        assert_eq!(lint_json(root, &[], 0)["findings"], json!([]));
+    }
 }

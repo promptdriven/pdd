@@ -20,7 +20,7 @@ Offline lint, AI review, and human reviewers all need the same ground-truth map 
 |---|---|---|---|---|
 | `derive_arch_graph` | `{ files: text[], read, read_head }` | [ArchGraphSnapshot](../../contracts/lint-and-prove.md#archgraphsnapshot) | — | `file-owner.header_entries` |
 | `format_arch_graph` | `{ graph: ArchGraphSnapshot }` | `{ json: text }` | — | — |
-| `run_arch_graph` | `{ cwd: text, no_git: bool }` | `{ exit_code: int, stdout, stderr }` | `list_files_failed` | `arch-graph.derive_arch_graph`, `arch-graph.format_arch_graph`, `git.files`, `fs.read` |
+| `run_arch_graph` | `{ cwd: text, no_git: bool }` | `{ exit_code: int, stdout, stderr }` | `list_files_failed` | `git.files`, `fs.read` |
 
 ## External ports
 
@@ -41,7 +41,7 @@ Nora runs `pdd lint --graph` in a two-part repository. PDD lists the Git-visible
 
 ## Nodes, edges, and classification rules
 
-**Every node and edge comes strictly from existing repository artifacts with no invented syntax.** Facts are extracted only from Markdown links (including `#anchor` fragments), `kind: native-only` frontmatter, top-of-file ownership headers (`header_entries`), scenario `entry_path` and `story_path` fields, screen map JSON files when present, product tables (`product/map.md`, `product/plan.md`, `contracts/world.md`), and build manifests.
+**Every node and edge comes strictly from existing repository artifacts with no invented syntax.** Facts are extracted only from Markdown links (including `#anchor` fragments), `kind: native-only` frontmatter, top-of-file ownership headers (`header_entries`), scenario `entry_path` and `story_path` fields, product tables (`product/map.md`, `product/plan.md`, `contracts/world.md`), and build manifests.
 
 Paths inside `.pdd/` and `fixtures/` are skipped. Every node ID is its canonical repo-relative path, and contract node IDs never include `#anchor`. Files are classified in strict top-to-bottom priority:
 
@@ -60,6 +60,8 @@ Unowned code files are omitted. Each node takes `title` from its first `# Headin
 Edges are emitted only when both endpoints are nodes: `depends_prompt` (`## Dependencies` prompt links), `uses_contract` (`## Dependencies` contract links plus `anchor`), `uses_drawing` (any drawing link), `owns_code` (`via: header`), `tests_scenario`, `verifies_story`, `maps`, and `world_writer` (from `contracts/world.md` `Key | Writer`). Duplicate `(from, to, kind, anchor)` edges collapse to one edge keeping the lowest `source_line`.
 
 For example: `prompts/orders.prompt.md` links to the `order` section of `contracts/orders.md` on lines 18 and 42. The graph has one `contract` node for the file and one `uses_contract` edge with `anchor: "order"` and `source_line: 18`.
+
+Resolve a boundary contract's Markdown destination relative to `product/plan.md`, including parent segments that stay inside the repository. Read every link in a cell with surrounding text and keep each section anchor. A bare path or a Markdown destination starting with `contracts/` identifies a repository file. When a cell names several contracts, the graph includes them in cell order and keeps the first one in `contract`. For example, `Uses [LintFinding](../contracts/lint-and-prove.md#lintfinding) in CI` yields `contracts/lint-and-prove.md#lintfinding`.
 
 ## Building, formatting, and printing the graph
 

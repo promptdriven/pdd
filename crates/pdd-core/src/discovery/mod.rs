@@ -11,15 +11,13 @@ pub mod story_plan;
 pub use markdown_refs::{
     contract_alias_context, contract_refs_from_text, markdown_context_paths,
     parse_prompt_frontmatter, plain_prose_section_calls, prompt_prose_line_count,
-    prompt_prose_warning_line, story_closure_warning_line, story_complexity_warning_line,
-    PlainProseCall, PromptFrontmatter,
+    story_complexity_warning_line, PlainProseCall, PromptFrontmatter,
 };
 pub use preflight::{
     interface_findings, interface_schema_problems, plain_markdown_calls_problems, prompt_refusal,
     prompt_schema_refusals, valid_local_implementation,
 };
 
-use crate::discovery::markdown_refs::{story_closure_warning_line_with_memo, ClosureMemo};
 use crate::prompt_meta::{interface_blocks, prose_sha256_with_blocks};
 use crate::scenario::checks::{PatchNullWarning, ScenarioRefusal};
 use crate::scenario::exact_json::{
@@ -101,7 +99,6 @@ struct LoadedTestState {
     short_warnings: Vec<PatchNullWarning>,
     raw_line_count: usize,
     raw_had_non_v1_schema: bool,
-    may_have_contract_or_link: bool,
     story_source: Option<String>,
     legacy: bool,
     documents: Option<(String, String)>,
@@ -287,6 +284,7 @@ impl MatchedTest {
 
 #[derive(Debug, Clone)]
 pub struct StreamedTestInspection {
+    patch_warnings: Vec<PatchNullWarning>,
     legacy: bool,
     documents: Option<(String, String)>,
     entry_paths: Vec<String>,
@@ -306,6 +304,10 @@ impl StreamedTestInspection {
 
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    pub fn patch_warnings(&self) -> &[PatchNullWarning] {
+        &self.patch_warnings
     }
 
     pub fn coverage(&self) -> Option<&preflight::StoryCoverage> {
@@ -391,6 +393,24 @@ impl DiscoveredProject {
         &self.orphans
     }
 
+    /// Lint checks orphan scenarios so it can explain why discovery cannot run them.
+    pub fn lint_orphan_tests(&self) -> Vec<MatchedTest> {
+        self.orphans
+            .iter()
+            .map(|orphan| {
+                MatchedTest::unloaded(
+                    orphan.path().to_owned(),
+                    vec![orphan.path().to_owned()],
+                    String::new(),
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                )
+            })
+            .collect()
+    }
+
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
@@ -404,14 +424,13 @@ impl DiscoveredProject {
             .iter()
             .map(|(k, v)| (k.clone(), Some(Arc::clone(v))))
             .collect();
-        let mut memo = ClosureMemo::default();
         let mut preflight_cache = preflight::PreflightCache::default();
         self.inspect_test_streaming_with_cache(
             test,
             &mut file_cache,
-            &mut memo,
             &mut preflight_cache,
             false,
+            true,
         )
     }
 
@@ -419,9 +438,9 @@ impl DiscoveredProject {
         &self,
         test: &MatchedTest,
         file_cache: &mut HashMap<String, Option<Arc<str>>>,
-        memo: &mut ClosureMemo,
         preflight_cache: &mut preflight::PreflightCache,
         retain_documents: bool,
+        local_lint: bool,
     ) -> StreamedTestInspection {
         let mut entry_paths = Vec::new();
         let mut warnings = Vec::new();
@@ -436,6 +455,7 @@ impl DiscoveredProject {
                 "Fix the named test file, make it readable, or keep one file for the Story.",
             )];
             return StreamedTestInspection {
+                patch_warnings: Vec::new(),
                 legacy: false,
                 documents: None,
                 entry_paths,
@@ -487,45 +507,15 @@ impl DiscoveredProject {
             state.error.as_deref(),
             state.short_refusal.as_ref(),
             true,
-            false,
+            local_lint,
             preflight_cache,
             file_cache,
         );
         let refusals = outcome.refusals;
         warnings.extend(outcome.warnings);
-
-        if let Some(doc_val) = state.doc.as_ref() {
-            let has_source_refusal = refusals.iter().any(|r| r.section() == "source");
-            let has_native_only = entry_paths.iter().any(|ep| {
-                preflight_cache
-                    .get_prompt_ok(ep)
-                    .is_some_and(|pr| pr.native_only())
-            });
-            if !has_source_refusal && !has_native_only {
-                let root = &self.root;
-                if let Some(w) = story_closure_warning_line_with_memo(
-                    test.path(),
-                    test.story_path(),
-                    doc_val,
-                    state.may_have_contract_or_link,
-                    &self.visible_set,
-                    memo,
-                    |rel| {
-                        if let Some(cached) = file_cache.get(rel) {
-                            return cached.clone();
-                        }
-                        let loaded: Option<Arc<str>> =
-                            read_text_file(root, rel).ok().map(Arc::from);
-                        file_cache.insert(rel.to_string(), loaded.clone());
-                        loaded
-                    },
-                ) {
-                    warnings.push(w);
-                }
-            }
-        }
         // `state` (and its parsed/compiled JSON DOM) is dropped immediately here.
         StreamedTestInspection {
+            patch_warnings: state.short_warnings,
             legacy: state.legacy,
             documents: state.documents,
             entry_paths,
@@ -805,7 +795,11 @@ pub fn match_tests_with_root(
     files: &[String],
     root: Option<&Path>,
 ) -> MatchTestsResult {
-    match_tests_with_ctx(story_paths, files, root, None)
+    match_tests_with_ctx(story_paths, files, root, None, false)
+}
+
+pub fn match_tests_for_lint(story_paths: &[String], files: &[String]) -> MatchTestsResult {
+    match_tests_with_ctx(story_paths, files, None, None, true)
 }
 
 fn match_tests_with_ctx(
@@ -813,6 +807,7 @@ fn match_tests_with_ctx(
     files: &[String],
     root: Option<&Path>,
     lazy_ctx: Option<&LazyTestContext>,
+    lint: bool,
 ) -> MatchTestsResult {
     type StoryGroup = (Vec<String>, BTreeMap<String, Vec<String>>);
     let mut groups: BTreeMap<String, StoryGroup> = BTreeMap::new();
@@ -831,7 +826,7 @@ fn match_tests_with_ctx(
 
     let unique_files: BTreeSet<String> = files.iter().cloned().collect();
     for path in unique_files {
-        if !is_test_folder_json(&path) {
+        if !is_candidate_scenario_json_path(&path, lint) {
             continue;
         }
         let raw_base = posix_basename(&path);
@@ -1165,12 +1160,6 @@ fn load_test_state_from_disk_cached(
     let error = refusal
         .as_ref()
         .map(|problem| format!("{test_path}: {}: {}", problem.section(), problem.message()));
-    let may_have_contract_or_link = raw_text.contains("$contract")
-        || raw_text.contains("](")
-        || (changed
-            && story_source
-                .as_deref()
-                .is_some_and(|s| s.contains("$contract") || s.contains("](")));
     let documents = (retain_documents && error.is_none()).then(|| {
         let compiled_text = if changed {
             format!("{}\n", stringify_scenario_exact_json(&compiled, Some(2)))
@@ -1186,7 +1175,6 @@ fn load_test_state_from_disk_cached(
         short_warnings: warnings,
         raw_line_count,
         raw_had_non_v1_schema,
-        may_have_contract_or_link,
         story_source,
         legacy,
         documents,
@@ -1205,6 +1193,23 @@ pub fn discover_project_with_files(
     files: Option<&[String]>,
     exclude_fixture_projects: bool,
 ) -> Result<DiscoveredProject, WorkspaceError> {
+    discover_project_with_mode(root, files, exclude_fixture_projects, false)
+}
+
+pub fn discover_project_for_lint(
+    root: &Path,
+    files: &[String],
+    exclude_fixture_projects: bool,
+) -> Result<DiscoveredProject, WorkspaceError> {
+    discover_project_with_mode(root, Some(files), exclude_fixture_projects, true)
+}
+
+fn discover_project_with_mode(
+    root: &Path,
+    files: Option<&[String]>,
+    exclude_fixture_projects: bool,
+    lint: bool,
+) -> Result<DiscoveredProject, WorkspaceError> {
     let (visible, discovery_visible, excluded_fixtures, workspace) =
         discovery_visible_files_with_excluded(root, files, exclude_fixture_projects)?;
     let visible_set = Arc::new(visible.iter().cloned().collect::<HashSet<String>>());
@@ -1217,7 +1222,12 @@ pub fn discover_project_with_files(
     let mut story_warnings = Vec::new();
 
     for path in &discovery_visible {
-        if !is_story_path(path) {
+        let is_story = if lint {
+            crate::graph::facts::is_lintable_story_path(path)
+        } else {
+            is_story_path(path)
+        };
+        if !is_story {
             continue;
         }
         all_story_files.push(path.clone());
@@ -1248,6 +1258,7 @@ pub fn discover_project_with_files(
         &discovery_visible,
         Some(root),
         Some(&lazy_ctx),
+        lint,
     );
     let untested: Vec<UntestedStory> = matched
         .untested
@@ -1323,7 +1334,7 @@ pub fn read_prompt(
         ));
     }
     let text = read_text_file(root, path)
-        .map_err(|msg| PreflightProblem::new(path, "source-unreadable", "source", msg))?;
+        .map_err(|msg| PreflightProblem::new(path, "source-missing", "source", msg))?;
     let blocks = interface_blocks(&text);
     let frontmatter = parse_prompt_frontmatter(&text);
     let references: Vec<String> = Vec::new();
