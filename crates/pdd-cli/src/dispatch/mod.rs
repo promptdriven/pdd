@@ -554,6 +554,11 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
     let allow_auto_switch_cleanup = !is_json
         && AUTO_SWITCH_CLEANUP_ROUTES.contains(&plan.local.as_str())
         && plan.command_id != "accounts.auto"
+        && !(plan.local == "accounts"
+            && plan
+                .options
+                .get("--verify")
+                .is_some_and(OptionValue::is_flag))
         && !(plan.local == "setup"
             && plan
                 .options
@@ -769,34 +774,10 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             .or_else(dirs::home_dir)
             .unwrap_or_default();
         if !home.as_os_str().is_empty() {
-            let claude_dir = parse_abs_env_path(opts.env, "CLAUDE_CONFIG_DIR");
-            let codex_home = parse_abs_env_path(opts.env, "CODEX_HOME");
-            let state_root = opts
-                .env
-                .get("PDD_STATE_DIR")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
-            let sync_opts = SyncSkillsOptions {
-                package_root: opts.package_root,
-                home: &home,
-                claude_config_dir: claude_dir.as_deref(),
-                codex_home: codex_home.as_deref(),
-                state_root: state_root.as_deref(),
-                env: opts.env,
-                force: false,
-            };
-            let outcome = sync_owned_user_skills(&sync_opts);
-            if !outcome.updated.is_empty() && opts.stderr_is_tty {
-                let ver = current_version(opts.package_root);
-                let names: Vec<String> = outcome
-                    .updated
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect();
-                write_stderr_safe(&format!(
-                    "Updated PDD skills to {ver} ({}).\n",
-                    names.join(", ")
-                ));
+            let mut sync_stderr = Vec::new();
+            run_post_command_skill_sync(opts, &home, &mut sync_stderr);
+            if !sync_stderr.is_empty() {
+                write_stderr_safe(&String::from_utf8_lossy(&sync_stderr));
             }
         }
     }
@@ -853,4 +834,113 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
     }
 
     code
+}
+
+fn run_post_command_skill_sync<W: std::io::Write>(
+    opts: &RunCliOptions<'_>,
+    home: &Path,
+    stderr: &mut W,
+) {
+    let claude_dir = parse_abs_env_path(opts.env, "CLAUDE_CONFIG_DIR");
+    let codex_home = parse_abs_env_path(opts.env, "CODEX_HOME");
+    let state_root = opts
+        .env
+        .get("PDD_STATE_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let sync_opts = SyncSkillsOptions {
+        package_root: opts.package_root,
+        home,
+        claude_config_dir: claude_dir.as_deref(),
+        codex_home: codex_home.as_deref(),
+        state_root: state_root.as_deref(),
+        env: opts.env,
+        force: false,
+    };
+    let outcome = sync_owned_user_skills(&sync_opts);
+    if !opts.stderr_is_tty {
+        return;
+    }
+    if !outcome.updated.is_empty() {
+        let ver = current_version(opts.package_root);
+        let names: Vec<String> = outcome
+            .updated
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let _ = writeln!(
+            stderr,
+            "Updated PDD skills to {ver} ({}).",
+            names.join(", ")
+        );
+    }
+    for warning in &outcome.warnings {
+        let _ = writeln!(stderr, "{warning}");
+    }
+}
+
+#[cfg(test)]
+mod post_command_skill_sync_tests {
+    use super::*;
+    use pdd_setup::skills::BUNDLED_VERSION;
+
+    #[test]
+    fn post_command_skill_sync_emits_skew_warning_only_when_stderr_is_tty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = tmp.path().join("state");
+        let claude_pdd = home.join(".claude/skills/pdd");
+        fs::create_dir_all(&claude_pdd).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            claude_pdd.join("SKILL.md"),
+            "---\nname: pdd\nmetadata:\n  pdd-skills: 9.9.9\n---\nnewer skill\n",
+        )
+        .unwrap();
+        // Seed equal-version sync stamp so the cached fast-path is also exercised.
+        fs::write(
+            state.join("skills-sync.json"),
+            format!("{{\"version\":\"{BUNDLED_VERSION}\",\"skills\":[\"pdd\",\"autopilot\"]}}\n"),
+        )
+        .unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert(
+            "PDD_STATE_DIR".to_string(),
+            state.to_string_lossy().into_owned(),
+        );
+
+        let tty_opts = RunCliOptions {
+            cwd: tmp.path(),
+            env: &env,
+            package_root: None,
+            current_bin: None,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stderr_is_tty: true,
+        };
+        let mut tty_err = Vec::new();
+        run_post_command_skill_sync(&tty_opts, &home, &mut tty_err);
+        let tty_str = String::from_utf8_lossy(&tty_err);
+        assert!(
+            tty_str.contains("Warning: pdd CLI ")
+                && tty_str.contains(BUNDLED_VERSION)
+                && tty_str.contains("9.9.9")
+                && tty_str.contains("pdd update"),
+            "expected CLI-older skew warning on TTY stderr: {tty_str}"
+        );
+
+        let non_tty_opts = RunCliOptions {
+            stderr_is_tty: false,
+            ..tty_opts
+        };
+        let mut non_tty_err = Vec::new();
+        run_post_command_skill_sync(&non_tty_opts, &home, &mut non_tty_err);
+        assert!(
+            non_tty_err.is_empty(),
+            "non-TTY stderr must stay quiet: {}",
+            String::from_utf8_lossy(&non_tty_err)
+        );
+    }
 }

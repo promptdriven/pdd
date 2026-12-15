@@ -96,11 +96,14 @@ Writer: prompts/cli/login-pool.prompt.md. One enrolled PDD Cloud seat for Codex,
 | last_refresh_at | text | no | RFC 3339 UTC time of Cloud's last successful sign-in renewal; older replies send `refreshed_at` instead. |
 | access_token_expires_at | text | no | RFC 3339 UTC expiry of the seat's current provider access token; always printed as `[redacted]`. |
 | last_refresh_error | text | no | Current sign-in renewal error code, such as `agy_oauth_invalid_grant` or `refresh_token_invalidated`. Null when the last renewal worked. |
-| quota_checked_at | text | no | Added by `pdd accounts list --json` and `show --json`: `quota_as_of` as UTC ISO with milliseconds, or null when missing or unreadable. |
+| quota_checked_at | text | no | Last successful quota check as UTC ISO with milliseconds, or null when unknown. For older list and detail responses that omit the field, the CLI uses `quota_as_of`. |
 | quota_age_seconds | int | no | Added with `quota_checked_at`: whole seconds since that time (`>= 0`), or null when unknown. |
-| signin_verified_at | text | no | Added with `quota_checked_at`: `last_refresh_at` (else `refreshed_at`) as UTC ISO with milliseconds, or null when unknown. |
+| signin_verified_at | text | no | Last successful sign-in verification as UTC ISO with milliseconds, or null when unknown. For older list and detail responses that omit the field, the CLI uses `last_refresh_at` (else `refreshed_at`). |
 | signin_age_seconds | int | no | Added with `quota_checked_at`: whole seconds since `signin_verified_at` (`>= 0`), or null when unknown. |
-| stale | bool | no | Added with `quota_checked_at`: true when the quota check is more than 15 minutes old, or the sign-in is old (token expiry passed, or more than 24 hours with no known expiry). |
+| stale | bool | no | On list and detail, true when the quota check is more than 15 minutes old or the sign-in check is old (token expiry passed, or more than 24 hours with no known expiry). On verification, true when Cloud used a prior quota observation after a failed or skipped live check. |
+| verify_status | text | no | Present on verification. One of `verified`, `cooldown`, `unverifiable`, or `refused`. |
+| verify_error_code | text | no | Present on verification. A stable diagnostic code, or null. |
+| verify_error_message | text | no | Present on verification. A static diagnostic message, or null. |
 
 ### SeatLease
 Writer: prompts/cli/login-pool.prompt.md. Active materialized credential lease binding one [AccountSeat](#accountseat) to an isolated PDD home or step overlay.

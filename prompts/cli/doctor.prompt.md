@@ -64,7 +64,7 @@ The six checks in `pdd.doctor.v1` are:
 1. `runtime`: running `pdd` version, install kind, canonical binary path, `runtime_engine: "rust"`, and informational Node version (`ok` when readable, else `error`).
 2. `version_pin`: compares the running `pdd` version against optional top-level `cli_version` and `min_cli_version` in the nearest regular `pdd.json` file, reporting `cli-version-drift` or `invalid-cli-version-constraint` as an actionable `warn`.
 3. `installs`: calls `diagnose_host_installs` with `check_login_shells: true`; `ok` when no conflict exists, else actionable `warn` with per-conflict cleanup commands.
-4. `skills`: inspects global skill roots read-only through `find_skills` (respecting Claude plugins), flagging missing primary, stale, or retired skills with exact fixes (`pdd setup` for marked copies, `npx skills add` for unmarked stale copies, manual removal for unmarked retired folders).
+4. `skills`: inspects global skill roots read-only through `find_skills` (respecting Claude plugins), flagging missing primary, stale, or retired skills with exact fixes (`pdd setup` for marked copies, `npx skills add` for unmarked stale copies, manual removal for unmarked retired folders), and flagging installed PDD skills whose strict SemVer is strictly newer than the running CLI (inspecting both `.pdd-skill.json` and `SKILL.md` `pdd-skills:` frontmatter and using the newer SemVer so an older marker never masks newer frontmatter) with a deduplicated `skills-newer-than-cli` finding across roots per installed version (naming both versions) and fix `pdd update`.
 5. `mcp`: classifies each detected agent (`Codex`, `Claude Code`, `Gemini`, `Antigravity`) as `ok`, `symlink` (advisory only), `missing`, `stale`, `empty` (0-byte, whitespace, or BOM JSON pointing to `pdd setup --yes`), or `malformed`, `unreadable`, or `non-regular`.
 6. `gh`: checks `GH_TOKEN`, `GITHUB_TOKEN`, or bounded `gh auth token`. Missing or signed-out `gh` is strictly `advisory` because offline PDD works without `gh`, and its message says it is needed for Prompt Interpreter access.
 
@@ -131,8 +131,9 @@ Then come `Steps left, in order:` and numbered `<what>: <command>` lines in this
 3. `Sign in to GitHub: gh auth login --web --git-protocol https --hostname github.com` with the note `Open https://github.com/login/device and enter the code it prints.`
 4. Prompt Interpreter access: `Request Prompt Interpreter access` with the Terms question and the command after it, as described below; or `Check approval: pdd request-access --status` while pending or offline, including after `Couldn't check your access (no connection).`; or `Update your access request` with the same two lines when not approved
 5. `Register PDD MCP tools: pdd setup --yes` when a run without a terminal skipped them
-6. `Stage the runtime client: pdd update` when pre-staging failed although Node is ready
-7. `Add a PDD Cloud account for pdd <p> (recommended, after approval): <command>` for each installed provider without an account, in `codex`, `claude`, `agy` order:
+6. `Update pdd CLI: pdd update` when installed PDD skills are strictly newer than the running CLI
+7. `Stage the runtime client: pdd update` when pre-staging failed although Node is ready
+8. `Add a PDD Cloud account for pdd <p> (recommended, after approval): <command>` for each installed provider without an account, in `codex`, `claude`, `agy` order:
    - Codex: `pdd accounts add --provider codex --device-auth` with the note `Needs a terminal: open https://auth.openai.com/codex/device and enter the code it prints.`
    - Claude: `pdd accounts add --provider claude` with the note `Needs a terminal: open the link it prints, sign in, and paste the code back.`
    - Antigravity: `pdd accounts add --provider agy`

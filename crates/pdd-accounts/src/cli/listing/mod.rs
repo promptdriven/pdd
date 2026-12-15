@@ -1,6 +1,8 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-//! Human-readable Cloud accounts listing table.
+//! Cloud account listing and verification display.
+
+pub(super) mod verify;
 
 use super::format::{
     account_provider_email, compute_left_percent, extract_credit_balance,
