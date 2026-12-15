@@ -43,26 +43,6 @@ case "$1" in
     shift
     select_checkable "$@"
     ;;
-  hygiene)
-    dir=$(mktemp -d "$RUNNER_TEMP/pdd-hygiene.XXXXXX")
-    trap 'git worktree remove --force "$dir/base" >/dev/null 2>&1 || true; rm -rf "$dir"' EXIT
-    git worktree add --detach "$dir/base" "$2"
-    inventory "$dir/head.json"
-    (cd "$dir/base" && inventory "$dir/base.json")
-    pdd lint --json > "$dir/head-lint.json"
-    (cd "$dir/base" && pdd lint --json > "$dir/base-lint.json")
-    jq -ne --slurpfile base "$dir/base.json" --slurpfile head "$dir/head.json" \
-      --slurpfile base_lint "$dir/base-lint.json" --slurpfile head_lint "$dir/head-lint.json" '
-      def native_entries:
-        [.rows[] | .test as $test | .native_only[]? | [$test, .path]];
-      def closure_warnings:
-        [.findings[] | select(.message | startswith("large Story closure:")) | .message];
-      (($head[0] | native_entries) - ($base[0] | native_entries)) as $native |
-      (($head_lint[0] | closure_warnings) - ($base_lint[0] | closure_warnings)) as $closures |
-      if ($native + $closures | length) == 0 then true
-      else error({new_native_only_story_entries: $native, new_large_story_closure_warnings: $closures})
-      end'
-    ;;
   check)
     mode=$2
     selected=$3
@@ -110,7 +90,7 @@ case "$1" in
     ' "${reports[@]}"
     ;;
   *)
-    echo "Use pdd-runtime-ci.sh select, hygiene or check." >&2
+    echo "Use pdd-runtime-ci.sh select or check." >&2
     exit 2
     ;;
 esac

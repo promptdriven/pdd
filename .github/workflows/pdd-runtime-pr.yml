@@ -1,10 +1,8 @@
 name: pdd-runtime-pr
-run-name: pdd-runtime-pr ${{ github.event_name == 'pull_request' && format('PR {0} {1} {2}', github.event.pull_request.number, github.event.pull_request.head.sha, github.event.pull_request.base.sha) || github.event_name }}
 
 on:
   pull_request:
-    branches: [main, prompt-space]
-    types: [opened, synchronize, reopened, edited, ready_for_review]
+    branches: [main]
 
 permissions:
   contents: read
@@ -102,9 +100,6 @@ jobs:
           test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
           test "$(git rev-parse HEAD^2)" = "$HEAD_SHA"
           test "$(git merge-base HEAD "origin/$BASE_REF")" = "$BASE_SHA"
-      - name: Check Prompt Space contract hygiene
-        if: steps.auth.outputs.available == 'true' && github.base_ref == 'prompt-space'
-        run: bash scripts/pdd-runtime-ci.sh hygiene HEAD^1
       - name: Select affected checkable Stories
         id: selection
         if: steps.auth.outputs.available == 'true'

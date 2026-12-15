@@ -388,7 +388,7 @@ fn affected_base_matches_online_and_offline_selection_on_diverged_branches() {
     let repo = tempdir().unwrap();
     let root = repo.path();
     affected_project(root);
-    git(root, &["checkout", "-b", "prompt-space"]);
+    git(root, &["checkout", "-b", "release"]);
     let base_path = root.join("prompts/C.prompt.md");
     let base_prompt = fs::read_to_string(&base_path).unwrap();
     fs::write(&base_path, format!("{base_prompt}\nBase branch change.\n")).unwrap();
@@ -410,7 +410,7 @@ fn affected_base_matches_online_and_offline_selection_on_diverged_branches() {
             "test",
             "--affected",
             "--base",
-            "prompt-space",
+            "release",
             "--files",
             "--json",
         ],
@@ -420,7 +420,7 @@ fn affected_base_matches_online_and_offline_selection_on_diverged_branches() {
     assert!(check_posts(&seen).is_empty());
 
     for args in [
-        vec!["test", "--base", "prompt-space"],
+        vec!["test", "--base", "release"],
         vec!["test", "--affected", "--base"],
         vec!["test", "--affected", "--base", "missing-ref"],
         vec!["test", "--affected", "--base", "missing-ref", "--files"],
@@ -435,7 +435,7 @@ fn affected_base_matches_online_and_offline_selection_on_diverged_branches() {
         root,
         &sb,
         &origin,
-        &["test", "--affected", "--base", "prompt-space", "--json"],
+        &["test", "--affected", "--base", "release", "--json"],
     );
     assert_eq!(code, 0, "{out}\n{err}");
     assert_eq!(scenarios(&check_posts(&seen)), expected);

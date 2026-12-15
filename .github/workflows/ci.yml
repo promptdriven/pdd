@@ -1,5 +1,4 @@
 name: PDD checks
-run-name: PDD checks ${{ github.event_name == 'pull_request' && format('PR {0} {1} {2}', github.event.pull_request.number, github.event.pull_request.head.sha, github.event.pull_request.base.sha) || github.event_name }}
 
 # No top-level `paths:` filter: a required gate job that never starts blocks PRs.
 on:
@@ -33,7 +32,6 @@ jobs:
       release: ${{ steps.detect.outputs.release }}
       release_set: ${{ steps.detect.outputs.release_set }}
       native: ${{ steps.detect.outputs.native }}
-      prompt_only: ${{ steps.detect.outputs.prompt_only }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -68,15 +66,9 @@ jobs:
           # README) cannot change the native binaries or the npm package, so it skips the 5 native
           # builds and the npm evidence jobs. Pushes to main and the merge queue always build.
           native=true
-          prompt_only=false
           if [ "$EVENT_NAME" = "pull_request" ] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
             changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
             if [ -n "$changed" ] && ! grep -vE '\.md$' <<<"$changed" >/dev/null && ! grep -E '^(crates|skills)/' <<<"$changed" >/dev/null; then
-              native=false
-            fi
-            if [ "$GITHUB_BASE_REF" = "prompt-space" ] && [ -n "$changed" ] &&
-               ! grep -vE '^(prompts/.*\.(md|svg)|\.pdd/cards/.*\.svg|contracts/.*\.(md|json)|user_stories/.*\.md|test/runtime/.*\.json)$' <<<"$changed" >/dev/null; then
-              prompt_only=true
               native=false
             fi
           fi
@@ -86,13 +78,10 @@ jobs:
             echo "release=$release"
             echo "release_set=$release_set"
             echo "native=$native"
-            echo "prompt_only=$prompt_only"
           } >> "$GITHUB_OUTPUT"
 
   tooling:
     name: tooling
-    needs: changes
-    if: needs.changes.outputs.prompt_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -106,8 +95,6 @@ jobs:
 
   package:
     name: package
-    needs: changes
-    if: needs.changes.outputs.prompt_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -249,7 +236,7 @@ jobs:
   rust:
     name: rust
     needs: changes
-    if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.prompt_only != 'true'
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -359,9 +346,7 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           MAY_SKIP: >-
-            {"rust": ${{ needs.changes.outputs.rust != 'true' || needs.changes.outputs.prompt_only == 'true' }},
-             "tooling": ${{ needs.changes.outputs.prompt_only == 'true' }},
-             "package": ${{ needs.changes.outputs.prompt_only == 'true' }},
+            {"rust": ${{ needs.changes.outputs.rust != 'true' }},
              "native": ${{ needs.changes.outputs.native != 'true' }},
              "evidence-public": ${{ needs.changes.outputs.native != 'true' }},
              "release-set": ${{ needs.changes.outputs.release_set != 'true' || needs.changes.outputs.native != 'true' }}}

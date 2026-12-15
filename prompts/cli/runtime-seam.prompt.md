@@ -106,7 +106,7 @@ Delegates one hosted command (`test`, `run`, `lint`, `jobs`, or `mcp`) through t
 
 **Flags are checked before starting Node or touching the network, and exit codes pass through unchanged.**
 
-With `pdd test --affected --base REF`, the hosted check uses the same Git merge-base anchor as the offline preview. The runner passes that commit to the runtime client's affected planner. The planner keeps its historical baseline report and conservative full-coverage fallback. For example, a comparison with `origin/prompt-space` uses the shared ancestor even if new commits have advanced that branch.
+With `pdd test --affected --base REF`, the hosted check uses the same Git merge-base anchor as the offline preview. The runner passes that commit to the runtime client's affected planner. The planner keeps its historical baseline report and conservative full-coverage fallback. For example, a comparison with `origin/release` uses the shared ancestor even if new commits have advanced that branch.
 
 The bridge attaches PDD's shared secret redactor, Story and scenario test selection, Short JSON compilation (keeping raw authored line counts for complexity checks and keeping unselected sibling tests out of upload archives), `--affected --files`, bounded fail-open stale-reservation auto-reconciliation, targeted single-scenario sibling-criteria reconciliation, `--fresh`, `--reconcile`, `--reconcile-stale`, `--serve [PORT]`, uncited-clause reporting after check batches, and stable launcher paths for `.pdd/try/bin/<program>` shims. It never rewrites MCP JSON-RPC `stdout` or user program `stdout`.
 
