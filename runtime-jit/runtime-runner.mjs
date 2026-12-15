@@ -241,7 +241,9 @@ function acquireRefreshLock(baseDir) {
         const parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
         stale = !isPidAlive(parsed?.pid) || ageMs > LOCK_STALE_MS;
       } catch {
-        stale = true;
+        // A concurrent installer may still be writing the lock metadata.
+        try { stale = Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS; }
+        catch { return null; }
       }
       if (!stale) return null;
       try { unlinkSync(lockPath); } catch { return null; }
@@ -267,7 +269,7 @@ export function refreshManagedRuntimeClient({ env = process.env, spec = null } =
     const res = spawnSync(
       npmBin,
       ['install', '--no-audit', '--no-fund', '--ignore-scripts', '--prefix', staging, effectiveSpec],
-      { encoding: 'utf8', env, timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] },
+      { encoding: 'utf8', env, windowsHide: true, timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     if (res.error || res.status !== 0) {
       return {
@@ -287,6 +289,13 @@ export function refreshManagedRuntimeClient({ env = process.env, spec = null } =
         reason: `Downloaded ${RUNTIME_CLIENT_PACKAGE_NAME}@${valid.version} exceeds supported ceiling (<${RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE}.0.0); upgrade pdd first.`,
         active: resolveRuntimeClientLocation(env),
       };
+    }
+    const hint = env.PDD_RUNTIME_CLIENT_HINT_VERSION;
+    if (hint && effectiveSpec === `${RUNTIME_CLIENT_PACKAGE_NAME}@${hint}`) {
+      const active = findManagedRuntimeClient(env);
+      if (valid.version !== hint || !isEligibleHint(hint, active?.version)) {
+        return { ok: false, skipped: true, reason: 'no eligible upgrade', active };
+      }
     }
     let swappedOld = false;
     if (existsSync(current)) {
@@ -325,6 +334,17 @@ export function extractServerHintFromJson(payload) {
   return parseSemver(candidate)?.raw ?? null;
 }
 
+function isEligibleHint(hint, active) {
+  const parsed = parseSemver(hint);
+  return parsed && /^2\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(hint)
+    && isWithinSemverCeiling(parsed)
+    && compareSemver(parsed, RUNTIME_CLIENT_MIN_VERSION) >= 0 && isHigherSemver(hint, active);
+}
+
+function isEnvTruthy(value) {
+  return value === '1' || (typeof value === 'string' && value.toLowerCase() === 'true');
+}
+
 export function createHintAwareFetch({
   activeVersion,
   env = process.env,
@@ -332,13 +352,19 @@ export function createHintAwareFetch({
 } = {}) {
   let triggered = false;
   const maybeTrigger = hint => {
-    if (triggered || !hint || env.PDD_RUNTIME_CLIENT_NO_BG_REFRESH === '1') return;
-    if (!isWithinSemverCeiling(hint) || !isHigherSemver(hint, activeVersion)) return;
+    if (
+      triggered
+      || !hint
+      || isEnvTruthy(env.PDD_RUNTIME_CLIENT_NO_BG_REFRESH)
+      || isEnvTruthy(env.PDD_RUNTIME_CLIENT_NO_INSTALL)
+    ) return;
+    if (!isEligibleHint(hint, activeVersion)) return;
     triggered = true;
     try {
       const child = spawn(process.execPath, [RUNNER_PATH, 'refresh-managed'], {
         env: { ...env, PDD_RUNTIME_CLIENT_HINT_VERSION: hint },
         detached: true,
+        windowsHide: true,
         stdio: 'ignore',
       });
       child.unref();
@@ -1599,7 +1625,14 @@ async function main() {
 
   if (command === 'refresh-managed') {
     const spec = resolveRefreshSpec({ env, spec: process.argv[3] || null });
-    const result = refreshManagedRuntimeClient({ env, spec });
+    let result = refreshManagedRuntimeClient({ env, spec });
+    // A daily install may hold the lock when a newer server hint arrives.
+    const deadline = Date.now() + 120_000;
+    while (env.PDD_RUNTIME_CLIENT_HINT_VERSION && result.reason === 'lock-busy'
+      && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      result = refreshManagedRuntimeClient({ env, spec });
+    }
     if (env.PDD_REFRESH_PRINT_JSON === '1') {
       process.stdout.write(JSON.stringify(result) + '\n');
     }

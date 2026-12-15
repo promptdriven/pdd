@@ -212,7 +212,7 @@ fn cli_binary_version_help_and_m1_m2_m3_offline_commands() {
             .current_dir(tmp.path())
             .env("HOME", home_dir.path())
             .env("PDD_STATE_DIR", state_dir.path())
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .output()
             .unwrap();
         assert_eq!(
@@ -240,6 +240,7 @@ fn cli_binary_version_help_and_m1_m2_m3_offline_commands() {
     // Verify pdd mcp responds to initialize + tools/list cleanly over real stdio pipes!
     let mut child = Command::new(pdd_bin)
         .arg("mcp")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .current_dir(tmp.path())
         .env("HOME", home_dir.path())
         .env("PDD_STATE_DIR", state_dir.path())
@@ -367,7 +368,7 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
             .current_dir(tmp.path())
             .env("HOME", home.path())
             .env("PDD_STATE_DIR", state.path())
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .output()
             .unwrap()
     };
@@ -621,7 +622,7 @@ Non-CLI test fixture.
             .current_dir(dir)
             .env("HOME", home.path())
             .env("PDD_STATE_DIR", state.path())
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .output()
             .unwrap();
         assert_eq!(
@@ -879,7 +880,7 @@ fn timeout_options_convert_minutes_to_seconds_for_test_and_remote_lint() {
         .env_remove("GH_TOKEN")
         .env_remove("PDD_RUNTIME_TOKEN")
         .env("PATH", format!("{}:{sys_path}", fake_bin.path().display()))
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .output()
         .unwrap();
     stop_srv.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -968,7 +969,7 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
             .env("PDD_STATE_DIR", state.path())
             .env("PDD_RUNTIME_URL", &origin)
             .env("GH_TOKEN", "ghp_mock_request_token")
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .output()
             .unwrap()
     };
@@ -1295,6 +1296,7 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
         .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
         .env("PDD_NO_UPDATE_CHECK", "1")
         // A real PATH may lack gh or Node 22; --yes must not install packages on this machine.
+        .env("PDD_RUNTIME_CLIENT_NO_INSTALL", "1")
         .env("PDD_SETUP_NO_INSTALL", "1");
     let setup_out = run_standalone(&mut setup_cmd);
     assert_eq!(
@@ -1448,7 +1450,7 @@ fn test_diff_and_base_scope_story_selection_and_reject_conflicts() {
             .current_dir(tmp.path())
             .env("HOME", home.path())
             .env("PDD_STATE_DIR", state.path())
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .output()
             .unwrap()
     };
@@ -1622,7 +1624,7 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
             .current_dir(&solo)
             .env("HOME", &home)
             .env("PDD_STATE_DIR", &state)
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1705,7 +1707,7 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
             .env("HOME", &home)
             .env("PDD_STATE_DIR", &state)
             .env("PDD_RUNTIME_URL", "http://127.0.0.1:9")
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .env("PATH", &spy_path)
             .output()
             .unwrap();

@@ -143,6 +143,12 @@ fn invalidate_seat_runtime(provider: &str, env: &BTreeMap<String, String>) {
     }
 }
 
+fn invalidate_all_seat_runtimes(env: &BTreeMap<String, String>) {
+    for provider in crate::core::types::CLOUD_PROVIDERS {
+        invalidate_seat_runtime(provider, env);
+    }
+}
+
 fn opt_str<'a>(options: &'a BTreeMap<String, AccountsOptionValue>, key: &str) -> Option<&'a str> {
     options.get(key).and_then(AccountsOptionValue::as_str)
 }
@@ -898,9 +904,7 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
     if let Some(provider) = provider.as_deref() {
         invalidate_seat_runtime(provider, input.env);
     } else {
-        invalidate_seat_runtime("agy", input.env);
-        invalidate_seat_runtime("claude", input.env);
-        invalidate_seat_runtime("codex", input.env);
+        invalidate_all_seat_runtimes(input.env);
     }
     let desc = match accepted_acc.and_then(|a| a.get("label").and_then(Value::as_str)) {
         Some(lbl) => format!(" \"{lbl}\""),
