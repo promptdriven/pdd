@@ -42,9 +42,9 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
 - **Editing a promise:** Keep the name when you move, renumber, or clarify the same outcome. Give a changed outcome a new name and update its checks. Names match literally within one Story.
 - **Older repositories:** Run `pdd migrate` to give existing criteria names and update their tests.
 
-- **Let fast offline `pdd lint` catch schema issues:** Run `pdd lint` right after editing to verify pointers, operators, simulation mocks, and criterion coverage with zero network or AI calls.
-- **Setup steps & checks:** Omit `"checks"` on setup/steering steps; cover every Story criterion with `>= 1` exact check across the Story’s files (`result`, `error`, `world`, `calls`, `html_exists`, `html_text`, `html_attr`, `html_count`; use `/body#json:/field` to inspect JSON-encoded HTTP bodies; exact operators `=`, `!=`, `<`, `<=`, `>`, `>=`, `not_contains`, `one_of`, `count`, `all_in`, `integer_relation`, with `calls` allowing `=`/`!=`/`one_of`/`count` and `error` using `=`/`!=`/`one_of` such as `["error", "/code", "=", "not_found"]`; supplemental `contains`/`exists` must pair with an exact check).
-- **Chaining, seeds & size:** Chain prior outputs in `"input"` via `{"$step": "step-id#/field"}` (never in `"checks"` — write expected values literally). Reuse shared worlds via `"initial_world": {"$seed": "contracts/seed-world.json", "set": {...}}`. Stay lean (`5–8` steps typical, cap `15`, `<= 16 KiB` world/seeds, omit `"model"`).
+- **Derive expected values & lint after integration:** Derive expected values from the Story while drafting. Run fast offline `pdd lint` once all paired files are written (after parallel workers finish, not mid-flight) to verify pointers, operators, simulation mocks, and criterion coverage with zero network or AI calls.
+- **Setup steps & checks:** Omit `"checks"` on pure setup/steering steps. Cover every Story criterion with `>= 1` exact check across the Story’s files, adding as many exact checks and multi-step flows (retries, save/reload, pause/resume) as needed to prove real behavior without duplicating assertions on unchanged fields across steps. Always keep assertions on forbidden state mutations or side effects for negative/rejection criteria and invariants, while still checking any required failure side effects (such as audit logs or retry counters). Group multiple criteria proved by the same step on that step (`result`, `error`, `world`, `calls`, `html_exists`, `html_text`, `html_attr`, `html_count`; use `/body#json:/field` to inspect JSON-encoded HTTP bodies; exact operators `=`, `!=`, `<`, `<=`, `>`, `>=`, `not_contains`, `one_of`, `count`, `all_in`, `integer_relation`, with `calls` allowing `=`/`!=`/`one_of`/`count` and `error` using `=`/`!=`/`one_of` such as `["error", "/code", "=", "not_found"]`; supplemental `contains`/`exists` must pair with an exact check).
+- **Chaining, seeds & size:** Chain prior outputs in `"input"` via `{"$step": "step-id#/field"}` for real state transitions (never in `"checks"` — write expected values literally). To reach an edge state without repetitive steering steps, you may seed `initial_world` or pass a valid, prompt-documented reachable starting `"input"` (matching `render`'s state schema for UI screens) directly, keeping chained `$step` flows for real transitions and whenever reaching that state is itself part of the Story. Reuse shared worlds via `"initial_world": {"$seed": "contracts/seed-world.json", "set": {...}}`. Keep readable JSON for clean Git diffs (`5–8` steps typical, cap `15`, `<= 16 KiB` world/seeds, omit `"model"`).
 
 ### Template A: Backend / API logic & multi-port mock
 
@@ -115,7 +115,7 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
 
 ### Template C: UI screen
 
-**Record clicks instead of hand-typing 600 lines:** drive the live screen with `pdd mcp` (`try_open` → `try_run` → `try_save_case`), then trim to the Story's checks. Open with `render` (`{"state": {}}`), send actions via `handle_event` (`button`, `key`, `submit`, `link`, `tick`), check `html_*` (including `html_count`) on initial render or major view switches, and check `/state/...` for in-screen updates. HTML selectors must target a single element with a tag prefix (write `tag#id` like `span#score` or `div.cell` — never bare `#score` or CSS combinators like `#board .cell` or `div#board > div.cell`).
+**Record or author cleanly:** once the prompt exists (parallel Wave-1 workers draft from the locked contract), you may record clicks with `pdd mcp` (`try_open` → `try_run` → `try_save_case`) and trim, or author scenario JSON directly when MCP is unavailable. Open with `render` (`{"state": {}}`) and send actions via `handle_event` (`button`, `key`, `submit`, `link`, `tick`). Assert rendered `html_*` (`html_exists`, `html_text`, `html_attr`, `html_count`) on initial render, view/screen/status switches, errors/modals, and key promised visible outcomes (such as an updated score or message); use `/state/...` for internal or intermediate state changes rather than repeating unchanged labels or redundant steps (`5–8` focused steps typical). HTML selectors must target a single element with a tag prefix (write `tag#id` like `span#score` or `div.cell` — never bare `#score` or CSS combinators like `#board .cell` or `div#board > div.cell`).
 
 ```json
 {
@@ -135,7 +135,7 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
       "op": "handle_event",
       "input": {"state": {"$step": "start#/state"}, "event": {"kind": "key", "target": "board", "value": "ArrowUp"}},
       "checks": {
-        "score-move": [["result", "/state/running", "=", true], ["result", "/state/score", "=", 1]]
+        "score-move": [["html_text", "span#score", "=", "1"], ["result", "/state/running", "=", true], ["result", "/state/score", "=", 1]]
       }
     }
   ]
