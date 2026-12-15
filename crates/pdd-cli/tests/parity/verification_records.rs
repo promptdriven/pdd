@@ -123,12 +123,7 @@ fn verification_records_follow_passes_and_worktree_changes() {
     write_file(
         root,
         "bound.py",
-        "# Prompt: prompts/other.prompt.md\nVALUE = 1\n",
-    );
-    write_file(
-        root,
-        "pdd-bindings.json",
-        r#"{"schema_version":"pdd.bindings.v1","modules":[{"module":"bound.py","prompt":"prompts/app.prompt.md"}]}"#,
+        "# Prompt: prompts/app.prompt.md\nVALUE = 1\n",
     );
     write_file(root, ".pdd/.gitignore", "*\n!/cards/\n!/cards/**\n");
     let record_path = root.join(".pdd/records/prompts/app.json");
@@ -179,7 +174,7 @@ fn verification_records_follow_passes_and_worktree_changes() {
     write_file(
         root,
         "bound.py",
-        "# Prompt: prompts/other.prompt.md\nVALUE = 2\n",
+        "# Prompt: prompts/app.prompt.md\nVALUE = 2\n",
     );
     write_file(root, "contracts/words.md", "# Words\nMore words.\n");
     let story = root.join("user_stories/demo.md");

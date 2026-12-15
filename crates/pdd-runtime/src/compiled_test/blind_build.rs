@@ -297,7 +297,6 @@ fn packet_files(
         if skip.contains(path.as_str())
             || path.starts_with("user_stories/")
             || path.starts_with("tests/")
-            || path == "pdd-bindings.json"
         {
             continue;
         }

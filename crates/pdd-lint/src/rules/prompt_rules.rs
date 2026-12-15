@@ -356,7 +356,7 @@ where
                             2,
                             "prompt-card-missing",
                             "prompt link",
-                            "warning",
+                            "warn",
                             format_teaching_detail(
                                 &format!("Generated prompt card \"{target_clean}\" is missing"),
                                 "Restore the card or run pdd draw",

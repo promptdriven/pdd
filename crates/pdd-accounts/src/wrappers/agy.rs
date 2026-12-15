@@ -9,9 +9,9 @@ use super::agy_selection::{
 };
 use super::session::{
     assert_safe_runtime_dir, is_safe_readable_dir, metadata_uid, parse_wrapper_leading_args,
-    read_safe_json_regular_file, spawn_session_binary, sweep_live_pids, HeartbeatConfig,
-    HeartbeatHandle, WrapperInvocation, WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS,
-    MIN_REUSABLE_LEASE_REMAINING_MS,
+    read_safe_json_regular_file, spawn_session_binary, sweep_live_pids,
+    write_misplaced_wrapper_flag_hint, HeartbeatConfig, HeartbeatHandle, WrapperInvocation,
+    WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::client::{heartbeat_cloud_lease, list_cloud_accounts, release_cloud_lease};
 use crate::cloud::state::{
@@ -1112,9 +1112,17 @@ fn run_session(
     }
     locked(&root, || profile.write_back().map_err(io_error))?;
     resume_result?;
-    Ok(signals
-        .received_signal_name()
-        .map_or(result.exit_code(), signal_to_exit_code))
+    let received_signal = signals.received_signal_name();
+    let exit_code = received_signal.map_or(result.exit_code(), signal_to_exit_code);
+    write_misplaced_wrapper_flag_hint(
+        stderr,
+        "agy",
+        parsed.misplaced_wrapper_flag(),
+        exit_code,
+        result.spawn_error(),
+        received_signal,
+    );
+    Ok(exit_code)
 }
 
 pub fn run_pdd_agy_cli(

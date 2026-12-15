@@ -13,8 +13,9 @@ use super::claude_args::{
 use super::session::{
     assert_safe_runtime_dir, is_auto_fail_open_lease_error, is_safe_readable_dir, metadata_uid,
     read_safe_json_regular_file, spawn_wrapped_binary, spawn_wrapped_binary_with_stdout,
-    strip_pdd_env, HeartbeatConfig, HeartbeatHandle, WrapperInvocation, WrapperSignalGuard,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
+    strip_pdd_env, write_misplaced_wrapper_flag_hint, HeartbeatConfig, HeartbeatHandle,
+    WrapperInvocation, WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS,
+    MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::classify::{is_local_reauth_unresolved, is_reauth_required_account};
 use crate::cloud::client::release_cloud_lease;
@@ -1001,6 +1002,7 @@ fn write_claude_effort_json(
 struct ClaudeLaunch {
     code: i32,
     output: Option<(fs::File, String, &'static str)>,
+    misplaced_flag: Option<&'static str>,
 }
 
 impl ClaudeLaunch {
@@ -1019,6 +1021,14 @@ impl ClaudeLaunch {
                 }
             }
         }
+        write_misplaced_wrapper_flag_hint(
+            stderr,
+            "claude",
+            self.misplaced_flag,
+            self.code,
+            None,
+            None,
+        );
         self.code
     }
 }
@@ -1068,6 +1078,7 @@ fn run_claude(
             return ClaudeLaunch {
                 code: signal_to_exit_code(sig),
                 output: None,
+                misplaced_flag: None,
             };
         }
         let mut effort = None;
@@ -1127,9 +1138,16 @@ fn run_claude(
                 redact_secrets(err, &[])
             );
         }
+        let misplaced_flag =
+            if result.spawn_error().is_none() && sig_guard.received_signal_name().is_none() {
+                parsed.misplaced_wrapper_flag()
+            } else {
+                None
+            };
         ClaudeLaunch {
             code: result.exit_code(),
             output,
+            misplaced_flag,
         }
     };
 
@@ -1259,6 +1277,7 @@ fn run_claude(
         ClaudeLaunch {
             code: signal_to_exit_code(sig),
             output: None,
+            misplaced_flag: None,
         }
     } else {
         let mut hb = start_claude_heartbeat(&session, cwd, env);

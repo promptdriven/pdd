@@ -97,7 +97,12 @@ test('extractServerHint reads x-pdd-latest-runtime-client header and latest_runt
   assert.equal(extractServerHintFromJson({ ok: true }), null);
 });
 
-test('createHintAwareFetch triggers detached background refresh only on strictly higher server hint', async t => {
+for (const source of ['header', 'json']) {
+  test(`createHintAwareFetch refreshes on a strictly higher ${source} hint with a fresh daily marker`,
+    t => checkServerHint(t, source));
+}
+
+async function checkServerHint(t, source) {
   const work = makeTmp(t);
   const managedHome = join(work, 'managed');
   const fakeNpm = join(work, 'fake-npm');
@@ -135,17 +140,38 @@ exit 0
   await new Promise(r => setTimeout(r, 150));
   assert.equal(existsSync(marker), false);
 
-  // Strictly higher JSON hint triggers non-blocking detached background refresh.
+  // A fresh daily marker leaves server hints independent of the npm timer.
+  mkdirSync(managedHome, { recursive: true });
+  const stamp = String(Math.floor(Date.now() / 1000));
+  writeFileSync(join(managedHome, 'last-npm-check'), stamp);
+  const body = source === 'json' ? { latest_runtime_client: '2.9.0' } : {};
+  const headers = { 'content-type': 'application/json' };
+  if (source === 'header') headers['x-pdd-latest-runtime-client'] = '2.9.0';
+  const hinted = async () => new Response(JSON.stringify(body), { headers });
+  for (const [key, val] of [
+    ['PDD_RUNTIME_CLIENT_NO_BG_REFRESH', '1'],
+    ['PDD_RUNTIME_CLIENT_NO_BG_REFRESH', 'true'],
+    ['PDD_RUNTIME_CLIENT_NO_BG_REFRESH', 'TRUE'],
+    ['PDD_RUNTIME_CLIENT_NO_BG_REFRESH', 'True'],
+    ['PDD_RUNTIME_CLIENT_NO_INSTALL', '1'],
+    ['PDD_RUNTIME_CLIENT_NO_INSTALL', 'TRUE'],
+  ]) {
+    const disabled = createHintAwareFetch({
+      activeVersion: '2.2.0', env: { ...env, [key]: val }, baseFetch: hinted,
+    });
+    await disabled('https://runtime.promptdriven.ai/v1/capacity');
+  }
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(existsSync(marker), false);
+
   const upgradeFetch = createHintAwareFetch({
     activeVersion: '2.2.0',
-    env,
-    baseFetch: async () => new Response(JSON.stringify({ ok: true, latest_runtime_client: '2.9.0' }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    }),
+    env: { ...env, PDD_RUNTIME_CLIENT_NO_BG_REFRESH: 'false', PDD_RUNTIME_CLIENT_NO_INSTALL: '0' },
+    baseFetch: hinted,
   });
   const res = await upgradeFetch('https://runtime.promptdriven.ai/v1/capacity');
-  assert.equal((await res.json()).ok, true);
+  assert.deepEqual(await res.json(), body);
+  assert.equal(readFileSync(join(managedHome, 'last-npm-check'), 'utf8'), stamp);
 
   for (let i = 0; i < 60 && !existsSync(marker); i += 1) {
     await new Promise(r => setTimeout(r, 50));
@@ -162,7 +188,7 @@ exit 0
   const active = resolveRuntimeClientLocation({ PDD_RUNTIME_CLIENT_HOME: managedHome });
   assert.equal(active?.version, '2.9.0');
   assert.equal(active?.source, 'managed');
-});
+}
 
 test('refreshManagedRuntimeClient fails open offline without breaking existing managed copy', t => {
   const work = makeTmp(t);
