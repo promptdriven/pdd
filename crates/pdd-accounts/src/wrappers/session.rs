@@ -30,6 +30,99 @@ use uuid::Uuid;
 
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 10 * 60 * 1000;
 
+pub(super) fn pinned_cooling_label_from_active(
+    active: Option<&Map<String, Value>>,
+) -> Option<String> {
+    let active = active?;
+    let is_cooling = active.get("state").and_then(Value::as_str) == Some("cooling");
+    let no_auto = active.get("auto_rotate").and_then(Value::as_bool) == Some(false);
+    // `auto_rotate: false` is also what a legacy seat selected while ready
+    // leaves behind when it later cools. Only an explicit cooling pin from
+    // `pdd accounts use <cooling seat>` or `--pin` may divert a plain launch
+    // away from ready-account selection. A missing, false, null, or non-boolean
+    // marker is never a pin.
+    let explicitly_pinned =
+        active.get("pinned_while_cooling").and_then(Value::as_bool) == Some(true);
+    if is_cooling && no_auto && explicitly_pinned {
+        active
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    }
+}
+
+/// The seat a launch pins to: an explicit `--account` always wins, otherwise
+/// only a deliberately recorded cooling pin diverts a plain launch.
+pub(super) fn launch_pin_label(
+    preferred_account: Option<&str>,
+    active: Option<&Map<String, Value>>,
+) -> Option<String> {
+    preferred_account
+        .map(str::to_string)
+        .or_else(|| pinned_cooling_label_from_active(active))
+}
+
+pub(super) fn resolve_launch_pin(
+    provider: &str,
+    preferred_account: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
+    if preferred_account.is_some() {
+        return launch_pin_label(preferred_account, None);
+    }
+    let saved = crate::cloud::state::read_saved_active_entry(env, provider);
+    launch_pin_label(None, saved.as_ref())
+}
+
+/// Only fields supplied by the heartbeat change unless the lease switched seats.
+pub(super) fn heartbeat_seat_updates(
+    previous_id: Option<&str>,
+    reply: &Value,
+) -> Map<String, Value> {
+    let seat = reply
+        .get("account")
+        .filter(|value| value.is_object())
+        .unwrap_or(reply);
+    let nonblank = |key| {
+        seat.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let next_id = nonblank("account_id");
+    let previous_id = previous_id.map(str::trim).filter(|s| !s.is_empty());
+    let switched = matches!((next_id, previous_id), (Some(next), Some(prev)) if next != prev);
+    let mut updates = Map::new();
+    if let Some(id) = next_id {
+        updates.insert("account_id".into(), Value::String(id.into()));
+    }
+    let owner = seat.get("is_owner").and_then(Value::as_bool).or_else(|| {
+        seat.get("shared")
+            .and_then(Value::as_bool)
+            .map(|shared| !shared)
+    });
+    for (key, value) in [
+        (
+            "label",
+            nonblank("label").map(|label| Value::String(label.into())),
+        ),
+        ("is_owner", owner.map(Value::Bool)),
+        (
+            "owner_login",
+            nonblank("owner_login").map(|login| Value::String(login.into())),
+        ),
+    ] {
+        if let Some(value) = value.or_else(|| switched.then_some(Value::Null)) {
+            updates.insert(key.into(), value);
+        }
+    }
+    updates
+}
+
 pub(crate) fn signal_to_exit_code(signal: &str) -> i32 {
     match signal {
         "SIGINT" => 130,

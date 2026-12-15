@@ -884,7 +884,7 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
     fs::create_dir_all(home.join(".local/state/pdd")).unwrap();
     fs::write(
         home.join(".local/state/pdd/accounts-state.json"),
-        r#"{"accounts":[{"account_id":"a1"}]}"#,
+        r#"{"version":1,"enrolled":true,"providers":["codex"],"active":{"codex":{"account_id":"fixture-codex"}}}"#,
     )
     .unwrap();
 

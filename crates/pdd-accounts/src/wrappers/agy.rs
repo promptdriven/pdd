@@ -125,6 +125,10 @@ struct Lease {
     #[serde(default)]
     label: String,
     #[serde(default)]
+    is_owner: Option<bool>,
+    #[serde(default)]
+    owner_login: Option<String>,
+    #[serde(default)]
     invalidated: bool,
     expires_at: String,
     last_heartbeat_at: String,
@@ -183,6 +187,10 @@ impl Lease {
             email: email.into(),
             account_id: account["account_id"].as_str().unwrap_or_default().into(),
             label: account["label"].as_str().unwrap_or_default().into(),
+            is_owner: account["is_owner"]
+                .as_bool()
+                .or_else(|| account["shared"].as_bool().map(|shared| !shared)),
+            owner_login: account["owner_login"].as_str().map(str::to_string),
             invalidated: false,
             expires_at: expires_at.into(),
             last_heartbeat_at: iso_from_epoch_ms(now_epoch_ms()),
@@ -305,8 +313,18 @@ impl Lease {
         if let Some(expiry) = beat["expires_at"].as_str() {
             self.expires_at = expiry.into();
         }
-        if let Some(id) = beat["account_id"].as_str().filter(|id| !id.is_empty()) {
+        let updates = super::session::heartbeat_seat_updates(Some(&self.account_id), beat);
+        if let Some(id) = updates.get("account_id").and_then(Value::as_str) {
             self.account_id = id.into();
+        }
+        if let Some(label) = updates.get("label") {
+            self.label = label.as_str().unwrap_or_default().into();
+        }
+        if let Some(owner) = updates.get("is_owner") {
+            self.is_owner = owner.as_bool();
+        }
+        if let Some(login) = updates.get("owner_login") {
+            self.owner_login = login.as_str().map(str::to_string);
         }
         self.last_heartbeat_at = iso_from_epoch_ms(now_epoch_ms());
     }
@@ -599,13 +617,9 @@ fn join(
             let group = Uuid::new_v4();
             let holder = format!("pdd-agy-{group}");
             let (reply, used_gemini_fallback) = if let Some(preferred_label) = preferred {
-                let mut request = LeaseRequest::for_provider("agy");
+                let mut request = LeaseRequest::pinned("agy", preferred_label);
                 request.holder_id = &holder;
-                request.auto_rotate = Some(false);
-                request.preferred_label = Some(preferred_label);
-                request.allow_cooling = true;
                 request.allow_paid_credits = allow_paid_credits;
-                request.update_state = false;
                 (lease_cloud_account(&request, cwd, env)?, false)
             } else {
                 let plan = accounts.as_deref().map(|list| {
@@ -759,6 +773,13 @@ fn clean(
     Ok(())
 }
 
+pub(super) fn apply_agy_heartbeat_refresh(path: &Path, id: &str, beat: &Value) {
+    if let Some(mut lease) = read_json::<Lease>(path).filter(|lease| lease.id == id) {
+        lease.refresh(beat);
+        let _ = write_json(path, &lease);
+    }
+}
+
 fn heartbeat(
     root: &Path,
     member: &Membership,
@@ -787,14 +808,7 @@ fn heartbeat(
             cwd: cwd.into(),
             env: env.clone(),
         },
-        move |id, beat| {
-            if let Some(mut lease) =
-                read_json::<Lease>(&refresh_path).filter(|lease| lease.id == id)
-            {
-                lease.refresh(beat);
-                let _ = write_json(&refresh_path, &lease);
-            }
-        },
+        move |id, beat| apply_agy_heartbeat_refresh(&refresh_path, id, beat),
         move |id| {
             if read_json::<Lease>(&invalid_path).is_some_and(|lease| lease.id == id) {
                 unlink_quiet(&invalid_path);
@@ -1020,10 +1034,11 @@ fn run_session(
     let home = session.join("home");
     let profile = Profile::stage(&canonical_personal, &home).map_err(io_error)?;
     let requested_group = parse_requested_model_group(parsed.rest_args());
+    let pinned_label = super::session::resolve_launch_pin("agy", parsed.preferred_account(), env);
     let (member, lease, notices) = join(
         &root,
         &session,
-        parsed.preferred_account(),
+        pinned_label.as_deref(),
         requested_group,
         parsed.allow_paid_credits(),
         cwd,
@@ -1048,8 +1063,7 @@ fn run_session(
         }),
     )?;
 
-    let invalidate = parsed
-        .preferred_account()
+    let invalidate = pinned_label
         .is_none()
         .then(|| lease_invalidator(root.clone(), member.group));
     let proxy = lease.start_proxy(&session, invalidate, direct_upstream)?;

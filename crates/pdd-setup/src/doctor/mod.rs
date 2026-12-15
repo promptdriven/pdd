@@ -19,8 +19,8 @@ use crate::install::path_diag::{
 };
 use crate::skills::{executable_on_path, find_executable_on_path};
 use checks::{check_mcp_health, check_skills_health, parse_semver};
+use pdd_accounts::cloud::state::read_cloud_accounts_state;
 use pdd_infra::cli_version::{check_repo_cli_version, current_cli_version};
-use pdd_infra::fs_safe::{read_json_object_quiet, resolve_pdd_state_base};
 use pdd_infra::subprocess::{run_direct_command, ExecResult};
 use regex::Regex;
 use serde::Serialize;
@@ -728,20 +728,7 @@ fn check_cloud_access_health(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_RUNTIME_URL);
 
-    let mut env_copy = env.clone();
-    if !home.is_empty() {
-        env_copy
-            .entry("HOME".to_string())
-            .or_insert_with(|| home.to_string());
-    }
-    let state_base = resolve_pdd_state_base(&env_copy);
-    let enrolled_accounts = if state_base.as_os_str().is_empty() {
-        0
-    } else {
-        read_json_object_quiet(&state_base.join("accounts-state.json"))
-            .and_then(|obj| obj.get("accounts").and_then(Value::as_array).map(Vec::len))
-            .unwrap_or(0)
-    };
+    let enrolled_accounts = providers_with_local_account(env, Path::new(home)).len();
 
     let runtime_url = match validate_runtime_url_origin(raw_url) {
         Ok(origin) => origin,
@@ -1253,8 +1240,6 @@ fn doctor_next_steps(
     steps
 }
 
-/// Providers that the local PDD Cloud state lists (`providers`, an `active` entry, or an
-/// `accounts` item).
 fn providers_with_local_account(env: &BTreeMap<String, String>, home: &Path) -> Vec<String> {
     let mut env_copy = env.clone();
     if !home.as_os_str().is_empty() {
@@ -1262,34 +1247,7 @@ fn providers_with_local_account(env: &BTreeMap<String, String>, home: &Path) -> 
             .entry("HOME".to_string())
             .or_insert_with(|| home.to_string_lossy().into_owned());
     }
-    let state_base = resolve_pdd_state_base(&env_copy);
-    if state_base.as_os_str().is_empty() {
-        return Vec::new();
-    }
-    let Some(state) = read_json_object_quiet(&state_base.join("accounts-state.json")) else {
-        return Vec::new();
-    };
-    let mut providers: Vec<String> = state
-        .get("providers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
-    if let Some(active) = state.get("active").and_then(Value::as_object) {
-        providers.extend(active.keys().cloned());
-    }
-    providers.extend(
-        state
-            .get("accounts")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|account| account.get("provider").and_then(Value::as_str))
-            .map(str::to_string),
-    );
-    providers
+    read_cloud_accounts_state(&env_copy).providers().to_vec()
 }
 
 pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String {

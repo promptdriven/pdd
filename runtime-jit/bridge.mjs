@@ -26,12 +26,37 @@ const MODULES = {
   protocol: 'client-jit.mjs', root: 'client-jit-root.mjs',
 };
 const DAY_MS = 86_400_000;
-// Sign-in and server settings never reach a local agent or the sandbox.
+// Keep private bridge settings out of the hosted Check adapter's environment.
 const PRIVATE_ENV = [
   'PDD_RUNTIME_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'PDD_AUTH_TOKEN', 'PDD_RUNTIME_URL', 'PDD_JIT_MODE',
   'PDD_COMPILED_SCENARIOS_FILE', 'PDD_COMPILED_SCENARIOS',
 ];
-export const agentEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) => !PRIVATE_ENV.includes(name)));
+const hostedCheckEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) => !PRIVATE_ENV.includes(name)));
+
+// The installed compiler needs its own sign-in and configuration. Repository
+// test commands under pdd prove use a separate, stricter environment policy.
+const COMPILER_PROVIDER_PREFIX = /^(?:ANTHROPIC|OPENAI|AWS|GOOGLE|GEMINI)_/;
+const COMPILER_SETTINGS = new Set([
+  'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+  'CODEX_HOME', 'PDD_STATE_DIR', 'PDD_NATIVE_BIN_DIR', 'PDD_CODEX_BIN', 'PDD_CLAUDE_BIN',
+  'PDD_CODEX_RUNTIME_ROOT', 'PDD_CLAUDE_RUNTIME_ROOT', 'GH_TOKEN', 'GITHUB_TOKEN',
+]);
+const PRIVATE_COMPILER_PREFIX = /^(?:GH_|GITHUB_|CLAUDE_CODE_|CODEX_|ANTIGRAVITY_|HERDR_|PDD_|STRIPE_)/;
+const SECRET_COMPILER_SUFFIX = /_(?:TOKEN|SECRET|API_KEY|PASSWORD)$/;
+const PRIVATE_COMPILER_SETTINGS = new Set([
+  'CLAUDECODE', 'CLAUDE_PID', 'SSH_AUTH_SOCK', 'SSH_AGENT_PID', 'GPG_AGENT_INFO',
+  'DATABASE_URL', 'NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'BASH_ENV', 'ENV',
+]);
+
+export function agentEnv(env) {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => {
+    const key = name.toUpperCase();
+    if (COMPILER_PROVIDER_PREFIX.test(key) || COMPILER_SETTINGS.has(key)) return true;
+    return !PRIVATE_COMPILER_PREFIX.test(key)
+      && !SECRET_COMPILER_SUFFIX.test(key)
+      && !PRIVATE_COMPILER_SETTINGS.has(key);
+  }));
+}
 
 function clientRoot(dir) {
   return dir && existsSync(join(dir, 'src', 'runtime', MODULES.entrypoints)) ? dir : null;
@@ -432,12 +457,12 @@ export async function hostedCheck(host, { root, stories = [], env, stateDir, ori
   let output = '';
   const exitCode = await runHostedCheck({ words: stories, cwd: root, options: { '--json': true } }, {
     ...extraPorts,
-    env: { ...agentEnv(env), PDD_RUNTIME_URL: origin, PDD_STATE_DIR: stateDir },
+    env: { ...hostedCheckEnv(env), PDD_RUNTIME_URL: origin, PDD_STATE_DIR: stateDir },
     clientJit: host.config,
     stdout: { write: chunk => { output += chunk; return true; } },
     stderr: { write: chunk => stderr.write(redact(chunk)) },
     gh: args => args[0] === 'auth' && args[1] === 'token' ? { status: 0, stdout: token + '\n', stderr: '' }
-      : gh ? spawnSync(gh, args, { encoding: 'utf8', env: { ...agentEnv(env), GH_TOKEN: token } })
+      : gh ? spawnSync(gh, args, { encoding: 'utf8', env: { ...hostedCheckEnv(env), GH_TOKEN: token } })
         : { status: 1, stdout: '', stderr: 'gh is not on PATH' },
   });
   // runCheck returns after the compile that a hint from this Check started, so status shows it at once.
