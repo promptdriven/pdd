@@ -99,6 +99,7 @@ pub struct ParsedLeadingArgs {
     allow_paid_credits: Option<bool>,
     show_pdd_help: bool,
     rest_args: Vec<String>,
+    misplaced_wrapper_flag: Option<&'static str>,
 }
 
 impl ParsedLeadingArgs {
@@ -118,8 +119,56 @@ impl ParsedLeadingArgs {
         &self.rest_args
     }
 
+    pub fn misplaced_wrapper_flag(&self) -> Option<&'static str> {
+        self.misplaced_wrapper_flag
+    }
+
     pub fn into_parts(self) -> (Option<String>, bool, Vec<String>) {
         (self.preferred_account, self.show_pdd_help, self.rest_args)
+    }
+}
+
+/// Inspect forwarded arguments (before `--`) for the first PDD wrapper flag
+/// that was passed after wrapped tool arguments. Returns a secret-safe display
+/// token (`--account <label>` instead of echoing any supplied label/value).
+pub fn detect_misplaced_wrapper_flag(args: &[String]) -> Option<&'static str> {
+    for token in args {
+        if token == "--" {
+            break;
+        }
+        if token == "--account" || token.starts_with("--account=") {
+            return Some("--account <label>");
+        }
+        if token == "--allow-credits" {
+            return Some("--allow-credits");
+        }
+        if token == "--no-credits" {
+            return Some("--no-credits");
+        }
+        if token == "--pdd-help" {
+            return Some("--pdd-help");
+        }
+    }
+    None
+}
+
+/// Format the 1-line flag-ordering hint for a wrapped CLI (`codex`, `claude`, `agy`).
+pub fn format_wrapper_flag_hint(tool: &str, flag: &str) -> String {
+    format!("Hint: put {flag} right after pdd {tool}, before {tool} flags.")
+}
+
+pub(crate) fn write_misplaced_wrapper_flag_hint(
+    stderr: &mut dyn Write,
+    tool: &str,
+    misplaced_flag: Option<&str>,
+    exit_code: i32,
+    spawn_error: Option<&str>,
+    received_signal: Option<&str>,
+) {
+    if exit_code != 0 && spawn_error.is_none() && received_signal.is_none() {
+        if let Some(flag) = misplaced_flag {
+            let _ = writeln!(stderr, "{}", format_wrapper_flag_hint(tool, flag));
+        }
     }
 }
 
@@ -144,11 +193,13 @@ where
     let mut preferred_account: Option<String> = None;
     let mut allow_paid_credits: Option<bool> = None;
     let mut show_pdd_help = false;
+    let mut stopped_at_separator = false;
     let mut idx = 0usize;
 
     while idx < argv.len() {
         let token = &argv[idx];
         if token == "--" {
+            stopped_at_separator = true;
             let next_is_dash_prompt = argv
                 .get(idx + 1)
                 .is_some_and(|n| n.starts_with('-') && !is_known_option(n));
@@ -195,11 +246,19 @@ where
         break;
     }
 
+    let rest_args = argv[idx..].to_vec();
+    let misplaced_wrapper_flag = if stopped_at_separator {
+        None
+    } else {
+        detect_misplaced_wrapper_flag(&rest_args)
+    };
+
     Ok(ParsedLeadingArgs {
         preferred_account,
         allow_paid_credits,
         show_pdd_help,
-        rest_args: argv[idx..].to_vec(),
+        rest_args,
+        misplaced_wrapper_flag,
     })
 }
 
@@ -1198,15 +1257,41 @@ pub(crate) fn read_live_runtime_leases_in(
         if let Some(meta) =
             read_safe_json_regular_file(&shared_dir.join("lease.json"), expected_uid)
         {
-            let live_pids =
-                list_live_pids_read_only(&shared_dir.join("pids"), is_pid_alive, expected_uid);
-            if !live_pids.is_empty() {
-                results.push(build_runtime_lease_snapshot(
-                    &meta,
-                    "shared",
-                    false,
-                    live_pids.len(),
-                ));
+            if meta.get("invalidated").and_then(Value::as_bool) != Some(true) {
+                let pids_dir = shared_dir.join("pids");
+                let lease_id = meta
+                    .get("lease_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let live_pids: Vec<u32> =
+                    list_live_pids_read_only(&pids_dir, is_pid_alive, expected_uid)
+                        .into_iter()
+                        .filter(|&pid| match lease_id {
+                            Some(lid) => read_safe_json_regular_file(
+                                &pids_dir.join(pid.to_string()),
+                                expected_uid,
+                            )
+                            .and_then(|entry| {
+                                entry
+                                    .get("lease_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            })
+                            .is_none_or(|holder_lid| holder_lid == lid),
+                            None => true,
+                        })
+                        .collect();
+                if !live_pids.is_empty() {
+                    results.push(build_runtime_lease_snapshot(
+                        &meta,
+                        "shared",
+                        false,
+                        live_pids.len(),
+                    ));
+                }
             }
         }
     }
@@ -1369,6 +1454,147 @@ mod heartbeat_tests {
         assert!(
             thread.is_finished(),
             "older holder kept heartbeating the shared runtime"
+        );
+    }
+
+    #[test]
+    fn misplaced_wrapper_flag_detection_and_formatting() {
+        use super::{
+            detect_misplaced_wrapper_flag, format_wrapper_flag_hint, parse_wrapper_leading_args,
+            write_misplaced_wrapper_flag_hint, WrapperInvocation,
+        };
+
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--full-auto", "--account", "team-a"])),
+            Some("--account <label>")
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--full-auto", "--account=secret-123"])),
+            Some("--account <label>")
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--print", "--no-credits"])),
+            Some("--no-credits")
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--model", "opus", "--allow-credits"])),
+            Some("--allow-credits")
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--conversation", "c-1", "--pdd-help"])),
+            Some("--pdd-help")
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--full-auto", "--", "--account", "team-a"])),
+            None
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--", "--no-credits"])),
+            None
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--print", "--account-id", "123"])),
+            None
+        );
+
+        assert_eq!(
+            format_wrapper_flag_hint("codex", "--account <label>"),
+            "Hint: put --account <label> right after pdd codex, before codex flags."
+        );
+        assert_eq!(
+            format_wrapper_flag_hint("claude", "--no-credits"),
+            "Hint: put --no-credits right after pdd claude, before claude flags."
+        );
+        assert_eq!(
+            format_wrapper_flag_hint("agy", "--pdd-help"),
+            "Hint: put --pdd-help right after pdd agy, before agy flags."
+        );
+
+        // Standalone mode consumes `--` after leading flags when followed by a known option;
+        // tokens after that consumed separator must NOT be treated as misplaced flags.
+        let standalone_sep = parse_wrapper_leading_args(
+            &s(&["--no-credits", "--", "--account", "team-a"]),
+            |tok| tok == "--account",
+            "missing",
+            "missing",
+            "invalid_args",
+            2,
+            WrapperInvocation::Standalone,
+        )
+        .unwrap();
+        assert_eq!(standalone_sep.rest_args(), &s(&["--account", "team-a"]));
+        assert_eq!(standalone_sep.misplaced_wrapper_flag(), None);
+
+        // Leading flag followed by tool flags with no misplaced wrapper flag produces None.
+        let leading_only = parse_wrapper_leading_args(
+            &s(&["--account", "team-a", "--full-auto"]),
+            |_| false,
+            "missing",
+            "missing",
+            "invalid_args",
+            2,
+            WrapperInvocation::Subcommand,
+        )
+        .unwrap();
+        assert_eq!(leading_only.misplaced_wrapper_flag(), None);
+
+        // Leading flag followed by tool flags AND another wrapper flag detects the misplaced one.
+        let mixed = parse_wrapper_leading_args(
+            &s(&["--no-credits", "--full-auto", "--account=secret"]),
+            |_| false,
+            "missing",
+            "missing",
+            "invalid_args",
+            2,
+            WrapperInvocation::Subcommand,
+        )
+        .unwrap();
+        assert_eq!(mixed.misplaced_wrapper_flag(), Some("--account <label>"));
+
+        let mut buf = Vec::new();
+        write_misplaced_wrapper_flag_hint(
+            &mut buf,
+            "codex",
+            Some("--account <label>"),
+            0,
+            None,
+            None,
+        );
+        assert!(buf.is_empty(), "exit 0 must not print hint");
+
+        write_misplaced_wrapper_flag_hint(
+            &mut buf,
+            "codex",
+            Some("--account <label>"),
+            127,
+            Some("ENOENT"),
+            None,
+        );
+        assert!(buf.is_empty(), "spawn error must not print hint");
+
+        write_misplaced_wrapper_flag_hint(
+            &mut buf,
+            "codex",
+            Some("--account <label>"),
+            130,
+            None,
+            Some("SIGINT"),
+        );
+        assert!(buf.is_empty(), "signal exit must not print hint");
+
+        write_misplaced_wrapper_flag_hint(
+            &mut buf,
+            "codex",
+            Some("--account <label>"),
+            2,
+            None,
+            None,
+        );
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "Hint: put --account <label> right after pdd codex, before codex flags.\n"
         );
     }
 }

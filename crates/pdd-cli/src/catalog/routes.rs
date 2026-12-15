@@ -447,8 +447,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd accounts [--json]", description: "List Cloud accounts by provider with quota left, reset credits, Prompt Interpreter access, and pending invites." }],
+        options: &[OptionSpec::flag("--verify"), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd accounts [--verify] [--json]", description: "List Cloud seats. Use --verify for a live quota and sign-in check." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -461,8 +461,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd accounts list [--json]", description: "List Cloud accounts by provider with quota left, reset credits, Prompt Interpreter access, and pending invites." }],
+        options: &[OptionSpec::flag("--verify"), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd accounts list [--verify] [--json]", description: "List Cloud seats. Use --verify for a live quota and sign-in check." }],
         hidden_forms: &[],
     },
     RouteSpec {

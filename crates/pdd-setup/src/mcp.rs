@@ -687,7 +687,10 @@ where
 
         if !opts.yes {
             if !opts.interactive {
-                let _ = writeln!(stdout, "PDD MCP registration skipped. No config change.");
+                let _ = writeln!(
+                    stdout,
+                    "PDD MCP registration skipped in non-interactive mode. No config change. Run `pdd setup --yes` to apply these MCP config updates."
+                );
                 return if had_error { 1 } else { 0 };
             }
             let target_label = if changes.len() == 1 {

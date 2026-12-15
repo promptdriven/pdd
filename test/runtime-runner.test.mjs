@@ -172,20 +172,24 @@ exit 0
 test('refreshManagedRuntimeClient fails open offline without breaking existing managed copy', t => {
   const work = makeTmp(t);
   const managedHome = join(work, 'managed');
-  const packageRoot = join(work, 'package');
+  const pkgRoot = join(work, 'pkg');
   const existing = join(managedHome, 'current', 'node_modules', '@promptdriven', 'runtime-client');
   writeFakeClient(existing, '2.3.0');
-  writeFakeClient(join(packageRoot, 'node_modules', '@promptdriven', 'runtime-client'), '2.2.0');
+  writeFakeClient(join(pkgRoot, 'node_modules', '@promptdriven', 'runtime-client'), '2.2.0');
 
   const failingNpm = join(work, 'fail-npm');
   writeFileSync(failingNpm, '#!/bin/sh\necho "ENOTFOUND registry.npmjs.org" >&2\nexit 1\n');
   chmodSync(failingNpm, 0o755);
 
-  const env = { PDD_RUNTIME_CLIENT_HOME: managedHome, PDD_PACKAGE_ROOT: packageRoot };
-  const outcome = refreshManagedRuntimeClient({ env: { ...process.env, ...env, PDD_NPM_BIN: failingNpm } });
+  const env = { PDD_PACKAGE_ROOT: pkgRoot, PDD_RUNTIME_CLIENT_HOME: managedHome };
+  const outcome = refreshManagedRuntimeClient({
+    env: { ...process.env, ...env, PDD_NPM_BIN: failingNpm },
+  });
   assert.equal(outcome.ok, false);
   assert.equal(outcome.active?.version, '2.3.0');
-  assert.equal(resolveRuntimeClientLocation(env)?.version, '2.3.0');
+  const active = resolveRuntimeClientLocation(env);
+  assert.equal(active?.dir, existing);
+  assert.equal(active?.version, '2.3.0');
 });
 
 test('installCompiledScenarioOverlay serves compiled v1 JSON read-only and restores fs cleanly', t => {

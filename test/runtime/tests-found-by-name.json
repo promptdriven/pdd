@@ -1,0 +1,56 @@
+{
+  "entry_path": "prompts/cli/test-selection.prompt.md",
+  "initial_world": {"unexpected_io": []},
+  "simulation": {
+    "fs.read": {
+      "action": "fixture.lookup",
+      "cases": [{"args": {"path": "tests/settings.json"}, "result": {"text": "{\"theme\":\"dark\"}", "content": "{\"theme\":\"dark\"}"}}]
+    },
+    "git.diff": "port.write(/unexpected_io)",
+    "source.capture": "port.write(/unexpected_io)",
+    "workspace.allows_path": "port.write(/unexpected_io)"
+  },
+  "steps": [
+    {
+      "id": "match-filename-and-variant",
+      "op": "matchTests",
+      "input": {
+        "story_paths": ["user_stories/phone/p17.md"],
+        "files": ["tests/p17.json", "runtime/tests/p17.edge.json", "tests/fixtures/p17.json", "tests/settings.json"],
+        "root": "/work"
+      },
+      "checks": {
+        "1": [
+          ["result", "/tests", "count", 2],
+          ["result", "/tests/0/path", "=", "runtime/tests/p17.edge.json"],
+          ["result", "/tests/1/path", "=", "tests/p17.json"]
+        ],
+        "3": [["result", "/orphans", "=", []]]
+      }
+    },
+    {
+      "id": "deduplicate-and-report-unmatched-selectors",
+      "op": "selectTests",
+      "input": {
+        "found": {
+          "tests": [{"path": "tests/ledger.json", "story": "ledger", "story_path": "user_stories/ledger.md", "files": ["tests/ledger.json"]}],
+          "untested": [
+            {
+              "story": "p17",
+              "story_path": "user_stories/phone/p17.md",
+              "line": "user_stories/phone/p17.md has no test: expected tests/p17.json (or p17.json in any test or tests folder)."
+            }
+          ],
+          "orphans": []
+        },
+        "words": ["p17", "nope", "tests/ledger.json", "./tests/ledger.json"],
+        "native": false
+      },
+      "checks": {
+        "2": [["result", "/untested", "count", 1], ["result", "/unknown", "=", ["nope"]]],
+        "4": [["result", "/unknown", "=", ["nope"]]],
+        "5": [["result", "/selected", "count", 1], ["result", "/selected/0/path", "=", "tests/ledger.json"]]
+      }
+    }
+  ]
+}

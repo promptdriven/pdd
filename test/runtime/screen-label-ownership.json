@@ -1,0 +1,244 @@
+{
+  "entry_path": "prompts/cli/screen-compare.prompt.md",
+  "simulation": {
+    "fs.read": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "prompts/views/ready.ui.svg"},
+          "result": {
+            "text": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 400\"><rect id=\"ready-box\" x=\"10\" y=\"10\" width=\"180\" height=\"110\"/><text x=\"20\" y=\"40\">READY</text></svg>",
+            "content": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 400\"><rect id=\"ready-box\" x=\"10\" y=\"10\" width=\"180\" height=\"110\"/><text x=\"20\" y=\"40\">READY</text></svg>"
+          }
+        },
+        {
+          "args": {"path": "prompts/views/global.ui.svg"},
+          "result": {
+            "text": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 400\"><text x=\"20\" y=\"40\">READY</text></svg>",
+            "content": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 400\"><text x=\"20\" y=\"40\">READY</text></svg>"
+          }
+        }
+      ]
+    },
+    "browser.snapshot": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "prompts/views/ready.ui.svg"},
+          "result": {
+            "parts": [
+              {
+                "kind": "id",
+                "value": "ready-box",
+                "node": 1,
+                "ancestors": [],
+                "box": {"x": 10, "y": 10, "width": 180, "height": 110},
+                "visible": true
+              },
+              {
+                "kind": "text",
+                "value": "READY",
+                "node": 2,
+                "ancestors": [1],
+                "box": {"x": 20, "y": 20, "width": 60, "height": 20},
+                "visible": true
+              }
+            ]
+          }
+        },
+        {
+          "args": {"path": "prompts/views/global.ui.svg"},
+          "result": {
+            "parts": [
+              {
+                "kind": "text",
+                "value": "READY",
+                "node": 2,
+                "ancestors": [],
+                "box": {"x": 20, "y": 20, "width": 60, "height": 20},
+                "visible": true
+              }
+            ]
+          }
+        },
+        {
+          "args": {"url": "http://127.0.0.1:4173/outside"},
+          "result": {
+            "parts": [
+              {
+                "kind": "id",
+                "value": "ready-box",
+                "node": 1,
+                "ancestors": [],
+                "box": {"x": 10, "y": 10, "width": 180, "height": 110},
+                "visible": true
+              },
+              {
+                "kind": "text",
+                "value": "READY",
+                "node": 3,
+                "ancestors": [],
+                "box": {"x": 220, "y": 20, "width": 60, "height": 20},
+                "visible": true
+              }
+            ]
+          }
+        },
+        {
+          "args": {"url": "http://127.0.0.1:4173/nested"},
+          "result": {
+            "parts": [
+              {
+                "kind": "id",
+                "value": "ready-box",
+                "node": 1,
+                "ancestors": [],
+                "box": {"x": 10, "y": 10, "width": 180, "height": 110},
+                "visible": true
+              },
+              {
+                "kind": "text",
+                "value": "READY",
+                "node": 2,
+                "ancestors": [1],
+                "box": {"x": 20, "y": 20, "width": 60, "height": 20},
+                "visible": true
+              }
+            ]
+          }
+        },
+        {
+          "args": {"url": "http://127.0.0.1:4173/own-text"},
+          "result": {
+            "parts": [
+              {
+                "kind": "id",
+                "value": "ready-box",
+                "node": 1,
+                "ancestors": [],
+                "box": {"x": 10, "y": 10, "width": 180, "height": 110},
+                "visible": true
+              },
+              {
+                "kind": "text",
+                "value": "READY",
+                "node": 1,
+                "ancestors": [],
+                "box": {"x": 20, "y": 20, "width": 60, "height": 20},
+                "visible": true
+              }
+            ]
+          }
+        },
+        {
+          "args": {"url": "http://127.0.0.1:4173/hidden"},
+          "result": {
+            "parts": [
+              {
+                "kind": "id",
+                "value": "ready-box",
+                "node": 1,
+                "ancestors": [],
+                "box": {"x": 10, "y": 10, "width": 180, "height": 110},
+                "visible": true
+              },
+              {
+                "kind": "text",
+                "value": "READY",
+                "node": 2,
+                "ancestors": [1],
+                "box": {"x": 20, "y": 20, "width": 60, "height": 20},
+                "visible": false
+              },
+              {
+                "kind": "text",
+                "value": "READY",
+                "node": 3,
+                "ancestors": [],
+                "box": {"x": 220, "y": 20, "width": 60, "height": 20},
+                "visible": true
+              }
+            ]
+          }
+        },
+        {
+          "args": {"url": "http://127.0.0.1:4173/global"},
+          "result": {
+            "parts": [
+              {
+                "kind": "text",
+                "value": "READY",
+                "node": 2,
+                "ancestors": [],
+                "box": {"x": 20, "y": 20, "width": 60, "height": 20},
+                "visible": true
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "outside-copy-does-not-match",
+      "op": "compare_screen",
+      "input": {
+        "url": "http://127.0.0.1:4173/outside",
+        "drawing_path": "prompts/views/ready.ui.svg",
+        "cwd": "/work",
+        "look": false,
+        "full_page": false
+      },
+      "checks": {"1": [["result", "/passed", "=", false], ["result", "/rows/0/status", "=", "pass"], ["result", "/rows/1/status", "=", "missing"]]}
+    },
+    {
+      "id": "descendant-matches",
+      "op": "compare_screen",
+      "input": {
+        "url": "http://127.0.0.1:4173/nested",
+        "drawing_path": "prompts/views/ready.ui.svg",
+        "cwd": "/work",
+        "look": false,
+        "full_page": false
+      },
+      "checks": {"2": [["result", "/passed", "=", true], ["result", "/rows/1/status", "=", "pass"]]}
+    },
+    {
+      "id": "own-text-matches",
+      "op": "compare_screen",
+      "input": {
+        "url": "http://127.0.0.1:4173/own-text",
+        "drawing_path": "prompts/views/ready.ui.svg",
+        "cwd": "/work",
+        "look": false,
+        "full_page": false
+      },
+      "checks": {"2": [["result", "/passed", "=", true], ["result", "/rows/1/status", "=", "pass"]]}
+    },
+    {
+      "id": "hidden-owned-text-stays-hidden",
+      "op": "compare_screen",
+      "input": {
+        "url": "http://127.0.0.1:4173/hidden",
+        "drawing_path": "prompts/views/ready.ui.svg",
+        "cwd": "/work",
+        "look": false,
+        "full_page": false
+      },
+      "checks": {"3": [["result", "/passed", "=", false], ["result", "/rows/1/status", "=", "hidden"]]}
+    },
+    {
+      "id": "unowned-reference-matches-globally",
+      "op": "compare_screen",
+      "input": {
+        "url": "http://127.0.0.1:4173/global",
+        "drawing_path": "prompts/views/global.ui.svg",
+        "cwd": "/work",
+        "look": false,
+        "full_page": false
+      },
+      "checks": {"4": [["result", "/passed", "=", true], ["result", "/rows/0/status", "=", "pass"]]}
+    }
+  ]
+}
