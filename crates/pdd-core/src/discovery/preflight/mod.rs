@@ -440,7 +440,7 @@ pub fn standalone_prompt_problems(
     if let Some(problem) = frontmatter_problem(&prompt, frontmatter) {
         return vec![problem];
     }
-    if frontmatter.kind.as_deref() == Some("native-only") {
+    if prompt.native_only() {
         return Vec::new();
     }
     let mut findings = calls_problems(root, visible_set, &prompt, cache, workspace, None, true);
@@ -786,7 +786,7 @@ fn prompt_schema_refusals_visit(
         if let Some(problem) = frontmatter_problem(&current, frontmatter) {
             return Ok(vec![problem]);
         }
-        frontmatter.kind.as_deref() == Some("native-only")
+        current.native_only()
     } else {
         current.native_only() || current.is_frontmatter()
     };

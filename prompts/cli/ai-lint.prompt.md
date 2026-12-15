@@ -57,7 +57,7 @@ Provider resolution picks from `auto` (default), personal CLIs (`codex`, `claude
 4. Installed personal CLI (`codex`, `claude`, `gemini`).
 5. Friendly `unavailable` advisory with exit `0`.
 
-Select `agy` or a Cloud provider explicitly.
+Select `agy` or a Cloud provider explicitly. Both `--provider agy` and `--agent agy` run one non-interactive, read-only review per request with MCP disabled.
 
 Reviewers run in the real repository root with read-only tools (`Read`, `Glob`, `Grep` for Claude; `--sandbox read-only` for Codex; plan mode for Gemini) and scrubbed child environments, unwrapping provider envelopes cleanly. Cache files live strictly outside user repos in the first available folder of `PDD_CACHE_DIR/lint`, `XDG_CACHE_HOME/pdd/lint`, `PDD_STATE_DIR/cache/lint`, or `~/.cache/pdd/lint` (`0700` dir, `0600` files, pruned past 30 days or 500 entries, keyed on the rendered Pass-1 prompt, provider, mode, model, and linked file hashes). Hidden host-plumbing modes (`--ai-emit-pack`, `--ai-emit-verify`, `--ai-apply`) remain supported.
 

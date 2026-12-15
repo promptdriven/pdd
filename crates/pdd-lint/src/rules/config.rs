@@ -18,6 +18,20 @@ fn rule_id_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").expect("valid regex"))
 }
 
+fn canonical_rule(id: &str) -> &str {
+    match id {
+        "compact-scenario-warning" => "patch-null-deletes-key",
+        "contract-missing" => "seed-file-missing",
+        "diff-conflict-marker" => "conflict-marker",
+        "lint-config-invalid" => "pdd-config-invalid",
+        "story-criteria-missing" => "story-missing-criteria",
+        "source-unavailable" => "source-missing",
+        "invalid-predicate" | "compact-scenario-compile" => "invalid-check",
+        "invalid-call-check" | "invalid-contains" => "unsupported-check",
+        _ => id,
+    }
+}
+
 fn is_valid_severity(s: &str) -> bool {
     matches!(s, "off" | "warn" | "error")
 }
@@ -155,8 +169,30 @@ impl ConfigAccumulator {
     }
 
     fn check_verify(&mut self, parsed: &Value) {
-        if parsed.get("verify").is_some() {
-            let verify = parse_verify_config(Some(parsed), "pdd.json");
+        let mut active = parsed.clone();
+        for (section, key) in [("verify", "formal_targets"), ("formal", "target_files")] {
+            if active
+                .get_mut(section)
+                .and_then(Value::as_object_mut)
+                .and_then(|obj| obj.remove(key))
+                .is_some()
+            {
+                self.config_errors.push(RawFinding::new(
+                    "pdd.json",
+                    1,
+                    0,
+                    "retired-verify-key",
+                    "project config",
+                    "warn",
+                    format!("The retired setting {section}.{key} cannot establish code coverage."),
+                    Some(format!(
+                        "Remove {section}.{key} and run production code from the test"
+                    )),
+                ));
+            }
+        }
+        if active.get("verify").is_some() {
+            let verify = parse_verify_config(Some(&active), "pdd.json");
             for error in verify.errors() {
                 self.add_config_error("pdd.json", error.clone());
             }
@@ -183,7 +219,7 @@ impl ConfigAccumulator {
                 .map(|item| {
                     item.as_str()
                         .filter(|id| rule_id_re().is_match(id))
-                        .map(str::to_owned)
+                        .map(|id| canonical_rule(id).to_owned())
                 })
                 .collect()
         });
@@ -194,6 +230,13 @@ impl ConfigAccumulator {
             );
             HashSet::new()
         })
+    }
+
+    fn merge_ignore(&mut self, value: &Value, source_path: &str) {
+        if let Some(ignore) = value.get("ignore") {
+            let ids = self.read_rule_ids(ignore, "ignore", source_path);
+            self.disabled_rules.extend(ids);
+        }
     }
 
     fn merge_section(&mut self, raw_lint: &Value, source_path: &str) {
@@ -213,8 +256,10 @@ impl ConfigAccumulator {
             }
         }
 
+        self.merge_ignore(raw_lint, source_path);
         if let Some(value) = obj.get("disable") {
-            self.disabled_rules = self.read_rule_ids(value, "disable", source_path);
+            let ids = self.read_rule_ids(value, "disable", source_path);
+            self.disabled_rules.extend(ids);
         }
         if let Some(value) = obj.get("deny") {
             self.denied_rules = self.read_rule_ids(value, "deny", source_path);
@@ -260,7 +305,7 @@ impl ConfigAccumulator {
                         }
                         if let Some(sev) = sev_val.as_str() {
                             self.rule_severities
-                                .insert(rule_id.clone(), sev.to_string());
+                                .insert(canonical_rule(rule_id).to_owned(), sev.to_string());
                         }
                     }
                 }
@@ -298,6 +343,7 @@ pub fn load_project_lint_config_from_value(value: &Value) -> ProjectLintConfig {
     };
     acc.check_verify(value);
     let raw_lint = if let Some(inner) = obj.get("lint") {
+        acc.merge_ignore(value, "pdd.json");
         if inner.is_null() {
             return acc.finalize(false);
         }
@@ -360,6 +406,7 @@ pub fn load_project_lint_config(root: &Path) -> ProjectLintConfig {
         return acc.finalize(false);
     }
     acc.check_verify(&parsed);
+    acc.merge_ignore(&parsed, "pdd.json");
     if let Some(lint_val) = parsed.get("lint").filter(|v| !v.is_null()) {
         acc.merge_section(lint_val, "pdd.json");
         return acc.finalize(true);
@@ -390,6 +437,7 @@ pub fn load_base_trusted_lint_overrides(
     let mut acc = ConfigAccumulator::default();
     if let Ok(pkg_raw) = git_show(&real_root, &format!("{base_sha}:pdd.json")) {
         if let Ok(parsed) = serde_json::from_str::<Value>(&pkg_raw) {
+            acc.merge_ignore(&parsed, "pdd.json");
             if let Some(lint_val) = parsed
                 .as_object()
                 .and_then(|o| o.get("lint"))

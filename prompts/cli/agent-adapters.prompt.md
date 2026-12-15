@@ -51,7 +51,11 @@ Checks which local agents are installed and signed in, returning `{ id, name, st
 
 **Discovery never spends a model call, never changes host environment variables, and never returns commands, env maps, or raw auth output.**
 
-When `workspace.policy` reports `configured: true`, every agent returns `state: "error"` with `Bounded agent connection is unavailable: packet-only context cannot be established.` and zero subprocesses run. Otherwise it loads definitions, probes read-only `--help` flags (`--sandbox` for Codex; `--safe-mode`, `--tools`, `--permission-prompts` for Claude; `--approval-mode`, `--admin-policy`, `--extensions`, `--allowed-mcp-server-names`, `--output-format` for Gemini), and runs cheap auth checks (`codex login status`, `claude auth status --json`, `agy models`; Gemini stays `available` without claiming `ready`). Each probe is capped at 10 seconds, 128 KiB for help, and 16 KiB for auth.
+When `workspace.policy` reports `configured: true`, every agent returns `state: "error"` with `Bounded agent connection is unavailable: packet-only context cannot be established.` and zero subprocesses run. Otherwise it loads definitions and probes the installed agents.
+
+For read-only lint, Antigravity reads one `stream-json` user event from stdin in `--print` mode and exits on end of input. For a stream, only the successful final result supplies the review. A custom launcher may return the review directly as one JSON object. Use plan mode, the sandbox and disabled slash commands. Deny all MCP tool calls for this session without changing saved settings.
+
+PDD probes read-only `--help` flags (`--sandbox` for Codex; `--safe-mode`, `--tools`, `--permission-prompts` for Claude; `--approval-mode`, `--admin-policy`, `--extensions`, `--allowed-mcp-server-names`, `--output-format` for Gemini), and runs cheap auth checks (`codex login status`, `claude auth status --json`, `agy models`; Gemini stays `available` without claiming `ready`). Each probe is capped at 10 seconds, 128 KiB for help, and 16 KiB for auth.
 
 For example: `cwd` does not exist when probing `codex`, so spawn fails with `ENOENT`; because `cwd` is missing rather than the binary, the adapter reports an error instead of mislabeling `codex` as `not_installed`.
 

@@ -89,7 +89,7 @@ It says no when:
 
 For example: an `integer_relation` node with `9` arguments inside `sum`, or a `checks` entry containing `{"$step": "s1#/id"}`, fails offline with `invalid-check` or `invalid-step-ref` before any test runs.
 
-For HTML check tuples, validate string selectors and selector objects with the same rules. An object needs a lowercase string `tag`. Its optional `attributes` object accepts up to `64` lowercase names with string values, including `id` and `class`. Report malformed selectors with `invalid-check`.
+For HTML check tuples, validate string selectors and selector objects with the same rules. An object needs a lowercase string `tag`. Its optional `attributes` object accepts up to `64` names with string values. Names preserve case and may contain dots, as in `viewBox` and `data-x.y`. Both `id` and `class` are valid. Report malformed selectors with `invalid-check`.
 
 ## Explicit criterion binding
 

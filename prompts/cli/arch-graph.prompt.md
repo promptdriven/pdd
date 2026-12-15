@@ -61,7 +61,7 @@ Edges are emitted only when both endpoints are nodes: `depends_prompt` (`## Depe
 
 For example: `prompts/orders.prompt.md` links `contracts/orders.md#order` on line 18 and again on line 42; the graph has one `contract` node `contracts/orders.md` and one `uses_contract` edge with `anchor: "order"` and `source_line: 18`.
 
-Resolve a boundary contract's Markdown destination relative to `product/plan.md`, including parent segments that stay inside the repository. Read every link in a cell with surrounding text and keep each section anchor. A bare path identifies a repository file. When a cell names several contracts, the graph includes them in cell order and keeps the first one in `contract`. For example, `Uses [LintFinding](../contracts/lint-and-prove.md#lintfinding) in CI` yields `contracts/lint-and-prove.md#lintfinding`.
+Resolve a boundary contract's Markdown destination relative to `product/plan.md`, including parent segments that stay inside the repository. Read every link in a cell with surrounding text and keep each section anchor. A bare path or a Markdown destination starting with `contracts/` identifies a repository file. When a cell names several contracts, the graph includes them in cell order and keeps the first one in `contract`. For example, `Uses [LintFinding](../contracts/lint-and-prove.md#lintfinding) in CI` yields `contracts/lint-and-prove.md#lintfinding`.
 
 ## Building, formatting, and printing the graph
 

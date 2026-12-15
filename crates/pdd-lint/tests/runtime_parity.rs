@@ -585,3 +585,181 @@ fn lint_plans_dunder_test_scenarios() {
         "{output:?}"
     );
 }
+
+#[test]
+fn audit_legacy_config_and_suppressions() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    write(
+        root,
+        "pdd.json",
+        r#"{"verify":{"formal_targets":["src/*.rs"]}}"#,
+    );
+    assert_finding(
+        "retired key",
+        &lint(root),
+        Some(("retired-verify-key", "warn")),
+    );
+    write(
+        root,
+        "prompts/demo.prompt.md",
+        "<<<<<<< HEAD\n=======\n>>>>>>> topic\n",
+    );
+    assert_finding(
+        "unsuppressed conflict",
+        &lint(root),
+        Some(("conflict-marker", "error")),
+    );
+    for cfg in [
+        json!({"ignore":["diff-conflict-marker","retired-verify-key"]}),
+        json!({"lint":{"ignore":["diff-conflict-marker","retired-verify-key"]}}),
+    ] {
+        let mut cfg = cfg;
+        cfg["verify"] = json!({"formal_targets":[]});
+        write(root, "pdd.json", &cfg.to_string());
+        assert_finding("legacy ignore", &lint(root), None);
+    }
+    write(
+        root,
+        "pdd.json",
+        r#"{"verify":{"formal_targets":[],"checks":false},"ignore":["lint-config-invalid"]}"#,
+    );
+    assert_finding(
+        "active key",
+        &lint(root),
+        Some(("pdd-config-invalid", "error")),
+    );
+}
+
+#[test]
+fn audit_drawing_scope_and_native_cap() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    for path in [".pdd/output.ui.svg", "test/fixtures/repo/views/bad.ui.svg"] {
+        write(root, path, "<svg");
+    }
+    write(root, PROMPT_PATH, "# Board\n\n![Internal](../.pdd/output.ui.svg)\n![Sample](../test/fixtures/repo/views/bad.ui.svg)\n");
+    assert_finding("scope", &lint(root), None);
+    write(root, "contracts/data.md", &"x".repeat(65537));
+    write(root,PROMPT_PATH,"# Board\n\n## Dependencies\n- [Data](../contracts/data.md)\n\n<details>\n<summary>Runtime interface</summary>\n\n```json\n{\"kind\":\"native-only\",\"reason\":\"OS access\"}\n```\n</details>\n");
+    assert_finding("native", &lint(root), None);
+}
+
+#[test]
+fn audit_calls_and_selectors() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let scenario = short_scenario(json!(["result", "/status", "=", "ready"]));
+    for suffix in [
+        "\n## Calls to action\n- Buy now\n",
+        "\n## Interface\n| Operation | Calls (monthly) |\n|---|---|\n| render | Click here |\n",
+        "\n## External ports\n- `audit.append` (optional)\n",
+    ] {
+        board(root, &format!("{PROMPT}{suffix}"), &scenario);
+        assert_finding(suffix, &lint(root), None);
+    }
+    for selector in [
+        json!(r#"svg[viewBox="0 0 100 100"][data-x.y="1"]"#),
+        json!({"tag":"svg","attributes":{"viewBox":"0 0 100 100","data-x.y":"1"}}),
+    ] {
+        board(
+            root,
+            PROMPT,
+            &short_scenario(json!(["html_exists", selector])),
+        );
+        assert_finding("selector", &lint(root), None);
+    }
+    board(root,"# Board\n\n## Interface\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| **render** | Object | Object | `audit.append` |\n\n## External ports\n- `audit.append`\n",&scenario);
+    assert_finding(
+        "bold operation",
+        &lint(root),
+        Some(("invalid-simulation-binding", "error")),
+    );
+}
+
+#[test]
+fn audit_story_union_and_exemption() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let mut a = short_scenario(json!(["result", "/status", "contains", "read"]));
+    a["steps"][0]["checks"]["other"] = json!([["result", "/ok", "=", true]]);
+    board(root, PROMPT, &a);
+    write(
+        root,
+        STORY_PATH,
+        "# Board\n\n## Acceptance criteria\n\n1. **read-ready** Ready.\n2. **other** OK.\n",
+    );
+    write(
+        root,
+        "tests/board.extra.json",
+        &short_scenario(json!(["result", "/status", "=", "ready"])).to_string(),
+    );
+    assert_finding("union", &lint(root), None);
+    fs::remove_file(root.join("tests/board.extra.json")).unwrap();
+    assert_finding(
+        "missing sibling",
+        &lint(root),
+        Some(("criterion-needs-exact-check", "error")),
+    );
+    let mut v =
+        v1_scenario(json!({"target":"result","path":"/status","op":"contains","value":"read"}));
+    let other = criterion_content_id("OK.", STORY_PATH);
+    v["check_exemptions"] =
+        json!([{"criterion_id":v["criteria"][0]["id"],"reason":"Checked manually"}]);
+    v["criteria"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":other,"text":"OK."}));
+    v["steps"][0]["checks"].as_array_mut().unwrap().push(
+        json!({"target":"result","path":"/ok","op":"equals","value":true,"criterion_id":other}),
+    );
+    board(root, PROMPT, &v);
+    write(
+        root,
+        STORY_PATH,
+        &format!("# Board\n\n## Acceptance criteria\n\n1. {STORY_TEXT}\n2. OK.\n"),
+    );
+    assert_finding("exempt", &lint(root), Some(("legacy-criteria", "warn")));
+}
+
+#[test]
+fn audit_boundary_paths() {
+    for path in ["contracts/item.md", "../contracts/item.md"] {
+        let rows=pdd_core::graph::product::parse_boundaries(&format!("## Boundaries\n\n| From | To | Contract |\n|---|---|---|\n| A | B | [Item]({path}#item) |\n"));
+        assert_eq!(rows[0].contract.as_deref(), Some("contracts/item.md#item"));
+    }
+}
+
+#[test]
+fn supplemental_checks_do_not_replace_required_companion_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut weak = short_scenario(json!(["result", "/status", "contains", "read"]));
+    board(root, PROMPT, &weak);
+    write(
+        root,
+        "tests/board.extra.json",
+        &short_scenario(json!(["result", "/status", "=", "ready"])).to_string(),
+    );
+    assert_finding(
+        "no exact check in file",
+        &lint(root),
+        Some(("criterion-needs-exact-check", "error")),
+    );
+    fs::remove_file(root.join("tests/board.extra.json")).unwrap();
+    weak["steps"][0]["checks"]["other"] = json!([["result", "/ok", "=", true]]);
+    write(root, TEST_PATH, &weak.to_string());
+    write(root, STORY_PATH, "# Board\n\n## Acceptance criteria\n\n1. **read-ready** Ready.\n2. **other** OK.\n3. **omitted** Missing.\n");
+    write(
+        root,
+        "pdd.json",
+        r#"{"lint":{"disable":["criterion-needs-exact-check"]}}"#,
+    );
+    let result = lint(root);
+    assert_finding(
+        "unrelated gap",
+        &result,
+        Some(("unchecked-criteria", "error")),
+    );
+    assert!(result.1["problems"].to_string().contains("omitted"));
+}

@@ -21,6 +21,9 @@ pub(super) fn parse_html_selector(spec: &ExactJson) -> Result<ExactJson, String>
 
     if let Some(obj) = spec.as_object() {
         let name = TAG_OBJ_RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9:_-]*$").expect("valid"));
+        static ATTRIBUTE_NAME: OnceLock<Regex> = OnceLock::new();
+        let attribute = ATTRIBUTE_NAME
+            .get_or_init(|| Regex::new(r"^[A-Za-z_:][A-Za-z0-9_.:-]*$").expect("valid"));
         let valid_tag = obj
             .get("tag")
             .and_then(ExactJson::as_str)
@@ -30,11 +33,11 @@ pub(super) fn parse_html_selector(spec: &ExactJson) -> Result<ExactJson, String>
                 attrs.len() <= MAX_HTML_ATTRIBUTES
                     && attrs
                         .iter()
-                        .all(|(key, value)| name.is_match(key) && value.as_str().is_some())
+                        .all(|(key, value)| attribute.is_match(key) && value.as_str().is_some())
             })
         });
         if !valid_tag || !valid_attributes || obj.keys().any(|k| k != "tag" && k != "attributes") {
-            return Err(format!("An HTML selector object needs a lowercase string tag and may include up to {MAX_HTML_ATTRIBUTES} attributes with lowercase names and string values."));
+            return Err(format!("An HTML selector object needs a lowercase string tag and may include up to {MAX_HTML_ATTRIBUTES} attributes with valid names and string values."));
         }
         return Ok(spec.clone());
     }

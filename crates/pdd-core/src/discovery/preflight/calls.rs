@@ -346,7 +346,7 @@ pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
     let details_close_re =
         DETAILS_CLOSE_RE.get_or_init(|| Regex::new(r"(?i)^ {0,3}</details\s*>$").expect("re"));
     let calls_section_re = CALLS_SECTION_RE
-        .get_or_init(|| Regex::new(r"(?i)^(?:(?:peer|child|prompt)\s+)?calls\b").expect("re"));
+        .get_or_init(|| Regex::new(r"(?i)^(?:(?:peer|child|prompt)\s+)?calls$").expect("re"));
     let calls_from_re = CALLS_FROM_RE.get_or_init(|| {
         Regex::new(r"(?i)^(?:(?:peer|child|prompt)[ \t]+)?calls[ \t]+from[ \t]+`?([A-Za-z_][A-Za-z0-9_-]*)`?$").expect("re")
     });
@@ -392,7 +392,7 @@ pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
             let title = cap[2].trim().to_ascii_lowercase();
             in_calls_list_indent = None;
             calls_table_col = None;
-            if calls_section_re.is_match(&title) {
+            if calls_section_re.is_match(&title) || calls_from_re.is_match(&title) {
                 section_kind = Some("calls");
                 section_level = level;
                 explicit_peer = !title.starts_with("calls");
@@ -478,8 +478,16 @@ pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
                             parse_calls_table_cell(cell, line_no, &mut entries);
                             let source = table_operation_col.and_then(|col| cells.get(col));
                             for call in &mut entries[previous..] {
-                                call.source_operation =
-                                    source.map(|op| op.trim_matches('`').to_owned());
+                                call.source_operation = source.map(|op| {
+                                    let op = op
+                                        .strip_prefix("**")
+                                        .and_then(|s| s.strip_suffix("**"))
+                                        .or_else(|| {
+                                            op.strip_prefix("__").and_then(|s| s.strip_suffix("__"))
+                                        })
+                                        .unwrap_or(op);
+                                    op.trim().trim_matches('`').to_owned()
+                                });
                                 if !call.valid {
                                     let operation = call.raw.trim_matches('`');
                                     if local_operations

@@ -258,14 +258,11 @@ fn boundary_contracts_keep_order_anchors_and_plan_relative_links() {
     let rows = parse_boundaries(plan);
     assert_eq!(
         rows[0].contract.as_deref(),
-        Some("product/contracts/order.md#record")
+        Some("contracts/order.md#record")
     );
     assert_eq!(
         rows[0].contracts,
-        [
-            "product/contracts/order.md#record",
-            "contracts/status.md#ready"
-        ]
+        ["contracts/order.md#record", "contracts/status.md#ready"]
     );
     assert_eq!(rows[1].contract.as_deref(), Some("contracts/legacy.md"));
     assert!(rows[1].contracts.is_empty());

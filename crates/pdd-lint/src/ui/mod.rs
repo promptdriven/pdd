@@ -189,6 +189,9 @@ pub(crate) fn collect_svg_layout_findings_with_drawings(
             .collect(),
     };
 
+    let excluded = |path: &str| {
+        pdd_core::graph::facts::is_fixture_dir(path) || path.split('/').any(|part| part == ".pdd")
+    };
     for prompt in &target_prompts {
         let Ok(raw_prompt) = read_repo_file(prompt, &policy) else {
             continue;
@@ -215,6 +218,9 @@ pub(crate) fn collect_svg_layout_findings_with_drawings(
             continue;
         }
         for (drawing, line_no) in resolved_by_drawing {
+            if excluded(&drawing) {
+                continue;
+            }
             let in_repo = !drawing.is_empty() && drawing != ".." && !drawing.starts_with("../");
             if in_repo {
                 validated_drawings.insert(drawing.clone());
@@ -284,7 +290,10 @@ pub(crate) fn collect_svg_layout_findings_with_drawings(
     }
 
     for drawing in drawing_paths {
-        if !allowed_set.contains(drawing) || !validated_drawings.insert(drawing.clone()) {
+        if excluded(drawing)
+            || !allowed_set.contains(drawing)
+            || !validated_drawings.insert(drawing.clone())
+        {
             continue;
         }
         if let DrawingCheck::Err {
