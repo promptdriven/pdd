@@ -4,26 +4,38 @@
 //! redacting subprocess runner. No other `pdd` command reaches this module.
 
 use crate::client::auth::{read_gh_token, resolve_runtime_state_dir, runtime_origin, sha256_hex};
+use crate::manager::{
+    resolve_runtime_client, ResolveOptions, RESOLVED_RUNTIME_CLIENT_DIR_ENV,
+    RESOLVED_RUNTIME_CLIENT_SOURCE_ENV,
+};
+use crate::runners::{
+    collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_BRIDGE,
+};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::{redact_json_value, redact_secrets, remember_secret};
-use serde_json::Value;
+use pdd_infra::subprocess::{is_executable_file, lookup_env_ci, lookup_path_env};
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 pub const MIN_NODE_MAJOR: u64 = 22;
+pub const MIN_NODE_MINOR: u64 = 16;
+pub const NODE_EXEC_PATH_ENV: &str = "PDD_NODE_EXEC_PATH";
 pub const NODE_REQUIRED_MESSAGE: &str =
-    "Client JIT requires Node.js 22+ (regular pdd commands do not need Node).";
+    "Client JIT requires Node.js >= 22.16.0 (offline Rust commands such as lint, draw, status, and prove run without Node).";
 pub const BRIDGE_PATH_ENV: &str = "PDD_JIT_BRIDGE_PATH";
 pub const BRIDGE_RELATIVE_PATH: &str = "runtime-jit/bridge.mjs";
+pub const COMPILED_SCENARIOS_FILE_ENV: &str = "PDD_COMPILED_SCENARIOS_FILE";
 pub const BRIDGE_OVERRIDE_MISSING_MESSAGE: &str = "PDD_JIT_BRIDGE_PATH does not name a file.";
 pub const BRIDGE_NOT_FOUND_MESSAGE: &str =
     "Client JIT host not found. Install @promptdriven/pdd from npm or set PDD_JIT_BRIDGE_PATH.";
-const EXE_ANCESTOR_LEVELS: usize = 5;
+const EXE_ANCESTOR_LEVELS: usize = 8;
 const NODE_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,32 +147,28 @@ pub fn parse_node_version(text: &str) -> Option<(u64, u64, u64)> {
 }
 
 pub fn node_version_supported(text: &str) -> bool {
-    parse_node_version(text).is_some_and(|(major, _, _)| major >= MIN_NODE_MAJOR)
+    parse_node_version(text).is_some_and(|(major, minor, _)| {
+        major > MIN_NODE_MAJOR || (major == MIN_NODE_MAJOR && minor >= MIN_NODE_MINOR)
+    })
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
+fn node_exec_path_candidate(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let raw = lookup_env_ci(env, NODE_EXEC_PATH_ENV)?.trim();
+    if raw.is_empty() {
+        return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
+    let path = PathBuf::from(raw);
+    if path.is_absolute() && is_executable_file(&path) {
+        Some(path)
+    } else {
+        None
     }
 }
 
-/// Walk the absolute entries of the caller's `PATH` in order, without a shell.
-pub fn find_node(env: &BTreeMap<String, String>) -> Option<PathBuf> {
-    let path_var = env.get("PATH")?;
+fn find_node_on_path(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let path_var = lookup_path_env(env)?;
     let names: &[&str] = if cfg!(windows) {
-        &["node.exe", "node"]
+        &["node.exe", "node.cmd", "node"]
     } else {
         &["node"]
     };
@@ -176,6 +184,20 @@ pub fn find_node(env: &BTreeMap<String, String>) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Find a supported Node.js executable via `PDD_NODE_EXEC_PATH` first, then walk the
+/// absolute entries of the caller's `PATH`/`Path` in order, without a shell.
+pub fn find_node(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    if let Some(candidate) = node_exec_path_candidate(env) {
+        if node_version_output(&candidate, env)
+            .as_deref()
+            .is_some_and(node_version_supported)
+        {
+            return Some(candidate);
+        }
+    }
+    find_node_on_path(env)
 }
 
 fn node_version_output(node: &Path, env: &BTreeMap<String, String>) -> Option<String> {
@@ -209,16 +231,30 @@ fn node_version_output(node: &Path, env: &BTreeMap<String, String>) -> Option<St
 }
 
 pub fn check_node(env: &BTreeMap<String, String>) -> NodeCheck {
-    let Some(path) = find_node(env) else {
-        return NodeCheck::Missing;
-    };
-    let Some(version) = node_version_output(&path, env) else {
-        return NodeCheck::Missing;
-    };
-    if node_version_supported(&version) {
-        NodeCheck::Supported { path, version }
-    } else {
-        NodeCheck::TooOld { version }
+    let mut override_too_old: Option<String> = None;
+    if let Some(candidate) = node_exec_path_candidate(env) {
+        if let Some(version) = node_version_output(&candidate, env) {
+            if node_version_supported(&version) {
+                return NodeCheck::Supported {
+                    path: candidate,
+                    version,
+                };
+            }
+            override_too_old = Some(version);
+        }
+    }
+    if let Some(path) = find_node_on_path(env) {
+        if let Some(version) = node_version_output(&path, env) {
+            return if node_version_supported(&version) {
+                NodeCheck::Supported { path, version }
+            } else {
+                NodeCheck::TooOld { version }
+            };
+        }
+    }
+    match override_too_old {
+        Some(version) => NodeCheck::TooOld { version },
+        None => NodeCheck::Missing,
     }
 }
 
@@ -252,6 +288,16 @@ pub fn locate_bridge(
             return BridgeLocation::Found(candidate);
         }
     }
+    if let Some(env_root) = env
+        .get("PDD_PACKAGE_ROOT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let candidate = Path::new(env_root).join(BRIDGE_RELATIVE_PATH);
+        if candidate.is_file() {
+            return BridgeLocation::Found(candidate);
+        }
+    }
     if let Some(exe) = current_exe {
         let exe = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
         for dir in exe.ancestors().skip(1).take(EXE_ANCESTOR_LEVELS) {
@@ -262,6 +308,71 @@ pub fn locate_bridge(
         }
     }
     BridgeLocation::NotFound
+}
+
+/// Resolve `runtime-jit/bridge.mjs`, falling back to materializing the embedded copy when
+/// running from a standalone binary with no sibling `runtime-jit/` directory.
+/// An explicit `PDD_JIT_BRIDGE_PATH` override stays fail-closed, and the working repository is
+/// never searched.
+pub fn resolve_bridge(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    package_root: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> BridgeLocation {
+    match locate_bridge(env, cwd, package_root, current_exe) {
+        BridgeLocation::Found(path) => BridgeLocation::Found(path),
+        BridgeLocation::OverrideMissing => BridgeLocation::OverrideMissing,
+        BridgeLocation::NotFound => match materialize_embedded_runner(env, RUNNER_BRIDGE) {
+            Ok(path) => BridgeLocation::Found(path),
+            Err(_) => BridgeLocation::NotFound,
+        },
+    }
+}
+
+struct TempOverlayFile {
+    path: PathBuf,
+}
+
+impl TempOverlayFile {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempOverlayFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn write_compiled_scenarios_temp_file(
+    compiled: &Map<String, Value>,
+) -> io::Result<TempOverlayFile> {
+    let nonce: String = Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(12)
+        .collect();
+    let path = std::env::temp_dir().join(format!(
+        "pdd-jit-scenarios-{}-{nonce}.json",
+        std::process::id()
+    ));
+    let bytes = serde_json::to_vec(compiled).unwrap_or_else(|_| b"{}".to_vec());
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    if let Err(err) = file.write_all(&bytes) {
+        let _ = fs::remove_file(&path);
+        return Err(err);
+    }
+    Ok(TempOverlayFile { path })
 }
 
 /// The repository root: the canonical Git root of `cwd`, else the canonical `cwd`.
@@ -338,7 +449,7 @@ pub fn run_jit(req: &JitRequest, opts: &JitRunOptions<'_>) -> i32 {
             return 2;
         }
     };
-    let bridge = match locate_bridge(opts.env, opts.cwd, opts.package_root, opts.current_exe) {
+    let bridge = match resolve_bridge(opts.env, opts.cwd, opts.package_root, opts.current_exe) {
         BridgeLocation::Found(path) => path,
         BridgeLocation::OverrideMissing => {
             write_err(&format!("{BRIDGE_OVERRIDE_MISSING_MESSAGE}\n"));
@@ -379,7 +490,7 @@ pub fn run_jit(req: &JitRequest, opts: &JitRunOptions<'_>) -> i32 {
     }
 
     let root = workspace_root(opts.cwd);
-    let env = child_env(
+    let mut env = child_env(
         req,
         opts.env,
         &root,
@@ -387,6 +498,52 @@ pub fn run_jit(req: &JitRequest, opts: &JitRunOptions<'_>) -> i32 {
         runtime_url.as_deref(),
         token.as_deref(),
     );
+    if !opts
+        .env
+        .get("PDD_RUNTIME_CLIENT_PATH")
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        let allow_first_run_install =
+            !req.offline && matches!(req.command, JitCommand::Test | JitCommand::Compile);
+        if let Ok(resolved) = resolve_runtime_client(&ResolveOptions {
+            env: opts.env,
+            cwd: opts.cwd,
+            package_root: opts.package_root,
+            current_exe: opts.current_exe,
+            allow_first_run_install,
+        }) {
+            env.insert(
+                RESOLVED_RUNTIME_CLIENT_DIR_ENV.to_string(),
+                resolved.dir.to_string_lossy().into_owned(),
+            );
+            env.insert(
+                RESOLVED_RUNTIME_CLIENT_SOURCE_ENV.to_string(),
+                resolved.source.as_str().to_string(),
+            );
+        }
+    }
+    let _overlay_guard = if matches!(
+        req.command,
+        JitCommand::Test | JitCommand::Compile | JitCommand::Status
+    ) {
+        let compiled = collect_compiled_scenarios_for_root(&root);
+        if compiled.is_empty() {
+            None
+        } else {
+            match write_compiled_scenarios_temp_file(&compiled) {
+                Ok(guard) => {
+                    env.insert(
+                        COMPILED_SCENARIOS_FILE_ENV.to_string(),
+                        guard.path().to_string_lossy().into_owned(),
+                    );
+                    Some(guard)
+                }
+                Err(_) => None,
+            }
+        }
+    } else {
+        None
+    };
     let spawned = Command::new(&node)
         .arg(&bridge)
         .arg(req.command.as_str())
@@ -445,9 +602,14 @@ mod tests {
 
     #[test]
     fn node_versions() {
-        assert_eq!(parse_node_version("v22.14.0\n"), Some((22, 14, 0)));
+        assert_eq!(parse_node_version("v22.16.0\n"), Some((22, 16, 0)));
         assert_eq!(parse_node_version("22.0.0"), Some((22, 0, 0)));
-        assert!(node_version_supported("v22.14.0"));
+        assert!(!node_version_supported("v22.0.0"));
+        assert!(!node_version_supported("v22.14.0"));
+        assert!(!node_version_supported("v22.15.9"));
+        assert!(node_version_supported("v22.16.0"));
+        assert!(node_version_supported("v22.18.1"));
+        assert!(node_version_supported("v23.0.0"));
         assert!(node_version_supported("v24.1.3"));
         assert!(!node_version_supported("v18.0.0"));
         assert!(!node_version_supported("v21.99.99"));
@@ -488,28 +650,126 @@ mod tests {
     #[test]
     fn node_check_reads_version_from_path() {
         let old = tempdir().unwrap();
-        fake_node(old.path(), "v18.0.0");
+        fake_node(old.path(), "v22.15.0");
         let new = tempdir().unwrap();
-        fake_node(new.path(), "v22.14.0");
+        fake_node(new.path(), "v22.16.0");
         let mut env = BTreeMap::new();
         env.insert("PATH".to_string(), old.path().display().to_string());
         assert_eq!(
             check_node(&env),
             NodeCheck::TooOld {
-                version: "v18.0.0".to_string()
+                version: "v22.15.0".to_string()
             }
         );
+        // Older Node 22.0-22.15 returns exit 2 cleanly so agents fall back to `pdd test`.
+        let cwd = tempdir().unwrap();
+        let exit = run_jit(
+            &req(JitCommand::Test, false),
+            &JitRunOptions {
+                cwd: cwd.path(),
+                env: &env,
+                package_root: None,
+                current_exe: None,
+            },
+        );
+        assert_eq!(exit, 2);
         // Relative PATH entries are skipped; the first absolute match wins.
         let joined =
             std::env::join_paths(["relative/bin".as_ref(), new.path(), old.path()]).unwrap();
         env.insert("PATH".to_string(), joined.to_string_lossy().into_owned());
         match check_node(&env) {
             NodeCheck::Supported { path, version } => {
-                assert_eq!(version, "v22.14.0");
+                assert_eq!(version, "v22.16.0");
                 assert_eq!(path, new.path().join("node"));
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_exec_path_override_works_without_node_on_path_and_falls_back_cleanly() {
+        let empty = tempdir().unwrap();
+        let old = tempdir().unwrap();
+        fake_node(old.path(), "v18.19.0");
+        let good = tempdir().unwrap();
+        fake_node(good.path(), "v22.16.0");
+        let good_bin = good.path().join("node");
+        let old_bin = old.path().join("node");
+
+        // No Node on PATH, valid Node 22+ via PDD_NODE_EXEC_PATH (with surrounding whitespace).
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), empty.path().display().to_string());
+        env.insert(
+            NODE_EXEC_PATH_ENV.to_string(),
+            format!("  {}  ", good_bin.display()),
+        );
+        assert_eq!(find_node(&env), Some(good_bin.clone()));
+        assert_eq!(
+            check_node(&env),
+            NodeCheck::Supported {
+                path: good_bin.clone(),
+                version: "v22.16.0".to_string(),
+            }
+        );
+
+        // Even when PATH has an older Node, valid PDD_NODE_EXEC_PATH takes precedence.
+        env.insert("PATH".to_string(), old.path().display().to_string());
+        assert_eq!(find_node(&env), Some(good_bin.clone()));
+        assert_eq!(
+            check_node(&env),
+            NodeCheck::Supported {
+                path: good_bin.clone(),
+                version: "v22.16.0".to_string(),
+            }
+        );
+
+        // Older Node in PDD_NODE_EXEC_PATH falls back cleanly to case-insensitive `Path` with Node 22+.
+        let mut fallback_env = BTreeMap::new();
+        fallback_env.insert("Path".to_string(), good.path().display().to_string());
+        fallback_env.insert(
+            NODE_EXEC_PATH_ENV.to_string(),
+            old_bin.display().to_string(),
+        );
+        assert_eq!(find_node(&fallback_env), Some(good_bin.clone()));
+        assert_eq!(
+            check_node(&fallback_env),
+            NodeCheck::Supported {
+                path: good_bin.clone(),
+                version: "v22.16.0".to_string(),
+            }
+        );
+
+        // Missing or relative PDD_NODE_EXEC_PATH falls back cleanly to `Path`.
+        for bad_override in [
+            empty.path().join("no-such-node").display().to_string(),
+            "relative/node".to_string(),
+        ] {
+            fallback_env.insert(NODE_EXEC_PATH_ENV.to_string(), bad_override);
+            assert_eq!(find_node(&fallback_env), Some(good_bin.clone()));
+            assert_eq!(
+                check_node(&fallback_env),
+                NodeCheck::Supported {
+                    path: good_bin.clone(),
+                    version: "v22.16.0".to_string(),
+                }
+            );
+        }
+
+        // Older Node in PDD_NODE_EXEC_PATH with no Node on PATH reports TooOld cleanly.
+        let mut old_only = BTreeMap::new();
+        old_only.insert("PATH".to_string(), empty.path().display().to_string());
+        old_only.insert(
+            NODE_EXEC_PATH_ENV.to_string(),
+            old_bin.display().to_string(),
+        );
+        assert_eq!(find_node(&old_only), None);
+        assert_eq!(
+            check_node(&old_only),
+            NodeCheck::TooOld {
+                version: "v18.19.0".to_string(),
+            }
+        );
     }
 
     #[test]

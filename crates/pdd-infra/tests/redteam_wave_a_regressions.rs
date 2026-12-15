@@ -206,7 +206,15 @@ fn p1_15_resolve_package_root_never_falls_back_to_cwd_or_manifest_dir() {
         fallback.display()
     );
 
-    // 2. Installed in ~/.claude/skills/pdd -> resolves ~/.claude
+    // 1b. Installed in ~/.gemini/skills/pdd -> resolves ~/.gemini
+    fs::create_dir_all(home.join(".gemini/skills/pdd")).unwrap();
+    fs::write(home.join(".gemini/skills/pdd/SKILL.md"), "# gemini\n").unwrap();
+    assert_eq!(
+        resolve_package_root_from(Some(&fake_exe), &env),
+        Some(home.join(".gemini"))
+    );
+
+    // 2. Installed in ~/.claude/skills/pdd -> resolves ~/.claude (precedence over ~/.gemini)
     fs::create_dir_all(home.join(".claude/skills/pdd")).unwrap();
     fs::write(home.join(".claude/skills/pdd/SKILL.md"), "# claude\n").unwrap();
     assert_eq!(

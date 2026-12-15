@@ -2,78 +2,71 @@
 name: pdd
 description: Prompt-driven development workflow. Use when planning a product, fixing a bug, adding a feature, or making a small non-product change in a repository that uses PDD.
 metadata:
-  pdd-skills: 0.1.66
+  pdd-skills: 0.2.3
 ---
 
 # PDD
 
-In PDD, **Prompts** (`prompts/*.prompt.md`) are the source of truth for owned modules, **Stories** (`user_stories/*.md`) state observable user behavior, and deterministic harness tools (`pdd lint`, `pdd test`, direct `pdd <PROMPT.md|STORY>`, `pdd prove`) own the facts while you own the method.
+**Prompts** (`prompts/*.prompt.md`) own behavior, **Stories** (`user_stories/*.md`) state outcomes, tools (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`, `pdd prove`) own facts.
 
-To start your coding agent through a PDD Cloud team account, run `pdd codex [ARGS...]`, `pdd claude [ARGS...]`, or `pdd agy [ARGS...]`. Put `--account LABEL` or `--pdd-help` first to use a wrapper option. The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` still work.
+## Step 0 - Orient & mode
 
-## Step 0 — Orient first and pick mode
+1. Run `pdd status --json` (or inspect `prompts/`, `user_stories/`, `pdd.json`, `AGENTS.md`). On existing repos, suggest `pdd init` (no flags) once if `has_pdd_block` is `false`; run directly only if requested or on new PDD repos.
+2. Pick mode in strict order (`product` → `bug` → `feature` → `small-change`):
+   - **`product`** - Multi-part roadmap, `contracts/`, `product/plan.md`, `product/architecture.md` ([product.md](references/product.md)); stay in `## Boundaries`, link `#section`.
+   - **`bug`** - Broken behavior. Reproduce first; fix ideas are clues; stop before changing a public contract or after 3 identical failures.
+   - **`feature`** - New/changed behavior or product code (`src/`, `app/`, `lib/`, `packages/`).
+   - **`small-change`** *(last)* - Non-product paths (docs, CI, config, lockfiles, test upkeep), `0` owned/product files (`pdd status --changed`, `pdd owner`).
+3. **Hybrid:** Bug + Feature → reproduce/fix bug first, then clarify new behavior.
 
-1. Run `pdd status --json` to inspect prompts, Stories, ownership, and `pdd.json` `verify.paths`. If `pdd` is not installed yet, inspect `prompts/`, `user_stories/`, `pdd.json`, and `CLAUDE.md`/`AGENTS.md` directly. Suggest `pdd init` once *after* delivering the first prompt-backed win when `has_pdd_block` is `false`.
-2. Pick mode in strict fail-safe order (`product` → `bug` → `feature` → `small-change`):
-   - **`product`** — Multi-part roadmap, shared `contracts/`, `product/plan.md`, or `product/architecture.md`. Load [references/product.md](references/product.md). Keep work inside the `## Boundaries` table and the architecture notes when they exist, and link contract sections, not whole files.
-   - **`bug`** — Defect, stack trace, or broken existing product behavior/code.
-   - **`feature`** — New or changed behavior, OR touching any product code (`src/`, `app/`, `lib/`, `packages/`), owned or unowned.
-   - **`small-change`** *(strictly last)* — Allowed **only** when every touched path is non-product (docs, guides, specs, CI, config, lockfiles, test maintenance) **and** `0` prompt-owned or product-code files are touched (verify with `pdd status --changed` or `pdd owner`), including docs-only issues describing a defect.
-3. **Hybrid rule:** Bug + Feature → reproduce and fix the defect first (`bug`), then clarify only the new behavior (`feature`).
+## Step 1 - Explore & forks
 
-## Step 1 — Explore and clarify consequential forks
+- Read code, prompts, tests, ownership; settle routine defaults silently.
+- Ask only on real forks (API/schema, UX, security/data loss, rework) with **bold defaults** (*"Reply `ok` or override"*); headless: safest default, note it.
 
-- Read the relevant code, prompts, tests, and ownership *before* asking questions. Settle convention-decided details silently as stated defaults.
-- Skip clarifying questions when there are no consequential forks (public API/schema, UX flow, security/data loss, or major rework).
-- When real forks exist, batch them concisely with **bold recommended defaults** (*"Reply `ok` for defaults, or override by number"*). Keep interactive design checks brief (reserve deeper planning trees for `product`).
-- **Interactive vs. headless:** Use structured question UI (`ask_question`, `AskUserQuestion`, `request_user_input`) only when available and interactive. In headless or Autopilot runs, follow Autopilot's playbooks for real human blockers; for non-blocking defaults, choose the safest option and record it.
+## Step 2 - Author Prompt Space first (zero code)
 
-## Step 2 — Author Story, Prompt, and scenarios before code
+- **Prompt Space only:** Zero code (`index.html`, `src/`) pre-approval. Deliver `prompts/*.prompt.md`, `.prompt.svg` (`pdd draw`), `views/*.ui.svg` (UI), `user_stories/*.md`, `tests/<story>.json`.
+- **Bugs:** Fix defect + guard. If prompt is right, state `Defect:`/`Not caught because:`, use Red→Green TDD.
+- **Read guides first:** [prompting.md](references/prompting.md), [stories.md](references/stories.md) (+ [product.md](references/product.md) multi-part, [ui-and-screens.md](references/ui-and-screens.md) UI); **100% Truth** (`// Prompt: <path>` in top 4 KiB).
+- **1-Wave Parallel Authoring** *(spawn subagents for new UI screens or multi-artifact/part work unless unavailable/disallowed by policy — not 1-file edits or small bugfixes/CLIs; else do 1, then prompts → mockups → Stories/tests)*:
+  1. **Setup & contract** *(always; reuse existing)*: dirs, contracts/plan (multi-part), `product/design.md` (2+ screens); lock paths, ops, ports, errors, `Tag#id`s, `state.*`, rules, values/labels, named criteria.
+  2. **Wave (no mid-run chat):** Exclusive ownership (keep unrelated edits) + contract + guide path (workers read guides first); spawn once (async if supported) while writing `prompts/*.prompt.md`:
+     - **Story+Tests** *(if needed; from contract)*: `user_stories/*.md`, `tests/<story>.json` (or `test/`/`tests/runtime/`).
+     - **Mockup** *(UI)*: `views/*.ui.svg` next to prompt (`prompts/views/` or `prompts/<part>/views/`) matching contract.
+  3. **Wait & integrate:** Wait for workers (no polling/early lint; on fail/timeout, confirm stopped/isolated & inspect edits before recovery, else stop & report), reconcile IDs/rules/values vs contract (escalate conflicts), run `pdd draw` then `pdd lint`.
 
-- **Root fix + missing guard:** Always fix both the defect and the test or guard that missed it.
-- **Pure code bugs:** Check ownership first and state `Defect:` and `Not caught because:`. If the owning prompt is already right (a pure code bug), skip Step 3's pre-code pause and go straight to Red→Green TDD (failing regression test on unpatched code → fix → pass).
-- **Features and prompt bugs:** Load [references/prompting.md](references/prompting.md) and [references/stories.md](references/stories.md) on demand (plus [references/ports-and-cli.md](references/ports-and-cli.md) for external ports/CLIs, and [references/ui-and-screens.md](references/ui-and-screens.md) for UI screens).
-- **Pure stateless quantitative & simulation prompts:** Author pure math, pricing, capacity, analytical, or simulation models (e.g., Monte Carlo) as pure stateless data-in → data-out operations (structured JSON input → JSON output, with parameters and seeded RNG passed explicitly as inputs rather than unnecessary CLI `argv` or fake file wrappers; see [references/prompting.md §3](references/prompting.md#3-dependency-declarations-and-kind-native-only)) so they stay simple and run fast directly in Prompt Space before deciding whether implementation code is needed.
-- Keep **100% Truth**: an owned file's `.prompt.md` covers 100% of that file with a top-of-file `// Prompt: <path>` header (first 4 KiB, followed by a blank line). Hybrid brownfield PRs may pair clean PDD modules with surgical unowned legacy wiring verified natively.
-- Run offline `pdd lint` first (blocking structural facts), optional advisory `pdd lint --ai` (exits `0` on AI warnings; inside `/pdd`, run `--ai-emit-pack` / `--ai-emit-verify` / `--ai-apply` with a native fresh read-only subagent instead of spawning nested CLIs), then run `pdd test --jit [STORY...]` when Node.js 22+ is available, or plain `pdd test` (inspect receipts with `pdd test --read --details`). Expected values come from the Story and the person — never weaken a criterion or test to force a pass.
-- **Client JIT default with mandatory plain fallback:** When Node.js 22+ is available, prefer `pdd test --jit [STORY...]` by default (validated local artifacts run on this machine with 0 AI calls; uncompiled or edited operations fall back to the hosted interpreter, whose compile hints build local artifacts; `pdd jit status`, `pdd jit compile`, and `pdd test --jit --offline` inspect, precompile, or run local-only artifacts). If `pdd test --jit` exits `2` or `5` (e.g., no Node.js 22+ or no Runtime Client), **never jump to Code Space on a `--jit` failure — always fall back to plain `pdd test`**. If plain `pdd test` also fails or is blocked, pause in Prompt Space by default unless the person explicitly opts out.
-- **Default PDD Simulator run (every project type — no UI needed):** After `pdd lint` and `pdd test` pass, run the prompt live in the **PDD Simulator** by default for *every* project type — no UI needed — and show real live output before asking to move to Code Space (unless the person explicitly opts out in settings or instructions): CLI projects (`pdd <PROMPT.md|STORY> --cli`), HTTP APIs (`pdd <PROMPT.md|STORY> --serve [PORT]`), pure math/data & typed prompts (direct `pdd <PROMPT.md> [ARGS...]`, or `pdd <PROMPT.md|STORY> --page` / `--tab call` for its Form tab), and UI screens (`pdd <PROMPT.md|STORY> --page` or `--serve [PORT]`). Keep Prompt Interpreter URLs private.
-- **Two-strike service stop rule:** If plain `pdd test` (after any `--jit` fallback) or a PDD Simulator run fails twice for a non-prompt/service reason (exit `5` unavailable/auth/quota, unfixable server exit `4`, or unresolved exit `3` after `--read`), stop retrying, **pause in Prompt Space by default**, and report the block (command, exit code, and sanitized error; `Not proved`) rather than silently jumping to implementation code (the person can always explicitly opt out and ask to proceed to code). Keep normal repair loops for behavior failures (exit `1`) and fixable local scenario/lint refusals.
+## Step 3 - Prove in Prompt Space & approve
 
-## Step 3 — Pre-code check, prompt approval, and 1 PR
+No code until checks pass & Code Space approved *(pure code bugs, `small-change`, `"all the way"` if green, or opt-out skip only approval — run applicable checks)*:
 
-- **Prompt-Space-first default:** By default for new features and behavior changes (unless the person explicitly opts out in settings or instructions), stay in Prompt Space until `pdd lint` passes, `pdd test` (`pdd test --jit` with mandatory plain `pdd test` fallback on exit `2`/`5`) passes, a live **PDD Simulator** run (works for every project type, no UI needed: `pdd <PROMPT.md|STORY> --cli`, `--serve`, direct `pdd <PROMPT.md> [ARGS...]`, or `--page` / `--tab call`) shows real live output, and the person approves moving into Code Space. Never jump to Code Space on a `--jit` failure; if plain `pdd test` or the Simulator is blocked, unavailable, or failing, pause in Prompt Space and report the block rather than silently jumping to implementation code — the person can always explicitly opt out. *(Pure code bugs whose owning prompt is already right and `small-change` skip this default pause.)*
-- **Pre-code check:** Present a 1-screen plain-English Story/cases summary with the `pdd lint`, `pdd test`, and live **PDD Simulator** output (CLI `--cli`, HTTP `--serve`, pure math/data direct `pdd <PROMPT.md> [ARGS...]` / `--page`, or UI `--page`) before codegen unless the person explicitly opted out or said *"all the way"* and checks passed (pure code bugs and `small-change` skip this pause). For UI work, also see [references/ui-and-screens.md](references/ui-and-screens.md) for screen preview self-checks. For pricing/economic, security/auth, stateful multi-party, or external-assumption prompts, run [references/adversarial-audit.md](references/adversarial-audit.md) before codegen (skip on docs/UI/simple CRUD).
-- Prompt approvals happen directly in chat or GitHub PR review — never invent a person's decision or auto-merge without explicit permission (see [references/prompting.md §5](references/prompting.md#5-expected-values-approvals-and-merges)).
-- Deliver **1 PR** when authorized to open a PR (never 2 stacked PRs; the only exception is a multi-part product run using `Through: prompt-pr` / `pdd product start RUN --through prompt-pr`, which explicitly stages a prompt PR first). Never merge unless explicitly requested by the person.
+1. **Draw & lint:** `pdd draw` (`pdd draw --check` verifies) then `pdd lint` (optional `--ai`; reuse if unchanged). Lint-only: stop & report unproved. If committing: `git status` + diff, stage/commit intended PDD files/hunks only (never `-A`; pause on unrelated staged/mixed edits).
+2. **Test:** `pdd test --jit [STORY...]` (Node 22.16+); exit `2`/`5` → `pdd test` (never code on failure; `pdd test --read --details`).
+3. **Interpreter** *(private URLs)*: `pdd <PROMPT.md>` (`--cli`, `--serve [PORT]`, `[ARGS...]`/`--page --tab call`, `--page` UI).
+4. **Review & wait:** 30s reader check ([review.md](references/review.md); premise check: pricing/security/multi-party), 1-screen summary, wait.
+- **Two-strike stop:** On 2 service failures (exit `5`, server `4`, unresolved `3`), pause; report cmd, exit, sanitized error (`Not proved`). Repair exit `1`.
 
-## Step 4 — Build, prove the real user path, and verify
+## Step 4 - Build, prove, verify
 
-Load [references/verification.md](references/verification.md) before finalizing implementation and review (and, **Code Space / Step 4 only** — skip during Prompt Space authoring and UI-only screens — [references/formal.md](references/formal.md) whenever touching rules/state transitions, parsers/validators, auth/trust, math/metrics/money, locking/scheduling, `## Rules to check` / `## Domain decisions`, or formal-tested modules — zero-install seeded PRNG or finite grid by default; skip as `not-applicable` on docs/UI/glue/simple CRUD):
+Load [verification.md](references/verification.md) first:
 
-- **Prove the real user path:** Exercise the real user-facing surface (CLI subprocess, local server/browser, or real integration boundary — never mocked-only stubs) and keep `pdd.json` `verify.paths` current when adding or changing a surface.
-- **Native tests:** Cover every Story criterion 1-to-1 in the repo's native runner (with unchanged-state checks on negative rules). Require Red→Green TDD on bug fixes.
-- **Exit check:** Run offline `pdd lint --diff`, native tests, safe live local smoke checks (ask before touching personal credentials), and **`pdd prove`** (`Proved` / `Failed` / `Not proved`, including code-bound `Formal:` status). Always disclose `Not proved:` honestly.
+- Exercise real surface, update `verify.checks`, cover each Story criterion 1-to-1 natively (Red→Green TDD on bugs).
+- Run `pdd draw --check`, `pdd lint --diff`, native tests, safe local live checks (ask before creds), **`pdd prove`**.
+- **Independent check:** Trivial pure-code fixes (`pdd prove contrast --base ... --test "<cmd>" --expect ...`) verify in-session; non-trivial: Fresh Verifier + Blind Read-Only Reviewer ([review.md](references/review.md); if disallowed/unavailable, disclose `Not proved`).
 
-## Independent verification (scaled to risk)
+## Rules that never bend
 
-- **Trivial interactive pure-code fix** (human reviewing a tiny diff with causal `pdd prove --base ... --expect ...` Red→Green): verify in the same session.
-- **Normal or high-risk changes** (behavior/prompt edits, multi-file changes, security/state logic, or any unattended run): use a **writable Fresh Verifier** (runs real checks + Deliberate-Break Probe) and a **Blind Read-Only Reviewer** (strictly read-only; receives only clean file paths and Verifier/harness outputs — zero Builder chat history). Inside Autopilot, builders skip self-spawning a verifier because Autopilot runs its own `BREAK-IT` and `REVIEW` (Blind Read-Only Reviewer) stages next.
-- On hosts without subagents, run `pdd lint --diff` + `pdd prove` and disclose same-session verification honestly. Escalate to the human if repair loops do not converge.
+- Expected values come from Story/person — never weaken tests.
+- Approvals happen in chat or GitHub PR review — never invent decisions ([prompting.md §5](references/prompting.md#5-expected-values-approvals-and-merges)).
+- Deliver **1 PR** (`Through: prompt-pr` exempt). Merge only on explicit human request. Disclose `Not proved:` honestly.
 
 ## References (load strictly on demand)
 
 | Need | File |
 |---|---|
-| Prompting rules, 100% Truth, `// Prompt:` headers, `native-only` specs, approvals | [references/prompting.md](references/prompting.md) |
-| Stories, compact scenario JSON, targets, operators, schemas & budgets | [references/stories.md](references/stories.md) |
-| Multi-part product maps, plans, contracts & `--through prompt-pr` | [references/product.md](references/product.md) |
-| External fakes, DB/HTTP/CLI, `--live-local`, 3-Port Rule, telemetry & `pdd mcp` | [references/ports-and-cli.md](references/ports-and-cli.md) |
-| UI screens: prose, `.ui.svg` mockups, timers, keys & previews | [references/ui-and-screens.md](references/ui-and-screens.md) |
-| Native tests, Feature Map (`verify.paths`), `pdd prove` & Deliberate-Break Probe | [references/verification.md](references/verification.md) |
-| **Code Space / Step 4 only** (skip during Prompt Space authoring and UI-only screens): code-bound formal verification (zero-install PRNG/grid default, 3-tier stack & mutation control) | [references/formal.md](references/formal.md) |
-| Root-cause issue fixing, 10-line Fork Cards & real-artifact verification | [references/SOLVE.md](references/SOLVE.md) |
-| Clean-context independent break-testing & 4-item evidence standard | [references/BREAK-IT.md](references/BREAK-IT.md) |
-| **Review only** (skip during initial authoring): 12-rule prompt & Story review checklist | [references/PROMPT-REVIEW-RULES.md](references/PROMPT-REVIEW-RULES.md) |
-| Adversarial & external-premise audit (abuse/arbitrage, baselines, provenance, kill criteria) | [references/adversarial-audit.md](references/adversarial-audit.md) |
-| **Review / `pdd lint --ai` only** (skip during initial authoring): adaptive lint checklists | [contract](references/review/contract.md), [interfaces](references/review/interfaces.md), [trace](references/review/trace.md), [abuse](references/review/abuse.md), [design](references/review/design.md) |
+| Prompting, 100% Truth, headers, ports/CLI, `native-only` | [prompting.md](references/prompting.md) |
+| Stories, scenarios, sim, operators, `--live-local` | [stories.md](references/stories.md) |
+| Multi-part maps, plans, contracts, arch | [product.md](references/product.md) |
+| UI prose, `.ui.svg`, timers, keys, live | [ui-and-screens.md](references/ui-and-screens.md) |
+| Code Space, `pdd prove`, properties, break | [verification.md](references/verification.md) |
+| Reader, `--ai`, premise, brownfield, review | [review.md](references/review.md) |

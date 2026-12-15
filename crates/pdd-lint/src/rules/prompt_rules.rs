@@ -1,23 +1,18 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 use crate::rules::diff_spotlight::find_conflict_markers;
 use crate::rules::scope::is_contract_doc_path;
 use crate::rules::RawFinding;
+use crate::story::is_lintable_story_path;
 use pdd_core::discovery::contract_sections::MarkdownSections;
 use pdd_core::prompt_meta::{
-    extract_relative_markdown_links, is_markdown_table_separator, is_native_only_prompt,
-    scan_markdown_lines_and_fences, split_markdown_table_row, strip_frontmatter_preserving_lines,
-    strip_prompt_metadata_preserving_lines,
+    extract_relative_markdown_links, is_native_only_prompt, scan_markdown_lines_and_fences,
+    strip_frontmatter_preserving_lines,
 };
 use pdd_infra::redact::format_teaching_detail;
-use regex::Regex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-
-fn github_shorthand_link_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^(?:\.\./)+(?:pull|issues)(?:/|$)").expect("re"))
-}
 
 fn contract_anchor_finding(
     prompt_path: &str,
@@ -94,20 +89,7 @@ pub(crate) fn find_exact_case_on_disk(
     }
 }
 
-fn trim_excerpt_80(s: &str) -> String {
-    if s.chars().count() <= 80 {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(79).collect();
-        out.push('…');
-        out
-    }
-}
-
 pub fn collect_markdown_integrity_findings(text: &str, path: &str) -> Vec<RawFinding> {
-    static HEADING_RE: OnceLock<Regex> = OnceLock::new();
-    let heading_re = HEADING_RE.get_or_init(|| Regex::new(r"^#{1,6}[ \t]+").expect("re"));
-
     let cleaned = strip_frontmatter_preserving_lines(text);
     let scan = scan_markdown_lines_and_fences(&cleaned);
     let mut findings = Vec::new();
@@ -138,83 +120,6 @@ pub fn collect_markdown_integrity_findings(text: &str, path: &str) -> Vec<RawFin
                     fence.open_line()
                 )),
             ));
-        }
-    }
-
-    let mut last_non_blank_line_no = 0usize;
-    let all_lines: Vec<&str> = cleaned.split('\n').collect();
-    for (idx, raw) in all_lines.iter().enumerate().rev() {
-        if !raw.trim().is_empty() {
-            last_non_blank_line_no = idx + 1;
-            break;
-        }
-    }
-
-    if last_non_blank_line_no > 0 {
-        let prose = scan.prose_lines();
-        let mut i = 0usize;
-        while i + 1 < prose.len() {
-            let header_row = &prose[i];
-            let sep_row = &prose[i + 1];
-            if sep_row.line_no() != header_row.line_no() + 1
-                || !header_row.text().contains('|')
-                || !is_markdown_table_separator(sep_row.text())
-            {
-                i += 1;
-                continue;
-            }
-            let Some(sep_cols) = split_markdown_table_row(sep_row.text()) else {
-                i += 1;
-                continue;
-            };
-            if sep_cols.len() < 2 {
-                i += 1;
-                continue;
-            }
-            let header_trimmed = header_row.text().trim();
-            let header_has_outer_pipes = header_trimmed.starts_with('|')
-                && header_trimmed.ends_with('|')
-                && !header_trimmed.ends_with("\\|");
-            let mut j = i + 2;
-            let mut prev_line = sep_row.line_no();
-            while j < prose.len() {
-                let row = &prose[j];
-                let trimmed = row.text().trim();
-                if row.line_no() != prev_line + 1
-                    || trimmed.is_empty()
-                    || heading_re.is_match(trimmed)
-                    || !trimmed.starts_with('|')
-                {
-                    break;
-                }
-                let ends_with_pipe = trimmed.ends_with('|') && !trimmed.ends_with("\\|");
-                if header_has_outer_pipes
-                    && !ends_with_pipe
-                    && row.line_no() == last_non_blank_line_no
-                {
-                    let excerpt = trim_excerpt_80(trimmed);
-                    let detail = format!(
-                        "Truncated Markdown pipe table row at end of file (line {}: \"{excerpt}\") is missing its closing \"|\"",
-                        row.line_no()
-                    );
-                    findings.push(RawFinding::new(
-                        path,
-                        row.line_no(),
-                        1,
-                        "truncated-markdown-table",
-                        "markdown integrity",
-                        "warn",
-                        detail,
-                        Some(format!(
-                            "Complete or restore the truncated table row at {path}:{} and close it with \"|\"",
-                            row.line_no()
-                        )),
-                    ));
-                }
-                prev_line = row.line_no();
-                j += 1;
-            }
-            i = j;
         }
     }
 
@@ -253,45 +158,6 @@ pub fn collect_conflict_marker_findings(text: &str, path: &str) -> Vec<RawFindin
             )
         })
         .collect()
-}
-
-pub fn collect_prompt_structure_findings(
-    text: &str,
-    path: &str,
-    _has_owned_code: bool,
-) -> Vec<RawFinding> {
-    static H1_RE: OnceLock<Regex> = OnceLock::new();
-    let h1_re = H1_RE.get_or_init(|| Regex::new(r"^ {0,3}#\s+\S").expect("re"));
-
-    let cleaned = strip_prompt_metadata_preserving_lines(text);
-    let scan = scan_markdown_lines_and_fences(&cleaned);
-
-    let mut has_title = false;
-    for item in scan.prose_lines() {
-        let line = item.text();
-        if line.trim().is_empty() {
-            continue;
-        }
-        if h1_re.is_match(line) {
-            has_title = true;
-            break;
-        }
-    }
-
-    let mut findings = Vec::new();
-    if !has_title {
-        findings.push(RawFinding::new(
-            path,
-            1,
-            0,
-            "prompt-missing-title",
-            "prompt structure",
-            "warn",
-            "Prompt has no top-level \"# <Title>\" heading. Start every prompt with \"# <Title>\" and a plain-English opening sentence.",
-            Some(format!("Add a top-level \"# <Title>\" heading to line 1 of {path}")),
-        ));
-    }
-    findings
 }
 
 pub fn collect_prompt_dependency_findings<F>(
@@ -366,7 +232,49 @@ where
 
         for link in links {
             let target_clean = link.target().trim_end_matches('/');
-            if !link.in_dependencies() && github_shorthand_link_re().is_match(link.raw_target()) {
+            let target_lower = target_clean.to_ascii_lowercase();
+            let generated_card = link.is_canonical()
+                && link.is_image()
+                && !link.in_dependencies()
+                && target_clean.ends_with(".prompt.svg")
+                && (target_clean.starts_with(".pdd/cards/")
+                    || prompt_path.strip_suffix(".prompt.md")
+                        == target_clean.strip_suffix(".prompt.svg"));
+            if generated_card {
+                if let Some(root) = real_root {
+                    let card = root.join(target_clean);
+                    let (exact, actual) =
+                        find_exact_case_on_disk(root, target_clean, &mut dir_cache);
+                    if exact && fs::symlink_metadata(&card).is_ok_and(|meta| meta.is_file()) {
+                        continue;
+                    }
+                    if actual.is_none()
+                        && fs::symlink_metadata(&card)
+                            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        findings.push(RawFinding::new(
+                            prompt_path,
+                            link.line(),
+                            2,
+                            "prompt-card-missing",
+                            "prompt link",
+                            "warn",
+                            format_teaching_detail(
+                                &format!("Generated prompt card \"{target_clean}\" is missing"),
+                                "Restore the card or run pdd draw",
+                                "pdd lint",
+                            ),
+                            None,
+                        ));
+                        continue;
+                    }
+                }
+            } else if !link.in_dependencies()
+                && !(target_lower.ends_with(".prompt.md")
+                    || target_lower.ends_with(".ui.svg")
+                    || is_contract_doc_path(&target_lower)
+                    || is_lintable_story_path(&target_lower))
+            {
                 continue;
             }
             let in_index = link.is_canonical()

@@ -1,13 +1,16 @@
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
 //! Interactive provider login, temp private dir management, local lease materialization,
 //! upload conflict/retry resolution, and single/loop enrollment orchestration
 //! matching `src/accounts/enroll-{login,upload,iteration}.mjs`.
 
-use super::agy_auth::{
-    import_agy_bundle, login_agy, sweep_agy_login_directories, validate_agy_bundle,
+use super::agy_auth::{import_agy_bundle, login_agy, sweep_agy_login_directories};
+use super::enroll_upload::{
+    ask_prompt_raw, upload_account_with_conflict_and_retry, UploadOutcome, UploadParams,
 };
 use super::format::{
     account_display_state, default_account_label, derive_email_base_label, detect_codex_plan,
-    extract_codex_email, next_disambiguated_label, sanitize_label,
+    extract_codex_email, next_disambiguated_label, sanitize_label, sanitize_status_text,
 };
 use super::import_auth::{
     assert_non_symlink_import_file, detect_import_provider, parse_claude_token_text,
@@ -15,42 +18,63 @@ use super::import_auth::{
     resolve_codex_import_source, scrub_imported_codex_source_refresh_token,
 };
 use super::share::{
-    apply_share_payloads_to_accounts, extract_share_payloads_from_account, fetch_accounts_list,
-    format_share_suffix, is_owned_account, merge_share_payloads, parse_with_targets,
-    resolve_share_payloads, SharePayload,
+    apply_share_payloads_to_accounts, fetch_accounts_list, format_share_suffix,
+    merge_share_payloads, parse_with_targets, resolve_share_payloads, SharePayload,
 };
 use crate::cloud::classify::is_reauth_required_account;
-use crate::cloud::client::{
-    cloud_accounts_request, encode_path_segment, report_cloud_account_usage, CloudRequestOptions,
-};
+use crate::cloud::client::report_cloud_account_usage;
 use crate::cloud::codex_limits::read_codex_usage_windows;
 use crate::cloud::state::{
-    managed_claude_settings_path, managed_codex_auth_path, managed_codex_config_path,
-    mark_local_account_reauth_required, pdd_managed_codex_home, read_cloud_accounts_state,
-    save_active_lease_metadata, write_cloud_accounts_state, SaveLeaseMetadataOptions, StateUpdate,
+    claude_token_fingerprint, managed_claude_settings_path, managed_codex_auth_path,
+    managed_codex_config_path, mark_local_account_reauth_required, pdd_managed_codex_home,
+    read_cloud_accounts_state, record_account_sign_in, save_active_lease_metadata,
+    write_cloud_accounts_state, SaveLeaseMetadataOptions, StateUpdate,
 };
 use crate::config::claude_gateway::materialize_local_claude_auth;
 use crate::config::codex_gateway::{materialize_local_codex_auth, stop_codex_app_server_daemon};
 use crate::core::types::{iso_from_epoch_ms, now_epoch_ms, CloudAccountsError};
 use crate::leases::{lease_cloud_account, LeaseRequest};
-use crate::wrappers::agy::invalidate_shared_agy_lease_if_agy;
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, resolve_absolute, resolve_pdd_state_base, write_atomic_private,
 };
 use pdd_infra::redact::redact_secrets;
 use pdd_infra::subprocess::run_direct_command;
-use pdd_infra::subprocess::{exit_status_is_sigint, terminate_child_pid};
-use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+fn exit_status_is_sigint(status: &std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        status.signal() == Some(libc::SIGINT)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
+}
+
+fn terminate_child_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        if pid > 0 && pid <= i32::MAX as u32 {
+            unsafe {
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
 
 pub fn create_temp_private_dir(
     prefix: &str,
@@ -316,6 +340,34 @@ pub fn apply_materialized_lease(
     env: &BTreeMap<String, String>,
     now_ms: Option<i64>,
 ) -> Result<(), CloudAccountsError> {
+    apply_materialized_lease_with_selection(
+        lease_reply,
+        env,
+        now_ms,
+        &SaveLeaseMetadataOptions::default(),
+    )
+}
+
+/// Materialize a lease while carrying validated selection context into
+/// `accounts-state.json`: the resolved seat state (used only when the reply
+/// omits it) and an explicit cooling-selection or `--pin` intent from `pdd accounts use`.
+pub fn apply_materialized_lease_with_selection(
+    lease_reply: &Value,
+    env: &BTreeMap<String, String>,
+    now_ms: Option<i64>,
+    selection: &SaveLeaseMetadataOptions,
+) -> Result<(), CloudAccountsError> {
+    fn save(
+        lease_reply: &Value,
+        env: &BTreeMap<String, String>,
+        selection: &SaveLeaseMetadataOptions,
+        mut opts: SaveLeaseMetadataOptions,
+    ) {
+        opts.selection_state = selection.selection_state.clone();
+        opts.cooling_pin = selection.cooling_pin;
+        opts.explicit_pin = selection.explicit_pin;
+        save_active_lease_metadata(lease_reply, env, &opts);
+    }
     let saved = read_cloud_accounts_state(env);
     let provider = lease_reply
         .pointer("/account/provider")
@@ -360,10 +412,11 @@ pub fn apply_materialized_lease(
                 now_ms,
             )?;
             stop_codex_app_server_daemon(mat.codex_home(), env, None);
-            save_active_lease_metadata(
+            save(
                 lease_reply,
                 env,
-                &SaveLeaseMetadataOptions {
+                selection,
+                SaveLeaseMetadataOptions {
                     materialized_local: Some(true),
                     managed_codex_gateway: Some(mat.managed_codex_gateway()),
                     codex_gateway_url: Some(mat.codex_gateway_url().map(String::from)),
@@ -385,10 +438,11 @@ pub fn apply_materialized_lease(
                 now_ms,
             )?;
             stop_codex_app_server_daemon(mat.codex_home(), env, None);
-            save_active_lease_metadata(
+            save(
                 lease_reply,
                 env,
-                &SaveLeaseMetadataOptions {
+                selection,
+                SaveLeaseMetadataOptions {
                     materialized_local: Some(true),
                     managed_codex_gateway: Some(false),
                     codex_gateway_url: Some(None),
@@ -403,10 +457,11 @@ pub fn apply_materialized_lease(
 
     if provider == "claude" {
         let mat = materialize_local_claude_auth(lease, env)?;
-        save_active_lease_metadata(
+        save(
             lease_reply,
             env,
-            &SaveLeaseMetadataOptions {
+            selection,
+            SaveLeaseMetadataOptions {
                 materialized_local: Some(true),
                 managed_base_url: Some(mat.managed_base_url()),
                 now_ms,
@@ -503,6 +558,24 @@ fn probe_initial_codex_usage_if_unpopulated(
     acc
 }
 
+fn stop_imported_codex_daemon(source: &Path, env: &BTreeMap<String, String>) {
+    let Some(source_home) = source
+        .parent()
+        .filter(|_| source.file_name().is_some_and(|name| name == "auth.json"))
+    else {
+        return;
+    };
+    let managed_home = pdd_managed_codex_home(env);
+    let same_home = resolve_absolute(source_home) == resolve_absolute(&managed_home)
+        || fs::canonicalize(source_home)
+            .ok()
+            .zip(fs::canonicalize(&managed_home).ok())
+            .is_some_and(|(source, managed)| source == managed);
+    if !same_home {
+        stop_codex_app_server_daemon(source_home, env, None);
+    }
+}
+
 fn lease_and_sync_after_enroll(
     provider: &str,
     acc: &Value,
@@ -511,8 +584,6 @@ fn lease_and_sync_after_enroll(
     env: &BTreeMap<String, String>,
     now_ms: i64,
 ) -> bool {
-    crate::cloud::state::record_account_sign_in(acc, env, now_ms);
-
     let mut req = LeaseRequest::for_provider(provider);
     req.preferred_label = acc.get("label").and_then(Value::as_str);
     req.holder_id = "local-cli";
@@ -579,26 +650,34 @@ fn lease_and_sync_after_enroll(
             }
             let mut active = current.active().clone();
             let now_iso = iso_from_epoch_ms(now_ms);
-            active.insert(
-                provider.to_string(),
-                json!({
-                    "account_id": acc.get("account_id").and_then(Value::as_str),
-                    "label": acc.get("label").and_then(Value::as_str).unwrap_or(fallback_label),
-                    "provider": provider,
-                    "provider_email": super::format::account_email_metadata(acc),
-                    "state": account_display_state(acc, None, None),
-                    "lease_id": Value::Null,
-                    "leased_at": now_iso,
-                    "expires_at": iso_from_epoch_ms(now_ms + 5 * 60 * 1000),
-                    "last_refresh_at": acc.get("last_refresh_at").and_then(Value::as_str).unwrap_or(&now_iso),
-                    "materialized_local": false,
-                    "delivery_mode": "gateway_grant",
-                    "five_hour_used_percent": acc.get("five_hour_used_percent").filter(|v| v.is_number()),
-                    "five_hour_reset_at": acc.get("five_hour_reset_at").and_then(Value::as_str),
-                    "weekly_used_percent": acc.get("weekly_used_percent").filter(|v| v.is_number()),
-                    "weekly_reset_at": acc.get("weekly_reset_at").and_then(Value::as_str),
-                }),
-            );
+            let mut pending = json!({
+                "account_id": acc.get("account_id").and_then(Value::as_str),
+                "label": acc.get("label").and_then(Value::as_str).unwrap_or(fallback_label),
+                "provider": provider,
+                "provider_email": super::format::account_email_metadata(acc),
+                "state": account_display_state(acc, None, None),
+                "lease_id": Value::Null,
+                "leased_at": now_iso,
+                "expires_at": iso_from_epoch_ms(now_ms + 5 * 60 * 1000),
+                "last_refresh_at": acc.get("last_refresh_at").and_then(Value::as_str).unwrap_or(&now_iso),
+                "materialized_local": false,
+                "delivery_mode": "gateway_grant",
+                "five_hour_used_percent": acc.get("five_hour_used_percent").filter(|v| v.is_number()),
+                "five_hour_reset_at": acc.get("five_hour_reset_at").and_then(Value::as_str),
+                "weekly_used_percent": acc.get("weekly_used_percent").filter(|v| v.is_number()),
+                "weekly_reset_at": acc.get("weekly_reset_at").and_then(Value::as_str),
+            });
+            if let Some(previous) = current.active_for(provider).filter(|previous| {
+                previous["account_id"] == acc["account_id"]
+                    && acc["state"]
+                        .as_str()
+                        .is_none_or(|state| state.trim() == "cooling")
+                    && previous["pinned_while_cooling"] == true
+            }) {
+                pending["auto_rotate"] = previous["auto_rotate"].clone();
+                pending["pinned_while_cooling"] = Value::Bool(true);
+            }
+            active.insert(provider.to_string(), pending);
             let _ = write_cloud_accounts_state(
                 &StateUpdate {
                     enrolled: true,
@@ -641,537 +720,12 @@ pub fn extract_isolated_claude_setup_token(
     ))
 }
 
-fn ask_prompt_raw(question: &str) -> Option<String> {
-    let mut stdout = io::stdout();
-    let _ = write!(stdout, "{question}");
-    let _ = stdout.flush();
-    let mut line = String::new();
-    match io::stdin().lock().read_line(&mut line) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => Some(line.trim_end_matches(&['\r', '\n'][..]).to_string()),
-    }
-}
-
 fn ask_loop_continue(question: &str) -> bool {
     let Some(ans) = ask_prompt_raw(question) else {
         return false;
     };
     let norm = ans.trim().to_ascii_lowercase();
     norm.is_empty() || norm == "y" || norm == "yes"
-}
-
-fn is_duplicate_label_conflict_error(err: &CloudAccountsError) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    if err.status() == 409 {
-        return true;
-    }
-    let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)duplicate[_ ]label|label.*already exists|already exists.*label")
-            .expect("re")
-    });
-    re.is_match(&format!("{} {}", err.code(), err.message()))
-}
-
-fn is_transient_upload_error(err: &CloudAccountsError) -> bool {
-    err.code() == "timeout"
-        || err.code() == "network_error"
-        || err.status() == 429
-        || err.status() >= 500
-}
-
-fn assert_valid_upload_bundle(provider: &str, bundle: &Value) -> Result<(), CloudAccountsError> {
-    if provider == "codex" {
-        let tokens = bundle
-            .pointer("/auth_json/tokens")
-            .and_then(Value::as_object);
-        for key in ["access_token", "refresh_token", "id_token", "account_id"] {
-            let valid = tokens
-                .and_then(|t| t.get(key))
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            if !valid {
-                return Err(CloudAccountsError::new(
-                    format!("Invalid local Codex credential bundle: missing {key}."),
-                    "invalid_local_login",
-                ));
-            }
-        }
-        return Ok(());
-    }
-    if provider == "agy" {
-        return validate_agy_bundle(bundle);
-    }
-    if !bundle
-        .get("oauth_token")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        return Err(CloudAccountsError::new(
-            "Invalid local Claude OAuth token.",
-            "invalid_local_login",
-        ));
-    }
-    Ok(())
-}
-
-struct DeletedBackup {
-    account_id: String,
-    label: String,
-    shares: Vec<String>,
-}
-
-fn format_deleted_recovery(
-    backup: Option<&DeletedBackup>,
-    provider: &str,
-    source_hint: Option<&Path>,
-) -> String {
-    let Some(b) = backup else {
-        return String::new();
-    };
-    let share_note = if b.shares.is_empty() {
-        String::new()
-    } else {
-        format!(" (preserved shares: --with {})", b.shares.join(","))
-    };
-    let source_note = source_hint
-        .map(|s| {
-            format!(
-                " Local credential file \"{}\" was left unscrubbed.",
-                s.display()
-            )
-        })
-        .unwrap_or_default();
-    format!(
-        " Previous {provider} account \"{}\" ({}) was removed before the replacement upload failed{share_note}.{source_note} Re-run enroll/import to restore \"{}\".",
-        b.label, b.account_id, b.label
-    )
-}
-
-enum UploadOutcome {
-    Skipped {
-        candidate_label: String,
-        message: String,
-    },
-    Created {
-        created: Value,
-        candidate_label: String,
-        effective_share_payloads: Vec<SharePayload>,
-        pending_invites: Vec<Value>,
-    },
-}
-
-struct UploadParams<'a> {
-    provider: &'a str,
-    initial_label: &'a str,
-    base_label: &'a str,
-    label_was_explicit: bool,
-    replace: bool,
-    plan: &'a str,
-    bundle: &'a Value,
-    share_payloads: &'a [SharePayload],
-    source_hint: Option<&'a Path>,
-    known_accounts: Option<Vec<Value>>,
-    known_pending_invites: Vec<Value>,
-    used_labels: BTreeSet<String>,
-    interactive: bool,
-    cwd: &'a Path,
-    env: &'a BTreeMap<String, String>,
-}
-
-fn upload_account_with_conflict_and_retry(
-    mut p: UploadParams<'_>,
-) -> Result<UploadOutcome, CloudAccountsError> {
-    assert_valid_upload_bundle(p.provider, p.bundle)?;
-    let mut candidate_label = p.initial_label.to_string();
-    let mut inherited_shares: Vec<SharePayload> = Vec::new();
-    let mut deleted_existing_id: Option<String> = None;
-    let mut deleted_backup: Option<DeletedBackup> = None;
-
-    let find_existing =
-        |accounts: &Option<Vec<Value>>, provider: &str, label: &str| -> Option<Value> {
-            let lower = label.to_ascii_lowercase();
-            accounts
-                .as_ref()?
-                .iter()
-                .find(|a| {
-                    is_owned_account(a)
-                        && a.get("provider").and_then(Value::as_str) == Some(provider)
-                        && a.get("label")
-                            .and_then(Value::as_str)
-                            .is_some_and(|l| l.to_ascii_lowercase() == lower)
-                })
-                .cloned()
-        };
-
-    if p.replace {
-        if let Some(prior) = find_existing(&p.known_accounts, p.provider, &candidate_label) {
-            inherited_shares =
-                extract_share_payloads_from_account(&prior, &p.known_pending_invites);
-        }
-    }
-
-    let mut setup_approval = false;
-    let mut setup_offered = false;
-    for _attempt in 0..12 {
-        let mut body = json!({
-            "label": candidate_label,
-            "provider": p.provider,
-            "plan": p.plan,
-            "bundle": p.bundle,
-        });
-        if p.provider == "agy"
-            && !p.label_was_explicit
-            && p.bundle["id_token_email"].as_str() == Some(candidate_label.as_str())
-        {
-            body.as_object_mut()
-                .expect("enrollment request object")
-                .remove("label");
-        }
-        let approve_setup = std::mem::take(&mut setup_approval);
-        if approve_setup {
-            body["approve_agy_setup"] = json!(true);
-        }
-        let req_res = cloud_accounts_request(
-            "POST",
-            "/v1/accounts",
-            &CloudRequestOptions {
-                body: Some(&body),
-                cwd: p.cwd,
-                env: p.env,
-                timeout_ms: 20_000,
-                max_retries: approve_setup.then_some(0),
-                deadline_ms: None,
-            },
-        );
-        match req_res {
-            Ok(created) => {
-                if p.replace
-                    && created.get("already_enrolled").and_then(Value::as_bool) != Some(true)
-                {
-                    if p.known_accounts.is_none() {
-                        if let Ok(fetched) = fetch_accounts_list(p.cwd, p.env, false) {
-                            let (accs, invs) = fetched.into_parts();
-                            p.known_accounts = Some(accs);
-                            p.known_pending_invites = invs;
-                        } else {
-                            p.known_accounts = Some(Vec::new());
-                        }
-                    }
-                    if let Some(prior) =
-                        find_existing(&p.known_accounts, p.provider, &candidate_label)
-                    {
-                        let prior_id = prior
-                            .get("account_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let created_id = created
-                            .pointer("/account/account_id")
-                            .or_else(|| created.get("account_id"))
-                            .and_then(Value::as_str);
-                        if !prior_id.is_empty()
-                            && deleted_existing_id.as_deref() != Some(prior_id)
-                            && created_id != Some(prior_id)
-                        {
-                            inherited_shares = merge_share_payloads(
-                                &inherited_shares,
-                                &extract_share_payloads_from_account(
-                                    &prior,
-                                    &p.known_pending_invites,
-                                ),
-                            );
-                            let _ = cloud_accounts_request(
-                                "DELETE",
-                                &format!("/v1/accounts/{}", encode_path_segment(prior_id)),
-                                &CloudRequestOptions {
-                                    body: None,
-                                    cwd: p.cwd,
-                                    env: p.env,
-                                    timeout_ms: 20_000,
-                                    max_retries: None,
-                                    deadline_ms: None,
-                                },
-                            );
-                            if let Some(ref mut accs) = p.known_accounts {
-                                accs.retain(|a| {
-                                    a.get("account_id").and_then(Value::as_str) != Some(prior_id)
-                                });
-                            }
-                        }
-                    }
-                }
-                invalidate_shared_agy_lease_if_agy(p.provider, p.env);
-                return Ok(UploadOutcome::Created {
-                    created,
-                    candidate_label,
-                    effective_share_payloads: merge_share_payloads(
-                        &inherited_shares,
-                        p.share_payloads,
-                    ),
-                    pending_invites: p.known_pending_invites,
-                });
-            }
-            Err(err) => {
-                if p.provider == "agy" && err.code() == "agy_setup_required" {
-                    if !p.interactive || setup_offered {
-                        return Err(err);
-                    }
-                    setup_offered = true;
-                    let answer = ask_prompt_raw(
-                        "Let Google finish setting up Antigravity for this account? [y/N] ",
-                    );
-                    if answer.is_some_and(|line| {
-                        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-                    }) {
-                        setup_approval = true;
-                        continue;
-                    }
-                    return Ok(UploadOutcome::Skipped {
-                        candidate_label,
-                        message: "Skipped Antigravity account setup.".to_string(),
-                    });
-                }
-                if approve_setup && err.code() == "agy_setup_pending" {
-                    return Err(err);
-                }
-                if is_duplicate_label_conflict_error(&err) {
-                    if p.known_accounts.is_none() {
-                        if let Ok(fetched) = fetch_accounts_list(p.cwd, p.env, false) {
-                            let (accs, invs) = fetched.into_parts();
-                            p.known_accounts = Some(accs);
-                            p.known_pending_invites = invs;
-                        } else {
-                            p.known_accounts = Some(Vec::new());
-                        }
-                    }
-                    if let Some(ref accs) = p.known_accounts {
-                        for item in accs {
-                            if item.get("revoked").and_then(Value::as_bool) != Some(true)
-                                && item.get("provider").and_then(Value::as_str) == Some(p.provider)
-                            {
-                                if let Some(lbl) = item.get("label").and_then(Value::as_str) {
-                                    p.used_labels.insert(lbl.to_ascii_lowercase());
-                                }
-                            }
-                        }
-                    }
-                    p.used_labels.insert(candidate_label.to_ascii_lowercase());
-                    let existing_owned =
-                        find_existing(&p.known_accounts, p.provider, &candidate_label);
-
-                    let delete_existing = |existing: &Value,
-                                           inherited: &mut Vec<SharePayload>,
-                                           del_id: &mut Option<String>,
-                                           backup: &mut Option<DeletedBackup>,
-                                           accs: &mut Option<Vec<Value>>|
-                     -> Result<(), CloudAccountsError> {
-                        let aid = existing
-                            .get("account_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        *inherited = merge_share_payloads(
-                            inherited,
-                            &extract_share_payloads_from_account(
-                                existing,
-                                &p.known_pending_invites,
-                            ),
-                        );
-                        cloud_accounts_request(
-                            "DELETE",
-                            &format!("/v1/accounts/{}", encode_path_segment(aid)),
-                            &CloudRequestOptions {
-                                body: None,
-                                cwd: p.cwd,
-                                env: p.env,
-                                timeout_ms: 20_000,
-                                max_retries: None,
-                                deadline_ms: None,
-                            },
-                        )?;
-                        invalidate_shared_agy_lease_if_agy(p.provider, p.env);
-                        *del_id = Some(aid.to_string());
-                        *backup = Some(DeletedBackup {
-                            account_id: aid.to_string(),
-                            label: existing
-                                .get("label")
-                                .and_then(Value::as_str)
-                                .unwrap_or(&candidate_label)
-                                .to_string(),
-                            shares: inherited.iter().map(|s| s.display().to_string()).collect(),
-                        });
-                        if let Some(ref mut list) = accs {
-                            list.retain(|a| {
-                                a.get("account_id").and_then(Value::as_str) != Some(aid)
-                            });
-                        }
-                        Ok(())
-                    };
-
-                    if p.replace {
-                        if let Some(ref ex) = existing_owned {
-                            let aid = ex.get("account_id").and_then(Value::as_str);
-                            if aid != deleted_existing_id.as_deref() {
-                                delete_existing(
-                                    ex,
-                                    &mut inherited_shares,
-                                    &mut deleted_existing_id,
-                                    &mut deleted_backup,
-                                    &mut p.known_accounts,
-                                )?;
-                                continue;
-                            }
-                        }
-                    }
-
-                    if !p.label_was_explicit {
-                        let base = if p.base_label.is_empty() {
-                            &candidate_label
-                        } else {
-                            p.base_label
-                        };
-                        candidate_label = next_disambiguated_label(base, &p.used_labels, 2);
-                        continue;
-                    }
-
-                    if p.interactive {
-                        let base = if p.base_label.is_empty() {
-                            &candidate_label
-                        } else {
-                            p.base_label
-                        };
-                        let disambig = next_disambiguated_label(base, &p.used_labels, 2);
-                        let prompt = format!(
-                            "Account label \"{candidate_label}\" already exists for {}. [r]eplace existing, save as \"{disambig}\", or [s]kip? [r/2/s] ",
-                            p.provider
-                        );
-                        let choice = ask_prompt_raw(&prompt);
-                        let norm = choice
-                            .as_deref()
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .unwrap_or_else(|| "s".to_string());
-                        if norm == "r" || norm == "replace" {
-                            if let Some(ref ex) = existing_owned {
-                                if ex.get("account_id").and_then(Value::as_str)
-                                    != deleted_existing_id.as_deref()
-                                {
-                                    delete_existing(
-                                        ex,
-                                        &mut inherited_shares,
-                                        &mut deleted_existing_id,
-                                        &mut deleted_backup,
-                                        &mut p.known_accounts,
-                                    )?;
-                                    continue;
-                                }
-                            }
-                        }
-                        if matches!(norm.as_str(), "2" | "d" | "n" | "new" | "y" | "yes" | "") {
-                            candidate_label = disambig;
-                            continue;
-                        }
-                        if norm == "s" || norm == "skip" {
-                            return Ok(UploadOutcome::Skipped {
-                                message: format!(
-                                    "Skipped enrolling {} account \"{candidate_label}\".",
-                                    p.provider
-                                ),
-                                candidate_label,
-                            });
-                        }
-                        let custom = sanitize_label(&norm, "");
-                        candidate_label = if !custom.is_empty()
-                            && !p.used_labels.contains(&custom.to_ascii_lowercase())
-                        {
-                            custom
-                        } else {
-                            disambig
-                        };
-                        continue;
-                    }
-
-                    let hint = if err.message().contains("--replace") {
-                        ""
-                    } else {
-                        " Pass --replace to replace the existing account."
-                    };
-                    let mut out_err = CloudAccountsError::new(
-                        format!("{}{hint}", err.message()),
-                        if err.code().is_empty() {
-                            "duplicate_label"
-                        } else {
-                            err.code()
-                        },
-                    )
-                    .with_status(if err.status() != 0 {
-                        err.status()
-                    } else {
-                        409
-                    });
-                    if let Some(pl) = err.payload() {
-                        out_err = out_err.with_payload(Some(pl.clone()));
-                    }
-                    return Err(out_err);
-                }
-
-                if p.interactive && is_transient_upload_error(&err) {
-                    let prompt = format!(
-                        "Upload failed ({}). [R]etry upload without signing in again, or [s]kip? [R/s] ",
-                        err.message()
-                    );
-                    let ans = ask_prompt_raw(&prompt);
-                    let norm = ans
-                        .as_deref()
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .unwrap_or_else(|| "s".to_string());
-                    if matches!(norm.as_str(), "s" | "skip" | "n" | "no") {
-                        return Ok(UploadOutcome::Skipped {
-                            message: format!(
-                                "Skipped {} account \"{candidate_label}\" after upload failure.{}",
-                                p.provider,
-                                format_deleted_recovery(
-                                    deleted_backup.as_ref(),
-                                    p.provider,
-                                    p.source_hint
-                                )
-                            ),
-                            candidate_label,
-                        });
-                    }
-                    continue;
-                }
-
-                if deleted_backup.is_some() {
-                    let mut out_err = CloudAccountsError::new(
-                        format!(
-                            "{}{}",
-                            err.message(),
-                            format_deleted_recovery(
-                                deleted_backup.as_ref(),
-                                p.provider,
-                                p.source_hint
-                            )
-                        ),
-                        err.code(),
-                    )
-                    .with_status(err.status())
-                    .with_exit_code(err.exit_code());
-                    if let Some(pl) = err.payload() {
-                        out_err = out_err.with_payload(Some(pl.clone()));
-                    }
-                    return Err(out_err);
-                }
-                return Err(err);
-            }
-        }
-    }
-
-    Err(CloudAccountsError::new(
-        format!(
-            "Unable to enroll {} account \"{candidate_label}\" after multiple attempts.{}",
-            p.provider,
-            format_deleted_recovery(deleted_backup.as_ref(), p.provider, p.source_hint)
-        ),
-        "enroll_failed",
-    ))
 }
 
 struct LoopState {
@@ -1186,9 +740,98 @@ struct LoopState {
     by_subject_id: BTreeMap<String, String>,
     seen_account_ids: BTreeSet<String>,
     shared_keys: BTreeSet<String>,
+    skipped_shares: BTreeMap<(String, String), Vec<SharePayload>>,
 }
 
 impl LoopState {
+    fn remember_skipped_recreation(
+        &mut self,
+        provider: &str,
+        label: &str,
+        deleted_existing_id: Option<&str>,
+        inherited_shares: Vec<SharePayload>,
+    ) {
+        self.forget_deleted_account(deleted_existing_id);
+        if deleted_existing_id.is_some() && !inherited_shares.is_empty() {
+            let saved = self
+                .skipped_shares
+                .entry((provider.to_owned(), label.to_ascii_lowercase()))
+                .or_default();
+            *saved = merge_share_payloads(saved, &inherited_shares);
+        }
+    }
+
+    fn recover_skipped_shares(
+        &mut self,
+        provider: &str,
+        label: &str,
+        shares: &mut Vec<SharePayload>,
+    ) -> bool {
+        let Some(saved) = self
+            .skipped_shares
+            .remove(&(provider.to_owned(), label.to_ascii_lowercase()))
+        else {
+            return false;
+        };
+        *shares = merge_share_payloads(&saved, shares);
+        true
+    }
+
+    fn forget_deleted_account(&mut self, deleted_existing_id: Option<&str>) {
+        if let Some(id) = deleted_existing_id {
+            self.known_accounts
+                .retain(|seat| seat["account_id"].as_str() != Some(id));
+            self.known_pending_invites
+                .retain(|invite| invite["account_id"].as_str() != Some(id));
+            self.seen_account_ids.remove(id);
+            let share_prefix = format!("{id}:");
+            self.shared_keys
+                .retain(|key| !key.starts_with(&share_prefix));
+        }
+    }
+
+    fn remember_uploaded_account(&mut self, account: &Value, deleted_existing_id: Option<&str>) {
+        self.forget_deleted_account(deleted_existing_id);
+        let Some(id) = account["account_id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if let Some(known) = self
+            .known_accounts
+            .iter_mut()
+            .find(|seat| seat["account_id"].as_str() == Some(id))
+        {
+            *known = account.clone();
+        } else {
+            self.known_accounts.push(account.clone());
+        }
+        self.seen_account_ids.insert(id.to_owned());
+    }
+
+    fn refresh_after_legacy_recreation(
+        &mut self,
+        account_id: &str,
+        confirmed_shares: &[SharePayload],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+    ) {
+        if let Ok(listed) = fetch_accounts_list(cwd, env, false) {
+            (self.known_accounts, self.known_pending_invites) = listed.into_parts();
+        } else if !confirmed_shares.is_empty() {
+            if let Some(row) = self
+                .known_accounts
+                .iter_mut()
+                .find(|row| row["account_id"].as_str() == Some(account_id))
+            {
+                if !row["shares"].is_array() {
+                    row["shares"] = json!([]);
+                }
+                if let Some(shares) = row["shares"].as_array_mut() {
+                    shares.extend(confirmed_shares.iter().map(|share| share.body().clone()));
+                }
+            }
+        }
+    }
+
     fn peek_next_numbered_label(&mut self) -> String {
         while !self.replace
             && self
@@ -1213,6 +856,26 @@ impl LoopState {
             self.counter += 1;
         }
     }
+
+    fn commit_iteration_label(
+        &mut self,
+        candidate: &str,
+        actual: &str,
+        advance_counter: bool,
+        duplicate: bool,
+        replaced_in_place: bool,
+    ) {
+        let first_replacement = replaced_in_place
+            && !self
+                .session_enrolled_labels
+                .contains(&candidate.to_ascii_lowercase())
+            && !self
+                .session_enrolled_labels
+                .contains(&actual.to_ascii_lowercase());
+        if !duplicate || first_replacement {
+            self.commit_candidate_label(candidate, actual, advance_counter);
+        }
+    }
 }
 
 struct IterationOutcome {
@@ -1232,6 +895,7 @@ pub struct EnrollCommandInput<'a> {
     pub from_option: Option<&'a str>,
     pub loop_mode: bool,
     pub device_auth: bool,
+    pub no_interpreter: bool,
     pub with_targets: Option<&'a str>,
     pub cwd: &'a Path,
     pub env: &'a BTreeMap<String, String>,
@@ -1248,6 +912,7 @@ fn enroll_single_iteration(
     replace: bool,
     from_option: Option<&str>,
     device_auth: bool,
+    no_interpreter: bool,
     share_payloads: &[SharePayload],
     mut loop_state: Option<&mut LoopState>,
     cwd: &Path,
@@ -1387,6 +1052,7 @@ fn enroll_single_iteration(
                 label_was_explicit,
                 replace,
                 plan: &plan,
+                interpreter_enabled: no_interpreter.then_some(false),
                 bundle,
                 share_payloads,
                 source_hint: import_source_path.as_deref(),
@@ -1398,30 +1064,73 @@ fn enroll_single_iteration(
                 env,
             })?;
 
-            let (created, eff_shares, upload_invites) = match upload {
-                UploadOutcome::Skipped {
-                    candidate_label: cl,
-                    message,
-                } => {
-                    return Ok(IterationOutcome {
-                        exit_code: 0,
-                        aborted: false,
-                        skipped: true,
-                        duplicate: false,
-                        label: cl,
+            let (created, replaced_in_place, deleted_existing_id, mut eff_shares, upload_invites) =
+                match upload {
+                    UploadOutcome::Skipped {
+                        candidate_label: cl,
                         message,
-                    });
-                }
-                UploadOutcome::Created {
-                    created,
-                    candidate_label: cl,
-                    effective_share_payloads,
-                    pending_invites,
-                } => {
-                    candidate_label = cl;
-                    (created, effective_share_payloads, pending_invites)
-                }
-            };
+                        deleted_existing_id,
+                        inherited_shares,
+                    } => {
+                        if let Some(ls) = loop_state {
+                            ls.remember_skipped_recreation(
+                                provider,
+                                &cl,
+                                deleted_existing_id.as_deref(),
+                                inherited_shares,
+                            );
+                        }
+                        return Ok(IterationOutcome {
+                            exit_code: 0,
+                            aborted: false,
+                            skipped: true,
+                            duplicate: false,
+                            label: cl,
+                            message,
+                        });
+                    }
+                    UploadOutcome::Created {
+                        created,
+                        replaced_in_place,
+                        deleted_existing_id,
+                        candidate_label: cl,
+                        effective_share_payloads,
+                        pending_invites,
+                    } => {
+                        candidate_label = cl;
+                        (
+                            created,
+                            replaced_in_place,
+                            deleted_existing_id,
+                            effective_share_payloads,
+                            pending_invites,
+                        )
+                    }
+                };
+
+            let (import_note, scrub_warning) = import_source_path
+                .as_deref()
+                .map(|source| {
+                    // Stop any daemon holding the source credentials before rewriting them.
+                    stop_imported_codex_daemon(source, env);
+                    let uploaded_refresh_token = bundle
+                        .pointer("/auth_json/tokens/refresh_token")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let path = source.display();
+                    match scrub_imported_codex_source_refresh_token(source, uploaded_refresh_token, env) {
+                        Ok(true) => (
+                            format!(" (scrubbed single-use refresh_token from {path} so local codex cannot invalidate Cloud refresh.)"),
+                            String::new(),
+                        ),
+                        Ok(false) => (String::new(), String::new()),
+                        Err(_) => (
+                            String::new(),
+                            format!("\nWarning: Could not clear refresh_token from {path}. Stock codex may sign this seat out if it refreshes the token."),
+                        ),
+                    }
+                })
+                .unwrap_or_default();
 
             let mut acc = created.get("account").cloned().unwrap_or_else(|| {
                 json!({
@@ -1438,49 +1147,25 @@ fn enroll_single_iteration(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let is_duplicate = created.get("already_enrolled").and_then(Value::as_bool)
-                == Some(true)
+            let is_duplicate = replaced_in_place
+                || created.get("already_enrolled").and_then(Value::as_bool) == Some(true)
                 || seen_label.is_some()
                 || loop_state.as_deref().is_some_and(|ls| {
                     !acc_id_str.is_empty() && ls.seen_account_ids.contains(&acc_id_str)
                 });
 
+            if let Some(ref mut ls) = loop_state {
+                ls.remember_uploaded_account(&acc, deleted_existing_id.as_deref());
+            }
             acc = probe_initial_codex_usage_if_unpopulated(acc, auth_json, cwd, env);
             remove_temp_private_dir(temp_login_dir.as_deref());
             temp_login_dir = None;
 
+            if !replaced_in_place {
+                record_account_sign_in(&acc, env, now_ms);
+            }
             let lease_materialized =
                 lease_and_sync_after_enroll("codex", &acc, &candidate_label, cwd, env, now_ms);
-
-            let scrubbed_source = if mode == "import" && lease_materialized {
-                if let Some(ref src_path) = import_source_path {
-                    scrub_imported_codex_source_refresh_token(src_path, env).unwrap_or(false)
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            if scrubbed_source {
-                if let Some(ref src_path) = import_source_path {
-                    if let Some(src_home) = src_path.parent() {
-                        let managed_home = pdd_managed_codex_home(env);
-                        let mut same_home =
-                            resolve_absolute(src_home) == resolve_absolute(&managed_home);
-                        if !same_home {
-                            if let (Ok(rs), Ok(rm)) =
-                                (fs::canonicalize(src_home), fs::canonicalize(&managed_home))
-                            {
-                                same_home = rs == rm;
-                            }
-                        }
-                        if !same_home {
-                            stop_codex_app_server_daemon(src_home, env, None);
-                        }
-                    }
-                }
-            }
 
             let final_label = acc
                 .get("label")
@@ -1492,15 +1177,19 @@ fn enroll_single_iteration(
                 if !subject_acc_id.is_empty() {
                     ls.by_subject_id.insert(subject_acc_id, final_label.clone());
                 }
-                if !acc_id_str.is_empty() {
-                    ls.seen_account_ids.insert(acc_id_str);
-                }
-                if !is_duplicate {
-                    let advance = ls.has_explicit_prefix || email_base.is_empty();
-                    ls.commit_candidate_label(&candidate_label, &final_label, advance);
-                }
+                let advance = ls.has_explicit_prefix || email_base.is_empty();
+                ls.commit_iteration_label(
+                    &candidate_label,
+                    &final_label,
+                    advance,
+                    is_duplicate,
+                    replaced_in_place,
+                );
             }
 
+            let recovered_shares = loop_state.as_deref_mut().is_some_and(|ls| {
+                ls.recover_skipped_shares(provider, &final_label, &mut eff_shares)
+            });
             let share_notes = if eff_shares.is_empty() {
                 Vec::new()
             } else {
@@ -1510,10 +1199,38 @@ fn enroll_single_iteration(
                     cwd,
                     env,
                     &upload_invites,
-                    loop_state.map(|ls| &mut ls.shared_keys),
-                )?
+                    loop_state.as_deref_mut().map(|ls| &mut ls.shared_keys),
+                )
+                .map_err(|err| {
+                    if scrub_warning.is_empty() {
+                        return err;
+                    }
+                    CloudAccountsError::new(format!("{}{scrub_warning}", err.message()), err.code())
+                        .with_status(err.status())
+                        .with_payload(err.payload().cloned())
+                        .with_exit_code(err.exit_code())
+                })?
             };
+            if let Some(ls) =
+                loop_state.filter(|_| deleted_existing_id.is_some() || recovered_shares)
+            {
+                ls.refresh_after_legacy_recreation(&acc_id_str, &eff_shares, cwd, env);
+            }
             let share_suffix = format_share_suffix(&share_notes);
+            let effective_interpreter = acc
+                .get("interpreter_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(!no_interpreter);
+            let display_label = sanitize_status_text(Some(&final_label));
+            let interpreter_notice = if effective_interpreter {
+                format!(
+                    "Prompt Interpreter: ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off {display_label}"
+                )
+            } else {
+                format!(
+                    "Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on {display_label}"
+                )
+            };
 
             if is_duplicate {
                 return Ok(IterationOutcome {
@@ -1523,7 +1240,7 @@ fn enroll_single_iteration(
                     duplicate: true,
                     label: final_label.clone(),
                     message: format!(
-                        "Already enrolled as {final_label} — refreshed credentials. Existing shares remain active.{share_suffix}"
+                        "Already enrolled as {final_label} — refreshed credentials. Existing shares remain active.{share_suffix}\n{interpreter_notice}{scrub_warning}"
                     ),
                 });
             }
@@ -1539,26 +1256,6 @@ fn enroll_single_iteration(
             } else {
                 format!("lease pending for {managed_disp}")
             };
-            let import_note = if scrubbed_source {
-                format!(
-                    " (scrubbed single-use refresh_token from {} so local codex cannot invalidate Cloud refresh.)",
-                    import_source_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
-                )
-            } else if mode == "import" && import_source_path.is_some() && !lease_materialized {
-                format!(
-                    " (left {} unscrubbed because local lease materialization did not complete.)",
-                    import_source_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
-                )
-            } else {
-                String::new()
-            };
-
             Ok(IterationOutcome {
                 exit_code: 0,
                 aborted: false,
@@ -1566,7 +1263,7 @@ fn enroll_single_iteration(
                 duplicate: false,
                 label: final_label.clone(),
                 message: format!(
-                    "Enrolled Codex account \"{final_label}\" in PDD Cloud ({identity_note}{mat_note}).{share_suffix}{import_note}"
+                    "Enrolled Codex account \"{final_label}\" in PDD Cloud ({identity_note}{mat_note}).{share_suffix}{import_note}\n{interpreter_notice}{scrub_warning}"
                 ),
             })
         })();
@@ -1666,7 +1363,32 @@ fn enroll_single_iteration(
         || loop_state
             .as_deref()
             .is_some_and(|ls| ls.has_explicit_prefix);
-    let candidate_label = if let Some(ref mut ls) = loop_state {
+    let login_key = loop_state.as_deref().filter(|ls| ls.replace).and_then(|_| {
+        if provider == "agy" {
+            bundle["id_token_email"]
+                .as_str()
+                .map(str::trim)
+                .filter(|email| !email.is_empty())
+                .map(str::to_ascii_lowercase)
+                .or_else(|| {
+                    bundle
+                        .pointer("/token/refresh_token")
+                        .and_then(Value::as_str)
+                        .map(claude_token_fingerprint)
+                })
+        } else {
+            bundle["oauth_token"].as_str().map(claude_token_fingerprint)
+        }
+    });
+    let seen_label = login_key.as_ref().and_then(|key| {
+        loop_state
+            .as_deref()
+            .and_then(|ls| ls.by_subject_id.get(key))
+            .cloned()
+    });
+    let candidate_label = if let Some(label) = seen_label.as_ref() {
+        label.clone()
+    } else if let Some(ref mut ls) = loop_state {
         ls.peek_next_numbered_label()
     } else if let Some(req_lbl) = requested_label.filter(|s| !s.trim().is_empty()) {
         sanitize_label(req_lbl, "")
@@ -1696,6 +1418,7 @@ fn enroll_single_iteration(
         label_was_explicit,
         replace,
         plan: if provider == "agy" { "unknown" } else { "max" },
+        interpreter_enabled: None,
         bundle: &bundle,
         share_payloads,
         source_hint: None,
@@ -1713,11 +1436,28 @@ fn enroll_single_iteration(
         env,
     })?;
 
-    let (created, resolved_label, eff_shares, upload_invites) = match upload {
+    let (
+        created,
+        replaced_in_place,
+        deleted_existing_id,
+        resolved_label,
+        mut eff_shares,
+        upload_invites,
+    ) = match upload {
         UploadOutcome::Skipped {
             candidate_label: cl,
             message,
+            deleted_existing_id,
+            inherited_shares,
         } => {
+            if let Some(ls) = loop_state {
+                ls.remember_skipped_recreation(
+                    provider,
+                    &cl,
+                    deleted_existing_id.as_deref(),
+                    inherited_shares,
+                );
+            }
             return Ok(IterationOutcome {
                 exit_code: 0,
                 aborted: false,
@@ -1729,10 +1469,19 @@ fn enroll_single_iteration(
         }
         UploadOutcome::Created {
             created,
+            replaced_in_place,
+            deleted_existing_id,
             candidate_label: cl,
             effective_share_payloads,
             pending_invites,
-        } => (created, cl, effective_share_payloads, pending_invites),
+        } => (
+            created,
+            replaced_in_place,
+            deleted_existing_id,
+            cl,
+            effective_share_payloads,
+            pending_invites,
+        ),
     };
 
     let acc = created.get("account").cloned().unwrap_or_else(|| {
@@ -1747,11 +1496,16 @@ fn enroll_single_iteration(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let is_duplicate = created.get("already_enrolled").and_then(Value::as_bool) == Some(true)
+    let is_duplicate = replaced_in_place
+        || seen_label.is_some()
+        || created.get("already_enrolled").and_then(Value::as_bool) == Some(true)
         || loop_state
             .as_deref()
             .is_some_and(|ls| !acc_id_str.is_empty() && ls.seen_account_ids.contains(&acc_id_str));
 
+    if !replaced_in_place {
+        record_account_sign_in(&acc, env, now_ms);
+    }
     if provider == "claude" {
         let _ = lease_and_sync_after_enroll(provider, &acc, &resolved_label, cwd, env, now_ms);
     }
@@ -1762,14 +1516,22 @@ fn enroll_single_iteration(
         .to_string();
 
     if let Some(ref mut ls) = loop_state {
-        if !acc_id_str.is_empty() {
-            ls.seen_account_ids.insert(acc_id_str);
+        if let Some(key) = login_key {
+            ls.by_subject_id.insert(key, final_label.clone());
         }
-        if !is_duplicate {
-            ls.commit_candidate_label(&resolved_label, &final_label, true);
-        }
+        ls.remember_uploaded_account(&acc, deleted_existing_id.as_deref());
+        ls.commit_iteration_label(
+            &resolved_label,
+            &final_label,
+            true,
+            is_duplicate,
+            replaced_in_place,
+        );
     }
 
+    let recovered_shares = loop_state
+        .as_deref_mut()
+        .is_some_and(|ls| ls.recover_skipped_shares(provider, &final_label, &mut eff_shares));
     let share_notes = if eff_shares.is_empty() {
         Vec::new()
     } else {
@@ -1779,9 +1541,12 @@ fn enroll_single_iteration(
             cwd,
             env,
             &upload_invites,
-            loop_state.map(|ls| &mut ls.shared_keys),
+            loop_state.as_deref_mut().map(|ls| &mut ls.shared_keys),
         )?
     };
+    if let Some(ls) = loop_state.filter(|_| deleted_existing_id.is_some() || recovered_shares) {
+        ls.refresh_after_legacy_recreation(&acc_id_str, &eff_shares, cwd, env);
+    }
     let share_suffix = format_share_suffix(&share_notes);
 
     let message = if is_duplicate {
@@ -1825,6 +1590,12 @@ pub fn enroll_or_import_account(
             "--device-auth is only supported for Codex accounts.".to_string(),
         ));
     }
+    if input.no_interpreter && provider != "codex" {
+        return Ok((
+            2,
+            "--no-interpreter is only supported for Codex accounts.".to_string(),
+        ));
+    }
 
     let mut share_payloads = Vec::new();
     if let Some(raw_with) = input.with_targets.filter(|s| !s.trim().is_empty()) {
@@ -1849,6 +1620,7 @@ pub fn enroll_or_import_account(
             input.replace,
             input.from_option,
             input.device_auth,
+            input.no_interpreter,
             &share_payloads,
             None,
             input.cwd,
@@ -1899,6 +1671,7 @@ pub fn enroll_or_import_account(
         by_subject_id: BTreeMap::new(),
         seen_account_ids,
         shared_keys: BTreeSet::new(),
+        skipped_shares: BTreeMap::new(),
     };
 
     let mut enrolled_labels: Vec<String> = Vec::new();
@@ -1926,6 +1699,7 @@ pub fn enroll_or_import_account(
             input.replace,
             None,
             input.device_auth,
+            input.no_interpreter,
             &share_payloads,
             Some(&mut loop_state),
             input.cwd,

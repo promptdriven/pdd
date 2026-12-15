@@ -1,0 +1,1869 @@
+// Prompt: prompts/cli/runtime-seam.prompt.md
+
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import childProcess, { spawn, spawnSync } from 'node:child_process';
+import fs, {
+  closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync,
+  renameSync, rmSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { Transform } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const TRY_DOORS_URL = pathToFileURL(join(HERE, 'try-doors.mjs')).href;
+import {
+  buildHostedEmbedOpenUrl,
+  detectRepoSlug,
+  finishTryExit,
+  openerCommand,
+  storyLabel,
+  watchTryClosedFromWebsite,
+  withJobContextHeaders,
+} from './hosted-context.mjs';
+const RUNNER_PATH = fileURLToPath(import.meta.url);
+const LOCK_STALE_MS = 10 * 60 * 1000;
+
+// ---------------------------------------------------------------------------
+// SemVer parsing and comparison (handles X.Y.Z and prerelease identifiers)
+// ---------------------------------------------------------------------------
+
+export function parseSemver(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/^v/i, '');
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(trimmed);
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ? match[4].split('.') : [],
+    raw: trimmed,
+  };
+}
+
+export function compareSemver(aRaw, bRaw) {
+  const a = typeof aRaw === 'object' && aRaw !== null ? aRaw : parseSemver(aRaw);
+  const b = typeof bRaw === 'object' && bRaw !== null ? bRaw : parseSemver(bRaw);
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  for (const k of ['major', 'minor', 'patch']) {
+    if (a[k] !== b[k]) return a[k] > b[k] ? 1 : -1;
+  }
+  const ap = a.prerelease;
+  const bp = b.prerelease;
+  if (ap.length === 0 && bp.length === 0) return 0;
+  if (ap.length === 0) return 1;
+  if (bp.length === 0) return -1;
+  const len = Math.max(ap.length, bp.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= ap.length) return -1;
+    if (i >= bp.length) return 1;
+    const ai = ap[i];
+    const bi = bp[i];
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) return Number(ai) > Number(bi) ? 1 : -1;
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return ai > bi ? 1 : -1;
+  }
+  return 0;
+}
+
+export const RUNTIME_CLIENT_PACKAGE_NAME = '@promptdriven/runtime-client';
+export const RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE = 3;
+export const RUNTIME_CLIENT_MIN_VERSION = '2.2.0';
+export const RUNTIME_CLIENT_DEFAULT_SPEC =
+  `${RUNTIME_CLIENT_PACKAGE_NAME}@>=${RUNTIME_CLIENT_MIN_VERSION} <${RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE}.0.0`;
+
+export function isWithinSemverCeiling(version) {
+  const parsed = typeof version === 'object' && version !== null ? version : parseSemver(version);
+  return Boolean(parsed && parsed.major < RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE);
+}
+
+export function isHigherSemver(candidate, active) {
+  const c = parseSemver(candidate);
+  const a = parseSemver(active);
+  if (!c) return false;
+  if (!a) return true;
+  return compareSemver(c, a) > 0;
+}
+
+export function resolveRefreshSpec({ env = process.env, spec = null } = {}) {
+  if (typeof spec === 'string' && spec.trim()) return spec.trim();
+  const hintRaw = env?.PDD_RUNTIME_CLIENT_HINT_VERSION?.trim();
+  if (hintRaw) {
+    const parsed = parseSemver(hintRaw);
+    if (
+      parsed
+      && isWithinSemverCeiling(parsed)
+      && compareSemver(parsed, RUNTIME_CLIENT_MIN_VERSION) >= 0
+    ) {
+      return `${RUNTIME_CLIENT_PACKAGE_NAME}@${parsed.raw}`;
+    }
+  }
+  return RUNTIME_CLIENT_DEFAULT_SPEC;
+}
+
+// ---------------------------------------------------------------------------
+// Managed ~/.pdd/runtime-client/ resolution & atomic refresh
+// ---------------------------------------------------------------------------
+
+export function managedRuntimeClientBase(env = process.env) {
+  const override = env.PDD_RUNTIME_CLIENT_HOME?.trim();
+  if (override) return resolve(override);
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  return join(resolve(home), '.pdd', 'runtime-client');
+}
+
+export function validateRuntimeClientDir(dir) {
+  if (!dir) return null;
+  const root = resolve(dir);
+  const pkgPath = join(root, 'package.json');
+  const indexPath = join(root, 'src', 'index.mjs');
+  const runtimeIndexPath = join(root, 'src', 'runtime', 'index.mjs');
+  if (!existsSync(pkgPath) || !existsSync(indexPath) || !existsSync(runtimeIndexPath)) return null;
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    if (pkg?.name !== '@promptdriven/runtime-client') return null;
+    const parsed = parseSemver(pkg?.version);
+    if (!parsed) return null;
+    return { dir: root, version: parsed.raw };
+  } catch {
+    return null;
+  }
+}
+
+export function findManagedRuntimeClient(env = process.env) {
+  const base = managedRuntimeClientBase(env);
+  for (const rel of [
+    join(base, 'current', 'node_modules', '@promptdriven', 'runtime-client'),
+    join(base, 'current'),
+  ]) {
+    const valid = validateRuntimeClientDir(rel);
+    if (valid && isWithinSemverCeiling(valid.version)) return { ...valid, source: 'managed' };
+  }
+  return null;
+}
+
+function resolvePackageDir(pkgRoot) {
+  try {
+    const entry = pkgRoot
+      ? createRequire(join(resolve(pkgRoot), 'package.json')).resolve('@promptdriven/runtime-client')
+      : fileURLToPath(import.meta.resolve('@promptdriven/runtime-client'));
+    return resolve(dirname(entry), '..');
+  } catch {
+    return null;
+  }
+}
+
+export function findBundledRuntimeClient(env = process.env) {
+  const candidates = [];
+  const seen = new Set();
+  const add = (source, dir) => {
+    if (!dir) return;
+    const abs = resolve(dir);
+    if (seen.has(abs)) return;
+    seen.add(abs);
+    candidates.push([source, abs]);
+  };
+  add('vendor', join(HERE, 'vendor', 'runtime-client'));
+  if (env.PDD_PACKAGE_ROOT) {
+    add('package', resolvePackageDir(env.PDD_PACKAGE_ROOT));
+    add('package', join(env.PDD_PACKAGE_ROOT, 'node_modules', '@promptdriven', 'runtime-client'));
+  }
+  add('package', resolvePackageDir());
+  add('package', join(HERE, '..', 'node_modules', '@promptdriven', 'runtime-client'));
+  for (const [source, dir] of candidates) {
+    const valid = validateRuntimeClientDir(dir);
+    if (valid) return { ...valid, source };
+  }
+  return null;
+}
+
+/**
+ * Resolution priority:
+ * 1. Explicit PDD_RUNTIME_CLIENT_PATH env override (fail-closed if set and invalid)
+ * 2. Pre-resolved PDD_RESOLVED_RUNTIME_CLIENT_DIR from Rust manager
+ * 3. Higher SemVer between managed ~/.pdd/runtime-client/current and bundled @promptdriven/runtime-client
+ */
+export function resolveRuntimeClientLocation(env = process.env) {
+  const explicit = env.PDD_RUNTIME_CLIENT_PATH?.trim();
+  if (explicit) {
+    const valid = validateRuntimeClientDir(explicit);
+    return valid ? { ...valid, source: 'env' } : null;
+  }
+  const preResolved = env.PDD_RESOLVED_RUNTIME_CLIENT_DIR?.trim();
+  if (preResolved) {
+    const valid = validateRuntimeClientDir(preResolved);
+    if (valid) return { ...valid, source: env.PDD_RESOLVED_RUNTIME_CLIENT_SOURCE || 'resolved' };
+  }
+  const managed = findManagedRuntimeClient(env);
+  const bundled = findBundledRuntimeClient(env);
+  if (managed && bundled) {
+    return compareSemver(managed.version, bundled.version) > 0 ? managed : bundled;
+  }
+  return managed ?? bundled ?? null;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function acquireRefreshLock(baseDir) {
+  mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+  const lockPath = join(baseDir, 'refresh.lock');
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }) + '\n');
+      closeSync(fd);
+      return () => { try { unlinkSync(lockPath); } catch { /* already gone */ } };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return null;
+      let stale = false;
+      try {
+        const stat = statSync(lockPath);
+        const ageMs = Date.now() - stat.mtimeMs;
+        const parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
+        stale = !isPidAlive(parsed?.pid) || ageMs > LOCK_STALE_MS;
+      } catch {
+        // A concurrent installer may still be writing the lock metadata.
+        try { stale = Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS; }
+        catch { return null; }
+      }
+      if (!stale) return null;
+      try { unlinkSync(lockPath); } catch { return null; }
+    }
+  }
+  return null;
+}
+
+export function refreshManagedRuntimeClient({ env = process.env, spec = null } = {}) {
+  const effectiveSpec = resolveRefreshSpec({ env, spec });
+  const baseDir = managedRuntimeClientBase(env);
+  const release = acquireRefreshLock(baseDir);
+  if (!release) {
+    return { ok: false, skipped: true, reason: 'lock-busy', active: resolveRuntimeClientLocation(env) };
+  }
+  const nonce = randomBytes(6).toString('hex');
+  const staging = join(baseDir, `.staging-${process.pid}-${nonce}`);
+  const current = join(baseDir, 'current');
+  const previous = join(baseDir, `.prev-${process.pid}-${nonce}`);
+  try {
+    mkdirSync(staging, { recursive: true, mode: 0o700 });
+    const npmBin = env.PDD_NPM_BIN?.trim() || (process.platform === 'win32' ? 'npm.cmd' : 'npm');
+    const res = spawnSync(
+      npmBin,
+      ['install', '--no-audit', '--no-fund', '--ignore-scripts', '--prefix', staging, effectiveSpec],
+      { encoding: 'utf8', env, windowsHide: true, timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    if (res.error || res.status !== 0) {
+      return {
+        ok: false,
+        reason: res.error?.message || res.stderr?.trim() || `npm exited ${res.status}`,
+        active: resolveRuntimeClientLocation(env),
+      };
+    }
+    const installedDir = join(staging, 'node_modules', '@promptdriven', 'runtime-client');
+    const valid = validateRuntimeClientDir(installedDir);
+    if (!valid) {
+      return { ok: false, reason: 'installed package failed verification (missing package.json or src/index.mjs)', active: resolveRuntimeClientLocation(env) };
+    }
+    if (!isWithinSemverCeiling(valid.version)) {
+      return {
+        ok: false,
+        reason: `Downloaded ${RUNTIME_CLIENT_PACKAGE_NAME}@${valid.version} exceeds supported ceiling (<${RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE}.0.0); upgrade pdd first.`,
+        active: resolveRuntimeClientLocation(env),
+      };
+    }
+    const hint = env.PDD_RUNTIME_CLIENT_HINT_VERSION;
+    if (hint && effectiveSpec === `${RUNTIME_CLIENT_PACKAGE_NAME}@${hint}`) {
+      const active = findManagedRuntimeClient(env);
+      if (valid.version !== hint || !isEligibleHint(hint, active?.version)) {
+        return { ok: false, skipped: true, reason: 'no eligible upgrade', active };
+      }
+    }
+    let swappedOld = false;
+    if (existsSync(current)) {
+      renameSync(current, previous);
+      swappedOld = true;
+    }
+    try {
+      renameSync(staging, current);
+    } catch (swapErr) {
+      if (swappedOld && existsSync(previous) && !existsSync(current)) {
+        try { renameSync(previous, current); } catch { /* best-effort rollback */ }
+      }
+      throw swapErr;
+    }
+    if (swappedOld) rmSync(previous, { recursive: true, force: true });
+    return { ok: true, version: valid.version, dir: join(current, 'node_modules', '@promptdriven', 'runtime-client') };
+  } catch (err) {
+    return { ok: false, reason: String(err?.message || err), active: resolveRuntimeClientLocation(env) };
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+    release();
+  }
+}
+
+export function extractServerHintFromHeaders(headers) {
+  if (!headers) return null;
+  const val = typeof headers.get === 'function'
+    ? headers.get('x-pdd-latest-runtime-client')
+    : headers['x-pdd-latest-runtime-client'];
+  return parseSemver(val)?.raw ?? null;
+}
+
+export function extractServerHintFromJson(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const candidate = payload.latest_runtime_client ?? payload.client?.latest_runtime_client;
+  return parseSemver(candidate)?.raw ?? null;
+}
+
+function isEligibleHint(hint, active) {
+  const parsed = parseSemver(hint);
+  return parsed && /^2\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(hint)
+    && isWithinSemverCeiling(parsed)
+    && compareSemver(parsed, RUNTIME_CLIENT_MIN_VERSION) >= 0 && isHigherSemver(hint, active);
+}
+
+function isEnvTruthy(value) {
+  return value === '1' || (typeof value === 'string' && value.toLowerCase() === 'true');
+}
+
+export function createHintAwareFetch({
+  activeVersion,
+  env = process.env,
+  baseFetch = globalThis.fetch,
+} = {}) {
+  let triggered = false;
+  const maybeTrigger = hint => {
+    if (
+      triggered
+      || !hint
+      || isEnvTruthy(env.PDD_RUNTIME_CLIENT_NO_BG_REFRESH)
+      || isEnvTruthy(env.PDD_RUNTIME_CLIENT_NO_INSTALL)
+    ) return;
+    if (!isEligibleHint(hint, activeVersion)) return;
+    triggered = true;
+    try {
+      const child = spawn(process.execPath, [RUNNER_PATH, 'refresh-managed'], {
+        env: { ...env, PDD_RUNTIME_CLIENT_HINT_VERSION: hint },
+        detached: true,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+    } catch {
+      /* offline/spawn failure is strictly fail-open */
+    }
+  };
+  return async (input, init) => {
+    let reqInit = init;
+    if (typeof FormData !== 'undefined' && init?.body instanceof FormData) {
+      const serialized = new Response(init.body);
+      const ct = serialized.headers.get('content-type');
+      const buf = Buffer.from(await serialized.arrayBuffer());
+      const headers = new Headers(init.headers);
+      if (ct && !headers.has('content-type')) headers.set('content-type', ct);
+      reqInit = { ...init, headers, body: buf };
+    }
+    let response;
+    try {
+      response = await baseFetch(input, reqInit);
+    } catch (err) {
+      if (!err?.cause?.code && /bad port/i.test(String(err?.cause?.message || err?.message || ''))) {
+        throw new TypeError(err.message, { cause: Object.assign(new Error('bad port'), { code: 'ECONNREFUSED' }) });
+      }
+      throw err;
+    }
+    const headerHint = extractServerHintFromHeaders(response?.headers);
+    if (headerHint) {
+      maybeTrigger(headerHint);
+    } else if (!triggered && response?.headers) {
+      const ct = (response.headers.get?.('content-type') || '').toLowerCase();
+      if (ct.includes('application/json') && typeof response.clone === 'function') {
+        try {
+          const data = await response.clone().json();
+          const jsonHint = extractServerHintFromJson(data);
+          if (jsonHint) maybeTrigger(jsonHint);
+        } catch {
+          /* never fail the caller on hint inspection */
+        }
+      }
+    }
+    return response;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Host ports required by @promptdriven/runtime-client
+// ---------------------------------------------------------------------------
+
+const AC_HEADING = /(?<![^\n])(#{2,3})[ \t]+Acceptance(?:[ \t]+Criteria)?[ \t]*:?[ \t]*(?![^\n])/i;
+const NON_SCENARIO_DIRS = new Set([
+  'fixtures', '__fixtures__', 'mocks', '__mocks__', 'snapshots', '__snapshots__',
+  'data', 'testdata', 'golden', 'cassettes',
+]);
+const NON_SCENARIO_NAME_RE =
+  /^(?:\..+|cases|.*[-.]cases|app-map|.*\.app-map|pdd|tsconfig(?:\.[^/]+)?|jsconfig|package(?:-lock)?|npm-shrinkwrap|composer|biome|deno|jsr|eslint|prettier|vitest|jest|babel|firebase|firestore\.indexes|vercel|netlify|wrangler)\.json$/i;
+const NO_TESTS =
+  'No tests found. The test of Story user_stories/S.md is S.json in a test or tests folder. Run `pdd help prompting` for the Story and scenario guide.';
+const EXIT_CODES = Object.freeze({
+  passed: 0, failed: 1, unknown: 3, waiting: 3, sent: 3, partial: 3, queued: 3, running: 3, refused: 4, not_run: 5, 'not run': 5,
+});
+
+function parseProductDocsSimple(input) {
+  const mapText = typeof input === 'object' && input !== null
+    ? (input.mapText ?? (input instanceof Map ? input.get('product/map.md') : input['product/map.md']) ?? '')
+    : '';
+  const planText = typeof input === 'object' && input !== null
+    ? (input.planText ?? (input instanceof Map ? input.get('product/plan.md') : input['product/plan.md']) ?? '')
+    : '';
+  const parts = [];
+  let title = 'Product';
+  if (typeof mapText === 'string') {
+    for (const line of mapText.split(/\r?\n/)) {
+      const h = /^#\s+(.+?)\s*$/.exec(line.trim());
+      if (h && title === 'Product') { title = h[1]; continue; }
+      const m = /^[-*]\s+`?([A-Za-z0-9_.-]+)`?\s*(?::|—|-)\s*(.*)$/.exec(line.trim());
+      if (m) parts.push({ part: m[1], name: m[1], summary: m[2].trim(), folder: '.' });
+    }
+  }
+  const product = { name: title, parts, boundaries: [], journeys: [], runs: [], hasMap: Boolean(mapText), hasPlan: Boolean(planText) };
+  return { product, ...product };
+}
+
+function createLiveLocalHost(env, terminalOutput) {
+  const isTty = Boolean(process.stdin?.isTTY && (terminalOutput ?? process.stdout?.isTTY));
+  const journalMem = new Map();
+  return {
+    readManifest: input => {
+      const manifestPath = typeof input === 'string' ? input : input?.path;
+      const root = typeof input === 'object' && input?.root ? input.root : process.cwd();
+      const resolved = isAbsolute(manifestPath) ? manifestPath : resolve(root, manifestPath);
+      return JSON.parse(readFileSync(resolved, 'utf8'));
+    },
+    manifestInSource: input => {
+      const manifestPath = typeof input === 'string' ? input : input?.path;
+      const root = typeof input === 'object' && input?.root ? input.root : process.cwd();
+      const resolved = isAbsolute(manifestPath) ? manifestPath : resolve(root, manifestPath);
+      try {
+        const realRoot = realpathSync(root);
+        const realMan = realpathSync(resolved);
+        return realMan === realRoot || realMan.startsWith(realRoot + (process.platform === 'win32' ? '\\' : '/'));
+      } catch {
+        return false;
+      }
+    },
+    execute: async ({ command, args = [], cwd, env: childEnv, timeoutMs = 30_000, stdin }) => {
+      const res = spawnSync(command, args, {
+        cwd,
+        env: childEnv ?? env,
+        input: stdin,
+        encoding: 'utf8',
+        timeout: timeoutMs,
+      });
+      return {
+        exitCode: res.status ?? (res.error ? 127 : 1),
+        stdout: res.stdout ?? '',
+        stderr: res.stderr ?? (res.error ? String(res.error.message) : ''),
+        timedOut: res.error?.code === 'ETIMEDOUT',
+      };
+    },
+    async confirm({ binding_id, argv, signal }) {
+      if (!isTty || signal?.aborted) return { confirmed: false };
+      const reader = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
+      try {
+        const question = `Allow local write ${JSON.stringify(binding_id)} ${JSON.stringify(argv)}? [y/N]\n`;
+        const answer = await reader.question(question, { signal });
+        return { confirmed: /^(y|yes)$/i.test(answer.trim()) };
+      } catch {
+        return { confirmed: false };
+      } finally {
+        reader.close();
+      }
+    },
+    randomUUID: () => randomUUID(),
+    sleep: ms => new Promise(r => setTimeout(r, ms)),
+    redact: text => String(text ?? ''),
+    resolveExecutable: name => {
+      if (!name) return null;
+      if (isAbsolute(name) && existsSync(name)) return name;
+      const pathVar = env.PATH ?? process.env.PATH ?? '';
+      const sep = process.platform === 'win32' ? ';' : ':';
+      for (const dir of pathVar.split(sep)) {
+        if (!dir) continue;
+        const cand = join(dir, name);
+        if (existsSync(cand)) return cand;
+      }
+      return null;
+    },
+    environment: () => ({ ...env }),
+    journal: {
+      read: key => journalMem.get(key) ?? null,
+      write: (key, val) => { journalMem.set(key, val); },
+    },
+    terminal: isTty,
+  };
+}
+
+function resolveGhExecutable(env) {
+  const pathVar = env.PATH ?? process.env.PATH ?? '';
+  const sep = process.platform === 'win32' ? ';' : ':';
+  for (const dir of pathVar.split(sep)) {
+    if (!dir) continue;
+    const cand = join(dir, process.platform === 'win32' ? 'gh.exe' : 'gh');
+    try {
+      const st = lstatSync(cand);
+      if (!st.isFile() && !st.isSymbolicLink()) continue;
+      if (readFileSync(cand).subarray(0, 64).toString().includes('PDD Try launcher v1')) continue;
+      return realpathSync(cand);
+    } catch { /* next */ }
+  }
+  return null;
+}
+
+function createGhPort(env) {
+  return args => {
+    const exe = resolveGhExecutable(env);
+    if (!exe) return { status: null, error: { code: 'ENOENT' } };
+    const res = spawnSync(exe, args, { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 });
+    if (res.status === 0 && args[0] === 'api' && args[1] === 'user') {
+      const raw = String(res.stdout ?? '').trim();
+      if (raw.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed?.login && parsed?.id !== undefined) {
+            return { ...res, stdout: `${parsed.login} ${parsed.id}\n` };
+          }
+        } catch { /* leave as-is */ }
+      } else if (/^[A-Za-z0-9_.-]+$/.test(raw)) {
+        return { ...res, stdout: `${raw} 1\n` };
+      }
+    }
+    return res;
+  };
+}
+
+function isReadOnlyOpenFlags(flags) {
+  if (flags === undefined || flags === null) return true;
+  if (typeof flags === 'string') return flags === 'r' || flags === 'rs' || flags === 'sr';
+  if (typeof flags === 'number') {
+    const writeMask = (fs.constants?.O_WRONLY ?? 1)
+      | (fs.constants?.O_RDWR ?? 2)
+      | (fs.constants?.O_CREAT ?? 0)
+      | (fs.constants?.O_TRUNC ?? 0)
+      | (fs.constants?.O_APPEND ?? 0);
+    return (flags & writeMask) === 0;
+  }
+  return false;
+}
+
+const storyCriterionName = item => /^\*\*([a-z0-9]+(?:-[a-z0-9]+)*)\*\*\s+/.exec(item?.text ?? '')?.[1];
+
+export function groupedSavedCase(runtime, source) {
+  const test = runtime.parseScenarioJson(source);
+  if (test?.schema_version !== 'prompt-runtime.program-scenario.v1' || !Array.isArray(test.criteria)) return null;
+  const names = new Map(test.criteria.map(item => [item.id, storyCriterionName(item)]));
+  if (!names.size || [...names.values()].some(name => !name)) return null;
+  for (const step of test.steps) {
+    const grouped = Object.create(null);
+    for (const check of step.checks ?? []) {
+      const name = names.get(check.criterion_id);
+      if (!name) throw new Error('Recorded check has no named Story criterion.');
+      delete check.criterion_id;
+      (grouped[name] ??= []).push(check);
+    }
+    for (const binding of step.simulation_overrides ?? []) {
+      const name = names.get(binding.criterion_id);
+      if (!name) throw new Error('Recorded override has no named Story criterion.');
+      binding.criterion_id = name;
+    }
+    if (Object.keys(grouped).length) step.checks = grouped;
+    else delete step.checks;
+  }
+  for (const key of ['schema_version', 'story_path', 'criteria', 'criteria_scope', 'check_exemptions']) delete test[key];
+  return runtime.stringifyScenarioJson(test, 2) + '\n';
+}
+
+// The managed client keeps custody of the pending case and holds its editor
+// handoff lease through publication. Project only the bytes of the new isolated
+// companion, while its private journal can still reconcile the original payload.
+export function namedCaseFiles(runtime, root) {
+  root = realpathSync(root);
+  const descriptors = new Map();
+  let pending;
+  const read = (fd, options) => {
+    const text = fs.readFileSync(fd, options);
+    const path = descriptors.get(fd);
+    if (typeof text !== 'string' || !path) return text;
+    if (path.endsWith('.transaction.json')) remember(text);
+    return pending && path === pending.path && text === pending.grouped ? pending.long : text;
+  };
+  function remember(text) {
+    let journal;
+    try {
+      journal = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (!journal?.isolated || typeof journal.after !== 'string' || typeof journal.path !== 'string'
+      || !/^(?:tests|test)(?:\/runtime)?\/[a-z0-9._-]+\.try-[a-z0-9-]+\.json$/i.test(journal.path)) return;
+    const grouped = groupedSavedCase(runtime, journal.after);
+    if (grouped) pending = { path: join(root, journal.path), long: journal.after, grouped };
+  }
+  return {
+    lstat: fs.lstatSync, stat: fs.fstatSync, sync: fs.fsyncSync, mkdir: fs.mkdirSync,
+    list: fs.readdirSync, rename: fs.renameSync, unlink: fs.unlinkSync, link: fs.linkSync,
+    realpath: fs.realpathSync, read,
+    open(path, flags, mode) {
+      const fd = fs.openSync(path, flags, mode);
+      descriptors.set(fd, path);
+      return fd;
+    },
+    close(fd) { descriptors.delete(fd); return fs.closeSync(fd); },
+    write(fd, text, ...options) {
+      const path = descriptors.get(fd) ?? '';
+      if (typeof text === 'string' && /\.transaction\.json\..*\.tmp$/.test(path)) remember(text);
+      if (pending && text === pending.long && dirname(path) === dirname(pending.path)
+        && basename(path).startsWith('.pdd-case-') && path.endsWith('.tmp')) {
+        return fs.writeFileSync(fd, pending.grouped, ...options);
+      }
+      return fs.writeFileSync(fd, text, ...options);
+    },
+  };
+}
+
+function scenarioNames(runtime, compiled) {
+  const scenarios = [];
+  for (const [path, text] of Object.entries(compiled)) {
+    if (!path.endsWith('.json')) continue;
+    const doc = runtime.parseScenarioJson(text);
+    const names = new Map((doc.criteria ?? []).filter(storyCriterionName).map(item => [storyCriterionName(item), item.id]));
+    if (names.size) scenarios.push({ path, story: doc.story_path, names });
+  }
+  return scenarios;
+}
+
+export function namedCaseInput(runtime, compiled, input = process.stdin, reload) {
+  let scenarios = scenarioNames(runtime, compiled);
+  if (!scenarios.length && !reload) return input;
+  function rewrite(line) {
+    try {
+      const message = JSON.parse(line);
+      const args = message.params?.arguments;
+      if (message.method !== 'tools/call') return line;
+      if (reload && ['try_open', 'try_save_case'].includes(message.params?.name)) {
+        scenarios = scenarioNames(runtime, reload());
+      }
+      if (message.params?.name !== 'try_save_case'
+        || !args || args.pending_id !== undefined) return line;
+      const selector = args.story?.replaceAll('\\', '/');
+      const candidates = scenarios.filter(({ path, story }) => !selector || selector === story
+        || selector === basename(story ?? '', '.md') || path.replaceAll('\\', '/').endsWith('/' + selector));
+      const ids = new Set(candidates.map(({ names }) => names.get(args.criterion_id)).filter(Boolean));
+      if (ids.size !== 1) {
+        const stories = new Set(candidates.map(entry => entry.story));
+        if (stories.size !== 1 || args.criterion_id !== undefined) return line;
+        args.criterion_id = 'choose-a-named-criterion';
+      } else {
+        args.criterion_id = [...ids][0];
+      }
+      return JSON.stringify(message);
+    } catch {
+      return line;
+    }
+  }
+  const decoder = new StringDecoder('utf8');
+  let pending = '';
+  return input.pipe(new Transform({
+    transform(chunk, _encoding, callback) {
+      pending += decoder.write(chunk);
+      const lines = pending.split('\n');
+      pending = lines.pop();
+      for (const line of lines) this.push(rewrite(line) + '\n');
+      callback();
+    },
+    flush(callback) {
+      pending += decoder.end();
+      if (pending) this.push(rewrite(pending));
+      callback();
+    },
+  }));
+}
+
+export function namedCriterionOutput(runtime, names, asJson, output = process.stdout) {
+  const mapId = id => typeof id === 'string' && Object.hasOwn(names, id) ? names[id] : id;
+  const rewriteRows = report => {
+    for (const row of report.rows ?? []) {
+      for (const criterion of Array.isArray(row.criteria) ? row.criteria : []) {
+        if (criterion && typeof criterion === 'object') {
+          if (Object.hasOwn(criterion, 'id')) criterion.id = mapId(criterion.id);
+          if (Object.hasOwn(criterion, 'criterion_id')) criterion.criterion_id = mapId(criterion.criterion_id);
+        }
+      }
+      for (const item of [...(row.criterion_coverage ?? []), ...(row.failed_checks ?? [])]) {
+        if (Object.hasOwn(item, 'criterion_id')) item.criterion_id = mapId(item.criterion_id);
+      }
+      if (Array.isArray(row.not_checked)) {
+        row.not_checked = row.not_checked.map(item => {
+          if (item && typeof item === 'object') {
+            item.criterion_id = mapId(item.criterion_id);
+            return item;
+          }
+          return mapId(item);
+        });
+      }
+    }
+  };
+  return {
+    write(chunk) {
+      const text = String(chunk);
+      if (asJson && typeof runtime.parseScenarioJson === 'function' && typeof runtime.stringifyScenarioJson === 'function') {
+        try {
+          const report = runtime.parseScenarioJson(text);
+          rewriteRows(report);
+          return output.write(runtime.stringifyScenarioJson(report) + '\n');
+        } catch {
+          return output.write(chunk);
+        }
+      }
+      return output.write(text.replace(/(\bcriterion )(ac-sha256-[a-f0-9]{48})(?=[: ,.)\s]|$)/gi,
+        (_, prefix, id) => prefix + mapId(id)));
+    },
+  };
+}
+
+export function installCompiledScenarioOverlay(compiledMap) {
+  if (!compiledMap || typeof compiledMap !== 'object') return () => {};
+  const entries = Object.entries(compiledMap);
+  if (!entries.length) return () => {};
+  const stripVerbatim = path => path.startsWith('\\\\?\\UNC\\')
+    ? '\\\\' + path.slice(8)
+    : path.startsWith('\\\\?\\') ? path.slice(4) : path;
+  const documents = new Map();
+  for (const [originalPath, content] of entries) {
+    if (typeof content !== 'string') continue;
+    const bytes = Buffer.from(content, 'utf8');
+    for (const path of new Set([originalPath, stripVerbatim(originalPath)])) {
+      documents.set(path, bytes);
+      documents.set(resolve(path), bytes);
+      try { documents.set(realpathSync(path), bytes); } catch { /* Alias is unavailable. */ }
+    }
+  }
+  const open = new Map();
+  const names = ['lstatSync', 'statSync', 'fstatSync', 'openSync', 'closeSync', 'readSync', 'readFileSync'];
+  const original = Object.fromEntries(names.map(name => [name, fs[name]]));
+  const contentAt = path => {
+    if (typeof path !== 'string') return undefined;
+    const stripped = stripVerbatim(path);
+    const content = documents.get(path) ?? documents.get(resolve(path))
+      ?? documents.get(stripped) ?? documents.get(resolve(stripped));
+    if (content) return content;
+    try { return documents.get(realpathSync(path)); } catch { return undefined; }
+  };
+  const sized = (stat, content) => {
+    if (stat?.isFile() && content) {
+      stat.size = typeof stat.size === 'bigint' ? BigInt(content.length) : content.length;
+    }
+    return stat;
+  };
+  fs.lstatSync = (path, options) => sized(original.lstatSync(path, options), contentAt(path));
+  fs.statSync = (path, options) => sized(original.statSync(path, options), contentAt(path));
+  fs.fstatSync = (fd, options) => sized(original.fstatSync(fd, options), open.get(fd)?.content);
+  fs.openSync = (path, flags, mode) => {
+    const fd = original.openSync(path, flags, mode);
+    const content = isReadOnlyOpenFlags(flags) && contentAt(path);
+    if (content && original.fstatSync(fd).isFile()) open.set(fd, { content, offset: 0 });
+    return fd;
+  };
+  fs.closeSync = fd => {
+    open.delete(fd);
+    return original.closeSync(fd);
+  };
+  fs.readSync = (fd, out, start, length, position) => {
+    const entry = open.get(fd);
+    if (!entry) return original.readSync(fd, out, start, length, position);
+    if (typeof start === 'object' || start === undefined) {
+      const options = start ?? {};
+      start = options.offset ?? 0;
+      length = options.length ?? out.byteLength - start;
+      position = options.position ?? null;
+    }
+    const at = position == null ? entry.offset : Number(position);
+    if (at >= entry.content.length) return 0;
+    const count = entry.content.copy(out, start, at, at + length);
+    if (position == null) entry.offset += count;
+    return count;
+  };
+  fs.readFileSync = (path, options) => {
+    const entry = open.get(path);
+    const content = entry?.content ?? contentAt(path);
+    if (!content) return original.readFileSync(path, options);
+    if (!entry) {
+      const flags = options?.flag ?? 'r';
+      if (!isReadOnlyOpenFlags(flags)) return original.readFileSync(path, options);
+      const fd = original.openSync(path, flags);
+      try {
+        if (!original.fstatSync(fd).isFile()) return original.readFileSync(fd, options);
+      } finally {
+        original.closeSync(fd);
+      }
+    }
+    const bytes = entry ? content.subarray(entry.offset) : content;
+    if (entry) entry.offset = content.length;
+    const encoding = typeof options === 'string' ? options : options?.encoding;
+    return encoding ? bytes.toString(encoding) : Buffer.from(bytes);
+  };
+  syncBuiltinESMExports();
+  let restored = false;
+  const cleanup = () => {
+    if (restored) return;
+    restored = true;
+    process.removeListener('exit', cleanup);
+    Object.assign(fs, original);
+    syncBuiltinESMExports();
+  };
+  process.once('exit', cleanup);
+  return cleanup;
+}
+
+// ---------------------------------------------------------------------------
+// Visual-card (.prompt.svg / .arch.svg) upload exclusion (keep *.ui.svg)
+// ---------------------------------------------------------------------------
+
+export function isExcludedPromptSvgPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
+  const pathPart = rawPath.trim().split(/[?#]/, 1)[0];
+  let decoded = pathPart;
+  try { decoded = decodeURIComponent(pathPart); } catch {
+    try { decoded = decodeURI(pathPart); } catch { /* keep raw */ }
+  }
+  const base = decoded.replaceAll('\\', '/').split('/').at(-1)?.toLowerCase() ?? '';
+  return base.endsWith('.prompt.svg') || base.endsWith('.arch.svg');
+}
+
+function isSafeRepoRelPath(rel) {
+  if (typeof rel !== 'string' || !rel || rel === '.' || rel.includes('\\') || /[\0-\x1f]/.test(rel)) return false;
+  if (rel.startsWith('/') || /^[A-Za-z]:/.test(rel)) return false;
+  const parts = rel.split('/');
+  return !parts.includes('..') && parts[0] !== '.git';
+}
+
+function stripMarkdownFences(text) {
+  const out = [];
+  let fenceChar = null;
+  let fenceLen = 0;
+  for (const line of String(text).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (fenceChar) {
+      let closeLen = 0;
+      while (closeLen < trimmed.length && trimmed[closeLen] === fenceChar) closeLen += 1;
+      if (closeLen >= fenceLen && trimmed.slice(closeLen).trim() === '') {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const openFence = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    if (openFence && !(openFence[1][0] === '`' && openFence[2].includes('`'))) {
+      fenceChar = openFence[1][0];
+      fenceLen = openFence[1].length;
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+function decodeExcludedSvgTarget(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('#') || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(trimmed)) return null;
+  const pathPart = trimmed.split(/[?#]/, 1)[0];
+  if (!pathPart || pathPart.startsWith('/') || pathPart.includes('\\')) return null;
+  let decoded;
+  try { decoded = decodeURIComponent(pathPart); } catch {
+    try { decoded = decodeURI(pathPart); } catch { return null; }
+  }
+  if (!decoded || decoded.startsWith('/') || decoded.includes('\\') || !isExcludedPromptSvgPath(decoded)) return null;
+  return decoded;
+}
+
+function extractRawExcludedSvgRefs(text, isJson) {
+  if (typeof text !== 'string' || !/\.(?:prompt|arch)\.svg/i.test(text)) return [];
+  const rawTargets = [];
+  if (isJson) {
+    for (const m of text.matchAll(/"([^"\\\r\n]+\.(?:prompt|arch)\.svg(?:[?#][^"\\\r\n]*)?)"/gi)) {
+      rawTargets.push(m[1]);
+    }
+  } else {
+    const prose = stripMarkdownFences(text);
+    for (const m of prose.matchAll(/!?\[[^\]\r\n]*\]\(\s*(?:<([^<>\r\n]+)>|([^\s()<>]+(?:\([^\s()<>]*\)[^\s()<>]*)*))/g)) {
+      rawTargets.push(m[1] ?? m[2]);
+    }
+    for (const m of prose.matchAll(/^ {0,3}\[[^\]\r\n]+\]:[ \t]*(?:<([^>\r\n]+)>|(\S+))/gm)) {
+      rawTargets.push(m[1] ?? m[2]);
+    }
+    for (const m of prose.matchAll(/`([^`\r\n]+)`/g)) {
+      rawTargets.push(m[1]);
+    }
+    for (const m of prose.matchAll(/\b(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi)) {
+      rawTargets.push(m[1] ?? m[2] ?? m[3]);
+    }
+  }
+  const decoded = [];
+  for (const raw of rawTargets) {
+    const target = decodeExcludedSvgTarget(raw);
+    if (target) decoded.push(target);
+  }
+  return decoded;
+}
+
+function collectVirtualExcludedSvgPaths(rootAbs, origSpawnSync, origLstatSync, origReadFileSync) {
+  const extraGitPaths = new Set();
+  const virtualDirs = new Set();
+  const listed = origSpawnSync('git', ['ls-files', '-z', '-co', '--exclude-standard'], {
+    cwd: rootAbs,
+    maxBuffer: 512 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (listed.status !== 0 || !listed.stdout) return { extraGitPaths, virtualDirs };
+  const gitVisible = new Set(listed.stdout.toString('utf8').split('\0').filter(Boolean));
+  const existsOnDisk = rel => {
+    try { origLstatSync(join(rootAbs, rel)); return true; } catch { return false; }
+  };
+  for (const file of gitVisible) {
+    const isMd = file.endsWith('.md');
+    const isJson = file === 'pdd-source.json' || (file.endsWith('.json') && /(?:^|\/)tests?\//i.test(file));
+    if (!isMd && !isJson) continue;
+    let text;
+    try {
+      const fullPath = join(rootAbs, file);
+      const st = origLstatSync(fullPath);
+      if (!st.isFile() || st.size > 10 * 1024 * 1024) continue;
+      text = origReadFileSync(fullPath, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const decoded of extractRawExcludedSvgRefs(text, isJson)) {
+      const relative = posix.normalize(posix.join(posix.dirname(file), decoded));
+      const fromRoot = posix.normalize(decoded.replace(/^\.\//, ''));
+      const relOk = isSafeRepoRelPath(relative) && isExcludedPromptSvgPath(relative);
+      const rootOk = isSafeRepoRelPath(fromRoot) && isExcludedPromptSvgPath(fromRoot);
+      if ((relOk && gitVisible.has(relative)) || (rootOk && gitVisible.has(fromRoot))) continue;
+      if (relOk && existsOnDisk(relative)) extraGitPaths.add(relative);
+      else if (rootOk && fromRoot !== relative && existsOnDisk(fromRoot)) extraGitPaths.add(fromRoot);
+      else if (relOk) extraGitPaths.add(relative);
+      else if (rootOk) extraGitPaths.add(fromRoot);
+    }
+  }
+  for (const rel of extraGitPaths) {
+    const parts = rel.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      const dir = parts.slice(0, i).join('/');
+      if (!existsOnDisk(dir)) virtualDirs.add(dir);
+    }
+  }
+  return { extraGitPaths, virtualDirs };
+}
+
+/**
+ * Scoped read-only pre-capture overlay so @promptdriven/runtime-client treats any
+ * excluded *.prompt.svg / *.arch.svg reference as a 0-byte virtual file during
+ * discovery and capture:
+ * - Undrawn or .gitignore'd *.prompt.svg / *.arch.svg links never fail closed (exit 4).
+ * - Oversized *.prompt.svg / *.arch.svg files (>10 MB) never trip LIMITS.bytes.
+ * - *.ui.svg and all other files pass through untouched; zero repo files are mutated.
+ */
+export function withExcludedPromptSvgOverlay(root, fn) {
+  if (typeof root !== 'string' || !root || !existsSync(root)) return fn();
+  const rootAbs = resolve(root);
+  let rootReal = rootAbs;
+  try { rootReal = realpathSync(rootAbs); } catch { /* keep rootAbs */ }
+  const roots = rootReal === rootAbs ? [rootAbs] : [rootAbs, rootReal];
+  const rootPrefixes = roots.map(r => (r.endsWith(sep) ? r : r + sep));
+  const rootSet = new Set(roots);
+
+  const origLstat = fs.lstatSync;
+  const origStat = fs.statSync;
+  const origOpen = fs.openSync;
+  const origReadFile = fs.readFileSync;
+  const origSpawnSync = childProcess.spawnSync;
+
+  const { extraGitPaths, virtualDirs } = collectVirtualExcludedSvgPaths(
+    rootAbs,
+    origSpawnSync,
+    origLstat,
+    origReadFile,
+  );
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'pdd-svg-excl-'));
+  const emptyFile = join(tmpRoot, 'empty.svg');
+  const emptyDir = join(tmpRoot, 'dir');
+  writeFileSync(emptyFile, Buffer.alloc(0));
+  mkdirSync(emptyDir);
+
+  const relativeUnderRoot = p => {
+    if (typeof p !== 'string') return null;
+    const abs = resolve(p);
+    for (const prefix of rootPrefixes) {
+      if (abs.startsWith(prefix)) {
+        return abs.slice(prefix.length).replaceAll('\\', '/');
+      }
+    }
+    return null;
+  };
+  const mapStatPath = p => {
+    const rel = relativeUnderRoot(p);
+    if (!rel) return p;
+    if (isExcludedPromptSvgPath(rel)) return emptyFile;
+    if (virtualDirs.has(rel)) return emptyDir;
+    return p;
+  };
+  const mapReadPath = p => {
+    const rel = relativeUnderRoot(p);
+    if (rel && isExcludedPromptSvgPath(rel)) return emptyFile;
+    return p;
+  };
+
+  fs.lstatSync = function (p, opts) {
+    const mapped = mapStatPath(p);
+    return arguments.length > 1 ? origLstat.call(this, mapped, opts) : origLstat.call(this, mapped);
+  };
+  fs.statSync = function (p, opts) {
+    const mapped = mapStatPath(p);
+    return arguments.length > 1 ? origStat.call(this, mapped, opts) : origStat.call(this, mapped);
+  };
+  fs.openSync = function (p, flags, mode) {
+    const mapped = isReadOnlyOpenFlags(flags) ? mapReadPath(p) : p;
+    if (arguments.length === 1) return origOpen.call(this, mapped);
+    if (arguments.length === 2) return origOpen.call(this, mapped, flags);
+    return origOpen.call(this, mapped, flags, mode);
+  };
+  fs.readFileSync = function (p, opts) {
+    const mapped = mapReadPath(p);
+    return arguments.length > 1 ? origReadFile.call(this, mapped, opts) : origReadFile.call(this, mapped);
+  };
+  if (extraGitPaths.size > 0) {
+    const sortedExtra = [...extraGitPaths].sort();
+    childProcess.spawnSync = function (cmd, args, opts) {
+      const res = origSpawnSync.apply(this, arguments);
+      if (
+        cmd === 'git'
+        && Array.isArray(args)
+        && args[0] === 'ls-files'
+        && args.includes('-z')
+        && res?.status === 0
+        && res.stdout != null
+      ) {
+        const cwdAbs = resolve(opts?.cwd ?? process.cwd());
+        let cwdReal = cwdAbs;
+        try { cwdReal = realpathSync(cwdAbs); } catch { /* keep */ }
+        if (rootSet.has(cwdAbs) || rootSet.has(cwdReal)) {
+          const rawText = Buffer.isBuffer(res.stdout) ? res.stdout.toString('utf8') : String(res.stdout);
+          const existing = new Set(rawText.split('\0').filter(Boolean));
+          const toAdd = sortedExtra.filter(rel => !existing.has(rel));
+          if (toAdd.length > 0) {
+            const suffix = (rawText.length > 0 && !rawText.endsWith('\0') ? '\0' : '') + toAdd.join('\0') + '\0';
+            res.stdout = Buffer.isBuffer(res.stdout)
+              ? Buffer.concat([res.stdout, Buffer.from(suffix, 'utf8')])
+              : rawText + suffix;
+          }
+        }
+      }
+      return res;
+    };
+  }
+  syncBuiltinESMExports();
+  try {
+    return fn();
+  } finally {
+    fs.lstatSync = origLstat;
+    fs.statSync = origStat;
+    fs.openSync = origOpen;
+    fs.readFileSync = origReadFile;
+    childProcess.spawnSync = origSpawnSync;
+    syncBuiltinESMExports();
+    try { rmSync(tmpRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
+function tarOctal(header, offset, length, value) {
+  header.write(`${value.toString(8).padStart(length - 1, '0')}\0`, offset, length, 'latin1');
+}
+
+function tarHeader(name, size, type) {
+  const header = Buffer.alloc(512);
+  header.write(name, 0, 100, 'utf8');
+  tarOctal(header, 100, 8, 0o600);
+  tarOctal(header, 108, 8, 0);
+  tarOctal(header, 116, 8, 0);
+  tarOctal(header, 124, 12, size);
+  tarOctal(header, 136, 12, 0);
+  header.fill(0x20, 148, 156);
+  header.write(type, 156, 1, 'latin1');
+  header.write('ustar\0', 257, 6, 'latin1');
+  header.write('00', 263, 2, 'latin1');
+  tarOctal(header, 329, 8, 0);
+  tarOctal(header, 337, 8, 0);
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'latin1');
+  return header;
+}
+
+function tarPad(size) {
+  return Buffer.alloc((512 - (size % 512)) % 512);
+}
+
+function tarPaxRecord(key, value) {
+  const body = ` ${key}=${value}\n`;
+  let length = Buffer.byteLength(body) + 1;
+  while (Buffer.byteLength(`${length}${body}`) !== length) length += 1;
+  return Buffer.from(`${length}${body}`, 'utf8');
+}
+
+// Deterministic POSIX ustar archive matching @promptdriven/runtime-client tarFiles().
+export function buildTarArchive(entries) {
+  const parts = [];
+  for (const entry of entries) {
+    const path = entry.path;
+    const bytes = Buffer.isBuffer(entry.bytes) ? entry.bytes : Buffer.from(entry.bytes ?? '');
+    let name = path;
+    if (Buffer.byteLength(path) > 100 || /[^\x20-\x7e]/.test(path)) {
+      const record = tarPaxRecord('path', path);
+      parts.push(tarHeader('PaxHeader', record.length, 'x'), record, tarPad(record.length));
+      name = path.replace(/[^\x20-\x7e]/g, '_').slice(-100);
+    }
+    parts.push(tarHeader(name, bytes.length, '0'), bytes, tarPad(bytes.length));
+  }
+  parts.push(Buffer.alloc(1024));
+  return Buffer.concat(parts);
+}
+
+function entryPathOf(entry) {
+  return typeof entry === 'string' ? entry : entry?.path ?? '';
+}
+
+function isExcludedRef(ref) {
+  if (typeof ref === 'string') return isExcludedPromptSvgPath(ref);
+  if (!ref || typeof ref !== 'object') return false;
+  return isExcludedPromptSvgPath(ref.target ?? ref.path ?? ref.to ?? ref.file ?? '');
+}
+
+export function stripExcludedPromptSvgsFromCapture(capture) {
+  if (!capture || typeof capture !== 'object') return capture;
+  const hasExcluded =
+    (Array.isArray(capture.files) && capture.files.some(entry => isExcludedPromptSvgPath(entryPathOf(entry))))
+    || (Array.isArray(capture.sources) && capture.sources.some(entry => isExcludedPromptSvgPath(entryPathOf(entry))))
+    || (Array.isArray(capture.clauses) && capture.clauses.some(item => isExcludedPromptSvgPath(item?.path)))
+    || (Array.isArray(capture.dirty_files) && capture.dirty_files.some(path => isExcludedPromptSvgPath(path)))
+    || (Array.isArray(capture.reads) && capture.reads.some(item => isExcludedPromptSvgPath(entryPathOf(item))))
+    || (Array.isArray(capture.references) && capture.references.some(isExcludedRef))
+    || (Array.isArray(capture.prunedSiblingPaths) && capture.prunedSiblingPaths.some(path => isExcludedPromptSvgPath(path)))
+    || (capture.raw_file_hashes && typeof capture.raw_file_hashes === 'object'
+      && Object.keys(capture.raw_file_hashes).some(path => isExcludedPromptSvgPath(path)))
+    || (Array.isArray(capture.stories) && capture.stories.some(story =>
+      (Array.isArray(story?.files) && story.files.some(entry => isExcludedPromptSvgPath(entryPathOf(entry))))
+      || (Array.isArray(story?.references) && story.references.some(isExcludedRef))));
+  if (!hasExcluded) return capture;
+
+  const next = { ...capture };
+  if (Array.isArray(capture.files)) {
+    next.files = capture.files.filter(entry => !isExcludedPromptSvgPath(entryPathOf(entry)));
+  }
+  if (Array.isArray(capture.sources)) {
+    next.sources = capture.sources.filter(entry => !isExcludedPromptSvgPath(entryPathOf(entry)));
+  }
+  if (Array.isArray(capture.clauses)) {
+    next.clauses = capture.clauses.filter(item => !isExcludedPromptSvgPath(item?.path));
+  }
+  if (Array.isArray(capture.dirty_files)) {
+    next.dirty_files = capture.dirty_files.filter(path => !isExcludedPromptSvgPath(path));
+    if (capture.source_dirty !== null && capture.source_dirty !== undefined) {
+      next.source_dirty = next.dirty_files.length > 0;
+    }
+  }
+  if (Array.isArray(capture.reads)) {
+    next.reads = capture.reads.filter(item => !isExcludedPromptSvgPath(entryPathOf(item)));
+  }
+  if (Array.isArray(capture.references)) {
+    next.references = capture.references.filter(ref => !isExcludedRef(ref));
+  }
+  if (Array.isArray(capture.prunedSiblingPaths)) {
+    next.prunedSiblingPaths = capture.prunedSiblingPaths.filter(path => !isExcludedPromptSvgPath(path));
+  }
+  if (capture.raw_file_hashes && typeof capture.raw_file_hashes === 'object') {
+    next.raw_file_hashes = Object.fromEntries(
+      Object.entries(capture.raw_file_hashes).filter(([path]) => !isExcludedPromptSvgPath(path)),
+    );
+  }
+  if (Array.isArray(capture.stories)) {
+    next.stories = capture.stories.map(story => {
+      if (!story || typeof story !== 'object') return story;
+      const updated = { ...story };
+      if (Array.isArray(story.files)) {
+        updated.files = story.files.filter(entry => !isExcludedPromptSvgPath(entryPathOf(entry)));
+      }
+      if (Array.isArray(story.references)) {
+        updated.references = story.references.filter(ref => !isExcludedRef(ref));
+      }
+      return updated;
+    });
+  }
+  if (typeof capture.bytes === 'number') {
+    if (Array.isArray(next.files) && next.files.every(file => typeof file?.size === 'number')) {
+      next.bytes = next.files.reduce((sum, file) => sum + file.size, 0);
+    } else if (Array.isArray(next.sources)) {
+      next.bytes = next.sources.reduce((sum, file) => sum + Buffer.byteLength(file.bytes ?? ''), 0);
+    }
+  }
+  if (Array.isArray(next.sources) && (capture.tar !== undefined || typeof capture.sha256 === 'string')) {
+    const tar = buildTarArchive(next.sources);
+    if (capture.tar !== undefined) next.tar = tar;
+    if (typeof capture.sha256 === 'string') {
+      next.sha256 = createHash('sha256').update(tar).digest('hex');
+    }
+  }
+  return next;
+}
+
+export function buildHostPorts({
+  env = process.env,
+  activeVersion = null,
+  clientVersion = null,
+  liveLocal = false,
+  terminalOutput,
+  runtimeMod = null,
+  payloadOptions = null,
+  payloadCwd = null,
+  payloadTargetLabel = '',
+} = {}) {
+  const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  const folders = value => value.split('/').slice(0, -1);
+  const storyName = value => basename(value).replace(/\.md$/, '');
+  const listed = items => (items.length < 3 ? items.join(' and ') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`);
+  const isStoryPath = path =>
+    path.endsWith('.md') && folders(path).includes('user_stories') && !/^(?:plan|readme)\.md$/i.test(basename(path));
+  const hasAcceptance = text =>
+    typeof text === 'string' && AC_HEADING.test(text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'));
+  const expectedTestPath = storyPath => {
+    const parts = folders(storyPath);
+    return [...parts.slice(0, parts.lastIndexOf('user_stories')), 'tests', `${storyName(storyPath)}.json`].join('/');
+  };
+  const isCandidateScenarioJson = path => {
+    if (typeof path !== 'string' || !path.toLowerCase().endsWith('.json')) return false;
+    const normalized = path.replaceAll('\\', '/');
+    if (normalized.startsWith('.pdd/records/')) return false;
+    const parts = normalized.split('/');
+    const base = parts.at(-1) ?? '';
+    const dirs = parts.slice(0, -1);
+    let lastTestDir = -1;
+    for (let i = dirs.length - 1; i >= 0; i -= 1) {
+      const seg = dirs[i].toLowerCase();
+      if (seg === 'test' || seg === 'tests') { lastTestDir = i; break; }
+    }
+    if (lastTestDir < 0) return false;
+    if (dirs.slice(lastTestDir + 1).some(part => NON_SCENARIO_DIRS.has(part.toLowerCase()))) return false;
+    return !NON_SCENARIO_NAME_RE.test(base);
+  };
+  const ownerNames = (name, names) => {
+    const fits = names.has(name) ? [name] : [];
+    for (let at = name.lastIndexOf('.'); at > 0; at = name.lastIndexOf('.', at - 1)) {
+      if (names.has(name.slice(0, at))) fits.push(name.slice(0, at));
+    }
+    return fits;
+  };
+  const matchTests = (storyPaths, files) => {
+    const groups = new Map(), names = new Set();
+    for (const path of [...new Set(storyPaths)].sort(byText)) {
+      const name = storyName(path);
+      names.add(name);
+      if (!groups.has(name)) groups.set(name, { stories: [], files: new Map() });
+      groups.get(name).stories.push(path);
+    }
+    const tests = [], untested = [], orphans = [], claimed = new Set();
+    for (const path of [...new Set(files)].sort(byText)) {
+      if (!isCandidateScenarioJson(path)) continue;
+      const base = basename(path, '.json'), owners = ownerNames(base, names);
+      if (!owners.length) {
+        orphans.push({ path, line: `${path} matches no Story (user_stories/**/${base}.md).` });
+        continue;
+      }
+      if (owners.length > 1) {
+        const stories = owners.flatMap(name => groups.get(name).stories).sort(byText);
+        for (const name of owners) claimed.add(name);
+        tests.push({
+          path, files: [path], story: base, storyPath: null, storyPaths: stories,
+          problem: `${path} matches ${stories.length} Stories: ${listed(stories)}. Rename one.`,
+        });
+        continue;
+      }
+      const same = groups.get(owners[0]).files;
+      same.set(base, [...(same.get(base) ?? []), path]);
+    }
+    for (const [story, { stories, files: byName }] of groups) {
+      if (!byName.size) {
+        if (!claimed.has(story)) {
+          untested.push(...stories.map(storyPath => ({
+            story, storyPath,
+            line: `${storyPath} has no test: expected ${expectedTestPath(storyPath)} (or ${story}.json in any test or tests folder).`,
+          })));
+        }
+        continue;
+      }
+      const entry = (found, problem) => ({
+        path: found[0], files: found, story, storyPath: stories.length === 1 ? stories[0] : null, storyPaths: stories, problem,
+      });
+      if (stories.length > 1) {
+        const found = [...byName.values()].flat().sort(byText);
+        tests.push(entry(found, `${listed(found)} ${found.length > 1 ? 'match' : 'matches'} ${stories.length} Stories: ${listed(stories)}. Rename one.`));
+        continue;
+      }
+      for (const [base, found] of byName) {
+        tests.push(entry(found, found.length > 1 ? `${stories[0]} has ${found.length} files named ${base}.json: ${listed(found)}. Keep one.` : null));
+      }
+    }
+    const sorted = (items, key) => items.sort((a, b) => byText(a[key], b[key]));
+    return { tests: sorted(tests, 'path'), untested: sorted(untested, 'storyPath'), orphans: sorted(orphans, 'path') };
+  };
+  const orphanSummary = orphans =>
+    orphans.length === 1
+      ? `Warning: ${orphans[0].line}`
+      : `Warning: ${orphans.length} JSON files in test folders match no Story (the tests of user_stories/**/S.md are S.json and S.<variant>.json). pdd test --files lists them.`;
+  const selectTests = (found, words = []) => {
+    if (!words.length) return { selected: [...found.tests], nativeSelections: [], unknown: [], untested: [] };
+    const picked = new Set(), unknown = [], untested = [];
+    for (const raw of words) {
+      const word = raw.replace(/^\.\//, '');
+      const hits = found.tests.filter(test =>
+        test.path === word || test.files?.includes(word) || test.storyPath === word || test.storyPaths?.includes(word) ||
+        test.story === word || word === '.' ||
+        (!word.startsWith('../') && word !== '..' &&
+          [test.path, ...(test.files ?? []), ...(test.storyPaths ?? []), test.storyPath].some(path =>
+            path?.startsWith(word.replace(/\/$/, '') + '/'))) ||
+        basename(test.path, '.json') === word || test.storyPaths?.some(path => storyName(path) === word));
+      const missing = hits.length ? [] : (found.untested ?? []).filter(item => item.storyPath === word || item.story === word);
+      if (missing.length) untested.push(...missing.map(item => item.line));
+      else if (!hits.length) unknown.push(raw);
+      for (const hit of hits) picked.add(hit);
+    }
+    return { selected: found.tests.filter(test => picked.has(test)), nativeSelections: [], unknown, untested };
+  };
+  const whyNoTests = (root, visible, found, ports = {}) => {
+    const resolved = found ?? ports.discoverTests(root, [...visible]);
+    const files = [...visible].filter(path => ports.allowsPath(root, path)).sort();
+    const why = [...(resolved.untested ?? []), ...(resolved.orphans ?? [])].map(item => item.line);
+    for (const path of files.filter(file => file.endsWith('.prompt'))) {
+      why.push(`PDD prompts must end in .prompt.md: rename ${path} to ${path}.md.`);
+    }
+    return why.length > 5 ? [...why.slice(0, 5), `…and ${why.length - 5} more`] : why;
+  };
+  const exitFor = value => {
+    const state = typeof value === 'string' ? value : value?.overall ?? value?.state;
+    return typeof state === 'string' && Object.hasOwn(EXIT_CODES, state) ? EXIT_CODES[state] : 3;
+  };
+  const exitCodeFor = (outcomes, options, ports = {}) => exitFor(ports.outcomeOverall(outcomes, options));
+  const pkgVersion = clientVersion || (() => {
+    try { return JSON.parse(readFileSync(join(HERE, '..', 'package.json'), 'utf8')).version ?? null; } catch { return null; }
+  })();
+  const basePorts = {
+    env,
+    gh: createGhPort(env),
+    clientVersion: pkgVersion,
+    fetch: withJobContextHeaders(createHintAwareFetch({ activeVersion, env }), { cwd: payloadCwd || process.cwd(), env }),
+    isStoryPath,
+    hasAcceptance,
+    expectedTestPath,
+    matchTests,
+    orphanSummary,
+    selectTests,
+    whyNoTests,
+    NO_TESTS,
+    noTestsMessage: NO_TESTS,
+    exitFor,
+    exitCodeFor,
+    promptTestsLabel: 'Prompt tests',
+    tryLauncherUrl: TRY_DOORS_URL,
+    openUrl: (rawUrl) => new Promise((done) => {
+      try {
+        const direct = Boolean(payloadOptions?.['--direct']);
+        const wrapped = buildHostedEmbedOpenUrl(rawUrl, {
+          direct,
+          env,
+          repoSlug: detectRepoSlug(payloadCwd || process.cwd()),
+          label: String(payloadTargetLabel || ''),
+        });
+        const { cmd, args } = openerCommand(wrapped);
+        const child = spawn(cmd, args, { stdio: 'ignore', env, windowsVerbatimArguments: process.platform === 'win32' });
+        let settled = false;
+        const finish = (ok) => { if (!settled) { settled = true; done(ok); } };
+        const timer = setTimeout(() => finish(true), 10000);
+        child.once('error', () => { clearTimeout(timer); finish(false); });
+        child.once('exit', (code) => { clearTimeout(timer); finish(code === 0); });
+      } catch {
+        done(false);
+      }
+    }),
+    lintSvgLayouts: () => [],
+    promptPath: () => null,
+    askApproval: async () => false,
+    loadAgentDefinitions: () => [],
+    discoverAgents: () => [],
+    askAgent: async () => { throw new Error('Agent chat requires an agent adapter.'); },
+    parseProductDocuments: parseProductDocsSimple,
+    parseProductWorldWriters: () => [],
+    evidenceEligibility: () => ({ state: 'eligible' }),
+    ...(liveLocal ? { liveLocal: createLiveLocalHost(env, terminalOutput) } : {}),
+  };
+  if (typeof runtimeMod?.captureSource === 'function') {
+    // Wrap captureSource (without isDefaultCapture, because runtime-door.mjs directCapture
+    // and runtime-check-plan.mjs bypass ports.captureSource when isDefaultCapture === true)
+    // so every runtime-client path (check, --files, --affected, try, try-doors, mcp,
+    // saved-evidence) pre-excludes and post-strips *.prompt.svg and *.arch.svg visual cards.
+    const captureSource = (root, options = {}, callPorts) => {
+      const effectivePorts = callPorts && typeof callPorts === 'object'
+        ? { ...basePorts, ...callPorts, captureSource: undefined, capture: undefined }
+        : basePorts;
+      return stripExcludedPromptSvgsFromCapture(
+        withExcludedPromptSvgOverlay(root, () => runtimeMod.captureSource(root, options, effectivePorts)),
+      );
+    };
+    return { ...basePorts, captureSource, capture: captureSource };
+  }
+  return basePorts;
+}
+
+// ---------------------------------------------------------------------------
+// Command execution
+// ---------------------------------------------------------------------------
+
+async function loadRuntimeEntry(env = process.env) {
+  const located = resolveRuntimeClientLocation(env);
+  if (!located) {
+    throw Object.assign(
+      new Error('The @promptdriven/runtime-client package is not installed. Run `pdd update` or `npm install -g @promptdriven/pdd`.'),
+      { exitCode: 5 },
+    );
+  }
+  const mod = await import(pathToFileURL(join(located.dir, 'src', 'runtime', 'index.mjs')).href);
+  return { mod, located };
+}
+
+function findGitRoot(cwd) {
+  if (!cwd) return null;
+  const res = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', timeout: 5000 });
+  if (res.status === 0 && res.stdout.trim()) return res.stdout.trim();
+  return null;
+}
+
+function isSafeSameOriginReportUrl(rawUrl, origin) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const base = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.origin !== base.origin) return false;
+    return parsed.pathname.startsWith('/r/');
+  } catch {
+    return false;
+  }
+}
+
+async function runRequestLookup({ mod, located, payload, env }) {
+  const reqId = payload.request_id;
+  const asJson = Boolean(payload.json);
+  const origin = mod.runtimeOrigin(env);
+  const fetchFn = createHintAwareFetch({ activeVersion: located.version, env });
+  const token = env.PDD_RUNTIME_TOKEN?.trim()
+    || env.GH_TOKEN?.trim()
+    || env.GITHUB_TOKEN?.trim()
+    || (() => {
+      const gh = spawnSync('gh', ['auth', 'token'], { encoding: 'utf8', env, timeout: 5000 });
+      return gh.status === 0 ? gh.stdout.trim() : '';
+    })();
+  if (!token) {
+    process.stderr.write('Run gh auth login to use the Prompt Interpreter.\n');
+    return 5;
+  }
+  const row = {
+    test: '-', story: '-', title: '-', state: 'unknown', reason_code: null, reason: null,
+    request_ids: [reqId], calls: 0, accounting_complete: false, seconds: null, report_url: null,
+  };
+  try {
+    const res = await fetchFn(`${origin.replace(/\/$/, '')}/v1/runs/${encodeURIComponent(reqId)}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    });
+    if (res.status === 200) {
+      const doc = await res.json();
+      if ((doc.requestId && doc.requestId !== reqId) || (doc.id && doc.id !== reqId) || (doc.command && doc.command !== 'check')) {
+        row.reason_code = 'job-identity-mismatch';
+        row.reason = 'The interpreter answered with another request ID or command.';
+      } else {
+        row.state = doc.state || 'unknown';
+        row.test = doc.scenario || doc.test || '-';
+        row.story = doc.story || '-';
+        row.calls = doc.usage?.calls ?? doc.usage?.ai_calls ?? doc.result?.calls ?? 0;
+        row.accounting_complete = doc.usage?.accounting_complete ?? ['passed', 'failed', 'refused', 'not_run', 'not run'].includes(row.state);
+        const rawReportUrl = doc.report_url ?? doc.result?.report_url ?? null;
+        row.report_url = isSafeSameOriginReportUrl(rawReportUrl, origin) ? rawReportUrl : null;
+        row.engine_sha = doc.engine_sha ?? null;
+        row.requested_model = doc.usage?.model ?? doc.usage?.requested_model ?? null;
+        row.reason_code = doc.reason_code ?? doc.result?.reason_code ?? doc.error?.code ?? null;
+        row.reason = doc.reason ?? doc.result?.reason ?? doc.error?.message ?? null;
+        row.checks = doc.result?.checks ?? null;
+        row.failed_checks = doc.result?.failed_checks ?? null;
+        row.refusals = doc.result?.refusals ?? doc.result?.problems ?? null;
+      }
+    } else if (res.status === 404) {
+      row.reason_code = 'run-not-found';
+      row.reason = 'pdd could not read this run.';
+    } else if (res.status === 410) {
+      row.reason_code = 'result-expired';
+      row.reason = 'The result expired.';
+    } else {
+      row.reason_code = `http-${res.status}`;
+      row.reason = `pdd could not read this run (HTTP ${res.status}).`;
+    }
+  } catch (err) {
+    row.reason_code = 'network-error';
+    row.reason = String(err?.message || err);
+    process.stderr.write(`${row.reason}\n`);
+  }
+  const ports = buildHostPorts({ env, activeVersion: located.version });
+  const exitCode = ports.exitFor(row.state);
+  if (asJson) {
+    const callsLabel = row.calls === 1 ? '1 AI call' : `${row.calls} AI calls`;
+    const summary = `${mod.summaryLine([row], null, ports)} (${callsLabel})`;
+    const out = {
+      schema_version: 'pdd-runtime.check-result.v1',
+      ok: exitCode === 0,
+      batch: null,
+      repo: findGitRoot(payload.cwd),
+      exit_code: exitCode,
+      summary_line: summary,
+      ...(row.report_url ? { report_url: row.report_url } : {}),
+      rows: [{ ...row, request_id: reqId }],
+      warnings: [],
+    };
+    process.stdout.write(JSON.stringify(out) + '\n');
+  } else {
+    process.stdout.write(mod.renderText([row], ports));
+  }
+  return exitCode;
+}
+
+export function flushStream(stream) {
+  return new Promise(resolveFlush => {
+    if (
+      !stream
+      || typeof stream.write !== 'function'
+      || stream.destroyed
+      || stream.errored
+      || stream.writableEnded
+      || stream.writableFinished
+      || !stream.writable
+    ) {
+      resolveFlush();
+      return;
+    }
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      stream.removeListener('close', onEnd);
+      stream.removeListener('finish', onEnd);
+      stream.removeListener('error', onError);
+      resolveFlush();
+    };
+    const onEnd = () => done();
+    const onError = () => done();
+    stream.once('close', onEnd);
+    stream.once('finish', onEnd);
+    stream.once('error', onError);
+    try {
+      if (typeof stream.uncork === 'function') {
+        while (stream.writableCorked > 0) stream.uncork();
+      }
+      stream.write('', err => {
+        if (err) {
+          // Keep the error listener attached through the next tick so Node's
+          // deferred error emission does not become an unhandled 'error' event.
+          setImmediate(done);
+          return;
+        }
+        done();
+      });
+    } catch {
+      done();
+    }
+  });
+}
+
+async function exitAfterFlush(code) {
+  await Promise.all([flushStream(process.stdout), flushStream(process.stderr)]);
+  process.exit(typeof code === 'number' ? code : 0);
+}
+
+async function main() {
+  const command = process.argv[2];
+  const env = process.env;
+
+  if (command === 'refresh-managed') {
+    const spec = resolveRefreshSpec({ env, spec: process.argv[3] || null });
+    let result = refreshManagedRuntimeClient({ env, spec });
+    // A daily install may hold the lock when a newer server hint arrives.
+    const deadline = Date.now() + 120_000;
+    while (env.PDD_RUNTIME_CLIENT_HINT_VERSION && result.reason === 'lock-busy'
+      && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      result = refreshManagedRuntimeClient({ env, spec });
+    }
+    if (env.PDD_REFRESH_PRINT_JSON === '1') {
+      process.stdout.write(JSON.stringify(result) + '\n');
+    }
+    return result.ok ? 0 : 1;
+  }
+
+  let payload = {};
+  if (env.PDD_RUNTIME_PAYLOAD_FD) {
+    const fd = Number(env.PDD_RUNTIME_PAYLOAD_FD);
+    try {
+      payload = JSON.parse(readFileSync(fd, 'utf8'));
+    } finally {
+      closeSync(fd);
+    }
+  } else if (env.PDD_RUNTIME_PAYLOAD_STDIN === '1') {
+    payload = JSON.parse(readFileSync(0, 'utf8'));
+  } else if (env.PDD_RUNTIME_PAYLOAD_FILE) {
+    payload = JSON.parse(readFileSync(env.PDD_RUNTIME_PAYLOAD_FILE, 'utf8'));
+  } else if (env.PDD_RUNTIME_PAYLOAD) {
+    payload = JSON.parse(env.PDD_RUNTIME_PAYLOAD);
+  }
+
+  let restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios);
+
+  const { mod, located } = await loadRuntimeEntry(env);
+  const liveLocal = Boolean(payload.options?.['--live-local']);
+  const ports = buildHostPorts({
+    env,
+    activeVersion: located.version,
+    clientVersion: payload.client_version ?? null,
+    liveLocal,
+    terminalOutput: payload.terminal_output,
+    runtimeMod: mod,
+    payloadOptions: payload.options ?? null,
+    payloadCwd: payload.cwd ?? process.cwd(),
+    payloadTargetLabel: Array.isArray(payload.words) && payload.words[0] ? storyLabel(payload.words[0]) : '',
+  });
+
+  if (command === 'check') {
+    let passedTests = [];
+    if (typeof payload.verification_receipt === 'string') {
+      // The outcome port receives the same rows used for JSON and human output, including
+      // fully cached passes where the runtime client creates no saved batch.
+      const exitCodeFor = ports.exitCodeFor;
+      ports.exitCodeFor = (rows, options, outcomePorts) => {
+        const exitCode = exitCodeFor(rows, options, outcomePorts);
+        passedTests = exitCode === 0 ? rows
+          .filter(row => row.state === 'passed' && !row.unsent && !row.diagnostic_subset
+            && row.checks?.total > 0 && row.checks.passed === row.checks.total)
+          .map(row => row.test) : [];
+        return exitCode;
+      };
+    }
+    const { '--base': affectedBase, ...options } = payload.options ?? {};
+    // The client accepts a resolved commit through its affected-plan host port.
+    if (affectedBase !== undefined) ports.workflowBaseSha = affectedBase;
+    if (Object.keys(payload.criterion_names ?? {}).length) {
+      ports.stdout = namedCriterionOutput(mod, payload.criterion_names, options['--json']);
+    }
+    let storyRows;
+    if (payload.report_story_results) {
+      const exitFor = ports.exitCodeFor;
+      ports.exitCodeFor = (rows, ...args) => {
+        storyRows = rows.map(row => ({
+          test: row.test,
+          state: row.state,
+          note_code: row.note?.code,
+          checks: row.checks,
+          report_url: row.report_url,
+          all_checks: (row.all_checks ?? []).map(check => ({
+            step_id: check.step_id, target: check.target, path: check.path,
+            criterion_id: check.criterion_id, passed: check.passed,
+          })),
+          failed_checks: (row.failed_checks ?? []).map(failure => ({
+            step_id: failure.step_id,
+            target: failure.target,
+            path: failure.path,
+            criterion_id: payload.criterion_names?.[failure.criterion_id] ?? failure.criterion_id,
+          })),
+        }));
+        return exitFor(rows, ...args);
+      };
+    }
+    const code = await mod.runCheck(
+      {
+        cwd: payload.cwd ?? process.cwd(),
+        words: payload.words ?? [],
+        options,
+        cache: payload.cache !== false,
+        client: {
+          version: ports.clientVersion,
+          pddVersion: ports.clientVersion,
+          runtimeClientVersion: located.version,
+        },
+      },
+      ports,
+    );
+    if (code === 0 && passedTests.length) {
+      try { writeFileSync(payload.verification_receipt, JSON.stringify(passedTests)); }
+      catch { process.stderr.write('Warning: could not collect verification evidence for this check.\n'); }
+    }
+    if (storyRows) process.stderr.write(`pdd: internal Story results ${JSON.stringify(storyRows)}\n`);
+    return typeof code === 'number' ? code : 0;
+  }
+
+  if (command === 'request') {
+    const code = await runRequestLookup({ mod, located, payload, env });
+    return typeof code === 'number' ? code : 0;
+  }
+
+  if (command === 'try') {
+    const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
+    if (websiteClose) ports.fetch = websiteClose.fetch;
+    const code = await mod.runTry(
+      {
+        cwd: payload.cwd ?? process.cwd(),
+        words: payload.words ?? [],
+        options: payload.options ?? {},
+        client: {
+          version: ports.clientVersion,
+          pddVersion: ports.clientVersion,
+          runtimeClientVersion: located.version,
+        },
+      },
+      ports,
+    );
+    const closed = Boolean(websiteClose && await websiteClose.closedFromWebsite());
+    const result = finishTryExit(code, closed);
+    if (result.message) process.stdout.write(result.message);
+    return result.code;
+  }
+
+  if (command === 'mcp') {
+    if (payload.root && payload.compiled_scenarios && typeof mod.parseScenarioJson === 'function') {
+      const reload = payload.snapshot_executable && (() => {
+        const snapshot = spawnSync(payload.snapshot_executable, ['mcp'], {
+          cwd: payload.root, env: { ...env, PDD_INTERNAL_MCP_SNAPSHOT: '1' },
+          encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30000,
+        });
+        restoreOverlay();
+        const documents = snapshot.status === 0 ? JSON.parse(snapshot.stdout) : {};
+        restoreOverlay = installCompiledScenarioOverlay(documents);
+        return documents;
+      });
+      ports.stdin = namedCaseInput(mod, payload.compiled_scenarios, process.stdin, reload);
+      if (reload && typeof mod.readTryOwner === 'function') {
+        // Re-read through the current overlay, retaining the client's drift checks.
+        ports.readTryOwner = (...args) => mod.readTryOwner(...args);
+      }
+      if (typeof mod.applyPendingCaseWithHandoff === 'function' && typeof mod.stringifyScenarioJson === 'function') {
+        ports.applyPendingCaseWithHandoff = (input, runtimePorts) =>
+          mod.applyPendingCaseWithHandoff(input, { ...runtimePorts, files: namedCaseFiles(mod, payload.root) });
+      }
+    }
+    const code = await mod.runMcp(
+      {
+        cwd: payload.cwd ?? process.cwd(),
+        words: payload.words ?? [],
+        env,
+        client: { version: ports.clientVersion },
+      },
+      ports,
+    );
+    return typeof code === 'number' ? code : 0;
+  }
+
+  if (command === 'jobs') {
+    const code = await mod.runJobs(
+      {
+        env,
+        client: { commands: ['test', 'lint', 'pdd'] },
+      },
+      { stdout: process.stdout, stderr: process.stderr },
+    );
+    return typeof code === 'number' ? code : 0;
+  }
+
+  if (command === 'saved-evidence') {
+    const reply = await mod.savedStoryEvidence(
+      {
+        root: payload.root,
+        comparisonRoot: payload.comparison_root ?? null,
+        anyRoot: Boolean(payload.any_root),
+        limit: payload.limit ?? null,
+      },
+      ports,
+    );
+    process.stdout.write(JSON.stringify(reply) + '\n');
+    return 0;
+  }
+
+  if (command === 'capture-source') {
+    const captureOpts = { ...(Array.isArray(payload.tests) ? { tests: payload.tests } : {}) };
+    const captured = typeof ports.captureSource === 'function'
+      ? ports.captureSource(payload.root, captureOpts)
+      : stripExcludedPromptSvgsFromCapture(mod.captureSource(payload.root, captureOpts, ports));
+    process.stdout.write(JSON.stringify({
+      sha256: captured.sha256,
+      files: (captured.files ?? []).map(f => f.path ?? f),
+    }) + '\n');
+    return 0;
+  }
+
+  process.stderr.write(`Unknown runtime-runner command: ${String(command)}\n`);
+  return 2;
+}
+
+function isSameScriptPath(a, b) {
+  if (!a || !b) return false;
+  if (resolve(a) === resolve(b)) return true;
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return false;
+  }
+}
+
+if (isSameScriptPath(process.argv[1], RUNNER_PATH)) {
+  const ignoreBrokenPipe = err => {
+    if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED') return;
+    throw err;
+  };
+  process.stdout.on('error', ignoreBrokenPipe);
+  process.stderr.on('error', ignoreBrokenPipe);
+  main()
+    .then(code => exitAfterFlush(code))
+    .catch(async err => {
+      const msg = String(err?.message || err).split('\n')[0];
+      process.stderr.write(`${msg}\n`);
+      await exitAfterFlush(typeof err?.exitCode === 'number' ? err.exitCode : 5);
+    });
+}

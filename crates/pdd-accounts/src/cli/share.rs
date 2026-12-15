@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
 //! Account lookup, GitHub user resolution, and share/unshare payload helpers
 //! matching `src/accounts/share-helpers.mjs`.
 
@@ -5,7 +7,7 @@ use super::format::sanitize_label;
 use crate::cloud::client::{
     cloud_accounts_request, encode_path_segment, list_cloud_accounts, CloudRequestOptions,
 };
-use crate::core::types::CloudAccountsError;
+use crate::core::types::{sanitize_inline_text, CloudAccountsError};
 use pdd_infra::subprocess::run_direct_command;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -817,6 +819,7 @@ pub fn resolve_account(
             return Ok(Some(matches[0].clone()));
         }
         if matches.len() > 1 {
+            let display_target = sanitize_inline_text(Some(target));
             let mut provs: Vec<&str> = Vec::new();
             for m in &matches {
                 if let Some(p) = m.get("provider").and_then(Value::as_str) {
@@ -826,18 +829,52 @@ pub fn resolve_account(
                 }
             }
             if provider.is_none() && provs.len() > 1 {
-                let flags: Vec<String> = provs.iter().map(|p| format!("--provider {p}")).collect();
+                let display_providers: Vec<_> = provs
+                    .iter()
+                    .map(|p| sanitize_inline_text(Some(p)))
+                    .collect();
+                let flags: Vec<_> = display_providers
+                    .iter()
+                    .map(|p| format!("--provider {p}"))
+                    .collect();
                 return Err(CloudAccountsError::new(
                     format!(
-                        "Account label \"{target}\" exists for multiple providers ({}). Pass {}.",
-                        provs.join(", "),
+                        "Account label \"{display_target}\" exists for multiple providers ({}). Pass {}.",
+                        display_providers.join(", "),
                         flags.join(" or ")
                     ),
                     "ambiguous_provider",
                 )
                 .with_exit_code(2));
             }
-            return Ok(Some(matches[0].clone()));
+            let provider = provider
+                .or_else(|| provs.first().copied())
+                .unwrap_or("unknown");
+            let display_provider = sanitize_inline_text(Some(provider));
+            let seats: Vec<_> = matches
+                .iter()
+                .map(|account| {
+                    let login = sanitize_inline_text(account["owner_login"].as_str());
+                    let owner = if is_owned_account(account) {
+                        "you"
+                    } else if login.is_empty() {
+                        "unknown owner"
+                    } else {
+                        &login
+                    };
+                    let id = account["account_id"].as_str().unwrap_or("unknown ID");
+                    let id = sanitize_inline_text(Some(id));
+                    format!("{owner} ({id})")
+                })
+                .collect();
+            return Err(CloudAccountsError::new(
+                format!(
+                    "Account label \"{display_target}\" matches multiple seats for provider \"{display_provider}\": {}. Re-run with the intended account_id.",
+                    seats.join(", ")
+                ),
+                "ambiguous_account",
+            )
+            .with_exit_code(2));
         }
         Ok(None)
     };

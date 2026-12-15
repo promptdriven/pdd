@@ -1,4 +1,4 @@
-//! Native-only stale artifact-path lint (ENG-019 / #3906).
+//! Native-only stale artifact-path lint (#3906).
 //!
 //! Positive and negative controls for the `native-only-stale-path` rule: only
 //! explicit, concrete, repository-relative artifact references in
@@ -59,7 +59,6 @@ impl Fixture {
             workspace_policy: None,
             trust_base_ref: Some("HEAD"),
             enforce_base_trust: false,
-            require_full_story_criteria: false,
         })
     }
 }
@@ -78,17 +77,6 @@ fn line_of(body: &str, needle: &str) -> usize {
         .position(|line| line.contains(needle))
         .unwrap_or_else(|| panic!("{needle} not in body"))
         + 1
-}
-
-fn rule_hits<'a>(
-    result: &'a ProjectLintResult,
-    path: &str,
-) -> Vec<&'a pdd_lint::rules::LintFinding> {
-    result
-        .findings()
-        .iter()
-        .filter(|finding| finding.code() == RULE && finding.path() == path)
-        .collect()
 }
 
 #[test]
@@ -294,7 +282,6 @@ fn scoped_lint_uses_the_full_repository_index_for_leading_directories() {
         workspace_policy: None,
         trust_base_ref: Some("HEAD"),
         enforce_base_trust: false,
-        require_full_story_criteria: false,
     });
 
     assert_eq!(
@@ -308,60 +295,24 @@ fn scoped_lint_uses_the_full_repository_index_for_leading_directories() {
 }
 
 #[test]
-fn real_upstream_native_only_examples() {
+fn repository_native_only_prompts_have_no_stale_artifact_paths() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let prompts = [
-        "prompts/cli/client-jit-host.prompt.md",
-        "prompts/cli/live-local-host.prompt.md",
-        "prompts/cli/pdd-agy.prompt.md",
-        "prompts/cli/prompt-tests-words.prompt.md",
-        "prompts/cli/runtime-exit.prompt.md",
-        "prompts/cli/runtime-seam.prompt.md",
-        "prompts/cli/scenario-compile.prompt.md",
-        "prompts/cli/test-selection.prompt.md",
-    ];
-    if prompts.iter().any(|prompt| !root.join(prompt).is_file()) {
-        return;
-    }
-    let targets: Vec<String> = prompts.iter().map(|prompt| prompt.to_string()).collect();
     let result = lint_repo_project(ProjectLintRequest {
         root: &root,
         files: None,
-        prompt_paths: Some(&targets),
+        prompt_paths: None,
         test_paths: None,
         scope: None,
         config: None,
         workspace_policy: None,
         trust_base_ref: Some("HEAD"),
         enforce_base_trust: false,
-        require_full_story_criteria: false,
     });
 
-    // Durable invariant: each artifact the live-local-host prompt names is reported
-    // exactly when it is absent from disk, so fixing the prompt upstream keeps this green.
-    let live = rule_hits(&result, "prompts/cli/live-local-host.prompt.md");
-    for path in [
-        "src/core/live-local-host.mjs",
-        "test/live-local-host.test.mjs",
-        "test/live-local-consent.test.mjs",
-        "test/helpers/live-local-consent-pty.py",
-        "test/live-local-cancel.test.mjs",
-        "test/helpers/live-local-cancel-pty.py",
-    ] {
-        let exists = root.join(path).exists();
-        let reported = live
-            .iter()
-            .any(|finding| finding.message().contains(&format!("\"{path}\"")));
-        assert_eq!(
-            reported, !exists,
-            "{path}: exists={exists}, reported={reported} ({live:?})"
-        );
-    }
-    for clean in [
-        "prompts/cli/client-jit-host.prompt.md",
-        "prompts/cli/pdd-agy.prompt.md",
-    ] {
-        let hits = rule_hits(&result, clean);
-        assert!(hits.is_empty(), "{clean} must stay clean: {hits:?}");
-    }
+    let stale_paths: Vec<_> = result
+        .findings()
+        .iter()
+        .filter(|finding| finding.code() == RULE)
+        .collect();
+    assert!(stale_paths.is_empty(), "{stale_paths:#?}");
 }

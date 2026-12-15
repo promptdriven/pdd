@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-claude.prompt.md
+
 //! Native `pdd-claude` launcher binary.
 
 use pdd_accounts::wrappers::claude::run_pdd_claude_cli;

@@ -48,9 +48,11 @@ export function prepareUpgradeCandidate(candTarball, oldVersion, workDir) {
   const bumped = repack(cand, join(workDir, 'root'), tarball, (root, pkgDir) => {
     root.version = targetVersion;
     if (root.optionalDependencies) root.optionalDependencies = optionalDependencies;
-    const skillMd = join(pkgDir, 'skills', 'pdd', 'SKILL.md');
-    if (existsSync(skillMd)) {
-      writeFileSync(skillMd, readFileSync(skillMd, 'utf8').replace(/^(  pdd-skills:\s*).+$/m, `$1${targetVersion}`));
+    for (const skill of ['pdd', 'autopilot']) {
+      const skillMd = join(pkgDir, 'skills', skill, 'SKILL.md');
+      if (existsSync(skillMd)) {
+        writeFileSync(skillMd, readFileSync(skillMd, 'utf8').replace(/^(  pdd-skills:\s*).+$/m, `$1${targetVersion}`));
+      }
     }
   });
   return { targetVersion, tarball, pkg: bumped };

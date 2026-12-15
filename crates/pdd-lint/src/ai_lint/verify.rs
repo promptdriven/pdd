@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/ai-lint.prompt.md
+
 use crate::ai_lint::checklists::{
     AiLintTarget, ChecklistDoc, GraphFacts, LinkedManifest, MAX_AI_LINT_FINDINGS, REVIEW_CHECKLISTS,
 };

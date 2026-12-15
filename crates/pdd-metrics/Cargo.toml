@@ -6,12 +6,10 @@ edition = "2021"
 [dependencies]
 chrono = { workspace = true }
 dirs = { workspace = true }
-hex = { workspace = true }
 pdd-infra = { path = "../pdd-infra" }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

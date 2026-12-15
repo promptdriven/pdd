@@ -242,11 +242,26 @@ fn setup_init_doctor_and_release_helpers_work_cleanly() {
     // `pdd setup --skills-dir` installs marked skill cleanly
     let home = tempdir().unwrap();
     let custom_skills = home.path().join("my-skills");
+    let fake_bin = home.path().join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, body) in [
+            ("git", "#!/bin/sh\nexit 0\n"),
+            ("node", "#!/bin/sh\necho v22.16.0\n"),
+        ] {
+            let p = fake_bin.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
     let mut env = BTreeMap::new();
     env.insert(
         "HOME".to_string(),
         home.path().to_string_lossy().into_owned(),
     );
+    env.insert("PATH".to_string(), fake_bin.to_string_lossy().into_owned());
     env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -261,6 +276,8 @@ fn setup_init_doctor_and_release_helpers_work_cleanly() {
             interactive: false,
             skills_dir: Some(&custom_skills.to_string_lossy()),
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut stdout,

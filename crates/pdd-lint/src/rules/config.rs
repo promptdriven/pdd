@@ -1,4 +1,7 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 use crate::rules::RawFinding;
+use pdd_core::verify_paths::parse_verify_config;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_show, merge_base, resolve_commit, resolve_default_base_ref};
 use pdd_infra::glob_regex::{compile_glob_matcher, GlobMatcher};
@@ -15,6 +18,20 @@ fn rule_id_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").expect("valid regex"))
 }
 
+fn canonical_rule(id: &str) -> &str {
+    match id {
+        "compact-scenario-warning" => "patch-null-deletes-key",
+        "contract-missing" => "seed-file-missing",
+        "diff-conflict-marker" => "conflict-marker",
+        "lint-config-invalid" => "pdd-config-invalid",
+        "story-criteria-missing" => "story-missing-criteria",
+        "source-unavailable" => "source-missing",
+        "invalid-predicate" | "compact-scenario-compile" => "invalid-check",
+        "invalid-call-check" | "invalid-contains" => "unsupported-check",
+        _ => id,
+    }
+}
+
 fn is_valid_severity(s: &str) -> bool {
     matches!(s, "off" | "warn" | "error")
 }
@@ -22,33 +39,8 @@ fn is_valid_severity(s: &str) -> bool {
 fn is_removed_legacy_key(k: &str) -> bool {
     matches!(
         k,
-        "commands" | "mutation_command" | "custom_rules" | "scenario"
+        "commands" | "mutation_command" | "custom_rules" | "scenario" | "prompt_health"
     )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PromptHealthLimits {
-    pub max_bytes: usize,
-    pub max_lines: usize,
-    pub dense_min_bytes: usize,
-    pub max_mean_prose_bytes: usize,
-    pub max_prose_chars: usize,
-    pub max_json_line_chars: usize,
-    pub min_duplicate_files: usize,
-}
-
-impl Default for PromptHealthLimits {
-    fn default() -> Self {
-        Self {
-            max_bytes: 32 * 1024,
-            max_lines: 500,
-            dense_min_bytes: 16 * 1024,
-            max_mean_prose_bytes: 220,
-            max_prose_chars: 1_500,
-            max_json_line_chars: 500,
-            min_duplicate_files: 3,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -56,7 +48,6 @@ pub struct ProjectLintConfig {
     configured: bool,
     disabled_rules: HashSet<String>,
     rule_severities: HashMap<String, String>,
-    prompt_health: PromptHealthLimits,
     denied_rules: HashSet<String>,
     ignore_paths: BTreeMap<String, GlobMatcher>,
     config_errors: Vec<RawFinding>,
@@ -75,10 +66,6 @@ impl ProjectLintConfig {
 
     pub fn rule_severities(&self) -> &HashMap<String, String> {
         &self.rule_severities
-    }
-
-    pub(crate) fn prompt_health(&self) -> PromptHealthLimits {
-        self.prompt_health
     }
 
     pub fn config_errors(&self) -> &[RawFinding] {
@@ -123,7 +110,6 @@ pub struct BaseTrustedOverrides {
     base_sha: Option<String>,
     disabled_rules: HashSet<String>,
     rule_severities: HashMap<String, String>,
-    prompt_health: PromptHealthLimits,
     denied_rules: HashSet<String>,
     ignore_paths: BTreeMap<String, GlobMatcher>,
 }
@@ -160,17 +146,12 @@ impl BaseTrustedOverrides {
     pub fn rule_severities(&self) -> &HashMap<String, String> {
         &self.rule_severities
     }
-
-    pub(crate) fn prompt_health(&self) -> PromptHealthLimits {
-        self.prompt_health
-    }
 }
 
 #[derive(Default)]
 struct ConfigAccumulator {
     disabled_rules: HashSet<String>,
     rule_severities: HashMap<String, String>,
-    prompt_health: PromptHealthLimits,
     denied_rules: HashSet<String>,
     ignore_paths: BTreeMap<String, GlobMatcher>,
     config_errors: Vec<RawFinding>,
@@ -187,64 +168,48 @@ impl ConfigAccumulator {
         self.json_errors.push(finding);
     }
 
+    fn check_verify(&mut self, parsed: &Value) {
+        let mut active = parsed.clone();
+        for (section, key) in [("verify", "formal_targets"), ("formal", "target_files")] {
+            if active
+                .get_mut(section)
+                .and_then(Value::as_object_mut)
+                .and_then(|obj| obj.remove(key))
+                .is_some()
+            {
+                self.config_errors.push(RawFinding::new(
+                    "pdd.json",
+                    1,
+                    0,
+                    "retired-verify-key",
+                    "project config",
+                    "warn",
+                    format!("The retired setting {section}.{key} cannot establish code coverage."),
+                    Some(format!(
+                        "Remove {section}.{key} and run production code from the test"
+                    )),
+                ));
+            }
+        }
+        if active.get("verify").is_some() {
+            let verify = parse_verify_config(Some(&active), "pdd.json");
+            for error in verify.errors() {
+                self.add_config_error("pdd.json", error.clone());
+            }
+        }
+    }
+
     fn add_config_error(&mut self, source_path: &str, detail: String) {
         self.config_errors.push(RawFinding::new(
             source_path,
             1,
             0,
-            "lint-config-invalid",
-            "lint config",
+            "pdd-config-invalid",
+            "project config",
             "error",
             detail,
-            Some(format!(
-                "Fix the \"lint\" configuration in {source_path} (see `pdd help lint`)"
-            )),
+            Some(format!("Fix the project configuration in {source_path}")),
         ));
-    }
-
-    fn merge_prompt_health(&mut self, value: &Value, source_path: &str) {
-        let Some(thresholds) = value.as_object() else {
-            self.add_config_error(
-                source_path,
-                format!("\"lint.prompt_health\" in {source_path} must be a JSON object."),
-            );
-            return;
-        };
-        for (key, value) in thresholds {
-            let limits = &mut self.prompt_health;
-            let slot = match key.as_str() {
-                "max_bytes" => &mut limits.max_bytes,
-                "max_lines" => &mut limits.max_lines,
-                "dense_min_bytes" => &mut limits.dense_min_bytes,
-                "max_mean_prose_bytes" => &mut limits.max_mean_prose_bytes,
-                "max_prose_chars" => &mut limits.max_prose_chars,
-                "max_json_line_chars" => &mut limits.max_json_line_chars,
-                "min_duplicate_files" => &mut limits.min_duplicate_files,
-                _ => {
-                    self.add_config_error(
-                        source_path,
-                        format!("Unknown \"lint.prompt_health.{key}\" in {source_path}."),
-                    );
-                    continue;
-                }
-            };
-            let min = if key == "min_duplicate_files" { 2 } else { 1 };
-            if let Some(limit) = value
-                .as_u64()
-                .and_then(|limit| usize::try_from(limit).ok())
-                .filter(|&limit| limit >= min)
-            {
-                *slot = limit;
-            } else {
-                self.add_config_error(
-                    source_path,
-                    format!(
-                        "\"lint.prompt_health.{key}\" in {source_path} must be an integer from {min} to {}.",
-                        usize::MAX
-                    ),
-                );
-            }
-        }
     }
 
     fn read_rule_ids(&mut self, value: &Value, key: &str, source_path: &str) -> HashSet<String> {
@@ -254,7 +219,7 @@ impl ConfigAccumulator {
                 .map(|item| {
                     item.as_str()
                         .filter(|id| rule_id_re().is_match(id))
-                        .map(str::to_owned)
+                        .map(|id| canonical_rule(id).to_owned())
                 })
                 .collect()
         });
@@ -265,6 +230,13 @@ impl ConfigAccumulator {
             );
             HashSet::new()
         })
+    }
+
+    fn merge_ignore(&mut self, value: &Value, source_path: &str) {
+        if let Some(ignore) = value.get("ignore") {
+            let ids = self.read_rule_ids(ignore, "ignore", source_path);
+            self.disabled_rules.extend(ids);
+        }
     }
 
     fn merge_section(&mut self, raw_lint: &Value, source_path: &str) {
@@ -284,8 +256,10 @@ impl ConfigAccumulator {
             }
         }
 
+        self.merge_ignore(raw_lint, source_path);
         if let Some(value) = obj.get("disable") {
-            self.disabled_rules = self.read_rule_ids(value, "disable", source_path);
+            let ids = self.read_rule_ids(value, "disable", source_path);
+            self.disabled_rules.extend(ids);
         }
         if let Some(value) = obj.get("deny") {
             self.denied_rules = self.read_rule_ids(value, "deny", source_path);
@@ -331,7 +305,7 @@ impl ConfigAccumulator {
                         }
                         if let Some(sev) = sev_val.as_str() {
                             self.rule_severities
-                                .insert(rule_id.clone(), sev.to_string());
+                                .insert(canonical_rule(rule_id).to_owned(), sev.to_string());
                         }
                     }
                 }
@@ -345,10 +319,6 @@ impl ConfigAccumulator {
                 }
             }
         }
-
-        if let Some(value) = obj.get("prompt_health") {
-            self.merge_prompt_health(value, source_path);
-        }
     }
 
     fn finalize(self, configured: bool) -> ProjectLintConfig {
@@ -356,7 +326,6 @@ impl ConfigAccumulator {
             configured,
             disabled_rules: self.disabled_rules,
             rule_severities: self.rule_severities,
-            prompt_health: self.prompt_health,
             denied_rules: self.denied_rules,
             ignore_paths: self.ignore_paths,
             config_errors: self.config_errors,
@@ -367,18 +336,21 @@ impl ConfigAccumulator {
 }
 
 pub fn load_project_lint_config_from_value(value: &Value) -> ProjectLintConfig {
+    let mut acc = ConfigAccumulator::default();
     let Some(obj) = value.as_object() else {
-        return ProjectLintConfig::default();
+        acc.add_config_error("pdd.json", "pdd.json must be a JSON object.".to_string());
+        return acc.finalize(false);
     };
+    acc.check_verify(value);
     let raw_lint = if let Some(inner) = obj.get("lint") {
+        acc.merge_ignore(value, "pdd.json");
         if inner.is_null() {
-            return ProjectLintConfig::default();
+            return acc.finalize(false);
         }
         inner
     } else {
         value
     };
-    let mut acc = ConfigAccumulator::default();
     acc.merge_section(raw_lint, "pdd.json");
     acc.finalize(true)
 }
@@ -395,8 +367,8 @@ pub fn load_project_lint_config(root: &Path) -> ProjectLintConfig {
                     "pdd.json",
                     1,
                     0,
-                    "lint-config-invalid",
-                    "lint config",
+                    "pdd-config-invalid",
+                    "project config",
                     "error",
                     "pdd.json must be a regular file, not a symlink.",
                     Some(
@@ -429,15 +401,17 @@ pub fn load_project_lint_config(root: &Path) -> ProjectLintConfig {
             return acc.finalize(true);
         }
     };
-    if let Some(lint_val) = parsed
-        .as_object()
-        .and_then(|o| o.get("lint"))
-        .filter(|v| !v.is_null())
-    {
+    if !parsed.is_object() {
+        acc.add_config_error("pdd.json", "pdd.json must be a JSON object.".to_string());
+        return acc.finalize(false);
+    }
+    acc.check_verify(&parsed);
+    acc.merge_ignore(&parsed, "pdd.json");
+    if let Some(lint_val) = parsed.get("lint").filter(|v| !v.is_null()) {
         acc.merge_section(lint_val, "pdd.json");
         return acc.finalize(true);
     }
-    ProjectLintConfig::default()
+    acc.finalize(false)
 }
 
 pub fn load_base_trusted_lint_overrides(
@@ -463,6 +437,7 @@ pub fn load_base_trusted_lint_overrides(
     let mut acc = ConfigAccumulator::default();
     if let Ok(pkg_raw) = git_show(&real_root, &format!("{base_sha}:pdd.json")) {
         if let Ok(parsed) = serde_json::from_str::<Value>(&pkg_raw) {
+            acc.merge_ignore(&parsed, "pdd.json");
             if let Some(lint_val) = parsed
                 .as_object()
                 .and_then(|o| o.get("lint"))
@@ -479,7 +454,6 @@ pub fn load_base_trusted_lint_overrides(
         base_sha: Some(base_sha),
         disabled_rules: acc.disabled_rules,
         rule_severities: acc.rule_severities,
-        prompt_health: acc.prompt_health,
         denied_rules: acc.denied_rules,
         ignore_paths: acc.ignore_paths,
     }
@@ -492,10 +466,6 @@ fn merge_base_trusted_policy(
     let mut effective_disabled = base_trusted.disabled_rules.clone();
     let mut effective_severities = base_trusted.rule_severities.clone();
     let mut untrusted: Vec<String> = Vec::new();
-
-    if lint_config.prompt_health != base_trusted.prompt_health {
-        untrusted.push("lint.prompt_health".to_string());
-    }
 
     for id in &lint_config.disabled_rules {
         if !base_trusted.disabled_rules.contains(id) {

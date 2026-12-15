@@ -13,7 +13,6 @@
 //! prose. Inline code spans are paired within one line, so a span that wraps
 //! onto the next line is not recognized.
 
-use crate::rules::prompt_health::heading;
 use crate::rules::prompt_rules::find_exact_case_on_disk;
 use crate::rules::RawFinding;
 use pdd_core::prompt_meta::{
@@ -109,8 +108,16 @@ const NON_PATH_CHARS: &[char] = &[
     '^', '(', ')', ':',
 ];
 
-/// Markdown sections whose backticked paths are dependency references already
-/// owned by `broken-dependency-link` / `broken-relative-link`.
+fn heading_title(line: &str) -> Option<&str> {
+    let hashes = line.bytes().take_while(|&byte| byte == b'#').count();
+    let rest = &line[hashes..];
+    if !(1..=6).contains(&hashes) || (!rest.is_empty() && !rest.starts_with([' ', '\t'])) {
+        return None;
+    }
+    Some(rest.trim().trim_end_matches('#').trim_end())
+}
+
+/// Backticked paths in these sections are covered by the dependency and link rules.
 fn is_link_owned_section(title: &str) -> bool {
     let lower = title.trim().to_ascii_lowercase();
     lower.starts_with("dependenc") || lower.starts_with("caller")
@@ -338,7 +345,7 @@ where
         for item in scan.prose_lines() {
             let raw = item.text();
             let trimmed = raw.trim_start();
-            if let Some((_, title)) = heading(trimmed) {
+            if let Some(title) = heading_title(trimmed) {
                 section = Some(title);
                 continue;
             }

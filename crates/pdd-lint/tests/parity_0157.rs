@@ -4,12 +4,9 @@ use pdd_lint::ai_lint::{
     AdaptiveAiLintRequest, AiLintModelRunner, AiLintTarget, VerifierDecision, MAX_AI_LINT_FINDINGS,
     REVIEW_CHECKLISTS,
 };
-use pdd_lint::rules::diff_spotlight::{
-    detect_shadow_binaries, format_shadow_binary_error, match_shadow_bin_path, run_diff_spotlight,
-};
+use pdd_lint::rules::diff_spotlight::run_diff_spotlight;
 use pdd_lint::rules::prompt_rules::{
     collect_markdown_integrity_findings, collect_prompt_dependency_findings_with_root,
-    collect_prompt_structure_findings,
 };
 use pdd_lint::rules::{lint_repo_project, ProjectLintRequest};
 use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
@@ -86,7 +83,6 @@ fn pr3752_tier0_structural_lint_deletes_legacy_heuristics_and_catches_real_defec
         workspace_policy: None,
         trust_base_ref: None,
         enforce_base_trust: false,
-        require_full_story_criteria: false,
     });
     assert!(res.ok(), "expected 0 errors: {:?}", res.errors());
     assert!(
@@ -104,17 +100,10 @@ fn pr3752_tier0_structural_lint_deletes_legacy_heuristics_and_catches_real_defec
 
     let trunc_table = "# Table\n\n| Col A | Col B |\n| --- | --- |\n| ok | missing_pipe\n";
     let tbl_findings = collect_markdown_integrity_findings(trunc_table, "prompts/tbl.prompt.md");
-    assert_eq!(tbl_findings.len(), 1);
-    assert_eq!(tbl_findings[0].code(), "truncated-markdown-table");
+    assert!(tbl_findings.is_empty());
 
-    // 3. Structural prompt check emits title + dependencies only (never prompt-missing-diagram)
-    let multi_branch = "# Branchy\n\nIf a then b.\nWhen c then d.\nUnless e then f.\nOtherwise g.\nIf h then i.\nTransitions from A to B.\nTransitions from B to C.\nTransitions from C to D.\n\n## Dependencies\n\nNone.\n";
-    let struct_findings =
-        collect_prompt_structure_findings(multi_branch, "prompts/b.prompt.md", false);
-    assert!(struct_findings.is_empty());
-
-    // 4. Relative link check catches broken-relative-link outside ## Dependencies & inverted-native-only-dependency
-    let inverted = "# Checkable\n\nSee [Missing](nope.md).\n\n## Dependencies\n\n- [Adapter](adapter.prompt.md)\n";
+    // 3. Relative link check catches broken-relative-link outside ## Dependencies & inverted-native-only-dependency
+    let inverted = "# Checkable\n\nSee [Missing](nope.prompt.md).\n\n## Dependencies\n\n- [Adapter](adapter.prompt.md)\n";
     fs::write(root.join("prompts/checkable.prompt.md"), inverted).unwrap();
     let visible = vec![
         "prompts/adapter.prompt.md".to_string(),
@@ -190,10 +179,7 @@ fn pr3765_local_lint_refuses_step_ref_inside_scenario_checks() {
             json: false,
             diff: None,
             base_ref: None,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
         &mut out,
         &mut err,
@@ -209,31 +195,7 @@ fn pr3765_local_lint_refuses_step_ref_inside_scenario_checks() {
 }
 
 #[test]
-fn pr3761_diff_shadow_bin_labels_untracked_venv_honestly() {
-    let m = match_shadow_bin_path(".venv/bin/pytest").expect("match");
-    assert_eq!(m.kind(), "venv");
-    assert_eq!(m.ignore_dir(), ".venv/");
-    assert_eq!(m.prefix(), ".venv/bin/");
-
-    let untracked_err =
-        format_shadow_binary_error(".venv/bin/pytest", Some("untracked"), "pdd prove");
-    assert!(untracked_err
-        .formatted()
-        .contains("Untracked shadow binary"));
-    assert!(untracked_err
-        .formatted()
-        .contains("Add \".venv/\" to .gitignore"));
-    assert!(!untracked_err.formatted().contains("Git-tracked"));
-
-    let tracked_err = format_shadow_binary_error(".venv/bin/pytest", Some("tracked"), "pdd prove");
-    assert!(tracked_err
-        .formatted()
-        .contains("Git-tracked shadow binary"));
-    assert!(tracked_err
-        .formatted()
-        .contains("git rm -r --cached .venv/"));
-
-    // End-to-end git repo with untracked .venv/bin/python
+fn diff_lint_leaves_shadow_bin_check_to_prove() {
     let dir = tempdir().expect("tempdir");
     let root = dir.path();
     git(root, &["init", "-q", "-b", "main"]);
@@ -244,21 +206,7 @@ fn pr3761_diff_shadow_bin_labels_untracked_venv_honestly() {
     fs::create_dir_all(root.join(".venv/bin")).unwrap();
     fs::write(root.join(".venv/bin/python"), "#!/bin/sh\necho fake\n").unwrap();
 
-    let hits = detect_shadow_binaries(Some(root), &[], Some("HEAD"));
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].path(), ".venv/bin/python");
-    assert_eq!(hits[0].source(), "untracked");
-
-    let diff_res = run_diff_spotlight(root, Some("HEAD"), None);
-    assert!(
-        diff_res.ok(),
-        "shadow-bin checks run in prove/verify-gate, not diff_spotlight"
-    );
-
-    // Unit check for match_shadow_bin_path on nested venv path
-    let nested =
-        match_shadow_bin_path("services/api/.venv/bin/pytest").expect("nested venv shadow bin");
-    assert_eq!(nested.kind(), "venv");
+    assert!(run_diff_spotlight(root, Some("HEAD"), None).ok());
 }
 
 struct MockAiRunner {

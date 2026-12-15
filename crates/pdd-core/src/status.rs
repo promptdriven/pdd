@@ -1,9 +1,12 @@
+// Prompt: prompts/cli/status.prompt.md
+
 use crate::discovery::discover_project;
 use crate::ownership::changed_map::{
     evaluate_changed_map, format_evaluated_changed_map_text, ChangedMapEvalRequest, DriftedItem,
     EvaluatedChangedMapReport, ReminderItem,
 };
 use crate::ownership::{find_owners, normalize_candidate_rel};
+use crate::verification_records::{inspect_staleness, StalenessWarning};
 use crate::verify_paths::{load_verify_config, match_verify_paths};
 use pdd_infra::fs_safe::read_bounded_utf8;
 use pdd_infra::git::git_root;
@@ -18,6 +21,7 @@ const PDD_START: &str = "<!-- pdd:start -->";
 const PDD_END: &str = "<!-- pdd:end -->";
 const INSTRUCTION_MAX_BYTES: usize = 256 * 1024;
 const FILES_GROUP_THRESHOLD: usize = 20;
+const DISCOVERY_WARNINGS_DISPLAY_LIMIT: usize = 20;
 const NON_GIT_MESSAGE: &str =
     "pdd status needs a Git repository.\nFix: run it inside your project, or run `git init`.";
 
@@ -40,6 +44,7 @@ pub struct StatusCounts {
     stories: usize,
     tests: usize,
     orphans: usize,
+    discovery_warnings: usize,
     warnings: usize,
     verify_paths: usize,
 }
@@ -90,6 +95,8 @@ pub struct StatusView {
     stories: Vec<String>,
     tests: Vec<String>,
     orphans: Vec<String>,
+    discovery_warnings: Vec<String>,
+    staleness: Vec<StalenessWarning>,
     verify: StatusVerifySection,
     #[serde(skip_serializing_if = "Option::is_none")]
     changed: Option<Vec<String>>,
@@ -115,6 +122,10 @@ impl StatusView {
 
     pub fn files(&self) -> &[StatusFileRow] {
         &self.files
+    }
+
+    pub fn discovery_warnings(&self) -> &[String] {
+        &self.discovery_warnings
     }
 }
 
@@ -341,6 +352,23 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         None
     };
 
+    let discovery_warnings = discovered.warnings().to_vec();
+    let discovery_warning_count = discovery_warnings.len();
+    let staleness = if req.files || changed_mode {
+        Vec::new()
+    } else {
+        let paths = prompt_paths.iter().filter(|prompt| {
+            target_paths.is_empty()
+                || target_paths.iter().any(|path| {
+                    *prompt == path
+                        || prompt
+                            .strip_prefix(path)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        });
+        inspect_staleness(&discovered, paths.cloned())
+    };
+
     Ok(StatusView {
         schema_version: "pdd.status.v1",
         root: root.to_string_lossy().into_owned(),
@@ -351,13 +379,16 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
             stories: story_paths.len(),
             tests: test_paths.len(),
             orphans: orphan_paths.len(),
-            warnings: discovered.warnings().len(),
+            discovery_warnings: discovery_warning_count,
+            warnings: discovery_warning_count,
             verify_paths: verify_config.paths().len(),
         },
         prompts: prompt_paths,
         stories: story_paths,
         tests: test_paths,
         orphans: orphan_paths,
+        discovery_warnings,
+        staleness,
         verify: StatusVerifySection {
             test: verify_config.test_cmd().map(String::from),
             paths: verify_config
@@ -524,6 +555,31 @@ fn format_status_lines(view: &StatusView, check: bool) -> Vec<String> {
             "Touched verify paths: {}",
             view.verify.matched.join(", ")
         ));
+    }
+    if !view.discovery_warnings.is_empty() {
+        lines.push(format!(
+            "Discovery warnings ({}):",
+            view.discovery_warnings.len()
+        ));
+        for warning in view
+            .discovery_warnings
+            .iter()
+            .take(DISCOVERY_WARNINGS_DISPLAY_LIMIT)
+        {
+            lines.push(format!("  {warning}"));
+        }
+        if view.discovery_warnings.len() > DISCOVERY_WARNINGS_DISPLAY_LIMIT {
+            lines.push(format!(
+                "  ... +{} more (run pdd status --json for all {} discovery warnings)",
+                view.discovery_warnings.len() - DISCOVERY_WARNINGS_DISPLAY_LIMIT,
+                view.discovery_warnings.len()
+            ));
+        }
+        lines.push("  (run pdd lint for full prompt/Story warnings)".to_string());
+    }
+
+    for warning in &view.staleness {
+        lines.push(format!("Warning: {warning}"));
     }
 
     if let Some(ref changed_map) = view.changed_map {

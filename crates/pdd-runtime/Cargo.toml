@@ -11,14 +11,12 @@ hex.workspace = true
 libc.workspace = true
 pdd-core = { path = "../pdd-core" }
 pdd-infra = { path = "../pdd-infra" }
-pdd-lint = { path = "../pdd-lint" }
 percent-encoding.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
 url.workspace = true
 uuid.workspace = true
 

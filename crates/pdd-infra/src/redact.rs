@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/secret-redaction.prompt.md
+
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -172,11 +174,23 @@ pub fn cause_text(value: &str, secrets: &[String]) -> String {
     masked.chars().take(300).collect()
 }
 
+pub const CODEX_CHILD_ENV_KEYS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "OPENAI_BASE_URL",
+    "PDD_CODEX_GATEWAY_GRANT",
+    "CODEX_CONNECTORS_TOKEN",
+];
+
 pub fn scrub_child_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     static SCRUB_RE: OnceLock<Regex> = OnceLock::new();
     let re = SCRUB_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:GH_.*|GITHUB_.*|CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_CONFIG_DIR|CLAUDE_PID|ANTHROPIC_.*|OPENAI_.*|CODEX_.*|GEMINI_.*|GOOGLE_.*|ANTIGRAVITY_.*|HERDR_.*|PDD_.*|AWS_.*|SSH_AUTH_SOCK|SSH_AGENT_PID|GPG_AGENT_INFO|NPM_TOKEN|NODE_TEST_CONTEXT|.*(?:_TOKEN|_SECRET|_API_KEY|_PASSWORD))$")
-            .expect("valid regex")
+        Regex::new(&format!(
+            "(?i){}",
+            include_str!("../../../runtime-jit/child-env-pattern.txt").trim()
+        ))
+        .expect("valid regex")
     });
     env.iter()
         .filter(|(k, _)| !re.is_match(k))

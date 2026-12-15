@@ -1,0 +1,342 @@
+{
+  "entry_path": "prompts/cli/verification-records.prompt.md",
+  "steps": [
+    {
+      "id": "code-pass",
+      "op": "record_verification",
+      "input": {
+        "prompt": "prompts/quote.prompt.md",
+        "scope": "code",
+        "outcome": "passed",
+        "before": {
+          "prompt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+          "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+          "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        },
+        "after": {
+          "prompt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+          "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+          "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        }
+      },
+      "checks": {
+        "1": [
+          ["result", "/write", "=", true],
+          ["result", "/record_path", "=", ".pdd/records/prompts/quote.json"],
+          ["result", "/record", "=", {
+            "schema_version": 1,
+            "prompt": "prompts/quote.prompt.md",
+            "code_verification": {
+              "prompt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+              "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+              "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+              "verification_scope": "code"
+            }
+          }]
+        ]
+      }
+    },
+    {
+      "id": "clean",
+      "op": "inspect_staleness",
+      "input": {
+        "prompt": "prompts/quote.prompt.md",
+        "current": {
+          "prompt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+          "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+          "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        },
+        "record": {"$step": "code-pass#/record"}
+      },
+      "checks": {
+        "1": [
+          ["result", "/staleness", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "code-failure",
+      "op": "record_verification",
+      "input": {
+        "prompt": "prompts/quote.prompt.md",
+        "scope": "code",
+        "outcome": "failed",
+        "before": {
+          "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+          "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+          "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        },
+        "after": {
+          "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+          "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+          "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        },
+        "record": {"$step": "code-pass#/record"}
+      },
+      "checks": {
+        "2": [
+          ["result", "/write", "=", false],
+          ["result", "/record", "=", {
+            "schema_version": 1,
+            "prompt": "prompts/quote.prompt.md",
+            "code_verification": {
+              "prompt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+              "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+              "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+              "verification_scope": "code"
+            }
+          }]
+        ]
+      }
+    },
+    {
+      "id": "dry-run",
+      "op": "record_verification",
+      "input": {
+        "prompt": "prompts/quote.prompt.md",
+        "scope": "code",
+        "outcome": "dry_run",
+        "before": {
+          "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+          "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+          "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        },
+        "after": {
+          "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+          "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+          "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        },
+        "record": {"$step": "code-pass#/record"}
+      },
+      "checks": {
+        "2": [
+          ["result", "/write", "=", false],
+          ["result", "/record", "=", {
+            "schema_version": 1,
+            "prompt": "prompts/quote.prompt.md",
+            "code_verification": {
+              "prompt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+              "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+              "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+              "verification_scope": "code"
+            }
+          }]
+        ]
+      }
+    },
+    {
+      "id": "hosted-pass",
+      "op": "record_verification",
+      "input": {
+        "prompt": "prompts/quote.prompt.md",
+        "scope": "prompt",
+        "outcome": "passed",
+        "before": {
+          "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+          "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+          "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        },
+        "after": {
+          "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+          "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+          "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        },
+        "record": {"$step": "code-pass#/record"}
+      },
+      "checks": {
+        "3": [
+          ["result", "/write", "=", true],
+          ["result", "/record", "=", {
+            "schema_version": 1,
+            "prompt": "prompts/quote.prompt.md",
+            "code_verification": {
+              "prompt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+              "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+              "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+              "verification_scope": "code"
+            },
+            "prompt_verification": {
+              "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "code_files": {},
+              "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+              "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+              "verification_scope": "prompt"
+            }
+          }]
+        ]
+      }
+    },
+    {
+      "id": "prompt-stale",
+      "op": "inspect_staleness",
+      "input": {
+        "prompt": "prompts/quote.prompt.md",
+        "current": {
+          "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+          "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+          "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        },
+        "record": {"$step": "hosted-pass#/record"}
+      },
+      "checks": {
+        "3": [
+          ["result", "/staleness", "=", [
+            {"prompt": "prompts/quote.prompt.md", "kind": "prompt", "paths": ["prompts/quote.prompt.md"], "message": "prompt changed -> update code & re-run pdd test --target code"}
+          ]]
+        ]
+      }
+    },
+    {
+      "id": "inputs-stale",
+      "op": "inspect_staleness",
+      "input": {
+        "prompt": "prompts/quote.prompt.md",
+        "current": {
+          "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "code_files": {"src/new_quote.rs": "0000000000000000000000000000000000000000000000000000000000000000"},
+          "contracts": {"contracts/quote.md": "1111111111111111111111111111111111111111111111111111111111111111"},
+          "stories": {"user_stories/quote.md": "2222222222222222222222222222222222222222222222222222222222222222"}
+        },
+        "record": {"$step": "hosted-pass#/record"}
+      },
+      "checks": {
+        "4": [
+          ["result", "/staleness", "=", [
+            {"prompt": "prompts/quote.prompt.md", "kind": "prompt", "paths": ["prompts/quote.prompt.md"], "message": "prompt changed -> update code & re-run pdd test --target code"},
+            {"prompt": "prompts/quote.prompt.md", "kind": "code", "paths": ["src/new_quote.rs", "src/quote.rs"], "message": "code changed -> verify prompt matches & re-run pdd test"},
+            {"prompt": "prompts/quote.prompt.md", "kind": "contract", "paths": ["contracts/quote.md"], "message": "contract changed -> verify prompt & code, re-run pdd test"},
+            {"prompt": "prompts/quote.prompt.md", "kind": "story", "paths": ["user_stories/quote.md"], "message": "Story changed -> check tests"}
+          ]]
+        ]
+      }
+    },
+    {
+      "id": "both-pass",
+      "op": "record_verification",
+      "input": {
+        "prompt": "prompts/quote.prompt.md",
+        "scope": "both",
+        "outcome": "passed",
+        "before": {
+          "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "code_files": {"src/new_quote.rs": "0000000000000000000000000000000000000000000000000000000000000000"},
+          "contracts": {"contracts/quote.md": "1111111111111111111111111111111111111111111111111111111111111111"},
+          "stories": {"user_stories/quote.md": "2222222222222222222222222222222222222222222222222222222222222222"}
+        },
+        "after": {
+          "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "code_files": {"src/new_quote.rs": "0000000000000000000000000000000000000000000000000000000000000000"},
+          "contracts": {"contracts/quote.md": "1111111111111111111111111111111111111111111111111111111111111111"},
+          "stories": {"user_stories/quote.md": "2222222222222222222222222222222222222222222222222222222222222222"}
+        },
+        "record": {"$step": "hosted-pass#/record"}
+      },
+      "checks": {
+        "5": [
+          ["result", "/write", "=", true],
+          ["result", "/record", "=", {
+            "schema_version": 1,
+            "prompt": "prompts/quote.prompt.md",
+            "code_verification": {
+              "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "code_files": {"src/new_quote.rs": "0000000000000000000000000000000000000000000000000000000000000000"},
+              "contracts": {"contracts/quote.md": "1111111111111111111111111111111111111111111111111111111111111111"},
+              "stories": {"user_stories/quote.md": "2222222222222222222222222222222222222222222222222222222222222222"},
+              "verification_scope": "both"
+            },
+            "prompt_verification": {
+              "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "code_files": {},
+              "contracts": {"contracts/quote.md": "1111111111111111111111111111111111111111111111111111111111111111"},
+              "stories": {"user_stories/quote.md": "2222222222222222222222222222222222222222222222222222222222222222"},
+              "verification_scope": "both"
+            }
+          }]
+        ]
+      }
+    },
+    {
+      "id": "fresh",
+      "op": "inspect_staleness",
+      "input": {
+        "prompt": "prompts/quote.prompt.md",
+        "current": {
+          "prompt_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "code_files": {"src/new_quote.rs": "0000000000000000000000000000000000000000000000000000000000000000"},
+          "contracts": {"contracts/quote.md": "1111111111111111111111111111111111111111111111111111111111111111"},
+          "stories": {"user_stories/quote.md": "2222222222222222222222222222222222222222222222222222222222222222"}
+        },
+        "record": {"$step": "both-pass#/record"}
+      },
+      "checks": {
+        "5": [
+          ["result", "/staleness", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "unrecorded",
+      "op": "inspect_staleness",
+      "input": {
+        "prompt": "prompts/quote.prompt.md",
+        "current": {
+          "prompt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+          "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+          "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        }
+      },
+      "checks": {
+        "5": [
+          ["result", "/staleness", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "single-story-pass",
+      "op": "record_verification",
+      "input": {
+        "prompt": "prompts/quote.prompt.md",
+        "scope": "code",
+        "outcome": "partial",
+        "before": {"prompt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}, "stories": {"user_stories/quote.md": "2222222222222222222222222222222222222222222222222222222222222222", "user_stories/quote-discount.md": "3333333333333333333333333333333333333333333333333333333333333333"}},
+        "after": {"prompt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}, "stories": {"user_stories/quote.md": "2222222222222222222222222222222222222222222222222222222222222222", "user_stories/quote-discount.md": "3333333333333333333333333333333333333333333333333333333333333333"}},
+        "record": {"schema_version": 1, "prompt": "prompts/quote.prompt.md", "code_verification": {"prompt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}, "stories": {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", "user_stories/quote-discount.md": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "verification_scope": "code"}}
+      },
+      "checks": {
+        "6": [
+          ["result", "/write", "=", false],
+          ["result", "/record/code_verification/stories", "=", {"user_stories/quote.md": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", "user_stories/quote-discount.md": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]
+        ]
+      }
+    },
+    {
+      "id": "stories-still-stale",
+      "op": "inspect_staleness",
+      "input": {
+        "prompt": "prompts/quote.prompt.md",
+        "current": {"prompt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "code_files": {"src/quote.rs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "contracts": {"contracts/quote.md": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}, "stories": {"user_stories/quote.md": "2222222222222222222222222222222222222222222222222222222222222222", "user_stories/quote-discount.md": "3333333333333333333333333333333333333333333333333333333333333333"}},
+        "record": {"$step": "single-story-pass#/record"}
+      },
+      "checks": {
+        "6": [
+          ["result", "/staleness", "=", [{"prompt": "prompts/quote.prompt.md", "kind": "story", "paths": ["user_stories/quote-discount.md", "user_stories/quote.md"], "message": "Story changed -> check tests"}]]
+        ]
+      }
+    }
+  ]
+}

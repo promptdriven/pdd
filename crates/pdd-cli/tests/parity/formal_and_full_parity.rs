@@ -2,6 +2,7 @@
 //! full-repo end-to-end integration parity tests across ALL 3 release binaries
 //! (`pdd`, `pdd-codex`, `pdd-claude`) and EVERY subcommand in `pdd --help`.
 
+use super::mock_lint;
 use pdd_cli::catalog::public_command_routes;
 use pdd_cli::{parse_argv, render_completion, render_help, run_cli, RunCliOptions};
 use serde_json::Value;
@@ -294,7 +295,7 @@ fn full_repo_end_to_end_cli_integration_across_all_subsystems_and_epipe() {
             .current_dir(tmp.path())
             .env("HOME", home.path())
             .env("PDD_STATE_DIR", state.path())
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .output()
             .unwrap()
     };
@@ -313,8 +314,8 @@ fn full_repo_end_to_end_cli_integration_across_all_subsystems_and_epipe() {
         &["accounts", "auto", "status"][..],
         &["accounts", "sync", "--quiet"][..],
         &["metrics", "--repo", "acme/demo", "--offline", "--json"][..],
-        &["autopilot", "status", "--json"][..],
-        &["autopilot", "investigate", "--json"][..],
+        &["autopilot"][..],
+        &["autopilot", "--json"][..],
     ] {
         let out = run_pdd(args);
         assert_eq!(

@@ -1,38 +1,156 @@
 # PDD Codex launcher
 
-Own `src/pdd-codex.mjs` and `src/accounts/runtime-session.mjs`. The npm executable `bin/pdd-codex.mjs` belongs to the [npm launcher](bin-entry.prompt.md) and runs the native binary. Provide a dedicated `pdd-codex` command that launches the user's installed `codex` binary through the PDD Cloud `/v1/codex-gateway/backend-api` gateway without touching stock `codex` or `~/.codex/auth.json`.
+Launches the user's installed `codex` binary through the PDD Cloud gateway without modifying stock `codex` or `~/.codex/auth.json`.
 
-## Core behavior
+Sharing Codex seats across a team must never overwrite personal sign-in files or abandon a run when one seat hits a quota limit. An isolated runtime folder with PID reference counting, safe seat notices, and bounded failover keeps personal credentials untouched and non-interactive runs dependable.
 
-- **Tool subcommand:** `pdd codex` shares the wrapper runtime, account selection, sign-in protections, process and exit behavior. In this form only, stop parsing PDD flags at the first other token and preserve the entire remainder, including a `--` immediately after leading PDD flags. The hyphen form keeps its existing separator behavior.
-- Return exit code `127` when spawning `codex` fails with `ENOENT`.
-- **Argument handling (`parsePddCodexArgs`):**
-  - Parse optional leading `--account <label>` / `--account=<label>` (rejecting empty/whitespace-only or dash-prefixed labels on both forms with exit `2`) and `--pdd-help` before `--` and before the first non-option argument; consume `--` only when separating leading PDD flags from non-dash args or known Codex/wrapper options (preserving `--` when at index 0 or followed by an unknown dash token such as `pdd-codex -- -prompt` or `pdd-codex --account a -- -prompt`) and forward all remaining arguments verbatim to `codex`.
-  - Inspect `codexArgs` past leading global Codex flags (`-c`/`--config`, `-m`/`--model`, `-p`/`--profile`, `-C`/`--cd`, `--no-daemon`, etc.) to resolve the real subcommand and detect `--help`/`-h`/`--version`/`-V` before `--`.
-  - Local `--version`, `-V`, `--help`, `-h` (top-level or on any subcommand, including `logout --help` and `login --help`), `help`, `completion`, and bare `mcp` (or `mcp help`) pass straight to `codex` without requiring a cloud lease or mutating shared leases.
-  - `pdd-codex logout` (without `--help`/`-h`, even after leading global flags) deletes `<runtime>/auth.json` and `<runtime>/lease.json` inside the shared runtime folder, stops any runtime app-server daemon, and revokes the cloud lease via `releaseCloudLease` without touching `~/.codex/auth.json`.
-  - `pdd-codex login` (without `--help`/`-h`, even after leading global flags) prints instructions to enroll with `pdd accounts add --provider codex` (or use stock `codex login` for personal accounts) without touching `~/.codex/auth.json`.
-  - Offline-safe local subcommands (`mcp add|remove|list|get` including flags before the subcommand, `features`, `apply`/`a`, `archive`, `unarchive`, `delete`, `migrate-rollouts`, `migrate-nfs-db`) run inside a temporary directory whose `config.toml` is symlinked to `~/.codex/config.toml` (with `syncManagedCodexHomeLinks`, `resolveEffectiveSqliteHome`, `buildCodexHomeMirrorCliArgs`, and lock-serialized post-exit `normalizeCodexConfigWriteback`) so edits write straight into `~/.codex/config.toml` and `mcp list`/`get` includes plugin-contributed servers (`cua_repl`, `codex_app`) without requiring a cloud lease or distorting feature flags.
-- **Shared machine runtime folder with PID ref-counting (`acquireSharedRuntimeSession` / `releaseSharedRuntimeSession`):**
-  - Use one `0700` directory per user under `join(resolvePddStateBase(env), 'codex-runtime')` (`~/.local/state/pdd/codex-runtime/pdd-codex-<uid>`, never under `/tmp` so Linux stock Codex creates helper binaries cleanly; overridable via `PDD_CODEX_RUNTIME_ROOT`), validating ancestor directories (refusing symlinks owned by other non-root users), checking `lstatSync` before and after `mkdirSync` to refuse symlinks or directories owned by another OS user, and refusing a `userCodexHome` at or inside the runtime directory (checked both lexically and via `realpathSync`).
-  - Serialize acquisition, release, and lease updates with an atomic `mkdir` lock directory (`owner.json` recording PID, unique lock token, and acquisition time; fast dead-owner recovery after grace; atomic stale-lock rename-and-remove recovery after 30 seconds; jittered backoff; unlock verifies ownership token before removing `lockDir`).
-  - Auto-create `~/.codex/`, empty `~/.codex/config.toml`, baseline user folders (`sessions`, `archived_sessions`, `plugins`, `skills`, `rules`, `memories`), and baseline `.tmp/{bundled-marketplaces,marketplaces,plugins}` on brand-new machines via `ensureUserCodexHomeBaseline`, mirror user entries with `syncManagedCodexHomeLinks` while preserving `config.toml`, and atomically ensure `<runtime>/config.toml` symlinks directly to `~/.codex/config.toml` without an unlink window.
-  - Track live sessions in `pids/<pid>`, sweeping dead PIDs via `process.kill(pid, 0)` (treating `EPERM` as non-owned/dead). Read `accounts-state.json` active `"ready"` Codex `account_id` and forward it as `currentAccountId` on shared lease requests so `pdd accounts use` / `pdd accounts next` seat selection persists across `pdd-codex` sessions; reuse an existing valid `auto_rotate: true` `lease.json` + `auth.json` (> 5 minutes left) across concurrent sessions (or when unreferenced and matching the active seat) so 60–100 concurrent `pdd-codex` sessions share 1 runtime folder and 1 PDD Cloud lease. Register synchronous `process.on('exit')` emergency cleanup alongside `SIGINT`/`SIGTERM`/`SIGHUP` handlers so `pids/<pid>` (and `pinDir` in pinned mode) are removed even on abrupt exits.
-  - Persist non-secret seat ownership metadata (`is_owner`, `owner_login`) in `lease.json` alongside `lease_id`, `account_id`, `label`, and `auto_rotate` (inheriting `is_owner` from matching `accounts-state.json` `active.codex` when omitted by the lease reply, and returning `isOwner`, `ownerLogin`, and `autoRotate` on both fresh and reused sessions).
-  - Export read-only `readLiveCodexRuntimeLeases` so `pdd accounts status` can inspect live shared (`pdd-codex-<uid>`) and pinned (`pdd-codex-pin-*`) runtime leases without creating directories, acquiring locks, mutating PID files, following symlinks, reading foreign-owned directories, or opening `auth.json`; skip missing, symlinked, foreign-owned, or unreadable runtime roots, session directories, and `lease.json` entries fail-closed (returning `[]` when no safe live lease exists rather than throwing).
-  - When the last live `pdd-codex` process exits, immediately unlink `<runtime>/auth.json` and `<runtime>/lease.json`, stop any runtime app-server daemon, and call `POST /v1/accounts/leases/{lease_id}/release`.
-- **Pinned `--account <label>` mode (`acquirePinnedRuntimeSession`):**
-  - Use an isolated `0700` temporary directory (`pdd-codex-pin-*`) under the same runtime root (`resolveRuntimeRoot`) with `auto_rotate: false` and `allowCooling: true` so users can attach directly to an empty/`cooling` account (for example to trigger native Codex usage-limit resets), recording the launcher `pid` plus `is_owner`/`owner_login` in `<pinDir>/lease.json` so pinned runs never disturb concurrent shared sessions and remain visible to `pdd accounts status` while alive, and delete the temp directory + revoke the pinned lease on exit.
-  - When `pdd-codex` is launched without `--account` and `accounts-state.json` records an explicitly pinned cooling Codex seat (`active.codex.state === "cooling"`, `active.codex.auto_rotate === false`, and a non-empty `active.codex.label`, set by `pdd accounts use <cooling_label>`), launch an isolated pinned runtime session (`acquirePinnedRuntimeSession(active.codex.label)`) on that exact cooling seat instead of reusing another terminal's shared lease or auto-rotating away onto a ready seat.
-- **Interactive startup seat notice:** Right after acquiring or reusing a PDD Cloud lease (never on pass-through, local offline subcommands, or auto fail-open stock fallback), call `resolveCodexSeatNotice({ codexArgs, isInteractiveTty: Boolean(stdin?.isTTY && stdout?.isTTY), seat })` from [Codex active seat visibility](codex-seat-visibility.prompt.md). When `shouldPrint` is `true`, write `${redactSecrets(notice)}\n` to `stderr` before spawning `codex` so interactive users see the active seat label, access type (when known), and `auto-rotate on`/`off` while non-interactive or machine-output launches (`exec`, `exec --json`, `app-server`, `--json`, or non-TTY pipes) stay completely silent on `stderr`.
-- **Auto-wrapper fail-open (`PDD_CODEX_AUTO_FAIL_OPEN=1`):** Strip all `PDD_*` environment variables on every pass-through and fail-open child spawn so tokens (`PDD_TOKEN`, `PDD_ACCOUNTS_TOKEN`, `PDD_CODEX_AUTO_FAIL_OPEN`) never reach stock `codex`. When invoked with `PDD_CODEX_AUTO_FAIL_OPEN=1` and without `--account`, forward `logout` and `login` (without `status`) to stock `codex`, and fall back cleanly to stock `codex` ONLY on explicit transient/unavailable lease errors (`timeout`, `network_error`, `missing_auth_token`, `no_ready_account`, `no_account_available`, `all_cooling`, `not_enrolled`, `offline`, `service_unavailable`, `rate_limited`, `lease_unavailable`, network fetch error codes `ECONNREFUSED`/`ENOTFOUND`/`ETIMEDOUT`/`EAI_AGAIN`/`ECONNRESET`/`UND_ERR_CONNECT_TIMEOUT`, or HTTP `401`/`403`/`5xx`); never fail open on security/validation/reauth codes (`unsafe_runtime_dir`, `symlink_refused`, `invalid_settings`, `invalid_lease`, `invalid_codex_config`, `reauth_required`, `unsafe_path`, `invalid_args`, `unsupported_delivery_mode`, `lock_timeout`, `toml_parser_unregistered`) or uncoded non-network `Error`s. Prepare the `~/.codex` baseline only after lease acquisition (or reusable lease verification) succeeds so fail-open runs leave `~/.codex` untouched, and throw `code: "reauth_required"` whenever a Cloud lease reply reports `state: "reauth_required"` or a reauth-required account.
-- **Gateway routing, subshell isolation, and background heartbeat:**
-  - Strip all `PDD_*` variables plus `OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `OPENAI_BASE_URL`, `PDD_CODEX_GATEWAY_GRANT`, and `CODEX_CONNECTORS_TOKEN` from the child environment, set `CODEX_HOME=<runtimeDir>`, resolve gateway endpoints via `resolveCodexGatewayEndpoints`, and pass the revocable `pddg_*` grant token via `CODEX_CONNECTORS_TOKEN` to the spawned `codex` process so stock Codex's built-in `codex_apps` MCP client authenticates cleanly to `<backendApiUrl>/ps/mcp` without 401 errors.
-  - Pass verified `-c` flags via `buildCodexGatewayCliArgs` (`cli_auth_credentials_store="file"`, `chatgpt_base_url`, `openai_base_url`, `model_provider="openai"` when user or active-profile config sets another provider and `--oss` is absent, `sqlite_home` via `resolveEffectiveSqliteHome` without clobbering explicit user `sqlite_home` or `CODEX_SQLITE_HOME`, `features.daemon_auto_start=false`, `features.shell_snapshot=false`, forward-compatible `allow_symlinked_codex_home=true`, cross-layer `shell_environment_policy` inline-table `filters` or merged legacy `exclude` across user config, profiles, ancestor repo `.codex/config.toml` honoring `-C`/`--cd`, and CLI `-c` overrides — stripping raw CLI `shell_environment_policy.exclude` overrides via `stripCodexCliEnvExcludeArgs` after merging so user flags cannot drop `PDD_*` or `CODEX_HOME` exclusions — hiding `REQUIRED_CODEX_SUBSHELL_EXCLUDES` so `$CODEX_HOME` stays unset like stock `codex` and built-in skills work normally, `runtimeCodexHome`-mapped `marketplaces.<name>.source` and `hooks.state` trust entries via `buildCodexHomeMirrorCliArgs`, rolling-deploy `nativeBackendApi` switch based on whether the server lease returned `codex_backend_api_url`, and compatibility aliases `model_providers.pdd_pool` / `model_providers.pdd_codex_gateway`). Run lock-serialized `normalizeCodexConfigWriteback` after `codex` exits (only acquiring the shared runtime lock when a runtime prefix actually appears in `config.toml`, and resolving dotfile symlinks before atomic rename) so any newly persisted runtime paths in `hooks.state` or `marketplaces.*.source` normalize cleanly back to `~/.codex` while leaving unchanged configs untouched. Never leak gateway URLs into `~/.codex/config.toml`.
-  - While `codex` runs, periodically call `heartbeatCloudLease` (`POST /v1/accounts/leases/{lease_id}/heartbeat`) on a jittered `.unref()`'d timer, reading the active `lease.json` on each tick, deduplicating concurrent session heartbeats via `last_heartbeat_at`, persisting refreshed expiries (and any updated rotated seat metadata `account_id`, `label`, `is_owner`, `owner_login` returned by the heartbeat) under the runtime lock (checking `stopped`), and invalidating revoked/expired (`401`/`403`/`404`) `lease.json` + `auth.json` + runtime app-server daemon under the runtime lock only while `!stopped` and `lease.json`'s `lease_id` still matches `leaseId` before stopping cleanly.
+**In short**
+- Starts when a person or script runs `pdd codex` or `pdd-codex`.
+- Limits: runtime folders use mode `0700`, shared lease reuse requires more than `5` minutes left, stale locks recover after `30` seconds, and unpinned `exec` retries up to `3` fresh leases (replaying up to `4 MiB` of piped stdin).
+- When it says no: invalid arguments exit `2`, missing `codex` exits `127`, and exhausted or pinned `exec` failures print one redacted `pdd-codex: [<code>] <message>` line to `stderr`.
+
+![Inputs, outputs and dependencies of cli/pdd-codex](../../.pdd/cards/cli/pdd-codex.prompt.svg)
+
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `parse_pdd_codex_args` | `{ argv: text[], subcommand_mode: bool }` | [AgentWrapperConfig](../../contracts/accounts.md#agentwrapperconfig) | `invalid_args` | — |
+| `resolve_wrapper_flag_hint` | `{ tool: text, argv: text[], exit_code: int, subcommand_mode?: bool }` | `{ hint: text \| null }` | — | — |
+| `acquire_shared_runtime_session` | `{ env, cwd, skip_account_ids?, force_fresh?, now?, cached_lease?, live_lease_ids?, selected_account_id?, revoked_account_ids?, allow_paid_credits? }` | [SeatLease](../../contracts/accounts.md#seatlease) | `unsafe_runtime_dir`, `symlink_refused`, `all_cooling`, `reauth_required` | `login-pool.lease_cloud_account`, `login-pool.materialize_local_codex_auth`, `fs.lock`, `fs.read_shared_lease`, `fs.unlink`, `fs.write_shared_lease`, `fs.write` |
+| `release_shared_runtime_session` | `{ env, lease_id, cached_lease?, live_lease_ids? }` | Lease ID sent for release or `null` | `unsafe_runtime_dir`, `symlink_refused` | `fs.lock`, `fs.read_shared_lease`, `fs.unlink`, `cloud.release_lease` |
+| `read_live_codex_runtime_leases` | `{ env }` | `{ leases: SeatLease[] }` | — | `fs.read` |
+| `run_pdd_codex` | `{ argv: text[], cwd, env, is_tty: bool }` | `{ exit_code: int }` | `codex_not_found`, `invalid_args` | `codex-seat-visibility.resolveCodexSeatNotice`, `login-pool.lease_cloud_account`, `secret-redaction.redactSecrets`, `process.spawn` |
+
+## External ports
+
+- `cloud.release_lease` — `{ lease_id }` → `{ ok: bool }`
+- `fs.lock`
+- `fs.read`
+- `fs.read_shared_lease` — `{ provider }` → `{ value: SeatLease | null }`
+- `fs.unlink` — `{ path }` → `{ ok: bool }`
+- `fs.write`
+- `fs.write_shared_lease` — `{ provider, value: SeatLease }` → `{ ok: bool }`
+- `process.spawn`
 
 ## Dependencies
 
-- [Codex active seat visibility](codex-seat-visibility.prompt.md) supplies interactive startup notice classification and single-line seat notice formatting.
-- [Cloud accounts and login pool](login-pool.prompt.md) supplies Cloud Accounts transport, gateway CLI arguments, and Codex home symlink helpers.
-- [Secret redaction](secret-redaction.prompt.md) supplies secret registration and redaction.
+- [Codex active seat visibility](codex-seat-visibility.prompt.md)
+- [Cloud accounts and login pool](login-pool.prompt.md)
+- [Shared secret redaction](secret-redaction.prompt.md)
+- [AgentWrapperConfig](../../contracts/accounts.md#agentwrapperconfig)
+- [SeatLease](../../contracts/accounts.md#seatlease)
+- [SeatVisibilityReport](../../contracts/accounts.md#seatvisibilityreport)
+- [LeaseRequest](../../contracts/accounts.md#leaserequest)
+- [LeaseResponse](../../contracts/accounts.md#leaseresponse)
+
+</details>
+
+## One Codex session with Alex
+
+Alex runs `pdd codex` in `~/work/api`. The launcher parses his arguments, acquires or joins the user-owned `0700` shared runtime folder under `<stateDir>/codex-runtime/pdd-codex-<uid>`, and links `<runtime>/config.toml` to `~/.codex/config.toml` without touching `~/.codex/auth.json`. It asks `resolveCodexSeatNotice` for the startup notice and writes `pdd-codex: using PDD Cloud seat "cx4" (owner, auto-rotate on)` to `stderr`. Next it strips `PDD_*` and ambient OpenAI or Codex tokens from the child environment, sets `CODEX_HOME=<runtimeDir>` and `CODEX_CONNECTORS_TOKEN`, and runs stock `codex` with a jittered background heartbeat. When Alex exits, because no other live PID remains, the launcher unlinks `<runtime>/auth.json` and `lease.json`, stops any runtime app-server daemon, normalizes saved runtime paths back to `~/.codex`, and releases the Cloud lease.
+
+## Arguments, sessions, and live leases
+
+### `parse_pdd_codex_args`
+
+**Separates leading PDD wrapper flags from Codex arguments and routes local offline commands without acquiring a Cloud lease.**
+
+It accepts leading `--account LABEL`, `--allow-credits`, `--no-credits`, and `--pdd-help` only before the first non-option token or `--`, forwarding `allow_paid_credits` on lease requests when specified. In `pdd codex` subcommand mode, it keeps the entire remainder verbatim after leading PDD flags, including `--`.
+
+- Local `--version`, `-V`, `--help`, `-h`, `help`, `completion`, and bare `mcp` pass straight to stock `codex` without a Cloud lease.
+- `logout` revokes and clears only the PDD shared runtime lease without touching `~/.codex/auth.json`. `login` prints enrollment guidance without touching `~/.codex/auth.json`.
+- Offline-safe local subcommands (`mcp add|remove|list|get`, `features`, `apply`, `archive`, `delete`) run in a temporary directory symlinked to `~/.codex/config.toml` with writeback normalization.
+
+For example: `pdd codex --account -bad` says no with `invalid_args` and exit `2` because labels starting with `-` or blank labels are disallowed.
+
+It says no when:
+
+- `--account` has a blank or dash-prefixed label, or a leading wrapper flag is malformed → `invalid_args`
+
+### `resolve_wrapper_flag_hint`
+
+**Returns a single-line flag-ordering hint only when the wrapped tool exits non-zero and a PDD wrapper flag appeared in forwarded arguments before `--`.**
+
+Given `tool` (`"codex"`, `"claude"`, or `"agy"`), the raw wrapper `argv`, the wrapped process `exit_code`, and optional `subcommand_mode` (default `true`), it parses leading PDD wrapper flags (`--account LABEL`, `--account=LABEL`, `--allow-credits`, `--no-credits`, `--pdd-help`) until `--` or the first non-wrapper token.
+
+- If `exit_code` is `0`, return `{ "hint": null }`.
+- If leading parsing stopped at `--` (whether `--` stays in forwarded arguments in subcommand mode or is consumed after leading flags in standalone mode), every remaining token is after `--`, so return `{ "hint": null }`.
+- Otherwise, scan the forwarded arguments in order and stop at `--`. On the first token matching `--account`, `--account=*` (prefix `--account=`), `--allow-credits`, `--no-credits`, or `--pdd-help`, map `--account` or `--account=*` to `--account <label>` (never echoing the supplied value so secrets cannot leak) and keep `--allow-credits`, `--no-credits`, or `--pdd-help` verbatim. Return `{ "hint": "Hint: put <flag> right after pdd <tool>, before <tool> flags." }`.
+- If no PDD wrapper flag appears before `--` (including when all PDD flags were already parsed in leading position, or when a token only shares a prefix such as `--account-id`), return `{ "hint": null }`.
+
+For example: for `tool: "codex"`, `argv: ["--dangerously-bypass-approvals-and-sandbox", "--account", "team-a"]`, and `exit_code: 2`, it returns `{ "hint": "Hint: put --account <label> right after pdd codex, before codex flags." }`; for `exit_code: 0` or `argv: ["--", "--account", "team-a"]`, it returns `{ "hint": null }`.
+
+### `acquire_shared_runtime_session`
+
+Acquires or reuses a PID-ref-counted `0700` shared runtime folder under `<stateDir>/codex-runtime/pdd-codex-<uid>` (never `/tmp`), or creates an isolated pinned folder.
+
+**An unpinned launch asks PDD Cloud for a fresh lease unless another live Codex wrapper still holds a usable shared lease.** For unpinned launches, an atomic lock directory serializes access with dead-owner and `30`-second stale recovery. It ensures baseline `~/.codex` folders exist, mirrors safe entries, and atomically symlinks `<runtime>/config.toml` to `~/.codex/config.toml`. Each holder writes a PID record under `pids/` that records the `lease_id` it holds, and every newly written shared `lease.json` records `selected_account_id` from the saved Codex selection at acquisition time. Runtime directories and target files must be private and user-owned; symlinks are refused before reading or changing the cache. When these effects are simulated, the injected snapshot supplies the UTC time as `now`, each verified sibling holder's lease ID in `live_lease_ids`, the saved Codex choice in `selected_account_id`, and known unusable account IDs in `revoked_account_ids`. A supplied `cached_lease` is a snapshot of the shared file; when omitted, the launcher reads the file through `fs.read_shared_lease`.
+
+| What the launcher finds | What the next unpinned launch does |
+|---|---|
+| No other live `pdd codex` or `pdd-codex` holder holds the cached `lease_id`, or `force_fresh` is `true`. A sibling holding a different `lease_id` is insufficient. | Unlinks the stale shared `lease.json` through `fs.unlink` (and clears `auth.json` when no live sibling remains or `force_fresh` is set) before requesting a fresh Cloud lease, even when expiry is still in the future. |
+| A live sibling holds the cached lease, but the lease is marked `invalidated`, the seat is in `skip_account_ids` or known to have been paused, left, removed, or revoked, saved state shows the Codex selection changed since acquisition, or the cached `account_id` has an unresolved local sign-in mark. | Unlinks the stale shared `lease.json` through `fs.unlink` before requesting a fresh Cloud lease, while preserving `auth.json` for a running sibling until the fresh lease atomically replaces it. The old `lease.json` stays absent if the fresh request fails. A missing saved selection or a saved preference that Cloud already fell back from does not by itself invalidate a live lease. |
+| A live sibling holds the cached lease and the seat is still usable. The lease has `auto_rotate: true`, a nonblank `lease_id` and `pddg_` gateway grant, and strictly more than `5` minutes before expiry. | Reuses the shared lease without a new lease request, except that `--no-credits` requires a fresh request with `allow_paid_credits: false` when Cloud leased the cached seat as `paid_credits` in `billing_mode` or `funding.tier`. |
+| The cache is missing, unreadable, or otherwise ineligible for reuse. | Requests a fresh Cloud lease using the current selection and credits rules, writes `auth.json` and `lease.json` atomically through `fs.write_shared_lease`, and records the holder PID with the new `lease_id`. |
+
+Reuse relies on locally known seat state and existing heartbeat results. Pinned launches (`--account LABEL`, or an unpinned launch when `accounts-state.json` records `state: "cooling"`, `auto_rotate: false`, boolean `pinned_while_cooling: true`, and a non-empty label) run in an isolated `0700` `pdd-codex-pin-*` folder with `auto_rotate: false` and `allow_cooling: true` that is revoked and removed on exit without reading or writing the shared cache. An explicit `--account LABEL` always wins over a saved pin, and a cooling seat without boolean `pinned_while_cooling: true` uses normal ready-account selection.
+
+For example: if one terminal already holds a usable shared lease with `22` minutes left, a second unpinned `pdd codex` reuses that lease; if `pdd accounts pause` cleared the cache or only `3` minutes remain, it acquires a fresh lease instead.
+
+It says no when:
+
+- the runtime folder is foreign-owned or fails permission checks → `unsafe_runtime_dir`
+- an unsafe symlink is found in the runtime folder → `symlink_refused`
+- every enrolled Codex seat is cooling → `all_cooling`
+- the leased seat requires re-authentication → `reauth_required`
+
+### `release_shared_runtime_session`
+
+**Each exiting wrapper drops its own PID reference and releases its Cloud lease only when no other live holder uses that same `lease_id`.**
+
+If another live holder still holds the same `lease_id`, the launcher returns `null` and leaves `lease.json`, `auth.json`, and the Cloud lease untouched. When the last holder of that `lease_id` exits, the launcher sends a best-effort release request for its Cloud `lease_id` and returns that ID even if `lease.json` already holds a newer replacement lease. It unlinks `lease.json` only when the file's `lease_id` matches the exiting holder's `lease_id`, and it unlinks `auth.json` and stops the runtime app-server daemon only when no live holder remains at all. For example, when `fixture-lease-a` exits after `fixture-lease-b` took over the shared cache, Cloud receives a release for `fixture-lease-a`, while `fixture-lease-b` and the shared `auth.json` stay intact for `fixture-lease-b`'s live holders. The same safe-path rules apply.
+
+It says no when:
+
+- the runtime folder is foreign-owned or fails permission checks → `unsafe_runtime_dir`
+- an unsafe symlink is found in the runtime folder → `symlink_refused`
+
+### `read_live_codex_runtime_leases`
+
+Inspects shared and pinned `lease.json` files strictly read-only and returns every currently live Codex seat lease.
+
+**It never creates directories, acquires locks, follows symlinks, or opens `auth.json`.**
+
+## Running Codex, fail-open, and bounded failover
+
+### `run_pdd_codex`
+
+**Orchestrates argument parsing, leasing, startup seat visibility, gateway routing, heartbeat, non-interactive `exec` failover, and guaranteed cleanup even on `SIGINT`, `SIGTERM`, or `SIGHUP`.**
+
+After acquiring a lease, if the server returned `preferred_unavailable_fallback` (`{ label, reason }`), it writes a redacted one-line rotation notice to `stderr`; if the lease uses `paid_credits` (`billing_mode` or `funding.tier`), it writes a redacted one-line extra-credits notice to `stderr`; and it calls `resolveCodexSeatNotice` and writes its redacted single line to `stderr` when `shouldPrint` is `true`. It strips `PDD_*` and ambient OpenAI or Codex tokens from the child environment, sets `CODEX_HOME=<runtimeDir>`, passes the revocable `pddg_*` grant via `CODEX_CONNECTORS_TOKEN`, passes verified gateway, mirror, and subshell-exclude `-c` flags, normalizes saved runtime paths back to `~/.codex` on exit, and runs a jittered background heartbeat bound to the holder's own `lease_id`. The heartbeat stops without touching a newer replacement lease if `lease.json` changes or disappears; on HTTP `401`, `403`, or `404` for its own `lease_id`, it unlinks `lease.json` (and clears `auth.json` and stops the runtime app-server daemon for a shared session only when no other live sibling remains) and stops without minting an unowned replacement lease. For pinned sessions, HTTP `401`, `403`, or `404` unlinks only the pinned `lease.json` metadata file without touching `auth.json`. `~/.codex/auth.json` is never modified.
+
+- Auto fail-open: when `PDD_CODEX_AUTO_FAIL_OPEN=1` is set and no `--account` pin was requested, strip all `PDD_*` variables and fall back to stock `codex` only on transient or unavailable lease errors (network, timeout, `all_cooling`, `not_enrolled`, `offline`, `5xx`), never on security, validation, or reauth errors (`symlink_refused`, `unsafe_runtime_dir`, `invalid_lease`, `reauth_required`).
+- Non-interactive `exec` or `e` failover: stream stdout and stderr live, and classify non-zero seat failures in exact priority order:
+
+| # | Failure class | Action when unpinned and zero user output was emitted |
+|---|---|---|
+| 1 | `workspace_out_of_credits` | Evict dead cached lease, report usage, retry fresh lease |
+| 2 | `shared_account_inactive` | Evict dead cached lease, retry fresh lease |
+| 3 | `workspace_routing_failed` | Evict dead cached lease, retry fresh lease |
+| 4 | `quota_exhausted` | Evict dead cached lease, report usage, retry fresh lease |
+| 5 | `auth_failure` | Evict dead cached lease, retry fresh lease |
+
+When unpinned with zero user output produced, retry up to `3` fresh leases using `skip_account_ids` and replaying piped non-TTY stdin up to `4 MiB`. When pinned, once any user output has been emitted, or after retries run out, write one redacted `pdd-codex: [<code>] <message>` line to `stderr`.
+
+Whenever the spawned `codex` process runs and exits non-zero (with no spawn error and no interrupting signal), if `resolve_wrapper_flag_hint` returns a hint for `"codex"`, write that single line to `stderr` (`Hint: put <flag> right after pdd codex, before codex flags.`). Never print the hint when `codex` exits `0`, fails to spawn, is interrupted by a signal, or when the wrapper flag was leading or after `--`.
+
+For example: if an unpinned `pdd codex exec` receives `quota_exhausted` before printing any output, it evicts that seat, retries with a second seat replaying the `2 KiB` piped prompt, and succeeds without user intervention.
+
+It says no when:
+
+- stock `codex` is not found on `PATH` (`ENOENT`) → `codex_not_found` (exit `127`)
+- wrapper arguments fail validation → `invalid_args` (exit `2`)

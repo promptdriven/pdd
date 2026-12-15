@@ -1,3 +1,6 @@
+#[path = "parity/mock_lint.rs"]
+mod mock_lint;
+
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 
@@ -41,7 +44,7 @@ fn over_budget_test_is_refused_by_preview_and_check_before_auth() {
             .current_dir(root)
             .env("HOME", home.path())
             .env("PDD_STATE_DIR", home.path())
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .args(args)
@@ -52,8 +55,10 @@ fn over_budget_test_is_refused_by_preview_and_check_before_auth() {
         let reason = if args.contains(&"--files") {
             assert_eq!(json["files"].as_array().unwrap().len(), 0);
             &json["rows"][0]["refusals"][0]
-        } else {
+        } else if json["reason"]["code"].is_string() {
             &json["reason"]
+        } else {
+            &json["rows"][0]["refusals"][0]
         };
         assert_eq!(reason["code"], "referenced-contract-cap-exceeded");
     }

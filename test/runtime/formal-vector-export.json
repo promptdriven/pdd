@@ -1,6 +1,13 @@
 {
   "entry_path": "prompts/cli/vector-export.prompt.md",
-  "initial_world": {},
+  "initial_world": {
+    "unexpected_fs_reads": [],
+    "unexpected_fs_writes": []
+  },
+  "simulation": {
+    "fs.read": "port.write(/unexpected_fs_reads)",
+    "fs.write": "port.write(/unexpected_fs_writes)"
+  },
   "steps": [
     {
       "id": "export-boundary-cases",

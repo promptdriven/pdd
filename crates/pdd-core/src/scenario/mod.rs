@@ -1,7 +1,13 @@
+// Prompt: prompts/cli/scenario-compile.prompt.md
+
 pub mod checks;
 pub mod criteria;
-pub(crate) mod exact_json;
+pub mod exact_json;
+mod html_selector;
+pub use html_selector::validate_html_selector;
 mod macros;
+pub mod simulation;
+pub(crate) mod story_criteria;
 
 use checks::{
     apply_pointer_set_in_place, expand_tuple_checks, is_numeric_or_labeled_id,
@@ -9,17 +15,27 @@ use checks::{
     parse_criterion_spec, positional_index, validate_integer_relation_exact, PatchNullWarning,
     ScenarioRefusal,
 };
-pub use checks::{
-    extract_story_criteria, has_acceptance_heading, normalize_line_endings,
-    numbered_story_criteria, validate_integer_relation_value, validate_scenario_integer_relations,
-};
+pub use checks::{validate_integer_relation_value, validate_scenario_integer_relations};
 use exact_json::{
-    from_serde_value, parse_exact_json, stringify_exact_json, to_serde_value, ExactJson, ExactObj,
+    from_serde_value, parse_scenario_exact_json as parse_exact_json,
+    stringify_scenario_exact_json as stringify_exact_json, to_serde_value, ExactJson, ExactObj,
 };
 use macros::MacroCtx;
 use pdd_infra::glob_regex::sha256_hex;
 use serde_json::Value;
+pub use simulation::{
+    is_valid_rfc6901_pointer, normalize_port_write_binding, validate_scenario_simulation,
+    validate_scenario_simulation_with_files, STATE_FIELDS,
+};
+use simulation::{
+    normalize_simulation_map_exact, normalize_simulation_overrides_exact,
+    simulation_needs_normalization_exact, simulation_needs_normalization_val,
+};
 use std::collections::{HashMap, HashSet};
+pub use story_criteria::{
+    criterion_name, extract_story_criteria, has_acceptance_heading, legacy_criteria,
+    normalize_line_endings, numbered_story_criteria,
+};
 
 pub const V1_SCENARIO_SCHEMA: &str = "prompt-runtime.program-scenario.v1";
 pub const SHORT_SCENARIO_SCHEMA: &str = "pdd.scenario.short.v1";
@@ -38,7 +54,6 @@ const ALLOWED_TOP_KEYS: &[&str] = &[
     "context_byte_budget",
     "criteria_scope",
     "prompt_mappings",
-    "app_maps",
     "seeds",
     "entry_path",
 ];
@@ -83,10 +98,6 @@ impl CompileResult {
 
     pub fn warnings(&self) -> &[PatchNullWarning] {
         &self.warnings
-    }
-
-    pub(crate) fn into_doc_and_warnings(self) -> (Value, Vec<PatchNullWarning>) {
-        (self.doc, self.warnings)
     }
 }
 
@@ -498,6 +509,17 @@ pub(crate) fn needs_scenario_compile_with_raw_hint(doc: &Value, raw_has_dollar: 
                 return true;
             }
         }
+        if let Some(steps) = obj.get("steps").and_then(Value::as_array) {
+            if steps
+                .iter()
+                .any(|s| s.as_object().is_some_and(|st| !st.contains_key("checks")))
+            {
+                return true;
+            }
+        }
+        if simulation_needs_normalization_val(doc) {
+            return true;
+        }
     }
     false
 }
@@ -519,6 +541,17 @@ fn needs_scenario_compile_exact(doc: &ExactJson, raw_has_dollar: bool) -> bool {
             if !arr.is_empty() && arr.iter().any(is_id_only_v1_criterion_exact) {
                 return true;
             }
+        }
+        if let Some(steps) = obj.get("steps").and_then(ExactJson::as_array) {
+            if steps
+                .iter()
+                .any(|s| s.as_object().is_some_and(|st| !st.contains_key("checks")))
+            {
+                return true;
+            }
+        }
+        if simulation_needs_normalization_exact(doc) {
+            return true;
         }
     }
     false
@@ -763,6 +796,58 @@ pub(crate) fn bind_omitted_v1_criteria_exact(
     (ExactJson::Object(out_doc), true)
 }
 
+fn normalize_v1_scenario_exact(doc: &ExactJson) -> Result<(ExactJson, bool), ScenarioRefusal> {
+    let Some(obj) = doc.as_object() else {
+        return Ok((doc.clone(), false));
+    };
+    let mut out_doc = ExactObj::new();
+    let mut changed = false;
+    for (key, val) in obj.js_ordered_entries() {
+        if key == "simulation" {
+            let (norm_sim, sim_changed) = normalize_simulation_map_exact(val)?;
+            changed |= sim_changed;
+            out_doc.insert("simulation".into(), norm_sim);
+            continue;
+        }
+        if key == "steps" {
+            if let Some(steps) = val.as_array() {
+                let mut next_steps = Vec::with_capacity(steps.len());
+                for (index, step) in steps.iter().enumerate() {
+                    let Some(st_obj) = step.as_object() else {
+                        next_steps.push(step.clone());
+                        continue;
+                    };
+                    let mut next_st = st_obj.clone();
+                    if !next_st.contains_key("checks") {
+                        next_st.insert("checks".into(), ExactJson::Array(Vec::new()));
+                        changed = true;
+                    }
+                    if let Some(ovs) = st_obj.get("simulation_overrides") {
+                        let (norm_ovs, ovs_changed) = normalize_simulation_overrides_exact(
+                            ovs,
+                            &format!("steps[{index}].simulation_overrides"),
+                            Some(index + 1),
+                        )?;
+                        if ovs_changed {
+                            next_st.insert("simulation_overrides".into(), norm_ovs);
+                            changed = true;
+                        }
+                    }
+                    next_steps.push(ExactJson::Object(next_st));
+                }
+                out_doc.insert("steps".into(), ExactJson::Array(next_steps));
+                continue;
+            }
+        }
+        out_doc.insert(key.to_string(), val.clone());
+    }
+    if changed {
+        Ok((ExactJson::Object(out_doc), true))
+    } else {
+        Ok((doc.clone(), false))
+    }
+}
+
 pub fn compile_scenario(
     doc: &Value,
     path: &str,
@@ -827,8 +912,13 @@ pub(crate) fn compile_scenario_exact(
             && doc.get("steps").is_some_and(ExactJson::is_array)
             && needs_scenario_compile_exact(doc, raw_has_dollar)
         {
-            let (bound_doc, changed) = bind_omitted_v1_criteria_exact(doc, story_source);
-            return (bound_doc, changed, None, Vec::new());
+            let (bound_doc, criteria_changed) = bind_omitted_v1_criteria_exact(doc, story_source);
+            return match normalize_v1_scenario_exact(&bound_doc) {
+                Ok((norm_doc, norm_changed)) => {
+                    (norm_doc, criteria_changed || norm_changed, None, Vec::new())
+                }
+                Err(refusal) => (doc.clone(), false, Some(refusal), Vec::new()),
+            };
         }
         return (doc.clone(), false, None, Vec::new());
     }
@@ -958,6 +1048,7 @@ fn compile_short_scenario_inner(
     let mut ctx = MacroCtx::new(path, raw_seeds, raw_has_dollar);
 
     let story_items = extract_story_criteria(story_source);
+    let named_ids = story_criteria::named_criterion_ids(obj, &story_items, effective_story_path)?;
     let had_explicit_criteria = obj.contains_key("criteria");
     let mut compiled_criteria: Option<Vec<ExactJson>> = None;
     let mut position_id_overrides: HashMap<usize, String> = HashMap::new();
@@ -1130,6 +1221,9 @@ fn compile_short_scenario_inner(
 
     let resolve_criterion_ref =
         |raw: &ExactJson, section: &str, step: Option<usize>| -> Result<String, ScenarioRefusal> {
+            if let Some(ids) = &named_ids {
+                return story_criteria::resolve_name(ids, raw, section, step);
+            }
             let spec = parse_criterion_spec(raw, &story_items, section, step)?;
             if spec.index > 0 {
                 if let Some(mapped) = position_id_overrides.get(&spec.index) {
@@ -1214,7 +1308,7 @@ fn compile_short_scenario_inner(
                 .collect();
             let msg = if has_prompt_path {
                 format!(
-                    "Step has unknown keys: {}. Did you mean \"entry_path\"? (\"prompt_path\" is only for app-map.json.)",
+                    "Step has unknown keys: {}. Did you mean \"entry_path\"?",
                     quoted.join(", ")
                 )
             } else {
@@ -1378,15 +1472,7 @@ fn compile_short_scenario_inner(
         }
 
         let mut compiled_checks = Vec::new();
-        let Some(checks_raw) = step.get("checks") else {
-            return Err(ScenarioRefusal::new(
-                "invalid-check",
-                format!("{section}.checks"),
-                "Step \"checks\" must be an array or a criterion-keyed object.",
-                None,
-                step_num,
-            ));
-        };
+        let checks_raw = step.get("checks");
 
         const STEP_RESULT_IN_CHECK: &str = "\"$step\" resolves only in step \"input\"; a check cannot compare against an earlier step's result. Write the expected value literally.";
         fn refuse_step_result(
@@ -1475,110 +1561,145 @@ fn compile_short_scenario_inner(
                     step_num,
                 ));
             };
-            let norm_cid = resolve_criterion_ref(raw_cid, check_sec, step_num)?;
+            let norm_cid = if named_ids.is_some() {
+                if c_obj.contains_key("criterion_id") || criterion_id.is_none() {
+                    return Err(ScenarioRefusal::new(
+                        "invalid-check",
+                        check_sec,
+                        "Named check objects take their criterion from the group.",
+                        None,
+                        step_num,
+                    ));
+                }
+                criterion_id.expect("grouped name").to_string()
+            } else {
+                resolve_criterion_ref(raw_cid, check_sec, step_num)?
+            };
             let expanded = check_value(ctx, item, check_sec)?;
             let mut out_check = expanded.as_object().cloned().unwrap_or_default();
             out_check.insert("criterion_id".into(), ExactJson::Str(norm_cid));
             if let Some(raw_op) = c_obj.get("op") {
-                let norm = normalize_op(raw_op, check_sec, step_num)?;
-                let op_name = norm.op.clone();
-                out_check.insert("op".into(), ExactJson::Str(norm.op));
-                if (op_name == "at_least" || op_name == "at_most")
-                    && !out_check.contains_key("measure")
-                {
-                    out_check.insert(
-                        "measure".into(),
-                        ExactJson::Str(norm.measure.unwrap_or_else(|| "value".to_string())),
+                let is_layout_op = out_check
+                    .get("html")
+                    .and_then(ExactJson::as_object)
+                    .and_then(|h| h.get("kind"))
+                    .and_then(ExactJson::as_str)
+                    == Some("layout")
+                    && matches!(
+                        raw_op.as_str(),
+                        Some(
+                            "no_overlap"
+                                | "max_header_viewport_ratio"
+                                | "no_horizontal_overflow"
+                                | "no_mid_word_wrap"
+                                | "svg_geometry"
+                                | "dom_transition"
+                        )
                     );
-                }
-                if op_name == "integer_relation" {
-                    let val_ref = out_check.get("value").unwrap_or(&ExactJson::Null);
-                    validate_integer_relation_exact(
-                        val_ref,
-                        &format!("{check_sec}.value"),
-                        step_num,
-                    )?;
+                if !is_layout_op {
+                    let norm = normalize_op(raw_op, check_sec, step_num)?;
+                    let op_name = norm.op.clone();
+                    out_check.insert("op".into(), ExactJson::Str(norm.op));
+                    if (op_name == "at_least" || op_name == "at_most")
+                        && !out_check.contains_key("measure")
+                    {
+                        out_check.insert(
+                            "measure".into(),
+                            ExactJson::Str(norm.measure.unwrap_or_else(|| "value".to_string())),
+                        );
+                    }
+                    if op_name == "integer_relation" {
+                        let val_ref = out_check.get("value").unwrap_or(&ExactJson::Null);
+                        validate_integer_relation_exact(
+                            val_ref,
+                            &format!("{check_sec}.value"),
+                            step_num,
+                        )?;
+                    }
                 }
             }
             Ok(vec![ExactJson::Object(out_check)])
         };
 
-        if let Some(checks_obj) = checks_raw.as_object() {
-            for (raw_crit_key, raw_group) in checks_obj.js_ordered_entries() {
-                let key_json = serde_json::to_string(raw_crit_key)
-                    .unwrap_or_else(|_| format!("\"{raw_crit_key}\""));
-                let group_sec = format!("{section}.checks[{key_json}]");
-                let crit_id = resolve_criterion_ref(
-                    &ExactJson::Str(raw_crit_key.to_string()),
-                    &group_sec,
-                    step_num,
-                )?;
-                let Some(group_arr) = raw_group.as_array() else {
-                    return Err(ScenarioRefusal::new(
-                        "invalid-check",
-                        group_sec,
-                        format!(
-                            "Checks for \"{raw_crit_key}\" must be a list of check tuples or check objects."
-                        ),
-                        None,
+        if let Some(checks_raw) = checks_raw {
+            if let Some(checks_obj) = checks_raw.as_object() {
+                for (raw_crit_key, raw_group) in checks_obj.js_ordered_entries() {
+                    let key_json = serde_json::to_string(raw_crit_key)
+                        .unwrap_or_else(|_| format!("\"{raw_crit_key}\""));
+                    let group_sec = format!("{section}.checks[{key_json}]");
+                    let crit_id = resolve_criterion_ref(
+                        &ExactJson::Str(raw_crit_key.to_string()),
+                        &group_sec,
                         step_num,
-                    ));
-                };
-                if group_arr.first().is_some_and(ExactJson::is_string) {
-                    compiled_checks.extend(expand_tuple_checks(
-                        group_arr,
-                        &crit_id,
-                        &entry_path,
-                        &format!("{group_sec}[0]"),
-                        step_num,
-                        &mut |val, sub_sec| check_value(&mut ctx, val, sub_sec),
-                    )?);
-                } else {
-                    for (c_idx, item) in group_arr.iter().enumerate() {
-                        compiled_checks.extend(expand_check_item(
-                            item,
-                            Some(&crit_id),
-                            &format!("{group_sec}[{c_idx}]"),
-                            &mut ctx,
-                        )?);
-                    }
-                }
-            }
-        } else if let Some(checks_arr) = checks_raw.as_array() {
-            for (c_idx, item) in checks_arr.iter().enumerate() {
-                let check_sec = format!("{section}.checks[{c_idx}]");
-                if let Some(tuple) = item.as_array() {
-                    if tuple.len() < 3 {
+                    )?;
+                    let Some(group_arr) = raw_group.as_array() else {
                         return Err(ScenarioRefusal::new(
                             "invalid-check",
-                            check_sec,
-                            "A tuple inside array \"checks\" must start with criterion ID: [criterion, target, ...].",
+                            group_sec,
+                            format!(
+                                "Checks for \"{raw_crit_key}\" must be a list of check tuples or check objects."
+                            ),
                             None,
                             step_num,
                         ));
+                    };
+                    if group_arr.first().is_some_and(ExactJson::is_string) {
+                        compiled_checks.extend(expand_tuple_checks(
+                            group_arr,
+                            &crit_id,
+                            &entry_path,
+                            &format!("{group_sec}[0]"),
+                            step_num,
+                            &mut |val, sub_sec| check_value(&mut ctx, val, sub_sec),
+                        )?);
+                    } else {
+                        for (c_idx, item) in group_arr.iter().enumerate() {
+                            compiled_checks.extend(expand_check_item(
+                                item,
+                                Some(&crit_id),
+                                &format!("{group_sec}[{c_idx}]"),
+                                &mut ctx,
+                            )?);
+                        }
                     }
-                    let crit_id =
-                        resolve_criterion_ref(&tuple[0], &format!("{check_sec}[0]"), step_num)?;
-                    compiled_checks.extend(expand_tuple_checks(
-                        &tuple[1..],
-                        &crit_id,
-                        &entry_path,
-                        &check_sec,
-                        step_num,
-                        &mut |val, sub_sec| check_value(&mut ctx, val, sub_sec),
-                    )?);
-                } else {
-                    compiled_checks.extend(expand_check_item(item, None, &check_sec, &mut ctx)?);
                 }
+            } else if let Some(checks_arr) = checks_raw.as_array().filter(|_| named_ids.is_none()) {
+                for (c_idx, item) in checks_arr.iter().enumerate() {
+                    let check_sec = format!("{section}.checks[{c_idx}]");
+                    if let Some(tuple) = item.as_array() {
+                        if tuple.len() < 3 {
+                            return Err(ScenarioRefusal::new(
+                                "invalid-check",
+                                check_sec,
+                                "A tuple inside array \"checks\" must start with criterion ID: [criterion, target, ...].",
+                                None,
+                                step_num,
+                            ));
+                        }
+                        let crit_id =
+                            resolve_criterion_ref(&tuple[0], &format!("{check_sec}[0]"), step_num)?;
+                        compiled_checks.extend(expand_tuple_checks(
+                            &tuple[1..],
+                            &crit_id,
+                            &entry_path,
+                            &check_sec,
+                            step_num,
+                            &mut |val, sub_sec| check_value(&mut ctx, val, sub_sec),
+                        )?);
+                    } else {
+                        compiled_checks
+                            .extend(expand_check_item(item, None, &check_sec, &mut ctx)?);
+                    }
+                }
+            } else {
+                return Err(ScenarioRefusal::new(
+                    "invalid-check",
+                    format!("{section}.checks"),
+                    "Step \"checks\" must be an array or a criterion-keyed object.",
+                    None,
+                    step_num,
+                ));
             }
-        } else {
-            return Err(ScenarioRefusal::new(
-                "invalid-check",
-                format!("{section}.checks"),
-                "Step \"checks\" must be an array or a criterion-keyed object.",
-                None,
-                step_num,
-            ));
         }
 
         let mut has_expected_error =
@@ -1646,7 +1767,12 @@ fn compile_short_scenario_inner(
             } else {
                 expanded_ov
             };
-            out_step.insert("simulation_overrides".into(), mapped);
+            let (normalized_ov, _) = normalize_simulation_overrides_exact(
+                &mapped,
+                &format!("{section}.simulation_overrides"),
+                step_num,
+            )?;
+            out_step.insert("simulation_overrides".into(), normalized_ov);
         }
         if let Some(model) = step.get("model") {
             out_step.insert("model".into(), model.clone());
@@ -1688,7 +1814,8 @@ fn compile_short_scenario_inner(
         }
         if key == "simulation" {
             let expanded = ctx.expand_value(val, "simulation", &[], None, None)?;
-            out_doc.insert("simulation".into(), expanded);
+            let (normalized, _) = normalize_simulation_map_exact(&expanded)?;
+            out_doc.insert("simulation".into(), normalized);
         } else if key == "criteria_scope" {
             if let Some(arr) = val.as_array() {
                 let mut next = Vec::with_capacity(arr.len());
@@ -1733,6 +1860,70 @@ fn compile_short_scenario_inner(
     out_doc.insert("steps".into(), ExactJson::Array(compiled_steps));
 
     Ok((ExactJson::Object(out_doc), ctx.into_warnings()))
+}
+
+/// Bind compatibility rows for transport without changing their authored file.
+pub(crate) fn bind_legacy_wire_ids(text: &str, story: &str) -> Option<String> {
+    let mut doc = parse_exact_json(text).ok()?;
+    let doc = doc.as_object_mut()?;
+    let criteria = doc.get_mut("criteria")?.as_array_mut()?;
+    let mut mapping = HashMap::new();
+    for row in criteria {
+        let row = row.as_object_mut()?;
+        let id = row.get("id")?.as_str()?.to_string();
+        let words = row.get("text")?.as_str()?;
+        if !id.starts_with("ac-sha256-") {
+            let wire = criterion_content_id(words, story);
+            mapping.insert(id, wire.clone());
+            row.insert("id".into(), ExactJson::Str(wire));
+        }
+    }
+    if mapping.is_empty() {
+        return None;
+    }
+    let replace = |value: &mut ExactJson| {
+        if let Some(bound) = value.as_str().and_then(|id| mapping.get(id)) {
+            *value = ExactJson::Str(bound.clone());
+        }
+    };
+    let rewrite_objects = |items: Option<&mut ExactJson>| {
+        for row in items
+            .and_then(ExactJson::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(reference) = row
+                .as_object_mut()
+                .and_then(|obj| obj.get_mut("criterion_id"))
+            {
+                replace(reference);
+            }
+        }
+    };
+    for item in doc
+        .get_mut("criteria_scope")
+        .and_then(ExactJson::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        replace(item);
+    }
+    rewrite_objects(doc.get_mut("check_exemptions"));
+    for step in doc
+        .get_mut("steps")
+        .and_then(ExactJson::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(step) = step.as_object_mut() {
+            rewrite_objects(step.get_mut("checks"));
+            rewrite_objects(step.get_mut("simulation_overrides"));
+        }
+    }
+    Some(format!(
+        "{}\n",
+        stringify_exact_json(&ExactJson::Object(doc.clone()), Some(2))
+    ))
 }
 
 pub fn compile_scenario_text(

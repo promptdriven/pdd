@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/target-both.prompt.md
+
 //! Pure-Rust port of `src/core/target-both.mjs` (`#3650`, `#3651`, `#3777`):
 //! Runs declared code targets (`--target code`), then runs the interpreter (`pdd test`),
 //! and compares every step and criterion with exact arbitrary-precision `BigInt` equality.
@@ -6,10 +8,11 @@ use super::exact_json::{
     exact_deep_eq, parse_exact_json, stringify_exact_json, stringify_exact_json_pretty, BigInt,
     ExactValue,
 };
-use super::{execute_code_test_report, write_local_report, CodeTestOptions};
-use crate::check::{run_check_ext, CheckOptions, CheckOptionsExt};
-use crate::client::auth::resolve_runtime_state_dir;
-use crate::client::state::{load_batch_summary, load_repo_state};
+use super::{checked_scenarios, execute_code_test, write_local_report, CodeTestOptions};
+use crate::bridge::verification::passed_tests;
+use crate::bridge::{run_check_for_comparison, CheckOptions, CheckOptionsExt};
+use crate::client::auth::{repo_state_key, resolve_runtime_state_dir};
+use pdd_core::verification_records::VerificationScope;
 use pdd_infra::git::git_root;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -954,13 +957,25 @@ fn render_text_report(report: &ExactValue) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
+fn read_last_batch_id(state_dir: &Path, real_root: &Path) -> Option<String> {
+    let key = repo_state_key(real_root);
+    let path = state_dir.join("repos").join(format!("{key}.json"));
+    let raw = fs::read_to_string(&path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("last_batch")
+        .or_else(|| val.get("lastBatch"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 pub fn run_target_both(
     cwd: &Path,
     words: &[String],
     opts: &TargetBothOptions,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    let code_res = execute_code_test_report(
+    let code_res = execute_code_test(
         cwd,
         words,
         &CodeTestOptions {
@@ -968,6 +983,7 @@ pub fn run_target_both(
             ..CodeTestOptions::default()
         },
         env,
+        true,
     );
     if let Some(err) = code_res.error {
         write_stderr_safe(&format!("{err}\n"));
@@ -993,7 +1009,7 @@ pub fn run_target_both(
         .unwrap_or_else(|| repo_root.to_path_buf());
     let prev_batch = state_dir
         .as_deref()
-        .and_then(|sd| load_repo_state(sd, &real_root).last_batch);
+        .and_then(|sd| read_last_batch_id(sd, &real_root));
 
     let check_opts = CheckOptions {
         json: true,
@@ -1007,21 +1023,21 @@ pub fn run_target_both(
         suppress_stdout: true,
         ..CheckOptionsExt::default()
     };
-    let interp_exit = run_check_ext(cwd, words, &check_ext, env);
+    let (interp_exit, summary) = run_check_for_comparison(cwd, words, &check_ext, env);
 
-    let interp_report: Option<ExactValue> = state_dir.as_deref().and_then(|sd| {
-        let cur_batch = load_repo_state(sd, &real_root).last_batch?;
-        if Some(&cur_batch) == prev_batch.as_ref() && !matches!(interp_exit, 0 | 1) {
-            return None;
-        }
-        let summary_path = sd.join("batches").join(&cur_batch).join("summary.json");
-        if let Ok(raw) = fs::read_to_string(&summary_path) {
-            if let Ok(parsed) = parse_exact_json(&raw) {
-                return Some(parsed);
+    let interp_report: Option<ExactValue> = summary
+        .as_deref()
+        .and_then(|raw| parse_exact_json(raw).ok())
+        .or_else(|| {
+            let sd = state_dir.as_deref()?;
+            let cur_batch = read_last_batch_id(sd, &real_root)?;
+            if Some(&cur_batch) == prev_batch.as_ref() && !matches!(interp_exit, 0 | 1) {
+                return None;
             }
-        }
-        load_batch_summary(sd, &cur_batch).map(|v| ExactValue::from_serde(&v))
-    });
+            let summary_path = sd.join("batches").join(&cur_batch).join("summary.json");
+            let raw = fs::read_to_string(&summary_path).ok()?;
+            parse_exact_json(&raw).ok()
+        });
 
     let rows_opt = interp_report
         .as_ref()
@@ -1126,7 +1142,9 @@ pub fn run_target_both(
         let _ = write_stdout_epipe_safe(&render_text_report(&report));
     }
 
-    if rows_opt.is_none_or(|r| r.is_empty()) && !matches!(interp_exit, 0 | 1) {
+    if (rows_opt.is_none_or(|r| r.is_empty()) || compared.compared == 0)
+        && !matches!(interp_exit, 0 | 1)
+    {
         return interp_exit;
     }
     let has_commit = report
@@ -1139,6 +1157,16 @@ pub fn run_target_both(
         && compared.compared > 0
         && compared.all_passed;
     if passed {
+        if interp_exit == 0 && code_res.exit == 0 {
+            if let (Some(verification), Some(summary)) = (code_res.verification, summary) {
+                let code_tests = checked_scenarios(&code_report);
+                let hosted_tests = passed_tests(&summary);
+                verification.save_passed(
+                    VerificationScope::Both,
+                    &code_tests.intersection(&hosted_tests).cloned().collect(),
+                );
+            }
+        }
         0
     } else {
         1

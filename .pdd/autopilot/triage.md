@@ -7,7 +7,7 @@ Autopilot loads this file from `origin/main` and applies it on top of the genera
 - The `pdd` command line, its help text, and its exit codes (`crates/pdd-cli`, `crates/pdd-core`).
 - `pdd lint`, `pdd prove`, `pdd metrics`, `pdd setup`, `pdd doctor`, `pdd autopilot` (`crates/**`).
 - The client side of `pdd test` and direct `pdd <PROMPT.md|STORY>` runs: request building, local caching, output, and error messages.
-- The shipped skills (`skills/**` and their mirror in `crates/pdd-setup/assets/skills/**`), prompts (`prompts/**`), Stories (`user_stories/**`), and public docs (`docs/**`, `README.md`).
+- The shipped skills (`skills/**`), prompts (`prompts/**`), Stories (`user_stories/**`), and public docs (`docs/**`, `README.md`).
 - The npm and PyPI launchers and release tooling (`bin/**`, `python/**`, `scripts/**`).
 
 ## Somewhere else (`cross-repo`)

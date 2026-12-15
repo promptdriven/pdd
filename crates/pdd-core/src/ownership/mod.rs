@@ -1,12 +1,15 @@
+// Prompt: prompts/cli/file-owner.prompt.md
+
 pub mod changed_map;
 pub mod git_diff;
+pub mod migrate;
 
 use crate::prompt_meta::interface_blocks;
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus};
 use pdd_infra::git::{git_files, git_root};
 use pdd_infra::glob_regex::sha256_hex;
 use pdd_infra::path::{
-    is_canonical_repo_path, join_posix, posix_basename, posix_dirname, rel_posix,
+    is_canonical_repo_path, is_secret_path, join_posix, posix_basename, posix_dirname, rel_posix,
 };
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use regex::Regex;
@@ -18,10 +21,21 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const HEAD_LIMIT: usize = 4096;
-pub const PROMPT_BINDINGS_LIMIT: usize = 1024 * 1024;
 const PROMPT_CLAIMS_HEAD_LIMIT: usize = 65_536;
 const LINE_LIMIT: usize = 1100;
 const WHOLE_LIMIT: usize = 10 * 1024 * 1024;
+
+pub(crate) fn is_blocked_secret_path(file_path: &str) -> bool {
+    if is_secret_path(file_path) {
+        return true;
+    }
+    let base_lower = posix_basename(file_path).to_ascii_lowercase();
+    base_lower == ".env"
+        || base_lower.starts_with(".env.")
+        || base_lower == "credentials"
+        || base_lower.starts_with("credentials.")
+        || base_lower == ".aws-credentials"
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeaderEntry {
@@ -34,6 +48,10 @@ pub struct HeaderEntry {
 impl HeaderEntry {
     pub fn prompt(&self) -> &str {
         &self.prompt
+    }
+
+    pub fn line(&self) -> usize {
+        self.line
     }
 
     pub fn sha256(&self) -> Option<&str> {
@@ -186,7 +204,7 @@ pub struct TestPromptClaim {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TestPromptClaimSource {
     Header(usize),
-    Binding,
+    LintBinding,
     Prose,
 }
 
@@ -198,7 +216,7 @@ impl TestPromptClaim {
     pub fn declaration(&self) -> Option<(&str, usize)> {
         match self.source {
             TestPromptClaimSource::Header(line) => Some((&self.test_path, line)),
-            TestPromptClaimSource::Binding => Some(("pdd-bindings.json", 1)),
+            TestPromptClaimSource::LintBinding => Some(("pdd-bindings.json", 1)),
             TestPromptClaimSource::Prose => None,
         }
     }
@@ -231,7 +249,7 @@ fn header_parts_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"^(\s*(?:Generated from |(?://+|#+|--|;+|/\*+|\*+|<!--|\{/\*|"""|''')\s*(?:Generated from |Prompt: )))(\S+\.prompt\.md)(?:( \(sha256: )([a-f0-9]{64})(\))|( sha256=)([a-f0-9]{64}))?(\.?\s*(?:(?:\*/\}|\*/|-->|"""|''')\s*)?)$"#,
+            r#"^(\s*(?:(?://+|#+|--|;+|/\*+|\*+|<!--|\{/\*|"""|'''|%|!)\s*(?:Generated from |Prompt: )))(\S+\.prompt\.md)(?:( \(sha256: )([a-f0-9]{64})(\))|( sha256=)([a-f0-9]{64}))?(\.?\s*(?:(?:\*/\}|\*/|-->|"""|''')\s*)?)$"#,
         )
         .expect("valid header regex")
     })
@@ -274,7 +292,7 @@ fn split_lines_with_eol(text: &str) -> Vec<(&str, &str)> {
 }
 
 pub fn header_entries_bytes(bytes: &[u8]) -> Vec<HeaderEntry> {
-    if bytes.is_empty() {
+    if bytes.contains(&0) {
         return Vec::new();
     }
     let slice = if bytes.len() > HEAD_LIMIT {
@@ -284,18 +302,12 @@ pub fn header_entries_bytes(bytes: &[u8]) -> Vec<HeaderEntry> {
     };
     let head_raw = String::from_utf8_lossy(slice);
     let head_str = head_raw.strip_prefix('\u{FEFF}').unwrap_or(&head_raw);
-    let mut lines: Vec<&str> = head_str
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-    if bytes.len() > HEAD_LIMIT {
+    let mut lines = split_lines_with_eol(head_str);
+    if bytes.len() > HEAD_LIMIT && lines.last().is_some_and(|(_, eol)| eol.is_empty()) {
         lines.pop();
     }
 
-    static FM_RE: OnceLock<Regex> = OnceLock::new();
     static FENCE_RE: OnceLock<Regex> = OnceLock::new();
-    let fm_re =
-        FM_RE.get_or_init(|| Regex::new(r"^prompt:\s*(\S+\.prompt\.md)\s*$").expect("valid regex"));
     let fence_re =
         FENCE_RE.get_or_init(|| Regex::new(r"^\s*(`{3,}|~{3,})(.*)$").expect("valid regex"));
     let h_re = header_parts_re();
@@ -303,29 +315,8 @@ pub fn header_entries_bytes(bytes: &[u8]) -> Vec<HeaderEntry> {
     let mut rows: Vec<HeaderEntry> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    if lines.first().copied() == Some("---") {
-        for (index, &line) in lines.iter().enumerate().skip(1) {
-            if line == "---" {
-                break;
-            }
-            if line.chars().count() > LINE_LIMIT {
-                continue;
-            }
-            if let Some(cap) = fm_re.captures(line) {
-                let p = &cap[1];
-                if is_canonical_repo_path(p) && seen.insert(p.to_string()) {
-                    rows.push(HeaderEntry {
-                        prompt: p.to_string(),
-                        sha256: None,
-                        line: index + 1,
-                    });
-                }
-            }
-        }
-    }
-
     let mut fence: Option<(char, usize)> = None;
-    for (index, &line) in lines.iter().enumerate() {
+    for (index, &(line, _)) in lines.iter().enumerate() {
         if let Some(cap) = fence_re.captures(line) {
             let marker = &cap[1];
             let rest = &cap[2];
@@ -360,6 +351,19 @@ pub fn header_entries_bytes(bytes: &[u8]) -> Vec<HeaderEntry> {
         }
     }
     rows
+}
+
+pub(crate) fn header_entries_for_path(path: &str, bytes: &[u8]) -> Vec<HeaderEntry> {
+    let extension = file_ext(path).to_ascii_lowercase();
+    let head = &bytes[..bytes.len().min(HEAD_LIMIT)];
+    if matches!(
+        extension.as_str(),
+        ".json" | ".jsonl" | ".ndjson" | ".txt" | ".text" | ".csv" | ".tsv"
+    ) || std::str::from_utf8(head).is_err_and(|err| err.error_len().is_some())
+    {
+        return Vec::new();
+    }
+    header_entries_bytes(bytes)
 }
 
 pub fn header_entries(content: &str) -> Vec<HeaderEntry> {
@@ -750,36 +754,6 @@ pub fn is_test_prompt_path(path: &str) -> bool {
         && pdd_infra::test_paths::is_test_prompt_path_match(path)
 }
 
-fn parse_binding_table(bindings: &ReadContent) -> Option<HashMap<String, Vec<String>>> {
-    match bindings {
-        ReadContent::Absent => Some(HashMap::new()),
-        ReadContent::Unreadable => None,
-        ReadContent::Text(bytes) => {
-            let text = String::from_utf8_lossy(bytes);
-            let doc: Value = serde_json::from_str(&text).ok()?;
-            let obj = doc.as_object()?;
-            if obj.get("schema_version").and_then(Value::as_str) != Some("pdd.bindings.v1") {
-                return None;
-            }
-            let modules = obj.get("modules").and_then(Value::as_array)?;
-            let mut table: HashMap<String, Vec<String>> = HashMap::new();
-            for item in modules {
-                let Some(m_obj) = item.as_object() else {
-                    continue;
-                };
-                let Some(module_path) = m_obj.get("module").and_then(Value::as_str) else {
-                    continue;
-                };
-                let entry = table.entry(module_path.to_string()).or_default();
-                if let Some(prompt_path) = m_obj.get("prompt").and_then(Value::as_str) {
-                    entry.push(prompt_path.to_string());
-                }
-            }
-            Some(table)
-        }
-    }
-}
-
 fn file_ext(path: &str) -> &str {
     let base = posix_basename(path);
     match base.rfind('.') {
@@ -816,7 +790,7 @@ fn is_excluded_advisory_path(path: &str) -> bool {
         .get_or_init(|| Regex::new(r"(?i)(?:^|/)(?:fixtures|examples)/").expect("valid regex"));
     let dot = DOTFILE.get_or_init(|| Regex::new(r"(?:^|/)\.[^/]+$").expect("valid regex"));
     let cfg = CONFIG_FILE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|/)(?:package(?:-lock)?\.json|pdd(?:-bindings)?\.json|tsconfig[^/]*\.json|jsconfig\.json|Makefile|GNUmakefile|Dockerfile|Containerfile|Procfile|Justfile|Vagrantfile|Rakefile|Gemfile)$").expect("valid regex")
+        Regex::new(r"(?i)(?:^|/)(?:package(?:-lock)?\.json|pdd\.json|tsconfig[^/]*\.json|jsconfig\.json|Makefile|GNUmakefile|Dockerfile|Containerfile|Procfile|Justfile|Vagrantfile|Rakefile|Gemfile)$").expect("valid regex")
     });
     let ext = NON_CODE_EXT.get_or_init(|| {
         Regex::new(r"(?i)\.(?:mdx?|rst|txt|json|jsonl|ndjson|ya?ml|toml|ini|cfg|conf|lock|csv|tsv|xml|svg|png|jpe?g|gif|webp|ico|pdf|woff2?)$").expect("valid regex")
@@ -1040,11 +1014,9 @@ impl AdvisoryMatcher {
 pub fn resolve_owners(
     paths: &[String],
     all_paths: &[String],
-    bindings: &ReadContent,
     heads: &HashMap<String, ReadContent>,
     prompts: &[(String, ReadContent)],
 ) -> OwnerReport {
-    let table = parse_binding_table(bindings);
     let visible: HashSet<&str> = prompts.iter().map(|(p, _)| p.as_str()).collect();
     let whole: HashMap<&str, Option<&[u8]>> = prompts
         .iter()
@@ -1057,7 +1029,7 @@ pub fn resolve_owners(
         })
         .collect();
     let mut claims_cache: Option<Vec<(&str, HashSet<String>)>> = None;
-    let mut advisory_cache: Option<Option<AdvisoryMatcher>> = None;
+    let mut advisory_cache: Option<AdvisoryMatcher> = None;
     let mut prompt_hash_cache: HashMap<&str, (String, String)> = HashMap::new();
 
     let mut seen_paths = HashSet::new();
@@ -1066,27 +1038,16 @@ pub fn resolve_owners(
         if !seen_paths.insert(path.clone()) {
             continue;
         }
-        let bound = table.as_ref().and_then(|t| t.get(path));
         let head = heads.get(path).unwrap_or(&ReadContent::Absent);
         let head_entries = match head {
-            ReadContent::Text(b) => header_entries_bytes(b),
+            ReadContent::Text(b) => header_entries_for_path(path, b),
             _ => Vec::new(),
         };
 
-        let mut owners = Vec::new();
-        let mut seen_owners = HashSet::new();
-        if let Some(b_owners) = bound {
-            for o in b_owners {
-                if seen_owners.insert(o.clone()) {
-                    owners.push(o.clone());
-                }
-            }
-        }
-        for entry in &head_entries {
-            if seen_owners.insert(entry.prompt.clone()) {
-                owners.push(entry.prompt.clone());
-            }
-        }
+        let owners: Vec<String> = head_entries
+            .iter()
+            .map(|entry| entry.prompt.clone())
+            .collect();
 
         let mut notes = Vec::new();
         let missing: Vec<&String> = owners
@@ -1094,11 +1055,7 @@ pub fn resolve_owners(
             .filter(|p| !visible.contains(p.as_str()))
             .collect();
 
-        if owners.is_empty()
-            && bound.is_none()
-            && !matches!(head, ReadContent::Unreadable)
-            && table.is_some()
-        {
+        if owners.is_empty() && !matches!(head, ReadContent::Unreadable) {
             let claims = claims_cache.get_or_insert_with(|| {
                 prompts
                     .iter()
@@ -1121,7 +1078,7 @@ pub fn resolve_owners(
             prose.sort_unstable();
             if !prose.is_empty() {
                 notes.push(format!(
-                    "named only in the opening sentence of {}; add a // Prompt: header or a pdd-bindings.json entry",
+                    "named only in the opening sentence of {}; add a // Prompt: header",
                     prose.join(", ")
                 ));
             } else {
@@ -1130,18 +1087,14 @@ pub fn resolve_owners(
                     pool.extend_from_slice(all_paths);
                     pool.extend_from_slice(paths);
                     let prompt_list: Vec<String> = prompts.iter().map(|(p, _)| p.clone()).collect();
-                    table
-                        .as_ref()
-                        .map(|_| AdvisoryMatcher::build(&prompt_list, &pool))
+                    AdvisoryMatcher::build(&prompt_list, &pool)
                 });
-                if let Some(matcher) = advisory_matcher {
-                    if let Some((kind, matched_owners)) = matcher.match_path(path) {
-                        notes.push(format!(
-                            "matched by {} to {}; add a // Prompt: header or a pdd-bindings.json entry",
-                            kind,
-                            matched_owners.join(", ")
-                        ));
-                    }
+                if let Some((kind, matched_owners)) = advisory_matcher.match_path(path) {
+                    notes.push(format!(
+                        "matched by {} to {}; add a // Prompt: header",
+                        kind,
+                        matched_owners.join(", ")
+                    ));
                 }
             }
         }
@@ -1149,35 +1102,11 @@ pub fn resolve_owners(
         for prompt in &missing {
             notes.push(format!("names {prompt}, which is not a Git-visible prompt"));
         }
-        if owners.is_empty() && table.is_none() {
-            notes.push(
-                "pdd-bindings.json could not be read, so a binding may be missing".to_string(),
-            );
-        }
-        let bound_nonempty = bound.is_some_and(|b| !b.is_empty());
-        if !bound_nonempty && matches!(head, ReadContent::Unreadable) {
+        if matches!(head, ReadContent::Unreadable) {
             notes.push("the file could not be read, so a header may be missing".to_string());
         }
-        if bound.is_some_and(Vec::is_empty) {
-            notes.push("pdd-bindings.json declares it with no prompt".to_string());
-        }
-
-        let certain = if !owners.is_empty() {
-            missing.is_empty()
-        } else {
-            table.is_some() && !matches!(head, ReadContent::Unreadable)
-        };
-        let source = if !owners.is_empty() {
-            if bound.is_some_and(|b| b.contains(&owners[0])) {
-                Some("binding".to_string())
-            } else {
-                Some("header".to_string())
-            }
-        } else if bound.is_some() {
-            Some("binding".to_string())
-        } else {
-            None
-        };
+        let certain = missing.is_empty() && !matches!(head, ReadContent::Unreadable);
+        let source = (!owners.is_empty()).then(|| "header".to_string());
 
         let headers = head_entries
             .into_iter()
@@ -1256,8 +1185,6 @@ struct OwnerContext {
     visible: Vec<String>,
     visible_set: HashSet<String>,
     root: PathBuf,
-    bindings: ReadContent,
-    table: Option<HashMap<String, Vec<String>>>,
     prompts: Vec<(String, ReadContent)>,
     prompt_map: HashMap<String, ReadContent>,
 }
@@ -1265,7 +1192,6 @@ struct OwnerContext {
 struct ExplicitOwners {
     path: String,
     prompts: Vec<String>,
-    source: Option<&'static str>,
     headers: Vec<HeaderEntry>,
 }
 
@@ -1299,20 +1225,9 @@ impl OwnerContext {
             visible,
             visible_set,
             root: root.to_path_buf(),
-            bindings: ReadContent::Absent,
-            table: None,
             prompts: Vec::new(),
             prompt_map: HashMap::new(),
         };
-
-        let raw_bindings = ctx.read_visible("pdd-bindings.json", PROMPT_BINDINGS_LIMIT + 1);
-        ctx.bindings = match raw_bindings {
-            ReadContent::Text(bytes) if bytes.len() > PROMPT_BINDINGS_LIMIT => {
-                ReadContent::Unreadable
-            }
-            other => other,
-        };
-        ctx.table = parse_binding_table(&ctx.bindings);
 
         let prompt_paths: Vec<String> = ctx
             .visible
@@ -1337,22 +1252,17 @@ impl OwnerContext {
         Self::load_with_prompt_filter(root, explicit_files, None)
     }
 
-    fn resolve_paths(&self, paths: &[String], visible_only: bool) -> OwnerReport {
-        let heads: HashMap<String, ReadContent> = paths
-            .iter()
-            .map(|p| {
-                let c = if visible_only {
-                    match self.read_visible(p, HEAD_LIMIT + 1) {
-                        ReadContent::Text(b) => ReadContent::Text(b),
-                        _ => ReadContent::Absent,
-                    }
-                } else {
-                    self.read_head(p, HEAD_LIMIT + 1)
-                };
-                (p.clone(), c)
-            })
-            .collect();
-        resolve_owners(paths, &self.visible, &self.bindings, &heads, &self.prompts)
+    fn resolve_paths(
+        &self,
+        paths: &[String],
+        mut heads: HashMap<String, ReadContent>,
+    ) -> OwnerReport {
+        for path in paths {
+            heads
+                .entry(path.clone())
+                .or_insert_with(|| self.read_head(path, HEAD_LIMIT + 1));
+        }
+        resolve_owners(paths, &self.visible, &heads, &self.prompts)
     }
 
     fn resolve_explicit_owners_only(
@@ -1366,7 +1276,6 @@ impl OwnerContext {
             if !seen_paths.insert(path.as_str()) {
                 continue;
             }
-            let bound = self.table.as_ref().and_then(|t| t.get(path));
             let head = if visible_only {
                 match self.read_visible(path, HEAD_LIMIT + 1) {
                     ReadContent::Text(b) => ReadContent::Text(b),
@@ -1376,38 +1285,15 @@ impl OwnerContext {
                 self.read_head(path, HEAD_LIMIT + 1)
             };
             let head_entries = match &head {
-                ReadContent::Text(b) => header_entries_bytes(b),
+                ReadContent::Text(b) => header_entries_for_path(path, b),
                 _ => Vec::new(),
-            };
-            let mut owners = Vec::new();
-            let mut seen_owners = HashSet::new();
-            if let Some(b_owners) = bound {
-                for o in b_owners {
-                    if seen_owners.insert(o.clone()) {
-                        owners.push(o.clone());
-                    }
-                }
-            }
-            for entry in &head_entries {
-                if seen_owners.insert(entry.prompt.clone()) {
-                    owners.push(entry.prompt.clone());
-                }
-            }
-            let source = if !owners.is_empty() {
-                if bound.is_some_and(|b| b.contains(&owners[0])) {
-                    Some("binding")
-                } else {
-                    Some("header")
-                }
-            } else if bound.is_some() {
-                Some("binding")
-            } else {
-                None
             };
             out.push(ExplicitOwners {
                 path: path.clone(),
-                prompts: owners,
-                source,
+                prompts: head_entries
+                    .iter()
+                    .map(|entry| entry.prompt.clone())
+                    .collect(),
                 headers: head_entries,
             });
         }
@@ -1419,6 +1305,7 @@ impl OwnerContext {
         queried_prompts: &[String],
         skip_targets: &HashSet<String>,
         include_prose: bool,
+        lint_bindings: &HashMap<String, HashSet<String>>,
     ) -> BTreeMap<String, Vec<TestPromptClaim>> {
         let mut claims_by_prompt = BTreeMap::new();
         if queried_prompts.is_empty() {
@@ -1440,13 +1327,11 @@ impl OwnerContext {
                 prose_by_prompt.insert(prompt_path.clone(), prose_set);
             }
         }
-        if let Some(ref tbl) = self.table {
-            for (module, owners) in tbl {
-                if is_test_owned_path(module) && owners.iter().any(|o| queried_prompts.contains(o))
-                {
-                    extra.insert(module.clone());
-                }
-            }
+        for modules in queried_prompts
+            .iter()
+            .filter_map(|prompt| lint_bindings.get(prompt))
+        {
+            extra.extend(modules.iter().cloned());
         }
         let mut test_candidates: BTreeSet<String> = self
             .visible
@@ -1465,6 +1350,7 @@ impl OwnerContext {
         let checked = self.resolve_explicit_owners_only(&candidates, true);
         for prompt_path in queried_prompts {
             let prose_set = prose_by_prompt.get(prompt_path);
+            let legacy_paths = lint_bindings.get(prompt_path);
             let claimed: Vec<TestPromptClaim> = checked
                 .iter()
                 .filter_map(|row| {
@@ -1474,8 +1360,8 @@ impl OwnerContext {
                         .find(|header| &header.prompt == prompt_path)
                     {
                         TestPromptClaimSource::Header(header.line)
-                    } else if row.prompts.contains(prompt_path) {
-                        TestPromptClaimSource::Binding
+                    } else if legacy_paths.is_some_and(|paths| paths.contains(&row.path)) {
+                        TestPromptClaimSource::LintBinding
                     } else if prose_set.is_some_and(|paths| paths.contains(&row.path)) {
                         TestPromptClaimSource::Prose
                     } else {
@@ -1501,7 +1387,21 @@ pub fn find_owners(
     explicit_files: Option<Vec<String>>,
 ) -> OwnerReport {
     let ctx = OwnerContext::load(root, explicit_files);
-    ctx.resolve_paths(paths, false)
+    ctx.resolve_paths(paths, HashMap::new())
+}
+
+pub(crate) fn explicit_code_owners(
+    root: &Path,
+    visible: &[String],
+    candidates: &[String],
+) -> impl Iterator<Item = (String, Vec<String>)> {
+    let no_prompts = HashSet::new();
+    let ctx =
+        OwnerContext::load_with_prompt_filter(root, Some(visible.to_vec()), Some(&no_prompts));
+    ctx.resolve_explicit_owners_only(candidates, true)
+        .into_iter()
+        .filter(|row| !row.prompts.is_empty())
+        .map(|row| (row.path, row.prompts))
 }
 
 pub fn find_test_prompt_violations(
@@ -1511,6 +1411,37 @@ pub fn find_test_prompt_violations(
     include_prose: bool,
 ) -> TestPromptCheckResult {
     find_test_prompt_violations_with_files(root, prompt_paths, check_paths, include_prose, None)
+}
+
+// Scoped lint keeps its owner-list diagnostics until its own migration. Other callers never
+// supply a lint file inventory, so they read owner lines only.
+fn legacy_lint_test_claims(
+    root: &Path,
+    lint_files: Option<&[String]>,
+) -> Option<HashMap<String, HashSet<String>>> {
+    let list_path = "pdd-bindings.json";
+    if !lint_files?.iter().any(|path| path == list_path) {
+        return None;
+    }
+    let ReadStatus::Ok(bytes) = read_regular_bytes(root, list_path, 1024 * 1024, false) else {
+        return None;
+    };
+    let list: Value = serde_json::from_slice(&bytes).ok()?;
+    if list["schema_version"].as_str() != Some("pdd.bindings.v1") {
+        return None;
+    }
+    let mut claims = HashMap::<String, HashSet<String>>::new();
+    for entry in list["modules"].as_array()? {
+        if let (Some(path), Some(prompt)) = (entry["module"].as_str(), entry["prompt"].as_str()) {
+            if is_test_owned_path(path) {
+                claims
+                    .entry(prompt.to_owned())
+                    .or_default()
+                    .insert(path.to_owned());
+            }
+        }
+    }
+    Some(claims)
 }
 
 pub fn find_test_prompt_violations_with_files(
@@ -1569,18 +1500,19 @@ pub fn find_test_prompt_violations_with_files(
     } else {
         HashSet::new()
     };
+    let lint_bindings =
+        legacy_lint_test_claims(root, explicit_files.as_deref()).unwrap_or_default();
     let ctx = OwnerContext::load_with_prompt_filter(root, explicit_files, Some(&prompt_filter_set));
     if !checked_tests.is_empty() {
+        let source = "header";
         let resolved = ctx.resolve_explicit_owners_only(&checked_tests, true);
         for ExplicitOwners {
             path: row_path,
             prompts: row_owners,
-            source: row_source,
             ..
         } in resolved
         {
-            let source = row_source.unwrap_or("");
-            if row_owners.is_empty() || (source != "binding" && source != "header") {
+            if row_owners.is_empty() {
                 continue;
             }
             reported_targets.insert(row_path.clone());
@@ -1622,8 +1554,12 @@ pub fn find_test_prompt_violations_with_files(
         }
     }
 
-    let mut claims =
-        ctx.collect_prompt_test_claims(&checked_prompts, &reported_targets, include_prose);
+    let mut claims = ctx.collect_prompt_test_claims(
+        &checked_prompts,
+        &reported_targets,
+        include_prose,
+        &lint_bindings,
+    );
     for violation in &mut violations {
         if violation.kind == "test-prompt-path" {
             violation.claims = claims.remove(&violation.prompt).unwrap_or_default();
@@ -1733,7 +1669,7 @@ pub fn run_owner(cwd: &Path, paths: &[String], json: bool) -> i32 {
     }
 
     let ctx = OwnerContext::load(&root, None);
-    let result = ctx.resolve_paths(&named, false);
+    let result = ctx.resolve_paths(&named, HashMap::new());
 
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -1798,7 +1734,7 @@ pub fn run_owner(cwd: &Path, paths: &[String], json: bool) -> i32 {
         .cloned()
         .collect();
     for (prompt_path, claimed) in
-        ctx.collect_prompt_test_claims(&queried_prompts, &warned_targets, true)
+        ctx.collect_prompt_test_claims(&queried_prompts, &warned_targets, true, &HashMap::new())
     {
         warnings.push(format!(
             "Warning: misplaced prompt owner: {} claims {}. Prompts own production modules, not test files.",

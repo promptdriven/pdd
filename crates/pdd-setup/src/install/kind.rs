@@ -1,6 +1,7 @@
-pub use super::git_spec::is_git_install_spec;
-use super::git_spec::is_safe_unquoted_spec;
+// Prompt: prompts/cli/install-kind.prompt.md
+
 use pdd_infra::fs_safe::{current_uid, read_json_object_quiet};
+use pdd_infra::subprocess::{is_executable_file, lookup_path_env};
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::fs;
@@ -76,8 +77,144 @@ pub(crate) fn norm_path(value: &str) -> String {
     s.trim_end_matches('/').to_string()
 }
 
+fn resolve_volta_npm_bin_for_platform(volta_home: &Path, is_windows: bool) -> PathBuf {
+    let bin_dir = volta_home.join("bin");
+    if !is_windows {
+        return bin_dir.join("npm");
+    }
+    let exe = bin_dir.join("npm.exe");
+    if exe.is_file() {
+        return exe;
+    }
+    let cmd = bin_dir.join("npm.cmd");
+    if cmd.is_file() {
+        return cmd;
+    }
+    exe
+}
+
 pub fn resolve_volta_npm_bin(volta_home: &Path) -> PathBuf {
-    volta_home.join("bin").join("npm")
+    resolve_volta_npm_bin_for_platform(volta_home, cfg!(windows))
+}
+
+fn resolve_npm_command_for_platform(env: &BTreeMap<String, String>, is_windows: bool) -> String {
+    if !is_windows {
+        return "npm".to_string();
+    }
+    if let Some(path_val) = lookup_path_env(env).filter(|s| !s.is_empty()) {
+        for dir in std::env::split_paths(path_val) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            for name in ["npm.cmd", "npm.exe"] {
+                let cand = dir.join(name);
+                let ok = if cfg!(windows) {
+                    is_executable_file(&cand)
+                } else {
+                    cand.is_file()
+                };
+                if ok {
+                    return cand.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    "npm.cmd".to_string()
+}
+
+/// Refuse package-manager or build-checkout paths (Homebrew Cellar, Cargo `~/.cargo/bin`,
+/// and Rust checkout `target/` outputs) before classifying an executable as self-updatable
+/// `"native-binary"`.
+pub(crate) fn classify_non_self_updatable_native_bin(
+    bin_path: &Path,
+    real_bin: &Path,
+) -> Option<InstallClassification> {
+    static TARGET_PROFILE_RE: OnceLock<Regex> = OnceLock::new();
+    let norm_bin_lower = norm_path(&bin_path.to_string_lossy()).to_ascii_lowercase();
+    let norm_real_lower = norm_path(&real_bin.to_string_lossy()).to_ascii_lowercase();
+    let real_parent = real_bin
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| real_bin.to_path_buf());
+
+    if norm_bin_lower.contains("/cellar/") || norm_real_lower.contains("/cellar/") {
+        return Some(InstallClassification {
+            kind: "homebrew".to_string(),
+            prefix: None,
+            volta_home: None,
+            npm_bin: None,
+            package_name: None,
+            is_legacy_unscoped: false,
+            real_package_root: Some(real_parent),
+            hint: Some("brew upgrade pdd".to_string()),
+        });
+    }
+
+    if norm_bin_lower.contains("/.cargo/bin/")
+        || norm_bin_lower.ends_with("/.cargo/bin")
+        || norm_real_lower.contains("/.cargo/bin/")
+        || norm_real_lower.ends_with("/.cargo/bin")
+    {
+        return Some(InstallClassification {
+            kind: "cargo".to_string(),
+            prefix: None,
+            volta_home: None,
+            npm_bin: None,
+            package_name: None,
+            is_legacy_unscoped: false,
+            real_package_root: Some(real_parent),
+            hint: Some("cargo install --force pdd-cli".to_string()),
+        });
+    }
+
+    let checkout_target_root = |p: &Path| -> Option<PathBuf> {
+        for anc in p.ancestors() {
+            if anc
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+            {
+                if let Some(repo) = anc.parent() {
+                    if repo.join(".git").exists() || repo.join("Cargo.toml").is_file() {
+                        return Some(repo.to_path_buf());
+                    }
+                }
+            }
+        }
+        None
+    };
+    if let Some(checkout_root) =
+        checkout_target_root(real_bin).or_else(|| checkout_target_root(bin_path))
+    {
+        return Some(InstallClassification {
+            kind: "git-checkout".to_string(),
+            prefix: None,
+            volta_home: None,
+            npm_bin: None,
+            package_name: None,
+            is_legacy_unscoped: false,
+            real_package_root: Some(checkout_root),
+            hint: Some("git pull && cargo build --release".to_string()),
+        });
+    }
+
+    let target_profile_re = TARGET_PROFILE_RE.get_or_init(|| {
+        Regex::new(r"(?i)/target/(?:[^/]+/)?(?:debug|release|deps)(?:/|$)").expect("valid regex")
+    });
+    if target_profile_re.is_match(&norm_bin_lower) || target_profile_re.is_match(&norm_real_lower) {
+        return Some(InstallClassification {
+            kind: "git-checkout".to_string(),
+            prefix: None,
+            volta_home: None,
+            npm_bin: None,
+            package_name: None,
+            is_legacy_unscoped: false,
+            real_package_root: Some(real_parent),
+            hint: Some("git pull && cargo build --release".to_string()),
+        });
+    }
+
+    None
 }
 
 pub fn scrub_volta_env(
@@ -185,10 +322,21 @@ pub fn python_update_command(
         .and_then(|install| install.hint)
 }
 
+pub type PathOwnerUidFn<'a> = &'a dyn Fn(&Path, &fs::Metadata) -> u32;
+
 pub fn classify_install_kind(
     package_root: &Path,
     env: &BTreeMap<String, String>,
     uid_override: Option<Option<u32>>,
+) -> InstallClassification {
+    classify_install_kind_with_owner_uid(package_root, env, uid_override, None)
+}
+
+pub fn classify_install_kind_with_owner_uid(
+    package_root: &Path,
+    env: &BTreeMap<String, String>,
+    uid_override: Option<Option<u32>>,
+    owner_uid_override: Option<PathOwnerUidFn<'_>>,
 ) -> InstallClassification {
     static PYPI_RE: OnceLock<Regex> = OnceLock::new();
     static PNPM_RE: OnceLock<Regex> = OnceLock::new();
@@ -210,6 +358,10 @@ pub fn classify_install_kind(
     }
 
     let uid = uid_override.unwrap_or_else(|| Some(current_uid()));
+    let owner_uid = |path: &Path, meta: &fs::Metadata| match owner_uid_override {
+        Some(f) => f(path, meta),
+        None => metadata_uid(meta),
+    };
     let real_str = real.to_string_lossy().into_owned();
     let norm = norm_path(&real_str);
 
@@ -255,7 +407,8 @@ pub fn classify_install_kind(
             let owned = |path: &Path| {
                 fs::metadata(path).is_ok_and(|meta| {
                     meta.is_dir()
-                        && uid.is_none_or(|u| metadata_uid(&meta) == u && (!cfg!(unix) || u != 0))
+                        && uid
+                            .is_none_or(|u| owner_uid(path, &meta) == u && (!cfg!(unix) || u != 0))
                 })
             };
             (owned(&real) && owned(root) && owned(store)).then(|| root.to_path_buf())
@@ -343,7 +496,7 @@ pub fn classify_install_kind(
                     return InstallClassification::invalid(Some(real));
                 };
                 if let Some(u) = uid {
-                    if metadata_uid(&info) != u || metadata_uid(&home_info) != u {
+                    if owner_uid(&real, &info) != u || owner_uid(&volta_home, &home_info) != u {
                         return InstallClassification {
                             kind: "unowned-prefix".to_string(),
                             prefix: Some(volta_home),
@@ -373,7 +526,7 @@ pub fn classify_install_kind(
     }
 
     let nm_re = NM_RE.get_or_init(|| {
-        Regex::new(r"^(.*?)/(?:lib/)?node_modules/(?:@promptdriven/pdd|pdd)$").expect("valid regex")
+        Regex::new(r"^(.*?)/(?:lib/)?node_modules/(@promptdriven/pdd|pdd)$").expect("valid regex")
     });
     let Some(caps) = nm_re.captures(&norm) else {
         return InstallClassification {
@@ -417,16 +570,24 @@ pub fn classify_install_kind(
         return InstallClassification::invalid(Some(real));
     };
     if let Some(u) = uid {
-        if metadata_uid(&info) != u || metadata_uid(&prefix_info) != u {
+        let pkg_uid = owner_uid(&real, &info);
+        let prefix_uid = owner_uid(&prefix, &prefix_info);
+        if pkg_uid != u || prefix_uid != u {
+            let pkg_name = caps
+                .get(2)
+                .map(|m| m.as_str())
+                .unwrap_or("@promptdriven/pdd");
+            let is_legacy_unscoped = pkg_name == "pdd";
+            let hint = unowned_npm_global_hint(u, pkg_uid, prefix_uid, &prefix, is_legacy_unscoped);
             return InstallClassification {
                 kind: "unowned-prefix".to_string(),
                 prefix: Some(prefix),
                 volta_home: None,
                 npm_bin: None,
-                package_name: None,
-                is_legacy_unscoped: false,
+                package_name: Some(pkg_name.to_string()),
+                is_legacy_unscoped,
                 real_package_root: Some(real),
-                hint: Some("npm install -g @promptdriven/pdd && pdd setup".to_string()),
+                hint: Some(hint),
             };
         }
     }
@@ -627,7 +788,13 @@ pub fn npm_command_for_install(
             .npm_bin
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "npm".to_string());
+            .or_else(|| {
+                install
+                    .volta_home
+                    .as_deref()
+                    .map(|vh| resolve_volta_npm_bin(vh).to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| resolve_npm_command_for_platform(env, cfg!(windows)));
         (command, scrub_volta_env(env, install.volta_home.as_deref()))
     } else {
         let prefix = install.prefix.as_deref().unwrap_or_else(|| Path::new(""));
@@ -635,26 +802,29 @@ pub fn npm_command_for_install(
             "--prefix".to_string(),
             prefix.to_string_lossy().into_owned(),
         ]);
-        ("npm".to_string(), env.clone())
+        (
+            resolve_npm_command_for_platform(env, cfg!(windows)),
+            env.clone(),
+        )
     };
     if action == "view" {
         args.extend([spec, "version", "--json", "--prefer-online"].map(str::to_string));
     } else {
         args.push("--ignore-scripts".to_string());
-        if action == "install" && is_git_install_spec(spec) {
-            args.push("--allow-git=root".to_string());
-        }
         args.extend(["--no-audit", "--no-fund", spec].map(str::to_string));
     }
     NpmCommandSpec { command, args, env }
 }
 
+fn is_safe_unquoted_spec(spec: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE
+        .get_or_init(|| Regex::new(r"^[A-Za-z0-9@._:/+][A-Za-z0-9@._:/+#=-]*$").expect("valid re"));
+    re.is_match(spec)
+}
+
 pub fn format_npm_install_command(install: &InstallClassification, spec: &str) -> String {
-    let flags = if is_git_install_spec(spec) {
-        "--ignore-scripts --allow-git=root"
-    } else {
-        "--ignore-scripts"
-    };
+    let flags = "--ignore-scripts";
     let formatted_spec = if is_safe_unquoted_spec(spec) {
         spec.to_string()
     } else {
@@ -686,6 +856,27 @@ pub fn format_npm_uninstall_command(install: &InstallClassification) -> String {
     format!("npm uninstall -g --prefix {} pdd", quote_shell_arg(&prefix))
 }
 
+fn unowned_npm_global_hint(
+    invoking_uid: u32,
+    pkg_uid: u32,
+    prefix_uid: u32,
+    prefix: &Path,
+    is_legacy_unscoped: bool,
+) -> String {
+    if cfg!(unix) && invoking_uid != 0 && (pkg_uid == 0 || prefix_uid == 0) {
+        let quoted_prefix = quote_shell_arg(&prefix.to_string_lossy());
+        if is_legacy_unscoped {
+            format!(
+                "sudo npm uninstall -g --prefix {quoted_prefix} pdd && sudo npm install -g --prefix {quoted_prefix} @promptdriven/pdd && pdd setup"
+            )
+        } else {
+            format!("sudo npm install -g --prefix {quoted_prefix} @promptdriven/pdd && pdd setup")
+        }
+    } else {
+        "npm install -g @promptdriven/pdd && pdd setup".to_string()
+    }
+}
+
 fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
@@ -696,5 +887,115 @@ fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
     {
         let _ = meta;
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        resolve_npm_command_for_platform, resolve_volta_npm_bin_for_platform,
+        unowned_npm_global_hint,
+    };
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn windows_npm_resolution_prefers_cmd_and_volta_exe_shims() {
+        let tmp = tempfile::tempdir().unwrap();
+        let volta = tmp.path().join("volta");
+        fs::create_dir_all(volta.join("bin")).unwrap();
+        assert_eq!(
+            resolve_volta_npm_bin_for_platform(&volta, false),
+            volta.join("bin").join("npm")
+        );
+        assert_eq!(
+            resolve_volta_npm_bin_for_platform(&volta, true),
+            volta.join("bin").join("npm.exe")
+        );
+        let volta_cmd = volta.join("bin").join("npm.cmd");
+        fs::write(&volta_cmd, "@echo off\r\n").unwrap();
+        assert_eq!(resolve_volta_npm_bin_for_platform(&volta, true), volta_cmd);
+        let volta_exe = volta.join("bin").join("npm.exe");
+        fs::write(&volta_exe, b"MZ\0\0").unwrap();
+        assert_eq!(resolve_volta_npm_bin_for_platform(&volta, true), volta_exe);
+
+        let empty_env = BTreeMap::new();
+        assert_eq!(resolve_npm_command_for_platform(&empty_env, false), "npm");
+        assert_eq!(
+            resolve_npm_command_for_platform(&empty_env, true),
+            "npm.cmd"
+        );
+
+        let node_dir = tmp.path().join("nodejs");
+        fs::create_dir_all(&node_dir).unwrap();
+        let npm_cmd = node_dir.join("npm.cmd");
+        fs::write(&npm_cmd, "@echo off\r\n").unwrap();
+        let mut env_cmd = BTreeMap::new();
+        env_cmd.insert("Path".to_string(), node_dir.to_string_lossy().into_owned());
+        assert_eq!(
+            resolve_npm_command_for_platform(&env_cmd, true),
+            npm_cmd.to_string_lossy()
+        );
+
+        let mut env_volta = BTreeMap::new();
+        env_volta.insert(
+            "Path".to_string(),
+            volta.join("bin").to_string_lossy().into_owned(),
+        );
+        fs::remove_file(&volta_cmd).unwrap();
+        assert_eq!(
+            resolve_npm_command_for_platform(&env_volta, true),
+            volta_exe.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn unowned_npm_global_hint_uses_sudo_and_quoted_prefix_only_for_root_owned_unix() {
+        let usr_local = Path::new("/usr/local");
+        let spaced = Path::new("/opt/root's npm");
+        let root_scoped = if cfg!(unix) {
+            "sudo npm install -g --prefix '/usr/local' @promptdriven/pdd && pdd setup"
+        } else {
+            "npm install -g @promptdriven/pdd && pdd setup"
+        };
+        let root_legacy = if cfg!(unix) {
+            "sudo npm uninstall -g --prefix '/usr/local' pdd && sudo npm install -g --prefix '/usr/local' @promptdriven/pdd && pdd setup"
+        } else {
+            "npm install -g @promptdriven/pdd && pdd setup"
+        };
+        let root_spaced = if cfg!(unix) {
+            "sudo npm install -g --prefix '/opt/root'\\''s npm' @promptdriven/pdd && pdd setup"
+        } else {
+            "npm install -g @promptdriven/pdd && pdd setup"
+        };
+        assert_eq!(
+            unowned_npm_global_hint(1000, 0, 0, usr_local, false),
+            root_scoped
+        );
+        assert_eq!(
+            unowned_npm_global_hint(1000, 1000, 0, usr_local, false),
+            root_scoped
+        );
+        assert_eq!(
+            unowned_npm_global_hint(1000, 0, 1000, usr_local, false),
+            root_scoped
+        );
+        assert_eq!(
+            unowned_npm_global_hint(1000, 0, 0, usr_local, true),
+            root_legacy
+        );
+        assert_eq!(
+            unowned_npm_global_hint(1000, 0, 0, spaced, false),
+            root_spaced
+        );
+        assert_eq!(
+            unowned_npm_global_hint(1000, 1001, 1001, usr_local, false),
+            "npm install -g @promptdriven/pdd && pdd setup"
+        );
+        assert_eq!(
+            unowned_npm_global_hint(0, 1000, 1000, usr_local, false),
+            "npm install -g @promptdriven/pdd && pdd setup"
+        );
     }
 }

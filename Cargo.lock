@@ -821,7 +821,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "pdd-accounts"
-version = "0.1.66"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -851,40 +851,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "pdd-autopilot"
-version = "0.1.66"
-dependencies = [
- "chrono",
- "dirs",
- "hex",
- "libc",
- "pdd-accounts",
- "pdd-core",
- "pdd-infra",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "uuid",
-]
-
-[[package]]
 name = "pdd-cli"
-version = "0.1.66"
+version = "0.2.3"
 dependencies = [
  "dirs",
  "pdd-accounts",
- "pdd-autopilot",
  "pdd-core",
+ "pdd-draw",
  "pdd-infra",
  "pdd-lint",
  "pdd-metrics",
- "pdd-product",
  "pdd-prove",
  "pdd-runtime",
  "pdd-setup",
  "regex",
+ "roxmltree",
  "serde",
  "serde_json",
  "tempfile",
@@ -892,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "pdd-core"
-version = "0.1.66"
+version = "0.2.3"
 dependencies = [
  "dirs",
  "hex",
@@ -905,14 +886,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "pdd-infra"
-version = "0.1.66"
+name = "pdd-draw"
+version = "0.2.3"
 dependencies = [
- "chrono",
+ "pdd-infra",
+ "regex",
+ "roxmltree",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
+name = "pdd-infra"
+version = "0.2.3"
+dependencies = [
  "dirs",
  "hex",
  "libc",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -924,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "pdd-lint"
-version = "0.1.66"
+version = "0.2.3"
 dependencies = [
  "libc",
  "pdd-core",
@@ -939,59 +931,34 @@ dependencies = [
 
 [[package]]
 name = "pdd-metrics"
-version = "0.1.66"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "dirs",
- "hex",
  "pdd-infra",
  "regex",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
-]
-
-[[package]]
-name = "pdd-product"
-version = "0.1.66"
-dependencies = [
- "chrono",
- "hex",
- "libc",
- "pdd-core",
- "pdd-infra",
- "pdd-lint",
- "pdd-setup",
- "percent-encoding",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "url",
- "uuid",
 ]
 
 [[package]]
 name = "pdd-prove"
-version = "0.1.66"
+version = "0.2.3"
 dependencies = [
  "libc",
  "pdd-core",
  "pdd-infra",
  "pdd-lint",
  "regex",
- "roxmltree",
  "serde",
  "serde_json",
  "tempfile",
- "toml",
 ]
 
 [[package]]
 name = "pdd-runtime"
-version = "0.1.66"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "dirs",
@@ -999,7 +966,6 @@ dependencies = [
  "libc",
  "pdd-core",
  "pdd-infra",
- "pdd-lint",
  "percent-encoding",
  "regex",
  "reqwest",
@@ -1013,30 +979,24 @@ dependencies = [
 
 [[package]]
 name = "pdd-setup"
-version = "0.1.66"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "dirs",
  "hex",
+ "pdd-accounts",
+ "pdd-core",
  "pdd-infra",
  "regex",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "pdd-validator"
-version = "0.1.66"
-dependencies = [
- "pdd-infra",
- "serde",
- "serde_json",
- "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

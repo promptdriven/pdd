@@ -1,6 +1,6 @@
 //! #3897: offline contract section links (`contract-anchor-missing`, with `--diff` reverse
 //! scope) and product boundary facts (`product-boundary-violation`,
-//! `boundary-contract-one-sided`, `world-key-undeclared`).
+//! `product-prompt-inventory-drift`).
 
 use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
 use serde_json::Value;
@@ -47,10 +47,7 @@ fn lint(root: &Path, diff: Option<Option<&str>>) -> (i32, Value, String) {
             json: true,
             diff,
             base_ref: None,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
         &mut out,
         &mut err,
@@ -182,7 +179,7 @@ fn plan(rows: &str, runs: &str) -> String {
     )
 }
 
-const ROWS: &str = "| phone | server | order_in | contracts/phone-server.md |\n| server | barista | ticket | contracts/server-barista.md |\n| server | browser | status page | contracts/status.md |\n";
+const ROWS: &str = "| phone | server | order_in | contracts/phone-server.md |\n| server | barista | ticket | Uses [order](../contracts/server-barista.md#order) on submit |\n| server | browser | status page | contracts/status.md |\n";
 
 fn deps(title: &str, links: &[&str]) -> String {
     let lines: Vec<String> = links.iter().map(|l| format!("- [Dep]({l})")).collect();
@@ -251,13 +248,10 @@ fn a_clean_multi_part_product_has_no_boundary_findings() {
     let dir = product_repo();
     let (rc, doc, _) = lint(dir.path(), None);
     assert_eq!(rc, 0, "{doc}");
-    for code in [
-        "product-boundary-violation",
-        "boundary-contract-one-sided",
-        "world-key-undeclared",
-    ] {
-        assert!(found(&doc, code).is_empty(), "{code}: {doc}");
-    }
+    assert!(
+        found(&doc, "product-boundary-violation").is_empty(),
+        "{doc}"
+    );
 }
 
 #[test]
@@ -339,42 +333,6 @@ fn wildcard_rows_and_outside_actors_are_handled() {
         found(&doc, "product-boundary-violation").is_empty(),
         "{doc}"
     );
-    assert!(
-        found(&doc, "boundary-contract-one-sided").is_empty(),
-        "{doc}"
-    );
-}
-
-#[test]
-fn a_contract_linked_by_only_one_side_of_its_row_is_reported() {
-    let dir = product_repo();
-    let root = dir.path();
-    // The phone stops linking the phone/server contract and the server prompt.
-    write(
-        root,
-        "prompts/phone/app.prompt.md",
-        &deps("App", &["../../contracts/world.md"]),
-    );
-    let (rc, doc, _) = lint(root, None);
-    assert_eq!(rc, 0, "{doc}");
-    assert_eq!(
-        found(&doc, "boundary-contract-one-sided"),
-        vec![("product/plan.md".to_string(), 6)],
-        "{doc}"
-    );
-    assert!(doc["warnings"].to_string().contains("no prompt in phone"));
-
-    // Linking the server prompt that links the contract is enough for the phone side.
-    write(
-        root,
-        "prompts/phone/app.prompt.md",
-        &deps("App", &["../server/orders.prompt.md"]),
-    );
-    let (_, doc, _) = lint(root, None);
-    assert!(
-        found(&doc, "boundary-contract-one-sided").is_empty(),
-        "{doc}"
-    );
 }
 
 #[test]
@@ -397,67 +355,85 @@ fn single_app_repos_get_no_boundary_findings() {
     assert_eq!(doc["warnings"], serde_json::json!([]), "{doc}");
 }
 
-// ---------- world-key-undeclared ----------
-
-const WORLD: &str = "# World\n\n| Key | What it holds | Writer | Readers | How it is written |\n|---|---|---|---|---|\n| orders | Orders | server | phone | Add. |\n| `tickets` | Tickets | barista | server | Add. |\n";
-
-fn binding(action: &str, pointer: &str) -> String {
-    format!(
-        r#"{{"action": "{action}", "world_pointer": "{pointer}", "key_argument_pointer": "/key", "value_argument_pointer": "/value", "item_key_pointer": null, "item_value_pointer": null, "result_template": {{"value": []}}, "result_value_pointer": "/value"}}"#
-    )
-}
-
 #[test]
-fn simulation_writes_to_undeclared_unseeded_world_keys_are_reported() {
+fn diff_editing_product_plan_keeps_untouched_legacy_prompts_out_of_scope() {
     let dir = product_repo();
     let root = dir.path();
-    write(root, "contracts/world.md", WORLD);
+    // Pre-existing legacy violation in untouched phone prompt (links barista directly).
     write(
         root,
-        "contracts/seed-world.json",
-        r#"{"orders": [], "tickets": [], "menu": []}"#,
+        "prompts/phone/app.prompt.md",
+        &deps(
+            "App",
+            &[
+                "../../contracts/phone-server.md",
+                "../barista/board.prompt.md",
+            ],
+        ),
     );
-    write(
-        root,
-        "user_stories/s01.md",
-        "# S01\n\n1. The server keeps an order.\n",
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "base"]);
+
+    // 1. Edit ONLY product/plan.md (adding a missing prompt under ## Prompts).
+    let updated_plan = format!(
+        "{}\n## Prompts\n\n- `prompts/phone/app.prompt.md`\n- `prompts/server/orders.prompt.md`\n- `prompts/barista/board.prompt.md`\n- `prompts/server/missing-new.prompt.md`\n",
+        plan(
+            ROWS,
+            "| Run | Part | Slice | Stories | Needs |\n|---|---|---|---|---|\n| s1 | server | 1 | S01 | plan PR |\n| s2 | barista | 1 | S02 | s1 |\n",
+        )
     );
-    let scenario = format!(
-        r#"{{
-  "entry_path": "prompts/server/orders.prompt.md",
-  "initial_world": {{"$seed": "contracts/seed-world.json", "local_cache": {{}}, "set": {{"/drafts": []}}}},
-  "simulation": {{
-    "orders.save": {},
-    "tickets.save": {},
-    "menu.save": {},
-    "cache.save": {},
-    "drafts.save": {},
-    "order.save": {},
-    "audit.write": {},
-    "whole.save": {}
-  }},
-  "steps": [{{"id": "a", "op": "main", "input": {{}}, "checks": {{"1": [["calls", "orders.save", "=", 0]]}}}}]
-}}
-"#,
-        binding("key-value.put", "/orders"),
-        binding("collection.merge", "/tickets/open"),
-        binding("key-value.put", "/menu"),
-        binding("key-value.put", "/local_cache"),
-        binding("blob.write", "/drafts"),
-        binding("key-value.put", "/order"),
-        binding("port.write", "/audit"),
-        binding("key-value.put", ""),
-    );
-    write(root, "tests/s01.json", &scenario);
-    let (_, doc, _) = lint(root, None);
-    // Only the typo `/order` is neither declared in world.md nor started by the scenario.
-    assert_eq!(
-        found(&doc, "world-key-undeclared"),
-        vec![("tests/s01.json".to_string(), 10)],
-        "{doc}"
-    );
+    write(root, "product/plan.md", &updated_plan);
+
+    let (rc, doc, _) = lint(root, Some(Some("main")));
+    assert_eq!(rc, 0, "warnings only: {doc}");
     assert!(
-        doc["warnings"].to_string().contains("\\\"order\\\""),
-        "{doc}"
+        found(&doc, "product-boundary-violation").is_empty(),
+        "editing product/plan.md under --diff must not flag untouched legacy prompts: {doc}"
+    );
+    assert_eq!(
+        found(&doc, "product-prompt-inventory-drift")
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect::<Vec<_>>(),
+        vec!["product/plan.md"],
+        "plan-level inventory drift on edited product/plan.md should still report: {doc}"
+    );
+
+    // 2. Also touch barista prompt with a cross-part violation; only the touched prompt reports.
+    write(
+        root,
+        "prompts/barista/board.prompt.md",
+        &deps(
+            "Board",
+            &[
+                "../../contracts/server-barista.md",
+                "../phone/app.prompt.md",
+            ],
+        ),
+    );
+    let (_, doc_touched, _) = lint(root, Some(Some("main")));
+    let touched_paths: Vec<String> = found(&doc_touched, "product-boundary-violation")
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(
+        touched_paths,
+        vec!["prompts/barista/board.prompt.md".to_string()],
+        "only touched prompt should report product-boundary-violation under --diff: {doc_touched}"
+    );
+
+    // 3. Full-repo lint still reports both prompts.
+    let (_, doc_full, _) = lint(root, None);
+    let full_paths: Vec<String> = found(&doc_full, "product-boundary-violation")
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(
+        full_paths,
+        vec![
+            "prompts/barista/board.prompt.md".to_string(),
+            "prompts/phone/app.prompt.md".to_string(),
+        ],
+        "full-repo lint should report both violations: {doc_full}"
     );
 }

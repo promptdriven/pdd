@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/argument-parser.prompt.md
+
 //! CLI argument parser matching `prompts/cli/argument-parser.prompt.md`.
 
 use crate::catalog::{
@@ -9,7 +11,6 @@ use std::sync::OnceLock;
 
 const HELP_WORDS: &[&str] = &["--help", "-h", "-help"];
 const DIRECT_TRAILING_OPTIONS: &[&str] = &[
-    "--agent",
     "--tab",
     "--new",
     "--fresh",
@@ -28,11 +29,14 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--maintenance-timeout",
     "--fail-fast",
     "--no-open",
+    "--direct",
     "--stop",
-    "--app-map",
     "--no-wait",
 ];
 const DIRECT_SESSION_CONTROL_OPTIONS: &[&str] = &["--stop", "--save-last", "--product"];
+/// Removed `pdd run` options that were read after a prompt file, each with one value. After the
+/// file they say no instead of reaching the program as arguments.
+const RETIRED_DIRECT_TRAILING_OPTIONS: &[&str] = &["--agent", "--app-map"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandInputError {
@@ -115,6 +119,11 @@ fn sanitize_token(word: &str) -> String {
 }
 
 fn fail_unknown_option(route: &RouteSpec, word: &str) -> CommandInputError {
+    if route.prefix == ["test"] && word == "--bind-criteria" {
+        return CommandInputError::new(
+            "--bind-criteria was removed. Run pdd migrate instead.".to_string(),
+        );
+    }
     if route.prefix.is_empty() || route.prefix[0].starts_with('-') {
         return fail();
     }
@@ -132,6 +141,10 @@ fn explicit_routes_sorted() -> Vec<&'static RouteSpec> {
         .collect();
     list.sort_by_key(|a| std::cmp::Reverse(a.prefix.len()));
     list
+}
+
+fn run_route() -> Option<&'static RouteSpec> {
+    public_command_routes().iter().find(|r| r.id == "run")
 }
 
 fn direct_route() -> Option<&'static RouteSpec> {
@@ -260,7 +273,6 @@ fn help_for(words: &[String], show_all: bool) -> Result<ParsedPlan, CommandInput
 }
 
 fn valid_option_value(spec: &OptionSpec, value: Option<&str>) -> bool {
-    static INT_RE: OnceLock<Regex> = OnceLock::new();
     static UUID_RE: OnceLock<Regex> = OnceLock::new();
     static BATCH_RE: OnceLock<Regex> = OnceLock::new();
 
@@ -269,8 +281,9 @@ fn valid_option_value(spec: &OptionSpec, value: Option<&str>) -> bool {
     };
     match spec.kind {
         OptionKind::Integer { min, max } => {
-            let re = INT_RE.get_or_init(|| Regex::new(r"^(?:0|[1-9][0-9]{0,5})$").expect("re"));
-            re.is_match(val) && val.parse::<i64>().is_ok_and(|n| n >= min && n <= max)
+            val.bytes().all(|byte| byte.is_ascii_digit())
+                && (val == "0" || !val.starts_with('0'))
+                && val.parse::<i64>().is_ok_and(|n| n >= min && n <= max)
         }
         OptionKind::Uuid => UUID_RE
             .get_or_init(|| {
@@ -322,11 +335,14 @@ fn consume_option(
             options.insert(word.clone(), OptionValue::Flag);
             Ok(Some(index))
         }
-        OptionKind::OptionalInteger { min, max, default } => {
+        OptionKind::OptionalInteger { min, max } => {
             let next = words.get(index + 1).map(String::as_str);
             if let Some(n_str) =
                 next.filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             {
+                if n_str.len() > 1 && n_str.starts_with('0') {
+                    return if speculative { Ok(None) } else { Err(fail()) };
+                }
                 let Ok(n) = n_str.parse::<i64>() else {
                     return if speculative { Ok(None) } else { Err(fail()) };
                 };
@@ -336,7 +352,7 @@ fn consume_option(
                 options.insert(word.clone(), OptionValue::Text(n_str.to_string()));
                 Ok(Some(index + 1))
             } else {
-                options.insert(word.clone(), OptionValue::Text(default.to_string()));
+                options.insert(word.clone(), OptionValue::Flag);
                 Ok(Some(index))
             }
         }
@@ -389,11 +405,37 @@ fn is_direct_prompt_target(word: &str) -> bool {
         .is_some_and(|stem| !stem.trim().is_empty())
 }
 
-fn is_direct_app_map_target(word: &str) -> bool {
+fn is_retired_app_map_target(word: &str) -> bool {
     if word.is_empty() || word.starts_with('-') {
         return false;
     }
     word.rsplit(['/', '\\']).next().unwrap_or(word) == "app-map.json"
+}
+
+fn fail_removed_app_map() -> CommandInputError {
+    CommandInputError::new(
+        "app-map.json was removed. Run a .prompt.md file, Story, or `.` instead.",
+    )
+}
+
+/// True when the optional-integer option at `index` (such as `--serve`) is followed by digits that
+/// it refuses: a leading zero or a number outside its range, such as `--serve 070`.
+fn has_refused_optional_integer(route: &RouteSpec, words: &[String], index: usize) -> bool {
+    let Some(option) = route.options.iter().find(|o| o.name == words[index]) else {
+        return false;
+    };
+    let OptionKind::OptionalInteger { min, max } = option.kind else {
+        return false;
+    };
+    words
+        .get(index + 1)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .is_some_and(|digits| {
+            (digits.len() > 1 && digits.starts_with('0'))
+                || !digits
+                    .parse::<i64>()
+                    .is_ok_and(|n| (min..=max).contains(&n))
+        })
 }
 
 fn parse_direct_file(
@@ -401,9 +443,9 @@ fn parse_direct_file(
     file: &str,
     tail: &[String],
     prefix_options: BTreeMap<String, OptionValue>,
-) -> ParsedPlan {
+) -> Result<ParsedPlan, CommandInputError> {
     if tail.is_empty() {
-        return ParsedPlan {
+        return Ok(ParsedPlan {
             command_id: direct.id.to_string(),
             local: direct.local.to_string(),
             operands: vec![file.to_string()],
@@ -411,12 +453,12 @@ fn parse_direct_file(
             help_prefix: Vec::new(),
             topic: None,
             show_all: false,
-        };
+        });
     }
     if tail[0] == "--" {
         let mut operands = vec![file.to_string()];
         operands.extend_from_slice(&tail[1..]);
-        return ParsedPlan {
+        return Ok(ParsedPlan {
             command_id: direct.id.to_string(),
             local: direct.local.to_string(),
             operands,
@@ -424,14 +466,22 @@ fn parse_direct_file(
             help_prefix: Vec::new(),
             topic: None,
             show_all: false,
-        };
+        });
     }
     let trailing_set: HashSet<&str> = DIRECT_TRAILING_OPTIONS.iter().copied().collect();
     let mut trailing = BTreeMap::new();
     let mut all_trailing = true;
+    // A removed option or a refused `--serve` port only says no when every trailing word is a
+    // pdd option; any program word keeps the whole tail as program arguments.
+    let mut refused = None;
     let mut i = 0usize;
     while i < tail.len() {
         let word = &tail[i];
+        if RETIRED_DIRECT_TRAILING_OPTIONS.contains(&word.as_str()) {
+            refused.get_or_insert_with(|| fail_unknown_option(direct, word));
+            i += 2;
+            continue;
+        }
         if !word.starts_with('-')
             || !trailing_set.contains(word.as_str())
             || prefix_options.contains_key(word)
@@ -439,6 +489,11 @@ fn parse_direct_file(
         {
             all_trailing = false;
             break;
+        }
+        if has_refused_optional_integer(direct, tail, i) {
+            refused.get_or_insert_with(fail);
+            i += 2;
+            continue;
         }
         match consume_option(direct, &mut trailing, tail, i, true) {
             Ok(Some(next_idx)) => i = next_idx + 1,
@@ -449,9 +504,12 @@ fn parse_direct_file(
         }
     }
     if all_trailing {
+        if let Some(err) = refused {
+            return Err(err);
+        }
         let mut merged = prefix_options;
         merged.extend(trailing);
-        return ParsedPlan {
+        return Ok(ParsedPlan {
             command_id: direct.id.to_string(),
             local: direct.local.to_string(),
             operands: vec![file.to_string()],
@@ -459,11 +517,11 @@ fn parse_direct_file(
             help_prefix: Vec::new(),
             topic: None,
             show_all: false,
-        };
+        });
     }
     let mut operands = vec![file.to_string()];
     operands.extend_from_slice(tail);
-    ParsedPlan {
+    Ok(ParsedPlan {
         command_id: direct.id.to_string(),
         local: direct.local.to_string(),
         operands,
@@ -471,7 +529,7 @@ fn parse_direct_file(
         help_prefix: Vec::new(),
         topic: None,
         show_all: false,
-    }
+    })
 }
 
 fn parse_direct_tail(
@@ -482,14 +540,34 @@ fn parse_direct_tail(
 ) -> Result<ParsedPlan, CommandInputError> {
     let mut options = initial_options;
     let mut operands = Vec::new();
+    let mut operands_before_sep = 0usize;
     let mut literal = false;
     let mut help_requested = false;
+    let mut help_show_all = false;
     let mut index = 0usize;
     while index < words.len() {
         let word = &words[index];
-        if !literal && index + 1 == words.len() && HELP_WORDS.contains(&word.as_str()) {
+        if !literal && HELP_WORDS.contains(&word.as_str()) {
+            if index + 1 == words.len() {
+                help_requested = true;
+                index += 1;
+                continue;
+            }
+            if index + 2 == words.len() && words[index + 1] == "--all" {
+                help_requested = true;
+                help_show_all = true;
+                index += 2;
+                continue;
+            }
+        }
+        if !literal
+            && word == "--all"
+            && index + 2 == words.len()
+            && HELP_WORDS.contains(&words[index + 1].as_str())
+        {
             help_requested = true;
-            index += 1;
+            help_show_all = true;
+            index += 2;
             continue;
         }
         if word == "--" && max_operands > 0 && !literal {
@@ -501,15 +579,23 @@ fn parse_direct_tail(
             index =
                 consume_option(direct, &mut options, words, index, false)?.ok_or_else(fail)? + 1;
         } else {
+            if !literal {
+                operands_before_sep += 1;
+            }
             operands.push(word.clone());
             index += 1;
         }
     }
-    if operands.len() > max_operands {
+    if operands_before_sep > max_operands {
         return Err(fail());
     }
     if help_requested {
-        return Ok(help_plan(&[".".to_string()], None));
+        let help_prefix = if direct.prefix.is_empty() {
+            vec![".".to_string()]
+        } else {
+            direct.prefix.iter().map(|s| (*s).to_string()).collect()
+        };
+        return Ok(help_plan_ext(&help_prefix, None, help_show_all));
     }
     Ok(ParsedPlan {
         command_id: direct.id.to_string(),
@@ -522,6 +608,56 @@ fn parse_direct_tail(
     })
 }
 
+fn parse_run_subcommand<F>(
+    run_spec: &'static RouteSpec,
+    rest: &[String],
+    resolve_target: &F,
+) -> Result<ParsedPlan, CommandInputError>
+where
+    F: Fn(&str) -> Option<ResolvedDirectTarget>,
+{
+    let run_prefix = vec!["run".to_string()];
+    if rest.is_empty() {
+        return Ok(help_plan(&run_prefix, None));
+    }
+    if HELP_WORDS.contains(&rest[0].as_str()) {
+        let show_all = rest.get(1).map(String::as_str) == Some("--all");
+        return Ok(help_plan_ext(&run_prefix, None, show_all));
+    }
+    if rest.len() == 2 && rest[0] == "--all" && HELP_WORDS.contains(&rest[1].as_str()) {
+        return Ok(help_plan_ext(&run_prefix, None, true));
+    }
+    if is_retired_app_map_target(&rest[0]) {
+        return Err(fail_removed_app_map());
+    }
+    if is_direct_prompt_target(&rest[0]) {
+        return parse_direct_file(run_spec, &rest[0], &rest[1..], BTreeMap::new());
+    }
+    if rest[0] == "." {
+        if rest.len() == 3
+            && ((HELP_WORDS.contains(&rest[1].as_str()) && rest[2] == "--all")
+                || (rest[1] == "--all" && HELP_WORDS.contains(&rest[2].as_str())))
+        {
+            return Ok(help_plan_ext(&run_prefix, None, true));
+        }
+        return parse_direct_tail(run_spec, &rest[1..], BTreeMap::new(), 0);
+    }
+    if rest[0].starts_with('-') {
+        return parse_direct_leading_options(run_spec, rest, resolve_target);
+    }
+    if let Some(resolved) = resolve_target(&rest[0]) {
+        if resolved.kind == "prompt" {
+            return parse_direct_file(run_spec, &resolved.operand, &rest[1..], BTreeMap::new());
+        }
+        if resolved.kind == "story" {
+            let mut words = vec![resolved.operand];
+            words.extend_from_slice(&rest[1..]);
+            return parse_direct_tail(run_spec, &words, BTreeMap::new(), 1);
+        }
+    }
+    parse_direct_tail(run_spec, rest, BTreeMap::new(), 1)
+}
+
 fn parse_direct_leading_options<F>(
     direct: &RouteSpec,
     argv: &[String],
@@ -530,15 +666,25 @@ fn parse_direct_leading_options<F>(
 where
     F: Fn(&str) -> Option<ResolvedDirectTarget>,
 {
+    let help_prefix = if direct.prefix.is_empty() {
+        vec![".".to_string()]
+    } else {
+        direct.prefix.iter().map(|s| (*s).to_string()).collect()
+    };
+    if HELP_WORDS.contains(&argv[0].as_str()) {
+        let show_all = argv.get(1).map(String::as_str) == Some("--all");
+        return Ok(help_plan_ext(&help_prefix, None, show_all));
+    }
     if !direct.options.iter().any(|o| o.name == argv[0]) {
-        return Err(fail());
+        return Err(fail_unknown_option(direct, &argv[0]));
     }
     let mut prefix_options = BTreeMap::new();
     let mut index = 0usize;
     while index < argv.len() && argv[index].starts_with('-') {
         let word = &argv[index];
-        if index + 1 == argv.len() && HELP_WORDS.contains(&word.as_str()) {
-            return Ok(help_plan(&[".".to_string()], None));
+        if HELP_WORDS.contains(&word.as_str()) {
+            let show_all = argv.get(index + 1).map(String::as_str) == Some("--all");
+            return Ok(help_plan_ext(&help_prefix, None, show_all));
         }
         if word == "--" {
             break;
@@ -558,6 +704,9 @@ where
         });
     }
     let next = &argv[index];
+    if next != "--" && is_retired_app_map_target(next) {
+        return Err(fail_removed_app_map());
+    }
     let session_control = DIRECT_SESSION_CONTROL_OPTIONS
         .iter()
         .any(|flag| prefix_options.contains_key(*flag));
@@ -565,15 +714,7 @@ where
         return parse_direct_tail(direct, &argv[index..], prefix_options, 1);
     }
     if next != "--" && is_direct_prompt_target(next) {
-        return Ok(parse_direct_file(
-            direct,
-            next,
-            &argv[index + 1..],
-            prefix_options,
-        ));
-    }
-    if next != "--" && is_direct_app_map_target(next) {
-        return parse_direct_tail(direct, &argv[index..], prefix_options, 1);
+        return parse_direct_file(direct, next, &argv[index + 1..], prefix_options);
     }
     if next == "." {
         return parse_direct_tail(direct, &argv[index + 1..], prefix_options, 0);
@@ -581,12 +722,12 @@ where
     if next != "--" {
         if let Some(resolved) = resolve_target(next) {
             if resolved.kind == "prompt" {
-                return Ok(parse_direct_file(
+                return parse_direct_file(
                     direct,
                     &resolved.operand,
                     &argv[index + 1..],
                     prefix_options,
-                ));
+                );
             }
             if resolved.kind == "story" {
                 let mut words = vec![resolved.operand];
@@ -629,7 +770,7 @@ fn parse_route(
     let last_is_text = route
         .operands
         .last()
-        .is_some_and(|op| op.ty == OperandType::Text);
+        .is_some_and(|op| matches!(op.ty, OperandType::Text | OperandType::TextWithChoices(_)));
     let mut index = 0usize;
     while index < words.len() {
         let word = &words[index];
@@ -662,7 +803,7 @@ fn parse_route(
     for (idx, word) in operands.iter().enumerate() {
         let spec = &route.operands[idx.min(route.operands.len() - 1)];
         let valid = match spec.ty {
-            OperandType::Text => true,
+            OperandType::Text | OperandType::TextWithChoices(_) => true,
             OperandType::Issue => issue_re.is_match(word),
             OperandType::Choice(choices) => choices.contains(&word.as_str()),
         };
@@ -739,6 +880,12 @@ where
         return help_for(tail, false);
     }
 
+    if argv[0] == "run" {
+        if let Some(run_spec) = run_route() {
+            return parse_run_subcommand(run_spec, &argv[1..], &resolve_target);
+        }
+    }
+
     let matched = find_route(&argv);
     if let Some(route) = matched.filter(|r| r.local == "tool") {
         return parse_route(route, &argv[route.prefix.len()..], false, false);
@@ -770,9 +917,9 @@ where
             .any(|c| c.prefix.first().copied() == Some(argv[0].as_str()))
     {
         let passthrough_text = matched.is_some_and(|r| {
-            r.operands
-                .last()
-                .is_some_and(|op| op.ty == OperandType::Text)
+            r.operands.last().is_some_and(|op| {
+                matches!(op.ty, OperandType::Text | OperandType::TextWithChoices(_))
+            })
         }) && argv.iter().any(|w| w == "--");
         if !passthrough_text
             && argv.len() >= 2
@@ -809,7 +956,7 @@ where
             return parse_route(r, &argv[r.prefix.len()..], true, false);
         }
         let Some(route) = matched else {
-            if argv.len() == 1 && matches!(argv[0].as_str(), "product" | "jit") {
+            if argv.len() == 1 && argv[0].as_str() == "jit" {
                 return Ok(help_plan(&[argv[0].clone()], None));
             }
             return Err(fail());
@@ -818,16 +965,11 @@ where
     }
 
     if let Some(direct) = direct_route() {
-        if is_direct_prompt_target(&argv[0]) {
-            return Ok(parse_direct_file(
-                direct,
-                &argv[0],
-                &argv[1..],
-                BTreeMap::new(),
-            ));
+        if is_retired_app_map_target(&argv[0]) {
+            return Err(fail_removed_app_map());
         }
-        if is_direct_app_map_target(&argv[0]) {
-            return parse_direct_tail(direct, &argv, BTreeMap::new(), 1);
+        if is_direct_prompt_target(&argv[0]) {
+            return parse_direct_file(direct, &argv[0], &argv[1..], BTreeMap::new());
         }
         if argv[0] == "." {
             if argv.len() == 3
@@ -843,12 +985,7 @@ where
         }
         if let Some(resolved) = resolve_target(&argv[0]) {
             if resolved.kind == "prompt" {
-                return Ok(parse_direct_file(
-                    direct,
-                    &resolved.operand,
-                    &argv[1..],
-                    BTreeMap::new(),
-                ));
+                return parse_direct_file(direct, &resolved.operand, &argv[1..], BTreeMap::new());
             }
             if resolved.kind == "story" {
                 let mut words = vec![resolved.operand];

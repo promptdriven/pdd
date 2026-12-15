@@ -1,13 +1,48 @@
 {
   "verify": {
     "test": "cargo test --locked --workspace",
-    "paths": [
+    "checks": [
       {
-        "id": "rust-workspace",
-        "name": "Rust workspace library tests",
-        "when": ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"],
-        "needs": ["cargo"],
-        "run": "cargo test --locked --workspace --lib"
+        "id": "verification-records",
+        "name": "Verification records and status CLI flow",
+        "when": [
+          ".pdd/.gitignore",
+          "crates/pdd-core/src/verification_records.rs",
+          "crates/pdd-core/src/status.rs",
+          "crates/pdd-core/src/ownership/**",
+          "crates/pdd-infra/src/project_ignore.rs",
+          "crates/pdd-infra/src/fs_safe.rs",
+          "crates/pdd-runtime/src/bridge.rs",
+          "crates/pdd-runtime/src/bridge/**",
+          "crates/pdd-runtime/src/compiled_test.rs",
+          "crates/pdd-runtime/src/compiled_test/target_both.rs",
+          "crates/pdd-setup/src/project.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli_2.rs",
+          "crates/pdd-cli/tests/parity/verification_records.rs",
+          "crates/pdd-infra/src/test_paths.rs",
+          "runtime-jit/runtime-runner.mjs",
+          "contracts/verification-records.md",
+          "prompts/cli/verification-records.prompt.md",
+          "test/runtime/verification-records.json",
+          "user_stories/verification-records.md"
+        ],
+        "needs": ["cargo", "node", "python3"],
+        "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli verification_records && cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 pd_lf_reruns_only_the_last_failed_story_and_refuses_fresh"
+      },
+      {
+        "id": "affected-story-cli",
+        "name": "Affected Story CLI selection and runtime dispatch",
+        "when": [
+          "crates/pdd-cli/src/catalog/**",
+          "crates/pdd-cli/src/dispatch/authoring.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli.rs",
+          "crates/pdd-runtime/src/bridge.rs",
+          "runtime-jit/runtime-runner.mjs",
+          "test/affected-checks/**"
+        ],
+        "needs": ["cargo", "git", "node", "npm"],
+        "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli affected"
       },
       {
         "id": "pdd-accounts-wrappers",
@@ -24,10 +59,11 @@
           "test/client-jit-host.test.mjs",
           "test/client-jit-host.formal.test.mjs",
           "test/helpers/client-jit-repo.mjs",
-          "test/runtime/client-jit-host.json",
+          "test/fixtures/client-jit-host.json",
           "scripts/prove-client-jit.mjs"
         ],
         "needs": ["node", "python3"],
+        "tier": "local-live",
         "run": "node --test test/client-jit-host.test.mjs test/client-jit-host.formal.test.mjs"
       },
       {
@@ -46,6 +82,26 @@
         ],
         "needs": ["node", "npm"],
         "run": "npm run test:tooling"
+      },
+      {
+        "id": "prompt-cards-and-lint",
+        "name": "Prompt SVG cards and offline PDD lint",
+        "when": [
+          ".pdd/cards/**",
+          ".gitattributes",
+          "prompts/**",
+          "examples/**",
+          "contracts/**",
+          "product/**",
+          "user_stories/**",
+          "test/runtime/**",
+          "crates/pdd-draw/**",
+          "crates/pdd-lint/**",
+          "scripts/check-prompt-cards.mjs",
+          "pdd.json"
+        ],
+        "needs": ["cargo", "node"],
+        "run": "node scripts/check-prompt-cards.mjs"
       }
     ]
   }

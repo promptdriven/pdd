@@ -1,20 +1,28 @@
 // Prompt: prompts/cli/project-setup.prompt.md
 
-use pdd_infra::fs_safe::read_json_object_quiet;
-use pdd_infra::fs_safe::{open_options_mode, set_unix_mode};
+use pdd_core::test_runner::detect_repo_test_command;
+use pdd_infra::fs_safe::open_options_mode;
 use pdd_infra::git::git_root;
+use pdd_infra::project_ignore::{upgrade_project_ignore, IgnoreUpgrade};
+use pdd_infra::subprocess::lookup_env_ci;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod global_file;
+
 const START: &str = "<!-- pdd:start -->";
 const END: &str = "<!-- pdd:end -->";
 
+const GITATTRIBUTES_PROMPT_SVG_RULE: &str = "*.prompt.svg linguist-generated=true eol=lf";
+
 pub const PDD_BLOCK: &str = concat!(
     "<!-- pdd:start -->\n",
-    "In ordinary coding-agent chats, start new features and behavior changes in Prompt Space. Author or update the owning English `.prompt.md` and Story cases. Run `pdd lint` and the applicable prompt checks or preview, show the results, and wait for the user's approval before writing implementation code. If checks fail or are unavailable, stop and report what is blocked unless the user explicitly opts out.\n",
-    "After approval, move into Code Space. Verify the implementation against the same Story cases and repository checks. Follow the installed `pdd` skill as the canonical workflow. Invoke `$pdd` in Codex or `/pdd` in Claude Code, Gemini, and Antigravity.\n",
+    "Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.\n",
+    "Author or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\n",
+    "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\n",
+    "Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).\n",
     "<!-- pdd:end -->",
 );
 
@@ -40,6 +48,8 @@ pub struct InitProjectOutcome {
     pub files: Vec<PathBuf>,
     pub updated_files: Vec<PathBuf>,
     pub changed: bool,
+    pub gitattributes_changed: bool,
+    pub project_ignore: IgnoreUpgrade,
     pub language: Option<String>,
     pub test_command: Option<String>,
 }
@@ -53,92 +63,28 @@ pub fn detect_project_stack(root: &Path) -> ProjectStack {
     }
     let has = |name: &str| root.join(name).exists();
 
-    if has("package.json") {
-        let pkg = read_json_object_quiet(&root.join("package.json"));
-        let raw_test = pkg
-            .as_ref()
-            .and_then(|o| o.get("scripts"))
-            .and_then(|s| s.as_object())
-            .and_then(|s| s.get("test"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        let has_real_test =
-            !raw_test.is_empty() && !raw_test.to_ascii_lowercase().contains("no test specified");
-        let pm = if has("pnpm-lock.yaml") {
-            "pnpm"
-        } else if has("yarn.lock") {
-            "yarn"
-        } else if has("bun.lock") || has("bun.lockb") {
-            "bun"
-        } else {
-            "npm"
-        };
-        let language = if has("tsconfig.json") {
+    let language = if has("package.json") {
+        Some(if has("tsconfig.json") {
             "typescript"
         } else {
             "javascript"
-        };
-        return ProjectStack {
-            language: Some(language.to_string()),
-            test_command: has_real_test.then(|| format!("{pm} test")),
-        };
-    }
-
-    if has("pyproject.toml") || has("pytest.ini") || has("setup.py") {
-        let cmd = if has("uv.lock") {
-            "uv run pytest"
-        } else {
-            "pytest"
-        };
-        return ProjectStack {
-            language: Some("python".to_string()),
-            test_command: Some(cmd.to_string()),
-        };
-    }
-    if has("go.mod") {
-        return ProjectStack {
-            language: Some("go".to_string()),
-            test_command: Some("go test ./...".to_string()),
-        };
-    }
-    if has("Cargo.toml") {
-        return ProjectStack {
-            language: Some("rust".to_string()),
-            test_command: Some("cargo test".to_string()),
-        };
-    }
-    if has("Gemfile") {
-        let cmd = if has(".rspec") {
-            "bundle exec rspec"
-        } else {
-            "bundle exec rake test"
-        };
-        return ProjectStack {
-            language: Some("ruby".to_string()),
-            test_command: Some(cmd.to_string()),
-        };
-    }
-    if has("pom.xml") {
-        return ProjectStack {
-            language: Some("java".to_string()),
-            test_command: Some("mvn test".to_string()),
-        };
-    }
-    if has("build.gradle") || has("build.gradle.kts") {
-        let cmd = if has("gradlew") {
-            "./gradlew test"
-        } else {
-            "gradle test"
-        };
-        return ProjectStack {
-            language: Some("java".to_string()),
-            test_command: Some(cmd.to_string()),
-        };
-    }
+        })
+    } else if has("pyproject.toml") || has("pytest.ini") || has("setup.py") {
+        Some("python")
+    } else if has("go.mod") {
+        Some("go")
+    } else if has("Cargo.toml") {
+        Some("rust")
+    } else if has("Gemfile") {
+        Some("ruby")
+    } else if has("pom.xml") || has("build.gradle") || has("build.gradle.kts") {
+        Some("java")
+    } else {
+        None
+    };
     ProjectStack {
-        language: None,
-        test_command: None,
+        language: language.map(String::from),
+        test_command: detect_repo_test_command(root),
     }
 }
 
@@ -213,7 +159,13 @@ fn write_atomic_regular(file: &Path, content: &[u8], mode: u32) -> Result<(), St
     })?;
     let res = (|| -> std::io::Result<()> {
         f.write_all(content)?;
-        set_unix_mode(&tmp, mode)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
         drop(f);
         fs::rename(&tmp, file)
     })();
@@ -224,8 +176,8 @@ fn write_atomic_regular(file: &Path, content: &[u8], mode: u32) -> Result<(), St
 }
 
 fn detect_claude_code(env: &BTreeMap<String, String>) -> bool {
-    let home = env
-        .get("HOME")
+    let home = lookup_env_ci(env, "HOME")
+        .or_else(|| lookup_env_ci(env, "USERPROFILE"))
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::home_dir)
@@ -265,6 +217,10 @@ fn metadata_mode(meta: &fs::Metadata) -> u32 {
 }
 
 fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> {
+    instruction_content(old).ok_or_else(|| marker_error(file))
+}
+
+fn instruction_content(old: &[u8]) -> Option<Vec<u8>> {
     let mut start = None;
     let mut end = None;
     let mut offset = 0;
@@ -281,7 +237,7 @@ fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> 
             false
         };
         if duplicate {
-            return Err(marker_error(file));
+            return None;
         }
         offset += raw_line.len();
     }
@@ -314,9 +270,9 @@ fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> 
             text.extend(block.as_bytes());
             text.extend(&old[end..]);
         }
-        _ => return Err(marker_error(file)),
+        _ => return None,
     }
-    Ok(text)
+    Some(text)
 }
 
 fn marker_error(file: &Path) -> String {
@@ -497,6 +453,74 @@ pub fn setup_project(cwd: &Path) -> Result<SetupProjectOutcome, String> {
     setup_project_with_env(cwd, &env)
 }
 
+fn plan_gitattributes_content(old: &[u8]) -> Vec<u8> {
+    let missing_rules = [
+        ("*.prompt.svg", GITATTRIBUTES_PROMPT_SVG_RULE),
+        (
+            ".pdd/cards/**",
+            ".pdd/cards/** linguist-generated=true eol=lf",
+        ),
+    ]
+    .into_iter()
+    .filter(|(pattern, _)| {
+        !old.split(|&b| b == b'\n')
+            .filter_map(|line| std::str::from_utf8(line).ok())
+            .any(|line| {
+                let mut parts = line.split_whitespace();
+                parts.next() == Some(pattern)
+                    && parts.any(|attr| {
+                        matches!(attr, "linguist-generated=true" | "linguist-generated")
+                    })
+            })
+    })
+    .map(|(_, rule)| rule)
+    .collect::<Vec<_>>();
+    if missing_rules.is_empty() {
+        return old.to_vec();
+    }
+    let complete_crlf = old.ends_with(b"\r");
+    let eol = if complete_crlf || old.windows(2).any(|pair| pair == b"\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut text = Vec::with_capacity(old.len() + GITATTRIBUTES_PROMPT_SVG_RULE.len() + 4);
+    text.extend_from_slice(old);
+    if !old.is_empty() {
+        if complete_crlf {
+            text.push(b'\n');
+        } else if !old.ends_with(b"\n") {
+            text.extend_from_slice(eol.as_bytes());
+        }
+    }
+    for rule in missing_rules {
+        text.extend_from_slice(rule.as_bytes());
+        text.extend_from_slice(eol.as_bytes());
+    }
+    text
+}
+
+fn plan_gitattributes(root: &Path) -> Result<InstructionTarget, String> {
+    let canonical_root =
+        fs::canonicalize(root).map_err(|err| format!("{}: {err}", root.display()))?;
+    let file = canonical_root.join(".gitattributes");
+    let entry = entry_metadata(&file)?;
+    let (path, metadata) = resolve_target(&file, &canonical_root, entry.as_ref())?;
+    let old = if metadata.is_some() {
+        fs::read(&path).map_err(|err| target_error(&path, &format!("cannot read target: {err}")))?
+    } else {
+        Vec::new()
+    };
+    let content = plan_gitattributes_content(&old);
+    let state = metadata.as_ref().map(FileSnapshot::from_metadata);
+    Ok(InstructionTarget {
+        path,
+        state,
+        old,
+        content,
+    })
+}
+
 pub fn init_project_with_env(
     cwd: &Path,
     env: &BTreeMap<String, String>,
@@ -504,7 +528,15 @@ pub fn init_project_with_env(
     let repo_root = git_root(cwd);
     let in_git = repo_root.is_some();
     let root = repo_root.unwrap_or_else(|| cwd.to_path_buf());
-    let setup = setup_project_with_env(&root, env)?;
+    let plan = plan_project(&root, env)?;
+    let gitattributes = plan_gitattributes(&root)?;
+    let setup = plan.write()?;
+    let gitattributes_changed = gitattributes.old != gitattributes.content;
+    if gitattributes_changed {
+        let mode = gitattributes.state.map_or(0o644, |state| state.mode);
+        write_atomic_regular(&gitattributes.path, &gitattributes.content, mode)?;
+    }
+    let project_ignore = upgrade_project_ignore(&root)?;
     let stack = detect_project_stack(&root);
     Ok(InitProjectOutcome {
         root,
@@ -512,7 +544,9 @@ pub fn init_project_with_env(
         file: setup.file,
         files: setup.files,
         updated_files: setup.updated_files,
-        changed: setup.changed,
+        changed: setup.changed || gitattributes_changed || project_ignore == IgnoreUpgrade::Updated,
+        gitattributes_changed,
+        project_ignore,
         language: stack.language,
         test_command: stack.test_command,
     })
@@ -521,4 +555,89 @@ pub fn init_project_with_env(
 pub fn init_project(cwd: &Path) -> Result<InitProjectOutcome, String> {
     let env: BTreeMap<String, String> = std::env::vars().collect();
     init_project_with_env(cwd, &env)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalPromptSpaceOutcome {
+    pub updated_files: Vec<PathBuf>,
+    pub unchanged_files: Vec<PathBuf>,
+    pub errors: Vec<GlobalInstructionError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalInstructionError {
+    pub path: PathBuf,
+    pub reason: String,
+    pub fix: &'static str,
+}
+
+/// Resolve the global user-level instruction files strictly for detected coding agents.
+///
+/// Mapping:
+/// - `codex` -> `$CODEX_HOME/AGENTS.md` (when absolute) or `<home>/.codex/AGENTS.md`
+/// - `claude` -> `$CLAUDE_CONFIG_DIR/CLAUDE.md` (when absolute) or `<home>/.claude/CLAUDE.md`
+/// - `gemini` / `agy` -> `<home>/.gemini/GEMINI.md`
+pub fn global_prompt_space_targets(
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    detected_agents: &[&str],
+) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    let codex_home = crate::skills::parse_abs_env_path(env, "CODEX_HOME");
+    let claude_config_dir = crate::skills::parse_abs_env_path(env, "CLAUDE_CONFIG_DIR");
+    let has_home = !home.as_os_str().is_empty();
+
+    let mut push_unique = |path: PathBuf| {
+        if seen.insert(path.clone()) {
+            targets.push(path);
+        }
+    };
+
+    for &agent in detected_agents {
+        match agent {
+            "codex" => {
+                if let Some(ref ch) = codex_home {
+                    push_unique(ch.join("AGENTS.md"));
+                } else if has_home {
+                    push_unique(home.join(".codex").join("AGENTS.md"));
+                }
+            }
+            "claude" => {
+                if let Some(ref cc) = claude_config_dir {
+                    push_unique(cc.join("CLAUDE.md"));
+                } else if has_home {
+                    push_unique(home.join(".claude").join("CLAUDE.md"));
+                }
+            }
+            "gemini" | "agy" if has_home => {
+                push_unique(home.join(".gemini").join("GEMINI.md"));
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
+/// Insert or update the block independently for each detected agent.
+pub fn apply_global_prompt_space_default(
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    detected_agents: &[&str],
+) -> GlobalPromptSpaceOutcome {
+    let mut outcome = GlobalPromptSpaceOutcome {
+        updated_files: Vec::new(),
+        unchanged_files: Vec::new(),
+        errors: Vec::new(),
+    };
+    for path in global_prompt_space_targets(home, env, detected_agents) {
+        match global_file::update(&path) {
+            Ok(true) => outcome.updated_files.push(path),
+            Ok(false) => outcome.unchanged_files.push(path),
+            Err((reason, fix)) => outcome
+                .errors
+                .push(GlobalInstructionError { path, reason, fix }),
+        }
+    }
+    outcome
 }

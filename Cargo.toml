@@ -3,20 +3,18 @@ resolver = "2"
 members = [
     "crates/pdd-infra",
     "crates/pdd-core",
+    "crates/pdd-draw",
     "crates/pdd-lint",
     "crates/pdd-setup",
-    "crates/pdd-product",
     "crates/pdd-prove",
     "crates/pdd-runtime",
     "crates/pdd-accounts",
-    "crates/pdd-validator",
     "crates/pdd-metrics",
-    "crates/pdd-autopilot",
     "crates/pdd-cli",
 ]
 
 [workspace.package]
-version = "0.1.66"
+version = "0.2.3"
 edition = "2021"
 license = "MIT"
 
