@@ -18,6 +18,5 @@ As a developer setting up coding agents on my laptop, I want the Prompt Space no
 
 ```pdd-boundary
 prompts/cli/doctor.prompt.md
-prompts/cli/pdd-cli.prompt.md
 prompts/cli/project-setup.prompt.md
 ```

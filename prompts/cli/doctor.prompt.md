@@ -19,6 +19,7 @@ A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prom
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `run_setup` | `{ cwd, env, package_root?, current_bin?, yes: bool, update: bool, interactive: bool, skills_dir?, agents: text[], prompt_space: bool, stdin?: text }` | `{ exit_code: int, stdout: text }` | `io_error` | `skills-install.setup_skills`, `agent-mcp-setup.setup_agent_mcp`, `project-setup.apply_global_prompt_space_default`, `cloud_access.check`, `process.spawn`, `fs.read`, `fs.write` |
+| `check_setup_access` | `{ env }` | `{ status, stdout }` | — | `access.get` |
 | `collect_doctor_report` | `{ cwd, env, package_root?, home?, probe_timeout_ms? }` | [DoctorReport](../../contracts/setup.md#doctorreport) | — | `install-kind.classify_install_kind`, `path-diagnostic.diagnose_host_installs`, `skills-install.find_skills`, `agent-mcp-setup.plan_agent_mcp`, `fs.read`, `process.spawn` |
 | `format_doctor_report` | `{ report, home? }` | `{ text: text }` | — | — |
 | `run_doctor` | `{ cwd, env, package_root?, home?, json: bool }` | `{ exit_code: int, report, output: text }` | — | `doctor.collect_doctor_report`, `doctor.format_doctor_report` |
@@ -30,6 +31,7 @@ A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prom
 - `fs.write`
 - `process.spawn`
 - `cloud_access.check`
+- `access.get`
 
 ## Dependencies
 
@@ -99,12 +101,14 @@ The 6 steps run in this order:
 
 1. `Step 1/6 — Prerequisites` probes `git`, `Node.js >= 22.16.0`, and `gh` (`gh` is required for Prompt Interpreter access). On a terminal it asks `Install git now? [Y/n]`, `Install Node.js 22 now? [Y/n]` (`Upgrade to Node.js 22 now? [Y/n]` for an older Node), and `Install GitHub CLI (gh) now? [Y/n]`. `--yes` installs without asking. Setup probes each tool again at once, so later steps see it.
 2. `Step 2/6 — Prompt Interpreter access`: on a terminal, a signed-out `gh` gets `Sign in with gh auth login now? [Y/n]`. A signed-in run checks live access through `cloud_access.check`. The check returns the access status and the text for Step 2. When the service confirms that access needs a request, setup offers `Request Prompt Interpreter access now (or enter an invite code)? [Y/n]`. Declining the sign-in prints ``Skipped. Run `gh auth login`, then `pdd request-access`, to enable Prompt Interpreter access.`` With `--yes`, a signed-in run only reads the access status and never submits a request.
-3. `Step 3/6 — Coding agents` runs before skills and MCP. It detects `claude`, `codex`, `agy`, and `gemini` and prints `✓ Found <agents>.`. On a terminal it asks `No coding agent CLI found. Install one now? [Y/n]`, or `Install another coding agent? [y/N]` when one is found, then shows a menu with fixed numbers: `1) Codex`, `2) Claude Code`, `3) Antigravity`, with `(installed)` after installed agents. The answer takes several picks (`1,2`, `1 2`, names such as `codex`, or `all`). Enter skips. Anything else prints the valid choices and asks again. Detected agents refresh before Step 4.
+3. `Step 3/6 — Coding agents` runs before skills and MCP. It checks `PATH` for `claude`, `codex`, `agy`, and `gemini` and prints `✓ Found <agents>.`. The file lookup through `fs.read` is how setup learns whether each executable is present. For example, with `PATH=/usr/bin`, a regular executable file at `/usr/bin/codex` means Codex is detected. With explicit `--agent` picks, setup skips the agent menu. Otherwise, on a terminal it asks `No coding agent CLI found. Install one now? [Y/n]`, or `Install another coding agent? [y/N]` when one is found, then shows a menu with fixed numbers: `1) Codex`, `2) Claude Code`, `3) Antigravity`, with `(installed)` after installed agents. The answer takes several picks (`1,2`, `1 2`, names such as `codex`, or `all`). Enter skips. Anything else prints the valid choices and asks again. Detected agents refresh before Step 4.
 4. `Step 4/6 — PDD Cloud accounts`: until access is active, it prints one line, `PDD Cloud accounts: available once Prompt Interpreter access is active`. When access is active, it walks only installed providers in `codex`, `claude`, `agy` order. A provider with accounts prints `✓ <Provider>: N account(s) connected (auto-rotate: on)` and offers `Add another <Provider> account? [y/N]`. Others get `1) Add my <Provider> account now`, `2) Accept a team share code`, or `3) Skip for now`. Auto-rotation stays on. Without a terminal, or with `--yes`, it only prints counts and the `pdd accounts add --provider <p>` command.
 5. `Step 5/6 — Skills, MCP & Prompt Space default` first says where the skills go (`Installing /pdd and /autopilot skills to ~/.agents/skills`, plus `~/.claude/skills` only when Claude Code is detected or already owns skills). It then installs them, registers `pdd mcp` only for detected agents, and pre-stages `@promptdriven/runtime-client` when Node >= 22.16.0 is available. Last comes the Prompt Space default for detected agents.
 6. `Step 6/6` ends every normal run, as described below.
 
 Setup writes the Prompt Space default for detected agents at any access status, including signed out, rejected, and offline. On a terminal it asks `Start in Prompt Space by default in <Agent(s)>? [Y/n]`. Enter or `y` writes the notes. `--yes` and `--prompt-space` write them without asking. A non-interactive run without either flag prints `Turn on the Prompt Space default with` followed by `pdd setup --prompt-space`.
+
+An interactive decision to decline the MCP registration preview leaves the Prompt Space question available for the same detected agents.
 
 Writing inserts or updates the managed `<!-- pdd:start -->...<!-- pdd:end -->` block only for detected agents (`~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`) and keeps the person's own text. For example, an offline run with Codex detected prints `Updated Prompt Space instructions in ~/.codex/AGENTS.md.` after writing there. A file error names that file, explains the fix, and sets exit code `1`. Successful writes to the other targets still appear.
 
@@ -153,6 +157,12 @@ It says no when:
 - reading or writing a skill root, MCP config, or global instruction file fails → `io_error`
 
 For example: Alex runs `pdd setup` on a clean Linux container with only `codex` installed and Prompt Interpreter access active. Setup installs skills only to `~/.agents/skills`, offers MCP only for `~/.codex/config.toml`, writes `~/.codex/AGENTS.md` when confirmed, and creates neither `~/.claude/skills` nor `~/.claude.json`. Its `Next` block lists `Install Claude Code (recommended): pdd setup --yes --agent claude` and the Codex account step, without dumping `pdd draw` or `pdd lint`.
+
+### `check_setup_access`
+
+**When a signed-in person runs setup and the service is unreachable, setup retries the status check before asking them to check again later.** This policy is used by `cloud_access.check` in Step 2. It makes up to `3` GET attempts to `/v1/accounts/request-access` with `20` seconds per attempt. The `access.get` port takes `{ timeout_seconds: 20 }` and reports `{ status }`, using `offline` for a connection or timeout error. An HTTP response or invalid response ends the retry loop and keeps its own error message. Setup never retries the access request submission. Standalone `pdd request-access` and `pdd request-access --status` keep their existing behavior.
+
+For example, a timeout followed by an approved response returns `approved` after two attempts and prints `Prompt Interpreter access active.`. Three connection failures return `offline` and print `Couldn't check your access (no connection).` followed by guidance to run `pdd request-access --status`. A response with `rejected` prints `Prompt Interpreter access: not approved.` and keeps the guidance to update the request.
 
 ### `collect_doctor_report`
 
