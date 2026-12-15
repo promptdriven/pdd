@@ -77,7 +77,6 @@
       "to": "src/format.mjs",
       "kind": "owns_code",
       "via": [
-        "bindings",
         "header"
       ]
     },
