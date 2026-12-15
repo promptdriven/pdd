@@ -260,17 +260,6 @@ const PDD_STATE_FILES: &[&str] = &[
     "pdd-auto-switch-cleanup.version",
 ];
 
-const KNOWN_RUNNER_FILES: &[&str] = &[
-    ".complete",
-    "bridge.mjs",
-    "cache.mjs",
-    "module-host.mjs",
-    "operations.mjs",
-    "runtime-runner.mjs",
-    "sim-ast-vm.py",
-    "try-doors.mjs",
-];
-
 fn is_non_symlink_dir(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
@@ -530,9 +519,11 @@ fn scan_runtime_client_runners(
     };
     for (_name, digest_dir) in entries {
         if !is_non_symlink_dir(&digest_dir)
-            || !is_non_symlink_file(&digest_dir.join(".complete"))
-            || !is_non_symlink_file(&digest_dir.join("runtime-runner.mjs"))
-            || !is_non_symlink_file(&digest_dir.join("try-doors.mjs"))
+            || !is_non_symlink_file(&digest_dir.join(pdd_infra::managed_assets::COMPLETE_MARKER))
+            || !is_non_symlink_file(
+                &digest_dir.join(pdd_infra::managed_assets::RUNNER_RUNTIME_RUNNER),
+            )
+            || !is_non_symlink_file(&digest_dir.join(pdd_infra::managed_assets::RUNNER_TRY_DOORS))
         {
             *saw_foreign = true;
             continue;
@@ -543,7 +534,12 @@ fn scan_runtime_client_runners(
             continue;
         };
         for (fname, fpath) in files {
-            if KNOWN_RUNNER_FILES.contains(&fname.as_str()) && is_non_symlink_file(&fpath) {
+            if (fname == pdd_infra::managed_assets::COMPLETE_MARKER
+                || pdd_infra::managed_assets::EMBEDDED_RUNNERS
+                    .iter()
+                    .any(|asset| asset.name == fname))
+                && is_non_symlink_file(&fpath)
+            {
                 push_target(
                     targets,
                     fpath,
