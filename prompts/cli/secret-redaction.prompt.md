@@ -87,10 +87,10 @@ It keeps a bounded overlap window sized to the longest known secret so even a mu
 
 For example: with a 12-byte secret `pddg_9876543` split into `"ok pddg_"` and `"9876543 done"`, the first `write` emits only `"ok "` and holds `"pddg_"`, and the second `write` plus `end` emit `"[redacted] done"`.
 
-## Starting a child with a filtered environment
+## Starting an untrusted repository command
 
-**A filtered child environment drops the credential variables, agent session settings, and shell startup hooks listed below regardless of case.** The original environment and the values of accepted variables stay intact.
+**Untrusted repository commands started by `pdd prove` receive an environment that drops the credential variables, agent session settings, and shell startup hooks listed below regardless of case.** The original environment and the values of accepted variables stay intact. The Client JIT host owns the separate environment rules for local compiler children.
 
 Remove names starting with `GH_`, `GITHUB_`, `CLAUDE_CODE_`, `ANTHROPIC_`, `OPENAI_`, `CODEX_`, `GEMINI_`, `GOOGLE_`, `ANTIGRAVITY_`, `HERDR_`, `PDD_`, or `AWS_`, and names ending in `_TOKEN`, `_SECRET`, `_API_KEY`, or `_PASSWORD`. Also remove `CLAUDECODE`, `CLAUDE_CONFIG_DIR`, `CLAUDE_PID`, `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `GPG_AGENT_INFO`, `NPM_TOKEN`, `NODE_TEST_CONTEXT`, `BASH_ENV`, and `ENV`.
 
-For example, a local compiler gets the original values of `PATH`, `HOME`, and `LANG` while the parent keeps its `GH_TOKEN`.
+For example, a repository test command gets the original values of `PATH`, `HOME`, and `LANG` while the parent keeps its `GH_TOKEN`.

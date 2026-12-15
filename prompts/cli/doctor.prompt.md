@@ -161,7 +161,7 @@ When GitHub is signed in and cloud access is unverified, the cloud access adviso
 
 Populates `ok`, `exit_code`, `summary: { issues, advisories }`, `checks`, `findings`, deduplicated `remediations`, and `next_steps`.
 
-The offline cloud-access check reports `enrolled_accounts` as the number of distinct supported providers recorded in local PDD Cloud account state. An active seat with a nonempty `account_id` also counts for its provider. The account steps use the same local provider list. For example, local Codex and Claude records yield `2` even if Codex appears in both the provider list and the active selection.
+The offline cloud-access check reports `enrolled_accounts` as the number of distinct supported providers recorded in `accounts-state.json`. The file holds a provider list and up to one active selection per provider. An active seat with a nonempty `account_id` counts for its provider, even when the provider list omits it. The account steps use the same local provider list. For example, local Codex and Claude records yield `2`, even if Codex appears in both the provider list and the active selection or the Cloud pool holds several Codex seats.
 
 `next_steps` uses the same `<what>` and `<command>` text and order as the setup `Next` block, limited to what a read-only, offline check can see:
 

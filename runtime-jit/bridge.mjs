@@ -32,8 +32,31 @@ const PRIVATE_ENV = [
   'PDD_COMPILED_SCENARIOS_FILE', 'PDD_COMPILED_SCENARIOS',
 ];
 const hostedCheckEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) => !PRIVATE_ENV.includes(name)));
-const CHILD_ENV_PATTERN = new RegExp(readFileSync(new URL('./child-env-pattern.txt', import.meta.url), 'utf8').trim(), 'i');
-export const agentEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) => !CHILD_ENV_PATTERN.test(name)));
+
+// The installed compiler needs its own sign-in and configuration. Repository
+// test commands under pdd prove use a separate, stricter environment policy.
+const COMPILER_PROVIDER_PREFIX = /^(?:ANTHROPIC|OPENAI|AWS|GOOGLE|GEMINI)_/;
+const COMPILER_SETTINGS = new Set([
+  'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+  'CODEX_HOME', 'PDD_STATE_DIR', 'PDD_NATIVE_BIN_DIR', 'PDD_CODEX_BIN', 'PDD_CLAUDE_BIN',
+  'PDD_CODEX_RUNTIME_ROOT', 'PDD_CLAUDE_RUNTIME_ROOT', 'GH_TOKEN', 'GITHUB_TOKEN',
+]);
+const PRIVATE_COMPILER_PREFIX = /^(?:GH_|GITHUB_|CLAUDE_CODE_|CODEX_|ANTIGRAVITY_|HERDR_|PDD_|STRIPE_)/;
+const SECRET_COMPILER_SUFFIX = /_(?:TOKEN|SECRET|API_KEY|PASSWORD)$/;
+const PRIVATE_COMPILER_SETTINGS = new Set([
+  'CLAUDECODE', 'CLAUDE_PID', 'SSH_AUTH_SOCK', 'SSH_AGENT_PID', 'GPG_AGENT_INFO',
+  'DATABASE_URL', 'NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'BASH_ENV', 'ENV',
+]);
+
+export function agentEnv(env) {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => {
+    const key = name.toUpperCase();
+    if (COMPILER_PROVIDER_PREFIX.test(key) || COMPILER_SETTINGS.has(key)) return true;
+    return !PRIVATE_COMPILER_PREFIX.test(key)
+      && !SECRET_COMPILER_SUFFIX.test(key)
+      && !PRIVATE_COMPILER_SETTINGS.has(key);
+  }));
+}
 
 function clientRoot(dir) {
   return dir && existsSync(join(dir, 'src', 'runtime', MODULES.entrypoints)) ? dir : null;

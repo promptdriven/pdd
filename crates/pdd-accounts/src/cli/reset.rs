@@ -271,7 +271,7 @@ pub fn run_reset_command(
             );
         }
     }
-    super::invalidate_all_seat_runtimes(input.env);
+    super::invalidate_seat_runtime("codex", input.env);
 
     if input.json {
         let body = serde_json::to_string_pretty(&redact_json_value(&reply, &[]))

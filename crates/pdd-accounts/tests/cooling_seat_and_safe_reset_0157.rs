@@ -350,9 +350,10 @@ fn safe_accounts_reset_guards_automated_runs_confirmation_dry_run_and_state_sync
         pdd_accounts::wrappers::claude::shared_claude_runtime_dir(&env, None).join("v2/lease.json"),
         state_base.join("agy-runtime/shared.json"),
     ];
+    let lease_contents = r#"{"lease_id":"fixture-existing"}"#;
     for path in &caches {
         pdd_infra::fs_safe::create_private_dir_atomic(path.parent().unwrap(), true).unwrap();
-        fs::write(path, r#"{"lease_id":"fixture-existing"}"#).unwrap();
+        fs::write(path, lease_contents).unwrap();
     }
 
     // 1. Non-codex account rejected with exit 2
@@ -475,8 +476,14 @@ fn safe_accounts_reset_guards_automated_runs_confirmation_dry_run_and_state_sync
         .contains("Reset usage limits for \"work-codex\""));
     assert!(real_reset.message().contains("1 reset credit remaining"));
 
-    for path in caches {
-        assert!(!path.exists(), "retained cache {}", path.display());
+    let [codex_cache, claude_cache, agy_cache] = caches;
+    assert!(!codex_cache.exists(), "retained Codex cache");
+    for (provider, path) in [("Claude", claude_cache), ("Antigravity", agy_cache)] {
+        assert_eq!(
+            fs::read_to_string(&path).unwrap_or_else(|err| panic!("lost {provider} lease: {err}")),
+            lease_contents,
+            "changed {provider} lease"
+        );
     }
 
     // 7. pool.json accepts reset: "never" | "manual" | "allow" and rejects invalid values

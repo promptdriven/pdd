@@ -1198,12 +1198,30 @@ test('Client JIT filters the environment of a real compiler child', async t => {
     '});',
   ].join('\n'));
   chmodSync(fixture, 0o755);
-  const allowed = { HOME: home, PATH: home, LANG: 'C', TZ: 'UTC' };
+  const allowed = {
+    HOME: home, PATH: home, LANG: 'C', TZ: 'UTC',
+    OPENAI_API_KEY: 'fixture-openai-key',
+    ANTHROPIC_API_KEY: 'fixture-anthropic-key',
+    AWS_PROFILE: 'fixture-profile',
+    AWS_ACCESS_KEY_ID: 'fixture-aws-key',
+    aws_session_token: 'fixture-aws-session',
+    GOOGLE_APPLICATION_CREDENTIALS: join(home, 'vertex.json'),
+    GEMINI_API_KEY: 'fixture-gemini-key',
+    CLAUDE_CODE_USE_VERTEX: '1',
+    CLAUDE_CONFIG_DIR: join(home, 'claude-home'),
+    CODEX_HOME: join(home, 'codex-home'),
+    PDD_STATE_DIR: join(home, 'pdd-state'),
+    PDD_NATIVE_BIN_DIR: join(home, 'native'),
+    PDD_CLAUDE_BIN: join(home, 'custom-claude'),
+    PDD_CODEX_RUNTIME_ROOT: join(home, 'codex-runtime'),
+    GH_TOKEN: 'fixture-gh-token',
+    GITHUB_TOKEN: 'fixture-github-token',
+  };
   const blocked = [
-    'aws_access_key_id', 'AWS_SESSION_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY',
-    'GEMINI_API_KEY', 'SSH_AUTH_SOCK', 'BASH_ENV', 'ENV', 'FIXTURE_TOKEN',
+    'SSH_AUTH_SOCK', 'NPM_TOKEN', 'BASH_ENV', 'ENV', 'NODE_OPTIONS', 'FIXTURE_TOKEN',
     'fixture_secret', 'FIXTURE_PASSWORD', 'fixture_API_key', 'CODEX_THREAD_ID',
     'CLAUDECODE', 'PDD_RUNTIME_URL', 'PDD_COMPILED_SCENARIOS_FILE',
+    'PDD_RUNTIME_TOKEN', 'PDD_ACCESS_TOKEN', 'PDD_AUTH_TOKEN', 'STRIPE_KEY', 'DATABASE_URL',
   ];
   const env = { ...allowed, ...Object.fromEntries(blocked.map(name => [name, 'synthetic-value'])) };
   const host = await createClientJitHost({
