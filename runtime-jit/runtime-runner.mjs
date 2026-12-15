@@ -1672,8 +1672,11 @@ async function main() {
   });
 
   if (command === 'check') {
+    const { '--base': affectedBase, ...options } = payload.options ?? {};
+    // The client accepts a resolved commit through its affected-plan host port.
+    if (affectedBase !== undefined) ports.workflowBaseSha = affectedBase;
     if (Object.keys(payload.criterion_names ?? {}).length) {
-      ports.stdout = namedCriterionOutput(mod, payload.criterion_names, payload.options?.['--json']);
+      ports.stdout = namedCriterionOutput(mod, payload.criterion_names, options['--json']);
     }
     let storyRows;
     if (payload.report_story_results) {
@@ -1703,7 +1706,7 @@ async function main() {
       {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
-        options: payload.options ?? {},
+        options,
         cache: payload.cache !== false,
         client: {
           version: ports.clientVersion,

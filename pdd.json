@@ -3,6 +3,20 @@
     "test": "cargo test --locked --workspace",
     "checks": [
       {
+        "id": "affected-story-cli",
+        "name": "Affected Story CLI selection and runtime dispatch",
+        "when": [
+          "crates/pdd-cli/src/catalog/**",
+          "crates/pdd-cli/src/dispatch/authoring.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli.rs",
+          "crates/pdd-runtime/src/bridge.rs",
+          "runtime-jit/runtime-runner.mjs",
+          "test/affected-checks/**"
+        ],
+        "needs": ["cargo", "git", "node", "npm"],
+        "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli affected"
+      },
+      {
         "id": "pdd-accounts-wrappers",
         "name": "pdd-accounts wrapper and formal integration tests",
         "when": ["crates/pdd-accounts/**", "crates/pdd-infra/**"],
