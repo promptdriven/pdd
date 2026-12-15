@@ -124,6 +124,7 @@ pub struct VerifyConfig {
     timeout_minutes: Option<i32>,
     paths: Vec<VerifyPathRecipe>,
     errors: Vec<String>,
+    warnings: Vec<String>,
     load_status: VerifyLoadStatus,
 }
 
@@ -141,6 +142,7 @@ impl VerifyConfig {
             timeout_minutes: None,
             paths: Vec::new(),
             errors: Vec::new(),
+            warnings: Vec::new(),
             load_status,
         }
     }
@@ -215,6 +217,10 @@ impl VerifyConfig {
     /// Recipes declared explicitly under `verify.checks[]` (excluding legacy `verify.paths[]`).
     pub fn explicit_checks(&self) -> impl Iterator<Item = &VerifyPathRecipe> {
         self.paths.iter().filter(|r| !r.legacy_path)
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     pub fn errors(&self) -> &[String] {
@@ -435,12 +441,20 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         return cfg;
     };
 
+    let mut warnings = Vec::new();
     let mut errors = retired_errors;
     if val.get("verify").is_some() {
         for key in sec_obj
             .keys()
             .filter(|key| key.as_str() != "formal_targets" && !VERIFY_KEYS.contains(&key.as_str()))
         {
+            if matches!(
+                key.as_str(),
+                "report" | "mutation_command" | "external" | "perf" | "integration_exclude_parts"
+            ) {
+                warnings.push(format!("{source_path}: retired setting verify.{key} is ignored. Move any required commands into verify.checks[]."));
+                continue;
+            }
             errors.push(format!(
                 "{source_path}: unknown verification setting \"verify.{key}\"."
             ));
@@ -700,6 +714,7 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         timeout_minutes,
         paths,
         errors,
+        warnings,
         load_status,
     }
 }

@@ -115,11 +115,12 @@ Writer: prompts/cli/prove.prompt.md. Deterministic JSON receipt (`pdd.prove.v2`)
 | baseSha | text | no | 40-char merge-base commit SHA or the exact base commit in exact contrast mode. |
 | headSha | text | no | 40-char HEAD commit SHA. |
 | proofScope | text | yes | `commit`, `working-tree`, or `unknown`; `--require-clean` fails closed (`exit 3`) when dirty. |
-| trustMode | text | no | `worktree` by default or with `--trust-worktree`. `base` with `--trust-base`. Applies to branch verification. |
+| trustMode | text | no | `base` by default or with `--trust-base`. `worktree` only with `--trust-worktree`. Applies to branch verification. |
 | touchedFiles | array | yes | Canonical diff-scoped file paths against `base_ref`. |
 | checks | array | yes | Executed [VerifyPath](#verifypath) outcomes, exit codes, durations, and proof tiers. |
 | timeoutMinutes | integer | no | Per-step wall-clock limit selected for branch verification. |
-| isolated | bool | no | True if branch checks run in a disposable worktree. |
+| isolated | bool | no | True when branch isolation was requested, including lint-only runs. |
+| lockWaitMs | integer | no | Milliseconds spent waiting for the worktree lock, zero for uncontended or isolated verification. |
 | summary | text | no | `Lint clean · no code files changed` for successful prompt-only proof. |
 | liveTestRunbook | text | no | `.pdd/live-test.md` when the runbook exists. |
 | test | object | no | Selected test command, exit code, duration, and execution summary. |

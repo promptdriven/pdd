@@ -50,7 +50,10 @@ const LIVE_RUNBOOK: &str = ".pdd/live-test.md";
 
 fn is_prompt_space_file(root: &Path, base_sha: &str, path: &str, deleted: bool) -> bool {
     if path.ends_with(".md")
-        || path.ends_with(".mdx")
+        || path == ".pdd/.gitignore"
+        || path
+            .strip_prefix(".pdd/records/")
+            .is_some_and(|file| !file.contains('/') && file.ends_with(".json"))
         || path.ends_with(".prompt.svg")
         || path.ends_with(".ui.svg")
     {
@@ -384,7 +387,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     }
     if opts.trust_base && opts.trust_worktree {
         write_stderr_safe(
-            "pdd prove cannot combine --trust-base and --trust-worktree.\nFix: omit both for local worktree trust, or pass only --trust-base for merge-base trust.\n",
+            "pdd prove cannot combine --trust-base and --trust-worktree.\nFix: omit both for merge-base trust, or pass only --trust-worktree to trust local configuration.\n",
         );
         return ProveOutput {
             exit_code: EXIT_USAGE,
@@ -416,7 +419,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         return out;
     }
 
-    let trust_base = opts.trust_base;
+    let trust_base = !opts.trust_worktree;
     let trust_mode = if trust_base { "base" } else { "worktree" };
     let head_sha = resolve_commit(&root, "HEAD");
     let base_ref = req
@@ -441,6 +444,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             "outcome": OUTCOME_NOT_PROVED,
             "exit_code": EXIT_NOT_PROVED,
             "baseRef": base_ref,
+            "isolated": opts.isolated,
+            "lockWaitMs": 0,
+            "proofScope": "unknown",
             "baseSha": Value::Null,
             "headSha": head_sha,
             "trustBase": trust_base,
@@ -475,7 +481,8 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         };
     };
 
-    let _lock = if opts.isolated {
+    let lock_start = std::time::Instant::now();
+    let lock = if opts.isolated {
         None
     } else {
         match WorktreeLock::acquire(&root) {
@@ -487,8 +494,19 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                     "mode": "verify",
                     "outcome": OUTCOME_NOT_PROVED,
                     "exit_code": EXIT_NOT_PROVED,
-                    "baseRef": base_ref, "baseSha": base_sha, "headSha": head_sha,
+                    "baseRef": base_ref,
+                    "baseSha": base_sha,
+                    "headSha": head_sha,
                     "trustMode": trust_mode,
+                    "isolated": false,
+                    "lockWaitMs": lock_start.elapsed().as_millis(),
+                    "proofScope": "unknown",
+                    "touchedFiles": [],
+                    "checks": [],
+                    "test": null,
+                    "lint": null,
+                    "trustBase": trust_base,
+                    "trustWorktree": opts.trust_worktree,
                     "notProvedReasons": [reason],
                 });
                 if req.json {
@@ -505,6 +523,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         }
     };
 
+    let lock_wait_ms = lock.as_ref().map_or(0, |l| l.wait_ms);
     // 0. Check worktree cleanliness FIRST so `--require-clean` aborts immediately before
     // executing any check or test recipe on an uncommitted working tree.
     let (status_failed, dirty, dirty_files, proof_scope) = inspect_worktree_status(&root);
@@ -518,6 +537,8 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         rec.insert("baseRef".into(), json!(base_ref));
         rec.insert("baseSha".into(), json!(base_sha));
         rec.insert("headSha".into(), json!(head_sha));
+        rec.insert("isolated".into(), json!(opts.isolated));
+        rec.insert("lockWaitMs".into(), json!(lock_wait_ms));
         rec.insert("trustBase".into(), json!(trust_base));
         rec.insert("trustMode".into(), json!(trust_mode));
         rec.insert("trustWorktree".into(), json!(opts.trust_worktree));
@@ -528,6 +549,8 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             let truncated: Vec<&String> = dirty_files.iter().take(12).collect();
             rec.insert("dirtyFiles".into(), json!(truncated));
         }
+        rec.insert("touchedFiles".into(), json!([]));
+        rec.insert("lint".into(), Value::Null);
         rec.insert("completedPhases".into(), json!([]));
         rec.insert("cliVersionCheck".into(), cli_version_check.to_prove_json());
         rec.insert("test".into(), Value::Null);
@@ -572,6 +595,16 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                 "baseRef": base_ref,
                 "baseSha": base_sha,
                 "headSha": head_sha,
+                "trustMode": trust_mode,
+                "trustBase": trust_base,
+                "trustWorktree": opts.trust_worktree,
+                "proofScope": proof_scope,
+                "isolated": opts.isolated,
+                "lockWaitMs": lock_wait_ms,
+                "checks": [],
+                "touchedFiles": [],
+                "lint": null,
+                "test": null,
                 "notProvedReasons": [msg],
             });
             if req.json {
@@ -662,6 +695,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     let base_fp = raw_verify_fingerprint(base_raw.as_deref());
     let wt_fp = raw_verify_fingerprint(wt_raw.as_deref());
     let mut untrusted_files = Vec::new();
+    let mut protected_candidates = collected.touched_files.clone();
     let active_verify = if trust_base {
         if matches!(
             base_verify.load_status(),
@@ -680,8 +714,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         ) {
             not_proved_reasons.push(reason);
         }
-        let mut protected_candidates = collected.touched_files.clone();
-        if !base_verify.trust_files().is_empty() && !opts.include_untracked {
+        if !opts.include_untracked
+            && (!base_verify.trust_files().is_empty() || base_verify.test_cmd().is_none())
+        {
             match list_untracked_files(&root) {
                 Ok(files) => protected_candidates.extend(files),
                 Err(error) => not_proved_reasons.push(format!("[trust-base-files] {error}")),
@@ -706,6 +741,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         }
         wt_verify
     };
+    for warning in active_verify.warnings() {
+        write_stderr_safe(&format!("Warning: {warning}\n"));
+    }
     let trust_base_blocked = trust_base && !not_proved_reasons.is_empty();
 
     let (timeout_ms, timeout_label_mins) = match resolve_timeout_ms(
@@ -813,10 +851,10 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             match base_tree {
                 Ok(path) => {
                     let detect_env = execution_env(&root, &path, &scrubbed_env);
-                    default_test_cmd = detect_repo_test_command_with_env(&path, &detect_env);
+                    default_test_cmd =
+                        crate::detect::discover(&path, &execution_path, &root, &detect_env);
                     if default_test_cmd.is_some()
-                        && collected
-                            .touched_files
+                        && protected_candidates
                             .iter()
                             .any(|path| is_test_runner_input(path))
                     {
@@ -832,7 +870,8 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                 }
             }
         } else {
-            default_test_cmd = detect_repo_test_command_with_env(&execution_path, command_env);
+            default_test_cmd =
+                crate::detect::discover(&execution_path, &execution_path, &root, command_env);
         }
     }
     if active_verify.formal_command().is_some() {
@@ -1062,9 +1101,17 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         ));
     }
 
-    let (outcome, exit_code) = if trust_base_blocked && !config_blocked {
-        (OUTCOME_NOT_PROVED, EXIT_NOT_PROVED)
-    } else if !failed_errors.is_empty() {
+    if !prompt_only
+        && !collected.touched_files.is_empty()
+        && test_result.is_none()
+        && formal_result.is_none()
+        && check_results.is_empty()
+        && failed_errors.is_empty()
+        && not_proved_reasons.is_empty()
+    {
+        not_proved_reasons.push("[no-proof-commands] No command covered this diff. Run a matching check or expand verify.test_paths.".into());
+    }
+    let (outcome, exit_code) = if !failed_errors.is_empty() {
         (OUTCOME_FAILED, EXIT_FAILED)
     } else if !not_proved_reasons.is_empty() {
         (OUTCOME_NOT_PROVED, EXIT_NOT_PROVED)
@@ -1126,7 +1173,8 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     }
     rec.insert("trustMode".into(), json!(trust_mode));
     rec.insert("timeoutMinutes".into(), json!(timeout_label_mins));
-    rec.insert("isolated".into(), json!(isolation_env.is_some()));
+    rec.insert("isolated".into(), json!(opts.isolated));
+    rec.insert("lockWaitMs".into(), json!(lock_wait_ms));
     if live_runbook {
         rec.insert("liveTestRunbook".into(), json!(LIVE_RUNBOOK));
     }

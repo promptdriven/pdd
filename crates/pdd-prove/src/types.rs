@@ -46,7 +46,7 @@ pub struct ProveOptions {
     /// Enforce merge-base verification config, protected files, and lint overrides.
     /// Cannot be combined with `trust_worktree`.
     pub trust_base: bool,
-    /// Compatibility alias for the default working-tree trust mode.
+    /// Opt in to working-tree verification instead of merge-base trust.
     pub trust_worktree: bool,
     /// Fail closed (exit 3) when the worktree has uncommitted changes.
     pub require_clean: bool,
@@ -176,7 +176,25 @@ pub(crate) fn list_tracked_diff_files(root: &Path, git_ref: &str) -> Result<Vec<
 }
 
 pub(crate) fn list_untracked_files(root: &Path) -> Result<Vec<String>, String> {
-    let res = git_exec(root, &["ls-files", "--others", "--exclude-standard", "-z"]);
+    untracked_paths(root, &[])
+}
+
+/// Dependency trees are linked as units, never mirrored as individual untracked files.
+pub(crate) fn untracked_overlay_files(root: &Path) -> Result<Vec<String>, String> {
+    untracked_paths(
+        root,
+        &[
+            ":(exclude,top)node_modules/",
+            ":(exclude,top).venv/",
+            ":(exclude,top)venv/",
+        ],
+    )
+}
+
+fn untracked_paths(root: &Path, exclusions: &[&str]) -> Result<Vec<String>, String> {
+    let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
+    args.extend_from_slice(exclusions);
+    let res = git_exec(root, &args);
     if !res.ok() {
         let err = cause_text(&res.stderr_utf8(), &[]);
         return Err(format!(

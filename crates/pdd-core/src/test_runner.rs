@@ -20,6 +20,13 @@ pub fn is_test_runner_input(path: &str) -> bool {
     matches!(
         path,
         "package.json"
+            | ".npmrc"
+            | ".cargo/config.toml"
+            | ".cargo/config"
+            | ".mvn/maven.config"
+            | "tox.ini"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
             | "pnpm-lock.yaml"
             | "yarn.lock"
             | "bun.lock"
@@ -44,6 +51,8 @@ pub fn is_test_runner_input(path: &str) -> bool {
             | "CTestTestfile.cmake"
             | "CMakeLists.txt"
     ) || VITEST_CONFIG_NAMES.contains(&path)
+        || (!path.contains('/')
+            && (path.starts_with("jest.config.") || path.starts_with("build.gradle")))
 }
 
 pub fn resolve_local_venv_pytest(root: &Path) -> Option<String> {
@@ -188,6 +197,16 @@ pub fn detect_repo_test_command_with_probe(
     env: &BTreeMap<String, String>,
     probe: Option<&dyn Fn(&str) -> bool>,
 ) -> Option<String> {
+    detect_with_local_pytest(root, env, probe, root)
+}
+
+/// Read manifests from the selected snapshot and validate optional launchers at their source.
+pub fn detect_with_local_pytest(
+    root: &Path,
+    env: &BTreeMap<String, String>,
+    probe: Option<&dyn Fn(&str) -> bool>,
+    local_root: &Path,
+) -> Option<String> {
     static UV_TOOL_RE: OnceLock<Regex> = OnceLock::new();
     static POETRY_TOOL_RE: OnceLock<Regex> = OnceLock::new();
     static RSPEC_RE: OnceLock<Regex> = OnceLock::new();
@@ -243,7 +262,7 @@ pub fn detect_repo_test_command_with_probe(
         } else {
             ""
         };
-        if let Some(venv_pytest) = resolve_local_venv_pytest(root) {
+        if let Some(venv_pytest) = resolve_local_venv_pytest(local_root) {
             return Some(format!("{prefix}{venv_pytest}"));
         }
         let pyproject_text =
@@ -303,6 +322,9 @@ pub fn detect_repo_test_command_with_probe(
     }
     if root.join("gradlew").exists() {
         return Some("./gradlew test".to_string());
+    }
+    if root.join("build.gradle").exists() || root.join("build.gradle.kts").exists() {
+        return Some("gradle test".into());
     }
     if root.join("pom.xml").exists() {
         return Some("mvn test".to_string());
@@ -408,5 +430,22 @@ mod tests {
             Some("pytest")
         );
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn gradle_without_a_wrapper_uses_path_and_wrapper_wins() {
+        for build in ["build.gradle", "build.gradle.kts"] {
+            let repo = tempfile::tempdir().unwrap();
+            fs::write(repo.path().join(build), "").unwrap();
+            assert_eq!(
+                detect_repo_test_command(repo.path()).as_deref(),
+                Some("gradle test")
+            );
+            fs::write(repo.path().join("gradlew"), "").unwrap();
+            assert_eq!(
+                detect_repo_test_command(repo.path()).as_deref(),
+                Some("./gradlew test")
+            );
+        }
     }
 }

@@ -74,7 +74,7 @@ fn retired_formal_target_keys_are_rejected_after_bad_integration_exclude() {
     assert_eq!(bad.load_status(), &VerifyLoadStatus::Invalid);
     let errors = bad.errors();
     assert!(
-        errors
+        bad.warnings()
             .iter()
             .any(|e| e.contains("integration_exclude_parts")),
         "{errors:?}"
@@ -476,4 +476,19 @@ fn validates_timeout_and_compatibility_in_project_config() {
         assert_eq!(config.load_status(), &VerifyLoadStatus::Invalid);
         assert!(config.errors()[0].contains("verify.timeout_minutes"));
     }
+}
+
+#[test]
+fn retired_recipes_warn_without_disabling_active_checks_or_accepting_typos() {
+    let config = parse_verify_config(
+        Some(
+            &json!({"verify":{"test":"true","report":"proof.json","perf":[],"external":[],"mutation_command":"false","integration_exclude_parts":[]}}),
+        ),
+        "pdd.json",
+    );
+    assert_eq!(config.warnings().len(), 5);
+    assert!(config.errors().is_empty());
+    assert_eq!(config.test_cmd(), Some("true"));
+    let typo = parse_verify_config(Some(&json!({"verify":{"test_path":[]}})), "pdd.json");
+    assert_eq!(typo.load_status(), &VerifyLoadStatus::Invalid);
 }

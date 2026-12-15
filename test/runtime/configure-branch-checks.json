@@ -27,6 +27,12 @@
         "source_path": "pdd.json"
       },
       "checks": {"accept-legacy-config": [["result", "/checks/0/id", "=", "coffee"], ["result", "/checks/0/run", "=", "echo coffee"], ["result", "/formal_command", "=", "echo formal"], ["result", "/errors", "=", []]]}
+    },
+    {
+      "id": "retired-report",
+      "op": "parse_verify_config",
+      "input": {"raw": {"verify": {"report": "proof.json"}}, "source_path": "pdd.json"},
+      "checks": {"warn-retired-report": [["result", "/warnings", "count", 1], ["result", "/errors", "=", []]]}
     }
   ]
 }

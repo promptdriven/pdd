@@ -4,7 +4,7 @@
 //! - Diff-scoped offline lint
 //! - `verify.checks[]` & alias `verify.paths[]`, declarative `tier` metadata, `verify.test_paths`, `verify.formal_command`
 //! - Clean `--focused` (bare) and `--focused <cmd>` execution
-//! - Working-tree trust by default and merge-base enforcement with `--trust-base`
+//! - Merge-base trust by default and explicit working-tree opt-in
 //! - `--require-clean` & dirty-worktree warnings
 //! - Wall-clock timeout, exit `126/127`, and signal (`128+N`) classification
 //! - Bug-contrast mode with `--exact-base` / `--no-overlay` (`#3941`) and `--expect-match`
@@ -332,7 +332,8 @@ fn focused_runs_matched_checks_or_an_explicit_local_command() {
     assert_reason(&rec, "[trust-base-focused-command]");
     assert!(!repo.path().join("custom.txt").exists());
 
-    for trust_worktree in [false, true] {
+    {
+        let trust_worktree = true;
         let local = prove(
             repo.path(),
             ProveOptions {
@@ -460,7 +461,7 @@ fn strict_base_trust_withholds_protected_scripts_while_local_proofs_run_them() {
     write_file(repo.path(), "src/app.txt", "v2\n");
     git(repo.path(), &["commit", "-qam", "edit src"]);
 
-    for (trust_base, mode) in [(false, "worktree"), (true, "base")] {
+    for (trust_base, mode) in [(false, "base"), (true, "base")] {
         let clean = prove(
             repo.path(),
             ProveOptions {
@@ -495,7 +496,8 @@ fn strict_base_trust_withholds_protected_scripts_while_local_proofs_run_them() {
     assert!(rec["test"].is_null());
     assert_reason(&rec, "[trust-base-files]");
 
-    for trust_worktree in [false, true] {
+    {
+        let trust_worktree = true;
         let local = prove(
             repo.path(),
             ProveOptions {
@@ -1143,7 +1145,8 @@ fn invalid_and_unreadable_pdd_json_fail_closed_with_and_without_trust_base() {
     assert_reason(&rec, "[trust-base-verify-config]");
     assert!(!invalid_repo.path().join("ran_fallback.txt").exists());
 
-    for trust_worktree in [false, true] {
+    {
+        let trust_worktree = true;
         let local = prove(
             invalid_repo.path(),
             ProveOptions {
@@ -1208,7 +1211,7 @@ fn invalid_and_unreadable_pdd_json_fail_closed_with_and_without_trust_base() {
 
 fn assert_unreadable_config_blocks_runner(root: &Path) {
     for (opts, reason) in [
-        (ProveOptions::default(), "[verify-config-unreadable]"),
+        (ProveOptions::default(), "[trust-base-verify-config]"),
         (
             ProveOptions {
                 trust_base: true,
@@ -1274,7 +1277,8 @@ fn strict_trust_withholds_changed_and_new_verify_commands_while_local_proofs_run
         assert_reason(&rec, "[trust-base-verify-config]");
         assert!(!repo.path().join("ran.txt").exists());
 
-        for trust_worktree in [false, true] {
+        {
+            let trust_worktree = true;
             let local = prove(
                 repo.path(),
                 ProveOptions {
@@ -1319,7 +1323,8 @@ fn paths_select_repo_tests_and_matched_checks_without_inferred_coverage() {
     git(repo.path(), &["commit", "-q", "-m", "edit billing"]);
 
     let out = prove(repo.path(), ProveOptions::default());
-    assert_eq!(out.exit_code, EXIT_PROVED, "{:?}", out.receipt);
+    assert_eq!(out.exit_code, EXIT_NOT_PROVED, "{:?}", out.receipt);
+    assert_reason(out.receipt.as_ref().unwrap(), "[no-proof-commands]");
     let rec = out.receipt.unwrap();
     assert!(rec["test"].is_null());
     assert_eq!(
@@ -1589,4 +1594,144 @@ fn prove_resolves_cli_tool_needs_on_path_and_bug_contrast_cleans_linked_dep_dir_
     );
     let rec = contrast_out.receipt.unwrap();
     assert_eq!(rec["linkedDependencyDirs"], json!(["node_modules"]));
+}
+
+#[test]
+fn audit_default_blocks_branch_config_and_keeps_hard_failures() {
+    let repo = make_repo(&[
+        ("app.py", "a = 1"),
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+    ]);
+    write_file(
+        repo.path(),
+        "pdd.json",
+        r#"{"verify":{"test":"touch ran"}}"#,
+    );
+    let out = prove(repo.path(), ProveOptions::default());
+    assert_eq!(out.exit_code, EXIT_NOT_PROVED);
+    assert_eq!(out.receipt.unwrap()["trustMode"], "base");
+    assert!(!repo.path().join("ran").exists());
+    write_file(
+        repo.path(),
+        "app.py",
+        "<<<<<<< HEAD\nconflict\n=======\nother\n>>>>>>> topic\n",
+    );
+    assert_eq!(
+        prove(repo.path(), ProveOptions::default()).exit_code,
+        EXIT_FAILED
+    );
+}
+
+#[test]
+fn audit_no_command_for_code_or_deleted_test_cannot_prove() {
+    for (path, deleted) in [
+        ("app.py", false),
+        ("page.mdx", false),
+        ("tests/test_app.py", true),
+    ] {
+        let repo = make_repo(&[
+            (path, "before"),
+            (
+                "pdd.json",
+                r#"{"verify":{"test":"true","test_paths":["other/**"]}}"#,
+            ),
+        ]);
+        if deleted {
+            fs::remove_file(repo.path().join(path)).unwrap();
+        } else {
+            write_file(repo.path(), path, "after");
+        }
+        let out = prove(
+            repo.path(),
+            ProveOptions {
+                focused: deleted,
+                ..Default::default()
+            },
+        );
+        assert_eq!(out.exit_code, EXIT_NOT_PROVED, "{path}");
+        let rec = out.receipt.unwrap();
+        assert!(rec["test"].is_null());
+        assert_eq!(rec["checks"], json!([]));
+    }
+}
+
+#[test]
+fn audit_records_are_lint_only_even_in_isolated_mode() {
+    let repo = make_repo(&[(".pdd/.gitignore", "old"), (".pdd/records/a.json", "{}")]);
+    write_file(repo.path(), ".pdd/.gitignore", "new");
+    write_file(repo.path(), ".pdd/records/a.json", "[]");
+    let out = prove(
+        repo.path(),
+        ProveOptions {
+            isolated: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(out.exit_code, EXIT_PROVED, "{:?}", out.receipt);
+    let rec = out.receipt.unwrap();
+    assert_eq!(rec["isolated"], true);
+    assert_eq!(rec["lockWaitMs"], 0);
+    assert_eq!(rec["summary"], "Lint clean · no code files changed");
+}
+
+#[test]
+fn audit_untracked_runner_inputs_block_discovery_without_expanding_scope() {
+    let repo = make_repo(&[
+        ("package.json", r#"{"scripts":{"test":"touch ran"}}"#),
+        ("app.js", "before"),
+    ]);
+    write_file(repo.path(), "app.js", "after");
+    for input in [
+        ".npmrc",
+        ".cargo/config.toml",
+        ".mvn/maven.config",
+        "jest.config.ts",
+        "tox.ini",
+        "build.gradle.kts",
+    ] {
+        write_file(repo.path(), input, "");
+        let out = prove(repo.path(), ProveOptions::default());
+        assert_eq!(out.exit_code, EXIT_NOT_PROVED, "{input}");
+        let rec = out.receipt.unwrap();
+        assert_reason(&rec, "[trust-base-test-discovery]");
+        assert_eq!(rec["touchedFiles"], json!(["app.js"]));
+        assert!(!repo.path().join("ran").exists());
+        fs::remove_file(repo.path().join(input)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_local_python_works_in_all_trust_and_isolation_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = make_repo(&[
+        ("pytest.ini", "[pytest]"),
+        ("app.py", "before"),
+        (".gitignore", ".venv/"),
+    ]);
+    write_file(repo.path(), "app.py", "after");
+    write_file(
+        repo.path(),
+        ".venv/bin/pytest",
+        "#!/bin/sh\ngrep after app.py && echo local-python\n",
+    );
+    fs::set_permissions(
+        repo.path().join(".venv/bin/pytest"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    for isolated in [false, true] {
+        for trust_worktree in [false, true] {
+            let out = prove(
+                repo.path(),
+                ProveOptions {
+                    isolated,
+                    trust_worktree,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(out.exit_code, EXIT_PROVED, "{:?}", out.receipt);
+            assert_eq!(out.receipt.unwrap()["test"]["command"], ".venv/bin/pytest");
+        }
+    }
 }

@@ -9,7 +9,6 @@ pub use pdd_core::test_runner::{
 use pdd_infra::git::git_exec;
 use regex::Regex;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -87,136 +86,23 @@ fn symlink_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
-// A venv may retain absolute paths to the live checkout in its launchers and
-// editable installs. Use a normal test-runner fallback for detached branches.
-pub(crate) fn copy_local_dependency_dirs(
-    root: &Path,
-    worktree: &Path,
-    changed_from_base: &[String],
-) -> Result<(), String> {
-    let root = root.canonicalize().map_err(|err| err.to_string())?;
-    let worktree = worktree.canonicalize().map_err(|err| err.to_string())?;
-    for (name, src) in reusable_dependency_dirs(&root, &["node_modules"], changed_from_base) {
-        let dst = worktree.join(name);
-        if fs::symlink_metadata(&dst).is_ok() {
-            continue;
-        }
-        match copy_private_tree(&root, &worktree, &src, &src, &dst) {
-            Ok(()) => (),
-            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                // An optional installation with a link that cannot be recreated
-                // cannot be safely reused. Discard the partial copy.
-                fs::remove_dir_all(&dst).map_err(|err| err.to_string())?;
-            }
-            Err(err) => {
-                return Err(format!(
-                    "Could not copy {name} into the proof worktree: {err}"
-                ))
-            }
-        }
-    }
-    Ok(())
-}
-
-fn copy_private_tree(
-    root: &Path,
-    worktree: &Path,
-    dep_root: &Path,
-    src: &Path,
-    dst: &Path,
-) -> io::Result<()> {
-    let meta = fs::symlink_metadata(src)?;
-    if meta.file_type().is_dir() {
-        fs::create_dir(dst)?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            copy_private_tree(
-                root,
-                worktree,
-                dep_root,
-                &entry.path(),
-                &dst.join(entry.file_name()),
-            )?;
-        }
-        return Ok(());
-    }
-    if meta.file_type().is_file() {
-        fs::copy(src, dst)?;
-        return Ok(());
-    }
-    if meta.file_type().is_symlink() {
-        return copy_private_link(root, worktree, dep_root, src, dst);
-    }
-    Err(io::ErrorKind::Unsupported.into())
-}
-
-fn copy_private_link(
-    root: &Path,
-    worktree: &Path,
-    dep_root: &Path,
-    src: &Path,
-    dst: &Path,
-) -> io::Result<()> {
-    let target = src.canonicalize().map_err(|_| io::ErrorKind::Unsupported)?;
-    let relative = target
-        .strip_prefix(root)
-        .map_err(|_| io::ErrorKind::Unsupported)?;
-    let mut relocated = worktree.join(relative);
-    if !target.starts_with(dep_root) {
-        relocated = relocated
+/// Only use a caller launcher when the command sees that same file in its checkout.
+pub(crate) fn discover(
+    snapshot: &Path,
+    execution: &Path,
+    caller: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let local = resolve_local_venv_pytest(caller).is_some_and(|rel| {
+        caller
+            .join(&rel)
             .canonicalize()
-            .map_err(|_| io::ErrorKind::Unsupported)?;
-        if !relocated.starts_with(worktree) {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-    }
-    let result = if target.is_dir() {
-        symlink_dir(&relocated, dst)
-    } else {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&relocated, dst)
-        }
-        #[cfg(windows)]
-        {
-            std::os::windows::fs::symlink_file(&relocated, dst)
-        }
-    };
-    result.map_err(|error| optional_symlink_error(error, cfg!(windows)))
-}
-
-fn optional_symlink_error(error: io::Error, windows: bool) -> io::Error {
-    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
-    if windows
-        && (error.kind() == io::ErrorKind::PermissionDenied
-            || error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD))
-    {
-        return io::Error::new(io::ErrorKind::Unsupported, error);
-    }
-    error
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windows_symlink_permission_errors_allow_skipping_optional_dependencies() {
-        for error in [
-            io::Error::from_raw_os_error(1314),
-            io::Error::from(io::ErrorKind::PermissionDenied),
-        ] {
-            assert_eq!(
-                optional_symlink_error(error, true).kind(),
-                io::ErrorKind::Unsupported
-            );
-        }
-        let denied = io::ErrorKind::PermissionDenied;
-        assert_eq!(optional_symlink_error(denied.into(), false).kind(), denied);
-        let not_found = io::ErrorKind::NotFound;
-        assert_eq!(
-            optional_symlink_error(not_found.into(), true).kind(),
-            not_found
-        );
-    }
+            .is_ok_and(|src| execution.join(rel).canonicalize().as_ref().ok() == Some(&src))
+    });
+    pdd_core::test_runner::detect_with_local_pytest(
+        snapshot,
+        env,
+        None,
+        if local { caller } else { execution },
+    )
 }

@@ -26,7 +26,7 @@ Every behavior change must exercise the real user-facing surface — real CLI in
 - `when`: path globs covering files that affect that user path.
 - `run`: repo-native verification command (reference verification scripts by repo-relative path).
 - `needs`: capability strings (`tty`, `browser`, `docker`, `ios-simulator`, custom).
-- Update `verify.checks` when adding or changing a user-facing surface. Local proofs read working-tree configuration. CI and Autopilot use `--trust-base` to enforce the merge-base configuration and `verify.trust_files`.
+- Update `verify.checks` when adding or changing a user-facing surface. Proofs use merge-base configuration and `verify.trust_files` by default. Use `--trust-worktree` only to try trusted local changes.
 
 ## 2. Single exit command: `pdd prove`
 

@@ -9,8 +9,9 @@ use crate::detect::symlink_local_dependency_dirs;
 use crate::exec::{exec_shell_with_label, format_tail_snippet, CommandResult, ExecConfig};
 use crate::types::{
     format_require_clean_reason, inspect_worktree_status, list_tracked_diff_files,
-    list_untracked_files, resolve_timeout_ms, ProveOptions, ProveOutput, ProveRequest, EXIT_FAILED,
-    EXIT_NOT_PROVED, EXIT_PROVED, EXIT_USAGE, OUTCOME_FAILED, OUTCOME_NOT_PROVED, OUTCOME_PROVED,
+    resolve_timeout_ms, untracked_overlay_files, ProveOptions, ProveOutput, ProveRequest,
+    EXIT_FAILED, EXIT_NOT_PROVED, EXIT_PROVED, EXIT_USAGE, OUTCOME_FAILED, OUTCOME_NOT_PROVED,
+    OUTCOME_PROVED,
 };
 use crate::worktree::{copy_working_tree_overlay, execution_env, ProofWorktrees};
 use pdd_core::cli_version::{check_repo_cli_version, current_cli_version};
@@ -83,7 +84,7 @@ fn phase_json(phase: Option<&CommandResult>, expected_found: Option<bool>) -> Va
     Value::Object(map)
 }
 
-fn require_clean_failure(root: &Path, json_mode: bool) -> Option<ProveOutput> {
+fn require_clean_failure(root: &Path, base_ref: &str, json_mode: bool) -> Option<ProveOutput> {
     let (status_failed, dirty, dirty_files, proof_scope) = inspect_worktree_status(root);
     if !dirty && !status_failed {
         return None;
@@ -94,6 +95,10 @@ fn require_clean_failure(root: &Path, json_mode: bool) -> Option<ProveOutput> {
     rec.insert("mode".into(), json!("bug-contrast"));
     rec.insert("outcome".into(), json!(OUTCOME_NOT_PROVED));
     rec.insert("reason".into(), json!("dirty-worktree"));
+    rec.insert("baseRef".into(), json!(base_ref));
+    rec.insert("touchedFiles".into(), json!([]));
+    rec.insert("checks".into(), json!([]));
+    rec.insert("lint".into(), Value::Null);
     rec.insert("exit_code".into(), json!(EXIT_NOT_PROVED));
     rec.insert("dirty".into(), json!(dirty));
     rec.insert("proofScope".into(), json!(proof_scope));
@@ -198,18 +203,19 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
         Err(out) => return out,
     };
 
-    if opts.require_clean {
-        if let Some(out) = require_clean_failure(root, req.json) {
-            return out;
-        }
-    }
-
     let head_sha = resolve_commit(root, "HEAD");
     let requested_base = req
         .base
         .map(String::from)
         .or_else(|| resolve_default_base_ref(root))
         .unwrap_or_else(|| "HEAD~1".to_string());
+    if opts.require_clean {
+        if let Some(out) = require_clean_failure(root, &requested_base, req.json) {
+            return out;
+        }
+    }
+
+    let (_, _, _, proof_scope) = inspect_worktree_status(root);
     let resolved_base_commit = resolve_commit(root, &requested_base);
     let base_sha = if opts.exact_base {
         resolved_base_commit
@@ -226,6 +232,10 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
             "mode": "bug-contrast",
             "outcome": OUTCOME_NOT_PROVED,
             "reason": "base-unavailable",
+            "proofScope": proof_scope,
+            "touchedFiles": [],
+            "checks": [],
+            "lint": null,
             "exit_code": EXIT_NOT_PROVED,
             "baseRef": requested_base,
             "baseSha": Value::Null,
@@ -258,17 +268,8 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
     };
 
     let exec_cfg = ExecConfig::with_timeout_ms(timeout_ms, false);
-    let mut worktrees = match ProofWorktrees::new(root) {
-        Ok(worktrees) => worktrees,
-        Err(err) => {
-            write_stderr_safe(&format!("{err}\n"));
-            return ProveOutput {
-                exit_code: EXIT_NOT_PROVED,
-                outcome: OUTCOME_NOT_PROVED.to_string(),
-                receipt: None,
-            };
-        }
-    };
+    let mut worktrees = None;
+    let mut touched_files = BTreeSet::new();
     let mut linked_dep_links: Vec<PathBuf> = Vec::new();
     let mut linked_dep_dirs: Vec<String> = Vec::new();
     let mut base_phase: Option<CommandResult> = None;
@@ -278,7 +279,12 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
 
     let run_res: Result<(), String> = (|| {
         let tracked_from_base = list_tracked_diff_files(root, &base_sha)?;
-        let untracked_all = list_untracked_files(root)?;
+        let untracked_all = untracked_overlay_files(root)?;
+        touched_files.extend(tracked_from_base.iter().cloned());
+        if opts.include_untracked {
+            touched_files.extend(untracked_all.iter().cloned());
+        }
+        let worktrees = worktrees.insert(ProofWorktrees::new(root)?);
         let configured_testpaths = read_pytest_testpaths(root, Some(&base_sha));
 
         let is_overlay_candidate = |f: &str| {
@@ -305,6 +311,7 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
             set.into_iter().collect()
         };
 
+        touched_files.extend(overlay_paths.iter().cloned());
         let base_worktree = worktrees.add("base", &base_sha)?;
         if !overlay_paths.is_empty() {
             copied_paths = copy_working_tree_overlay(root, &base_worktree, &overlay_paths, true)?;
@@ -329,9 +336,22 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
             let _ = copy_working_tree_overlay(root, &head_worktree, &head_mirror_vec, true)?;
         }
 
+        let setup = req.setup.filter(|s| !s.trim().is_empty());
+        if !opts.exact_base && setup.is_none() {
+            // Under `--exact-base`, never symlink caller's local dependency directories into
+            // either worktree so base and head run under symmetric dependency isolation
+            // (preventing false `Proved` on zero-diff branches when caller deps exist).
+            let mut changes = tracked_from_base;
+            changes.extend(untracked_all);
+            let target_wts = [base_worktree.as_path(), head_worktree.as_path()];
+            let (links, dirs) = symlink_local_dependency_dirs(root, &target_wts, &changes);
+            linked_dep_links = links;
+            linked_dep_dirs = dirs;
+        }
+
         let base_env = execution_env(root, &base_worktree, req.env);
         let head_env = execution_env(root, &head_worktree, req.env);
-        if let Some(setup_cmd) = req.setup.filter(|s| !s.trim().is_empty()) {
+        if let Some(setup_cmd) = setup {
             let bs = exec_shell_with_label(
                 setup_cmd,
                 &base_worktree,
@@ -364,15 +384,6 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
                     hs.summary
                 ));
             }
-        } else if !opts.exact_base {
-            // Under `--exact-base`, never symlink caller's local dependency directories into
-            // either worktree so base and head run under symmetric dependency isolation
-            // (preventing false `Proved` on zero-diff branches when caller deps exist).
-            let target_wts = [base_worktree.as_path(), head_worktree.as_path()];
-            let (links, dirs) =
-                symlink_local_dependency_dirs(root, &target_wts, &tracked_from_base);
-            linked_dep_links = links;
-            linked_dep_dirs = dirs;
         }
 
         base_phase = Some(exec_shell_with_label(
@@ -520,6 +531,11 @@ pub fn run_bug_contrast(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptions
     rec.insert("exactBase".into(), json!(opts.exact_base));
     rec.insert("noOverlay".into(), json!(skip_overlay));
     rec.insert("expectMatch".into(), json!(match_mode.as_str()));
+    rec.insert("proofScope".into(), json!(proof_scope));
+    rec.insert("touchedFiles".into(), json!(touched_files));
+    rec.insert("checks".into(), json!([]));
+    rec.insert("lint".into(), Value::Null);
+    rec.insert("timeoutMinutes".into(), json!(timeout_label_mins));
     rec.insert("overlayPaths".into(), json!(copied_paths));
     if !linked_dep_dirs.is_empty() {
         rec.insert("linkedDependencyDirs".into(), json!(linked_dep_dirs));

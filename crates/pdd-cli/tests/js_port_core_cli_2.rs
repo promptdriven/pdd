@@ -1343,13 +1343,14 @@ fn prove_cli_3958_dirty_warning_require_clean_tier_and_focused_tests() {
         "expected trust-base-focused-command diagnostic:\n{out}"
     );
 
-    // 4b. The default trust mode permits an explicit `--focused CMD`.
+    // 4b. Explicit working-tree trust permits an explicit `--focused CMD`.
     let (code, out, err) = prove_pdd(
         &root,
         &[
             "prove",
             "--base",
             "main",
+            "--trust-worktree",
             "--focused",
             "echo focused-ok",
             "--require-clean",
@@ -1589,5 +1590,168 @@ mod prove_overhaul {
             .as_str()
             .unwrap()
             .contains("no standard test runner detected"));
+    }
+    #[test]
+    fn proof_signals_unregister_worktrees_and_discard_temporary_files() {
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        for (signal, contrast) in [("-INT", false), ("-TERM", true)] {
+            let repo = setup(&[
+                ("app.py", "before"),
+                (
+                    "pdd.json",
+                    r#"{"verify":{"test":"pwd; touch \"$TMPDIR/started\"; sleep 30"}}"#,
+                ),
+            ]);
+            let root = repo.path();
+            fs::write(root.join("app.py"), "after").unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdd"));
+            cmd.current_dir(root).env("TMPDIR", tmp.path()).arg("prove");
+            if contrast {
+                cmd.args([
+                    "contrast",
+                    "--test",
+                    r#"touch "$TMPDIR/started"; sleep 30"#,
+                    "--expect",
+                    "bug",
+                ]);
+            } else {
+                cmd.arg("--isolated");
+            }
+            let mut child = cmd
+                .args(["--base", "main", "--json"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while !tmp.path().join("started").exists()
+                && start.elapsed() < Duration::from_secs(8)
+                && child.try_wait().unwrap().is_none()
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success());
+            let output = child.wait_with_output().unwrap();
+            assert!(tmp.path().join("started").exists(), "{output:?}");
+            receipt(&output, 3);
+            assert_eq!(
+                String::from_utf8_lossy(&git(root, &["worktree", "list", "--porcelain"]).stdout)
+                    .matches("worktree ")
+                    .count(),
+                1
+            );
+            assert!(fs::read_dir(tmp.path()).unwrap().all(|p| !p
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("pdd-prove-")));
+        }
+    }
+
+    #[test]
+    fn contention_waits_for_the_lock_and_reports_elapsed_time() {
+        let repo = setup(&[("pdd.json", r#"{"verify":{"test":"true"}}"#)]);
+        let root = repo.path();
+        let lock = fs::File::create(root.join(".git/pdd-prove.lock")).unwrap();
+        lock.lock().unwrap();
+        fs::write(
+            root.join(".git/pdd-prove.lock.holder"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| prove(root, &[]));
+            std::thread::sleep(std::time::Duration::from_millis(550));
+            drop(lock);
+            let out = waiter.join().unwrap();
+            assert!(receipt(&out, 0)["lockWaitMs"].as_u64().unwrap() > 0);
+            assert!(String::from_utf8_lossy(&out.stderr)
+                .contains(&format!("pdd prove (PID {})", std::process::id())));
+        });
+    }
+
+    #[test]
+    fn contrast_relocates_virtual_env_after_linking_and_keeps_pnpm_links() {
+        let repo = setup(&[
+            ("app", "bug"),
+            (
+                "pdd.json",
+                r#"{"verify":{"test":"test -L node_modules && test -d node_modules/pkg"}}"#,
+            ),
+        ]);
+        let root = repo.path();
+        fs::write(root.join("app"), "fixed").unwrap();
+        fs::create_dir_all(root.join(".venv/bin")).unwrap();
+        fs::create_dir_all(root.join("node_modules/.pnpm/pkg/node_modules/pkg")).unwrap();
+        std::os::unix::fs::symlink(".pnpm/pkg/node_modules/pkg", root.join("node_modules/pkg"))
+            .unwrap();
+        fs::write(root.join("node_modules/pkg/package.json"), "{}").unwrap();
+        receipt(&prove(root, &["--isolated", "--include-untracked"]), 0);
+        let test = r#"test "$VIRTUAL_ENV" = "$PWD/.venv" && test -d node_modules/pkg || exit 2; grep -q fixed app || { echo reproduced; exit 1; }"#;
+        let output = Command::new(env!("CARGO_BIN_EXE_pdd"))
+            .current_dir(root)
+            .env("VIRTUAL_ENV", root.join(".venv"))
+            .args([
+                "prove",
+                "contrast",
+                "--include-untracked",
+                "--base",
+                "main",
+                "--json",
+                "--test",
+                test,
+                "--expect",
+                "reproduced",
+            ])
+            .output()
+            .unwrap();
+        let result = receipt(&output, 0);
+        assert_eq!(result["proofScope"], "working-tree");
+        assert_eq!(result["touchedFiles"], serde_json::json!(["app"]));
+        assert_eq!(result["timeoutMinutes"], 10);
+        assert!(root.join("node_modules/pkg").is_symlink());
+    }
+
+    #[test]
+    fn retired_settings_warn_and_do_not_execute() {
+        let repo = setup(&[(
+            "pdd.json",
+            r#"{"verify":{"report":"proof.json","mutation_command":"touch retired","test":"true"}}"#,
+        )]);
+        let output = prove(repo.path(), &[]);
+        receipt(&output, 0);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("verify.report") && stderr.contains("verify.mutation_command"),
+            "{stderr}"
+        );
+        assert!(!repo.path().join("retired").exists());
+    }
+
+    #[test]
+    fn branch_check_runs_only_with_explicit_worktree_trust() {
+        let repo = setup(&[
+            ("app.py", "before"),
+            ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ]);
+        let root = repo.path();
+        fs::write(root.join("app.py"), "after").unwrap();
+        fs::write(root.join("pdd.json"),r#"{"verify":{"test":"true","checks":[{"id":"unit","when":["app.py"],"run":"touch ran"}]}}"#).unwrap();
+        for flags in [&[][..], &["--trust-base"][..]] {
+            let result = receipt(&prove(root, flags), 3);
+            assert_eq!(result["trustMode"], "base");
+            assert_eq!(result["checks"], serde_json::json!([]));
+            assert!(!root.join("ran").exists());
+        }
+        let result = receipt(&prove(root, &["--trust-worktree"]), 0);
+        assert_eq!(result["trustMode"], "worktree");
+        assert_eq!(result["checks"][0]["id"], "unit");
+        assert!(root.join("ran").exists());
     }
 }

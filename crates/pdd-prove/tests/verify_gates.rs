@@ -64,7 +64,13 @@ fn strict_trust_blocks_commands_when_lint_overrides_change() {
         .any(|reason| reason.contains("[lint-config-untrusted]")));
     assert!(!root.join("ran.txt").exists());
 
-    let local = run_prove_with_options(&request, &ProveOptions::default());
+    let local = run_prove_with_options(
+        &request,
+        &ProveOptions {
+            trust_worktree: true,
+            ..Default::default()
+        },
+    );
     assert_eq!(local.exit_code, EXIT_PROVED, "{local:?}");
     assert_eq!(
         fs::read_to_string(root.join("ran.txt")).unwrap().trim(),

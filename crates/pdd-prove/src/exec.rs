@@ -537,6 +537,24 @@ pub(crate) fn exec_shell_with_label(
         scrub_child_env(env)
     };
 
+    #[cfg(unix)]
+    if let Some(sig) = pdd_infra::subprocess::termination::pending() {
+        let name = signal_name_for_number(sig);
+        return CommandResult {
+            ok: false,
+            exit_code: None,
+            signal: Some(name.clone()),
+            timed_out: false,
+            signal_terminated: true,
+            missing_runner: false,
+            duration_ms: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            summary: format!("Interrupted by {name}"),
+            setup_error: String::new(),
+            tail_lines: Vec::new(),
+        };
+    }
     let mut child = match spawn_shell(command, cwd, &eff_env) {
         Ok(c) => c,
         Err(err) => {
@@ -580,6 +598,10 @@ pub(crate) fn exec_shell_with_label(
 
     let mut timed_out = false;
     let status = loop {
+        #[cfg(unix)]
+        if pdd_infra::subprocess::termination::pending().is_some() {
+            break terminate_process_group(&mut child, &guard, &out_eof, &err_eof);
+        }
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
@@ -625,6 +647,11 @@ pub(crate) fn exec_shell_with_label(
         None => (None, None),
     };
 
+    #[cfg(unix)]
+    let (exit_code, signal) = match pdd_infra::subprocess::termination::pending() {
+        Some(sig) => (None, Some(signal_name_for_number(sig))),
+        None => (exit_code, signal),
+    };
     let ok = exit_code == Some(0) && signal.is_none() && !timed_out;
     let signal_terminated =
         !timed_out && (signal.is_some() || exit_code.is_some_and(|c| (129..=192).contains(&c)));

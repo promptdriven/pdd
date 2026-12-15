@@ -1,7 +1,7 @@
 // Prompt: prompts/cli/prove.prompt.md
 
-use crate::detect::copy_local_dependency_dirs;
-use crate::types::{list_tracked_diff_files, list_untracked_files};
+use crate::detect::symlink_local_dependency_dirs;
+use crate::types::{list_tracked_diff_files, untracked_overlay_files};
 use pdd_infra::git::git_exec;
 use pdd_infra::path::is_canonical_repo_path;
 use pdd_infra::redact::{cause_text, redact_secrets};
@@ -17,10 +17,15 @@ pub(crate) struct ProofWorktrees {
     root: PathBuf,
     parent: TempDir,
     paths: Vec<PathBuf>,
+    #[cfg(unix)]
+    _signals: pdd_infra::subprocess::termination::Guard,
 }
 
 impl ProofWorktrees {
     pub(crate) fn new(root: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        let signals =
+            pdd_infra::subprocess::termination::Guard::install().map_err(|err| err.to_string())?;
         let parent = tempfile::Builder::new()
             .prefix("pdd-prove-")
             .tempdir()
@@ -29,6 +34,8 @@ impl ProofWorktrees {
             root: root.to_path_buf(),
             parent,
             paths: Vec::new(),
+            #[cfg(unix)]
+            _signals: signals,
         })
     }
 
@@ -70,18 +77,15 @@ impl ProofWorktrees {
     ) -> Result<PathBuf, String> {
         let mut changed = list_tracked_diff_files(&self.root, base_sha)?;
         changed.extend(list_tracked_diff_files(&self.root, head_sha)?);
-        let untracked = if include_untracked {
-            list_untracked_files(&self.root)?
-        } else {
-            Vec::new()
-        };
+        // A local install can reflect untracked manifests even when the proof omits them.
+        let untracked = untracked_overlay_files(&self.root)?;
         let worktree = self.add("head", head_sha)?;
         self.apply_tracked_edits(&worktree, head_sha)?;
-        if !untracked.is_empty() {
+        if include_untracked && !untracked.is_empty() {
             copy_working_tree_overlay(&self.root, &worktree, &untracked, false)?;
         }
         changed.extend(untracked);
-        copy_local_dependency_dirs(&self.root, &worktree, &changed)?;
+        symlink_local_dependency_dirs(&self.root, &[&worktree], &changed);
         Ok(worktree)
     }
 
@@ -94,6 +98,7 @@ impl ProofWorktrees {
             .args([
                 "diff",
                 "--binary",
+                "--ignore-submodules=dirty",
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -191,25 +196,35 @@ pub(crate) fn execution_env(
     ] {
         env.remove(key);
     }
+    // Preserve missing suffixes (for example a build directory that does not exist yet).
+    let canonical_root = root.canonicalize().ok();
+    let relocate = |entry: &Path| {
+        if let Ok(relative) = entry.strip_prefix(root) {
+            return Some(path.join(relative));
+        }
+        if !entry.is_absolute() {
+            return None;
+        }
+        let base = canonical_root.as_ref()?;
+        for ancestor in entry.ancestors() {
+            if ancestor.canonicalize().ok().as_ref() == Some(base) {
+                return Some(path.join(entry.strip_prefix(ancestor).ok()?));
+            }
+        }
+        None
+    };
     // Absolute search paths into the source checkout should select the detached
     // files or fall through to the user's next search directory.
     for key in ["PATH", "NODE_PATH", "PYTHONPATH"] {
         if let Some(value) = env.get(key) {
-            let relocated = split_paths(value).map(|entry| match entry.strip_prefix(root) {
-                Ok(relative) => path.join(relative),
-                Err(_) => entry,
-            });
+            let relocated = split_paths(value).map(|entry| relocate(&entry).unwrap_or(entry));
             if let Ok(value) = join_paths(relocated) {
                 env.insert(key.to_string(), value.to_string_lossy().into_owned());
             }
         }
     }
     for key in ["VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "PYTHONHOME"] {
-        if let Some(relative) = env
-            .get(key)
-            .and_then(|value| Path::new(value).strip_prefix(root).ok())
-        {
-            let relocated = path.join(relative);
+        if let Some(relocated) = env.get(key).and_then(|value| relocate(Path::new(value))) {
             if relocated.exists() {
                 env.insert(key.to_string(), relocated.to_string_lossy().into_owned());
             } else {
@@ -316,6 +331,9 @@ pub(crate) fn copy_working_tree_overlay(
             }
             continue;
         };
+        if src_m.is_dir() && src_full.join(".git").exists() {
+            continue; // A dirty submodule is a Git link, not an overlay file.
+        }
         if !src_m.file_type().is_file() {
             return Err(format!("Refused non-regular overlay file: {rel}"));
         }
@@ -345,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn isolated_snapshot_mirrors_tracked_edits_and_keeps_builds_and_deps_private() {
+    fn isolated_snapshot_mirrors_edits_reuses_dependencies_and_relocates_builds() {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
         git(root, &["init", "--quiet"]);
@@ -390,20 +408,14 @@ mod tests {
             fs::read_to_string(isolated.join("new")).unwrap(),
             "untracked"
         );
-        assert_eq!(
-            fs::read_to_string(isolated.join("node_modules/pkg/helper")).unwrap(),
-            "caller copy"
-        );
-        fs::write(isolated.join("node_modules/pkg/helper"), "isolated copy").unwrap();
         #[cfg(unix)]
-        assert_eq!(
-            fs::read_to_string(isolated.join("node_modules/helper")).unwrap(),
-            "isolated copy"
-        );
-        assert_eq!(
-            fs::read_to_string(dependency.join("helper")).unwrap(),
-            "caller copy"
-        );
+        {
+            assert!(isolated.join("node_modules").is_symlink());
+            assert_eq!(
+                fs::read_to_string(isolated.join("node_modules/helper")).unwrap(),
+                "caller copy"
+            );
+        }
         let original_env = BTreeMap::from([
             (
                 "CARGO_TARGET_DIR".to_string(),
@@ -446,6 +458,13 @@ mod tests {
             1
         );
 
+        fs::write(root.join("package-lock.json"), "{}").unwrap();
+        let mut trees = ProofWorktrees::new(root).unwrap();
+        let snapshot = trees.isolated_head(&head, &head, false).unwrap();
+        assert!(!snapshot.join("package-lock.json").exists());
+        assert!(!snapshot.join("node_modules").exists());
+        drop(trees);
+        fs::remove_file(root.join("package-lock.json")).unwrap();
         fs::write(root.join("package.json"), "{}").unwrap();
         git(root, &["add", "package.json"]);
         let mut worktrees = ProofWorktrees::new(root).unwrap();
@@ -453,5 +472,65 @@ mod tests {
         assert!(isolated.join("package.json").exists());
         assert!(!isolated.join("node_modules").exists());
         assert!(!isolated.join("new").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn environment_relocates_aliases_and_missing_suffixes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("source");
+        let alias = tmp.path().join("alias");
+        let detached = tmp.path().join("detached");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(detached.join(".venv")).unwrap();
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        for (from, entry) in [(&root, &alias), (&alias, &root)] {
+            let env = BTreeMap::from([
+                (
+                    "PATH".into(),
+                    entry.join("missing/bin").display().to_string(),
+                ),
+                (
+                    "VIRTUAL_ENV".into(),
+                    entry.join(".venv").display().to_string(),
+                ),
+            ]);
+            let relocated = execution_env(from, &detached, &env);
+            assert_eq!(Path::new(&relocated["PATH"]), detached.join("missing/bin"));
+            assert_eq!(Path::new(&relocated["VIRTUAL_ENV"]), detached.join(".venv"));
+        }
+    }
+
+    #[test]
+    fn dirty_submodules_do_not_become_overlay_files() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "-q"]);
+        let sub = root.join("child");
+        fs::create_dir(&sub).unwrap();
+        git(&sub, &["init", "-q"]);
+        let commit = [
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "-qm",
+            "base",
+        ];
+        fs::write(sub.join("file"), "base").unwrap();
+        git(&sub, &["add", "."]);
+        git(&sub, &commit);
+        git(root, &["add", "child"]);
+        git(root, &commit);
+        fs::write(sub.join("file"), "dirty").unwrap();
+        let mut trees = ProofWorktrees::new(root).unwrap();
+        let checkout = trees.isolated_head("HEAD", "HEAD", false).unwrap();
+        assert!(
+            copy_working_tree_overlay(root, &checkout, &["child".into()], true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(sub.join("file")).unwrap(), "dirty");
     }
 }

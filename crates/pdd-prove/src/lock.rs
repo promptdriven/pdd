@@ -12,6 +12,7 @@ const LOCK_POLL: Duration = Duration::from_millis(100);
 
 pub(crate) struct WorktreeLock {
     _lock: File,
+    pub(crate) wait_ms: u128,
     holder_path: PathBuf,
 }
 
@@ -47,6 +48,11 @@ impl WorktreeLock {
                     })?;
                     return Ok(Self {
                         _lock: lock,
+                        wait_ms: if waiting {
+                            start.elapsed().as_millis()
+                        } else {
+                            0
+                        },
                         holder_path,
                     });
                 }

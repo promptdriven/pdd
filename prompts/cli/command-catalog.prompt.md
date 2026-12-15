@@ -94,6 +94,6 @@ For example: passing `["help", "check"]` returns `{ removed: true, message }` po
 
 Returns the canonical everyday verb map `{ test: "test", lint: "lint", run: "run" }` used by help, diagnostics, and completion. **All user-facing diagnostics pull their core verb names from this single map so wording never drifts.**
 
-The longest route prefix routes `prove contrast` to contrast-specific flags and help before the `prove` branch-verification route. The branch route retains the legacy contrast flags for the compatibility form.
+The longest route prefix routes `prove contrast` to contrast-specific flags and help before the `prove` branch-verification route. Branch help describes merge-base configuration as the default (`--trust-base`) and requires `--trust-worktree` for working-tree configuration or a custom focused command. The branch route retains the legacy contrast flags for the compatibility form.
 
 `pdd help migrate` describes converting the owner list and legacy Story tests. Both are offline changes.
