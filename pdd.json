@@ -17,6 +17,7 @@
           "crates/pdd-core/src/verification_records.rs",
           "crates/pdd-core/src/status.rs",
           "crates/pdd-core/src/ownership/**",
+          "crates/pdd-infra/src/project_ignore.rs",
           "crates/pdd-infra/src/project_metadata.rs",
           "crates/pdd-infra/src/fs_safe.rs",
           "crates/pdd-runtime/src/bridge.rs",

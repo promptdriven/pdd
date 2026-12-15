@@ -6,7 +6,7 @@ A prompt has two readers. A person must understand the module in 30 seconds. `pd
 
 ## 1. The page: a fixed top and a plain body
 
-```markdown
+````markdown
 # Order placement
 
 Takes coffee orders at the counter and keeps them for the kitchen.
@@ -54,13 +54,26 @@ When an operation says no, it saves nothing. It answers `ok: false` with one cod
 
 ### `place_order`
 
-**A barista sends a new order with a customer name and 1 to 10 items, and it is saved as `Ordered`.** The limit of 10 keeps the kitchen queue short. For example: Mia sends `ord-2` with 11 items. The answer is no, with `invalid_items`.
+**A barista sends a new order with a customer name and 1 to 10 items, and it is saved as `Ordered`.**
 
-It says no when:
+```mermaid
+flowchart TD
+  A["A barista sends an order"] --> B{"Customer name given?"}
+  B -- No --> N1["Refuse a blank name"]
+  B -- Yes --> C{"Item count allowed?"}
+  C -- No --> N2["Refuse the item count"]
+  C -- Yes --> D{"Order identifier in use?"}
+  D -- Yes --> N3["Refuse a repeated order"]
+  D -- No --> E["Save the order"]
+```
 
-- the name is blank after trimming → `empty_customer`
-- there are no items, or more than 10 → `invalid_items`
-- the `id` is already used → `duplicate_order`
+It says no in the first of these cases that is true:
+
+1. the name is blank after trimming → `empty_customer`
+2. there are no items, or more than 10 → `invalid_items`
+3. the `id` is already used → `duplicate_order`
+
+The limit of 10 keeps the kitchen queue short. Mia sends `ord-2` with 11 items and gets `invalid_items`.
 
 ### `mark_ready`
 
@@ -70,7 +83,7 @@ It says no when:
 
 - no order has this `id` → `not_found`
 - the order is already `Ready` → `already_ready`
-```
+````
 
 ### The top is fixed. Five rules keep the tools correct.
 
@@ -111,9 +124,16 @@ Everything below `</details>` is yours: headings, order, paragraphs, lists and t
 - **Say the fact, not the plan label.** Replace internal labels ("Slice 1", "Premise P1", "bound ports") with the plain fact they mean.
 - **Say what, never how.** No load-and-save steps, pseudocode, `===`, `&&`, helper names or port signatures. `native-only` adapters are the one exception: keep wire formats, SQL and locking, and say in one plain sentence what each is for.
 
+### When to draw a Mermaid diagram
+
+- **Use one clean `flowchart TD` (4–10 boxes) — at most one diagram per prompt.** Prefer `flowchart TD` over `stateDiagram-v2` (state diagrams crowd labels and cross arrows on GitHub).
+- **When to draw it (non-UI prompts only):** draw one `flowchart TD` when the module manages **3+ states**, has **fallback/multi-tier routing**, or has **4+ ordered checks**. Put it right after the main operation'''s bold sentence, showing the main decision path with crisp diamonds, short 1–2 word arrow labels (`Yes`/`No`), and grouped simple checks (`"Request valid?"`).
+- **No codes, numbers or field names in boxes** (plain words and state names are fine). Use short IDs (`A`, `B`, `N1`, never `end`), quote punctuation, omit styles/`classDef`.
+- **Skip UI screens (`.ui.svg`) and simple helpers** (< 3 states and < 4 ordered checks, even with 2 refusals).
+
 ### Four tests before you finish
 
-1. **The 30-second test.** Read only headings, bold sentences and the first sentence of each section. If you still miss what the module does or never does, move the good path up and cut paragraphs a person would not miss.
+1. **The 30-second test.** Read only headings, bold sentences, diagrams, and the first sentence of each section. If you still miss what the module does or never does, move the good path up and cut paragraphs a person would not miss.
 2. **The stranger test.** Does a new teammate grasp every sentence on first read without the block or code? Cut sentences that only fill fields or speak only to engineers.
 3. **The test-writer test.** Can someone write every Story expected value from this page and its linked contract sections alone? Replace vague lines ("handles bad input") with the exact case and answer.
 4. **The twin test.** Cut sentences that repeat the block, a contract or the line before. If every section has the same skeleton, merge small ones and give space to the hard one.

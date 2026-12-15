@@ -141,7 +141,18 @@ When an operation says no, it saves nothing. It answers `ok: false` with one cod
 
 ### `place_order`
 
-**A barista sends a new order with a customer name and 1 to 10 items.** The order is saved as `Ordered` and comes back with `ok: true`. The limit of 10 keeps the kitchen queue short.
+**A barista sends a new order with a customer name and 1 to 10 items, and it is saved as `Ordered`.**
+
+```mermaid
+flowchart TD
+  A["A barista sends an order"] --> B{"Customer name given?"}
+  B -- No --> N1["Refuse a blank name"]
+  B -- Yes --> C{"Item count allowed?"}
+  C -- No --> N2["Refuse the item count"]
+  C -- Yes --> D{"Order identifier in use?"}
+  D -- Yes --> N3["Refuse a repeated order"]
+  D -- No --> E["Save the order"]
+```
 
 It says no in the first of these cases that is true:
 
@@ -149,7 +160,7 @@ It says no in the first of these cases that is true:
 2. there are no items, or more than 10 → `invalid_items`
 3. the `id` is already taken → `duplicate_order`
 
-For example: Sam sends order `ord-43` for Riley with 11 drinks. The answer is no, with `invalid_items`, and nothing is saved.
+The saved order comes back with `ok: true`. The limit of 10 keeps the kitchen queue short. Sam sends order `ord-43` for Riley with 11 drinks and gets `invalid_items`.
 
 ### `mark_ready`
 
@@ -213,11 +224,18 @@ Everything below `</details>` is yours to shape around the module: a lifecycle t
 - **Say what, never how.** Keep imperative load-and-save plumbing, pseudocode, `===`, `&&`, helper names, and port signatures out of domain prompts.
 - **Give the reason for any surprising rule** in one short sentence next to the rule.
 
+### When to draw a Mermaid diagram
+
+- **Use one clean `flowchart TD` (4–10 boxes) — at most one diagram per prompt.** Prefer `flowchart TD` over `stateDiagram-v2` (state diagrams crowd labels and cross arrows on GitHub).
+- **When to draw it (non-UI prompts only):** draw one `flowchart TD` when the module manages **3+ states**, has **fallback/multi-tier routing**, or has **4+ ordered checks**. Put it right after the main operation'''s bold sentence, showing the main decision path with crisp diamonds, short 1–2 word arrow labels (`Yes`/`No`), and grouped simple checks (`"Request valid?"`).
+- **No codes, numbers or field names in boxes** (plain words and state names are fine). Use short IDs (`A`, `B`, `N1`, never `end`), quote punctuation, omit styles/`classDef`.
+- **Skip UI screens (`.ui.svg`) and simple helpers** (< 3 states and < 4 ordered checks, even with 2 refusals).
+
 ### Four tests before you finish
 
 Run every prompt through these four checks:
 
-1. **The 30-second test:** Read only the headings, the bold takeaway sentences, and the first sentence of each section. Do you know what the module does and what it never does? Cut any paragraph a reader would not miss.
+1. **The 30-second test.** Read only headings, bold sentences, diagrams, and the first sentence of each section. Do you know what the module does and what it never does? Cut any paragraph a reader would not miss.
 2. **The stranger test:** Can a new teammate understand every sentence on first read without opening `<details>` or reading code? Any sentence that reads like field-assignment plumbing fails.
 3. **The test-writer test:** Can someone write the exact expected value of every Story check from this page and its linked contract sections alone? `"Handles bad input"` fails — name the case and the exact answer.
 4. **The twin test:** Delete any sentence that repeats `<details>`, a contract, or the sentence before it unless a person needs it to follow a rule. If sections all share the same mechanical skeleton, merge small sections and give space to the hard rules.

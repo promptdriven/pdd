@@ -103,7 +103,7 @@ fn metadata_uid(meta: &fs::Metadata) -> u32 {
     }
 }
 
-fn metadata_mode(meta: &fs::Metadata) -> u32 {
+pub(crate) fn metadata_mode(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         meta.permissions().mode() & 0o777

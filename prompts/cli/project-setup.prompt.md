@@ -42,7 +42,7 @@ Coding agents follow Prompt Space rules only when their repository or global ins
 
 ## Initializing a repository with Nora
 
-Nora runs `pdd init` inside her TypeScript repository `~/work/billing` on a laptop with Claude Code installed. The module finds the Git worktree root, detects `typescript` and `pnpm test`, and targets both `AGENTS.md` and `CLAUDE.md`. Because `AGENTS.md` already has team rules with `LF` endings, it appends one blank line followed by the 4-line `<!-- pdd:start -->` block without disturbing any existing line. It creates `CLAUDE.md` with mode `0644`, marks `.pdd/cards/**` and `*.prompt.svg` as generated in `.gitattributes`, and leaves `.gitignore` and global skills untouched. Running `pdd init` a second time matches byte for byte and writes nothing.
+Nora runs `pdd init` inside her TypeScript repository `~/work/billing` on a laptop with Claude Code installed. The module finds the Git worktree root, detects `typescript` and `pnpm test`, and targets both `AGENTS.md` and `CLAUDE.md`. Because `AGENTS.md` already has team rules with `LF` endings, it appends one blank line followed by the 4-line `<!-- pdd:start -->` block without disturbing any existing line. It creates `CLAUDE.md` with mode `0644`, marks `.pdd/cards/**` and `*.prompt.svg` as generated in `.gitattributes`, and leaves the root `.gitignore` and global skills untouched. Running `pdd init` a second time matches byte for byte and writes nothing.
 
 ## The Prompt Space instruction block and target safety
 
@@ -98,7 +98,7 @@ Applies the canonical repository instruction block and `.gitattributes` rule dir
 
 `.gitattributes` gets `.pdd/cards/** linguist-generated=true eol=lf` and `*.prompt.svg linguist-generated=true eol=lf` when their respective generated rules are absent. Existing rules stay in place.
 
-`pdd init` creates `.pdd/.gitignore` when missing so local cache and report files stay ignored and `.pdd/.gitignore`, `.pdd/autopilot/`, `.pdd/cards/`, `.pdd/records/`, and `.pdd/live-test.md` are available to commit. PDD upgrades its earlier generated ignore files, including the wildcard-only and cards-only forms with LF or CRLF endings. Preserve custom ignore files and the root `.gitignore`.
+`pdd init` upgrades an existing generated `.pdd/.gitignore` that contains just `*`, or `*`, `!/cards/` and `!/cards/**`, or the earlier cards-and-records form. It recognizes and preserves LF or CRLF. The updated rules are `*`, `!/cards/`, `!/cards/**`, `!/records/`, `!/records/**`, `!/live-test.md` and `!.gitignore`, in that order. A missing file stays absent. A customized file stays untouched, and the command prints `Warning: .pdd/.gitignore has custom rules and was left unchanged.` The root `.gitignore` stays untouched.
 
 **Untouched files stay unmodified, and writes never escape the resolved project root.**
 

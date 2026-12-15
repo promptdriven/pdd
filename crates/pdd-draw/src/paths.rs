@@ -68,6 +68,109 @@ pub(crate) fn ordinary_drive_path(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Keep filesystem spelling without resolving symlinks beneath the project root.
+pub(crate) fn resolve_below_root(root: &Path, relative: &Path) -> PathBuf {
+    let mut resolved = root.to_path_buf();
+    let mut parts = relative.iter();
+    while let Some(part) = parts.next() {
+        let candidate = resolved.join(part);
+        let Ok(metadata) = fs::symlink_metadata(&candidate) else {
+            resolved.push(part);
+            resolved.extend(parts);
+            break;
+        };
+        let actual = stored_name(&resolved, part, &metadata);
+        resolved.push(actual);
+        if metadata.is_symlink() {
+            resolved.extend(parts);
+            break;
+        }
+    }
+    resolved
+}
+
+fn stored_name(
+    parent: &Path,
+    requested: &std::ffi::OsStr,
+    metadata: &fs::Metadata,
+) -> std::ffi::OsString {
+    #[cfg(windows)]
+    if !metadata.is_symlink() {
+        if let Ok(path) = canonicalize(&parent.join(requested)) {
+            if let Some(name) = path.file_name() {
+                return name.to_owned();
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirEntryExt, MetadataExt};
+        if let Ok(entries) = fs::read_dir(parent) {
+            let mut found = None;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name == requested {
+                    return name;
+                }
+                if entry.ino() == metadata.ino()
+                    && entry.file_type().is_ok_and(|kind| !kind.is_symlink())
+                {
+                    found = Some(name);
+                }
+            }
+            if let Some(name) = found {
+                return name;
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = (parent, metadata);
+    requested.to_owned()
+}
+
+pub(crate) fn output_key(path: &Path) -> PathBuf {
+    // Probe the destination filesystem through its existing directories. Some
+    // APFS volumes and Windows directories allow names differing only by case.
+    let insensitive = path
+        .ancestors()
+        .skip(1)
+        .filter(|dir| dir.is_dir())
+        .find_map(case_insensitive_directory)
+        .unwrap_or(false);
+    if insensitive {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn case_insensitive_directory(dir: &Path) -> Option<bool> {
+    let names: Vec<_> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    for name in &names {
+        let Some(text) = name.to_str() else { continue };
+        let Some(index) = text.bytes().position(|byte| byte.is_ascii_alphabetic()) else {
+            continue;
+        };
+        let mut alias = text.to_owned();
+        let letter = text.as_bytes()[index];
+        let flipped = if letter.is_ascii_uppercase() {
+            letter.to_ascii_lowercase()
+        } else {
+            letter.to_ascii_uppercase()
+        };
+        alias.replace_range(index..=index, &char::from(flipped).to_string());
+        return Some(
+            !names.iter().any(|name| name == alias.as_str())
+                && fs::symlink_metadata(dir.join(alias)).is_ok(),
+        );
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

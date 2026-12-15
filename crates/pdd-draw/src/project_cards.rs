@@ -3,11 +3,15 @@
 use crate::paths::{canonicalize, join_normalized, ordinary_drive_path};
 use crate::{markdown, svg_path_for, svg_path_for_relative, DrawError};
 use pdd_infra::git::{git_exec, git_root};
+use pdd_infra::path::decode_uri_component_lossy;
+use regex::Regex;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 const IMAGE_PREFIX: &str = "![Inputs, outputs and dependencies of ";
 pub(crate) const IGNORED_CARDS_WARNING: &str =
@@ -20,41 +24,87 @@ pub(crate) struct ProjectCards {
 }
 
 impl ProjectCards {
-    pub fn new(cwd: &Path) -> Self {
-        let worktree = git_root(cwd);
+    pub fn for_target(cwd: &Path, target: &Path) -> Self {
+        let directory = if target.is_dir() {
+            target
+        } else {
+            target.parent().unwrap_or(cwd)
+        };
+        let git_marker = directory
+            .ancestors()
+            .find(|ancestor| ancestor.join(".git").exists());
+        let worktree = git_marker.and_then(git_root);
         let in_git = worktree.is_some();
-        let root = worktree.map_or_else(|| cwd.to_path_buf(), ordinary_drive_path);
-        let dir = root.join(".pdd").join("cards");
+        let root = worktree.map_or_else(
+            || {
+                let project = directory.ancestors().find(|ancestor| {
+                    ancestor.join("pdd.json").is_file() || ancestor.join("prompts").is_dir()
+                });
+                let fallback = if directory.starts_with(cwd) {
+                    cwd
+                } else {
+                    directory
+                };
+                let root = git_marker.or(project).unwrap_or(fallback);
+                canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+            },
+            ordinary_drive_path,
+        );
+        let dir = crate::paths::resolve_below_root(&root, Path::new(".pdd/cards"));
         Self { root, dir, in_git }
     }
 
-    pub fn resolve_target(&self, path: PathBuf) -> PathBuf {
-        if path.starts_with(&self.root) {
-            return path;
-        }
+    pub fn in_git(&self) -> bool {
+        self.in_git
+    }
 
-        // Resolve aliases above the worktree, keeping any symlinks beneath it
-        // visible to the existing prompt and output path checks.
-        let ancestors: Vec<_> = path.ancestors().collect();
-        for ancestor in ancestors.into_iter().rev().filter(|path| path.is_dir()) {
-            if let Ok(resolved) = canonicalize(ancestor) {
-                if resolved.starts_with(&self.root) {
-                    let tail = path.strip_prefix(ancestor).expect("ancestor is a prefix");
-                    return join_normalized(&resolved, tail);
-                }
-            }
-        }
-        path
+    pub fn resolve_target(&self, path: PathBuf) -> PathBuf {
+        // Accept a symlink to the root, but preserve symbolic links below it
+        // so a subsequent card update can refuse to write through them.
+        let Some(alias) = path
+            .ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .find(|ancestor| {
+                *ancestor == self.root || canonicalize(ancestor).is_ok_and(|p| p == self.root)
+            })
+        else {
+            return path;
+        };
+        let tail = path.strip_prefix(alias).expect("ancestor is a prefix");
+        crate::paths::resolve_below_root(&self.root, tail)
     }
 
     pub fn path_for(&self, prompt: &Path) -> Option<PathBuf> {
-        let base = if prompt.starts_with(self.root.join("prompts")) {
-            self.root.join("prompts")
+        let prompts = self.prompts_dir();
+        let base = if prompt.starts_with(&prompts) {
+            &prompts
         } else {
-            self.root.clone()
+            &self.root
         };
-        prompt.strip_prefix(&base).ok()?;
-        Some(svg_path_for_relative(prompt, Some(&base), Some(&self.dir)))
+        prompt.strip_prefix(base).ok()?;
+        let path = svg_path_for_relative(prompt, Some(base), Some(&self.dir));
+        let relative = path.strip_prefix(&self.root).ok()?;
+        Some(crate::paths::resolve_below_root(&self.root, relative))
+    }
+
+    pub fn prompts_dir(&self) -> PathBuf {
+        crate::paths::resolve_below_root(&self.root, Path::new("prompts"))
+    }
+
+    pub fn possible_prompts(&self, card: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+        let candidates = card.strip_prefix(&self.dir).ok().map(|relative| {
+            let prompt = relative.with_extension("md");
+            [self.root.join(&prompt), self.prompts_dir().join(prompt)]
+        });
+        let key = crate::paths::output_key(card);
+        candidates.into_iter().flatten().filter_map(move |prompt| {
+            let prompt = self.resolve_target(prompt);
+            self.path_for(&prompt)
+                .is_some_and(|mapped| crate::paths::output_key(&mapped) == key)
+                .then_some(prompt)
+        })
     }
 
     pub fn contains_ignored_card(&self, cards: &[crate::CardReport]) -> bool {
@@ -181,27 +231,6 @@ impl ProjectCards {
             fs::remove_file(path).map_err(|err| format!("cannot remove {}: {err}", path.display()))
         }
     }
-
-    pub fn orphan_in_scope(&self, card: &Path, walked: &[PathBuf]) -> bool {
-        let Ok(rel) = card.strip_prefix(&self.dir) else {
-            return false;
-        };
-        let Some(name) = rel.to_str().and_then(|p| p.strip_suffix(".prompt.svg")) else {
-            return false;
-        };
-        let prompt = format!("{name}.prompt.md");
-        let relative = Path::new(&prompt);
-        let possible = [
-            join_normalized(&self.root, relative),
-            join_normalized(&self.root.join("prompts"), relative),
-        ];
-        possible
-            .iter()
-            .any(|p| walked.iter().any(|dir| p.starts_with(dir)))
-            && !possible
-                .iter()
-                .any(|p| p.is_file() && !walked.iter().any(|dir| p.starts_with(dir)))
-    }
 }
 
 pub(crate) fn with_card_link(
@@ -253,43 +282,97 @@ pub(crate) fn with_card_link(
             output.push_str(eol);
             output.push_str(eol);
         }
-        if index < opening
-            && !markdown::update_fence(lines[index], &mut fence)
-            && fence.is_none()
-            && is_card_image(lines[index], id)
-        {
-            if lines[index + 1..opening]
-                .iter()
-                .all(|line| line.trim().is_empty())
-            {
-                output.push_str(&link);
-                output.push_str(if line.ends_with("\r\n") { "\r\n" } else { "\n" });
-                found_adjacent_link = true;
+        if index < opening && !markdown::update_fence(lines[index], &mut fence) && fence.is_none() {
+            if let Some(image) = card_image_span(line, prompt, card, id) {
+                let adjacent = lines[index + 1..opening]
+                    .iter()
+                    .all(|line| line.trim().is_empty());
+                let before = &line[..image.start];
+                let after = &line[image.end..];
+                if adjacent {
+                    output.push_str(before);
+                    output.push_str(&link);
+                    output.push_str(after);
+                    found_adjacent_link = true;
+                } else if !after.trim().is_empty() {
+                    output.push_str(before);
+                    output.push_str(after.trim_start_matches([' ', '\t']));
+                }
+                continue;
             }
-        } else {
-            output.push_str(line);
         }
+        output.push_str(line);
     }
     Ok(output)
 }
 
-fn is_card_image(line: &str, id: &str) -> bool {
-    let Some((label, target)) = line
-        .trim()
-        .strip_prefix(IMAGE_PREFIX)
-        .and_then(|line| line.split_once("]("))
-    else {
-        return false;
+fn card_image_span(line: &str, prompt: &Path, card: &Path, id: &str) -> Option<Range<usize>> {
+    static IMAGE: OnceLock<Regex> = OnceLock::new();
+    static NONLOCAL: OnceLock<Regex> = OnceLock::new();
+    let image = IMAGE.get_or_init(|| {
+        Regex::new(
+            r#"^ {0,3}(!\[([^\[\]\r\n]*)\]\(\s*(?:<([^>\r\n]+)>|([^()\s<>]+))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\))"#,
+        ).expect("image regex")
+    });
+    let nonlocal =
+        NONLOCAL.get_or_init(|| Regex::new(r"(?i)^(?:[a-z][a-z0-9+.-]*:|/|#)").expect("URI regex"));
+    let matched = image.captures(line)?;
+    let target = matched.get(3).or_else(|| matched.get(4))?.as_str();
+    let decoded = decode_uri_component_lossy(target.split(['#', '?']).next()?);
+    if nonlocal.is_match(&decoded) || decoded.contains('\\') {
+        return None;
+    }
+    let resolved = join_normalized(prompt.parent()?, Path::new(&decoded));
+    let legacy = svg_path_for(prompt, None);
+    let label = matched.get(2)?.as_str();
+    let identified = label.strip_prefix(&IMAGE_PREFIX[2..]) == Some(id);
+    let matches_path = |expected: &Path| {
+        resolved == expected
+            || canonicalize(&resolved).ok().is_some_and(|actual| {
+                canonicalize(expected).is_ok_and(|expected| actual == expected)
+            })
     };
-    let target = target.trim_start_matches('<').trim_end_matches([')', '>']);
-    !target.contains("://")
-        && !target.starts_with("//")
-        && (label == id || target.ends_with(".prompt.svg"))
+    if matches_path(card) || matches_path(&legacy) || (identified && !resolved.is_file()) {
+        Some(matched.get(1)?.range())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrites_edited_alt_text_without_dropping_trailing_prose() {
+        let root = Path::new("/repo");
+        let prompt = root.join("prompts/cli/example.prompt.md");
+        let card = root.join(".pdd/cards/cli/example.prompt.svg");
+        let details =
+            "<details><summary>Inputs, outputs &amp; dependencies</summary>\n</details>\n";
+        for title in ["Inputs, outputs & dependencies of Example", "Edited title"] {
+            let source = format!(
+                "# Example\n\n![{title}](example.prompt.svg) Preserve **this**.\n\n{details}"
+            );
+            let updated = with_card_link(&source, &prompt, &card, root, "cli/example").unwrap();
+            assert!(updated.contains(
+                "](../../.pdd/cards/cli/example.prompt.svg) Preserve **this**.\n\n<details>"
+            ));
+            assert_eq!(updated.matches("![").count(), 1);
+            assert_eq!(
+                with_card_link(&updated, &prompt, &card, root, "cli/example").unwrap(),
+                updated
+            );
+            let noncanonical = source.replace(
+                "](example.prompt.svg)",
+                "](../../.pdd/cards/cli/./example.prompt.svg)",
+            );
+            assert_eq!(
+                with_card_link(&noncanonical, &prompt, &card, root, "cli/example").unwrap(),
+                updated
+            );
+        }
+    }
 
     #[test]
     fn rewrites_only_generated_images_and_keeps_the_card_next_to_the_details() {

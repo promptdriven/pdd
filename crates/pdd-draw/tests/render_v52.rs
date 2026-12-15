@@ -484,6 +484,7 @@ fn draw_paths_detects_missing_stale_and_orphan_cards() {
     let dir = tmp.path().join("prompts/demo");
     fs::create_dir_all(&dir).unwrap();
     let prompt = dir.join("calc.prompt.md");
+    let card = tmp.path().join(".pdd/cards/demo/calc.prompt.svg");
     fs::write(
         &prompt,
         "# Calc\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Operations\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `add` | `{ a, b }` | `sum` |\n\n</details>\n",
@@ -509,8 +510,9 @@ fn draw_paths_detects_missing_stale_and_orphan_cards() {
     let r_write = draw_paths(&[tmp.path().to_path_buf()], &DrawOptions::default()).unwrap();
     assert!(r_write.ok);
     assert_eq!(r_write.written, 1);
-    assert!(dir.join("calc.prompt.svg").is_file());
-    assert!(!dir.join("notes.prompt.svg").exists());
+    assert!(card.is_file());
+    assert!(!dir.join("calc.prompt.svg").exists());
+    assert!(!card.with_file_name("notes.prompt.svg").exists());
 
     // Second draw -> unchanged
     let r_unchanged = draw_paths(&[tmp.path().to_path_buf()], &DrawOptions::default()).unwrap();
@@ -531,7 +533,7 @@ fn draw_paths_detects_missing_stale_and_orphan_cards() {
     assert_eq!(r_fresh.fresh, 1);
 
     // Tamper SVG -> --check reports stale
-    fs::write(dir.join("calc.prompt.svg"), "<svg/>").unwrap();
+    fs::write(&card, "<svg/>").unwrap();
     let r_stale = draw_paths(
         &[tmp.path().to_path_buf()],
         &DrawOptions {
@@ -544,7 +546,7 @@ fn draw_paths_detects_missing_stale_and_orphan_cards() {
     assert_eq!(r_stale.stale, 1);
     assert_eq!(r_stale.cards[0].status, CardStatus::Stale);
 
-    // Remove `<details>` table from calc.prompt.md while calc.prompt.svg stays on disk -> ORPHAN!
+    // Remove the I/O table and leave the mapped SVG to check orphan reporting.
     fs::write(&prompt, "# Calc\n\nTable removed.\n").unwrap();
     let r_orphan_removed_table = draw_paths(
         &[tmp.path().to_path_buf()],
