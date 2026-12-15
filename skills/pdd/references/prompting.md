@@ -126,8 +126,8 @@ Everything below `</details>` is yours: headings, order, paragraphs, lists and t
 
 ### When to draw a Mermaid diagram
 
-- **Use one clean `flowchart TD` (4–10 boxes) — at most one diagram per prompt.** Prefer `flowchart TD` over `stateDiagram-v2` (state diagrams crowd labels and cross arrows on GitHub).
-- **When to draw it (non-UI prompts only):** draw one `flowchart TD` when the module manages **3+ states**, has **fallback/multi-tier routing**, or has **4+ ordered checks**. Put it right after the main operation'''s bold sentence, showing the main decision path with crisp diamonds, short 1–2 word arrow labels (`Yes`/`No`), and grouped simple checks (`"Request valid?"`).
+- **Use one clean `flowchart TD` (4–10 boxes) — at most one per prompt.** Prefer `flowchart TD` over `stateDiagram-v2` (state diagrams crowd labels and cross arrows on GitHub).
+- **When to draw it (non-UI only):** draw one `flowchart TD` for **3+ states**, **fallback/multi-tier routing**, or **4+ ordered checks**. Put it right after the main operation's bold sentence with crisp diamonds, 1–2 word arrow labels (`Yes`/`No`), and grouped checks (`"Request valid?"`).
 - **No codes, numbers or field names in boxes** (plain words and state names are fine). Use short IDs (`A`, `B`, `N1`, never `end`), quote punctuation, omit styles/`classDef`.
 - **Skip UI screens (`.ui.svg`) and simple helpers** (< 3 states and < 4 ordered checks, even with 2 refusals).
 
@@ -143,12 +143,11 @@ The stranger test strips machine detail; the test-writer test stops you from cut
 ## 2. 100% Truth Rule, top-of-file headers, and Hybrid Brownfield PRs
 
 - **100% Truth Rule.** A `.prompt.md` owns **100%** of its code file — never write half-prompts and never force whole-repo rewrites. Either adopt a small clean module (at most **3** external ports and no direct ORM/SDK singletons), extract a pure decision core into a new PDD file, or make a plain code fix with a failing-first test. Non-behavioral logs, metrics and traces do not need port mocks unless observability output is part of the user contract.
-- **Top-of-file ownership headers.** Put the ownership header in the first 4 KiB of every owned code file, after any required preamble (shebang, directive, build tag or license), followed by one blank line:
-  - JS/TS/Go/Rust/C/Java: `// Prompt: prompts/<name>.prompt.md`
-  - Python/Shell/Ruby/YAML/TOML/systemd `.service` and `.timer`/Caddyfile: `# Prompt: prompts/<name>.prompt.md`
-  - CSS: `/* Prompt: prompts/<name>.prompt.md */`
+- **Top-of-file ownership headers.** Put the header in the first 4 KiB of each owned file, after any preamble (shebang, directive, build tag or license), followed by a blank line:
+  - JS/TS/Go/Rust/C/Java: `// Prompt: prompts/<name>.prompt.md` · CSS: `/* Prompt: prompts/<name>.prompt.md */`
+  - Python/Shell/Ruby/YAML/TOML/Caddyfile/systemd `.service` & `.timer`: `# Prompt: prompts/<name>.prompt.md`
   - HTML/Markdown/XML: `<!-- Prompt: prompts/<name>.prompt.md -->` · MDX/JSX: `{/* Prompt: prompts/<name>.prompt.md */}`
-  - The owner line is the sole source of ownership. JSON, plain text, CSV, and binary files have no owner line and are ordinary unowned files.
+  - The owner line is the sole ownership source; JSON, plain text, CSV and binary files have none and stay unowned.
 - **Hybrid Brownfield PRs.** A brownfield PR may pair prompt-owned PDD modules (100% Truth) with small surgical edits to unowned legacy wiring, routes, ORM adapters or migrations verified natively. Never give `.prompt.md` owners to tests (`test/`, `tests/`, `*.test.*`), fixtures, CI configs, manifests or docs.
 
 ## 3. Dependency declarations and `kind: native-only`
