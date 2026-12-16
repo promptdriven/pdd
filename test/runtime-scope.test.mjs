@@ -63,6 +63,8 @@ test('parseRuntimeUploadPolicy and allowsUploadPath enforce fail-closed rules', 
   assert.deepEqual(allowsUploadPath(policy, 'runtime/notes/draft.md'), { allowed: false, reason: 'outside-upload-allowlist' });
   assert.deepEqual(allowsUploadPath(policy, 'runtime/.env'), { allowed: false, reason: 'protected-path' });
   assert.deepEqual(allowsUploadPath(policy, '.pdd/cache/test/run.json'), { allowed: false, reason: 'protected-path' });
+  assert.deepEqual(allowsUploadPath(policy, 'runtime/prompts/app.prompt.svg'), { allowed: false, reason: 'protected-path' });
+  assert.deepEqual(allowsUploadPath(policy, 'runtime/product/arch.arch.svg'), { allowed: false, reason: 'protected-path' });
 
   // Intersection with workspace allowed_paths
   const broad = parseRuntimeUploadPolicy(JSON.stringify({ runtime: { upload_allowlist: ['runtime/**'] } }));

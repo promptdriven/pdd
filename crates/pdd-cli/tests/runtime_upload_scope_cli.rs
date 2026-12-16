@@ -354,6 +354,24 @@ fn lint_validates_runtime_config_and_cross_root_allowed_external_link_prefixes()
         "non-dependency link should remain exempted: {findings:?}"
     );
 
+    // Traversal after an allowed prefix is NOT exempted!
+    write_file(
+        &root,
+        "prompts/app.prompt.md",
+        "# App\n\nSee [escape](../../prompts/modules/../../escape.prompt.md).\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `run` | `{}` | `{ ok: bool }` | — | — |\n\n</details>\n\n## Running\n\n### `run`\n\n**Returns `ok: true`.**\n",
+    );
+    let (code, out, err) = run_pdd(&root, &["lint", "--json"], &[]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "broken-relative-link"),
+        "traversal after allowed prefix must not be exempted: {out}"
+    );
+
     // Invalid runtime config in pdd.json fails offline lint with pdd-config-invalid
     write_file(
         &root,

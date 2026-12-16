@@ -221,6 +221,10 @@ pub fn is_protected_upload_path(path: &str) -> bool {
     if is_secret_path(path) || path == "pdd-workspace.json" {
         return true;
     }
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".prompt.svg") || lower.ends_with(".arch.svg") {
+        return true;
+    }
     path.split('/')
         .any(|seg| seg.eq_ignore_ascii_case(".pdd") || seg.eq_ignore_ascii_case(".git"))
 }

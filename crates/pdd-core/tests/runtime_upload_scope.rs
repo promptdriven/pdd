@@ -138,6 +138,8 @@ fn story_allow_matching_paths_protected_paths_and_workspace_intersection() {
         "runtime/id_rsa",
         ".pdd/cache/test/run.json",
         "runtime/.pdd/state.json",
+        "runtime/prompts/app.prompt.svg",
+        "runtime/product/arch.arch.svg",
         "pdd-workspace.json",
     ] {
         assert_eq!(

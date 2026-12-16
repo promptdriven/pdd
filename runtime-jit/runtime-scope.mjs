@@ -95,6 +95,8 @@ export function isSecretPath(filePath) {
 export function isProtectedUploadPath(path) {
   if (typeof path !== 'string') return true;
   if (isSecretPath(path) || path === WORKSPACE_CONTROL_FILE) return true;
+  const lowerPath = path.toLowerCase();
+  if (lowerPath.endsWith('.prompt.svg') || lowerPath.endsWith('.arch.svg')) return true;
   return path.split('/').some(seg => {
     const lower = seg.toLowerCase();
     return lower === '.pdd' || lower === '.git';
@@ -650,7 +652,7 @@ export function withRuntimeScopeFetchGuard(fetchFn, {
     } catch {
       pathname = '';
     }
-    if (method === 'POST' && pathname === '/v1/trees') {
+    if (method === 'POST' && /\/v1\/trees$/.test(pathname)) {
       const bytes = await readBodyBytes(init.body);
       if (!bytes) {
         throw new RuntimeScopeError('runtime-upload-outside-allowlist', 'Cannot verify /v1/trees upload payload under pdd.json runtime upload policy.');
@@ -667,7 +669,7 @@ export function withRuntimeScopeFetchGuard(fetchFn, {
       for (const [filePath, content] of Object.entries(tree.files)) {
         validatePathAndContent(filePath, content);
       }
-    } else if (method === 'POST' && pathname === '/v1/sources') {
+    } else if (method === 'POST' && /\/v1\/sources$/.test(pathname)) {
       const bytes = await readBodyBytes(init.body);
       const entries = bytes ? tarEntriesWithBytes(bytes) : null;
       if (!entries) {
@@ -676,7 +678,7 @@ export function withRuntimeScopeFetchGuard(fetchFn, {
       for (const [filePath, content] of entries) {
         validatePathAndContent(filePath, content);
       }
-    } else if (method === 'POST' && (pathname === '/v1/check' || pathname === '/v1/try')) {
+    } else if (method === 'POST' && /\/v1\/(?:check|try)$/.test(pathname)) {
       if (init.body && typeof init.body.get === 'function') {
         const inline = init.body.get('source');
         if (inline) {

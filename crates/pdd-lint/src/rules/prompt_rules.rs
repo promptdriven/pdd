@@ -206,14 +206,21 @@ fn matches_external_link_prefix(raw_target: &str, target_clean: &str, prefixes: 
         .trim_end_matches('/');
     prefixes.iter().any(|prefix| {
         let matches = |candidate: &str| {
-            if prefix.ends_with('/') {
-                candidate.starts_with(prefix.as_str())
+            let remainder = if prefix.ends_with('/') {
+                candidate.strip_prefix(prefix.as_str())
+            } else if candidate == prefix {
+                Some("")
             } else {
-                candidate == prefix
-                    || candidate
-                        .strip_prefix(prefix.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            }
+                candidate
+                    .strip_prefix(prefix.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+            };
+            remainder.is_some_and(|rest| {
+                rest.is_empty()
+                    || !rest
+                        .split('/')
+                        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            })
         };
         matches(raw_clean) || matches(target_clean)
     })
