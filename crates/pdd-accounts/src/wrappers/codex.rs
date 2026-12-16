@@ -51,6 +51,30 @@ use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;
 
+// Shared leases can have holders both inside and outside Herdr. Keep the
+// hook overlay per launch, while following rotations of the same gateway auth.
+#[cfg(unix)]
+fn pane_home(session: &CodexRuntimeSession) -> Option<tempfile::TempDir> {
+    let runtime = session.runtime_dir();
+    let home = tempfile::Builder::new()
+        .prefix("pane-")
+        .tempdir_in(runtime.parent()?)
+        .ok()?;
+    prepare_runtime_codex_home(session.user_codex_home(), home.path()).ok()?;
+    std::os::unix::fs::symlink(runtime.join("auth.json"), home.path().join("auth.json")).ok()?;
+    let path = home.path().join("hooks.json");
+    let mut settings = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok()?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(_) => return None,
+    };
+    super::herdr_socket::append_hook(&mut settings, "codex")?;
+    // Replace the mirror link itself. Never write through it to personal hooks.
+    pdd_infra::fs_safe::write_atomic_private(&path, settings.to_string().as_bytes(), 0o700, 0o600)
+        .ok()?;
+    Some(home)
+}
+
 fn stdio_is_interactive_tty() -> bool {
     std::io::IsTerminal::is_terminal(&std::io::stdin())
         && std::io::IsTerminal::is_terminal(&std::io::stdout())
@@ -114,6 +138,9 @@ fn run_codex(
     is_interactive_tty: bool,
     wrapper_invocation: WrapperInvocation,
 ) -> i32 {
+    if super::herdr_socket::handle_hook(argv, env, "codex") {
+        return 0;
+    }
     let codex_bin = env
         .get("PDD_CODEX_BIN")
         .map(|s| s.trim())
@@ -424,10 +451,17 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
     } else {
         let mut hb = start_codex_heartbeat(&session, cwd, env, codex_bin);
         let user_cfg_text = fs::read_to_string(session.user_config_path()).unwrap_or_default();
+        #[cfg(unix)]
+        let pane = super::herdr::Pane::from_env(env).and_then(|_| pane_home(&session));
+        #[cfg(not(unix))]
+        let pane: Option<tempfile::TempDir> = None;
+        let home = pane
+            .as_ref()
+            .map_or(session.runtime_dir(), |dir| dir.path());
         let cli_flags = build_codex_gateway_cli_args(&CodexGatewayCliArgsInput {
             backend_api_url: session.backend_api_url(),
             user_codex_home: Some(session.user_codex_home()),
-            runtime_codex_home: Some(session.runtime_dir()),
+            runtime_codex_home: Some(home),
             empty_subshell_codex_home: None,
             user_config_text: Some(&user_cfg_text),
             native_backend_api: session.native_backend_api(),
@@ -438,8 +472,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         let forwarded = strip_codex_cli_env_exclude_args(codex_args);
         let mut full_args = cli_flags;
         full_args.extend(forwarded);
-        let child_env =
-            build_clean_codex_child_env(env, session.runtime_dir(), Some(session.grant_token()));
+        let mut child_env = build_clean_codex_child_env(env, home, Some(session.grant_token()));
         let seat_meta = CodexSeatMeta {
             label: session.label().map(str::to_string),
             account_id: session.account_id().map(str::to_string),
@@ -461,10 +494,19 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                 let _ = stderr.flush();
             }
         }
+        if pane.is_some() {
+            child_env.insert("HERDR_PDD_WRAPPER".into(), "codex".into());
+        }
+        if let Some(id) = invocation.resume_id() {
+            super::herdr_socket::report_resume(env, "codex", id);
+        }
         let res = spawn_wrapped_binary(codex_bin, &full_args, cwd, &child_env);
+        if pane.is_some() {
+            crate::config::codex_gateway::stop_codex_app_server_daemon(home, env, Some(codex_bin));
+        }
         normalize_writeback_under_lock(
             session.user_codex_home(),
-            session.runtime_dir(),
+            home,
             session.user_config_path(),
             Some(&user_cfg_text),
             env,

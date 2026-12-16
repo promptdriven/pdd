@@ -10,6 +10,8 @@ pub mod claude_args;
 pub mod codex;
 pub mod codex_exec;
 pub(crate) mod codex_session;
+mod herdr;
+mod herdr_socket;
 pub mod live_seats;
 pub mod seat_visibility;
 pub mod session;

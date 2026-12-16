@@ -172,3 +172,7 @@ It says no when:
 
 - stock `claude` cannot be found on `PATH` (`ENOENT`) → `claude_not_found` (exit `127`)
 - an explicit user `--settings` argument has invalid JSON or cannot be read → `invalid_settings` (exit `2`)
+
+## Reopen a Claude conversation in Herdr
+
+**A Claude pane started through PDD offers Herdr the command to resume its conversation through PDD.** With a Herdr pane environment, an explicit `--resume` with an ID supplies the conversation at launch. A new or changed conversation supplies its ID through a `SessionStart` hook in the private settings overlay. Preserve existing hook entries and personal settings. The report uses the [Herdr resume socket](herdr-resume-socket.prompt.md#a-pane-is-ready-to-restore).

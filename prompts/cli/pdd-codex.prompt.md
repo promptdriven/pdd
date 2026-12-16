@@ -170,3 +170,7 @@ It says no when:
 - stock `codex` is not found on `PATH` (`ENOENT`) → `codex_not_found` (exit `127`)
 - wrapper arguments fail validation → `invalid_args` (exit `2`)
 - a forwarded `-c` or `--config` flag before `--` targets a forbidden key → `forbidden_config_override` (exit `2`)
+
+## Reopen a Codex conversation in Herdr
+
+**A Codex pane started through PDD offers Herdr the command to resume its conversation through PDD.** With a Herdr pane environment, an explicit `resume` with an ID supplies the conversation at launch. A new or changed conversation supplies its ID through a `SessionStart` hook scoped to the runtime Codex configuration. Codex applies its normal hook trust rules. Preserve personal hook files and entries. The report uses the [Herdr resume socket](herdr-resume-socket.prompt.md#a-pane-is-ready-to-restore).

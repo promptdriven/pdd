@@ -11,7 +11,7 @@
         "subcommand_mode": true
       },
       "checks": {
-        "1": [
+        "codex-account-hint": [
           ["result", "/hint", "=", "Hint: put --account <label> right after pdd codex, before codex flags."],
           ["result", "/hint", "not_contains", "team-a"]
         ]
@@ -27,7 +27,7 @@
         "subcommand_mode": true
       },
       "checks": {
-        "1": [
+        "codex-account-hint": [
           ["result", "/hint", "=", "Hint: put --account <label> right after pdd codex, before codex flags."],
           ["result", "/hint", "not_contains", "secret-label"]
         ]
@@ -43,7 +43,7 @@
         "subcommand_mode": true
       },
       "checks": {
-        "2": [
+        "claude-credit-hint": [
           ["result", "/hint", "=", "Hint: put --no-credits right after pdd claude, before claude flags."]
         ]
       }
@@ -58,7 +58,7 @@
         "subcommand_mode": true
       },
       "checks": {
-        "2": [
+        "claude-credit-hint": [
           ["result", "/hint", "=", "Hint: put --allow-credits right after pdd claude, before claude flags."]
         ]
       }
@@ -73,7 +73,7 @@
         "subcommand_mode": true
       },
       "checks": {
-        "3": [
+        "agy-flag-hint": [
           ["result", "/hint", "=", "Hint: put --pdd-help right after pdd agy, before agy flags."]
         ]
       }
@@ -88,7 +88,7 @@
         "subcommand_mode": true
       },
       "checks": {
-        "3": [
+        "agy-flag-hint": [
           ["result", "/hint", "=", "Hint: put --account <label> right after pdd agy, before agy flags."],
           ["result", "/hint", "not_contains", "team-a"]
         ]
@@ -104,7 +104,7 @@
         "subcommand_mode": true
       },
       "checks": {
-        "4": [
+        "successful-exit": [
           ["result", "/hint", "=", null]
         ]
       }
@@ -119,7 +119,7 @@
         "subcommand_mode": true
       },
       "checks": {
-        "5": [
+        "after-separator": [
           ["result", "/hint", "=", null]
         ]
       }
@@ -134,7 +134,7 @@
         "subcommand_mode": true
       },
       "checks": {
-        "5": [
+        "after-separator": [
           ["result", "/hint", "=", null]
         ]
       }
@@ -149,7 +149,7 @@
         "subcommand_mode": false
       },
       "checks": {
-        "5": [
+        "after-separator": [
           ["result", "/hint", "=", null]
         ]
       }
@@ -164,7 +164,7 @@
         "subcommand_mode": true
       },
       "checks": {
-        "6": [
+        "leading-or-lookalike": [
           ["result", "/hint", "=", null]
         ]
       }
@@ -179,7 +179,7 @@
         "subcommand_mode": true
       },
       "checks": {
-        "6": [
+        "leading-or-lookalike": [
           ["result", "/hint", "=", null]
         ]
       }

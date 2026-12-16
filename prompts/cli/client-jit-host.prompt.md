@@ -51,7 +51,7 @@ A generated local artifact can cheat on tests, loop forever, or leak tokens if i
 
 This module runs real Node.js 22 processes, SQLite files, OS resource limits, and JSON-RPC pipes, so it is verified on a real machine. It supplies `ports.moduleHost`, `ports.cache`, and `config.operations` to `@promptdriven/runtime-client`.
 
-Discover (`discover_operations`). Sam opens `~/work/calc`, which holds `prompts/increment.prompt.md`, `contracts/increment.md`, and Story cases. The host discovers prompt operations under `prompts/**/*.prompt.md` named by explicit vector files (`test/client-jit/*.json` or `tests/client-jit/*.json`, which win when present) or approved Story scenarios (`test/runtime/*.json`, `tests/runtime/*.json`, `tests/*.json`, limited to steps whose checks fix the full outcome with `equals` and carry no `$` references).
+Discover (`discover_operations`). Sam opens the example workspace `~/work/calc`, which holds `prompts/increment.prompt.md`, `contracts/increment.md`, and Story cases. The host discovers prompt operations under `prompts/**/*.prompt.md` named by explicit vector files (`test/client-jit/*.json` or `tests/client-jit/*.json`, which win when present) or approved Story scenarios (`test/runtime/*.json`, `tests/runtime/*.json`, `tests/*.json`, limited to steps whose checks fix the full outcome with `equals` and carry no `$` references).
 
 Cold hosted run (`run_bridge`). Sam runs `pdd test --jit` with `PDD_RUNTIME_URL` set and no `--offline`. The bridge resolves `@promptdriven/runtime-client` from `PDD_RUNTIME_CLIENT_PATH`, else the higher SemVer between `~/.pdd/runtime-client/current` and the bundled copy. Her first pass runs `{"value": 1}` (expected `2`) on the hosted Prompt Interpreter (`route: "hosted"`, `state: "passed"`, `1` hosted AI call). Once warm passes send a compile hint, the host compiles locally.
 
@@ -73,7 +73,11 @@ CREATE TABLE counters (workspace TEXT NOT NULL, name TEXT NOT NULL, value INTEGE
 
 Counters track `generations`, `ai_generations`, `local_executions`, `revalidations`, and `invalidated`. Sam runs `pdd jit status` and sees `1` validated artifact in `pdd.client-jit.v1` JSON.
 
-Warm local runs, restart, revalidation, and invalidation (`execute`). Sam runs `pdd test --jit` with a new input `{"value": 4}` (expected `5`), and again after restarting `pdd` with `{"value": 7}` (expected `8`). Both run via `python3 -I -S runtime-jit/sim-ast-vm.py --execute` on her machine (`route: "client"`, `state: "passed"`, `execution_kinds: ["local-jit"]`, `0` hosted AI calls, `0` new generations). When only approved vectors change for the same `(path, operation, semantic_digest)`, the host revalidates the stored artifact in the VM with `0` AI calls (`revalidations`) before triggering generation. When Sam edits `contracts/increment.md`, the cached artifact no longer matches and answers `artifact-mismatch`, and her next online run falls back to the hosted Prompt Interpreter and stores `1` new artifact. Running `pdd test --jit --offline` runs locally with `0` network calls, and her PDD-specific sign-in token never appears in `stdout`, JSON, local agents, or the VM sandbox.
+Warm local runs, restart, revalidation, and invalidation (`execute`). Sam runs `pdd test --jit` with a new input `{"value": 4}` (expected `5`), and again after restarting `pdd` with `{"value": 7}` (expected `8`). Both run via `python3 -I -S runtime-jit/sim-ast-vm.py --execute` on her machine (`route: "client"`, `state: "passed"`, `execution_kinds: ["local-jit"]`, `0` hosted AI calls, `0` new generations). When only approved vectors change for the same `(path, operation, semantic_digest)`, the host revalidates the stored artifact in the VM with `0` AI calls (`revalidations`) before triggering generation.
+
+When Sam edits the example contract `contracts/increment.md`, the cached artifact no longer matches and answers `artifact-mismatch`, and her next online run falls back to the hosted Prompt Interpreter and stores `1` new artifact.
+
+Running `pdd test --jit --offline` runs locally with `0` network calls, and her PDD-specific sign-in token never appears in `stdout`, JSON, local agents, or the VM sandbox.
 
 Bridge exit codes are `0` (done), `1` (check or compile failed), `2` (usage error), `3` (not proved), `4` (unexpected bridge error `bridge-failed`), and `5` (Runtime Client, hosted auth, or `python3` unavailable).
 
@@ -100,10 +104,10 @@ Bridge exit codes are `0` (done), `1` (check or compile failed), `2` (usage erro
 
 **Each check runs real Node.js 22, real SQLite, and real `python3` sandbox processes in a temp workspace with no fakes for the host.**
 
-1. Run a cold hosted check of `prompts/increment.prompt.md` with `{"value": 1}` (expected `2`) against a loopback Prompt Interpreter that emits a compile hint; confirm `route: "hosted"`, `state: "passed"`, `1` hosted AI call, and `1` validated artifact in `pdd jit status`.
+1. Run a cold hosted check of the example prompt `prompts/increment.prompt.md` with `{"value": 1}` (expected `2`) against a loopback Prompt Interpreter that emits a compile hint; confirm `route: "hosted"`, `state: "passed"`, `1` hosted AI call, and `1` validated artifact in `pdd jit status`.
 2. Run `pdd test --jit` with a new input `{"value": 4}` (expected `5`) and again after restarting `pdd` with `{"value": 7}` (expected `8`); confirm `route: "client"`, `execution_kinds: ["local-jit"]`, `0` hosted AI calls, and `0` new generations.
 3. Submit an artifact returning `2` for every input against approved vector `{"value": 41}` (expected `42`); confirm `status: "rejected"` and `0` stored artifacts.
-4. Edit `contracts/increment.md`; confirm the cached artifact answers `artifact-mismatch`, and the next online run falls back to `route: "hosted"` and stores `1` new artifact.
+4. Edit the example contract `contracts/increment.md`. Confirm the cached artifact answers `artifact-mismatch`, and the next online run falls back to `route: "hosted"` and stores `1` new artifact.
 5. Run an infinite-loop artifact with a `500 ms` deadline and memory/output bombs; confirm the VM process group is killed and the result is `status: "unknown"`, never `returned`.
 6. In a fresh workspace, use a local generation executable that records its actual child environment. Confirm it runs and that `PATH`, `HOME`, provider credentials, and wrapper settings keep their original values while `SSH_AUTH_SOCK`, `NPM_TOKEN`, `BASH_ENV`, and `PDD_RUNTIME_TOKEN` are absent. Run cold and cached `pdd test --jit --offline` checks with a synthetic PDD-specific sign-in token present in the parent. Confirm `0` network calls and no token in `stdout`, JSON, or VM environments.
 7. Verify SQLite `0600` file mode, symlink refusal, transaction rollback on throw, `auto` generator order, Story-derived vectors, and seeded property checks proving generator blindness and fail-closed `unknown` classification.
