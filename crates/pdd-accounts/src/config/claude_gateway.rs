@@ -150,6 +150,15 @@ pub fn build_claude_gateway_settings_overlay(
     env: &BTreeMap<String, String>,
     user_settings: Option<&Map<String, Value>>,
 ) -> Result<ClaudeSettingsOverlay, CloudAccountsError> {
+    build_claude_gateway_settings_overlay_with_options(lease, env, user_settings, false)
+}
+
+pub fn build_claude_gateway_settings_overlay_with_options(
+    lease: &Value,
+    env: &BTreeMap<String, String>,
+    user_settings: Option<&Map<String, Value>>,
+    has_bare_flag: bool,
+) -> Result<ClaudeSettingsOverlay, CloudAccountsError> {
     let token = lease
         .get("claude_oauth_token")
         .or_else(|| lease.get("gateway_bearer_token"))
@@ -171,11 +180,16 @@ pub fn build_claude_gateway_settings_overlay(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    merged_env.insert("CLAUDE_CODE_OAUTH_TOKEN".to_string(), Value::String(token));
-    merged_env.insert(
-        "ANTHROPIC_API_KEY".to_string(),
-        Value::String(String::new()),
-    );
+    if has_bare_flag {
+        merged_env.remove("CLAUDE_CODE_OAUTH_TOKEN");
+        merged_env.insert("ANTHROPIC_API_KEY".to_string(), Value::String(token));
+    } else {
+        merged_env.insert("CLAUDE_CODE_OAUTH_TOKEN".to_string(), Value::String(token));
+        merged_env.insert(
+            "ANTHROPIC_API_KEY".to_string(),
+            Value::String(String::new()),
+        );
+    }
     merged_env.insert(
         "ANTHROPIC_AUTH_TOKEN".to_string(),
         Value::String(String::new()),
@@ -192,15 +206,74 @@ pub fn build_claude_gateway_settings_overlay(
         "CLAUDE_CODE_USE_FOUNDRY".to_string(),
         Value::String("0".to_string()),
     );
+    merged_env.insert(
+        "DISABLE_LOGIN_COMMAND".to_string(),
+        Value::String("1".to_string()),
+    );
+    merged_env.insert(
+        "DISABLE_LOGOUT_COMMAND".to_string(),
+        Value::String("1".to_string()),
+    );
+    if let Some(tier) = lease
+        .get("rate_limit_tier")
+        .or_else(|| lease.pointer("/account/rate_limit_tier"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        merged_env.insert(
+            "CLAUDE_CODE_RATE_LIMIT_TIER".to_string(),
+            Value::String(tier.to_string()),
+        );
+    } else {
+        merged_env.remove("CLAUDE_CODE_RATE_LIMIT_TIER");
+    }
 
     let managed_base_url =
         if lease.get("delivery_mode").and_then(Value::as_str) == Some("gateway_grant") {
             let raw_url = lease
-                .get("anthropic_base_url")
+                .get("gateway_api_base_url")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    lease
+                        .get("anthropic_base_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("");
             let validated = validate_claude_gateway_url(raw_url)?;
-            merged_env.insert("ANTHROPIC_BASE_URL".to_string(), Value::String(validated));
+            let validated_gb = match lease
+                .get("gateway_gb_base_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(gb_raw) => validate_claude_gateway_url(gb_raw)?,
+                None => validated.clone(),
+            };
+            merged_env.insert(
+                "ANTHROPIC_BASE_URL".to_string(),
+                Value::String(validated.clone()),
+            );
+            merged_env.insert(
+                "CLAUDE_CODE_API_BASE_URL".to_string(),
+                Value::String(validated),
+            );
+            merged_env.insert(
+                "CLAUDE_CODE_GB_BASE_URL".to_string(),
+                Value::String(validated_gb),
+            );
+            merged_env.insert(
+                "CLAUDE_CODE_ENDPOINT_SERVES_WEB_SEARCH".to_string(),
+                Value::String("1".to_string()),
+            );
+            merged_env.insert(
+                "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY".to_string(),
+                Value::String("1".to_string()),
+            );
             true
         } else {
             merged_env.remove("ANTHROPIC_BASE_URL");

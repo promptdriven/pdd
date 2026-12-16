@@ -19,7 +19,7 @@ fn expect(output: Output, code: i32, stdout: &str) {
 }
 
 #[test]
-fn claude_json_reports_effort_provenance_and_preserves_other_output() {
+fn claude_json_preserves_stdout_by_default_and_reports_effort_when_opted_in() {
     let home = tempdir().unwrap();
     let settings_file = home.path().join("user-settings.json");
     fs::write(&settings_file, r#"{"effortLevel":"high"}"#).unwrap();
@@ -47,7 +47,12 @@ fn claude_json_reports_effort_provenance_and_preserves_other_output() {
 
     let input = "{ \"result\":\"ok\", \"count\":9007199254740993 }\n";
     let args = ["-p", "hi", "--effort", "max", "--output-format", "json"];
-    let output = run(&args, &[], input);
+
+    // By default (without PDD_CLAUDE_INJECT_EFFORT_JSON=1), stdout is preserved byte-for-byte.
+    assert_eq!(run(&args, &[], input), input.as_bytes());
+
+    // With explicit opt-in PDD_CLAUDE_INJECT_EFFORT_JSON=1 on -p/--print json runs, effort provenance is injected.
+    let output = run(&args, &[("PDD_CLAUDE_INJECT_EFFORT_JSON", "1")], input);
     let mut data: Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(
         data.as_object_mut().unwrap().remove("pdd_effort"),
@@ -59,40 +64,78 @@ fn claude_json_reports_effort_provenance_and_preserves_other_output() {
     let settings_file_arg = settings_file.to_str().unwrap();
     for (args, env, expected) in [
         (
-            vec!["--output-format=json", "--effort=low", "--effort=max"],
-            vec![("CLAUDE_CODE_EFFORT_LEVEL", "high")],
+            vec![
+                "-p",
+                "hi",
+                "--output-format=json",
+                "--effort=low",
+                "--effort=max",
+            ],
+            vec![
+                ("PDD_CLAUDE_INJECT_EFFORT_JSON", "1"),
+                ("CLAUDE_CODE_EFFORT_LEVEL", "high"),
+            ],
             Some(("max", "flag")),
         ),
         (
-            vec!["--output-format=json", "--", "--effort", "max"],
-            vec![("CLAUDE_CODE_EFFORT_LEVEL", "high")],
+            vec!["-p", "hi", "--output-format=json", "--", "--effort", "max"],
+            vec![
+                ("PDD_CLAUDE_INJECT_EFFORT_JSON", "1"),
+                ("CLAUDE_CODE_EFFORT_LEVEL", "high"),
+            ],
             Some(("high", "environment")),
         ),
         (
             vec![
+                "-p",
+                "hi",
                 "--output-format=json",
                 "--settings",
                 r#"{"effortLevel":"medium"}"#,
             ],
-            vec![],
+            vec![("PDD_CLAUDE_INJECT_EFFORT_JSON", "1")],
             Some(("medium", "settings")),
         ),
         (
-            vec!["--output-format=json", "--settings", settings_file_arg],
-            vec![],
+            vec![
+                "-p",
+                "hi",
+                "--output-format=json",
+                "--settings",
+                settings_file_arg,
+            ],
+            vec![("PDD_CLAUDE_INJECT_EFFORT_JSON", "1")],
             Some(("high", "settings")),
         ),
         (
-            vec!["--output-format=json", "--system-prompt", "--effort=max"],
-            vec![],
+            vec!["--output-format=json", "--effort=max"],
+            vec![("PDD_CLAUDE_INJECT_EFFORT_JSON", "1")],
             None,
         ),
         (
-            vec!["--output-format=stream-json", "--effort=max"],
-            vec![],
+            vec![
+                "-p",
+                "hi",
+                "--output-format=json",
+                "--system-prompt",
+                "--effort=max",
+            ],
+            vec![("PDD_CLAUDE_INJECT_EFFORT_JSON", "1")],
             None,
         ),
-        (args.to_vec(), vec![("PDD_CLAUDE_PRESERVE_JSON", "1")], None),
+        (
+            vec!["-p", "hi", "--output-format=stream-json", "--effort=max"],
+            vec![("PDD_CLAUDE_INJECT_EFFORT_JSON", "1")],
+            None,
+        ),
+        (
+            args.to_vec(),
+            vec![
+                ("PDD_CLAUDE_INJECT_EFFORT_JSON", "1"),
+                ("PDD_CLAUDE_PRESERVE_JSON", "1"),
+            ],
+            None,
+        ),
     ] {
         let out = run(&args, &env, input);
         if let Some((level, source)) = expected {
@@ -111,7 +154,10 @@ fn claude_json_reports_effort_provenance_and_preserves_other_output() {
         "{\"pdd_effort\":null}\n",
         "{} {}\n",
     ] {
-        assert_eq!(run(&args, &[], body), body.as_bytes());
+        assert_eq!(
+            run(&args, &[("PDD_CLAUDE_INJECT_EFFORT_JSON", "1")], body),
+            body.as_bytes()
+        );
     }
 }
 
@@ -135,11 +181,26 @@ printf '{"result":"ok"}\n'"#,
     );
     let mut env = super::base_wrapper_env(root, &root.join("state"), &server.origin);
     env.insert("PATH".into(), root.display().to_string());
-    let output = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
+
+    // By default, leased mode emits stock JSON untouched and releases the lease.
+    let preserved = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
         .args(["--effort", "max", "--output-format", "json", "-p", "hi"])
         .current_dir(root)
         .env_clear()
         .envs(&env)
+        .output()
+        .unwrap();
+    expect(preserved, 0, "{\"result\":\"ok\"}\n");
+    assert_eq!(server.state.lock().unwrap().released_leases, ["lse_1"]);
+
+    // With explicit opt-in PDD_CLAUDE_INJECT_EFFORT_JSON=1, leased mode injects pdd_effort and releases the lease.
+    let mut opt_in_env = env;
+    opt_in_env.insert("PDD_CLAUDE_INJECT_EFFORT_JSON".into(), "1".into());
+    let output = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
+        .args(["--effort", "max", "--output-format", "json", "-p", "hi"])
+        .current_dir(root)
+        .env_clear()
+        .envs(&opt_in_env)
         .output()
         .unwrap();
     expect(
@@ -147,19 +208,6 @@ printf '{"result":"ok"}\n'"#,
         0,
         "{\"result\":\"ok\",\"pdd_effort\":{\"requested_effort\":\"max\",\"source\":\"flag\"}}\n",
     );
-    assert_eq!(server.state.lock().unwrap().released_leases, ["lse_1"]);
-
-    // With PDD_CLAUDE_PRESERVE_JSON=1, leased mode emits stock JSON untouched and releases the lease.
-    let mut preserve_env = env;
-    preserve_env.insert("PDD_CLAUDE_PRESERVE_JSON".into(), "1".into());
-    let preserved = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
-        .args(["--effort", "max", "--output-format", "json", "-p", "hi"])
-        .current_dir(root)
-        .env_clear()
-        .envs(&preserve_env)
-        .output()
-        .unwrap();
-    expect(preserved, 0, "{\"result\":\"ok\"}\n");
     assert_eq!(
         server.state.lock().unwrap().released_leases,
         ["lse_1", "lse_2"]

@@ -5,6 +5,7 @@
 
 use super::format::extract_codex_email;
 use crate::cloud::state::{local_claude_paths, local_codex_home, pdd_managed_codex_home};
+use crate::config::wrapper_native_parity::{classify_claude_enrollment, ClaudeEnrollmentInput};
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
 use pdd_infra::fs_safe::{is_path_at_or_inside, resolve_absolute, write_atomic_private};
 use pdd_infra::redact::{remember_secret, remember_secrets_from_json};
@@ -456,6 +457,323 @@ pub fn read_claude_token_from_path(
     })?;
     if let Some(tok) = parse_claude_token_text(&raw, &from_path.to_string_lossy(), now, true)? {
         return Ok(tok);
+    }
+    Err(CloudAccountsError::new(
+        format!(
+            "No valid Claude OAuth token found in {}.",
+            from_path.display()
+        ),
+        "invalid_local_login",
+    ))
+}
+
+/// Structured Claude enrollment bundle preserving full-scope refreshable OAuth
+/// credentials when available alongside legacy setup-token fallback.
+#[derive(Debug, Clone)]
+pub struct ClaudeCredentialBundle {
+    pub oauth_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at_ms: Option<i64>,
+    pub enrollment_mode: String,
+    pub inference_only: bool,
+    pub scopes: Vec<String>,
+    pub subscription_type: Option<String>,
+    pub rate_limit_tier: Option<String>,
+}
+
+impl ClaudeCredentialBundle {
+    pub fn to_upload_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("oauth_token".to_string(), json!(self.oauth_token));
+        obj.insert("enrollment_mode".to_string(), json!(self.enrollment_mode));
+        obj.insert("inference_only".to_string(), json!(self.inference_only));
+        obj.insert("scopes".to_string(), json!(self.scopes));
+        if let Some(ref rt) = self.refresh_token {
+            obj.insert("refresh_token".to_string(), json!(rt));
+        }
+        if let Some(exp) = self.expires_at_ms {
+            obj.insert("expires_at".to_string(), json!(exp));
+        }
+        if let Some(ref st) = self.subscription_type {
+            obj.insert("subscription_type".to_string(), json!(st));
+        }
+        if let Some(ref tier) = self.rate_limit_tier {
+            obj.insert("rate_limit_tier".to_string(), json!(tier));
+        }
+        Value::Object(obj)
+    }
+
+    pub fn from_setup_token(oauth_token: String) -> Self {
+        let classified = classify_claude_enrollment(&ClaudeEnrollmentInput {
+            mode: "setup_token".to_string(),
+            access_token: Some(oauth_token.clone()),
+            has_refresh_token: false,
+            scopes: Some(Vec::new()),
+            subscription_type: None,
+            rate_limit_tier: None,
+        });
+        Self {
+            oauth_token,
+            refresh_token: None,
+            expires_at_ms: None,
+            enrollment_mode: classified.mode.unwrap_or_else(|| "setup_token".to_string()),
+            inference_only: classified.inference_only.unwrap_or(true),
+            scopes: classified
+                .scopes
+                .unwrap_or_else(|| vec!["user:inference".to_string()]),
+            subscription_type: classified.subscription_type.flatten(),
+            rate_limit_tier: classified.rate_limit_tier.flatten(),
+        }
+    }
+}
+
+fn extract_string_array(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn parse_claude_credential_bundle_text(
+    raw_text: &str,
+    target: &str,
+    now_ms: i64,
+    allow_bare_token: bool,
+) -> Result<Option<ClaudeCredentialBundle>, CloudAccountsError> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw_text) {
+        remember_claude_payload_secrets(&parsed);
+        if let Some(obj) = parsed.as_object() {
+            if let Some(oauth) = obj.get("claudeAiOauth").and_then(Value::as_object) {
+                let refresh_token = oauth
+                    .get("refreshToken")
+                    .or_else(|| oauth.get("refresh_token"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+                    .map(String::from);
+                if let Some(ref rt) = refresh_token {
+                    remember_secret(rt);
+                }
+                let expires_at_ms = oauth.get("expiresAt").and_then(parse_claude_expires_at_ms);
+                // Short-lived access tokens without a refresh token must not be expired.
+                if refresh_token.is_none() {
+                    if let Some(raw_exp) = oauth.get("expiresAt") {
+                        let is_empty_str = raw_exp.as_str().is_some_and(|s| s.trim().is_empty());
+                        if !raw_exp.is_null()
+                            && !is_empty_str
+                            && expires_at_ms.is_none_or(|ms| ms <= now_ms + 60_000)
+                        {
+                            return Err(CloudAccountsError::new(
+                                format!(
+                                    "{target} contains an expired short-lived Claude OAuth access token. Run pdd accounts add --provider claude or claude setup-token."
+                                ),
+                                "expired_local_login",
+                            ));
+                        }
+                    }
+                }
+                if let Some(tok) = oauth
+                    .get("accessToken")
+                    .or_else(|| oauth.get("access_token"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+                {
+                    remember_secret(tok);
+                    let mode = if refresh_token.is_some() {
+                        "full_oauth"
+                    } else {
+                        "setup_token"
+                    };
+                    let scopes = extract_string_array(oauth.get("scopes"));
+                    let subscription_type = oauth
+                        .get("subscriptionType")
+                        .or_else(|| oauth.get("subscription_type"))
+                        .and_then(Value::as_str)
+                        .map(String::from);
+                    let rate_limit_tier = oauth
+                        .get("rateLimitTier")
+                        .or_else(|| oauth.get("rate_limit_tier"))
+                        .and_then(Value::as_str)
+                        .map(String::from);
+                    let classified = classify_claude_enrollment(&ClaudeEnrollmentInput {
+                        mode: mode.to_string(),
+                        access_token: Some(tok.to_string()),
+                        has_refresh_token: refresh_token.is_some(),
+                        scopes: Some(scopes),
+                        subscription_type,
+                        rate_limit_tier,
+                    });
+                    if !classified.ok {
+                        return Err(CloudAccountsError::new(
+                            format!("Invalid Claude OAuth bundle in {target}."),
+                            "invalid_local_login",
+                        ));
+                    }
+                    return Ok(Some(ClaudeCredentialBundle {
+                        oauth_token: tok.to_string(),
+                        refresh_token,
+                        expires_at_ms,
+                        enrollment_mode: classified.mode.unwrap_or_else(|| mode.to_string()),
+                        inference_only: classified.inference_only.unwrap_or(mode != "full_oauth"),
+                        scopes: classified.scopes.unwrap_or_default(),
+                        subscription_type: classified.subscription_type.flatten(),
+                        rate_limit_tier: classified.rate_limit_tier.flatten(),
+                    }));
+                }
+            }
+            // Top-level structured refreshable bundle (e.g. explicit JSON file with oauth_token + refresh_token).
+            let top_access = obj
+                .get("oauth_token")
+                .or_else(|| obj.get("claude_oauth_token"))
+                .or_else(|| obj.get("access_token"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace));
+            let top_refresh = obj
+                .get("refresh_token")
+                .or_else(|| obj.get("refreshToken"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+                .map(String::from);
+            if let (Some(tok), Some(rt)) = (top_access, top_refresh) {
+                remember_secret(tok);
+                remember_secret(&rt);
+                let classified = classify_claude_enrollment(&ClaudeEnrollmentInput {
+                    mode: "full_oauth".to_string(),
+                    access_token: Some(tok.to_string()),
+                    has_refresh_token: true,
+                    scopes: Some(extract_string_array(obj.get("scopes"))),
+                    subscription_type: obj
+                        .get("subscription_type")
+                        .or_else(|| obj.get("subscriptionType"))
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                    rate_limit_tier: obj
+                        .get("rate_limit_tier")
+                        .or_else(|| obj.get("rateLimitTier"))
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                });
+                if classified.ok {
+                    return Ok(Some(ClaudeCredentialBundle {
+                        oauth_token: tok.to_string(),
+                        refresh_token: Some(rt),
+                        expires_at_ms: obj
+                            .get("expires_at")
+                            .or_else(|| obj.get("expiresAt"))
+                            .and_then(parse_claude_expires_at_ms),
+                        enrollment_mode: "full_oauth".to_string(),
+                        inference_only: false,
+                        scopes: classified.scopes.unwrap_or_default(),
+                        subscription_type: classified.subscription_type.flatten(),
+                        rate_limit_tier: classified.rate_limit_tier.flatten(),
+                    }));
+                }
+            }
+        }
+    }
+    Ok(
+        parse_claude_token_text(raw_text, target, now_ms, allow_bare_token)?
+            .map(ClaudeCredentialBundle::from_setup_token),
+    )
+}
+
+pub fn read_local_claude_credential_bundle(
+    env: &BTreeMap<String, String>,
+    piped_stdin: &str,
+    now_ms: Option<i64>,
+) -> Result<ClaudeCredentialBundle, CloudAccountsError> {
+    let now = now_ms.unwrap_or_else(now_epoch_ms);
+    if !piped_stdin.trim().is_empty() {
+        if let Some(bundle) = parse_claude_credential_bundle_text(piped_stdin, "stdin", now, true)?
+        {
+            return Ok(bundle);
+        }
+    }
+    if let Some(env_tok) = env
+        .get("CLAUDE_CODE_OAUTH_TOKEN")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        remember_secret(env_tok);
+        return Ok(ClaudeCredentialBundle::from_setup_token(
+            env_tok.to_string(),
+        ));
+    }
+    let settings_path = local_claude_paths(env).settings_path().to_path_buf();
+    let creds_path = settings_path
+        .parent()
+        .map(|p| p.join(".credentials.json"))
+        .unwrap_or_else(|| PathBuf::from(".credentials.json"));
+    // Prefer full-scope OAuth credentials in .credentials.json if present and valid; fall back to settings.json.
+    for cand in [creds_path, settings_path] {
+        if let Ok(raw) = fs::read_to_string(&cand) {
+            if let Some(bundle) =
+                parse_claude_credential_bundle_text(&raw, &cand.to_string_lossy(), now, false)?
+            {
+                return Ok(bundle);
+            }
+        }
+    }
+    Err(CloudAccountsError::new(
+        "No Claude OAuth token found. Run pdd accounts add --provider claude or claude setup-token, or pass CLAUDE_CODE_OAUTH_TOKEN.",
+        "missing_local_login",
+    ))
+}
+
+pub fn read_claude_credential_bundle_from_path(
+    from_path: &Path,
+    now_ms: Option<i64>,
+) -> Result<ClaudeCredentialBundle, CloudAccountsError> {
+    let now = now_ms.unwrap_or_else(now_epoch_ms);
+    let is_dir = fs::metadata(from_path).is_ok_and(|m| m.file_type().is_dir());
+    if is_dir {
+        let settings_path = from_path.join("settings.json");
+        let creds_path = from_path.join(".credentials.json");
+        let mut found_any = false;
+        let mut last_path = creds_path.clone();
+        for p in [&creds_path, &settings_path] {
+            if let Ok(raw) = fs::read_to_string(p) {
+                found_any = true;
+                last_path = p.clone();
+                if let Some(bundle) =
+                    parse_claude_credential_bundle_text(&raw, &p.to_string_lossy(), now, false)?
+                {
+                    return Ok(bundle);
+                }
+            }
+        }
+        if !found_any {
+            return Err(CloudAccountsError::new(
+                format!("No Claude credentials found in {}.", from_path.display()),
+                "missing_local_login",
+            ));
+        }
+        return Err(CloudAccountsError::new(
+            format!(
+                "No valid Claude OAuth token found in {}.",
+                last_path.display()
+            ),
+            "invalid_local_login",
+        ));
+    }
+    let raw = fs::read_to_string(from_path).map_err(|_| {
+        CloudAccountsError::new(
+            format!("No Claude token file found at {}.", from_path.display()),
+            "missing_local_login",
+        )
+    })?;
+    if let Some(bundle) =
+        parse_claude_credential_bundle_text(&raw, &from_path.to_string_lossy(), now, true)?
+    {
+        return Ok(bundle);
     }
     Err(CloudAccountsError::new(
         format!(

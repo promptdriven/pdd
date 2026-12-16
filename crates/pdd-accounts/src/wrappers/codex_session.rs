@@ -23,7 +23,7 @@ use crate::config::codex_gateway::{
 };
 use crate::config::codex_mirror::{
     ensure_user_codex_home_baseline, needs_codex_config_writeback_normalization,
-    normalize_codex_config_writeback,
+    normalize_codex_config_writeback, write_back_new_codex_runtime_entries,
 };
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
@@ -46,7 +46,8 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const NO_LEASE_TOP_FLAGS: &[&str] = &["--version", "-V", "--help", "-h"];
-pub(crate) const NO_LEASE_SUBCOMMANDS: &[&str] = &["help", "completion"];
+pub(crate) const NO_LEASE_SUBCOMMANDS: &[&str] =
+    &["help", "completion", "update", "sandbox", "app"];
 pub(crate) const LOCAL_MCP_SUBCOMMANDS: &[&str] = &["add", "remove", "list", "get"];
 pub(crate) const LOCAL_OFFLINE_SUBCOMMANDS: &[&str] = &[
     "features",
@@ -79,6 +80,8 @@ const CODEX_GLOBAL_VALUE_FLAGS: &[&str] = &[
     "--add-dir",
     "-a",
     "--ask-for-approval",
+    "--env",
+    "--color",
 ];
 const CODEX_GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--strict-config",
@@ -91,6 +94,7 @@ const CODEX_GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--no-alt-screen",
     "--no-daemon",
     "--full-auto",
+    "--cloud",
 ];
 
 pub const PDD_CODEX_HELP_TEXT: &str = "\
@@ -125,7 +129,7 @@ fn is_known_codex_or_wrapper_option(token: &str) -> bool {
     {
         return true;
     }
-    let flag_name = if token.starts_with("--") {
+    let flag_name = if token.starts_with('-') {
         token.split('=').next().unwrap_or(token)
     } else {
         token
@@ -255,7 +259,7 @@ pub(crate) fn inspect_codex_invocation(codex_args: &[String]) -> CodexInvocation
             i += 2;
             continue;
         }
-        if token.starts_with("--") && token.contains('=') {
+        if token.starts_with('-') && token.contains('=') {
             let flag_name = token.split('=').next().unwrap_or(token);
             if CODEX_GLOBAL_VALUE_FLAGS.contains(&flag_name) {
                 i += 1;
@@ -831,6 +835,17 @@ impl CodexRuntimeSession {
         &self.backend_api_url
     }
 
+    pub(super) fn gateway_base_url(&self) -> String {
+        let trimmed = self.backend_api_url.trim().trim_end_matches('/');
+        if trimmed.len() >= "/backend-api".len()
+            && trimmed[trimmed.len() - "/backend-api".len()..].eq_ignore_ascii_case("/backend-api")
+        {
+            trimmed[..trimmed.len() - "/backend-api".len()].to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     pub(super) fn native_backend_api(&self) -> bool {
         self.native_backend_api
     }
@@ -1334,6 +1349,7 @@ pub(super) fn release_pinned_codex_session(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) {
+    let _ = write_back_new_codex_runtime_entries(&session.user_codex_home, &session.runtime_dir);
     let _ = fs::remove_dir_all(&session.runtime_dir);
     if let Some(ref lid) = session.lease_id {
         let _ = release_cloud_lease(lid, cwd, env, 2500);
@@ -1355,6 +1371,27 @@ pub fn build_clean_codex_child_env(
     );
     if let Some(gt) = grant_token.filter(|s| s.starts_with("pddg_")) {
         next.insert("CODEX_CONNECTORS_TOKEN".to_string(), gt.to_string());
+    }
+    next
+}
+
+pub(crate) fn build_clean_codex_child_env_with_refresh(
+    base_env: &BTreeMap<String, String>,
+    runtime_dir: &Path,
+    grant_token: Option<&str>,
+    refresh_token_url_override: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut next = build_clean_codex_child_env(base_env, runtime_dir, grant_token);
+    if let Some(url) = refresh_token_url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        next.insert(
+            "CODEX_REFRESH_TOKEN_URL_OVERRIDE".to_string(),
+            url.to_string(),
+        );
+    } else {
+        next.remove("CODEX_REFRESH_TOKEN_URL_OVERRIDE");
     }
     next
 }

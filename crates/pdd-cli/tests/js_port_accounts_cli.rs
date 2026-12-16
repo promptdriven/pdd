@@ -1017,19 +1017,29 @@ printf '{"result":"ok"}\n'
         ("PDD_TOKEN", "synthetic-fixture-auth".to_string()),
     ]);
 
-    let out = run(
-        &[
-            "claude",
-            "--effort",
-            "max",
-            "--output-format",
-            "json",
-            "-p",
-            "hi",
-        ],
-        root.path(),
-        &env,
+    let args = [
+        "claude",
+        "--effort",
+        "max",
+        "--output-format",
+        "json",
+        "-p",
+        "hi",
+    ];
+    // Default --output-format json preserves stock stdout byte-for-byte without mutating JSON.
+    let default_out = run(&args, root.path(), &env);
+    assert_eq!(default_out.code, 0, "stderr: {}", default_out.stderr);
+    assert!(
+        default_out.stderr.is_empty(),
+        "stderr: {}",
+        default_out.stderr
     );
+    assert_eq!(default_out.stdout, "{\"result\":\"ok\"}\n");
+
+    // Explicit opt-in PDD_CLAUDE_INJECT_EFFORT_JSON=1 injects pdd_effort on -p --output-format json.
+    let mut opt_in_env = env.clone();
+    opt_in_env.insert("PDD_CLAUDE_INJECT_EFFORT_JSON".into(), "1".into());
+    let out = run(&args, root.path(), &opt_in_env);
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     assert!(out.stderr.is_empty(), "stderr: {}", out.stderr);
     let parsed: Value = serde_json::from_str(&out.stdout).unwrap();
@@ -1039,21 +1049,9 @@ printf '{"result":"ok"}\n'
         json!({ "requested_effort": "max", "source": "flag" })
     );
 
-    let mut preserve_env = env;
+    let mut preserve_env = opt_in_env;
     preserve_env.insert("PDD_CLAUDE_PRESERVE_JSON".into(), "1".into());
-    let preserved = run(
-        &[
-            "claude",
-            "--effort",
-            "max",
-            "--output-format",
-            "json",
-            "-p",
-            "hi",
-        ],
-        root.path(),
-        &preserve_env,
-    );
+    let preserved = run(&args, root.path(), &preserve_env);
     assert_eq!(preserved.code, 0, "stderr: {}", preserved.stderr);
     assert!(preserved.stderr.is_empty(), "stderr: {}", preserved.stderr);
     assert_eq!(preserved.stdout, "{\"result\":\"ok\"}\n");
@@ -1063,7 +1061,7 @@ printf '{"result":"ok"}\n'
         .iter()
         .filter(|r| r.path.ends_with("/release"))
         .count();
-    assert_eq!(releases, 2);
+    assert_eq!(releases, 3);
 }
 
 #[test]

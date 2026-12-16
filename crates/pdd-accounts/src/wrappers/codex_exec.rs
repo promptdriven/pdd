@@ -5,7 +5,7 @@
 //! rotation, stdin replay, and structured `pdd-codex: [<code>]` stderr errors.
 
 use super::codex_session::{
-    acquire_shared_codex_session_with_options, build_clean_codex_child_env,
+    acquire_shared_codex_session_with_options, build_clean_codex_child_env_with_refresh,
     evict_shared_codex_lease, normalize_writeback_under_lock, release_pinned_codex_session,
     release_shared_codex_session_for_lease, release_shared_codex_session_pid,
     start_codex_heartbeat, CodexRuntimeSession,
@@ -22,6 +22,8 @@ use crate::cloud::state::mark_local_account_reauth_required;
 use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
 };
+use crate::config::codex_mirror::write_back_new_codex_runtime_entries;
+use crate::config::wrapper_native_parity::{resolve_codex_launch_policy, CodexLaunchPolicyInput};
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
 use crate::wrappers::session::signal_to_exit_code;
 use pdd_infra::fs_safe::resolve_absolute;
@@ -63,7 +65,35 @@ const EXEC_VALUE_FLAGS: &[&str] = &[
 ];
 
 pub fn is_codex_exec_subcommand(subcommand: &str) -> bool {
-    matches!(subcommand, "exec" | "e")
+    matches!(subcommand, "exec" | "e" | "review")
+}
+
+fn has_codex_color_flag(codex_args: &[String]) -> bool {
+    codex_args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--color" || a.starts_with("--color="))
+}
+
+fn has_codex_json_flag(codex_args: &[String]) -> bool {
+    codex_args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--json" || a == "--experimental-json")
+}
+
+fn inject_exec_color_always(forwarded: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(forwarded.len() + 2);
+    let mut injected = false;
+    for tok in forwarded {
+        out.push(tok.clone());
+        if !injected && matches!(tok.as_str(), "exec" | "e") {
+            out.push("--color".to_string());
+            out.push("always".to_string());
+            injected = true;
+        }
+    }
+    out
 }
 
 pub fn resolve_codex_exec_output_file(codex_args: &[String], base_cwd: &Path) -> Option<PathBuf> {
@@ -295,7 +325,8 @@ fn wait_for_captured_stdin(
         return (false, Vec::new());
     };
     if !guard.eof && !guard.overflow {
-        let wait_ms = if expects_stdin { 250 } else { 20 };
+        let _ = expects_stdin;
+        let wait_ms = 250;
         if let Ok((g, _)) = cvar.wait_timeout_while(guard, Duration::from_millis(wait_ms), |s| {
             !s.eof && !s.overflow
         }) {
@@ -313,12 +344,14 @@ fn wait_for_captured_stdin(
 pub(super) struct CodexExecRunContext<'a> {
     pub codex_bin: &'a str,
     pub codex_args: &'a [String],
+    pub subcommand: &'a str,
     pub misplaced_flag: Option<&'static str>,
     pub cwd: &'a Path,
     pub env: &'a BTreeMap<String, String>,
     pub passthrough_env: &'a BTreeMap<String, String>,
     pub auto_fail_open: bool,
     pub allow_paid_credits: Option<bool>,
+    pub is_output_tty: bool,
     pub sig_guard: &'a WrapperSignalGuard,
 }
 
@@ -345,6 +378,18 @@ pub(super) fn run_codex_exec_with_failover(
         let output_snapshot = OutputFileSnapshot::capture(output_file.clone());
         let mut hb = start_codex_heartbeat(&session, ctx.cwd, ctx.env, ctx.codex_bin);
         let user_cfg_text = fs::read_to_string(session.user_config_path()).unwrap_or_default();
+        let is_json_output = has_codex_json_flag(ctx.codex_args);
+        let has_user_color_flag = has_codex_color_flag(ctx.codex_args);
+        let launch_policy = resolve_codex_launch_policy(&CodexLaunchPolicyInput {
+            argv: ctx.codex_args.to_vec(),
+            is_owner: session.is_owner() == Some(true),
+            auto_rotate: session.auto_rotate(),
+            is_tty: ctx.is_output_tty,
+            has_user_color_flag,
+            is_json_output,
+            gateway_base_url: session.gateway_base_url(),
+            lease_id: session.lease_id().unwrap_or_default().to_string(),
+        });
         let cli_flags = build_codex_gateway_cli_args(&CodexGatewayCliArgsInput {
             backend_api_url: session.backend_api_url(),
             user_codex_home: Some(session.user_codex_home()),
@@ -352,18 +397,30 @@ pub(super) fn run_codex_exec_with_failover(
             empty_subshell_codex_home: None,
             user_config_text: Some(&user_cfg_text),
             native_backend_api: session.native_backend_api(),
+            features_apps: launch_policy.features_apps,
             codex_args: ctx.codex_args,
             cwd: Some(ctx.cwd),
             env: ctx.env,
         });
-        let forwarded = strip_codex_cli_env_exclude_args(ctx.codex_args);
+        let mut forwarded = strip_codex_cli_env_exclude_args(ctx.codex_args);
+        if launch_policy.color_mode == "always" && matches!(ctx.subcommand, "exec" | "e") {
+            forwarded = inject_exec_color_always(&forwarded);
+        }
         let mut full_args = cli_flags;
         full_args.extend(forwarded);
-        let child_env = build_clean_codex_child_env(
+        let mut child_env = build_clean_codex_child_env_with_refresh(
             ctx.env,
             session.runtime_dir(),
             Some(session.grant_token()),
+            launch_policy.refresh_token_url_override.as_deref(),
         );
+        if launch_policy.color_mode == "always"
+            && ctx.subcommand == "review"
+            && !child_env.contains_key("NO_COLOR")
+            && !child_env.contains_key("CLICOLOR_FORCE")
+        {
+            child_env.insert("CLICOLOR_FORCE".to_string(), "1".to_string());
+        }
 
         let stdin_mode = if stdin_is_tty {
             TeeStdinMode::Inherit
@@ -392,6 +449,8 @@ pub(super) fn run_codex_exec_with_failover(
             Some(&user_cfg_text),
             ctx.env,
         );
+        let _ =
+            write_back_new_codex_runtime_entries(session.user_codex_home(), session.runtime_dir());
         hb.stop();
 
         if let Some(err) = res.spawn_error() {
@@ -457,7 +516,12 @@ pub(super) fn run_codex_exec_with_failover(
 
         evict_shared_codex_lease(&session, ctx.cwd, ctx.env, Some(ctx.codex_bin));
 
-        let produced_output = res.stdout_bytes() > 0 || output_snapshot.was_written_non_empty();
+        let produced_stdout = if is_json_output {
+            res.has_non_preamble_json_output()
+        } else {
+            res.stdout_bytes() > 0
+        };
+        let produced_output = produced_stdout || output_snapshot.was_written_non_empty();
         let (stdin_overflow, replay_bytes) = if let Some(ref shared) = captured_stdin {
             wait_for_captured_stdin(shared, expects_stdin)
         } else {

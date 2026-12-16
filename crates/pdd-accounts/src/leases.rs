@@ -127,6 +127,7 @@ pub struct LeaseRequest<'a> {
     pub auto_rotate: Option<bool>,
     pub allow_cooling: bool,
     pub allow_paid_credits: Option<bool>,
+    pub requested_pool: Option<String>,
     pub timeout_ms: i64,
     pub max_retries: Option<usize>,
     pub now_ms: Option<i64>,
@@ -144,6 +145,7 @@ impl<'a> LeaseRequest<'a> {
             auto_rotate: None,
             allow_cooling: false,
             allow_paid_credits: None,
+            requested_pool: None,
             timeout_ms: 15_000,
             max_retries: None,
             now_ms: None,
@@ -233,6 +235,7 @@ pub fn lease_cloud_account(
     let mut reply;
 
     let mut attempt = 0usize;
+    let mut omit_requested_pool = false;
     loop {
         let remaining_ms = deadline_ms - now_epoch_ms();
         if remaining_ms <= 0 {
@@ -268,6 +271,21 @@ pub fn lease_cloud_account(
                 obj.insert("allow_paid_credits".to_string(), Value::Bool(allow_paid));
             }
         }
+        if !omit_requested_pool {
+            if let Some(pool) = req
+                .requested_pool
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert(
+                        "requested_pool".to_string(),
+                        Value::String(pool.to_string()),
+                    );
+                }
+            }
+        }
 
         match cloud_accounts_request(
             "POST",
@@ -285,6 +303,16 @@ pub fn lease_cloud_account(
                 reply = val;
             }
             Err(err) => {
+                if !omit_requested_pool
+                    && req.requested_pool.is_some()
+                    && err.status() == 422
+                    && (err.message().contains("requested_pool")
+                        || err.message().contains("Extra inputs are not permitted"))
+                    && (deadline_ms - now_epoch_ms()) > 0
+                {
+                    omit_requested_pool = true;
+                    continue;
+                }
                 if attempt < max_reauth_skips
                     && is_reauth_required_error(&err)
                     && (deadline_ms - now_epoch_ms()) > 0
@@ -552,6 +580,7 @@ pub fn select_cloud_pool_login(opts: &SelectCloudPoolOptions<'_>) -> CloudPoolSe
                 auto_rotate: None,
                 allow_cooling: false,
                 allow_paid_credits: if opts.allow_credits { Some(true) } else { None },
+                requested_pool: None,
                 timeout_ms: opts.timeout_ms,
                 max_retries: None,
                 now_ms: opts.now_ms,

@@ -28,6 +28,7 @@ const GLOBAL_VALUE_FLAGS: &[&str] = &[
     "-a",
     "--ask-for-approval",
     "--color",
+    "--env",
 ];
 
 const MACHINE_BOOL_FLAGS: &[&str] = &["--json", "--experimental-json", "--quiet", "-q"];
@@ -62,6 +63,9 @@ const NON_INTERACTIVE_SUBCOMMANDS: &[&str] = &[
     "sandbox",
     "debug",
     "queue",
+    "plugin",
+    "remote-control",
+    "app",
 ];
 
 pub use crate::core::types::sanitize_inline_text;

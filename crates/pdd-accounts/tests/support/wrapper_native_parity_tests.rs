@@ -1,0 +1,887 @@
+#![cfg(unix)]
+
+use pdd_accounts::cli::import_auth::{
+    parse_claude_credential_bundle_text, read_claude_credential_bundle_from_path,
+};
+use pdd_accounts::config::codex_mirror::{
+    is_isolated_codex_home_entry, normalize_codex_config_writeback,
+    write_back_new_codex_runtime_entries,
+};
+use pdd_accounts::config::wrapper_native_parity::{
+    classify_claude_enrollment, resolve_claude_launch_policy, resolve_codex_launch_policy,
+    ClaudeEnrollmentInput, ClaudeLaunchPolicyInput, CodexLaunchPolicyInput,
+    MODERN_CLAUDE_STRIPPED_ENV_VARS,
+};
+use pdd_accounts::wrappers::codex::run_pdd_codex_cli_with_tty;
+use pdd_accounts::wrappers::session::{HeartbeatConfig, HeartbeatHandle};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::tempdir;
+
+fn write_exe(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+#[test]
+fn codex_and_claude_native_parity_policy_invariants() {
+    let codex_cases: Vec<(&[&str], &str)> = vec![
+        (&[], "leased_interactive"),
+        (&["--cloud", "--env", "prod"], "leased_interactive"),
+        (&["-C=/tmp/repo", "-m=gpt-5.4", "review"], "leased_exec"),
+        (&["exec", "--json", "hi"], "leased_exec"),
+        (&["update"], "offline_passthrough"),
+        (&["sandbox"], "offline_passthrough"),
+        (&["app"], "offline_passthrough"),
+        (&["plugin", "marketplace", "list"], "offline_config_mirror"),
+        (&["plugin", "list"], "leased_interactive"),
+        (&["remote-control"], "leased_interactive"),
+        (&["logout"], "logout"),
+        (&["login"], "login_help"),
+    ];
+    for (argv, expected_route) in codex_cases {
+        for is_owner in [true, false] {
+            for auto_rotate in [true, false] {
+                for is_tty in [true, false] {
+                    for has_user_color_flag in [true, false] {
+                        for is_json_output in [true, false] {
+                            let res = resolve_codex_launch_policy(&CodexLaunchPolicyInput {
+                                argv: argv.iter().map(|s| (*s).to_string()).collect(),
+                                is_owner,
+                                auto_rotate,
+                                is_tty,
+                                has_user_color_flag,
+                                is_json_output,
+                                gateway_base_url: "https://gw.example.invalid/v1/codex/".into(),
+                                lease_id: "lse_prop".into(),
+                            });
+                            assert_eq!(res.route, expected_route, "argv={argv:?}");
+                            let is_leased =
+                                matches!(expected_route, "leased_interactive" | "leased_exec");
+                            assert_eq!(res.features_apps, is_owner && !auto_rotate);
+                            if is_leased {
+                                assert_eq!(
+                                    res.refresh_token_url_override.as_deref(),
+                                    Some("https://gw.example.invalid/v1/codex/oauth/token")
+                                );
+                            } else {
+                                assert!(res.refresh_token_url_override.is_none());
+                            }
+                            assert!(res.shell_snapshot);
+                            assert!(res.preserve_user_openai_api_key);
+                            assert!(!res.mirror_policy.symlink_sqlite);
+                            assert!(res.mirror_policy.preserve_lock_siblings);
+                            assert!(res.mirror_policy.preserve_new_user_files);
+                            assert!(res.mirror_policy.preserve_config_comments);
+                            let expected_color = if has_user_color_flag {
+                                "user_override"
+                            } else if expected_route == "leased_exec" && is_tty {
+                                "always"
+                            } else {
+                                "auto"
+                            };
+                            assert_eq!(res.color_mode, expected_color);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Claude launch policy invariants across --bare, json opt-in, 11 stripped vars, and Window 1 heartbeat.
+    let mut env_keys: Vec<String> = MODERN_CLAUDE_STRIPPED_ENV_VARS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    env_keys.push("HOME".into());
+    env_keys.push("PATH".into());
+
+    for has_bare_flag in [true, false] {
+        for has_print_flag in [true, false] {
+            for inject_effort_opt_in in [true, false] {
+                for is_window_1_with_replaced_cache in [true, false] {
+                    let res = resolve_claude_launch_policy(&ClaudeLaunchPolicyInput {
+                        argv: vec![
+                            "--model".into(),
+                            "sonnet".into(),
+                            "--effort".into(),
+                            "high".into(),
+                        ],
+                        has_bare_flag,
+                        has_print_flag,
+                        output_format: Some("json".into()),
+                        inject_effort_opt_in,
+                        env_keys: env_keys.clone(),
+                        gateway_origin: "https://claude-gw.example.invalid/".into(),
+                        pddg_grant: "pddg_prop_tok".into(),
+                        rate_limit_tier: Some("default_claude_max_20x".into()),
+                        is_window_1_with_replaced_cache,
+                        is_owner: true,
+                        auto_rotate: false,
+                        lease_id: "lse_cl".into(),
+                    });
+                    assert_eq!(res.route, "leased");
+                    assert!(res.keep_heartbeat_alive);
+                    assert_eq!(res.stripped_env_vars.len(), 11);
+                    assert!(!res.stripped_env_vars.contains(&"HOME".to_string()));
+                    assert_eq!(
+                        res.gateway_env
+                            .get("ANTHROPIC_BASE_URL")
+                            .map(String::as_str),
+                        Some("https://claude-gw.example.invalid")
+                    );
+                    assert_eq!(
+                        res.gateway_env
+                            .get("CLAUDE_CODE_API_BASE_URL")
+                            .map(String::as_str),
+                        Some("https://claude-gw.example.invalid")
+                    );
+                    assert_eq!(
+                        res.gateway_env
+                            .get("CLAUDE_CODE_GB_BASE_URL")
+                            .map(String::as_str),
+                        Some("https://claude-gw.example.invalid")
+                    );
+                    assert_eq!(
+                        res.gateway_env
+                            .get("DISABLE_LOGIN_COMMAND")
+                            .map(String::as_str),
+                        Some("1")
+                    );
+                    assert_eq!(
+                        res.gateway_env
+                            .get("DISABLE_LOGOUT_COMMAND")
+                            .map(String::as_str),
+                        Some("1")
+                    );
+                    assert_eq!(
+                        res.gateway_env
+                            .get("CLAUDE_CODE_RATE_LIMIT_TIER")
+                            .map(String::as_str),
+                        Some("default_claude_max_20x")
+                    );
+                    if has_bare_flag {
+                        assert_eq!(res.auth_env_mode.as_deref(), Some("api_key"));
+                        assert_eq!(
+                            res.gateway_env.get("ANTHROPIC_API_KEY").map(String::as_str),
+                            Some("pddg_prop_tok")
+                        );
+                        assert!(!res.gateway_env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+                    } else {
+                        assert_eq!(res.auth_env_mode.as_deref(), Some("oauth_token"));
+                        assert_eq!(
+                            res.gateway_env
+                                .get("CLAUDE_CODE_OAUTH_TOKEN")
+                                .map(String::as_str),
+                            Some("pddg_prop_tok")
+                        );
+                        assert_eq!(
+                            res.gateway_env.get("ANTHROPIC_API_KEY").map(String::as_str),
+                            Some("")
+                        );
+                    }
+                    assert_eq!(
+                        res.mutate_json_stdout,
+                        has_print_flag && inject_effort_opt_in
+                    );
+                }
+            }
+        }
+    }
+
+    // Claude enrollment classification invariants
+    let full = classify_claude_enrollment(&ClaudeEnrollmentInput {
+        mode: "full_oauth".into(),
+        access_token: Some("sk-ant-oat01-test".into()),
+        has_refresh_token: true,
+        scopes: Some(vec![
+            "user:inference".into(),
+            "user:profile".into(),
+            "user:inference".into(),
+        ]),
+        subscription_type: Some("max".into()),
+        rate_limit_tier: Some("default_claude_max_20x".into()),
+    });
+    assert!(full.ok);
+    assert_eq!(full.inference_only, Some(false));
+    assert_eq!(full.has_refresh_token, Some(true));
+    assert_eq!(
+        full.scopes,
+        Some(vec!["user:inference".into(), "user:profile".into()])
+    );
+
+    let missing_rt = classify_claude_enrollment(&ClaudeEnrollmentInput {
+        mode: "full_oauth".into(),
+        access_token: Some("sk-ant-oat01-test".into()),
+        has_refresh_token: false,
+        scopes: None,
+        subscription_type: None,
+        rate_limit_tier: None,
+    });
+    assert!(!missing_rt.ok);
+    assert_eq!(missing_rt.error.as_deref(), Some("missing_refresh_token"));
+}
+
+#[test]
+fn pdd_codex_native_parity_e2e_features_refresh_routing_and_mirror() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let user_codex = root.join(".codex");
+    fs::create_dir_all(&user_codex).unwrap();
+    fs::write(user_codex.join("state_5.sqlite"), b"sqlite-db").unwrap();
+    fs::write(user_codex.join("session_index.jsonl"), b"{\"id\":1}\n").unwrap();
+    fs::write(user_codex.join("session_index.jsonl.lock"), b"").unwrap();
+    fs::write(user_codex.join("slash_command_usage.lock"), b"").unwrap();
+    fs::create_dir_all(user_codex.join("mcp-oauth-locks")).unwrap();
+    fs::write(user_codex.join("mcp-oauth-locks/lock1"), b"").unwrap();
+    fs::write(user_codex.join("existing.txt"), b"keep-me").unwrap();
+
+    // Verify mirror isolation rules directly
+    assert!(is_isolated_codex_home_entry("state_5.sqlite"));
+    assert!(is_isolated_codex_home_entry("state_5.sqlite-wal"));
+    assert!(!is_isolated_codex_home_entry("session_index.jsonl.lock"));
+    assert!(!is_isolated_codex_home_entry("slash_command_usage.lock"));
+    assert!(!is_isolated_codex_home_entry("mcp-oauth-locks"));
+
+    let server = super::MockWrapperServer::start(vec![
+        json!({
+            "account_id": "acc_owner",
+            "label": "owner-seat",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true
+        }),
+        json!({
+            "account_id": "acc_shared",
+            "label": "shared-seat",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": false
+        }),
+    ]);
+
+    let report = root.join("codex-report.txt");
+    let fake_codex = write_exe(
+        root,
+        "codex",
+        r#"
+if [ "${1:-}" = "app-server" ] && [ "${2:-}" = "daemon" ] && [ "${3:-}" = "stop" ]; then
+    exit 0
+fi
+{
+    printf 'ARGS=%s\n' "$*"
+    printf 'CODEX_HOME=%s\n' "${CODEX_HOME:-}"
+    printf 'REFRESH_URL=%s\n' "${CODEX_REFRESH_TOKEN_URL_OVERRIDE:-}"
+    printf 'CLICOLOR_FORCE=%s\n' "${CLICOLOR_FORCE:-}"
+    if [ -e "${CODEX_HOME:-}/state_5.sqlite" ] || [ -L "${CODEX_HOME:-}/state_5.sqlite" ]; then
+        printf 'SQLITE_LINKED=yes\n'
+    else
+        printf 'SQLITE_LINKED=no\n'
+    fi
+    if [ -L "${CODEX_HOME:-}/session_index.jsonl.lock" ]; then
+        printf 'LOCK_SIBLING_LINKED=yes\n'
+    else
+        printf 'LOCK_SIBLING_LINKED=no\n'
+    fi
+    if [ -L "${CODEX_HOME:-}/mcp-oauth-locks" ]; then
+        printf 'MCP_LOCKS_LINKED=yes\n'
+    else
+        printf 'MCP_LOCKS_LINKED=no\n'
+    fi
+} > "$REPORT_FILE"
+if [ -n "${CREATE_NEW_USER_FILES:-}" ] && [ -n "${CODEX_HOME:-}" ]; then
+    printf 'hist-entry\n' > "$CODEX_HOME/history.jsonl"
+    printf 'trusted\n' > "$CODEX_HOME/.hook-trust"
+    mkdir -p "$CODEX_HOME/agents"
+    printf 'name = "helper"\n' > "$CODEX_HOME/agents/custom.toml"
+    rm -f "$CODEX_HOME/existing.txt"
+    printf 'do-not-clobber\n' > "$CODEX_HOME/existing.txt"
+fi
+if [ "${FAIL_FIRST_JSON_PREAMBLE:-0}" = "1" ]; then
+    attempt_file="$ATTEMPT_COUNTER_FILE"
+    count=0
+    if [ -f "$attempt_file" ]; then count=$(cat "$attempt_file"); fi
+    count=$((count + 1))
+    printf '%s' "$count" > "$attempt_file"
+    if [ "$count" -eq 1 ]; then
+        printf '{"type":"thread.started","thread_id":"t-1"}\n'
+        printf '{"type":"turn.started"}\n'
+        printf 'Error: You have hit your usage limit (429 Too Many Requests)\n' >&2
+        exit 1
+    fi
+    printf '{"type":"thread.started","thread_id":"t-2"}\n'
+    printf '{"type":"item.completed","text":"ok"}\n'
+fi
+exit 0
+"#,
+    );
+
+    let mut env = super::base_wrapper_env(root, &root.join("state"), &server.origin);
+    env.insert("PDD_CODEX_BIN".into(), fake_codex.display().to_string());
+    env.insert("REPORT_FILE".into(), report.display().to_string());
+
+    // 1. Owner solo pinned seat: features.apps=true, no shell_snapshot=false, OPENAI_API_KEY not excluded,
+    //    CODEX_REFRESH_TOKEN_URL_OVERRIDE set, sqlite NOT symlinked, lock siblings mirrored, new user files written back!
+    let mut pin_env = env.clone();
+    pin_env.insert("CREATE_NEW_USER_FILES".into(), "1".into());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_pdd_codex_cli_with_tty(
+        &["--account".into(), "owner-seat".into(), "hello".into()],
+        root,
+        &pin_env,
+        &mut out,
+        &mut err,
+        true,
+    );
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+    let rep = fs::read_to_string(&report).unwrap();
+    assert!(rep.contains("features.apps=true"), "{rep}");
+    assert!(!rep.contains("features.shell_snapshot=false"), "{rep}");
+    assert!(!rep.contains("OPENAI_API_KEY"), "{rep}");
+    assert!(
+        rep.contains(&format!(
+            "REFRESH_URL={}/v1/accounts/codex-gateway/oauth/token\n",
+            server.origin
+        )),
+        "{rep}"
+    );
+    assert!(rep.contains("SQLITE_LINKED=no\n"), "{rep}");
+    assert!(rep.contains("LOCK_SIBLING_LINKED=yes\n"), "{rep}");
+    assert!(rep.contains("MCP_LOCKS_LINKED=yes\n"), "{rep}");
+    // Newly created user files survived pinned runtime cleanup without clobbering existing.txt
+    assert_eq!(
+        fs::read_to_string(user_codex.join("history.jsonl")).unwrap(),
+        "hist-entry\n"
+    );
+    assert_eq!(
+        fs::read_to_string(user_codex.join(".hook-trust")).unwrap(),
+        "trusted\n"
+    );
+    assert_eq!(
+        fs::read_to_string(user_codex.join("agents/custom.toml")).unwrap(),
+        "name = \"helper\"\n"
+    );
+    assert_eq!(
+        fs::read_to_string(user_codex.join("existing.txt")).unwrap(),
+        "keep-me"
+    );
+    // Interactive TTY prints seat notice for normal prompt
+    assert!(
+        String::from_utf8_lossy(&err).contains("owner-seat"),
+        "expected seat notice on interactive TTY: {}",
+        String::from_utf8_lossy(&err)
+    );
+
+    // 2. Shared auto-rotating launch with --cloud --env prod: features.apps=false
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_pdd_codex_cli_with_tty(
+        &["--cloud".into(), "--env".into(), "prod".into()],
+        root,
+        &env,
+        &mut out,
+        &mut err,
+        true,
+    );
+    assert_eq!(code, 0);
+    let rep = fs::read_to_string(&report).unwrap();
+    assert!(rep.contains("features.apps=false"), "{rep}");
+    assert!(!rep.contains("features.shell_snapshot=false"), "{rep}");
+
+    // 3. Quiet subcommands (remote-control, plugin list): suppress seat notice even on TTY
+    for sub in [vec!["remote-control"], vec!["plugin", "list"]] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let argv: Vec<String> = sub.into_iter().map(String::from).collect();
+        let code = run_pdd_codex_cli_with_tty(&argv, root, &env, &mut out, &mut err, true);
+        assert_eq!(code, 0);
+        assert!(
+            err.is_empty(),
+            "expected suppressed seat notice for {argv:?}, got: {}",
+            String::from_utf8_lossy(&err)
+        );
+    }
+
+    // 4. Offline passthrough (update, sandbox, app) and offline_config_mirror (plugin marketplace list): zero lease calls
+    let leases_before = server.state.lock().unwrap().lease_calls.len();
+    for argv in [
+        vec!["update"],
+        vec!["sandbox"],
+        vec!["app"],
+        vec!["plugin", "marketplace", "list"],
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let args: Vec<String> = argv.into_iter().map(String::from).collect();
+        let code = run_pdd_codex_cli_with_tty(&args, root, &env, &mut out, &mut err, true);
+        assert_eq!(code, 0);
+        let rep = fs::read_to_string(&report).unwrap();
+        assert!(
+            rep.contains("REFRESH_URL=\n"),
+            "non-leased {args:?} must not set CODEX_REFRESH_TOKEN_URL_OVERRIDE: {rep}"
+        );
+    }
+    assert_eq!(
+        server.state.lock().unwrap().lease_calls.len(),
+        leases_before,
+        "offline subcommands must make zero Cloud lease calls"
+    );
+
+    // 5. exec --color always on TTY + --json preamble failover retry!
+    let counter_file = root.join("exec-attempts.txt");
+    let mut fail_env = env.clone();
+    fail_env.insert("FAIL_FIRST_JSON_PREAMBLE".into(), "1".into());
+    fail_env.insert(
+        "ATTEMPT_COUNTER_FILE".into(),
+        counter_file.display().to_string(),
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_pdd_codex_cli_with_tty(
+        &["exec".into(), "--json".into(), "summarize".into()],
+        root,
+        &fail_env,
+        &mut out,
+        &mut err,
+        true,
+    );
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        fs::read_to_string(&counter_file).unwrap(),
+        "2",
+        "JSON preamble events (thread.started/turn.started) must not block failover retry"
+    );
+    let rep = fs::read_to_string(&report).unwrap();
+    assert!(
+        rep.contains("exec --color always --json summarize"),
+        "{rep}"
+    );
+
+    // 6. review with -C=dir -m=model routes through leased_exec failover and sets CLICOLOR_FORCE=1 on TTY
+    fs::remove_file(&counter_file).unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_pdd_codex_cli_with_tty(
+        &[
+            format!("-C={}", root.display()),
+            "-m=gpt-5.4".into(),
+            "review".into(),
+            "--json".into(),
+        ],
+        root,
+        &fail_env,
+        &mut out,
+        &mut err,
+        true,
+    );
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+    assert_eq!(fs::read_to_string(&counter_file).unwrap(), "2");
+    let rep = fs::read_to_string(&report).unwrap();
+    assert!(rep.contains("CLICOLOR_FORCE=1\n"), "{rep}");
+
+    // 7. Comment-preserving surgical config.toml writeback normalization!
+    let rt_dir = root.join("rt-codex-wb");
+    fs::create_dir_all(&rt_dir).unwrap();
+    let cfg_path = user_codex.join("config.toml");
+    let before = "# Keep this comment!\nmodel = \"gpt-5.4\"\n";
+    let after = format!(
+        "# Keep this comment!\nmodel = \"gpt-5.4\"\n\n# Marketplace comment\n[marketplaces.local]\nsource = \"{}/plugins/local\"\n",
+        rt_dir.display()
+    );
+    fs::write(&cfg_path, &after).unwrap();
+    assert!(normalize_codex_config_writeback(
+        &user_codex,
+        &rt_dir,
+        &cfg_path,
+        Some(before),
+        &env,
+    ));
+    let normalized = fs::read_to_string(&cfg_path).unwrap();
+    assert!(normalized.contains("# Keep this comment!"), "{normalized}");
+    assert!(normalized.contains("# Marketplace comment"), "{normalized}");
+    assert!(
+        normalized.contains(&format!(
+            "source = \"{}/plugins/local\"",
+            user_codex.display()
+        )),
+        "{normalized}"
+    );
+    assert!(!normalized.contains(&rt_dir.display().to_string()));
+
+    // Verify write_back_new_codex_runtime_entries returns 0 when homes match
+    assert_eq!(
+        write_back_new_codex_runtime_entries(&user_codex, &user_codex),
+        0
+    );
+}
+
+#[test]
+fn pdd_claude_native_parity_e2e_bare_env_scrub_auth_status_heartbeat_and_oauth_enroll() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    // Custom mock server returning root-origin gateway_api_base_url, gateway_gb_base_url, and rate_limit_tier,
+    // plus tracking heartbeats for Window 1 survival verification.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let origin_srv = origin.clone();
+    let heartbeats: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let leases_issued: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let hb_srv = Arc::clone(&heartbeats);
+    let li_srv = Arc::clone(&leases_issued);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut sock = stream;
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                let _ = reader.read_exact(&mut body);
+            }
+            let resp = if method == "POST" && path == "/v1/accounts/lease" {
+                let mut n = li_srv.lock().unwrap();
+                *n += 1;
+                let lid = format!("lse_cl_{}", *n);
+                json!({
+                    "state": "leased",
+                    "account": {
+                        "account_id": "acc_cl_1",
+                        "label": "claude-max-seat",
+                        "provider": "claude",
+                        "state": "ready",
+                        "is_owner": true,
+                        "rate_limit_tier": "default_claude_max_20x"
+                    },
+                    "lease": {
+                        "lease_id": lid,
+                        "delivery_mode": "gateway_grant",
+                        "anthropic_base_url": format!("{origin_srv}/v1/accounts/claude-gateway"),
+                        "gateway_api_base_url": origin_srv,
+                        "gateway_gb_base_url": origin_srv,
+                        "rate_limit_tier": "default_claude_max_20x",
+                        "claude_oauth_token": format!("pddg_{lid}_secret"),
+                        "expires_at": "2030-01-01T23:59:59.000Z",
+                        "auto_rotate": true
+                    }
+                })
+            } else if method == "POST" && path.contains("/leases/") && path.ends_with("/heartbeat")
+            {
+                let lid = path
+                    .rsplit_once("/leases/")
+                    .map(|(_, rest)| rest.trim_end_matches("/heartbeat").to_string())
+                    .unwrap_or_default();
+                hb_srv.lock().unwrap().push(lid);
+                json!({
+                    "ok": true,
+                    "expires_at": "2030-01-01T23:59:59.000Z",
+                    "account": {
+                        "account_id": "acc_cl_1",
+                        "label": "claude-max-seat",
+                        "is_owner": true
+                    }
+                })
+            } else {
+                json!({ "ok": true })
+            };
+            let payload = resp.to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = sock.write_all(http.as_bytes());
+        }
+    });
+
+    let settings_copy = root.join("captured-settings.json");
+    let env_dump = root.join("captured-env.txt");
+    let fake_claude = write_exe(
+        root,
+        "claude",
+        r#"
+if [ "${1:-}" = "--settings" ] && [ -f "${2:-}" ]; then
+    cp "$2" "$SETTINGS_COPY"
+fi
+env | sort > "$ENV_DUMP"
+printf '{"result":"stock-untouched"}\n'
+"#,
+    );
+
+    let state_dir = root.join("state");
+    let mut env = super::base_wrapper_env(root, &state_dir, &origin);
+    env.insert("PDD_CLAUDE_BIN".into(), fake_claude.display().to_string());
+    env.insert("SETTINGS_COPY".into(), settings_copy.display().to_string());
+    env.insert("ENV_DUMP".into(), env_dump.display().to_string());
+    // Pollute ambient env with ALL 11 modern v2.1.349 conflicting env vars!
+    for key in MODERN_CLAUDE_STRIPPED_ENV_VARS {
+        env.insert((*key).to_string(), "ambient-poison".into());
+    }
+
+    // 1. Standard leased launch (--model sonnet --effort high): root-origin gateway env + all 11 vars scrubbed
+    let out = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
+        .args(["--model", "sonnet", "--effort", "high"])
+        .current_dir(root)
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_copy).unwrap()).unwrap();
+    assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], origin);
+    assert_eq!(settings["env"]["CLAUDE_CODE_API_BASE_URL"], origin);
+    assert_eq!(settings["env"]["CLAUDE_CODE_GB_BASE_URL"], origin);
+    assert_eq!(
+        settings["env"]["CLAUDE_CODE_ENDPOINT_SERVES_WEB_SEARCH"],
+        "1"
+    );
+    assert_eq!(
+        settings["env"]["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"],
+        "1"
+    );
+    assert_eq!(
+        settings["env"]["CLAUDE_CODE_RATE_LIMIT_TIER"],
+        "default_claude_max_20x"
+    );
+    assert_eq!(settings["env"]["DISABLE_LOGIN_COMMAND"], "1");
+    assert_eq!(settings["env"]["DISABLE_LOGOUT_COMMAND"], "1");
+    assert_eq!(
+        settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"],
+        "pddg_lse_cl_1_secret"
+    );
+    assert_eq!(settings["env"]["ANTHROPIC_API_KEY"], "");
+    let dumped_env = fs::read_to_string(&env_dump).unwrap();
+    for key in MODERN_CLAUDE_STRIPPED_ENV_VARS {
+        assert!(
+            !dumped_env.contains(&format!("{key}=ambient-poison")),
+            "failed to scrub {key}: {dumped_env}"
+        );
+    }
+
+    // 2. --bare -p "ping" --output-format json: ANTHROPIC_API_KEY=<pddg>, NO CLAUDE_CODE_OAUTH_TOKEN,
+    //    NO old --bare warning on stderr, and stock JSON stdout preserved byte-for-byte!
+    let bare = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
+        .args(["--bare", "-p", "ping", "--output-format", "json"])
+        .current_dir(root)
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(bare.status.code(), Some(0), "{bare:?}");
+    assert!(
+        bare.stderr.is_empty(),
+        "unexpected stderr on --bare: {}",
+        String::from_utf8_lossy(&bare.stderr)
+    );
+    assert_eq!(bare.stdout, b"{\"result\":\"stock-untouched\"}\n");
+    let bare_settings: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_copy).unwrap()).unwrap();
+    assert_eq!(
+        bare_settings["env"]["ANTHROPIC_API_KEY"],
+        "pddg_lse_cl_2_secret"
+    );
+    assert!(bare_settings["env"]
+        .get("CLAUDE_CODE_OAUTH_TOKEN")
+        .is_none());
+    let bare_env = fs::read_to_string(&env_dump).unwrap();
+    assert!(bare_env.contains("ANTHROPIC_API_KEY=pddg_lse_cl_2_secret"));
+    assert!(!bare_env.contains("CLAUDE_CODE_OAUTH_TOKEN="));
+
+    // 3. pdd-claude auth status reports PDD status without invoking stock claude
+    let leases_before = *leases_issued.lock().unwrap();
+    let _ = fs::remove_file(&env_dump);
+    let auth_st = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
+        .args(["auth", "status"])
+        .current_dir(root)
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(auth_st.status.code(), Some(0), "{auth_st:?}");
+    let auth_stdout = String::from_utf8_lossy(&auth_st.stdout);
+    assert!(
+        auth_stdout.contains("PDD Cloud Claude auth status:"),
+        "{auth_stdout}"
+    );
+    assert!(
+        !env_dump.exists(),
+        "auth status must not invoke personal claude"
+    );
+    assert_eq!(*leases_issued.lock().unwrap(), leases_before);
+
+    // 4. accept-program passes through offline with zero lease calls; --rc & --allow-account-switch --cloud lease!
+    let accept_out = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
+        .args(["accept-program"])
+        .current_dir(root)
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(accept_out.status.code(), Some(0));
+    assert_eq!(*leases_issued.lock().unwrap(), leases_before);
+
+    for leased_args in [vec!["--rc"], vec!["--allow-account-switch", "--cloud"]] {
+        let before = *leases_issued.lock().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
+            .args(&leased_args)
+            .current_dir(root)
+            .env_clear()
+            .envs(&env)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{leased_args:?}: {out:?}");
+        assert_eq!(
+            *leases_issued.lock().unwrap(),
+            before + 1,
+            "{leased_args:?} must acquire a lease"
+        );
+    }
+
+    // 5. Window 1 heartbeat survival after Window 2 replaces v2/lease.json!
+    let hb_rt = root.join("hb-rt");
+    let v2 = hb_rt.join("v2");
+    fs::create_dir_all(&v2).unwrap();
+    let lease_path = v2.join("lease.json");
+    fs::write(
+        &lease_path,
+        json!({
+            "lease_id": "lse_win1",
+            "last_heartbeat_at": "2020-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut hb = HeartbeatHandle::start_persistent_own_lease(
+        HeartbeatConfig {
+            initial_lease_id: "lse_win1".into(),
+            lease_path: lease_path.clone(),
+            runtime_dir: hb_rt.clone(),
+            shared: true,
+            lock_name: ".lock".into(),
+            lock_label: "test-claude-hb".into(),
+            timeout_code: "runtime_lock_timeout".into(),
+            interval_ms: 40,
+            min_spacing_ratio: 0.1,
+            jitter_cap_ms: 0,
+            jitter_ratio: 0.0,
+            heartbeat_timeout_ms: 2000,
+            cwd: root.to_path_buf(),
+            env: env.clone(),
+        },
+        |_id, _beat| {},
+        |_id| {},
+    );
+    // Simulate Window 2 replacing v2/lease.json with lse_win2!
+    fs::write(
+        &lease_path,
+        json!({
+            "lease_id": "lse_win2",
+            "last_heartbeat_at": "2026-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let beats = heartbeats.lock().unwrap();
+        if beats.iter().filter(|id| id.as_str() == "lse_win1").count() >= 2 {
+            break;
+        }
+        drop(beats);
+        thread::sleep(Duration::from_millis(20));
+    }
+    hb.stop();
+    assert!(
+        heartbeats
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| id.as_str() == "lse_win1")
+            .count()
+            >= 2,
+        "Window 1 must keep heartbeating lse_win1 after Window 2 replaces v2/lease.json"
+    );
+    // Window 2's replacement v2/lease.json must remain untouched!
+    let cached: Value = serde_json::from_str(&fs::read_to_string(&lease_path).unwrap()).unwrap();
+    assert_eq!(cached["lease_id"], "lse_win2");
+
+    // 6. Full-scope OAuth credential bundle parsing vs legacy setup-token
+    let creds_dir = root.join("claude-full-oauth");
+    fs::create_dir_all(&creds_dir).unwrap();
+    fs::write(
+        creds_dir.join(".credentials.json"),
+        json!({
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-fullaccess1234",
+                "refreshToken": "sk-ant-ort01-fullrefresh5678",
+                "expiresAt": 4_102_444_800_000i64,
+                "scopes": ["user:inference", "user:profile", "user:mcp_servers"],
+                "subscriptionType": "max",
+                "rateLimitTier": "default_claude_max_20x"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let full_bundle = read_claude_credential_bundle_from_path(&creds_dir, None).unwrap();
+    assert_eq!(full_bundle.enrollment_mode, "full_oauth");
+    assert!(!full_bundle.inference_only);
+    assert_eq!(
+        full_bundle.refresh_token.as_deref(),
+        Some("sk-ant-ort01-fullrefresh5678")
+    );
+    assert_eq!(
+        full_bundle.scopes,
+        vec!["user:inference", "user:profile", "user:mcp_servers"]
+    );
+    assert_eq!(full_bundle.subscription_type.as_deref(), Some("max"));
+    assert_eq!(
+        full_bundle.rate_limit_tier.as_deref(),
+        Some("default_claude_max_20x")
+    );
+    let upload = full_bundle.to_upload_json();
+    assert_eq!(upload["enrollment_mode"], "full_oauth");
+    assert_eq!(upload["refresh_token"], "sk-ant-ort01-fullrefresh5678");
+
+    let legacy = parse_claude_credential_bundle_text(
+        "sk-ant-oat01-legacySetupToken9999",
+        "stdin",
+        1_700_000_000_000,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(legacy.enrollment_mode, "setup_token");
+    assert!(legacy.inference_only);
+    assert!(legacy.refresh_token.is_none());
+    assert_eq!(legacy.scopes, vec!["user:inference"]);
+}

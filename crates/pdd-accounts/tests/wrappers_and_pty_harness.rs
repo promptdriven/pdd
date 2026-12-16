@@ -1166,3 +1166,6 @@ esac
         assert_eq!(fs::read_to_string(&config).unwrap(), original);
     }
 }
+
+#[path = "support/wrapper_native_parity_tests.rs"]
+mod wrapper_native_parity_tests;

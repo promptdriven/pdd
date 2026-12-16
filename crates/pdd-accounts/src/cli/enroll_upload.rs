@@ -11,6 +11,7 @@ use super::share::{
 };
 use crate::cloud::client::{cloud_accounts_request, encode_path_segment, CloudRequestOptions};
 use crate::cloud::state::record_account_sign_in;
+use crate::config::wrapper_native_parity::{classify_claude_enrollment, ClaudeEnrollmentInput};
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -130,11 +131,50 @@ fn assert_valid_upload_bundle(provider: &str, bundle: &Value) -> Result<(), Clou
     if provider == "agy" {
         return validate_agy_bundle(bundle);
     }
-    if !bundle
+    let access_token = bundle
         .get("oauth_token")
         .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-    {
+        .map(String::from);
+    let has_refresh_token = bundle
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let mode = bundle
+        .get("enrollment_mode")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .unwrap_or_else(|| {
+            if has_refresh_token {
+                "full_oauth".to_string()
+            } else {
+                "setup_token".to_string()
+            }
+        });
+    let scopes = bundle
+        .get("scopes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let classified = classify_claude_enrollment(&ClaudeEnrollmentInput {
+        mode,
+        access_token,
+        has_refresh_token,
+        scopes: Some(scopes),
+        subscription_type: bundle
+            .get("subscription_type")
+            .and_then(Value::as_str)
+            .map(String::from),
+        rate_limit_tier: bundle
+            .get("rate_limit_tier")
+            .and_then(Value::as_str)
+            .map(String::from),
+    });
+    if !classified.ok {
         return Err(CloudAccountsError::new(
             "Invalid local Claude OAuth token.",
             "invalid_local_login",

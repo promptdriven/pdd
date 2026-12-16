@@ -17,6 +17,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use uuid::Uuid;
 
 pub const MIRRORED_CODEX_DOT_TMP_ENTRIES: &[&str] = &[
     "bundled-marketplaces",
@@ -55,7 +56,6 @@ const ISOLATED_CODEX_HOME_EXACT: &[&str] = &[
     "logs_2.sqlite-shm",
     "models_cache.json",
     "shell_snapshots",
-    "mcp-oauth-locks",
     ".sqlite-maintenance.lock",
     "installation_id",
     ".codex-global-state.json",
@@ -72,6 +72,12 @@ pub fn is_isolated_codex_home_entry(name: &str) -> bool {
         return true;
     }
     let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "session_index.jsonl.lock" | "slash_command_usage.lock" | "mcp-oauth-locks"
+    ) {
+        return false;
+    }
     if ISOLATED_CODEX_HOME_EXACT.contains(&lower.as_str()) {
         return true;
     }
@@ -83,6 +89,10 @@ pub fn is_isolated_codex_home_entry(name: &str) -> bool {
         || lower.ends_with(".tmp")
         || lower.ends_with(".lock")
         || lower.ends_with("-lock")
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite3")
+        || lower.contains(".sqlite-")
+        || lower.contains(".sqlite3-")
         || lower.ends_with("-wal")
         || lower.ends_with("-shm")
         || lower.ends_with("-journal")
@@ -721,10 +731,264 @@ pub fn normalize_codex_config_writeback(
         return false;
     }
     let write_path = target.write_path();
+    if let Some(surgical) =
+        surgically_normalize_codex_toml(&after_content, &parsed, &resolved_user, &prefixes, env)
+    {
+        return write_atomic_private(write_path, surgical.as_bytes(), 0o700, 0o600).is_ok();
+    }
     let Ok(serialized) = serialize_toml_config(&next, &write_path.to_string_lossy()) else {
         return false;
     };
     write_atomic_private(write_path, serialized.as_bytes(), 0o700, 0o600).is_ok()
+}
+
+fn surgically_normalize_codex_toml(
+    after_content: &str,
+    parsed: &Map<String, Value>,
+    resolved_user: &Path,
+    prefixes: &[String],
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut replacements: Vec<(String, String)> = Vec::new();
+    let user_str = resolved_user.to_string_lossy();
+
+    if let Some(markets) = parsed.get("marketplaces").and_then(Value::as_object) {
+        for table_val in markets.values() {
+            let Some(source) = table_val
+                .as_object()
+                .and_then(|t| t.get("source"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let trimmed = source.trim();
+            let Some(rel) = strip_codex_home_prefix(trimmed, prefixes, env) else {
+                continue;
+            };
+            if !is_mirrored_codex_relative_path(&rel) {
+                continue;
+            }
+            let mut dest = resolved_user.to_path_buf();
+            for seg in rel.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                dest.push(seg);
+            }
+            replacements.push((trimmed.to_string(), dest.to_string_lossy().into_owned()));
+        }
+    }
+
+    if let Some(state_tbl) = parsed
+        .get("hooks")
+        .and_then(Value::as_object)
+        .and_then(|h| h.get("state"))
+        .and_then(Value::as_object)
+    {
+        for (key, entry) in state_tbl {
+            if !entry.is_object() {
+                continue;
+            }
+            let Some(rest) = strip_codex_home_prefix(key, prefixes, env) else {
+                continue;
+            };
+            if !is_mirrored_codex_relative_path(rest.split(':').next().unwrap_or("")) {
+                continue;
+            }
+            replacements.push((key.clone(), format!("{user_str}/{rest}")));
+        }
+    }
+
+    if replacements.is_empty() {
+        return None;
+    }
+    replacements.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    replacements.dedup();
+
+    let mut rewritten = after_content.to_string();
+    for (from, to) in &replacements {
+        if rewritten.contains(from.as_str()) {
+            rewritten = rewritten.replace(from.as_str(), to.as_str());
+        }
+        let escaped_from = from.replace('\\', "\\\\");
+        if escaped_from != *from && rewritten.contains(escaped_from.as_str()) {
+            let escaped_to = to.replace('\\', "\\\\");
+            rewritten = rewritten.replace(escaped_from.as_str(), escaped_to.as_str());
+        }
+    }
+
+    if rewritten == after_content {
+        return None;
+    }
+    let reparsed = parse_codex_toml_quiet(Some(&rewritten))?;
+    // Ensure surgical rewrite cleared all targeted runtime prefixes cleanly.
+    if let Some(markets) = reparsed.get("marketplaces").and_then(Value::as_object) {
+        for table_val in markets.values() {
+            if let Some(source) = table_val
+                .as_object()
+                .and_then(|t| t.get("source"))
+                .and_then(Value::as_str)
+            {
+                if let Some(rel) = strip_codex_home_prefix(source.trim(), prefixes, env) {
+                    if is_mirrored_codex_relative_path(&rel) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(state_tbl) = reparsed
+        .get("hooks")
+        .and_then(Value::as_object)
+        .and_then(|h| h.get("state"))
+        .and_then(Value::as_object)
+    {
+        for (key, entry) in state_tbl {
+            if entry.is_object() {
+                if let Some(rest) = strip_codex_home_prefix(key, prefixes, env) {
+                    if is_mirrored_codex_relative_path(rest.split(':').next().unwrap_or("")) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(rewritten)
+}
+
+fn is_codex_runtime_bookkeeping_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "lease.json"
+            | "lock"
+            | "pids"
+            | "shared.json"
+            | "runtime.json"
+            | "ca.pem"
+            | "session.json"
+            | "membership.json"
+    ) || lower.starts_with("app-server-")
+        || lower.starts_with(".pdd-")
+        || lower.starts_with("pane-")
+}
+
+fn is_safe_codex_writeback_dir(path: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            return false;
+        };
+        if ft.is_symlink() || !(ft.is_file() || ft.is_dir()) {
+            return false;
+        }
+        if ft.is_dir() && !is_safe_codex_writeback_dir(&ent.path()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy_codex_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    let _ = set_unix_mode(dst, 0o700);
+    for ent in fs::read_dir(src)? {
+        let ent = ent?;
+        let ft = ent.file_type()?;
+        let child_dst = dst.join(ent.file_name());
+        if ft.is_dir() {
+            copy_codex_dir_recursive(&ent.path(), &child_dst)?;
+        } else if ft.is_file() {
+            fs::copy(ent.path(), &child_dst)?;
+            if let Ok(meta) = ent.metadata() {
+                let _ = fs::set_permissions(&child_dst, meta.permissions());
+            }
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "non-regular codex writeback entry",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Move newly created top-level user files and directories from a temporary/runtime
+/// `CODEX_HOME` back to `user_codex_home` without clobbering existing targets or
+/// leaking isolated runtime artifacts (`auth.json`, `lease.json`, `*.sqlite*`, etc.).
+pub fn write_back_new_codex_runtime_entries(
+    user_codex_home: &Path,
+    runtime_codex_home: &Path,
+) -> usize {
+    let real_user = canonicalize_codex_path(&resolve_absolute(user_codex_home));
+    let real_rt = canonicalize_codex_path(&resolve_absolute(runtime_codex_home));
+    if real_user == real_rt {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(&real_rt) else {
+        return 0;
+    };
+    let mut moved = 0usize;
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if is_isolated_codex_home_entry(&name) || is_codex_runtime_bookkeeping_entry(&name) {
+            continue;
+        }
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !(ft.is_file() || ft.is_dir()) {
+            continue;
+        }
+        let target = real_user.join(&name);
+        if fs::symlink_metadata(&target).is_ok() {
+            continue;
+        }
+        let src = ent.path();
+        if ft.is_file() {
+            let is_secret = name.eq_ignore_ascii_case(".credentials.json");
+            let ok = match fs::rename(&src, &target) {
+                Ok(()) => true,
+                Err(_) => {
+                    if let Ok(bytes) = fs::read(&src) {
+                        if write_atomic_private(&target, &bytes, 0o700, 0o600).is_ok() {
+                            let _ = fs::remove_file(&src);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+            };
+            if ok {
+                if is_secret {
+                    let _ = set_unix_mode(&target, 0o600);
+                }
+                moved += 1;
+            }
+        } else if ft.is_dir() && is_safe_codex_writeback_dir(&src) {
+            let ok = match fs::rename(&src, &target) {
+                Ok(()) => true,
+                Err(_) => {
+                    let tmp = real_user.join(format!(".pdd-codex-wb-{}", Uuid::new_v4().simple()));
+                    let copied = copy_codex_dir_recursive(&src, &tmp).is_ok()
+                        && fs::rename(&tmp, &target).is_ok();
+                    if copied {
+                        let _ = fs::remove_dir_all(&src);
+                        true
+                    } else {
+                        let _ = fs::remove_dir_all(&tmp);
+                        false
+                    }
+                }
+            };
+            if ok {
+                moved += 1;
+            }
+        }
+    }
+    moved
 }
 
 pub fn ensure_user_codex_home_baseline(user_home: &Path) -> Result<PathBuf, CloudAccountsError> {

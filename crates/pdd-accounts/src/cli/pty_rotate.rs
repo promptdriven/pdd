@@ -961,6 +961,7 @@ fn lease_next_healthy_codex_for_rotation(
             auto_rotate: None,
             allow_cooling: false,
             allow_paid_credits: None,
+            requested_pool: None,
             timeout_ms: 8000,
             max_retries: None,
             now_ms: None,

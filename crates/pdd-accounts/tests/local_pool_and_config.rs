@@ -337,6 +337,7 @@ fn codex_and_claude_gateway_materialization_overlays_and_restore_work_cleanly() 
         empty_subshell_codex_home: None,
         user_config_text: Some("model = \"gpt-5\"\n"),
         native_backend_api: true,
+        features_apps: false,
         codex_args: &[],
         cwd: Some(tmp.path()),
         env: &env,
@@ -345,7 +346,7 @@ fn codex_and_claude_gateway_materialization_overlays_and_restore_work_cleanly() 
     assert!(joined.contains("chatgpt_base_url="));
     assert!(joined.contains("openai_base_url="));
     assert!(joined.contains("features.daemon_auto_start=false"));
-    assert!(joined.contains("features.shell_snapshot=false"));
+    assert!(!joined.contains("features.shell_snapshot=false"));
     assert!(joined.contains("features.apps=false"));
     assert!(joined.contains("shell_environment_policy.filters="));
 

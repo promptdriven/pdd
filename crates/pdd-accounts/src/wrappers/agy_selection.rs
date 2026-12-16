@@ -22,6 +22,36 @@ impl AgyModelGroup {
             Self::ClaudeGpt => "Claude/GPT",
         }
     }
+
+    pub(crate) fn requested_pool(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::ClaudeGpt => "claude_gpt",
+        }
+    }
+}
+
+/// Inspect `<personal_home>/.gemini/antigravity-cli/settings.json` for a default model
+/// when `--model` / `-m` is not passed on the command line.
+pub(crate) fn read_settings_default_model_group(
+    personal_home: &std::path::Path,
+) -> Option<AgyModelGroup> {
+    let settings_path = personal_home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json");
+    let meta = std::fs::symlink_metadata(&settings_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&settings_path).ok()?;
+    let doc: Value = serde_json::from_str(&raw).ok()?;
+    let model = doc
+        .get("defaultModel")
+        .or_else(|| doc.get("default_model"))
+        .or_else(|| doc.get("model"))
+        .and_then(|v| v.as_str().or_else(|| v.get("name").and_then(Value::as_str)))?;
+    classify_model_name(model)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]

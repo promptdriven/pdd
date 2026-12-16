@@ -18,9 +18,10 @@ pub use super::codex_session::{
 };
 use super::codex_session::{
     acquire_pinned_codex_session_with_options, acquire_shared_codex_session_with_options,
-    inspect_codex_invocation, normalize_writeback_under_lock, parse_codex_args,
-    release_pinned_codex_session, release_shared_codex_session_for_lease, run_pdd_codex_logout,
-    start_codex_heartbeat, LOCAL_MCP_SUBCOMMANDS, LOCAL_OFFLINE_SUBCOMMANDS, NO_LEASE_SUBCOMMANDS,
+    build_clean_codex_child_env_with_refresh, inspect_codex_invocation,
+    normalize_writeback_under_lock, parse_codex_args, release_pinned_codex_session,
+    release_shared_codex_session_for_lease, run_pdd_codex_logout, start_codex_heartbeat,
+    LOCAL_MCP_SUBCOMMANDS, LOCAL_OFFLINE_SUBCOMMANDS, NO_LEASE_SUBCOMMANDS,
 };
 use super::seat_visibility::{resolve_codex_seat_notice, CodexSeatMeta, CodexSeatNoticeInput};
 use super::session::resolve_launch_pin;
@@ -35,7 +36,10 @@ use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, resolve_effective_sqlite_home, strip_codex_cli_env_exclude_args,
     CodexGatewayCliArgsInput,
 };
-use crate::config::codex_mirror::build_codex_home_mirror_cli_args;
+use crate::config::codex_mirror::{
+    build_codex_home_mirror_cli_args, write_back_new_codex_runtime_entries,
+};
+use crate::config::wrapper_native_parity::{resolve_codex_launch_policy, CodexLaunchPolicyInput};
 use crate::leases::{
     format_paid_credits_launch_notice, format_preferred_unavailable_fallback_notice,
 };
@@ -79,6 +83,11 @@ fn stdio_is_interactive_tty() -> bool {
         && std::io::IsTerminal::is_terminal(&std::io::stdout())
 }
 
+fn stdio_output_is_tty() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stdout())
+        || std::io::IsTerminal::is_terminal(&std::io::stderr())
+}
+
 /// Main entrypoint for the `pdd-codex` native binary.
 pub fn run_pdd_codex_cli<WOut: Write, WErr: Write>(
     argv: &[String],
@@ -87,7 +96,16 @@ pub fn run_pdd_codex_cli<WOut: Write, WErr: Write>(
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> i32 {
-    run_pdd_codex_cli_with_tty(argv, cwd, env, stdout, stderr, stdio_is_interactive_tty())
+    run_codex(
+        argv,
+        cwd,
+        env,
+        stdout,
+        stderr,
+        stdio_is_interactive_tty(),
+        stdio_output_is_tty(),
+        WrapperInvocation::Standalone,
+    )
 }
 
 /// Testable entrypoint for `pdd-codex` with explicit interactive TTY flag.
@@ -105,6 +123,7 @@ pub fn run_pdd_codex_cli_with_tty<WOut: Write, WErr: Write>(
         env,
         stdout,
         stderr,
+        is_interactive_tty,
         is_interactive_tty,
         WrapperInvocation::Standalone,
     )
@@ -124,10 +143,12 @@ pub fn run_pdd_codex_subcommand(
         stdout,
         stderr,
         stdio_is_interactive_tty(),
+        stdio_output_is_tty(),
         WrapperInvocation::Subcommand,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_codex(
     argv: &[String],
     cwd: &Path,
@@ -135,6 +156,7 @@ fn run_codex(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     is_interactive_tty: bool,
+    exec_output_is_tty: bool,
     wrapper_invocation: WrapperInvocation,
 ) -> i32 {
     if super::herdr_socket::handle_hook(argv, env, "codex") {
@@ -276,9 +298,20 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         return res.exit_code();
     }
 
+    let plugin_sub = if invocation.subcommand() == "plugin" {
+        inspect_codex_invocation(invocation.sub_args())
+            .subcommand()
+            .to_string()
+    } else {
+        String::new()
+    };
     let is_local_mcp =
         invocation.subcommand() == "mcp" && LOCAL_MCP_SUBCOMMANDS.contains(&mcp_sub.as_str());
-    if is_local_mcp || LOCAL_OFFLINE_SUBCOMMANDS.contains(&invocation.subcommand()) {
+    let is_plugin_marketplace = invocation.subcommand() == "plugin" && plugin_sub == "marketplace";
+    if is_local_mcp
+        || is_plugin_marketplace
+        || LOCAL_OFFLINE_SUBCOMMANDS.contains(&invocation.subcommand())
+    {
         let uid = current_uid();
         let root = resolve_absolute(&resolve_codex_runtime_root(env, None));
         if let Err(err) = assert_safe_runtime_dir(&root, true, Some(uid), "PDD Codex runtime root")
@@ -335,6 +368,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                             Some(&user_cfg_text),
                             env,
                         );
+                        let _ = write_back_new_codex_runtime_entries(&u_home, &local_dir);
                         if let Some(err) = res.spawn_error() {
                             let _ = writeln!(
                                 stderr,
@@ -429,12 +463,14 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             &CodexExecRunContext {
                 codex_bin,
                 codex_args,
+                subcommand: invocation.subcommand(),
                 misplaced_flag,
                 cwd,
                 env,
                 passthrough_env: &passthrough_env,
                 auto_fail_open,
                 allow_paid_credits,
+                is_output_tty: exec_output_is_tty,
                 sig_guard: &sig_guard,
             },
             stderr,
@@ -453,6 +489,22 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         let home = pane
             .as_ref()
             .map_or(session.runtime_dir(), |dir| dir.path());
+        let launch_policy = resolve_codex_launch_policy(&CodexLaunchPolicyInput {
+            argv: codex_args.to_vec(),
+            is_owner: session.is_owner() == Some(true),
+            auto_rotate: session.auto_rotate(),
+            is_tty: is_interactive_tty,
+            has_user_color_flag: codex_args
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| a == "--color" || a.starts_with("--color=")),
+            is_json_output: codex_args
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| a == "--json" || a == "--experimental-json"),
+            gateway_base_url: session.gateway_base_url(),
+            lease_id: session.lease_id().unwrap_or_default().to_string(),
+        });
         let cli_flags = build_codex_gateway_cli_args(&CodexGatewayCliArgsInput {
             backend_api_url: session.backend_api_url(),
             user_codex_home: Some(session.user_codex_home()),
@@ -460,6 +512,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             empty_subshell_codex_home: None,
             user_config_text: Some(&user_cfg_text),
             native_backend_api: session.native_backend_api(),
+            features_apps: launch_policy.features_apps,
             codex_args,
             cwd: Some(cwd),
             env,
@@ -467,7 +520,12 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         let forwarded = strip_codex_cli_env_exclude_args(codex_args);
         let mut full_args = cli_flags;
         full_args.extend(forwarded);
-        let mut child_env = build_clean_codex_child_env(env, home, Some(session.grant_token()));
+        let mut child_env = build_clean_codex_child_env_with_refresh(
+            env,
+            home,
+            Some(session.grant_token()),
+            launch_policy.refresh_token_url_override.as_deref(),
+        );
         let seat_meta = CodexSeatMeta {
             label: session.label().map(str::to_string),
             account_id: session.account_id().map(str::to_string),
@@ -483,7 +541,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             is_interactive_tty,
             seat: Some(&seat_meta),
         });
-        if seat_notice.should_print() {
+        if seat_notice.should_print() && !launch_policy.suppress_seat_notice {
             if let Some(notice) = seat_notice.notice() {
                 let _ = writeln!(stderr, "{}", redact_secrets(notice, &[]));
                 let _ = stderr.flush();
@@ -506,6 +564,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             Some(&user_cfg_text),
             env,
         );
+        let _ = write_back_new_codex_runtime_entries(session.user_codex_home(), home);
         hb.stop();
         let spawn_failed = if let Some(err) = res.spawn_error() {
             let _ = writeln!(
