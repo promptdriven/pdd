@@ -1,0 +1,110 @@
+{
+  "entry_path": "prompts/cli/pdd-cli.prompt.md",
+  "initial_world": { "unused": [] },
+  "simulation": {
+    "package.readVersion": "port.write(/unused)",
+    "skills.findSkills": "port.write(/unused)",
+    "diagnostics.pathDiagnostic": "port.write(/unused)",
+    "setup.setupSkills": "port.write(/unused)",
+    "setup.setupProject": "port.write(/unused)",
+    "setup.setupAgentMcp": "port.write(/unused)",
+    "dispatch.prove": "port.write(/unused)",
+    "dispatch.startRun": "port.write(/unused)",
+    "dispatch.requestUptake": "port.write(/unused)",
+    "agents.checkWorkflowAgents": "port.write(/unused)",
+    "origin.resolve": "port.write(/unused)",
+    "credentials.readToken": "port.write(/unused)",
+    "metadata.get": "port.write(/unused)"
+  },
+  "steps": [
+    {
+      "id": "test-help-shows-step",
+      "op": "runPdd",
+      "input": { "argv": ["test", "--help"] },
+      "checks": {
+        "help-shows-step": [
+          ["result", "/stdout", "contains", "--step"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "test-help-all-shows-step",
+      "op": "runPdd",
+      "input": { "argv": ["test", "--help", "--all"] },
+      "checks": {
+        "help-shows-step": [
+          ["result", "/stdout", "contains", "--step STEP_ID"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-step-with-lf",
+      "op": "runPdd",
+      "input": { "argv": ["test", "orders", "--step", "s1", "--lf"] },
+      "checks": {
+        "reject-incompatible-modes": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--step"],
+          ["result", "/exit_code", "=", 2],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-step-with-target-code",
+      "op": "runPdd",
+      "input": { "argv": ["test", "orders", "--step", "s1", "--target", "code"] },
+      "checks": {
+        "reject-incompatible-modes": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--target code"],
+          ["result", "/exit_code", "=", 2],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-step-with-read",
+      "op": "runPdd",
+      "input": { "argv": ["test", "orders", "--step", "s1", "--read"] },
+      "checks": {
+        "reject-incompatible-modes": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--step"],
+          ["result", "/exit_code", "=", 2],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-step-without-target",
+      "op": "runPdd",
+      "input": { "argv": ["test", "--step", "s1"] },
+      "checks": {
+        "reject-incompatible-modes": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "one unambiguous scenario"],
+          ["result", "/exit_code", "=", 2],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-step-with-multiple-targets",
+      "op": "runPdd",
+      "input": { "argv": ["test", "orders", "other", "--step", "s1"] },
+      "checks": {
+        "reject-incompatible-modes": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "one unambiguous scenario"],
+          ["result", "/exit_code", "=", 2],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
+    }
+  ]
+}
