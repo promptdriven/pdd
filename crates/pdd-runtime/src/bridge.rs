@@ -1780,7 +1780,10 @@ mod flag_forwarding_tests {
             },
             ..CheckOptionsExt::default()
         };
-        assert_eq!(run_check_ext(cwd.path(), &["orders".to_string()], &step_blank, &env), 2);
+        assert_eq!(
+            run_check_ext(cwd.path(), &["orders".to_string()], &step_blank, &env),
+            2
+        );
         let step_no_target = CheckOptionsExt {
             base: CheckOptions {
                 steps: vec!["s1".to_string()],
