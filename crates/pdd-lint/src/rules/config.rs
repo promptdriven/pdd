@@ -18,6 +18,44 @@ fn rule_id_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").expect("valid regex"))
 }
 
+fn valid_budget_cost_usd(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let clean = trimmed.strip_prefix('$').unwrap_or(trimmed);
+    if clean.is_empty() {
+        return false;
+    }
+    let (whole_str, frac_str) = match clean.split_once('.') {
+        Some((w, f)) => {
+            if f.contains('.') || f.is_empty() || f.len() > 6 {
+                return false;
+            }
+            (w, f)
+        }
+        None => (clean, ""),
+    };
+    if whole_str.is_empty()
+        || !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(whole) = whole_str.parse::<u64>() else {
+        return false;
+    };
+    let mut frac_micros = 0u64;
+    if !frac_str.is_empty() {
+        let mut padded = frac_str.to_string();
+        while padded.len() < 6 {
+            padded.push('0');
+        }
+        frac_micros = padded.parse::<u64>().unwrap_or(0);
+    }
+    whole
+        .checked_mul(1_000_000)
+        .and_then(|w| w.checked_add(frac_micros))
+        .is_some_and(|m| m > 0 && m <= 10_000_000_000)
+}
+
 fn canonical_rule(id: &str) -> &str {
     match id {
         "compact-scenario-warning" => "patch-null-deletes-key",
@@ -199,6 +237,103 @@ impl ConfigAccumulator {
         }
     }
 
+    fn check_budget_and_telemetry(&mut self, parsed: &Value) {
+        let Some(root_obj) = parsed.as_object() else {
+            return;
+        };
+        if let Some(budget_val) = root_obj.get("budget").filter(|v| !v.is_null()) {
+            match budget_val.as_object() {
+                None => {
+                    self.add_config_error(
+                        "pdd.json",
+                        "\"budget\" in pdd.json must be a JSON object.".to_string(),
+                    );
+                }
+                Some(bobj) => {
+                    for key in bobj.keys() {
+                        if !matches!(
+                            key.as_str(),
+                            "max_tokens" | "max_cost_usd" | "max_consecutive_retries"
+                        ) {
+                            self.add_config_error(
+                                "pdd.json",
+                                format!("Unknown \"budget.{key}\" key in pdd.json."),
+                            );
+                        }
+                    }
+                    if let Some(v) = bobj.get("max_tokens").filter(|v| !v.is_null()) {
+                        if !v.as_u64().is_some_and(|n| (1..=1_000_000_000).contains(&n)) {
+                            self.add_config_error(
+                                "pdd.json",
+                                "\"budget.max_tokens\" in pdd.json must be an integer between 1 and 1000000000.".to_string(),
+                            );
+                        }
+                    }
+                    if let Some(v) = bobj.get("max_cost_usd").filter(|v| !v.is_null()) {
+                        let raw = v
+                            .as_str()
+                            .map(str::to_string)
+                            .or_else(|| v.is_number().then(|| v.to_string()));
+                        if !raw.as_deref().is_some_and(valid_budget_cost_usd) {
+                            self.add_config_error(
+                                "pdd.json",
+                                "\"budget.max_cost_usd\" in pdd.json must be a positive USD amount up to 10000 (at most 6 decimal places).".to_string(),
+                            );
+                        }
+                    }
+                    if let Some(v) = bobj.get("max_consecutive_retries").filter(|v| !v.is_null()) {
+                        if !v.as_u64().is_some_and(|n| (1..=100).contains(&n)) {
+                            self.add_config_error(
+                                "pdd.json",
+                                "\"budget.max_consecutive_retries\" in pdd.json must be an integer between 1 and 100.".to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(tel_val) = root_obj.get("telemetry").filter(|v| !v.is_null()) {
+            match tel_val.as_object() {
+                None => {
+                    self.add_config_error(
+                        "pdd.json",
+                        "\"telemetry\" in pdd.json must be a JSON object.".to_string(),
+                    );
+                }
+                Some(tobj) => {
+                    for key in tobj.keys() {
+                        if !matches!(key.as_str(), "repo_metadata" | "project_id") {
+                            self.add_config_error(
+                                "pdd.json",
+                                format!("Unknown \"telemetry.{key}\" key in pdd.json."),
+                            );
+                        }
+                    }
+                    if let Some(v) = tobj.get("repo_metadata").filter(|v| !v.is_null()) {
+                        if !v.is_boolean() {
+                            self.add_config_error(
+                                "pdd.json",
+                                "\"telemetry.repo_metadata\" in pdd.json must be a boolean."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    if let Some(v) = tobj.get("project_id").filter(|v| !v.is_null()) {
+                        let valid = v.as_str().map(str::trim).is_some_and(|s| {
+                            !s.is_empty() && !s.contains("..") && rule_id_re().is_match(s)
+                        });
+                        if !valid {
+                            self.add_config_error(
+                                "pdd.json",
+                                "\"telemetry.project_id\" in pdd.json must be 1..64 safe identifier characters without '..' or path separators.".to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn add_config_error(&mut self, source_path: &str, detail: String) {
         self.config_errors.push(RawFinding::new(
             source_path,
@@ -342,6 +477,7 @@ pub fn load_project_lint_config_from_value(value: &Value) -> ProjectLintConfig {
         return acc.finalize(false);
     };
     acc.check_verify(value);
+    acc.check_budget_and_telemetry(value);
     let raw_lint = if let Some(inner) = obj.get("lint") {
         acc.merge_ignore(value, "pdd.json");
         if inner.is_null() {
@@ -406,6 +542,7 @@ pub fn load_project_lint_config(root: &Path) -> ProjectLintConfig {
         return acc.finalize(false);
     }
     acc.check_verify(&parsed);
+    acc.check_budget_and_telemetry(&parsed);
     acc.merge_ignore(&parsed, "pdd.json");
     if let Some(lint_val) = parsed.get("lint").filter(|v| !v.is_null()) {
         acc.merge_section(lint_val, "pdd.json");

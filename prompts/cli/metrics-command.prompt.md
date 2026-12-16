@@ -20,7 +20,7 @@ Teams want honest visibility into issue pool size, merge conversion, and post-me
 |---|---|---|---|---|
 | `resolve_machine_metrics_config_path` | `env`, `home` | `string` | — | — |
 | `load_machine_metrics_config` | `env`, `home` | `{ metrics, path, exists }` | `invalid_machine_config` | `resolve_machine_metrics_config_path`, `fs.read_file` |
-| `run_metrics_command` | `options`, `cwd`, `env` | `{ exit_code, stdout, stderr, report? }` | `invalid_options`, `no_repository`, `sources_unavailable` | `load_machine_metrics_config`, `workflow.load`, `git.exec`, `ledger.read`, `github.api`, `metrics-model.resolve_time_window`, `metrics-model.calculate_metrics_report`, `metrics-model.format_metrics_text`, `metrics-model.format_metrics_markdown` |
+| `run_metrics_command` | `options`, `cwd`, `env` | `{ exit_code, stdout, stderr, report? }` | `invalid_options`, `no_repository`, `sources_unavailable` | `load_machine_metrics_config`, `workflow.load`, `git.exec`, `ledger.read`, `github.api`, `metrics-model.resolve_time_window`, `metrics-model.calculate_metrics_report`, `metrics-model.format_metrics_text`, `metrics-model.format_metrics_markdown`, `usage-telemetry.run_usage_command` |
 
 ## External ports
 
@@ -36,6 +36,7 @@ Teams want honest visibility into issue pool size, merge conversion, and post-me
 - [CliConfig](../../contracts/cli.md#cliconfig)
 - [CliOutput](../../contracts/cli.md#clioutput)
 - [Autopilot metrics model](metrics-model.prompt.md)
+- [Runtime usage telemetry summary](usage-telemetry.prompt.md)
 
 </details>
 
@@ -65,7 +66,7 @@ For example: `machine.json` sets `"metrics": { "day_start": "25:00" }`. `load_ma
 
 ### `run_metrics_command`
 
-Resolves target repositories and layered settings, gathers local ledger and GitHub data, calculates the report, and prints a plain terminal table, Markdown (`--markdown`), or indented `pdd.metrics.v1` JSON (`--json`). **CLI flags beat `WORKFLOW.md`, which beats `machine.json`, which beats built-in defaults, and conflicting selectors in the same layer stop with exit `2`.**
+Resolves target repositories and layered settings, gathers local ledger and GitHub data, calculates the report, and prints a plain terminal table, Markdown (`--markdown`), or indented `pdd.metrics.v1` JSON (`--json`). When `--runtime` is passed, it delegates directly to the offline hosted batch telemetry summary (`pdd.usage.v1`, the same rollup as `pdd usage`) without calling GitHub. **CLI flags beat `WORKFLOW.md`, which beats `machine.json`, which beats built-in defaults, and conflicting selectors in the same layer stop with exit `2`.**
 
 Repository resolution works in this order:
 

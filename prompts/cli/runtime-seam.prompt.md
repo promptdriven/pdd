@@ -21,7 +21,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 | `resolve_runtime_client` | `{ env, package_root?, current_exe?, offline: bool }` | [RuntimeBinding](../../contracts/cli.md#runtimebinding) | `runtime_client_missing`, `invalid_override` | `fs.stat`, `npm.install` |
 | `plan_background_refresh` | `{ installed: text, now: int, marker?: text, disabled?: bool, header?: text, versions?: text[], writable?: bool }` | `{ probe: bool, marker: text or null, target: text or null, wait: bool, stderr: text }` | — | — |
 | `resolve_runtime_runner` | `{ env, package_root?, current_exe? }` | `{ runner_path: text, materialized: bool }` | `runner_missing` | `fs.stat`, `fs.write` |
-| `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.preflight_authored_suites`, `story-test-plan.plan`, `story-test-plan.summarize`, `agent-timing-sync.sync_agent_turns` |
+| `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.preflight_authored_suites`, `story-test-plan.plan`, `story-test-plan.summarize`, `agent-timing-sync.sync_agent_turns`, `runtime-telemetry.resolve_repo_metadata`, `runtime-telemetry.resolve_budget_config` |
 | `runtime_origin` | `{ env }` | `{ valid: bool, origin: text }` | `invalid_origin` | — |
 
 ## Shared state
@@ -44,6 +44,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 - [Test ergonomics decision core](test-ergonomics.prompt.md)
 - [Story test plan](story-test-plan.prompt.md)
 - [Agent time upload](agent-timing-sync.prompt.md)
+- [Hosted telemetry metadata and budget circuit-breakers](runtime-telemetry.prompt.md)
 - [RuntimeBinding](../../contracts/cli.md#runtimebinding)
 - [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
 
@@ -158,6 +159,8 @@ When `try_save_case` saves a check for an established Story, it writes grouped S
 When `~/.pdd/runtime` is read-only in a sandbox, the bridge falls back to a private temporary state folder outside the repository. When an explicit `PDD_STATE_DIR` is unwritable, it exits with code `2`.
 
 When `pdd run` opens a hosted session in the browser, it uses `open` on macOS, `cmd /c start` on Windows and `xdg-open` elsewhere. By default `pdd run` opens the hosted session link itself. It opens the website handoff link instead only when `PDD_WEB_ORIGIN` is set to `https://promptdriven.ai`, one of its sub-domains, or a loopback address; any other value is ignored and the session link opens directly. Only the default HTTPS port counts. The handoff link carries the session token, the GitHub `owner/name` and only the story name, never a local path. When the owner ends the session from the website, `pdd run` prints `This session was closed from the website.` and exits `0`; otherwise its exit code is unchanged. Each job submit carries the repository and the story title. The story file is `user_stories/<name>.md` for `tests/<name>.json`, `tests/runtime/<name>.json` and their `.recorded.json` forms, or the seed itself when it is already `user_stories/<scope>/<name>.md`. The title is sent only when that file is inside the repository and is one of the files the job uploads.
+
+When `pdd test` or `pdd run` prepares a hosted request, the bridge resolves optional normalized `repo_slug` and `project_id` metadata via `runtime-telemetry.resolve_repo_metadata` (honoring `--no-repo-metadata`, `PDD_NO_REPO_METADATA=1`, `PDD_TELEMETRY=0|off`, and `pdd.json` `telemetry.repo_metadata: false` with zero local-path leakage) and forwards it to the runner. For `pdd test`, it also merges `--max-tokens`, `--max-cost`, and `--max-consecutive-retries` over `pdd.json` `budget` defaults before starting Node; invalid budget or telemetry configuration exits `2` before starting Node. During execution, the runner's in-process budget circuit-breaker tracks deduplicated token spend, micro-dollar cost, and consecutive retries across responses; once any ceiling is reached, subsequent dispatches are short-circuited locally as HTTP `422` `budget_exceeded` refusals so the batch halts early, records `budget_exceeded` in its summary, and exits `4`.
 
 When a hosted `pdd test` starts, the bridge starts the agent time upload, which reads its logs while the test runs. It gives the runner a marker file name in `PDD_HOSTED_CHECK_MARKER`. The runner creates that file only when the Prompt Interpreter accepts a check submit. After the test, the upload sends only when the marker exists and waits at most `1.5` seconds. It never changes the exit code and never prints anything.
 

@@ -7,6 +7,7 @@ import {
   allowedWebOrigin,
   billingOpenUrl,
   buildHostedEmbedOpenUrl,
+  createBudgetGuardFetch,
   finishTryExit,
   openerCommand,
   slugFromRemote,
@@ -340,4 +341,109 @@ test('a successful hosted check submit leaves the marker for agent timing; nothi
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('withJobContextHeaders sends X-PDD-Project-Id and respects clean metadata opt-out', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pdd-meta-'));
+  try {
+    mkdirSync(join(root, 'user_stories'));
+    writeFileSync(join(root, 'user_stories', 'greet.md'), '# Story: Greet\n');
+    const seen = [];
+    const base = async (url, init) => { seen.push(init.headers ?? {}); return { status: 202 }; };
+    const fetchOn = withJobContextHeaders(base, {
+      cwd: root,
+      env: {},
+      repoMetadata: { enabled: true, repo_slug: 'acme/shop', project_id: 'proj-0123456789abcdef' },
+    });
+    await fetchOn('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
+    assert.equal(seen[0]['X-PDD-Repo-Slug'], 'acme/shop');
+    assert.equal(seen[0]['X-PDD-Project-Id'], 'proj-0123456789abcdef');
+
+    // Explicit opt-out via repoMetadata.enabled === false suppresses all metadata headers
+    const fetchOff = withJobContextHeaders(base, {
+      cwd: root,
+      env: {},
+      repoMetadata: { enabled: false, repo_slug: 'acme/shop', project_id: 'proj-0123456789abcdef' },
+    });
+    await fetchOff('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
+    assert.equal(seen[1]['X-PDD-Repo-Slug'], undefined);
+    assert.equal(seen[1]['X-PDD-Project-Id'], undefined);
+    assert.equal(seen[1]['X-PDD-Story-Title'], undefined);
+
+    // Env opt-out via PDD_NO_REPO_METADATA=1 suppresses all metadata headers
+    const fetchEnvOff = withJobContextHeaders(base, {
+      cwd: root,
+      env: { PDD_NO_REPO_METADATA: '1' },
+      repoMetadata: { enabled: true, repo_slug: 'acme/shop', project_id: 'proj-0123456789abcdef' },
+    });
+    await fetchEnvOff('https://runtime.example/v1/try', { method: 'POST', body: '{}' });
+    assert.equal(seen[2]['X-PDD-Repo-Slug'], undefined);
+    assert.equal(seen[2]['X-PDD-Project-Id'], undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('createBudgetGuardFetch deduplicates polls and halts subsequent checks with 422 budget_exceeded', async () => {
+  let networkCalls = 0;
+  const mockFetch = async (url, init = {}) => {
+    networkCalls += 1;
+    const path = new URL(String(url)).pathname;
+    if (init.method === 'POST' && path === '/v1/check') {
+      return new Response(JSON.stringify({ id: 'req-1', state: 'running' }), {
+        status: 202,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (path === '/v1/runs/req-1') {
+      return new Response(JSON.stringify({
+        id: 'req-1',
+        state: 'passed',
+        usage: { input_tokens: 45000, cached_input_tokens: 0, output_tokens: 5000 },
+      }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  const guard = createBudgetGuardFetch(mockFetch, { max_tokens: 50000 });
+  const r1 = await guard.fetch('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
+  assert.equal(r1.status, 202);
+  // Poll twice: must deduplicate req-1 rather than double-counting to 100k
+  await guard.fetch('https://runtime.example/v1/runs/req-1', { method: 'GET' });
+  await guard.fetch('https://runtime.example/v1/runs/req-1', { method: 'GET' });
+  assert.equal(guard.state().total_tokens, 50000);
+  assert.equal(guard.state().tripped, true);
+  assert.equal(guard.state().outcome, 'budget_exceeded');
+  assert.equal(guard.state().trigger, 'max_tokens');
+
+  const callsBeforeSecondCheck = networkCalls;
+  const r2 = await guard.fetch('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
+  assert.equal(networkCalls, callsBeforeSecondCheck, 'tripped breaker must not hit the network');
+  assert.equal(r2.status, 422);
+  const body = await r2.json();
+  assert.equal(body.error.code, 'budget_exceeded');
+});
+
+test('createBudgetGuardFetch trips on consecutive retryable 429/503 responses and resets on 200', async () => {
+  let step = 0;
+  const statuses = [429, 200, 503, 429];
+  const guard = createBudgetGuardFetch(async () => {
+    const status = statuses[step++] ?? 200;
+    return new Response('{}', { status, headers: { 'content-type': 'application/json' } });
+  }, { max_consecutive_retries: 2 });
+
+  await guard.fetch('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
+  assert.equal(guard.state().tripped, false);
+  await guard.fetch('https://runtime.example/v1/check', { method: 'POST', body: '{}' }); // resets to 0
+  assert.equal(guard.state().consecutive_retries, 0);
+  await guard.fetch('https://runtime.example/v1/check', { method: 'POST', body: '{}' }); // 1
+  assert.equal(guard.state().tripped, false);
+  await guard.fetch('https://runtime.example/v1/check', { method: 'POST', body: '{}' }); // 2 -> trips!
+  assert.equal(guard.state().tripped, true);
+  assert.equal(guard.state().trigger, 'max_consecutive_retries');
+  const blocked = await guard.fetch('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
+  assert.equal(blocked.status, 422);
 });

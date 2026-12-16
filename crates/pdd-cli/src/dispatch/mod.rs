@@ -20,7 +20,7 @@ use crate::dispatch::authoring::{
     dispatch_draw, dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test,
     dispatch_try, dispatch_vector_export,
 };
-use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
+use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics, dispatch_usage};
 use crate::dispatch::ecosystem::{
     current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_install,
     dispatch_jobs, dispatch_mcp, dispatch_setup, dispatch_uninstall, dispatch_update,
@@ -173,6 +173,7 @@ const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "completion",
     "autopilot",
     "metrics",
+    "usage",
     "file-owner",
     "status",
     "init",
@@ -730,6 +731,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "install" => dispatch_install(&plan, opts),
         "accounts" => dispatch_accounts(&plan, opts),
         "metrics" => dispatch_metrics(&plan, opts),
+        "usage" => dispatch_usage(&plan, opts),
         "autopilot" => dispatch_autopilot(&plan, opts),
         _ => {
             write_stderr_safe("Unsupported command in pdd. Run pdd --help.\n");

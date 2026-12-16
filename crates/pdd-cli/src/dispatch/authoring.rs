@@ -59,6 +59,10 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--builds",
     "--resume",
     "--max-total-calls",
+    "--max-tokens",
+    "--max-cost",
+    "--max-consecutive-retries",
+    "--no-repo-metadata",
     "--no-restart-replacement",
     "--request",
 ];
@@ -244,8 +248,13 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         details: has_flag(&plan.options, "--details") || has_flag(&plan.options, "--verbose"),
         json: has_flag(&plan.options, "--json"),
         no_open: has_flag(&plan.options, "--no-open"),
+        no_repo_metadata: has_flag(&plan.options, "--no-repo-metadata"),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         max_total_calls: opt_u64(&plan.options, "--max-total-calls"),
+        max_tokens: opt_u64(&plan.options, "--max-tokens"),
+        max_cost_micros: opt_str(&plan.options, "--max-cost")
+            .and_then(|raw| pdd_runtime::telemetry::parse_cost_usd_to_micros(raw).ok()),
+        max_consecutive_retries: opt_u64(&plan.options, "--max-consecutive-retries"),
         timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
         batch_timeout_secs: opt_minutes_to_secs(&plan.options, "--batch-timeout"),
         maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
@@ -278,6 +287,7 @@ pub fn build_try_options(plan: &ParsedPlan) -> TryOptions {
         maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
         fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_open: has_flag(&plan.options, "--no-open"),
+        no_repo_metadata: has_flag(&plan.options, "--no-repo-metadata"),
         direct: has_flag(&plan.options, "--direct"),
         no_wait: has_flag(&plan.options, "--no-wait"),
         data_file: opt_str(&plan.options, "--data").map(String::from),
@@ -800,6 +810,18 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 2;
     }
 
+    let parsed_max_cost_micros = if let Some(raw_cost) = opt_str(&plan.options, "--max-cost") {
+        match pdd_runtime::telemetry::parse_cost_usd_to_micros(raw_cost) {
+            Ok(micros) => Some(micros),
+            Err(err) => {
+                write_stderr_safe(&format!("{}\n", err.message));
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
+
     if has_flag(&plan.options, "--affected") && has_flag(&plan.options, "--files") {
         let Some(root) = git_root(opts.cwd) else {
             write_stderr_safe("No Git project root is available.\n");
@@ -873,6 +895,9 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     }
 
     let mut check_opts = build_test_check_options(plan);
+    if let Some(micros) = parsed_max_cost_micros {
+        check_opts.max_cost_micros = Some(micros);
+    }
     if let Some(base_ref) = explicit_base {
         match explicit_affected_anchor(opts.cwd, base_ref) {
             Ok(anchor) => check_opts.affected_base_sha = Some(anchor),

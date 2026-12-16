@@ -1,0 +1,84 @@
+{
+  "entry_path": "prompts/cli/usage-telemetry.prompt.md",
+  "steps": [
+    {
+      "id": "rollup-and-rank",
+      "op": "calculate_usage_report",
+      "input": {
+        "scope": "repo",
+        "top": 5,
+        "batches": [
+          {
+            "batch": "20261215-100000-aa01",
+            "worktree_id": "wt-main",
+            "rows": [
+              {
+                "story": "checkout",
+                "state": "passed",
+                "calls": 4,
+                "seconds": 12.0,
+                "input_tokens": 100000,
+                "cached_input_tokens": 80000,
+                "output_tokens": 5000
+              },
+              {
+                "story": "login",
+                "state": "passed",
+                "calls": 1,
+                "seconds": 2.0,
+                "input_tokens": 10000,
+                "cached_input_tokens": 0,
+                "output_tokens": 1000
+              }
+            ]
+          },
+          {
+            "batch": "20261215-110000-bb02",
+            "worktree_id": "wt-feature",
+            "rows": [
+              {
+                "story": "checkout",
+                "state": "refused",
+                "calls": 0,
+                "seconds": 1.0,
+                "input_tokens": 0,
+                "cached_input_tokens": 0,
+                "output_tokens": 0,
+                "refusals": [
+                  {
+                    "code": "budget_exceeded"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "checks": {
+        "summarize-batches": [
+          ["result", "/schema", "=", "pdd.usage.v1"],
+          ["result", "/batches", "=", 2],
+          ["result", "/worktrees_indexed", "=", 2],
+          ["result", "/outcomes/passed", "=", 2],
+          ["result", "/tokens/input_tokens", "=", 110000],
+          ["result", "/tokens/cached_input_tokens", "=", 80000],
+          ["result", "/tokens/output_tokens", "=", 6000],
+          ["result", "/tokens/weighted_tokens", "=", 62000],
+          ["result", "/tokens/estimated_cost_micros", "=", 155000],
+          ["result", "/latency/p50_seconds", "=", 2.0],
+          ["result", "/latency/p95_seconds", "=", 12.0]
+        ],
+        "rank-cost-drivers": [
+          ["result", "/top_stories/0/story", "=", "checkout"],
+          ["result", "/top_stories/0/weighted_tokens", "=", 48000],
+          ["result", "/top_stories/1/story", "=", "login"],
+          ["result", "/top_stories/1/weighted_tokens", "=", 14000]
+        ],
+        "count-budget-exceeded": [
+          ["result", "/outcomes/budget_exceeded", "=", 1],
+          ["result", "/outcomes/refused", "=", 0]
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,108 @@
+{
+  "entry_path": "prompts/cli/runtime-telemetry.prompt.md",
+  "steps": [
+    {
+      "id": "normalize-github-origin",
+      "op": "resolve_repo_metadata",
+      "input": {
+        "origin_url": "git@github.com:acme/shop.git",
+        "opt_out": false
+      },
+      "checks": {
+        "normalize-repo-metadata": [
+          ["result", "/enabled", "=", true],
+          ["result", "/repo_slug", "=", "acme/shop"],
+          ["result", "/project_id", "not_contains", "/"],
+          ["result", "/project_id", "contains", "proj-"]
+        ]
+      }
+    },
+    {
+      "id": "opt-out-metadata",
+      "op": "resolve_repo_metadata",
+      "input": {
+        "origin_url": "git@github.com:acme/shop.git",
+        "opt_out": true
+      },
+      "checks": {
+        "opt-out-repo-metadata": [
+          ["result", "/enabled", "=", false],
+          ["result", "/repo_slug", "=", null],
+          ["result", "/project_id", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "trip-max-tokens",
+      "op": "evaluate_budget_trip",
+      "input": {
+        "limits": {
+          "max_tokens": 50000,
+          "max_cost_micros": 500000,
+          "max_consecutive_retries": 3
+        },
+        "observed": {
+          "total_tokens": 50000,
+          "cost_micros": 100000,
+          "consecutive_retries": 0
+        }
+      },
+      "checks": {
+        "trip-budget-breaker": [
+          ["result", "/tripped", "=", true],
+          ["result", "/outcome", "=", "budget_exceeded"],
+          ["result", "/trigger", "=", "max_tokens"],
+          ["result", "/limit", "=", 50000]
+        ]
+      }
+    },
+    {
+      "id": "trip-max-cost",
+      "op": "evaluate_budget_trip",
+      "input": {
+        "limits": {
+          "max_tokens": 500000,
+          "max_cost_micros": 500000,
+          "max_consecutive_retries": 3
+        },
+        "observed": {
+          "total_tokens": 120000,
+          "cost_micros": 500000,
+          "consecutive_retries": 0
+        }
+      },
+      "checks": {
+        "trip-budget-breaker": [
+          ["result", "/tripped", "=", true],
+          ["result", "/outcome", "=", "budget_exceeded"],
+          ["result", "/trigger", "=", "max_cost"],
+          ["result", "/limit", "=", 500000]
+        ]
+      }
+    },
+    {
+      "id": "trip-retries",
+      "op": "evaluate_budget_trip",
+      "input": {
+        "limits": {
+          "max_tokens": 500000,
+          "max_cost_micros": 500000,
+          "max_consecutive_retries": 3
+        },
+        "observed": {
+          "total_tokens": 1000,
+          "cost_micros": 1000,
+          "consecutive_retries": 3
+        }
+      },
+      "checks": {
+        "trip-budget-breaker": [
+          ["result", "/tripped", "=", true],
+          ["result", "/outcome", "=", "budget_exceeded"],
+          ["result", "/trigger", "=", "max_consecutive_retries"],
+          ["result", "/limit", "=", 3]
+        ]
+      }
+    }
+  ]
+}

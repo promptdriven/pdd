@@ -478,6 +478,7 @@ pub struct ParsedUniversalMetricsArgs {
     pub json_mode: bool,
     pub markdown_mode: bool,
     pub offline: bool,
+    pub runtime: bool,
 }
 
 pub fn has_universal_metrics_flags(argv: &[String]) -> bool {
@@ -496,6 +497,7 @@ pub fn has_universal_metrics_flags(argv: &[String]) -> bool {
                 | "--details"
                 | "--markdown"
                 | "--offline"
+                | "--runtime"
         )
     })
 }
@@ -514,6 +516,7 @@ pub fn parse_universal_metrics_argv(
             "--markdown" => out.markdown_mode = true,
             "--offline" => out.offline = true,
             "--details" => out.details = true,
+            "--runtime" => out.runtime = true,
             "--tz" | "--timezone" | "--day-start" | "--days" | "--weeks" | "--by" | "--window"
             | "--since" | "--until" | "--scope" | "--repo" => {
                 let val = argv
@@ -1163,6 +1166,16 @@ pub fn run_universal_metrics(
     env: &BTreeMap<String, String>,
     now_ms_override: Option<i64>,
 ) -> UniversalMetricsCommandResult {
+    if argv.iter().any(|a| a == "--runtime") {
+        let usage = crate::usage::run_usage_command(argv, cwd, None, env, now_ms_override);
+        return UniversalMetricsCommandResult {
+            exit_code: usage.exit_code,
+            stdout: usage.stdout,
+            stderr: usage.stderr,
+            report: None,
+        };
+    }
+
     let parsed = match parse_universal_metrics_argv(argv) {
         Ok(p) => p,
         Err(err) => {

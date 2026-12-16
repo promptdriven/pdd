@@ -6,6 +6,7 @@ use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_metrics::metrics::universal::run_universal_metrics;
+use pdd_metrics::usage::run_usage_command;
 use pdd_setup::install::tool::find_herdr_binary;
 use serde_json::json;
 
@@ -31,6 +32,33 @@ pub(crate) fn dispatch_metrics(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
         }
     }
     let out = run_universal_metrics(&args, opts.cwd, None, opts.env, None);
+    if !out.stdout.is_empty() {
+        let _ = write_stdout_epipe_safe(&out.stdout);
+    }
+    if !out.stderr.is_empty() {
+        write_stderr_safe(&out.stderr);
+    }
+    out.exit_code
+}
+
+pub(crate) fn dispatch_usage(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let mut args = Vec::new();
+    for (name, val) in &plan.options {
+        match val {
+            OptionValue::Flag => args.push(name.clone()),
+            OptionValue::Text(s) => {
+                args.push(name.clone());
+                args.push(s.clone());
+            }
+            OptionValue::List(items) => {
+                for item in items {
+                    args.push(name.clone());
+                    args.push(item.clone());
+                }
+            }
+        }
+    }
+    let out = run_usage_command(&args, opts.cwd, None, opts.env, None);
     if !out.stdout.is_empty() {
         let _ = write_stdout_epipe_safe(&out.stdout);
     }

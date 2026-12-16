@@ -14,6 +14,22 @@ const CLOSE_LOOKUP_TIMEOUT_MS = 3000;
 const STORY_HEAD_BYTES = 4096;
 
 const SLUG_PART = /^[A-Za-z0-9_.-]{1,100}$/;
+const PROJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function validProjectId(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.includes('..') || !PROJECT_ID_RE.test(s)) return '';
+  return s;
+}
+
+export function isRepoMetadataOptedOut({ env = process.env, repoMetadata = null } = {}) {
+  if (repoMetadata && repoMetadata.enabled === false) return true;
+  const noMeta = String(env?.PDD_NO_REPO_METADATA ?? '').trim().toLowerCase();
+  if (noMeta === '1' || noMeta === 'true' || noMeta === 'yes') return true;
+  const tel = String(env?.PDD_TELEMETRY ?? '').trim().toLowerCase();
+  if (tel === '0' || tel === 'false' || tel === 'off') return true;
+  return false;
+}
 
 /**
  * `owner/name` from a GitHub remote (`https://github.com/o/r`, `git@github.com:o/r`,
@@ -369,12 +385,17 @@ function plainHeaders(headers) {
 
 /**
  * Wrap the runtime fetch so every job submit (`POST /v1/check`, `POST /v1/try`) carries the
- * repository (`X-PDD-Repo-Slug`, `owner/name`) and the story heading (`X-PDD-Story-Title`,
- * percent-encoded). PDD Cloud shows them in Billing and Repos. Other requests pass unchanged.
+ * repository (`X-PDD-Repo-Slug`, `owner/name`), normalized project identifier (`X-PDD-Project-Id`),
+ * and story heading (`X-PDD-Story-Title`, percent-encoded) unless opted out. Other requests pass unchanged.
  */
-export function withJobContextHeaders(fetchFn, { cwd = process.cwd(), env = process.env } = {}) {
+export function withJobContextHeaders(fetchFn, { cwd = process.cwd(), env = process.env, repoMetadata = null } = {}) {
   let repoRoot = null;
   let repoSlug = null;
+  const optedOut = isRepoMetadataOptedOut({ env, repoMetadata });
+  const preNormalizedSlug = repoMetadata?.repo_slug
+    ? slugFromRemote(`https://github.com/${String(repoMetadata.repo_slug)}`)
+    : '';
+  const preNormalizedProjectId = validProjectId(repoMetadata?.project_id);
   // Files each uploaded source holds, by its `source_sha256`.
   const uploads = new Map();
   return async (url, init = {}) => {
@@ -383,32 +404,35 @@ export function withJobContextHeaders(fetchFn, { cwd = process.cwd(), env = proc
       const method = String(init?.method || 'GET').toUpperCase();
       const path = new URL(String(url)).pathname;
       isCheckSubmit = method === 'POST' && path === '/v1/check';
-      if (method === 'POST' && path === '/v1/trees') {
-        const tree = JSON.parse(await bodyText(init.body) || '{}');
-        if (typeof tree?.source_sha256 === 'string' && tree.files && typeof tree.files === 'object') {
-          uploads.set(tree.source_sha256, new Set(Object.keys(tree.files).map((p) => p.replace(/^\.\/+/, ''))));
+      if (!optedOut) {
+        if (method === 'POST' && path === '/v1/trees') {
+          const tree = JSON.parse(await bodyText(init.body) || '{}');
+          if (typeof tree?.source_sha256 === 'string' && tree.files && typeof tree.files === 'object') {
+            uploads.set(tree.source_sha256, new Set(Object.keys(tree.files).map((p) => p.replace(/^\.\/+/, ''))));
+          }
+        } else if (method === 'POST' && path === '/v1/sources') {
+          const sha = headerValue(init.headers, 'x-source-sha256');
+          const bytes = await bodyBytes(init.body);
+          if (sha && bytes) uploads.set(String(sha), tarPaths(bytes));
         }
-      } else if (method === 'POST' && path === '/v1/sources') {
-        const sha = headerValue(init.headers, 'x-source-sha256');
-        const bytes = await bodyBytes(init.body);
-        if (sha && bytes) uploads.set(String(sha), tarPaths(bytes));
-      }
-      if (method === 'POST' && (path === '/v1/check' || path === '/v1/try')) {
-        repoRoot ??= gitTopLevel(cwd);
-        repoSlug ??= detectRepoSlug(cwd);
-        const request = await readSubmitRequest(init.body);
-        const scenario = request?.scenario ?? request?.seed;
-        const storyPath = storyPathForScenario(scenario);
-        // The title goes only with a story file this job really uploads.
-        let uploaded = null;
-        const inline = init.body && typeof init.body.get === 'function' ? init.body.get('source') : null;
-        if (inline) uploaded = tarPaths((await bodyBytes(inline)) ?? new Uint8Array());
-        else if (typeof request?.source_sha256 === 'string') uploaded = uploads.get(request.source_sha256) ?? null;
-        const title = storyPath && uploaded?.has(storyPath) ? storyTitleForScenario(repoRoot, scenario) : '';
-        const headers = plainHeaders(init.headers);
-        if (repoSlug) headers['X-PDD-Repo-Slug'] = repoSlug;
-        if (title) headers['X-PDD-Story-Title'] = encodeURIComponent(title);
-        init = { ...init, headers };
+        if (method === 'POST' && (path === '/v1/check' || path === '/v1/try')) {
+          repoRoot ??= gitTopLevel(cwd);
+          repoSlug ??= preNormalizedSlug || detectRepoSlug(cwd);
+          const request = await readSubmitRequest(init.body);
+          const scenario = request?.scenario ?? request?.seed;
+          const storyPath = storyPathForScenario(scenario);
+          // The title goes only with a story file this job really uploads.
+          let uploaded = null;
+          const inline = init.body && typeof init.body.get === 'function' ? init.body.get('source') : null;
+          if (inline) uploaded = tarPaths((await bodyBytes(inline)) ?? new Uint8Array());
+          else if (typeof request?.source_sha256 === 'string') uploaded = uploads.get(request.source_sha256) ?? null;
+          const title = storyPath && uploaded?.has(storyPath) ? storyTitleForScenario(repoRoot, scenario) : '';
+          const headers = plainHeaders(init.headers);
+          if (repoSlug) headers['X-PDD-Repo-Slug'] = repoSlug;
+          if (preNormalizedProjectId) headers['X-PDD-Project-Id'] = preNormalizedProjectId;
+          if (title) headers['X-PDD-Story-Title'] = encodeURIComponent(title);
+          init = { ...init, headers };
+        }
       }
     } catch {}
     const response = await fetchFn(url, init);
@@ -416,6 +440,214 @@ export function withJobContextHeaders(fetchFn, { cwd = process.cwd(), env = proc
       markHostedCheck(env);
     }
     return response;
+  };
+}
+
+function estimateCallCostMicros(inputTokens, cachedInputTokens, outputTokens, tier = 'primary') {
+  const inp = BigInt(Math.max(0, Math.trunc(Number(inputTokens) || 0)));
+  const rawCached = BigInt(Math.max(0, Math.trunc(Number(cachedInputTokens) || 0)));
+  const cached = rawCached > inp ? inp : rawCached;
+  const uncached = inp - cached;
+  const out = BigInt(Math.max(0, Math.trunc(Number(outputTokens) || 0)));
+  const isFast = String(tier || '').trim().toLowerCase() === 'fast';
+  const rUncached = isFast ? 400_000n : 2_500_000n;
+  const rCached = isFast ? 40_000n : 250_000n;
+  const rOut = isFast ? 1_600_000n : 10_000_000n;
+  const micros = (uncached * rUncached + cached * rCached + out * rOut + 500_000n) / 1_000_000n;
+  return Number(micros);
+}
+
+function nonNegInt(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.trunc(value);
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value.trim());
+  return null;
+}
+
+function extractUsageSample(doc, headers) {
+  const callsList = doc?.usage?.model_usage?.calls
+    ?? doc?.model_usage?.calls
+    ?? doc?.result?.model_usage?.calls
+    ?? null;
+  if (Array.isArray(callsList) && callsList.length > 0) {
+    let totalTokens = 0;
+    let costMicros = 0;
+    for (const c of callsList) {
+      if (!c || typeof c !== 'object') continue;
+      const inp = nonNegInt(c.input_tokens) ?? 0;
+      const cached = nonNegInt(c.cached_input_tokens) ?? 0;
+      const out = nonNegInt(c.output_tokens) ?? 0;
+      totalTokens += inp + out;
+      costMicros += estimateCallCostMicros(inp, cached, out, c.tier);
+    }
+    if (totalTokens > 0 || costMicros > 0) return { totalTokens, costMicros };
+  }
+  const usage = doc?.usage ?? doc?.token_usage ?? doc?.result?.usage ?? doc?.result?.token_usage ?? null;
+  const inp = nonNegInt(usage?.input_tokens) ?? nonNegInt(headerValue(headers, 'x-pdd-input-tokens'));
+  const cached = nonNegInt(usage?.cached_input_tokens) ?? nonNegInt(headerValue(headers, 'x-pdd-cached-input-tokens')) ?? 0;
+  const out = nonNegInt(usage?.output_tokens) ?? nonNegInt(headerValue(headers, 'x-pdd-output-tokens')) ?? 0;
+  if (inp === null && out === 0) return null;
+  const safeIn = inp ?? 0;
+  return {
+    totalTokens: safeIn + out,
+    costMicros: estimateCallCostMicros(safeIn, cached, out, 'primary'),
+  };
+}
+
+/**
+ * In-process per-run budget circuit-breaker wrapping `ports.fetch`.
+ * Tracks deduplicated tokens, estimated micro-dollar cost, and consecutive retries.
+ * Once tripped, short-circuits subsequent job dispatches locally with HTTP 422 `budget_exceeded`.
+ */
+export function createBudgetGuardFetch(fetchFn, limits = null) {
+  const maxTokens = nonNegInt(limits?.max_tokens);
+  const maxCostMicros = nonNegInt(limits?.max_cost_micros);
+  const maxRetries = nonNegInt(limits?.max_consecutive_retries);
+  const active = Boolean((maxTokens && maxTokens > 0) || (maxCostMicros && maxCostMicros > 0) || (maxRetries && maxRetries > 0));
+  if (!active) {
+    return {
+      fetch: fetchFn,
+      state: () => ({ tripped: false, outcome: 'ok', total_tokens: 0, cost_micros: 0, consecutive_retries: 0 }),
+    };
+  }
+
+  const byRequest = new Map();
+  let anonymousSeq = 0;
+  let consecutiveRetries = 0;
+  let trip = null;
+
+  const totals = () => {
+    let totalTokens = 0;
+    let costMicros = 0;
+    for (const entry of byRequest.values()) {
+      totalTokens += entry.totalTokens;
+      costMicros += entry.costMicros;
+    }
+    return { totalTokens, costMicros };
+  };
+
+  const evaluate = () => {
+    if (trip) return trip;
+    const { totalTokens, costMicros } = totals();
+    if (maxTokens && totalTokens >= maxTokens) {
+      trip = {
+        tripped: true,
+        outcome: 'budget_exceeded',
+        trigger: 'max_tokens',
+        limit: maxTokens,
+        observed: totalTokens,
+        message: `Budget circuit-breaker tripped (budget_exceeded): observed ${totalTokens} tokens reached --max-tokens limit of ${maxTokens}.`,
+      };
+    } else if (maxCostMicros && costMicros >= maxCostMicros) {
+      trip = {
+        tripped: true,
+        outcome: 'budget_exceeded',
+        trigger: 'max_cost',
+        limit: maxCostMicros,
+        observed: costMicros,
+        message: `Budget circuit-breaker tripped (budget_exceeded): estimated cost $${(costMicros / 1_000_000).toFixed(4)} reached --max-cost limit of $${(maxCostMicros / 1_000_000).toFixed(4)}.`,
+      };
+    } else if (maxRetries && consecutiveRetries >= maxRetries) {
+      trip = {
+        tripped: true,
+        outcome: 'budget_exceeded',
+        trigger: 'max_consecutive_retries',
+        limit: maxRetries,
+        observed: consecutiveRetries,
+        message: `Budget circuit-breaker tripped (budget_exceeded): ${consecutiveRetries} consecutive retry responses reached limit of ${maxRetries}.`,
+      };
+    }
+    return trip;
+  };
+
+  const guardedFetch = async (url, init = {}) => {
+    let method = 'GET';
+    let pathname = '';
+    try {
+      method = String(init?.method || 'GET').toUpperCase();
+      pathname = new URL(String(url)).pathname;
+    } catch {}
+
+    const isJobSubmit = method === 'POST' && (
+      pathname === '/v1/check'
+      || pathname === '/v1/try'
+      || /^\/v1\/try\/[^/]+\/call$/.test(pathname)
+    );
+
+    const activeTrip = evaluate();
+    const isRunPoll = /^\/v1\/runs\/[^/]+$/.test(pathname);
+    if (activeTrip && (isJobSubmit || (activeTrip.trigger === 'max_consecutive_retries' && isRunPoll))) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 'budget_exceeded',
+            section: 'budget',
+            message: activeTrip.message,
+            reason: activeTrip.message,
+            hint: 'Raise --max-tokens / --max-cost / --max-consecutive-retries or pdd.json budget limits to continue.',
+            details: {
+              outcome: 'budget_exceeded',
+              trigger: activeTrip.trigger,
+              limit: activeTrip.limit,
+              observed: activeTrip.observed,
+            },
+          },
+        }),
+        { status: 422, headers: { 'content-type': 'application/json' } },
+      );
+    }
+
+    if (isJobSubmit) {
+      const headers = plainHeaders(init.headers);
+      if (maxTokens) headers['X-PDD-Max-Tokens'] = String(maxTokens);
+      if (maxCostMicros) headers['X-PDD-Max-Cost-Micros'] = String(maxCostMicros);
+      init = { ...init, headers };
+    }
+
+    const response = await fetchFn(url, init);
+    const isTrackedEndpoint = isJobSubmit || /^\/v1\/runs\/[^/]+$/.test(pathname);
+    if (isTrackedEndpoint && response) {
+      if (response.status === 429 || response.status === 503) {
+        consecutiveRetries += 1;
+        evaluate();
+      } else if (response.status === 200 || response.status === 202) {
+        consecutiveRetries = 0;
+        let doc = null;
+        try {
+          const ct = String(headerValue(response.headers, 'content-type') || '').toLowerCase();
+          if (ct.includes('application/json') && typeof response.clone === 'function') {
+            doc = await response.clone().json();
+          }
+        } catch {}
+        const sample = extractUsageSample(doc, response.headers);
+        if (sample) {
+          const runMatch = pathname.match(/^\/v1\/runs\/([^/]+)$/);
+          const key = String(doc?.requestId ?? doc?.request_id ?? doc?.id ?? runMatch?.[1] ?? `anon-${++anonymousSeq}`);
+          const prev = byRequest.get(key);
+          byRequest.set(key, {
+            totalTokens: Math.max(prev?.totalTokens ?? 0, sample.totalTokens),
+            costMicros: Math.max(prev?.costMicros ?? 0, sample.costMicros),
+          });
+        }
+        evaluate();
+      }
+    }
+    return response;
+  };
+
+  return {
+    fetch: guardedFetch,
+    state: () => {
+      const { totalTokens, costMicros } = totals();
+      const t = evaluate();
+      return {
+        tripped: Boolean(t),
+        outcome: t ? 'budget_exceeded' : 'ok',
+        ...(t ? { trigger: t.trigger, limit: t.limit, observed: t.observed, message: t.message } : {}),
+        total_tokens: totalTokens,
+        cost_micros: costMicros,
+        consecutive_retries: consecutiveRetries,
+      };
+    },
   };
 }
 

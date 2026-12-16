@@ -68,6 +68,10 @@ pub struct CheckOptions {
     pub no_open: bool,
     pub max_calls: Option<u64>,
     pub max_total_calls: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub max_cost_micros: Option<u64>,
+    pub max_consecutive_retries: Option<u64>,
+    pub no_repo_metadata: bool,
     pub timeout_secs: Option<u64>,
     pub batch_timeout_secs: Option<u64>,
     pub maintenance_timeout_secs: Option<u64>,
@@ -110,6 +114,7 @@ pub struct TryOptions {
     pub maintenance_timeout_secs: Option<u64>,
     pub fail_fast: bool,
     pub no_open: bool,
+    pub no_repo_metadata: bool,
     pub direct: bool,
     pub no_wait: bool,
     pub data_file: Option<String>,
@@ -1071,6 +1076,38 @@ fn run_check_command(
         write_err(LF_CACHE_RESET_UNSUPPORTED);
         return 2;
     }
+    let config_root = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let project_cfg = match crate::telemetry::load_project_runtime_config(&config_root) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            write_err(&format!("{}\n", err.message));
+            return 2;
+        }
+    };
+    let budget = match crate::telemetry::resolve_budget_config(
+        ext.base.max_tokens,
+        ext.base.max_cost_micros,
+        ext.base.max_consecutive_retries,
+        Some(&project_cfg.budget),
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            write_err(&format!("{}\n", err.message));
+            return 2;
+        }
+    };
+    let repo_metadata = match crate::telemetry::resolve_repo_metadata_for_workspace(
+        cwd,
+        env,
+        ext.base.no_repo_metadata,
+        &project_cfg.telemetry,
+    ) {
+        Ok(m) => m,
+        Err(err) => {
+            write_err(&format!("{}\n", err.message));
+            return 2;
+        }
+    };
     let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
@@ -1229,6 +1266,8 @@ fn run_check_command(
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
+        "repo_metadata": repo_metadata,
+        "budget": budget,
     });
     // Agent timing reads its logs while the test runs, and sends them only if the runner
     // really submitted a hosted check (it creates the marker file then).
@@ -1317,6 +1356,26 @@ pub fn run_try_ext(
         write_err("--product runs the product map; omit prompt files.\n");
         return 2;
     }
+    let config_root = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let project_cfg = match crate::telemetry::load_project_runtime_config(&config_root) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            write_err(&format!("{}\n", err.message));
+            return 2;
+        }
+    };
+    let repo_metadata = match crate::telemetry::resolve_repo_metadata_for_workspace(
+        cwd,
+        env,
+        ext.base.no_repo_metadata,
+        &project_cfg.telemetry,
+    ) {
+        Ok(m) => m,
+        Err(err) => {
+            write_err(&format!("{}\n", err.message));
+            return 2;
+        }
+    };
     let bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
@@ -1333,6 +1392,7 @@ pub fn run_try_ext(
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
+        "repo_metadata": repo_metadata,
     });
     let interactive_door =
         (ext.base.cli || ext.base.shell) && io::IsTerminal::is_terminal(&io::stdin());

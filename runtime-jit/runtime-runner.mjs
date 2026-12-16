@@ -19,6 +19,7 @@ const TRY_DOORS_URL = pathToFileURL(join(HERE, 'try-doors.mjs')).href;
 import {
   billingOpenUrl,
   buildHostedEmbedOpenUrl,
+  createBudgetGuardFetch,
   detectRepoSlug,
   finishTryExit,
   openerCommand,
@@ -1264,6 +1265,8 @@ export function buildHostPorts({
   payloadOptions = null,
   payloadCwd = null,
   payloadTargetLabel = '',
+  repoMetadata = null,
+  budget = null,
 } = {}) {
   const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const folders = value => value.split('/').slice(0, -1);
@@ -1396,13 +1399,19 @@ export function buildHostPorts({
   const outputPort = stream => typeof terminalOutput === 'boolean'
     ? { isTTY: terminalOutput, write: stream.write.bind(stream) }
     : stream;
+  const contextFetch = withJobContextHeaders(
+    createHintAwareFetch({ activeVersion, env }),
+    { cwd: payloadCwd || process.cwd(), env, repoMetadata },
+  );
+  const budgetGuard = createBudgetGuardFetch(contextFetch, budget);
   const basePorts = {
     env,
     stdout: outputPort(process.stdout),
     stderr: outputPort(process.stderr),
     gh: createGhPort(env),
     clientVersion: pkgVersion,
-    fetch: withJobContextHeaders(createHintAwareFetch({ activeVersion, env }), { cwd: payloadCwd || process.cwd(), env }),
+    fetch: budgetGuard.fetch,
+    budgetGuard,
     isStoryPath,
     hasAcceptance,
     expectedTestPath,
@@ -1697,6 +1706,8 @@ async function main() {
     payloadOptions: payload.options ?? null,
     payloadCwd: payload.cwd ?? process.cwd(),
     payloadTargetLabel: Array.isArray(payload.words) && payload.words[0] ? storyLabel(payload.words[0]) : '',
+    repoMetadata: payload.repo_metadata ?? null,
+    budget: payload.budget ?? null,
   });
 
   if (command === 'check') {
@@ -1720,6 +1731,29 @@ async function main() {
     const names = payload.criterion_names ?? {};
     if (options['--json'] || Object.keys(names).length) {
       ports.stdout = namedCriterionOutput(mod, names, options['--json'], ports.stdout, env);
+    }
+    if (options['--json'] && ports.budgetGuard) {
+      const innerStdout = ports.stdout;
+      const parse = mod.parseScenarioJson ?? JSON.parse;
+      const stringify = mod.stringifyScenarioJson ?? JSON.stringify;
+      ports.stdout = {
+        isTTY: innerStdout.isTTY,
+        write(chunk, ...args) {
+          const bState = ports.budgetGuard.state();
+          if (bState?.tripped) {
+            try {
+              const report = parse(String(chunk));
+              if (report && typeof report === 'object') {
+                report.budget_exceeded = true;
+                report.budget = bState;
+                if (report.exit_code === 0) report.exit_code = 4;
+                return innerStdout.write(stringify(report) + '\n', ...args);
+              }
+            } catch { /* fall through */ }
+          }
+          return innerStdout.write(chunk, ...args);
+        },
+      };
     }
     let storyRows;
     if (payload.report_story_results) {
@@ -1759,12 +1793,20 @@ async function main() {
       },
       ports,
     );
-    if (code === 0 && passedTests.length) {
+    let finalCode = typeof code === 'number' ? code : 0;
+    const budgetState = ports.budgetGuard?.state?.();
+    if (budgetState?.tripped) {
+      if (!options['--json'] && budgetState.message) {
+        process.stderr.write(`${budgetState.message}\n`);
+      }
+      if (finalCode === 0) finalCode = 4;
+    }
+    if (finalCode === 0 && passedTests.length) {
       try { writeFileSync(payload.verification_receipt, JSON.stringify(passedTests)); }
       catch { process.stderr.write('Warning: could not collect verification evidence for this check.\n'); }
     }
     if (storyRows) process.stderr.write(`pdd: internal Story results ${JSON.stringify(storyRows)}\n`);
-    return typeof code === 'number' ? code : 0;
+    return finalCode;
   }
 
   if (command === 'request') {
