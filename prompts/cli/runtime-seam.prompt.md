@@ -153,6 +153,7 @@ The hosted request includes the selected scenarios as in-memory `prompt-runtime.
 When `try_save_case` saves a check for an established Story, it writes grouped Short JSON using the criterion name the author selected. Read the current Story for each save, including promises with no check yet and edits made since MCP started. Ask for a name when it is missing or ambiguous. A draft can propose a new Story criterion with its checks for review. Saving a test does not silently choose a criterion, introduce copied criteria or hashes, or change an approved Story.
 
 - A check `--fresh` goes to the runtime client as `--cache-clear`, which clears `.pdd/cache/test/` and asks for `fresh: true`.
+- Repeatable `--step STEP_ID` requires exactly one scenario or Story target (`words.len() == 1`), compiles only the selected scenario into the in-memory overlay (skipping whole-Story coverage refusals so unselected steps' criteria do not block diagnostic iteration), and forwards every requested non-blank step ID in order to `@promptdriven/runtime-client` as `--step` (array of strings) while preserving call limits (`--max-calls`, `--max-total-calls`) and disabling local pass-cache reads and writes (`cache: false`). It never rewrites a diagnostic subset result into a whole-Story pass, never uses the explicit-file partial-to-zero override, and never writes `.pdd/records/` verification evidence.
 - `--lf` with `--fresh` or `--cache-clear` exits `2` before Node starts, because clearing the cache would drop `--lf` without a word.
 - `--retry-unresolved` exits `2` before Node starts, because the runtime client would run every Story again.
 - `--serve PORT` accepts `0` to `65535` and forwards the port as text, so `"0"` asks for a free port. A bare `--serve` forwards `true`, and the runtime client then uses `8080`.
@@ -164,7 +165,7 @@ When `pdd run` opens a hosted session in the browser, it uses `open` on macOS, `
 
 When a hosted `pdd test` starts, the bridge starts the agent time upload, which reads its logs while the test runs. It gives the runner a marker file name in `PDD_HOSTED_CHECK_MARKER`. The runner creates that file only when the Prompt Interpreter accepts a check submit. After the test, the upload sends only when the marker exists and waits at most `1.5` seconds. It never changes the exit code and never prints anything.
 
-After an ordinary hosted `pdd test` batch passes, save eligible verification records with scope `prompt` for prompts with complete passing Story coverage. Reused passing results count when their inputs match. `--lf`, `--request`, `--live-local`, read-only routes, and plans leave records alone.
+After an ordinary hosted `pdd test` batch passes, save eligible verification records with scope `prompt` for prompts with complete passing Story coverage. Reused passing results count when their inputs match. `--step`, `--lf`, `--request`, `--live-local`, read-only routes, and plans leave records alone.
 
 Exit codes follow one fixed scale: `0` pass, `1` failed, `2` usage, `3` unresolved or not proved, `4` refusal, and `5` auth or runtime unavailable.
 

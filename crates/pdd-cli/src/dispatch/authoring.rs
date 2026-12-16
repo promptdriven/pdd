@@ -26,7 +26,8 @@ use pdd_runtime::{
     is_valid_uuid, run_blind_build, run_check, run_check_ext, run_compiled_test_with_verbose,
     run_request_mode, run_target_both, run_try_ext, BlindBuildOptions, CheckOptions,
     CheckOptionsExt, LiveLocalOptions, ServeOptions, TargetBothOptions, TryOptions, TryOptionsExt,
-    LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
+    LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED, STEP_MODE_UNSUPPORTED,
+    STEP_TARGET_REQUIRED,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -62,6 +63,7 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--max-total-calls",
     "--no-restart-replacement",
     "--request",
+    "--step",
 ];
 
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
@@ -87,6 +89,7 @@ const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
     "--lf",
     "--cache-clear",
     "--request",
+    "--step",
 ];
 
 const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
@@ -191,6 +194,14 @@ fn opt_str<'a>(options: &'a BTreeMap<String, OptionValue>, key: &str) -> Option<
     options.get(key).and_then(OptionValue::as_str)
 }
 
+fn opt_list(options: &BTreeMap<String, OptionValue>, key: &str) -> Vec<String> {
+    match options.get(key) {
+        Some(OptionValue::List(items)) => items.clone(),
+        Some(OptionValue::Text(item)) => vec![item.clone()],
+        _ => Vec::new(),
+    }
+}
+
 fn opt_u64(options: &BTreeMap<String, OptionValue>, key: &str) -> Option<u64> {
     opt_str(options, key).and_then(|s| s.parse::<u64>().ok())
 }
@@ -252,6 +263,7 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
         fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_restart_replacement: has_flag(&plan.options, "--no-restart-replacement"),
+        steps: opt_list(&plan.options, "--step"),
         poll_ms: None,
     }
 }
@@ -563,6 +575,43 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     {
         write_stderr_safe(LF_CACHE_RESET_UNSUPPORTED);
         return 2;
+    }
+
+    if plan.options.contains_key("--step") {
+        if [
+            "--lf",
+            "--fresh",
+            "--cache-clear",
+            "--affected",
+            "--base",
+            "--journeys",
+            "--read",
+            "--retry",
+            "--reconcile",
+            "--reconcile-stale",
+            "--files",
+            "--explain-bindings",
+        ]
+        .iter()
+        .any(|flag| plan.options.contains_key(*flag))
+        {
+            write_stderr_safe(STEP_MODE_UNSUPPORTED);
+            return 2;
+        }
+        // Only enforce single target after mode-specific guards (--target, --blind-build,
+        // --screen, --request, --live-local) are ruled out so mode-specific errors stay clear.
+        let is_other_mode = plan.options.contains_key("--target")
+            || plan.options.contains_key("--blind-build")
+            || plan.options.contains_key("--screen")
+            || plan.options.contains_key("--drawing")
+            || plan.options.contains_key("--look")
+            || plan.options.contains_key("--full-page")
+            || plan.options.contains_key("--request")
+            || plan.options.contains_key("--live-local");
+        if !is_other_mode && plan.operands.len() != 1 {
+            write_stderr_safe(STEP_TARGET_REQUIRED);
+            return 2;
+        }
     }
 
     let explicit_base = opt_str(&plan.options, "--base");

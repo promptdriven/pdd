@@ -50,6 +50,12 @@ pub const RETRY_UNRESOLVED_UNSUPPORTED: &str = "pdd test --retry-unresolved is n
 /// `pdd test --lf` with `--fresh` or `--cache-clear` fails closed: both clear the test cache that
 /// `--lf` reads, so the runtime client would drop `--lf` and run the normal selection.
 pub const LF_CACHE_RESET_UNSUPPORTED: &str = "pdd test --lf cannot be combined with --fresh or --cache-clear: both clear the test cache that --lf reads. Run `pdd test --lf` for the last failures or `pdd test --cache-clear` for fresh checks.\n";
+/// `pdd test --step` is strictly for an ordinary new hosted diagnostic subset run.
+pub const STEP_MODE_UNSUPPORTED: &str =
+    "--step accepts an ordinary new test selection; start a fresh selected pdd test.\n";
+/// `pdd test --step` requires exactly one scenario or Story operand.
+pub const STEP_TARGET_REQUIRED: &str =
+    "Diagnostic --step selection requires one unambiguous scenario or Story target.\n";
 const EXE_ANCESTOR_LEVELS: usize = 8;
 
 #[derive(Debug, Clone, Default)]
@@ -79,6 +85,7 @@ pub struct CheckOptions {
     pub maintenance_timeout_secs: Option<u64>,
     pub fail_fast: bool,
     pub no_restart_replacement: bool,
+    pub steps: Vec<String>,
     pub poll_ms: Option<u64>,
 }
 
@@ -471,6 +478,12 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     }
     if o.no_restart_replacement {
         map.insert("--no-restart-replacement".to_string(), Value::Bool(true));
+    }
+    if !o.steps.is_empty() {
+        map.insert(
+            "--step".to_string(),
+            Value::Array(o.steps.iter().cloned().map(Value::String).collect()),
+        );
     }
     if ext.live_local.enabled {
         map.insert("--live-local".to_string(), Value::Bool(true));
@@ -1083,6 +1096,37 @@ fn run_check_command(
         write_err(LF_CACHE_RESET_UNSUPPORTED);
         return 2;
     }
+    if !ext.base.steps.is_empty() {
+        if ext.base.steps.iter().any(|s| s.trim().is_empty()) {
+            write_err("--step needs one or more nonblank step IDs.\n");
+            return 2;
+        }
+        let o = &ext.base;
+        if o.lint_only
+            || o.local_only
+            || o.remote
+            || o.affected
+            || o.affected_base_sha.is_some()
+            || o.journeys.is_some()
+            || o.files
+            || o.explain_bindings
+            || o.read.is_some()
+            || o.retry.is_some()
+            || o.reconcile.is_some()
+            || o.reconcile_stale
+            || o.last_failed
+            || o.fresh
+            || o.cache_clear
+            || ext.live_local.enabled
+        {
+            write_err(STEP_MODE_UNSUPPORTED);
+            return 2;
+        }
+        if words.len() != 1 {
+            write_err(STEP_TARGET_REQUIRED);
+            return 2;
+        }
+    }
     let (policy_root, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
         Ok(loaded) => loaded,
         Err(err) => return write_runtime_scope_error(&err, ext.base.json),
@@ -1116,7 +1160,7 @@ fn run_check_command(
             final_words.push(w);
         }
     }
-    let cache = !ext.base.fresh;
+    let cache = !ext.base.fresh && ext.base.steps.is_empty();
     let mut compiled_scenarios = Map::new();
     let mut criterion_names = BTreeMap::new();
     if let Some(root) = git_root(cwd) {
@@ -1130,7 +1174,9 @@ fn run_check_command(
             let normalized = normalize_selection_words(&final_words, cwd, &root, &found);
             let selection = select_tests(&found, &normalized);
             let selected: Vec<_> = selection.selected().iter().collect();
+            let is_step = !ext.base.steps.is_empty();
             let ordinary = ![
+                "--step",
                 "--lf",
                 "--retry",
                 "--request",
@@ -1150,7 +1196,7 @@ fn run_check_command(
             let all: Vec<_> = found.tests().iter().collect();
             let plan = plan(
                 &found,
-                if ordinary { &selected } else { &all },
+                if ordinary || is_step { &selected } else { &all },
                 PlanOptions {
                     include_documents: true,
                     explicit_file: ordinary
@@ -1713,6 +1759,24 @@ mod flag_forwarding_tests {
     }
 
     #[test]
+    fn check_step_is_forwarded_as_string_array_and_skips_verification() {
+        let ext = CheckOptionsExt {
+            base: CheckOptions {
+                steps: vec!["s1".to_string(), "s2".to_string()],
+                max_calls: Some(5),
+                max_total_calls: Some(12),
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        let (map, _) = build_check_options_json(&ext);
+        assert_eq!(map.get("--step"), Some(&json!(["s1", "s2"])));
+        assert_eq!(map.get("--max-calls"), Some(&json!(5)));
+        assert_eq!(map.get("--max-total-calls"), Some(&json!(12)));
+        assert!(!verification::is_verification(&ext));
+    }
+
+    #[test]
     fn check_no_open_is_forwarded_only_when_requested() {
         let mut ext = CheckOptionsExt::default();
         assert!(!build_check_options_json(&ext).0.contains_key("--no-open"));
@@ -1765,6 +1829,43 @@ mod flag_forwarding_tests {
             ..CheckOptionsExt::default()
         };
         assert_eq!(run_check_ext(cwd.path(), &[], &retry_unresolved, &env), 2);
+        let step_with_lf = CheckOptionsExt {
+            base: CheckOptions {
+                steps: vec!["s1".to_string()],
+                last_failed: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        assert_eq!(run_check_ext(cwd.path(), &[], &step_with_lf, &env), 2);
+        let step_blank = CheckOptionsExt {
+            base: CheckOptions {
+                steps: vec!["   ".to_string()],
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        assert_eq!(
+            run_check_ext(cwd.path(), &["orders".to_string()], &step_blank, &env),
+            2
+        );
+        let step_no_target = CheckOptionsExt {
+            base: CheckOptions {
+                steps: vec!["s1".to_string()],
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        assert_eq!(run_check_ext(cwd.path(), &[], &step_no_target, &env), 2);
+        assert_eq!(
+            run_check_ext(
+                cwd.path(),
+                &["a".to_string(), "b".to_string()],
+                &step_no_target,
+                &env
+            ),
+            2
+        );
     }
 
     #[test]
