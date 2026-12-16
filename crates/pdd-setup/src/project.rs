@@ -11,6 +11,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 mod global_file;
+#[cfg(windows)]
+pub(crate) use global_file::global_instruction_owned_by_user;
 
 const START: &str = "<!-- pdd:start -->";
 const END: &str = "<!-- pdd:end -->";

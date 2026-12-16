@@ -41,8 +41,9 @@ fn skip_label(kind: &str) -> &'static str {
 
 pub type GithubFetchFn<'a> = &'a dyn Fn(&str) -> Result<Value, String>;
 
-fn default_github_fetch(endpoint: &str) -> Result<Value, String> {
+pub(super) fn default_github_fetch(endpoint: &str) -> Result<Value, String> {
     let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(10000))
         .build()
         .map_err(|e| e.to_string())?;
@@ -55,7 +56,7 @@ fn default_github_fetch(endpoint: &str) -> Result<Value, String> {
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    resp.json::<Value>().map_err(|e| e.to_string())
+    serde_json::from_reader(resp.take(4 * 1024 * 1024)).map_err(|e| e.to_string())
 }
 
 fn default_spawn(
@@ -286,7 +287,7 @@ fn is_usable_platform_binary(path: &Path) -> bool {
     }
 }
 
-fn resolve_npm_native_pdd_binary(package: &Path) -> Option<PathBuf> {
+pub(super) fn resolve_npm_native_pdd_binary(package: &Path) -> Option<PathBuf> {
     let (platform, binary) = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => ("linux-x64", "pdd"),
         ("linux", "aarch64") => ("linux-arm64", "pdd"),
@@ -338,7 +339,7 @@ fn npm_native_installed(package: &Path) -> Option<bool> {
     Some(resolve_npm_native_pdd_binary(package).is_some())
 }
 
-fn read_npm_release_version(
+pub(super) fn read_npm_release_version(
     spawn_fn: ProbeSpawnFn<'_>,
     install: &InstallClassification,
     cwd: &Path,
@@ -518,7 +519,7 @@ fn current_exe_if_pdd_binary() -> Option<PathBuf> {
 /// Classify the active CLI install, checking the running native executable BEFORE
 /// inspecting `package_root` (`PDD_PACKAGE_ROOT`) so a native Rust `pdd` binary can NEVER
 /// be misclassified as `"npm-global"` and overwritten by `npm install -g`.
-fn resolve_update_install(
+pub(super) fn resolve_update_install(
     opts: &CliUpdateOptions<'_>,
     owner_uid_override: Option<PathOwnerUidFn<'_>>,
 ) -> (InstallClassification, Option<PathBuf>) {
@@ -530,7 +531,16 @@ fn resolve_update_install(
         opts.env.get("PDD_LAUNCHER").map(String::as_str),
         Some("npm-native" | "pypi-native")
     );
-    let explicit_native = if launched_via_package {
+    // A directly invoked npm platform binary still belongs to its enclosing package.
+    // Never trust a package-root override alone to select a different installation.
+    let packaged_binary = opts.current_bin.is_some_and(|bin| {
+        bin.starts_with(opts.package_root)
+            && opts
+                .package_root
+                .ends_with("node_modules/@promptdriven/pdd")
+            && resolve_npm_native_pdd_binary(opts.package_root).as_deref() == Some(bin)
+    });
+    let explicit_native = if launched_via_package || packaged_binary {
         None
     } else {
         opts.current_bin
@@ -1056,7 +1066,12 @@ fn run_native_binary_update<WOut: Write, WErr: Write>(
                 && found_asset.sha256.is_some()
                 && opts.fetch_override.is_none()
             {
-                match download_and_replace_native_binary(found_asset, bin_path) {
+                match download_and_replace_native_binary(
+                    found_asset,
+                    bin_path,
+                    &current_version,
+                    &target_version,
+                ) {
                     Ok(()) => {
                         cli_updated = true;
                         to_version = target_version.clone();
@@ -1456,6 +1471,22 @@ pub fn run_cli_update_with_owner_uid<WOut: Write, WErr: Write>(
         .unwrap_or_default();
 
     let (install, detected_bin) = resolve_update_install(opts, owner_uid_override);
+    let _claim = if matches!(
+        install.kind.as_str(),
+        "npm-global" | "volta" | "native-binary"
+    ) || install.python_upgrade().is_some()
+    {
+        let Some(claim) = super::activation::claim(&install, detected_bin.as_deref()) else {
+            let _ = writeln!(stderr, "pdd update could not lock this installation. Check ownership and permissions or retry after another update finishes.");
+            return CliUpdateResult {
+                exit_code: 1,
+                ..Default::default()
+            };
+        };
+        Some(claim)
+    } else {
+        None
+    };
     if let Some((tool, venv)) = install.python_upgrade() {
         let root = install
             .real_package_root

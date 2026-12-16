@@ -32,9 +32,7 @@ use crate::parser::{parse_argv, OptionValue, ResolvedDirectTarget};
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::path::{posix_basename, rel_posix};
 use pdd_infra::subprocess::{lookup_env_ci, write_stderr_safe, write_stdout_epipe_safe};
-use pdd_setup::install::kind::python_update_command;
 use pdd_setup::install::path_diag::path_diagnostic;
-use pdd_setup::release::{check_release_notice, ReleaseNoticeOptions};
 use pdd_setup::skills::{
     complete_legacy_update_skill_handoff, parse_abs_env_path, sync_owned_user_skills,
     user_skill_root_paths, SyncSkillsOptions,
@@ -795,55 +793,36 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     }
 
-    let skip_notice = matches!(
-        plan.local.as_str(),
-        "help"
-            | "completion"
-            | "version"
-            | "version-detailed"
-            | "mcp"
-            | "update"
-            | "update-sync"
-            | "project-files"
-            | "setup"
-            | "install"
-            | "uninstall"
-            | "request-access"
-            | "doctor"
-            | "init"
-            | "status"
-            | "lint"
-            | "draw"
-            | "prove"
-            | "vector-export"
-            | "metrics"
-            | "autopilot"
-    );
-    if !skip_notice
+    let eligible = code != 2
+        && matches!(
+            plan.local.as_str(),
+            "runtime-check" | "runtime-try" | "runtime-jobs" | "jit" | "accounts"
+        )
         && !quiet_direct
-        && !files_check
         && !quiet_accounts
-        && !json_flag
-        && opts.stderr_is_tty
-    {
-        let ver = current_version(opts.package_root);
-        let update_command = python_update_command(opts.package_root, opts.env);
-        let notice_opts = ReleaseNoticeOptions {
-            current_version: &ver,
-            is_version_command: false,
-            interactive: true,
-            env: opts.env,
-            state_home: None,
-            now_ms: None,
-            fetch_override: None,
-            update_command: update_command.as_deref(),
-        };
-        if let Some(notice) = check_release_notice(&notice_opts) {
-            let trimmed = notice.trim();
-            if !trimmed.is_empty() {
-                write_stderr_safe(&format!("{trimmed}\n"));
-            }
-        }
+        && !files_check
+        && !is_json
+        && !matches!(plan.command_id.as_str(), "jit.status" | "jit.invalidate")
+        && plan.options.get("--target").and_then(OptionValue::as_str) != Some("code")
+        && !argv.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--offline"
+                    | "--read"
+                    | "--help"
+                    | "-h"
+                    | "--version"
+                    | "--non-interactive"
+                    | "--quiet"
+                    | "-q"
+            )
+        });
+    if eligible {
+        pdd_setup::install::auto_update::schedule(
+            opts.env,
+            opts.current_bin,
+            [opts.stdin_is_tty, opts.stdout_is_tty, opts.stderr_is_tty],
+        );
     }
 
     code
