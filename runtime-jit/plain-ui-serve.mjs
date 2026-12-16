@@ -184,11 +184,25 @@ export function analyzePromptForPlainUi(promptText = '', scenarioDoc = null) {
 }
 
 function escapeHtml(text) {
-  return String(text ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
+  return String(text ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[ch]));
+}
+
+function safeJsonBytes(value) {
+  const text = JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026');
+  return Buffer.from(text, 'utf8');
+}
+
+function safePlainTextBytes(text) {
+  return Buffer.from(escapeHtml(text), 'utf8');
 }
 
 export function wrapUiHtmlDocument(html, { title = 'PDD UI Preview' } = {}) {
@@ -312,8 +326,14 @@ function matchesServeToken(req, config) {
   }
   const auth = req.headers.authorization;
   if (typeof auth === 'string') {
-    const m = /^Bearer\s+(.+)$/i.exec(auth);
-    if (m && safeEqual(m[1].trim(), config.serveToken)) return true;
+    const trimmed = auth.trim();
+    if (trimmed.length > 7 && trimmed.slice(0, 6).toLowerCase() === 'bearer') {
+      const sepChar = trimmed.charCodeAt(6);
+      if (sepChar === 32 || sepChar === 9) {
+        const token = trimmed.slice(7).trim();
+        if (token && safeEqual(token, config.serveToken)) return true;
+      }
+    }
   }
   const hdr = req.headers['x-pdd-serve-token'];
   return typeof hdr === 'string' && safeEqual(hdr.trim(), config.serveToken);
@@ -456,10 +476,9 @@ export async function createPlainUiHttpServer({
     return { html: lastHtml, state: currentState, usage: answer?.usage ?? null };
   }
 
-  async function dispatchUiEvent(event, overrideState) {
-    const stateArg = overrideState !== undefined ? overrideState : currentState;
+  async function dispatchUiEvent(event) {
     const opName = hasHandleEvent ? 'handle_event' : 'render';
-    const input = hasHandleEvent ? { state: stateArg, event } : { state: stateArg };
+    const input = hasHandleEvent ? { state: currentState, event } : { state: currentState };
     const answer = await callOp(opName, input, {});
     if (answer?.error) {
       const msg = typeof answer.error === 'string'
@@ -495,16 +514,20 @@ export async function createPlainUiHttpServer({
     const sendText = (status, message) => {
       if (res.destroyed || res.headersSent) return;
       const safe = redactHostedString(String(message), secrets);
-      res.writeHead(status, baseHeaders({ 'content-type': 'text/plain; charset=utf-8' }));
-      res.end(`pdd: ${safe}\n`);
+      const body = safePlainTextBytes(`pdd: ${safe}\n`);
+      res.writeHead(status, baseHeaders({
+        'content-type': 'text/plain; charset=utf-8',
+        'content-length': body.length,
+      }));
+      res.end(body);
     };
     const sendJson = (status, payload) => {
       if (res.destroyed || res.headersSent) return;
       const safe = redactHostedOutput(payload, secrets);
-      const body = JSON.stringify(safe);
+      const body = safeJsonBytes(safe);
       res.writeHead(status, baseHeaders({
         'content-type': 'application/json; charset=utf-8',
-        'content-length': Buffer.byteLength(body),
+        'content-length': body.length,
       }));
       res.end(body);
     };
@@ -589,10 +612,10 @@ export async function createPlainUiHttpServer({
           rendered: lastHtml !== null,
         };
         if (req.method === 'HEAD') {
-          const body = JSON.stringify(redactHostedOutput(payload, secrets));
+          const body = safeJsonBytes(redactHostedOutput(payload, secrets));
           res.writeHead(200, baseHeaders({
             'content-type': 'application/json; charset=utf-8',
-            'content-length': Buffer.byteLength(body),
+            'content-length': body.length,
           }));
           res.end();
           return;
@@ -635,7 +658,7 @@ export async function createPlainUiHttpServer({
           sendJson(400, { ok: false, error: { code: 'invalid_event', message: 'Expected a JSON object with an "event" object.' } });
           return;
         }
-        const outcome = await enqueue(() => dispatchUiEvent(body.event, body.state));
+        const outcome = await enqueue(() => dispatchUiEvent(body.event));
         sendJson(200, { ok: true, html: outcome.html, state: outcome.state, usage: outcome.usage });
         return;
       }
@@ -654,25 +677,33 @@ export async function createPlainUiHttpServer({
           return lastHtml;
         });
         const doc = wrapUiHtmlDocument(html, { title });
+        const docBytes = Buffer.from(doc, 'utf8');
         res.writeHead(200, baseHeaders({
           'content-type': 'text/html; charset=utf-8',
-          'content-length': Buffer.byteLength(doc),
+          'content-length': docBytes.length,
           'content-security-policy': UI_CSP,
         }));
-        res.end(req.method === 'HEAD' ? '' : doc);
+        res.end(req.method === 'HEAD' ? '' : docBytes);
         return;
       }
 
       sendText(404, 'Not found.');
     } catch (error) {
-      const status = error?.httpStatus || 502;
-      const msg = redactHostedString(String(error?.message || 'The local UI server failed to handle the request.'), secrets);
+      const status = [400, 401, 403, 404, 413, 415, 502, 503].includes(error?.httpStatus)
+        ? error.httpStatus
+        : 502;
+      const publicMessage = status === 413
+        ? 'The request body exceeds 1 MiB.'
+        : status === 400
+          ? 'Invalid request.'
+          : 'The local UI server failed to handle the request.';
+      const logMsg = redactHostedString(String(error?.message || publicMessage), secrets);
       if (req.url?.startsWith('/__pdd/ui/')) {
-        sendJson(status, { ok: false, error: { code: 'ui_serve_error', message: msg } });
+        sendJson(status, { ok: false, error: { code: 'ui_serve_error', message: publicMessage } });
       } else {
-        sendText(status, msg);
+        sendText(status, publicMessage);
       }
-      stderr.write(`${req.method} ${req.url?.split('?')[0] ?? '/'}: ${status} ${msg}\n`);
+      stderr.write(`${req.method} ${req.url?.split('?')[0] ?? '/'}: ${status} ${logMsg}\n`);
     }
   });
 

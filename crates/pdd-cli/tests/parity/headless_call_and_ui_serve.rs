@@ -36,7 +36,11 @@ fn write_mock_runtime_client(dir: &Path, body: &str) {
         r#"{"name":"@promptdriven/runtime-client","version":"2.4.1","type":"module"}"#,
     )
     .unwrap();
-    fs::write(dir.join("src/index.mjs"), "export * from './runtime/index.mjs';\n").unwrap();
+    fs::write(
+        dir.join("src/index.mjs"),
+        "export * from './runtime/index.mjs';\n",
+    )
+    .unwrap();
     fs::write(dir.join("src/runtime/index.mjs"), body).unwrap();
 }
 
@@ -65,7 +69,10 @@ fn story_contract_headless_call_plan_and_plain_ui_serve_classifier() {
     });
     assert!(file_plan.ok);
     assert_eq!(file_plan.input_source.as_deref(), Some("file"));
-    assert_eq!(file_plan.prompt.as_deref(), Some("prompts/orders.prompt.md"));
+    assert_eq!(
+        file_plan.prompt.as_deref(),
+        Some("prompts/orders.prompt.md")
+    );
     assert_eq!(file_plan.fresh, Some(true));
     assert_eq!(file_plan.new_session, Some(true));
     assert_eq!(file_plan.quiet, Some(true));
@@ -78,7 +85,10 @@ fn story_contract_headless_call_plan_and_plain_ui_serve_classifier() {
         ..HeadlessCallPlanRequest::default()
     });
     assert!(!conflict.ok);
-    assert_eq!(conflict.error_code.as_deref(), Some("conflicting_input_sources"));
+    assert_eq!(
+        conflict.error_code.as_deref(),
+        Some("conflicting_input_sources")
+    );
     assert_eq!(conflict.exit_code, 2);
 
     let traversal = plan_headless_call(&HeadlessCallPlanRequest {
@@ -338,7 +348,10 @@ export async function runDoorCall(descriptor, input) {
     );
     let stdout_str = String::from_utf8_lossy(&story_ok.stdout);
     let stderr_str = String::from_utf8_lossy(&story_ok.stderr);
-    assert!(stderr_str.is_empty(), "expected empty stderr, got: {stderr_str}");
+    assert!(
+        stderr_str.is_empty(),
+        "expected empty stderr, got: {stderr_str}"
+    );
     assert!(!stdout_str.contains("PRIVATE_STORY_TOKEN_555666"));
     assert!(!stdout_str.contains("LEAK_RESULT_789012"));
     let doc: Value = serde_json::from_str(&stdout_str).unwrap();
@@ -347,7 +360,10 @@ export async function runDoorCall(descriptor, input) {
     assert_eq!(doc["result"]["fresh"], Value::Bool(true));
     assert_eq!(doc["result"]["input"]["item"], "scone");
     assert_eq!(doc["result"]["business_path"], "/r/releases2024");
-    assert_eq!(doc["result"]["business_url"], "https://example.com/t/topic-12345");
+    assert_eq!(
+        doc["result"]["business_url"],
+        "https://example.com/t/topic-12345"
+    );
     assert_eq!(doc["result"]["leaked"], "[redacted-session-url]");
 
     // 2. Program .prompt.md target with --stdin, --new, and --json
@@ -611,7 +627,10 @@ export async function runDoorCall(descriptor, input) {
         port,
         &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
     );
-    assert!(page_after.starts_with("HTTP/1.1 200 OK"), "page_after={page_after}");
+    assert!(
+        page_after.starts_with("HTTP/1.1 200 OK"),
+        "page_after={page_after}"
+    );
     assert!(page_after.contains(r#"<span id="count">1</span>"#));
 
     // 3. Invalid Host header is rejected with 403
