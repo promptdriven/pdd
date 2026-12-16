@@ -1166,16 +1166,6 @@ pub fn run_universal_metrics(
     env: &BTreeMap<String, String>,
     now_ms_override: Option<i64>,
 ) -> UniversalMetricsCommandResult {
-    if argv.iter().any(|a| a == "--runtime") {
-        let usage = crate::usage::run_usage_command(argv, cwd, None, env, now_ms_override);
-        return UniversalMetricsCommandResult {
-            exit_code: usage.exit_code,
-            stdout: usage.stdout,
-            stderr: usage.stderr,
-            report: None,
-        };
-    }
-
     let parsed = match parse_universal_metrics_argv(argv) {
         Ok(p) => p,
         Err(err) => {

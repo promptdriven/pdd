@@ -5,7 +5,7 @@
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
-use pdd_metrics::metrics::universal::run_universal_metrics;
+use pdd_metrics::run_metrics_or_runtime;
 use pdd_metrics::usage::run_usage_command;
 use pdd_setup::install::tool::find_herdr_binary;
 use serde_json::json;
@@ -31,7 +31,7 @@ pub(crate) fn dispatch_metrics(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
             }
         }
     }
-    let out = run_universal_metrics(&args, opts.cwd, None, opts.env, None);
+    let out = run_metrics_or_runtime(&args, opts.cwd, None, opts.env, None);
     if !out.stdout.is_empty() {
         let _ = write_stdout_epipe_safe(&out.stdout);
     }

@@ -2,7 +2,7 @@
 
 use pdd_infra::git::git_context;
 use pdd_infra::glob_regex::sha256_hex;
-use pdd_metrics::metrics::universal::run_universal_metrics;
+use pdd_metrics::run_metrics_or_runtime;
 use pdd_metrics::usage::{
     calculate_usage_report, estimate_cost_micros, format_usage_markdown, format_usage_text,
     nearest_rank_percentile, parse_batch_name_timestamp_ms, run_usage_command, weighted_tokens,
@@ -359,7 +359,7 @@ fn run_usage_command_indexes_linked_worktrees_filters_windows_and_matches_metric
     assert_eq!(since_doc["outcomes"]["budget_exceeded"], 1);
 
     // `pdd metrics --runtime --json` produces the exact same offline pdd.usage.v1 rollup
-    let metrics_res = run_universal_metrics(
+    let metrics_res = run_metrics_or_runtime(
         &["--runtime".into(), "--json".into()],
         &main_repo,
         None,
