@@ -454,11 +454,13 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
             "--max-total-calls",
             "40",
             "--no-restart-replacement",
+            "--no-open",
         ]),
         |_| None,
     )
     .unwrap();
     assert_eq!(plan.local, "runtime-check");
+    assert_eq!(plan.options.get("--no-open"), Some(&OptionValue::Flag));
     assert_eq!(plan.operands, ["checkout"]);
     assert_eq!(
         plan.options
@@ -480,9 +482,11 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
         assert_eq!(out.stdout, "");
     }
     let all = pdd(&sb, &["test", "--help", "--all"]).stdout;
+    assert!(pdd(&sb, &["test", "--help"]).stdout.contains("--no-open"));
     for needle in [
         "--max-total-calls N",
         "--no-restart-replacement",
+        "--no-open",
         "1..999999",
     ] {
         assert!(all.contains(needle), "test --help --all lacks {needle}");

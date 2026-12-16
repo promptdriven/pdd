@@ -58,6 +58,8 @@ User-facing help always names the hosted service the `Prompt Interpreter` (or "P
 
 ## Catalog lookups
 
+`pdd test --no-open` disables opening the billing page automatically. Both focused and full test help list this option.
+
 ### `find_route`
 
 Matches a command prefix to its catalog route specification. **The longest exact prefix wins before falling back to direct execution or refusal.**

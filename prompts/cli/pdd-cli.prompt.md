@@ -53,6 +53,8 @@ Maya opens a terminal in her repository and runs `pdd --help`. The CLI prints th
 
 ## Running commands and checking versions
 
+`pdd test --no-open` passes the request to keep the billing page closed to the hosted runner.
+
 ### `runPdd`
 
 A person or coding agent runs `pdd` with raw command-line arguments and environment settings, and always gets back a `{ exit_code, stdout, stderr }` result with an exit code in `0..255`.

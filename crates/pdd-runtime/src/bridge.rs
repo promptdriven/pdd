@@ -65,6 +65,7 @@ pub struct CheckOptions {
     pub cache_clear: bool,
     pub details: bool,
     pub json: bool,
+    pub no_open: bool,
     pub max_calls: Option<u64>,
     pub max_total_calls: Option<u64>,
     pub timeout_secs: Option<u64>,
@@ -437,6 +438,9 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     }
     if o.json {
         map.insert("--json".to_string(), Value::Bool(true));
+    }
+    if o.no_open {
+        map.insert("--no-open".to_string(), Value::Bool(true));
     }
     if let Some(mc) = o.max_calls {
         map.insert("--max-calls".to_string(), Value::Number(mc.into()));
@@ -1328,6 +1332,7 @@ pub fn run_try_ext(
         "options": options_map,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
     });
     let interactive_door =
         (ext.base.cli || ext.base.shell) && io::IsTerminal::is_terminal(&io::stdin());
@@ -1640,6 +1645,17 @@ mod flag_forwarding_tests {
         let (map, _) = build_check_options_json(&ext);
         assert_eq!(map.get("--cache-clear"), Some(&Value::Bool(true)));
         assert!(!map.contains_key("--fresh"));
+    }
+
+    #[test]
+    fn check_no_open_is_forwarded_only_when_requested() {
+        let mut ext = CheckOptionsExt::default();
+        assert!(!build_check_options_json(&ext).0.contains_key("--no-open"));
+        ext.base.no_open = true;
+        assert_eq!(
+            build_check_options_json(&ext).0["--no-open"],
+            Value::Bool(true)
+        );
     }
 
     #[test]

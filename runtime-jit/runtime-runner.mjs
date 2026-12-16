@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TRY_DOORS_URL = pathToFileURL(join(HERE, 'try-doors.mjs')).href;
 import {
+  billingOpenUrl,
   buildHostedEmbedOpenUrl,
   detectRepoSlug,
   finishTryExit,
@@ -707,10 +708,10 @@ export function namedCaseInput(runtime, compiled, input = process.stdin, reload)
   }));
 }
 
-export function namedCriterionOutput(runtime, names, asJson, output = process.stdout) {
+export function namedCriterionOutput(runtime, names, asJson, output = process.stdout, env = process.env) {
   const mapId = id => typeof id === 'string' && Object.hasOwn(names, id) ? names[id] : id;
-  const rewriteRows = report => {
-    for (const row of report.rows ?? []) {
+  const rewriteRows = rows => {
+    for (const row of rows) {
       for (const criterion of Array.isArray(row.criteria) ? row.criteria : []) {
         if (criterion && typeof criterion === 'object') {
           if (Object.hasOwn(criterion, 'id')) criterion.id = mapId(criterion.id);
@@ -732,19 +733,29 @@ export function namedCriterionOutput(runtime, names, asJson, output = process.st
     }
   };
   return {
-    write(chunk) {
+    isTTY: output.isTTY,
+    write(chunk, ...args) {
       const text = String(chunk);
-      if (asJson && typeof runtime.parseScenarioJson === 'function' && typeof runtime.stringifyScenarioJson === 'function') {
+      if (asJson) {
+        // The client writes one complete report per call. Older clients lack the scenario codecs.
+        const parse = runtime.parseScenarioJson ?? JSON.parse;
+        const stringify = runtime.stringifyScenarioJson ?? JSON.stringify;
+        let report;
         try {
-          const report = runtime.parseScenarioJson(text);
-          rewriteRows(report);
-          return output.write(runtime.stringifyScenarioJson(report) + '\n');
+          report = parse(text);
         } catch {
-          return output.write(chunk);
+          return output.write(chunk, ...args);
         }
+        const rows = Array.isArray(report?.rows) ? report.rows : [];
+        if (env.PDD_INTERNAL_TELEMETRY !== '1') {
+          delete report?.requested_model;
+          for (const row of rows) delete row?.requested_model;
+        }
+        if (Object.keys(names).length) rewriteRows(rows);
+        return output.write(stringify(report) + '\n', ...args);
       }
       return output.write(text.replace(/(\bcriterion )(ac-sha256-[a-f0-9]{48})(?=[: ,.)\s]|$)/gi,
-        (_, prefix, id) => prefix + mapId(id)));
+        (_, prefix, id) => prefix + mapId(id)), ...args);
     },
   };
 }
@@ -1382,8 +1393,13 @@ export function buildHostPorts({
   const pkgVersion = clientVersion || (() => {
     try { return JSON.parse(readFileSync(join(HERE, '..', 'package.json'), 'utf8')).version ?? null; } catch { return null; }
   })();
+  const outputPort = stream => typeof terminalOutput === 'boolean'
+    ? { isTTY: terminalOutput, write: stream.write.bind(stream) }
+    : stream;
   const basePorts = {
     env,
+    stdout: outputPort(process.stdout),
+    stderr: outputPort(process.stderr),
     gh: createGhPort(env),
     clientVersion: pkgVersion,
     fetch: withJobContextHeaders(createHintAwareFetch({ activeVersion, env }), { cwd: payloadCwd || process.cwd(), env }),
@@ -1400,16 +1416,22 @@ export function buildHostPorts({
     exitCodeFor,
     promptTestsLabel: 'Prompt tests',
     tryLauncherUrl: TRY_DOORS_URL,
-    openUrl: (rawUrl) => new Promise((done) => {
+    openUrl: (rawUrl, { direct = false } = {}) => new Promise((done) => {
       try {
-        const direct = Boolean(payloadOptions?.['--direct']);
-        const wrapped = buildHostedEmbedOpenUrl(rawUrl, {
-          direct,
+        // The Rust bridge captures the runner's streams and reports both parent TTYs.
+        const url = direct === true ? billingOpenUrl(rawUrl, {
+          stdoutIsTTY: terminalOutput ?? process.stdout.isTTY,
+          stderrIsTTY: terminalOutput ?? process.stderr.isTTY,
+          options: payloadOptions,
+          env,
+        }) : buildHostedEmbedOpenUrl(rawUrl, {
+          direct: Boolean(payloadOptions?.['--direct']),
           env,
           repoSlug: detectRepoSlug(payloadCwd || process.cwd()),
           label: String(payloadTargetLabel || ''),
         });
-        const { cmd, args } = openerCommand(wrapped);
+        if (url === null) { done(false); return; }
+        const { cmd, args } = openerCommand(url);
         const child = spawn(cmd, args, { stdio: 'ignore', env, windowsVerbatimArguments: process.platform === 'win32' });
         let settled = false;
         const finish = (ok) => { if (!settled) { settled = true; done(ok); } };
@@ -1524,7 +1546,9 @@ async function runRequestLookup({ mod, located, payload, env }) {
         const rawReportUrl = doc.report_url ?? doc.result?.report_url ?? null;
         row.report_url = isSafeSameOriginReportUrl(rawReportUrl, origin) ? rawReportUrl : null;
         row.engine_sha = doc.engine_sha ?? null;
-        row.requested_model = doc.usage?.model ?? doc.usage?.requested_model ?? null;
+        if (env.PDD_INTERNAL_TELEMETRY === '1') {
+          row.requested_model = doc.usage?.model ?? doc.usage?.requested_model ?? null;
+        }
         row.reason_code = doc.reason_code ?? doc.result?.reason_code ?? doc.error?.code ?? null;
         row.reason = doc.reason ?? doc.result?.reason ?? doc.error?.message ?? null;
         row.checks = doc.result?.checks ?? null;
@@ -1564,7 +1588,9 @@ async function runRequestLookup({ mod, located, payload, env }) {
     };
     process.stdout.write(JSON.stringify(out) + '\n');
   } else {
-    process.stdout.write(mod.renderText([row], ports));
+    process.stdout.write(mod.renderText({
+      rows: [row], exitCode, recovery: `pdd test --request ${reqId}`,
+    }, ports));
   }
   return exitCode;
 }
@@ -1688,11 +1714,12 @@ async function main() {
         return exitCode;
       };
     }
-    const { '--base': affectedBase, ...options } = payload.options ?? {};
+    const { '--base': affectedBase, '--no-open': _noOpen, ...options } = payload.options ?? {};
     // The client accepts a resolved commit through its affected-plan host port.
     if (affectedBase !== undefined) ports.workflowBaseSha = affectedBase;
-    if (Object.keys(payload.criterion_names ?? {}).length) {
-      ports.stdout = namedCriterionOutput(mod, payload.criterion_names, options['--json']);
+    const names = payload.criterion_names ?? {};
+    if (options['--json'] || Object.keys(names).length) {
+      ports.stdout = namedCriterionOutput(mod, names, options['--json'], ports.stdout, env);
     }
     let storyRows;
     if (payload.report_story_results) {
@@ -1746,6 +1773,8 @@ async function main() {
   }
 
   if (command === 'try') {
+    // Reporting the parent's TTY must not implicitly start an agent on captured output.
+    if (!process.stdout.isTTY && payload.options?.['--agent'] === undefined) ports.agentBridge = false;
     const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
     if (websiteClose) ports.fetch = websiteClose.fetch;
     const code = await mod.runTry(
