@@ -445,6 +445,34 @@ fn loader_prefers_created_at_over_folder_name_skips_symlinks_and_aligns_extra_le
         }),
     );
 
+    // Folder name is Dec 02 and summary.json has no created_at, but batch.json created_at is Dec 16 -> MUST be included!
+    write_batch(
+        &state_dir,
+        "20261202-050000-dd04",
+        &json!({
+            "batch": "20261202-050000-dd04",
+            "worktree_root": repo_dir.to_string_lossy(),
+            "rows": [{
+                "story": "/Users/dev/secret-repo/user_stories/batch-json-dated.md",
+                "test": "tests/batch-json-dated.json",
+                "state": "passed",
+                "calls": 1,
+                "seconds": 1.0,
+                "input_tokens": 0,
+                "cached_input_tokens": 0,
+                "output_tokens": 0
+            }]
+        }),
+    );
+    fs::write(
+        state_dir
+            .join("batches")
+            .join("20261202-050000-dd04")
+            .join("batch.json"),
+        r#"{"created_at":"2026-12-16T11:00:00Z"}"#,
+    )
+    .unwrap();
+
     // Symlinked summary.json must be skipped safely
     #[cfg(unix)]
     {
@@ -468,10 +496,14 @@ fn loader_prefers_created_at_over_folder_name_skips_symlinks_and_aligns_extra_le
     );
     assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
     let doc: Value = serde_json::from_str(&res.stdout).unwrap();
-    assert_eq!(doc["batches"], 1, "created_at must override folder name");
+    assert_eq!(
+        doc["batches"], 2,
+        "both summary.json created_at and batch.json created_at must override folder name"
+    );
     #[cfg(unix)]
     assert_eq!(doc["skipped_batches"], 1, "symlinked summary.json must be skipped");
     assert_eq!(doc["top_stories"][0]["story"], "checkout");
+    assert!(!res.stdout.contains("/Users/dev/secret-repo"), "absolute story path must be sanitized");
 
     let headline_cost = doc["tokens"]["estimated_cost_micros"].as_u64().unwrap();
     let tier_cost_sum: u64 = doc["by_tier"]

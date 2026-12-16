@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -346,39 +347,53 @@ test('a successful hosted check submit leaves the marker for agent timing; nothi
 test('withJobContextHeaders sends X-PDD-Project-Id and respects clean metadata opt-out', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pdd-meta-'));
   try {
+    execFileSync('git', ['init', '-q'], { cwd: root });
     mkdirSync(join(root, 'user_stories'));
     writeFileSync(join(root, 'user_stories', 'greet.md'), '# Story: Greet\n');
     const seen = [];
-    const base = async (url, init) => { seen.push(init.headers ?? {}); return { status: 202 }; };
+    const base = async (url, init) => { seen.push({ path: new URL(url).pathname, headers: init.headers ?? {} }); return { status: 202 }; };
+    const treeBody = JSON.stringify({ source_sha256: 'sha-greet', files: { 'user_stories/greet.md': '1' } });
+    const checkBody = JSON.stringify({ source_sha256: 'sha-greet', scenario: 'tests/greet.json' });
+
     const fetchOn = withJobContextHeaders(base, {
       cwd: root,
       env: {},
       repoMetadata: { enabled: true, repo_slug: 'acme/shop', project_id: 'proj-0123456789abcdef' },
     });
-    await fetchOn('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
-    assert.equal(seen[0]['X-PDD-Repo-Slug'], 'acme/shop');
-    assert.equal(seen[0]['X-PDD-Project-Id'], 'proj-0123456789abcdef');
+    await fetchOn('https://runtime.example/v1/trees', { method: 'POST', body: treeBody });
+    await fetchOn('https://runtime.example/v1/check', { method: 'POST', body: checkBody });
+    const onCheck = seen.find((s) => s.path === '/v1/check').headers;
+    assert.equal(onCheck['X-PDD-Repo-Slug'], 'acme/shop');
+    assert.equal(onCheck['X-PDD-Project-Id'], 'proj-0123456789abcdef');
+    assert.equal(decodeURIComponent(onCheck['X-PDD-Story-Title']), 'Greet');
 
-    // Explicit opt-out via repoMetadata.enabled === false suppresses all metadata headers
+    // Explicit opt-out via repoMetadata.enabled === false suppresses all three metadata headers
+    seen.length = 0;
     const fetchOff = withJobContextHeaders(base, {
       cwd: root,
       env: {},
       repoMetadata: { enabled: false, repo_slug: 'acme/shop', project_id: 'proj-0123456789abcdef' },
     });
-    await fetchOff('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
-    assert.equal(seen[1]['X-PDD-Repo-Slug'], undefined);
-    assert.equal(seen[1]['X-PDD-Project-Id'], undefined);
-    assert.equal(seen[1]['X-PDD-Story-Title'], undefined);
+    await fetchOff('https://runtime.example/v1/trees', { method: 'POST', body: treeBody });
+    await fetchOff('https://runtime.example/v1/check', { method: 'POST', body: checkBody });
+    const offCheck = seen.find((s) => s.path === '/v1/check').headers;
+    assert.equal(offCheck['X-PDD-Repo-Slug'], undefined);
+    assert.equal(offCheck['X-PDD-Project-Id'], undefined);
+    assert.equal(offCheck['X-PDD-Story-Title'], undefined);
 
-    // Env opt-out via PDD_NO_REPO_METADATA=1 suppresses all metadata headers
+    // Env opt-out via PDD_NO_REPO_METADATA=1 suppresses all three metadata headers
+    seen.length = 0;
     const fetchEnvOff = withJobContextHeaders(base, {
       cwd: root,
       env: { PDD_NO_REPO_METADATA: '1' },
       repoMetadata: { enabled: true, repo_slug: 'acme/shop', project_id: 'proj-0123456789abcdef' },
     });
-    await fetchEnvOff('https://runtime.example/v1/try', { method: 'POST', body: '{}' });
-    assert.equal(seen[2]['X-PDD-Repo-Slug'], undefined);
-    assert.equal(seen[2]['X-PDD-Project-Id'], undefined);
+    await fetchEnvOff('https://runtime.example/v1/trees', { method: 'POST', body: treeBody });
+    await fetchEnvOff('https://runtime.example/v1/try', { method: 'POST', body: checkBody });
+    const envOffTry = seen.find((s) => s.path === '/v1/try').headers;
+    assert.equal(envOffTry['X-PDD-Repo-Slug'], undefined);
+    assert.equal(envOffTry['X-PDD-Project-Id'], undefined);
+    assert.equal(envOffTry['X-PDD-Story-Title'], undefined);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

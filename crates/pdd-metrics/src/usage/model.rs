@@ -284,14 +284,33 @@ fn classify_row_outcome(row: &BatchRowInput) -> RowOutcome {
     }
 }
 
+fn sanitize_story_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    // Never leak absolute local filesystem paths (POSIX or Windows drive/UNC) into reports.
+    let is_abs = trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/'));
+    if is_abs {
+        return trimmed
+            .rsplit(['/', '\\'])
+            .find(|seg| !seg.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+    }
+    trimmed.to_string()
+}
+
 fn canonical_story_name(row: &BatchRowInput) -> String {
     let s = row.story.trim();
     if !s.is_empty() && s != "-" {
-        return s.to_string();
+        return sanitize_story_label(s);
     }
     let t = row.test.trim();
     if !t.is_empty() && t != "-" {
-        return t.to_string();
+        return sanitize_story_label(t);
     }
     "unknown".to_string()
 }
@@ -402,6 +421,7 @@ pub fn calculate_usage_report(
                 &mut tokens.wasted_retry_tokens,
             );
             let c_cached = call.cached_input_tokens.min(call.input_tokens);
+            tokens.ai_calls = tokens.ai_calls.saturating_add(1);
             tokens.input_tokens = tokens.input_tokens.saturating_add(call.input_tokens);
             tokens.cached_input_tokens = tokens.cached_input_tokens.saturating_add(c_cached);
             tokens.output_tokens = tokens.output_tokens.saturating_add(call.output_tokens);

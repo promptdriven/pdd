@@ -365,9 +365,6 @@ fn resolve_batch_created_ms(summary: &Value, folder: &Path, batch_name: &str) ->
             return Some(ms);
         }
     }
-    if let Some(ms) = parse_batch_name_timestamp_ms(batch_name) {
-        return Some(ms);
-    }
     let batch_json = folder.join("batch.json");
     if let Ok(raw) = read_bounded_utf8(&batch_json, MAX_RECEIPT_BYTES, true) {
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
@@ -377,6 +374,9 @@ fn resolve_batch_created_ms(summary: &Value, folder: &Path, batch_name: &str) ->
                 }
             }
         }
+    }
+    if let Some(ms) = parse_batch_name_timestamp_ms(batch_name) {
+        return Some(ms);
     }
     fs::symlink_metadata(folder.join("summary.json"))
         .ok()

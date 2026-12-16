@@ -404,37 +404,35 @@ export function withJobContextHeaders(fetchFn, { cwd = process.cwd(), env = proc
       const method = String(init?.method || 'GET').toUpperCase();
       const path = new URL(String(url)).pathname;
       isCheckSubmit = method === 'POST' && path === '/v1/check';
-      if (method === 'POST' && path === '/v1/trees') {
-        const tree = JSON.parse(await bodyText(init.body) || '{}');
-        if (typeof tree?.source_sha256 === 'string' && tree.files && typeof tree.files === 'object') {
-          uploads.set(tree.source_sha256, new Set(Object.keys(tree.files).map((p) => p.replace(/^\.\/+/, ''))));
+      if (!optedOut) {
+        if (method === 'POST' && path === '/v1/trees') {
+          const tree = JSON.parse(await bodyText(init.body) || '{}');
+          if (typeof tree?.source_sha256 === 'string' && tree.files && typeof tree.files === 'object') {
+            uploads.set(tree.source_sha256, new Set(Object.keys(tree.files).map((p) => p.replace(/^\.\/+/, ''))));
+          }
+        } else if (method === 'POST' && path === '/v1/sources') {
+          const sha = headerValue(init.headers, 'x-source-sha256');
+          const bytes = await bodyBytes(init.body);
+          if (sha && bytes) uploads.set(String(sha), tarPaths(bytes));
         }
-      } else if (method === 'POST' && path === '/v1/sources') {
-        const sha = headerValue(init.headers, 'x-source-sha256');
-        const bytes = await bodyBytes(init.body);
-        if (sha && bytes) uploads.set(String(sha), tarPaths(bytes));
-      }
-      if (method === 'POST' && (path === '/v1/check' || path === '/v1/try')) {
-        repoRoot ??= gitTopLevel(cwd);
-        if (!optedOut) {
+        if (method === 'POST' && (path === '/v1/check' || path === '/v1/try')) {
+          repoRoot ??= gitTopLevel(cwd);
           repoSlug ??= preNormalizedSlug || detectRepoSlug(cwd);
-        }
-        const request = await readSubmitRequest(init.body);
-        const scenario = request?.scenario ?? request?.seed;
-        const storyPath = storyPathForScenario(scenario);
-        // The title goes only with a story file this job really uploads.
-        let uploaded = null;
-        const inline = init.body && typeof init.body.get === 'function' ? init.body.get('source') : null;
-        if (inline) uploaded = tarPaths((await bodyBytes(inline)) ?? new Uint8Array());
-        else if (typeof request?.source_sha256 === 'string') uploaded = uploads.get(request.source_sha256) ?? null;
-        const title = storyPath && uploaded?.has(storyPath) ? storyTitleForScenario(repoRoot, scenario) : '';
-        const headers = plainHeaders(init.headers);
-        if (!optedOut) {
+          const request = await readSubmitRequest(init.body);
+          const scenario = request?.scenario ?? request?.seed;
+          const storyPath = storyPathForScenario(scenario);
+          // The title goes only with a story file this job really uploads.
+          let uploaded = null;
+          const inline = init.body && typeof init.body.get === 'function' ? init.body.get('source') : null;
+          if (inline) uploaded = tarPaths((await bodyBytes(inline)) ?? new Uint8Array());
+          else if (typeof request?.source_sha256 === 'string') uploaded = uploads.get(request.source_sha256) ?? null;
+          const title = storyPath && uploaded?.has(storyPath) ? storyTitleForScenario(repoRoot, scenario) : '';
+          const headers = plainHeaders(init.headers);
           if (repoSlug) headers['X-PDD-Repo-Slug'] = repoSlug;
           if (preNormalizedProjectId) headers['X-PDD-Project-Id'] = preNormalizedProjectId;
+          if (title) headers['X-PDD-Story-Title'] = encodeURIComponent(title);
+          init = { ...init, headers };
         }
-        if (title) headers['X-PDD-Story-Title'] = encodeURIComponent(title);
-        init = { ...init, headers };
       }
     } catch {}
     const response = await fetchFn(url, init);
