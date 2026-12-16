@@ -1,8 +1,6 @@
 # CLI details
 
-This page is the advanced reference for contributors, agents, and power users. **You do not need it to use PDD.** Start with the [Usage guide](USAGE.md) and the [CLI reference](cli.md).
-
-Each section gives the architecture and exact rules of one area: workspace crates, runtime delegation, limits, file formats, caches, waits, and recovery steps.
+This public advanced reference covers PDD's workspace crates, runtime delegation, limits, file formats, caches, waits, and recovery steps. For setup and everyday commands, see the [Usage guide](USAGE.md) and the [CLI reference](cli.md).
 
 | Area | Sections |
 |---|---|
