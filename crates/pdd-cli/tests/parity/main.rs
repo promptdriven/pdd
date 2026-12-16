@@ -15,4 +15,3 @@ mod install_herdr_cli;
 mod lint_local_base_status_warnings_3959;
 mod parity_0157_cli;
 mod rust_parity_gaps;
-mod usage_and_budgets_cli;

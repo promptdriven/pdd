@@ -82,7 +82,11 @@ fn header_line(report: &UsageReport) -> String {
         fmt_int(report.batches),
         if report.batches == 1 { "" } else { "es" },
         fmt_int(report.worktrees_indexed),
-        if report.worktrees_indexed == 1 { "" } else { "s" },
+        if report.worktrees_indexed == 1 {
+            ""
+        } else {
+            "s"
+        },
     )
 }
 
@@ -95,7 +99,10 @@ pub fn format_usage_text(report: &UsageReport) -> String {
                 .to_string(),
         );
         if report.skipped_batches > 0 {
-            lines.push(format!("Skipped unreadable batches: {}", report.skipped_batches));
+            lines.push(format!(
+                "Skipped unreadable batches: {}",
+                report.skipped_batches
+            ));
         }
         return lines.join("\n");
     }
@@ -190,7 +197,10 @@ pub fn format_usage_text(report: &UsageReport) -> String {
 
     if !report.top_stories.is_empty() {
         lines.push(String::new());
-        lines.push(format!("Top Stories (by weighted tokens, top {})", report.top_stories.len()));
+        lines.push(format!(
+            "Top Stories (by weighted tokens, top {})",
+            report.top_stories.len()
+        ));
         let rows: Vec<Vec<String>> = report
             .top_stories
             .iter()
@@ -308,8 +318,7 @@ pub fn format_usage_markdown(report: &UsageReport) -> String {
     if !report.top_stories.is_empty() {
         lines.push(String::new());
         lines.push(
-            "| Story | Runs | Calls | Cache% | Weighted Tok | Est. Cost | p50 | Wall |"
-                .to_string(),
+            "| Story | Runs | Calls | Cache% | Weighted Tok | Est. Cost | p50 | Wall |".to_string(),
         );
         lines.push("|---|---:|---:|---:|---:|---:|---:|---:|".to_string());
         for s in &report.top_stories {

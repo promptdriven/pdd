@@ -48,8 +48,14 @@ fn pure_weighted_tokens_cost_and_percentiles_match_contract() {
         38_000
     );
     assert_eq!(nearest_rank_percentile(&[], 50), None);
-    assert_eq!(nearest_rank_percentile(&[1.0, 2.0, 3.0, 10.0], 50), Some(2.0));
-    assert_eq!(nearest_rank_percentile(&[1.0, 2.0, 3.0, 10.0], 95), Some(10.0));
+    assert_eq!(
+        nearest_rank_percentile(&[1.0, 2.0, 3.0, 10.0], 50),
+        Some(2.0)
+    );
+    assert_eq!(
+        nearest_rank_percentile(&[1.0, 2.0, 3.0, 10.0], 95),
+        Some(10.0)
+    );
     assert!(parse_batch_name_timestamp_ms("20261216-075846-q707").is_some());
     assert!(parse_batch_name_timestamp_ms("invalid").is_none());
 }
@@ -317,11 +323,23 @@ fn run_usage_command_indexes_linked_worktrees_filters_windows_and_matches_metric
     assert_eq!(doc["skipped_batches"], 1);
     assert_eq!(doc["outcomes"]["passed"], 1);
     assert_eq!(doc["outcomes"]["budget_exceeded"], 1);
-    assert!(!res.stdout.contains("repo-main"), "must not leak raw local paths");
-    assert!(!res.stdout.contains("repo-wt"), "must not leak raw local paths");
+    assert!(
+        !res.stdout.contains("repo-main"),
+        "must not leak raw local paths"
+    );
+    assert!(
+        !res.stdout.contains("repo-wt"),
+        "must not leak raw local paths"
+    );
 
     // --all includes the third unrelated repo batch
-    let all_res = run_usage_command(&["--all".into(), "--json".into()], &main_repo, None, &env, None);
+    let all_res = run_usage_command(
+        &["--all".into(), "--json".into()],
+        &main_repo,
+        None,
+        &env,
+        None,
+    );
     assert_eq!(all_res.exit_code, 0);
     let all_doc: Value = serde_json::from_str(&all_res.stdout).unwrap();
     assert_eq!(all_doc["scope"], "all");
@@ -485,7 +503,10 @@ fn loader_prefers_created_at_over_folder_name_skips_symlinks_and_aligns_extra_le
     }
 
     let mut env = BTreeMap::new();
-    env.insert("PDD_STATE_DIR".into(), state_dir.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_STATE_DIR".into(),
+        state_dir.to_string_lossy().into_owned(),
+    );
 
     let res = run_usage_command(
         &["--since".into(), "2026-12-16".into(), "--json".into()],
@@ -501,9 +522,15 @@ fn loader_prefers_created_at_over_folder_name_skips_symlinks_and_aligns_extra_le
         "both summary.json created_at and batch.json created_at must override folder name"
     );
     #[cfg(unix)]
-    assert_eq!(doc["skipped_batches"], 1, "symlinked summary.json must be skipped");
+    assert_eq!(
+        doc["skipped_batches"], 1,
+        "symlinked summary.json must be skipped"
+    );
     assert_eq!(doc["top_stories"][0]["story"], "checkout");
-    assert!(!res.stdout.contains("/Users/dev/secret-repo"), "absolute story path must be sanitized");
+    assert!(
+        !res.stdout.contains("/Users/dev/secret-repo"),
+        "absolute story path must be sanitized"
+    );
 
     let headline_cost = doc["tokens"]["estimated_cost_micros"].as_u64().unwrap();
     let tier_cost_sum: u64 = doc["by_tier"]

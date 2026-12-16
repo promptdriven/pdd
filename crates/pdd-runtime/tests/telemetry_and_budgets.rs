@@ -33,19 +33,32 @@ fn normalize_github_repo_slug_strips_secrets_and_rejects_local_paths() {
         .as_deref(),
         Some("acme/shop")
     );
-    assert_eq!(normalize_github_repo_slug("/Users/alice/private/repo"), None);
+    assert_eq!(
+        normalize_github_repo_slug("/Users/alice/private/repo"),
+        None
+    );
     assert_eq!(
         normalize_github_repo_slug("file:///home/alice/secret/repo.git"),
         None
     );
-    assert_eq!(normalize_github_repo_slug("https://gitlab.com/acme/shop"), None);
-    assert_eq!(normalize_github_repo_slug("https://github.com/acme/shop/extra"), None);
-    assert_eq!(normalize_github_repo_slug("https://github.com/../etc"), None);
+    assert_eq!(
+        normalize_github_repo_slug("https://gitlab.com/acme/shop"),
+        None
+    );
+    assert_eq!(
+        normalize_github_repo_slug("https://github.com/acme/shop/extra"),
+        None
+    );
+    assert_eq!(
+        normalize_github_repo_slug("https://github.com/../etc"),
+        None
+    );
 }
 
 #[test]
 fn resolve_repo_metadata_handles_opt_out_determinism_and_zero_path_leakage() {
-    let meta = resolve_repo_metadata(Some("git@github.com:acme/shop.git"), None, None, false).unwrap();
+    let meta =
+        resolve_repo_metadata(Some("git@github.com:acme/shop.git"), None, None, false).unwrap();
     assert!(meta.enabled);
     assert_eq!(meta.repo_slug.as_deref(), Some("acme/shop"));
     let pid = meta.project_id.as_deref().unwrap();
@@ -98,7 +111,12 @@ fn resolve_repo_metadata_for_workspace_honors_all_opt_out_switches() {
         .unwrap()
         .success());
     assert!(Command::new("git")
-        .args(["remote", "add", "origin", "https://github.com/acme/demo.git"])
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/demo.git"
+        ])
         .current_dir(&repo)
         .status()
         .unwrap()
@@ -107,13 +125,19 @@ fn resolve_repo_metadata_for_workspace_honors_all_opt_out_switches() {
     let empty_env = BTreeMap::new();
     let default_cfg = ProjectTelemetryConfig::default();
 
-    let enabled = resolve_repo_metadata_for_workspace(&repo, &empty_env, false, &default_cfg).unwrap();
+    let enabled =
+        resolve_repo_metadata_for_workspace(&repo, &empty_env, false, &default_cfg).unwrap();
     assert!(enabled.enabled);
     assert_eq!(enabled.repo_slug.as_deref(), Some("acme/demo"));
-    assert!(!enabled.project_id.as_deref().unwrap().contains("secret-user-dir"));
+    assert!(!enabled
+        .project_id
+        .as_deref()
+        .unwrap()
+        .contains("secret-user-dir"));
 
     // CLI opt-out
-    let cli_off = resolve_repo_metadata_for_workspace(&repo, &empty_env, true, &default_cfg).unwrap();
+    let cli_off =
+        resolve_repo_metadata_for_workspace(&repo, &empty_env, true, &default_cfg).unwrap();
     assert!(!cli_off.enabled);
     assert_eq!(cli_off.repo_slug, None);
     assert_eq!(cli_off.project_id, None);
@@ -146,8 +170,21 @@ fn parse_cost_and_budget_config_merge_and_evaluate_strict_priority() {
     assert_eq!(parse_cost_usd_to_micros("0.000001").unwrap(), 1);
     assert_eq!(parse_cost_usd_to_micros("10000").unwrap(), 10_000_000_000);
 
-    for bad in ["", "0", "0.00", "-1", "NaN", "1.1234567", "10000.01", "1e2", "abc"] {
-        assert!(parse_cost_usd_to_micros(bad).is_err(), "expected err for {bad:?}");
+    for bad in [
+        "",
+        "0",
+        "0.00",
+        "-1",
+        "NaN",
+        "1.1234567",
+        "10000.01",
+        "1e2",
+        "abc",
+    ] {
+        assert!(
+            parse_cost_usd_to_micros(bad).is_err(),
+            "expected err for {bad:?}"
+        );
     }
 
     let tmp = tempdir().unwrap();
@@ -265,7 +302,11 @@ fn load_project_runtime_config_fails_closed_on_symlink_directory_and_oversized_f
     assert_eq!(parse_cost_usd_to_micros("10000").unwrap(), 10_000_000_000);
     assert!(parse_cost_usd_to_micros("10000.000001").is_err());
     assert!(parse_cost_usd_to_micros("0.0000001").is_err());
-    let sci = parse_budget_and_telemetry_value(&serde_json::json!({"budget": {"max_cost_usd": 1e2}}), "pdd.json").unwrap();
+    let sci = parse_budget_and_telemetry_value(
+        &serde_json::json!({"budget": {"max_cost_usd": 1e2}}),
+        "pdd.json",
+    )
+    .unwrap();
     assert_eq!(sci.budget.max_cost_micros, Some(100_000_000));
 
     // Directory at pdd.json -> NonFile -> fails closed.

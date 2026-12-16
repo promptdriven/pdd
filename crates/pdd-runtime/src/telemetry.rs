@@ -214,12 +214,10 @@ pub fn is_repo_metadata_opted_out(
     if cli_no_repo_metadata || config.repo_metadata == Some(false) {
         return true;
     }
-    if env.get("PDD_NO_REPO_METADATA").is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes"
-        )
-    }) {
+    if env
+        .get("PDD_NO_REPO_METADATA")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
         return true;
     }
     if env.get("PDD_TELEMETRY").is_some_and(|v| {
@@ -245,7 +243,8 @@ pub fn resolve_repo_metadata_for_workspace(
     }
     let origin = git_exec(cwd, &["remote", "get-url", "origin"]);
     let origin_str = origin.ok().then(|| origin.stdout_utf8());
-    let common_hash = git_context(cwd).map(|ctx| sha256_hex(ctx.common_dir.to_string_lossy().as_bytes()));
+    let common_hash =
+        git_context(cwd).map(|ctx| sha256_hex(ctx.common_dir.to_string_lossy().as_bytes()));
     resolve_repo_metadata(
         origin_str.as_deref(),
         common_hash.as_deref(),
@@ -434,7 +433,9 @@ pub fn parse_budget_and_telemetry_value(
     Ok(out)
 }
 
-pub fn load_project_runtime_config(root: &Path) -> Result<ProjectRuntimeConfig, TelemetryConfigError> {
+pub fn load_project_runtime_config(
+    root: &Path,
+) -> Result<ProjectRuntimeConfig, TelemetryConfigError> {
     match read_regular_bytes(root, "pdd.json", DEFAULT_MAX_FILE_BYTES, false) {
         ReadStatus::Missing => Ok(ProjectRuntimeConfig::default()),
         ReadStatus::Symlink => Err(TelemetryConfigError::new(
@@ -458,7 +459,10 @@ pub fn load_project_runtime_config(root: &Path) -> Result<ProjectRuntimeConfig, 
                 TelemetryConfigError::new("invalid_budget_config", "pdd.json must be valid UTF-8.")
             })?;
             let parsed: Value = serde_json::from_str(&raw).map_err(|_| {
-                TelemetryConfigError::new("invalid_budget_config", "pdd.json contains invalid JSON.")
+                TelemetryConfigError::new(
+                    "invalid_budget_config",
+                    "pdd.json contains invalid JSON.",
+                )
             })?;
             parse_budget_and_telemetry_value(&parsed, "pdd.json")
         }

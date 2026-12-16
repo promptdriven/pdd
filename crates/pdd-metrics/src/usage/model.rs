@@ -491,9 +491,8 @@ pub fn calculate_usage_report(
                 .reasoning_output_tokens
                 .saturating_add(row.reasoning_output_tokens.max(call_reasoning));
             tokens.weighted_tokens = tokens.weighted_tokens.saturating_add(row_wt);
-            tokens.estimated_cost_micros = tokens
-                .estimated_cost_micros
-                .saturating_add(row_cost_micros);
+            tokens.estimated_cost_micros =
+                tokens.estimated_cost_micros.saturating_add(row_cost_micros);
 
             let story_name = canonical_story_name(row);
             let sacc = by_story.entry(story_name).or_default();
@@ -512,9 +511,7 @@ pub fn calculate_usage_report(
             sacc.cached_input_tokens = sacc.cached_input_tokens.saturating_add(row_cached);
             sacc.output_tokens = sacc.output_tokens.saturating_add(row_out);
             sacc.weighted_tokens = sacc.weighted_tokens.saturating_add(row_wt);
-            sacc.estimated_cost_micros = sacc
-                .estimated_cost_micros
-                .saturating_add(row_cost_micros);
+            sacc.estimated_cost_micros = sacc.estimated_cost_micros.saturating_add(row_cost_micros);
 
             if let Some(secs) = row.seconds.filter(|s| s.is_finite() && *s >= 0.0) {
                 total_wall_seconds += secs;

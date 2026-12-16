@@ -255,14 +255,8 @@ pub fn parse_summary_value(
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_string();
-            let cached = robj
-                .get("cached")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let unsent = robj
-                .get("unsent")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let cached = robj.get("cached").and_then(Value::as_bool).unwrap_or(false);
+            let unsent = robj.get("unsent").and_then(Value::as_bool).unwrap_or(false);
             let (calls, calls_unknown) = parse_optional_u64(robj.get("calls"));
             let (input_tokens, in_unk) = parse_optional_u64(robj.get("input_tokens"));
             let (cached_input_tokens, cached_unk) =
@@ -281,9 +275,7 @@ pub fn parse_summary_value(
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|item| {
-                            item.get("code")
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
+                            item.get("code").and_then(Value::as_str).map(str::to_string)
                         })
                         .collect()
                 })
@@ -441,7 +433,12 @@ pub fn load_local_batches(
             let Some(ms) = created_ms else {
                 continue;
             };
-            let in_win = ms >= since_ms && if inclusive_end { ms <= until_ms } else { ms < until_ms };
+            let in_win = ms >= since_ms
+                && if inclusive_end {
+                    ms <= until_ms
+                } else {
+                    ms < until_ms
+                };
             if !in_win {
                 continue;
             }
