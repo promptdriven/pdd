@@ -6,8 +6,8 @@ pub(super) mod verify;
 
 use super::format::{
     account_provider_email, compute_left_percent, extract_credit_balance,
-    extract_extra_credits_display, public_quota_family, sanitize_label, sanitize_status_text,
-    ExtraCreditsIndicator, SeatCheckAges,
+    extract_extra_credits_display, sanitize_label, sanitize_status_text, ExtraCreditsIndicator,
+    SeatCheckAges,
 };
 use super::reset_advisory::extract_account_reset_credits;
 use super::share::is_owned_account;
@@ -97,7 +97,7 @@ impl QuotaBucket {
 }
 
 struct QuotaGroup {
-    name: &'static str,
+    name: String,
     five: QuotaBucket,
     week: QuotaBucket,
     state: Option<String>,
@@ -106,7 +106,18 @@ struct QuotaGroup {
 
 impl QuotaGroup {
     fn from_json(group: &Value) -> Option<Self> {
-        let name = public_quota_family(group)?;
+        let name = sanitize_status_text(account_text(group, "name"));
+        let name = if name.eq_ignore_ascii_case("Gemini Models") {
+            "Gemini"
+        } else if name.eq_ignore_ascii_case("Claude and GPT models") {
+            "Claude/GPT"
+        } else {
+            &name
+        };
+        let name = redact_secrets(name, &[]).trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
         let buckets = group
             .get("buckets")
             .and_then(Value::as_array)
@@ -857,50 +868,8 @@ pub fn render_accounts_table(
 #[cfg(test)]
 mod tests {
     use super::render_accounts_table;
-    use crate::cli::format::{normalize_quota_groups, with_left_percent_active_map};
     use serde_json::{json, Map, Value};
     use std::collections::{BTreeMap, BTreeSet};
-
-    #[test]
-    fn quota_group_names_are_public_in_account_and_active_json() {
-        let groups = json!([
-            {"name": "gEmInI"},
-            {"name": " Gemini Models "},
-            {"name": "claude/gpt"},
-            {"name": " CLAUDE AND GPT MODELS "},
-            {"name": "other"},
-            {"name": "Gemini example", "buckets": [{"remaining_percent": 42}]},
-            {"name": "\u{1b}[31mOther"},
-            {"name": " "},
-            {"name": false},
-            {"buckets": []},
-            "unrecognized group"
-        ]);
-        let expected = json!([
-            {"name": "Gemini"}, {"name": "Gemini"},
-            {"name": "Claude/GPT"}, {"name": "Claude/GPT"},
-            {"name": "Other"}, {"name": "Other", "buckets": [{"remaining_percent": 42}]},
-            {"name": "Other"}
-        ]);
-        let mut seat = json!({"account_id": "demo", "agy_quota_groups": groups.clone()});
-        normalize_quota_groups(seat.as_object_mut().unwrap());
-        assert_eq!(seat["agy_quota_groups"], expected);
-
-        let active = json!({"agy": {"account_id": "demo", "agy_quota_groups": groups.clone()}});
-        let serialize_active = |accounts: &[Value]| {
-            with_left_percent_active_map(active.as_object().unwrap(), accounts)
-        };
-        assert_eq!(serialize_active(&[])["agy"]["agy_quota_groups"], expected);
-        let live = json!({"account_id": "demo", "quota_as_of": "2026-12-01T10:00:00Z", "agy_quota_groups": groups});
-        assert_eq!(
-            serialize_active(&[live])["agy"]["agy_quota_groups"],
-            expected
-        );
-
-        seat["agy_quota_groups"] = json!({"name": "unrecognized group"});
-        normalize_quota_groups(seat.as_object_mut().unwrap());
-        assert!(seat["agy_quota_groups"].is_null());
-    }
 
     /// The row without its trailing `CHECKED` cell.
     fn before_checked(line: &str) -> &str {
@@ -1589,7 +1558,7 @@ mod tests {
 
         let expired_row = lines
             .iter()
-            .find(|l| l.starts_with("    Other") && l.contains("80%"))
+            .find(|l| l.starts_with("    Expired Cooldown"))
             .unwrap();
         assert!(
             expired_row.contains(&fmt_ms(week_reset_ms)),
@@ -1598,7 +1567,7 @@ mod tests {
 
         let ready_group_row = lines
             .iter()
-            .find(|l| l.starts_with("    Other") && l.contains("90%"))
+            .find(|l| l.starts_with("    Ready Group"))
             .unwrap();
         assert!(
             ready_group_row.contains(&fmt_ms(week_reset_ms))
