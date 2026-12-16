@@ -154,6 +154,8 @@ fn handle_request(socket: TcpStream, origin: &str, state: &Mutex<MockCloudState>
                 }),
             );
         }
+    } else if method == "GET" && path == "/v1/accounts/upload-public-key" {
+        respond_json(socket, 200, json!({ "enabled": false }));
     } else if method == "GET" && (path == "/v1/accounts" || path.starts_with("/v1/accounts?")) {
         let accounts = state.lock().unwrap().accounts.clone();
         respond_json(socket, 200, json!({ "accounts": accounts }));
@@ -509,7 +511,7 @@ fn pdd_accounts_commands_succeed_inside_live_agy_session_home() {
         .removed_ids
         .contains(&"acc_codex_2".to_string()));
 
-    // 6. pdd accounts import --provider codex (reads real ~/.codex/auth.json & scrubs it)
+    // 6. pdd accounts import --provider codex is blocked (exit 2) and leaves real ~/.codex/auth.json untouched
     let mut import_codex_opts = BTreeMap::new();
     import_codex_opts.insert(
         "--provider".into(),
@@ -519,11 +521,14 @@ fn pdd_accounts_commands_succeed_inside_live_agy_session_home() {
         "--label".into(),
         AccountsOptionValue::Text("codex-imported".into()),
     );
-    assert_eq!(run_cli("accounts.import", &[], import_codex_opts), 0);
-    let scrubbed_codex: Value =
+    assert_eq!(run_cli("accounts.import", &[], import_codex_opts), 2);
+    let untouched_codex: Value =
         serde_json::from_str(&fs::read_to_string(real_home.join(".codex/auth.json")).unwrap())
             .unwrap();
-    assert_eq!(scrubbed_codex["tokens"]["refresh_token"], "");
+    assert_eq!(
+        untouched_codex["tokens"]["refresh_token"],
+        "rt_real_codex_refresh"
+    );
 
     // 7. pdd accounts import --provider agy (reads real personal token, NOT placeholder)
     let mut import_agy_opts = BTreeMap::new();

@@ -110,6 +110,7 @@ impl CodexFakeCloud {
         let path = req.path.split('?').next().unwrap_or("");
         let segs: Vec<&str> = path.trim_start_matches("/v1/accounts").split('/').collect();
         match (req.method.as_str(), segs.as_slice()) {
+            ("GET", ["", "upload-public-key"]) => (200, json!({ "enabled": false })),
             ("GET", [""]) => (
                 200,
                 json!({ "accounts": st.accounts, "pending_invites": [] }),
@@ -629,23 +630,25 @@ fn codex_seat_mutations_invalidate_shared_lease_and_preserve_live_sibling_auth()
 }
 
 #[test]
-fn codex_import_replace_and_legacy_delete_clear_shared_codex_cache() {
+fn codex_add_replace_and_legacy_delete_clear_shared_codex_cache() {
     let cloud = CodexFakeCloud::start(vec![codex_seat("fixture-a")]);
-    let sb = CodexSandbox::new(&cloud);
-    let src_auth = sb.root.join("import-auth.json");
-    fs::write(
-        &src_auth,
-        json!({
-            "tokens": {
-                "access_token": "synthetic-access",
-                "refresh_token": "synthetic-refresh",
-                "id_token": "synthetic-id",
-                "account_id": "acct-sub"
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let mut sb = CodexSandbox::new(&cloud);
+    let auth_body = json!({
+        "tokens": {
+            "access_token": "synthetic-access",
+            "refresh_token": "synthetic-refresh",
+            "id_token": "synthetic-id",
+            "account_id": "acct-sub"
+        }
+    });
+    let fake_codex = sb.bin(
+        "codex",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  mkdir -p \"$CODEX_HOME\"\n  cat <<'EOF' > \"$CODEX_HOME/auth.json\"\n{auth_body}\nEOF\n  exit 0\nfi\nexit 0\n"
+        ),
+    );
+    sb.env
+        .insert("PDD_CODEX_BIN".into(), fake_codex.display().to_string());
     let shared = seed_shared_lease(
         &sb.env,
         &cloud.origin,
@@ -656,16 +659,15 @@ fn codex_import_replace_and_legacy_delete_clear_shared_codex_cache() {
         "included",
     );
     let (code, msg) = sb.cli(
-        "accounts.import",
+        "accounts.add",
         &[],
         &[
             ("--provider", "codex"),
             ("--label", "fixture-a"),
             ("--replace", ""),
-            ("--from", &src_auth.display().to_string()),
         ],
     );
-    assert_eq!(code, 0, "import --replace: {msg}");
+    assert_eq!(code, 0, "add --replace: {msg}");
     assert!(!shared.join("lease.json").exists());
     assert!(!shared.join("auth.json").exists());
 
@@ -675,19 +677,6 @@ fn codex_import_replace_and_legacy_delete_clear_shared_codex_cache() {
         st.replacement_error = Some((405, json!({ "detail": "Method Not Allowed" })));
         st.enrollment_error = Some((409, json!({ "detail": "Duplicate label" })));
     }
-    fs::write(
-        &src_auth,
-        json!({
-            "tokens": {
-                "access_token": "synthetic-access-2",
-                "refresh_token": "synthetic-refresh-2",
-                "id_token": "synthetic-id-2",
-                "account_id": "acct-sub"
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
     let shared2 = seed_shared_lease(
         &sb.env,
         &cloud.origin,
@@ -698,13 +687,12 @@ fn codex_import_replace_and_legacy_delete_clear_shared_codex_cache() {
         "included",
     );
     let (code2, msg2) = sb.cli(
-        "accounts.import",
+        "accounts.add",
         &[],
         &[
             ("--provider", "codex"),
             ("--label", "fixture-a"),
             ("--replace", ""),
-            ("--from", &src_auth.display().to_string()),
         ],
     );
     assert_eq!(code2, 1, "{msg2}");

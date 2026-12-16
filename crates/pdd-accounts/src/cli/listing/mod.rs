@@ -662,10 +662,17 @@ pub fn render_accounts_table(
                         }
                     });
                 let interpreter = if provider == "codex" {
-                    if account["interpreter_enabled"].as_bool() == Some(true) {
-                        "on"
-                    } else {
-                        "off"
+                    match account.get("runtime_permission").and_then(Value::as_str) {
+                        Some("disabled") => "disabled",
+                        Some("owner_only") => "owner_only",
+                        Some("pooled") => "pooled",
+                        _ => {
+                            if account["interpreter_enabled"].as_bool() == Some(true) {
+                                "on"
+                            } else {
+                                "off"
+                            }
+                        }
                     }
                 } else {
                     ""

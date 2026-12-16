@@ -90,7 +90,8 @@ Writer: prompts/cli/login-pool.prompt.md. One enrolled PDD Cloud seat for Codex,
 | is_owner | bool | yes | True when owned by the signed-in user; false when borrowed via share. |
 | provider_email | text | no | Normalized lowercase owner email (`<= 254` chars); always null for borrowed or revoked seats. |
 | status | text | yes | `ready`, `cooling`, `paused`, `reauth_required`, or `revoked`. |
-| interpreter_enabled | bool | yes | True when a Codex seat serves Prompt Interpreter calls (default true unless `--no-interpreter` or `interpreter off`). |
+| runtime_permission | text | no | Codex Prompt Interpreter access mode: `disabled`, `owner_only`, or `pooled` (defaults to `disabled` on new seats, independent of teammate sharing). Older servers omit this field and send `interpreter_enabled` only. |
+| interpreter_enabled | bool | yes | Compatible boolean matching `runtime_permission != "disabled"` for Codex Prompt Interpreter calls (defaults to `false` on new seats). |
 | cooldown | object | no | Embedded [CooldownWindow](#cooldownwindow) while `status` is `cooling`. |
 | quota_as_of | text | no | RFC 3339 UTC time of Cloud's last successful quota check for the seat. A quota timestamp carries no credential generation or rejection ordering. |
 | last_refresh_at | text | no | RFC 3339 UTC time of Cloud's last successful sign-in renewal; older replies send `refreshed_at` instead. |
@@ -199,3 +200,30 @@ Returned by `codex-limits` over bounded stdio JSON-RPC (`1 MiB` cap) for Codex 5
 | weekly_used_percent | number | no | 7-day window utilization (`0..100`). |
 | weekly_reset_at | text | no | RFC 3339 UTC 7-day reset time. |
 | limit_reached | bool | yes | True at 100%, triggering [CooldownWindow](#cooldownwindow) reporting and rotation. |
+
+### UploadPublicKey
+Returned by `GET /v1/accounts/upload-public-key` before uploading credentials; never saved.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| enabled | bool | yes | True when the server requires client-side encrypted credential upload. Plaintext (`enabled: false`) is permitted only on loopback origins (`127.0.0.1`, `localhost`, `[::1]`) and is unconditionally refused on non-loopback/production origins. |
+| key_id | text | no | Non-empty server key identifier required when `enabled` is true. |
+| public_key_pem | text | no | PEM-encoded RSA-4096 SubjectPublicKeyInfo public key required when `enabled` is true. |
+| key_fingerprint_sha256 | text | no | 64 lowercase hex SHA-256 digest of the SPKI DER bytes; must match the verified public key when `enabled` is true. |
+| algorithm | text | no | Key-wrapping algorithm; must be `RSAES_OAEP_SHA_256` when `enabled` is true. |
+| cipher | text | no | Payload cipher; must be `AES-256-GCM` when `enabled` is true. |
+| owner_github_id | integer | no | Positive GitHub user ID bound into canonical AAD; required when `enabled` is true. |
+
+### EncryptedUploadBundle
+Schema 1 hybrid-encrypted credential envelope sent as `encrypted_bundle` (omitting plaintext `bundle`) to `POST /v1/accounts` and `POST /v1/accounts/{account_id}/credentials`; never logged. AES-256-GCM sealing binds the canonical compact JSON AAD `{"key_fingerprint_sha256":"<lower64>","owner_github_id":<int>,"provider":"<lower>","schema":1}` without sending `aad` as an extra wire field.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| schema | integer | yes | Always `1`. |
+| key_id | text | yes | Verified `key_id` from [UploadPublicKey](#uploadpublickey). |
+| key_fingerprint_sha256 | text | yes | Verified 64 lowercase hex SPKI SHA-256 digest matching the RSA-4096 key. |
+| algorithm | text | yes | Always `RSAES_OAEP_SHA_256`. |
+| cipher | text | yes | Always `AES-256-GCM`. |
+| wrapped_key | text | yes | Base64 `RSAES_OAEP_SHA_256` ciphertext wrapping a fresh 32-byte `AES-256-GCM` DEK. |
+| nonce | text | yes | Base64 fresh 12-byte `AES-256-GCM` nonce. |
+| ciphertext | text | yes | Base64 `AES-256-GCM` ciphertext and authentication tag over the UTF-8 credential bundle JSON using the canonical AAD. |

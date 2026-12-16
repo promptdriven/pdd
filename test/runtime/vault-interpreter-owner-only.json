@@ -1,0 +1,304 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {
+    "local_calls": [],
+    "req_count": 0
+  },
+  "simulation": {
+    "http.accounts_request": {
+      "action": "fixture.lookup",
+      "world_pointer": "/req_count",
+      "cases": [
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/noop", "env": {}, "body": {}},
+          "call_index": 99,
+          "result": {"status": 200, "data": {}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
+          "call_index": 1,
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                {
+                  "account_id": "acc-maya-codex",
+                  "label": "maya-codex",
+                  "provider": "codex",
+                  "state": "ready",
+                  "status": "ready",
+                  "is_owner": true,
+                  "runtime_permission": "disabled",
+                  "interpreter_enabled": false,
+                  "shares": [{"login": "devon"}]
+                }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc-maya-codex/interpreter",
+            "env": {},
+            "body": {"runtime_permission": "owner_only", "enabled": true}
+          },
+          "call_index": 2,
+          "result": {
+            "status": 200,
+            "data": {
+              "account": {
+                "account_id": "acc-maya-codex",
+                "label": "maya-codex",
+                "provider": "codex",
+                "runtime_permission": "owner_only",
+                "interpreter_enabled": true,
+                "shares": [{"login": "devon"}]
+              }
+            }
+          }
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
+          "call_index": 3,
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                {
+                  "account_id": "acc-maya-codex",
+                  "label": "maya-codex",
+                  "provider": "codex",
+                  "state": "ready",
+                  "status": "ready",
+                  "is_owner": false,
+                  "owner_login": "maya",
+                  "runtime_permission": "disabled",
+                  "interpreter_enabled": false,
+                  "shares": [{"login": "devon"}]
+                }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
+          "call_index": 4,
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                {
+                  "account_id": "acc-maya-claude",
+                  "label": "maya-claude",
+                  "provider": "claude",
+                  "state": "ready",
+                  "status": "ready",
+                  "is_owner": true,
+                  "runtime_permission": "disabled",
+                  "interpreter_enabled": false,
+                  "shares": []
+                }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
+          "call_index": 5,
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                {
+                  "account_id": "acc-maya-agy",
+                  "label": "maya-agy",
+                  "provider": "agy",
+                  "state": "ready",
+                  "status": "ready",
+                  "is_owner": true,
+                  "runtime_permission": "disabled",
+                  "interpreter_enabled": false,
+                  "shares": []
+                }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
+          "call_index": 6,
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                {
+                  "account_id": "acc-maya-codex",
+                  "label": "maya-codex",
+                  "provider": "codex",
+                  "state": "ready",
+                  "status": "ready",
+                  "is_owner": true,
+                  "runtime_permission": "owner_only",
+                  "interpreter_enabled": true,
+                  "shares": [{"login": "devon"}],
+                  "quota_checked_at": "2026-12-14T11:57:00Z",
+                  "signin_verified_at": "2026-12-14T11:57:00Z"
+                }
+              ],
+              "pending_invites": []
+            }
+          }
+        }
+      ]
+    },
+    "credentials.read_bundle": "port.write(/local_calls)",
+    "fs.lock": "port.write(/local_calls)",
+    "fs.read": "port.write(/local_calls)",
+    "fs.write": "port.write(/local_calls)",
+    "fs.unlink_shared_lease": "port.write(/local_calls)",
+    "fs.clear_reauth": "port.write(/local_calls)",
+    "process.spawn": "port.write(/local_calls)",
+    "clock.now": {"action": "port.write", "world_pointer": "/local_calls", "result_template": {"now_ms": 1797249600000}},
+    "agy.sign_in": "port.write(/local_calls)",
+    "accounts_cloud.list": "port.write(/local_calls)",
+    "accounts_cloud.upload": "port.write(/local_calls)",
+    "accounts_state.read": "port.write(/local_calls)",
+    "accounts_state.write": "port.write(/local_calls)"
+  },
+  "steps": [
+    {
+      "id": "owner-sets-owner-only",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "interpreter",
+        "operands": ["maya-codex", "owner_only"],
+        "options": {"--json": true},
+        "cwd": "/home/maya",
+        "env": {}
+      },
+      "checks": {
+        "owner-sets-owner-only": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/runtime_permission", "=", "owner_only"],
+          ["result", "/message#json:/interpreter_enabled", "=", true],
+          ["calls", "http.accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "non-owner-org-admin-refused",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "interpreter",
+        "operands": ["maya-codex", "owner_only"],
+        "options": {},
+        "cwd": "/home/devon",
+        "env": {}
+      },
+      "checks": {
+        "refuse-non-owner-change": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/message", "contains", "Only the account owner"],
+          ["result", "/message", "contains", "Organization admins cannot"]
+        ]
+      }
+    },
+    {
+      "id": "claude-seat-refused",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "interpreter",
+        "operands": ["maya-claude", "owner_only"],
+        "options": {},
+        "cwd": "/home/maya",
+        "env": {}
+      },
+      "checks": {
+        "codex-only-today": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/message", "contains", "Codex-only"],
+          ["calls", "http.accounts_request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "agy-seat-refused",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "interpreter",
+        "operands": ["maya-agy", "owner_only"],
+        "options": {},
+        "cwd": "/home/maya",
+        "env": {}
+      },
+      "checks": {
+        "codex-only-today": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/message", "contains", "Codex-only"],
+          ["calls", "http.accounts_request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "show-owner-only-mode",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "show",
+        "operands": ["maya-codex"],
+        "options": {},
+        "cwd": "/home/maya",
+        "env": {}
+      },
+      "checks": {
+        "show-and-list-mode": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "owner_only"]
+        ]
+      }
+    },
+    {
+      "id": "list-table-renders-mode-and-legacy-fallback",
+      "op": "render_accounts_table",
+      "input": {
+        "accounts": [
+          {
+            "account_id": "acc-maya-codex",
+            "label": "maya-codex",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "runtime_permission": "owner_only",
+            "interpreter_enabled": true
+          },
+          {
+            "account_id": "acc-legacy-codex",
+            "label": "legacy-codex",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "interpreter_enabled": false
+          }
+        ],
+        "pending_invites": [],
+        "active": {},
+        "live_seats": [],
+        "now_ms": 1797249600000,
+        "color": false
+      },
+      "checks": {
+        "show-and-list-mode": [
+          ["result", "/text", "contains", "maya-codex"],
+          ["result", "/text", "contains", "owner_only"],
+          ["result", "/text", "contains", "legacy-codex"],
+          ["result", "/text", "contains", "off"],
+          ["result", "/text", "!=", ""]
+        ]
+      }
+    }
+  ]
+}

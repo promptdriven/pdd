@@ -86,7 +86,10 @@ fn start_live_mock_cloud() -> (String, Arc<Mutex<LiveCloudState>>) {
                     }),
                 ];
 
-                if method == "GET" && (path == "/v1/accounts" || path.starts_with("/v1/accounts?"))
+                if method == "GET" && path == "/v1/accounts/upload-public-key" {
+                    respond_json(stream, 200, json!({ "enabled": false }));
+                } else if method == "GET"
+                    && (path == "/v1/accounts" || path.starts_with("/v1/accounts?"))
                 {
                     respond_json(stream, 200, json!({ "accounts": accounts }));
                 } else if method == "POST" && path == "/v1/accounts/lease" {

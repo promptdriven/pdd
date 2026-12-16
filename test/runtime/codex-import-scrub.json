@@ -17,122 +17,33 @@
           "id_token": "fixture-id",
           "account_id": "local-demo"
         }
-      },
-      "/profiles/locked/auth.json": {
-        "tokens": {
-          "access_token": "fixture-access",
-          "refresh_token": "fixture-refresh",
-          "id_token": "fixture-id",
-          "account_id": "local-demo"
-        }
-      },
-      "/profiles/locked-again/auth.json": {
-        "tokens": {
-          "access_token": "fixture-access",
-          "refresh_token": "fixture-refresh",
-          "id_token": "fixture-id",
-          "account_id": "local-demo"
-        }
-      },
-      "/profiles/changed/auth.json": {
-        "tokens": {"access_token": "fixture-access", "refresh_token": "fixture-fresh-refresh", "id_token": "fixture-id", "account_id": "fresh-demo"}
-      },
-      "/profiles/rejected/auth.json": {
-        "tokens": {"access_token": "fixture-access", "refresh_token": "fixture-refresh", "id_token": "fixture-id", "account_id": "local-demo"}
       }
     },
-    "changed_source_reads": 0,
     "daemon_calls": [],
-    "refused_writes": [],
-    "cloud_replies": {
-      "https://fixture-1.example.invalid/v1/accounts": {
-        "status": 200,
-        "body": "{\"account\":{\"account_id\":\"seat-demo\",\"label\":\"demo\",\"provider\":\"codex\",\"state\":\"cooling\",\"five_hour_used_percent\":100,\"weekly_used_percent\":25},\"already_enrolled\":false}",
-        "data": {
-          "account": {
-            "account_id": "seat-demo",
-            "label": "demo",
-            "provider": "codex",
-            "state": "cooling",
-            "five_hour_used_percent": 100,
-            "weekly_used_percent": 25
-          },
-          "already_enrolled": false
-        }
-      },
-      "https://fixture-1.example.invalid/v1/accounts/lease": {"status": 200, "body": "{\"state\":\"all_cooling\"}", "data": {"state": "all_cooling"}},
-      "https://fixture-2.example.invalid/v1/accounts": {
-        "status": 200,
-        "body": "{\"account\":{\"account_id\":\"seat-demo\",\"label\":\"demo\",\"provider\":\"codex\",\"state\":\"cooling\",\"five_hour_used_percent\":100,\"weekly_used_percent\":25},\"already_enrolled\":true}",
-        "data": {
-          "account": {
-            "account_id": "seat-demo",
-            "label": "demo",
-            "provider": "codex",
-            "state": "cooling",
-            "five_hour_used_percent": 100,
-            "weekly_used_percent": 25
-          },
-          "already_enrolled": true
-        }
-      },
-      "https://fixture-2.example.invalid/v1/accounts/lease": {
-        "status": 400,
-        "body": "{\"state\":\"offline\",\"error_code\":\"offline\"}",
-        "data": {"state": "offline", "error_code": "offline"}
-      },
-      "https://fixture-3.example.invalid/v1/accounts": {
-        "status": 200,
-        "body": "{\"account\":{\"account_id\":\"seat-demo\",\"label\":\"demo\",\"provider\":\"codex\",\"state\":\"cooling\",\"five_hour_used_percent\":100,\"weekly_used_percent\":25},\"already_enrolled\":false}",
-        "data": {
-          "account": {
-            "account_id": "seat-demo",
-            "label": "demo",
-            "provider": "codex",
-            "state": "cooling",
-            "five_hour_used_percent": 100,
-            "weekly_used_percent": 25
-          },
-          "already_enrolled": false
-        }
-      },
-      "https://fixture-3.example.invalid/v1/accounts/lease": {"status": 200, "body": "{\"state\":\"all_cooling\"}", "data": {"state": "all_cooling"}},
-      "https://fixture-4.example.invalid/v1/accounts": {
-        "status": 200,
-        "body": "{\"account\":{\"account_id\":\"seat-demo\",\"label\":\"demo\",\"provider\":\"codex\",\"state\":\"cooling\",\"five_hour_used_percent\":100,\"weekly_used_percent\":25},\"already_enrolled\":true}",
-        "data": {
-          "account": {
-            "account_id": "seat-demo",
-            "label": "demo",
-            "provider": "codex",
-            "state": "cooling",
-            "five_hour_used_percent": 100,
-            "weekly_used_percent": 25
-          },
-          "already_enrolled": true
-        }
-      },
-      "https://fixture-4.example.invalid/v1/accounts/lease": {"status": 200, "body": "{\"state\":\"all_cooling\"}", "data": {"state": "all_cooling"}},
-      "https://fixture-5.example.invalid/v1/accounts": {
-        "status": 200,
-        "body": "{\"account\":{\"account_id\":\"seat-demo\",\"label\":\"demo\",\"provider\":\"codex\",\"state\":\"cooling\",\"five_hour_used_percent\":100,\"weekly_used_percent\":25},\"already_enrolled\":false}",
-        "data": {"account": {"account_id": "seat-demo", "label": "demo", "provider": "codex", "state": "cooling", "five_hour_used_percent": 100, "weekly_used_percent": 25}, "already_enrolled": false}
-      },
-      "https://fixture-5.example.invalid/v1/accounts/lease": {"status": 200, "body": "{\"state\":\"all_cooling\"}", "data": {"state": "all_cooling"}},
-      "https://fixture-6.example.invalid/v1/accounts": {"status": 403, "body": "{\"error\":\"upload_denied\"}", "data": {"error": "upload_denied"}}
-    },
-    "credential_reads": []
+    "local_calls": [],
+    "http_calls": []
   },
   "simulation": {
     "fs.read": "kv.get(/files, key=/path)",
     "fs.write": "kv.put(/files, key=/path, value=/content)",
-    "http.request": "kv.get(/cloud_replies, key=/url)",
-    "credentials.read_token": {"action": "port.write", "world_pointer": "/credential_reads", "result_template": {"token": "fixture-cloud-token"}},
+    "http.accounts_request": "port.write(/http_calls)",
+    "http.request": "port.write(/http_calls)",
+    "credentials.read_bundle": "port.write(/local_calls)",
+    "credentials.read_token": {"action": "port.write", "world_pointer": "/local_calls", "result_template": {"token": "fixture-cloud-token"}},
+    "fs.lock": "port.write(/local_calls)",
+    "fs.unlink_shared_lease": "port.write(/local_calls)",
+    "fs.clear_reauth": "port.write(/local_calls)",
+    "clock.now": {"action": "port.write", "world_pointer": "/local_calls", "result_template": {"now_ms": 1797249600000}},
+    "agy.sign_in": "port.write(/local_calls)",
+    "accounts_cloud.list": "port.write(/local_calls)",
+    "accounts_cloud.upload": "port.write(/local_calls)",
+    "accounts_state.read": "port.write(/local_calls)",
+    "accounts_state.write": "port.write(/local_calls)",
     "process.spawn": {"action": "port.write", "world_pointer": "/daemon_calls", "result_template": {"exit_code": 0}}
   },
   "steps": [
     {
-      "id": "cooling-default-home",
+      "id": "block-default-codex-import",
       "op": "run_accounts_cli",
       "input": {
         "command_id": "accounts.import",
@@ -146,19 +57,18 @@
         }
       },
       "checks": {
-        "1": [
-          ["result", "/exit_code", "=", 0],
-          ["world", "/files/~1home~1dev~1.codex~1auth.json/tokens/refresh_token", "=", ""],
-          ["world", "/files/~1home~1dev~1.codex~1auth.json/tokens/access_token", "=", "fixture-access"],
-          ["calls", "process.spawn", "=", 1],
-          ["world", "/daemon_calls/0/args", "=", ["app-server", "daemon", "stop"]],
-          ["world", "/daemon_calls/0/env/CODEX_HOME", "=", "/home/dev/.codex"],
-          ["result", "/message", "contains", "lease pending"]
+        "block-codex-import-default": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/message", "contains", "pdd accounts add --provider codex"],
+          ["world", "/files/~1home~1dev~1.codex~1auth.json/tokens/refresh_token", "=", "fixture-refresh"],
+          ["calls", "http.accounts_request", "=", 0],
+          ["calls", "fs.write", "=", 0],
+          ["calls", "process.spawn", "=", 0]
         ]
       }
     },
     {
-      "id": "reenrolled-custom-home",
+      "id": "block-custom-from-codex-import",
       "op": "run_accounts_cli",
       "input": {
         "command_id": "accounts.import",
@@ -172,24 +82,23 @@
         }
       },
       "checks": {
-        "2": [
-          ["result", "/exit_code", "=", 0],
-          ["world", "/files/~1profiles~1second~1auth.json/tokens/refresh_token", "=", ""],
-          ["world", "/files/~1profiles~1second~1auth.json/tokens/access_token", "=", "fixture-access"],
-          ["calls", "process.spawn", "=", 1],
-          ["world", "/daemon_calls/1/args", "=", ["app-server", "daemon", "stop"]],
-          ["world", "/daemon_calls/1/env/CODEX_HOME", "=", "/profiles/second"],
-          ["result", "/message", "contains", "Already enrolled as"]
+        "block-codex-import-from": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/message", "contains", "pdd accounts add --provider codex"],
+          ["world", "/files/~1profiles~1second~1auth.json/tokens/refresh_token", "=", "fixture-refresh"],
+          ["calls", "http.accounts_request", "=", 0],
+          ["calls", "fs.write", "=", 0],
+          ["calls", "process.spawn", "=", 0]
         ]
       }
     },
     {
-      "id": "scrub-refused",
+      "id": "block-replace-codex-import",
       "op": "run_accounts_cli",
       "input": {
         "command_id": "accounts.import",
         "operands": [],
-        "options": {"--provider": "codex", "--label": "demo", "--from": "/profiles/locked/auth.json"},
+        "options": {"--provider": "codex", "--label": "demo", "--replace": true},
         "cwd": "/home/dev",
         "env": {
           "HOME": "/home/dev",
@@ -198,163 +107,36 @@
         }
       },
       "checks": {
-        "3": [
-          ["result", "/exit_code", "=", 0],
-          [
-            "result",
-            "/message",
-            "contains",
-            "Warning: Could not clear refresh_token from /profiles/locked/auth.json. Stock codex may sign this seat out if it refreshes the token."
-          ],
-          ["world", "/files/~1profiles~1locked~1auth.json/tokens/refresh_token", "=", "fixture-refresh"]
+        "block-codex-import-replace": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/message", "contains", "pdd accounts add --provider codex"],
+          ["world", "/files/~1home~1dev~1.codex~1auth.json/tokens/refresh_token", "=", "fixture-refresh"],
+          ["calls", "http.accounts_request", "=", 0],
+          ["calls", "fs.write", "=", 0],
+          ["calls", "process.spawn", "=", 0]
         ]
-      },
-      "simulation_overrides": [
-        {
-          "operation": "fs.write",
-          "criterion_id": "3",
-          "failure_quote": "a source rewrite is refused after upload",
-          "reason": "The source changes after upload and its rewrite is refused.",
-          "binding": {
-            "action": "port.write",
-            "world_pointer": "/refused_writes",
-            "result_template": {"ok": false, "error": "symlink_refused"}
-          }
-        }
-      ]
-    },
-    {
-      "id": "reenrolled-scrub-refused",
-      "op": "run_accounts_cli",
-      "input": {
-        "command_id": "accounts.import",
-        "operands": [],
-        "options": {"--provider": "codex", "--label": "demo", "--from": "/profiles/locked-again/auth.json"},
-        "cwd": "/home/dev",
-        "env": {
-          "HOME": "/home/dev",
-          "PDD_TOKEN": "fixture-cloud-token",
-          "PDD_ACCOUNTS_URL": "https://fixture-4.example.invalid"
-        }
-      },
-      "checks": {
-        "3": [
-          ["result", "/exit_code", "=", 0],
-          ["result", "/message", "contains", "Already enrolled as"],
-          [
-            "result",
-            "/message",
-            "contains",
-            "Warning: Could not clear refresh_token from /profiles/locked-again/auth.json. Stock codex may sign this seat out if it refreshes the token."
-          ],
-          ["world", "/files/~1profiles~1locked-again~1auth.json/tokens/refresh_token", "=", "fixture-refresh"]
-        ]
-      },
-      "simulation_overrides": [
-        {
-          "operation": "fs.write",
-          "criterion_id": "3",
-          "failure_quote": "a source rewrite is refused after upload",
-          "reason": "The source changes after upload and its rewrite is refused.",
-          "binding": {
-            "action": "port.write",
-            "world_pointer": "/refused_writes",
-            "result_template": {"ok": false, "error": "symlink_refused"}
-          }
-        }
-      ]
+      }
     },
     {
       "id": "is-reauth-required-error",
       "entry_path": "prompts/cli/login-pool.prompt.md",
       "op": "is_reauth_required_error",
       "input": {"status": 400, "code": "refresh_token_invalidated", "message": "OAuth error"},
-      "checks": {"4": [["result", "", "=", true]]}
+      "checks": {"recognize-invalidated-token": [["result", "", "=", true]]}
     },
     {
       "id": "is-reauth-required-text",
       "entry_path": "prompts/cli/login-pool.prompt.md",
       "op": "is_reauth_required_text",
       "input": {"text": "OAuth error: refresh_token_invalidated"},
-      "checks": {"4": [["result", "", "=", true]]}
+      "checks": {"recognize-invalidated-token": [["result", "", "=", true]]}
     },
     {
       "id": "classify-codex-exec-failure-stderr",
       "entry_path": "prompts/cli/login-pool.prompt.md",
       "op": "classify_codex_exec_failure_stderr",
       "input": {"stderr_text": "OAuth error: refresh_token_invalidated"},
-      "checks": {"4": [["result", "/code", "=", "reauth_required"]]}
-    },
-    {
-      "id": "changed-source",
-      "op": "run_accounts_cli",
-      "input": {
-        "command_id": "accounts.import",
-        "operands": [],
-        "options": {"--provider": "codex", "--label": "demo", "--from": "/profiles/changed/auth.json"},
-        "cwd": "/home/dev",
-        "env": {
-          "HOME": "/home/dev",
-          "PDD_TOKEN": "fixture-cloud-token",
-          "PDD_ACCOUNTS_URL": "https://fixture-5.example.invalid"
-        }
-      },
-      "checks": {
-        "5": [
-          ["result", "/exit_code", "=", 0],
-          ["result", "/message", "contains", "Warning: Could not clear refresh_token from /profiles/changed/auth.json. Stock codex may sign this seat out if it refreshes the token."],
-          ["world", "/files/~1profiles~1changed~1auth.json", "=", {"tokens": {"access_token": "fixture-access", "refresh_token": "fixture-fresh-refresh", "id_token": "fixture-id", "account_id": "fresh-demo"}}],
-          ["calls", "fs.write", "=", 0]
-        ]
-      },
-      "simulation_overrides": [
-        {
-          "operation": "fs.read",
-          "criterion_id": "5",
-          "failure_quote": "a scrub is refused",
-          "reason": "The first source read precedes a fresh sign-in while the upload is in flight.",
-          "binding": {
-            "action": "fixture.lookup",
-            "world_pointer": "/changed_source_reads",
-            "cases": [
-              {
-                "args": {"path": "/profiles/changed/auth.json"},
-                "call_index": 1,
-                "result": {"tokens": {"access_token": "fixture-access", "refresh_token": "fixture-refresh", "id_token": "fixture-id", "account_id": "local-demo"}}
-              },
-              {
-                "args": {"path": "/profiles/changed/auth.json"},
-                "call_index": 2,
-                "result": {"tokens": {"access_token": "fixture-access", "refresh_token": "fixture-fresh-refresh", "id_token": "fixture-id", "account_id": "fresh-demo"}}
-              }
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "id": "upload-rejected",
-      "op": "run_accounts_cli",
-      "input": {
-        "command_id": "accounts.import",
-        "operands": [],
-        "options": {"--provider": "codex", "--label": "demo", "--from": "/profiles/rejected/auth.json"},
-        "cwd": "/home/dev",
-        "env": {
-          "HOME": "/home/dev",
-          "PDD_TOKEN": "fixture-cloud-token",
-          "PDD_ACCOUNTS_URL": "https://fixture-6.example.invalid"
-        }
-      },
-      "checks": {
-        "6": [
-          ["result", "/exit_code", "=", 1],
-          ["world", "/files/~1profiles~1rejected~1auth.json", "=", {"tokens": {"access_token": "fixture-access", "refresh_token": "fixture-refresh", "id_token": "fixture-id", "account_id": "local-demo"}}],
-          ["calls", "fs.write", "=", 0],
-          ["calls", "process.spawn", "=", 0],
-          ["calls", "/resources/accounts-cli-http-request", "=", 1]
-        ]
-      }
+      "checks": {"recognize-invalidated-token": [["result", "/code", "=", "reauth_required"]]}
     },
     {
       "id": "transient-503",
@@ -366,7 +148,7 @@
         "message": "Service temporarily unavailable",
         "payload": {"previous_error": "refresh_token_invalidated"}
       },
-      "checks": {"4": [["result", "", "=", false]]}
+      "checks": {"keep-transient-errors-transient": [["result", "", "=", false]]}
     },
     {
       "id": "transient-429",
@@ -378,7 +160,7 @@
         "message": "Too many requests",
         "payload": {"previous_error": "refresh_token_invalidated"}
       },
-      "checks": {"4": [["result", "", "=", false]]}
+      "checks": {"keep-transient-errors-transient": [["result", "", "=", false]]}
     }
   ]
 }

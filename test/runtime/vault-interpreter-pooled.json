@@ -1,0 +1,208 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {
+    "local_calls": []
+  },
+  "simulation": {
+    "http.accounts_request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/noop", "env": {}, "body": {}},
+          "result": {"status": 200, "data": {}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                {
+                  "account_id": "acc-maya-codex",
+                  "label": "maya-codex",
+                  "provider": "codex",
+                  "state": "ready",
+                  "status": "ready",
+                  "is_owner": true,
+                  "runtime_permission": "owner_only",
+                  "interpreter_enabled": true,
+                  "shares": [{"login": "devon"}]
+                }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc-maya-codex/interpreter",
+            "env": {},
+            "body": {"runtime_permission": "pooled", "enabled": true}
+          },
+          "result": {
+            "status": 200,
+            "data": {
+              "account": {
+                "account_id": "acc-maya-codex",
+                "label": "maya-codex",
+                "provider": "codex",
+                "runtime_permission": "pooled",
+                "interpreter_enabled": true,
+                "shares": [{"login": "devon"}]
+              }
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc-maya-codex/interpreter",
+            "env": {},
+            "body": {"runtime_permission": "disabled", "enabled": false}
+          },
+          "result": {
+            "status": 200,
+            "data": {
+              "account": {
+                "account_id": "acc-maya-codex",
+                "label": "maya-codex",
+                "provider": "codex",
+                "runtime_permission": "disabled",
+                "interpreter_enabled": false,
+                "shares": [{"login": "devon"}]
+              }
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc-maya-codex/interpreter",
+            "env": {},
+            "body": {"runtime_permission": "owner_only", "enabled": true}
+          },
+          "result": {
+            "status": 200,
+            "data": {
+              "account": {
+                "account_id": "acc-maya-codex",
+                "label": "maya-codex",
+                "provider": "codex",
+                "runtime_permission": "owner_only",
+                "interpreter_enabled": true,
+                "shares": [{"login": "devon"}]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "credentials.read_bundle": "port.write(/local_calls)",
+    "fs.lock": "port.write(/local_calls)",
+    "fs.read": "port.write(/local_calls)",
+    "fs.write": "port.write(/local_calls)",
+    "fs.unlink_shared_lease": "port.write(/local_calls)",
+    "fs.clear_reauth": "port.write(/local_calls)",
+    "process.spawn": "port.write(/local_calls)",
+    "clock.now": {"action": "port.write", "world_pointer": "/local_calls", "result_template": {"now_ms": 1797249600000}},
+    "agy.sign_in": "port.write(/local_calls)",
+    "accounts_cloud.list": "port.write(/local_calls)",
+    "accounts_cloud.upload": "port.write(/local_calls)",
+    "accounts_state.read": "port.write(/local_calls)",
+    "accounts_state.write": "port.write(/local_calls)"
+  },
+  "steps": [
+    {
+      "id": "set-pooled",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "interpreter",
+        "operands": ["maya-codex", "pooled"],
+        "options": {"--json": true},
+        "cwd": "/home/maya",
+        "env": {}
+      },
+      "checks": {
+        "owner-sets-pooled": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/runtime_permission", "=", "pooled"],
+          ["result", "/message#json:/interpreter_enabled", "=", true],
+          ["calls", "http.accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "turn-back-disabled",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "interpreter",
+        "operands": ["maya-codex", "disabled"],
+        "options": {"--json": true},
+        "cwd": "/home/maya",
+        "env": {}
+      },
+      "checks": {
+        "owner-turns-back-disabled": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/runtime_permission", "=", "disabled"],
+          ["result", "/message#json:/interpreter_enabled", "=", false],
+          ["calls", "http.accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "legacy-off-maps-to-disabled",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "interpreter",
+        "operands": ["off", "maya-codex"],
+        "options": {"--json": true},
+        "cwd": "/home/maya",
+        "env": {}
+      },
+      "checks": {
+        "legacy-on-off-alias": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/runtime_permission", "=", "disabled"],
+          ["result", "/message#json:/interpreter_enabled", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "legacy-on-maps-to-owner-only",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "interpreter",
+        "operands": ["on", "maya-codex"],
+        "options": {"--json": true},
+        "cwd": "/home/maya",
+        "env": {}
+      },
+      "checks": {
+        "legacy-on-off-alias": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/runtime_permission", "=", "owner_only"],
+          ["result", "/message#json:/interpreter_enabled", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "reject-unknown-mode",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "interpreter",
+        "operands": ["maya-codex", "everywhere"],
+        "options": {},
+        "cwd": "/home/maya",
+        "env": {}
+      },
+      "checks": {
+        "reject-unknown-mode": [
+          ["result", "/exit_code", "=", 2],
+          ["calls", "http.accounts_request", "=", 0]
+        ]
+      }
+    }
+  ]
+}

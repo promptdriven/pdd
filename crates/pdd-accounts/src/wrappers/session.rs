@@ -145,6 +145,7 @@ const AUTO_FAIL_CLOSED_CODES: &[&str] = &[
     "reauth_required",
     "unsafe_path",
     "invalid_args",
+    "forbidden_config_override",
     "unsupported_delivery_mode",
     "lock_timeout",
     "runtime_lock_timeout",
@@ -511,6 +512,9 @@ impl HeartbeatHandle {
 
                 let mut target_lease_id = cfg.initial_lease_id.clone();
                 if let Some(meta) = read_json_object_quiet(&cfg.lease_path) {
+                    if meta.get("invalidated").and_then(Value::as_bool) == Some(true) {
+                        break;
+                    }
                     if let Some(lid) = meta
                         .get("lease_id")
                         .and_then(Value::as_str)

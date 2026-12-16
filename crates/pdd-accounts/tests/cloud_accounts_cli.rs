@@ -198,6 +198,7 @@ fn route_mock_cloud(
 ) -> (u16, Value) {
     let base_path = path.split('?').next().unwrap_or(path);
     match (method, base_path) {
+        ("GET", "/v1/accounts/upload-public-key") => (200, json!({ "enabled": false })),
         ("GET", "/v1/accounts") => (
             200,
             json!({
@@ -214,6 +215,10 @@ fn route_mock_cloud(
                 .get("interpreter_enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let runtime_permission = b
+                .get("runtime_permission")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             if let Some(existing) = st.accounts.iter_mut().find(|a| {
                 a.get("provider").and_then(Value::as_str) == Some(provider)
                     && a.get("label")
@@ -228,6 +233,9 @@ fn route_mock_cloud(
                     if let Some(enabled) = b.get("interpreter_enabled").and_then(Value::as_bool) {
                         existing["interpreter_enabled"] = json!(enabled);
                     }
+                    if let Some(ref perm) = runtime_permission {
+                        existing["runtime_permission"] = json!(perm);
+                    }
                     return (201, json!({"account": existing, "already_enrolled": true}));
                 }
                 return (
@@ -237,7 +245,7 @@ fn route_mock_cloud(
             }
             let id = format!("acc_{}", st.next_id);
             st.next_id += 1;
-            let acc = json!({
+            let mut acc = json!({
                 "account_id": id,
                 "label": label,
                 "provider": provider,
@@ -252,6 +260,9 @@ fn route_mock_cloud(
                 "weekly_reset_at": "2030-01-07T00:00:00.000Z",
                 "last_refresh_at": "2026-11-25T10:00:00.000Z",
             });
+            if let Some(perm) = runtime_permission {
+                acc["runtime_permission"] = json!(perm);
+            }
             st.accounts.push(acc.clone());
             (201, json!({ "account": acc }))
         }
@@ -752,7 +763,7 @@ fn accounts_cli_full_lifecycle_import_list_status_use_next_sync_share_accept_pau
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
     );
 
-    // 1. Import Codex account from ~/.codex/auth.json -> enrolls, materializes isolated home, scrubs source refresh_token!
+    // 1. Codex import is blocked (exit 2) without modifying ~/.codex/auth.json; enroll via `accounts add`.
     let user_auth = home.join(".codex/auth.json");
     write_fake_codex_auth(
         &user_auth,
@@ -760,45 +771,74 @@ fn accounts_cli_full_lifecycle_import_list_status_use_next_sync_share_accept_pau
         "acct_alice",
         "rt_single_use_secret_123",
     );
-    let (code, msg) = run_cmd("accounts.import", &[], vec![], tmp.path(), &env, None);
-    assert_eq!(code, 0, "import failed: {msg}");
+    let user_auth_before = fs::read_to_string(&user_auth).unwrap();
+    let (code_imp, msg_imp) = run_cmd("accounts.import", &[], vec![], tmp.path(), &env, None);
+    assert_eq!(code_imp, 2, "codex import must be blocked: {msg_imp}");
+    assert!(msg_imp.contains("refresh_token_reused"));
+    assert!(msg_imp.contains("pdd accounts add --provider codex"));
+    assert_eq!(fs::read_to_string(&user_auth).unwrap(), user_auth_before);
+
+    let fake_codex = tmp.path().join("fake-codex");
+    let source_auth = tmp.path().join("login-source-auth.json");
+    write_fake_codex_auth(
+        &source_auth,
+        "alice@example.com",
+        "acct_alice",
+        "rt_single_use_secret_123",
+    );
+    fs::write(
+        &fake_codex,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  mkdir -p \"$CODEX_HOME\"\n  cp \"{}\" \"$CODEX_HOME/auth.json\"\n  exit 0\nfi\nexit 0\n",
+            source_auth.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    env.insert(
+        "PDD_CODEX_BIN".to_string(),
+        fake_codex.to_string_lossy().into_owned(),
+    );
+
+    let (code, msg) = run_cmd(
+        "accounts.add",
+        &[],
+        vec![("--provider", AccountsOptionValue::Text("codex".to_string()))],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code, 0, "add failed: {msg}");
     assert!(msg.contains("Enrolled Codex account \"alice\""));
-    assert!(msg.contains("scrubbed single-use refresh_token"));
     assert!(managed_codex_auth_path(&env).is_file());
     assert!(managed_codex_config_path(&env).is_file());
 
-    // Confirm refresh_token was scrubbed from ~/.codex/auth.json
-    let scrubbed_src: Value =
-        serde_json::from_str(&fs::read_to_string(&user_auth).unwrap()).unwrap();
-    assert_eq!(
-        scrubbed_src
-            .pointer("/tokens/refresh_token")
-            .and_then(Value::as_str),
-        Some("")
-    );
-
-    // Re-importing the already-stripped file fails with helpful message
-    let (code_strip, msg_strip) = run_cmd("accounts.import", &[], vec![], tmp.path(), &env, None);
-    assert_eq!(code_strip, 1);
-    assert!(msg_strip.contains("stripped refresh token"));
-
-    // Symlink guard refuses --from symlink
-    let real_src = tmp.path().join("real-auth.json");
-    write_fake_codex_auth(
-        &real_src,
-        "bob@example.com",
-        "acct_bob",
-        "rt_bob_secret_456",
-    );
-    let link_src = tmp.path().join("link-auth.json");
-    symlink(&real_src, &link_src).unwrap();
+    // Symlink guard refuses --from symlink on Claude import
+    let real_claude = tmp.path().join("real-claude-token.txt");
+    fs::write(
+        &real_claude,
+        "sk-ant-oat01-ABCDEFGH1234567890abcdefgh1234567890\n",
+    )
+    .unwrap();
+    let link_src = tmp.path().join("link-claude-token.txt");
+    symlink(&real_claude, &link_src).unwrap();
     let (code_sym, msg_sym) = run_cmd(
         "accounts.import",
         &[],
-        vec![(
-            "--from",
-            AccountsOptionValue::Text(link_src.to_string_lossy().into_owned()),
-        )],
+        vec![
+            (
+                "--provider",
+                AccountsOptionValue::Text("claude".to_string()),
+            ),
+            (
+                "--from",
+                AccountsOptionValue::Text(link_src.to_string_lossy().into_owned()),
+            ),
+        ],
         tmp.path(),
         &env,
         None,
@@ -806,23 +846,25 @@ fn accounts_cli_full_lifecycle_import_list_status_use_next_sync_share_accept_pau
     assert_eq!(code_sym, 1);
     assert!(msg_sym.to_ascii_lowercase().contains("symlink"));
 
-    // Import second Codex account with explicit --from and --label
+    // Enroll second Codex account with explicit --label
+    write_fake_codex_auth(
+        &source_auth,
+        "bob@example.com",
+        "acct_bob",
+        "rt_bob_secret_456",
+    );
     let (code2, msg2) = run_cmd(
-        "accounts.import",
+        "accounts.add",
         &[],
         vec![
             ("--provider", AccountsOptionValue::Text("codex".to_string())),
-            (
-                "--from",
-                AccountsOptionValue::Text(real_src.to_string_lossy().into_owned()),
-            ),
             ("--label", AccountsOptionValue::Text("bob-pro".to_string())),
         ],
         tmp.path(),
         &env,
         None,
     );
-    assert_eq!(code2, 0, "import #2 failed: {msg2}");
+    assert_eq!(code2, 0, "add #2 failed: {msg2}");
     assert!(msg2.contains("\"bob-pro\""));
 
     // 2. Claude import: ANSI line-wrapped token extraction + expired .credentials.json rejection + valid stdin add
@@ -1537,18 +1579,31 @@ fn codex_reenrollment_caches_and_displays_email_while_redacting_tokens() {
     fs::write(&auth_path, json!({"tokens": {
         "id_token": id, "access_token": access, "refresh_token": refresh, "account_id": "fixture-subject"
     }}).to_string()).unwrap();
+    let fake_codex = root.path().join("fake-codex");
+    fs::write(
+        &fake_codex,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  mkdir -p \"$CODEX_HOME\"\n  cp \"{}\" \"$CODEX_HOME/auth.json\"\n  exit 0\nfi\nexit 0\n",
+            auth_path.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut add_env = env.clone();
+    add_env.insert("PDD_CODEX_BIN".into(), fake_codex.display().to_string());
     let (code, _) = run_cmd(
-        "accounts.import",
+        "accounts.add",
         &[],
         vec![
+            ("--provider", AccountsOptionValue::Text("codex".into())),
             ("--label", AccountsOptionValue::Text("custom-label".into())),
-            (
-                "--from",
-                AccountsOptionValue::Text(auth_path.display().to_string()),
-            ),
         ],
         root.path(),
-        &env,
+        &add_env,
         None,
     );
     assert_eq!(code, 0);
@@ -1597,7 +1652,7 @@ fn codex_reenrollment_caches_and_displays_email_while_redacting_tokens() {
 }
 
 #[test]
-fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
+fn codex_add_defaults_interpreter_disabled_and_respects_no_interpreter() {
     let server = MockCloudServer::start();
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -1605,12 +1660,28 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&state).unwrap();
 
+    let source_auth = tmp.path().join("codex-login-auth.json");
+    let fake_codex = tmp.path().join("fake-codex");
+    fs::write(
+        &fake_codex,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  mkdir -p \"$CODEX_HOME\"\n  cp \"{}\" \"$CODEX_HOME/auth.json\"\n  exit 0\nfi\nexit 0\n",
+            source_auth.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     let env = BTreeMap::from([
         ("HOME".into(), home.display().to_string()),
         ("PDD_STATE_DIR".into(), state.display().to_string()),
         ("PDD_ACCOUNTS_URL".into(), server.origin.clone()),
         ("PDD_TOKEN".into(), "fixture-cloud-token".into()),
-        ("PDD_CODEX_BIN".into(), "/nonexistent/codex".into()),
+        ("PDD_CODEX_BIN".into(), fake_codex.display().to_string()),
     ]);
 
     // Non-Codex --no-interpreter fails fast with exit 2 and zero HTTP requests.
@@ -1631,30 +1702,28 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
     }
     assert!(server.state.lock().unwrap().requests.is_empty());
 
-    // Default Codex import sends interpreter_enabled: true and prints the ON notice.
-    let auth1 = tmp.path().join("auth1.json");
-    write_fake_codex_auth(&auth1, "demo@example.com", "acct_demo1", "rt_demo1");
+    // Default Codex add sends runtime_permission: "disabled" and interpreter_enabled: false.
+    write_fake_codex_auth(&source_auth, "demo@example.com", "acct_demo1", "rt_demo1");
     let (code1, msg1) = run_cmd(
-        "accounts.import",
+        "accounts.add",
         &[],
         vec![
             ("--provider", AccountsOptionValue::Text("codex".into())),
             ("--label", AccountsOptionValue::Text("demo".into())),
-            (
-                "--from",
-                AccountsOptionValue::Text(auth1.display().to_string()),
-            ),
         ],
         tmp.path(),
         &env,
         None,
     );
-    assert_eq!(code1, 0);
-    assert!(msg1.contains(
-        "Prompt Interpreter: ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off demo"
-    ));
+    assert_eq!(code1, 0, "{msg1}");
+    assert!(
+        msg1.contains(
+            "Prompt Interpreter: disabled. Enable anytime: pdd accounts interpreter demo owner_only"
+        ),
+        "{msg1}"
+    );
 
-    // When Codex accounts are listed, INTERPRETER column shows on/off with no footer line.
+    // When Codex accounts are listed, INTERPRETER column shows disabled with no footer line.
     let (list_code1, list_msg1) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
     assert_eq!(list_code1, 0);
     assert!(list_msg1
@@ -1663,46 +1732,32 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
         .is_some_and(|h| h.contains("RC EXPIRES") && h.contains("INTERPRETER")));
     assert!(list_msg1
         .lines()
-        .any(|l| l.contains("demo") && before_checked(l).ends_with("  on")));
+        .any(|l| l.contains("demo") && before_checked(l).ends_with("  disabled")));
     assert!(!list_msg1.contains("Prompt Interpreter on:"));
     assert!(!list_msg1.contains("Prompt Interpreter:"));
     assert!(!list_msg1.contains("Private Prompt Interpreter"));
 
-    // Codex import with --no-interpreter sends interpreter_enabled: false and prints OFF notice.
-    let auth2 = tmp.path().join("auth2.json");
-    write_fake_codex_auth(&auth2, "demo2@example.com", "acct_demo2", "rt_demo2");
+    // Codex add with --no-interpreter also sends disabled/false cleanly.
+    write_fake_codex_auth(&source_auth, "demo2@example.com", "acct_demo2", "rt_demo2");
     let (code2, msg2) = run_cmd(
-        "accounts.import",
+        "accounts.add",
         &[],
         vec![
             ("--provider", AccountsOptionValue::Text("codex".into())),
             ("--label", AccountsOptionValue::Text("demo2".into())),
-            (
-                "--from",
-                AccountsOptionValue::Text(auth2.display().to_string()),
-            ),
             ("--no-interpreter", AccountsOptionValue::Flag(true)),
         ],
         tmp.path(),
         &env,
         None,
     );
-    assert_eq!(code2, 0);
-    assert!(msg2
-        .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo2"));
-
-    // With mixed ON/OFF Codex accounts, each row shows its INTERPRETER state (on / off).
-    let (list_code2, list_msg2) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
-    assert_eq!(list_code2, 0);
-    assert!(list_msg2.lines().any(|l| l.contains("demo")
-        && !l.contains("demo2")
-        && before_checked(l).ends_with("  on")));
-    assert!(list_msg2
-        .lines()
-        .any(|l| l.contains("demo2") && before_checked(l).ends_with("  off")));
-    assert!(!list_msg2.contains("Prompt Interpreter on:"));
-    assert!(!list_msg2.contains("Prompt Interpreter:"));
-    assert!(!list_msg2.contains("Private Prompt Interpreter"));
+    assert_eq!(code2, 0, "{msg2}");
+    assert!(
+        msg2.contains(
+            "Prompt Interpreter: disabled. Enable anytime: pdd accounts interpreter demo2 owner_only"
+        ),
+        "{msg2}"
+    );
 
     // Confirm exact enrollment request payloads sent to POST /v1/accounts.
     {
@@ -1715,35 +1770,41 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
             .collect();
         assert_eq!(enroll_posts.len(), 2);
         assert_eq!(enroll_posts[0]["label"], "demo");
-        assert_eq!(enroll_posts[0]["interpreter_enabled"], true);
+        assert_eq!(enroll_posts[0]["runtime_permission"], "disabled");
+        assert_eq!(enroll_posts[0]["interpreter_enabled"], false);
         assert_eq!(enroll_posts[1]["label"], "demo2");
+        assert_eq!(enroll_posts[1]["runtime_permission"], "disabled");
         assert_eq!(enroll_posts[1]["interpreter_enabled"], false);
     }
 
     // Codex re-enrollment (already_enrolled: true) also prints the effective Prompt Interpreter state.
     server.state.lock().unwrap().allow_reenrollment = true;
-    let auth_re = tmp.path().join("auth-re.json");
-    write_fake_codex_auth(&auth_re, "demo@example.com", "acct_demo1", "rt_demo1_fresh");
+    write_fake_codex_auth(
+        &source_auth,
+        "demo@example.com",
+        "acct_demo1",
+        "rt_demo1_fresh",
+    );
     let (code_re, msg_re) = run_cmd(
-        "accounts.import",
+        "accounts.add",
         &[],
         vec![
             ("--provider", AccountsOptionValue::Text("codex".into())),
             ("--label", AccountsOptionValue::Text("demo".into())),
-            (
-                "--from",
-                AccountsOptionValue::Text(auth_re.display().to_string()),
-            ),
             ("--no-interpreter", AccountsOptionValue::Flag(true)),
         ],
         tmp.path(),
         &env,
         None,
     );
-    assert_eq!(code_re, 0);
+    assert_eq!(code_re, 0, "{msg_re}");
     assert!(msg_re.contains("Already enrolled as demo"));
-    assert!(msg_re
-        .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo"));
+    assert!(
+        msg_re.contains(
+            "Prompt Interpreter: disabled. Enable anytime: pdd accounts interpreter demo owner_only"
+        ),
+        "{msg_re}"
+    );
 }
 
 #[cfg(unix)]

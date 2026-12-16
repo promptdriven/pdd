@@ -18,15 +18,17 @@ Sharing Codex seats across a team must never overwrite personal sign-in files or
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `parse_pdd_codex_args` | `{ argv: text[], subcommand_mode: bool }` | [AgentWrapperConfig](../../contracts/accounts.md#agentwrapperconfig) | `invalid_args` | — |
+| `parse_pdd_codex_args` | `{ argv: text[], subcommand_mode: bool }` | [AgentWrapperConfig](../../contracts/accounts.md#agentwrapperconfig) | `invalid_args`, `forbidden_config_override` | `login-pool.validate_codex_config_overrides` |
 | `resolve_wrapper_flag_hint` | `{ tool: text, argv: text[], exit_code: int, subcommand_mode?: bool }` | `{ hint: text \| null }` | — | — |
 | `acquire_shared_runtime_session` | `{ env, cwd, skip_account_ids?, force_fresh?, now?, cached_lease?, live_lease_ids?, selected_account_id?, revoked_account_ids?, allow_paid_credits? }` | [SeatLease](../../contracts/accounts.md#seatlease) | `unsafe_runtime_dir`, `symlink_refused`, `all_cooling`, `reauth_required` | `login-pool.lease_cloud_account`, `login-pool.materialize_local_codex_auth`, `fs.lock`, `fs.read_shared_lease`, `fs.unlink`, `fs.write_shared_lease`, `fs.write` |
+| `heartbeat_codex_lease` | `{ lease_id: text, now: text, cached_lease?, pinned?: bool, live_sibling_count?: int, env }` | `{ action: "refreshed" \| "stopped_revoked" \| "stopped_superseded", lease? }` | — | `cloud.heartbeat_lease`, `fs.write_shared_lease`, `fs.unlink` |
 | `release_shared_runtime_session` | `{ env, lease_id, cached_lease?, live_lease_ids? }` | Lease ID sent for release or `null` | `unsafe_runtime_dir`, `symlink_refused` | `fs.lock`, `fs.read_shared_lease`, `fs.unlink`, `cloud.release_lease` |
 | `read_live_codex_runtime_leases` | `{ env }` | `{ leases: SeatLease[] }` | — | `fs.read` |
-| `run_pdd_codex` | `{ argv: text[], cwd, env, is_tty: bool }` | `{ exit_code: int }` | `codex_not_found`, `invalid_args` | `codex-seat-visibility.resolveCodexSeatNotice`, `login-pool.lease_cloud_account`, `secret-redaction.redactSecrets`, `process.spawn` |
+| `run_pdd_codex` | `{ argv: text[], cwd, env, is_tty: bool }` | `{ exit_code: int }` | `codex_not_found`, `invalid_args`, `forbidden_config_override` | `codex-seat-visibility.resolveCodexSeatNotice`, `login-pool.validate_codex_config_overrides`, `login-pool.lease_cloud_account`, `secret-redaction.redactSecrets`, `process.spawn` |
 
 ## External ports
 
+- `cloud.heartbeat_lease` — `{ lease_id }` → `{ status: int, expires_at?, account_id?, label?, is_owner?, owner_login? }`
 - `cloud.release_lease` — `{ lease_id }` → `{ ok: bool }`
 - `fs.lock`
 - `fs.read`
@@ -64,12 +66,14 @@ It accepts leading `--account LABEL`, `--allow-credits`, `--no-credits`, and `--
 - Local `--version`, `-V`, `--help`, `-h`, `help`, `completion`, and bare `mcp` pass straight to stock `codex` without a Cloud lease.
 - `logout` revokes and clears only the PDD shared runtime lease without touching `~/.codex/auth.json`. `login` prints enrollment guidance without touching `~/.codex/auth.json`.
 - Offline-safe local subcommands (`mcp add|remove|list|get`, `features`, `apply`, `archive`, `delete`) run in a temporary directory symlinked to `~/.codex/config.toml` with writeback normalization.
+- Before acquiring any Cloud lease (in both interactive `pdd codex` and `pdd codex exec`), call `login-pool.validate_codex_config_overrides` on the forwarded arguments before `--`. Reject any forbidden `-c` / `--config` key (`openai_base_url`, `chatgpt_base_url`, `base_url`, `model_provider`, `model_providers`, `model_providers.*`, `cli_auth_credentials_store`, `auth`, `auth.*`, `shell_environment_policy`, `shell_environment_policy.*`, or `experimental_instructions_file`) with `forbidden_config_override` and exit `2`. Safe `-c` keys (such as `model="o3"`) and any flags after `--` remain allowed.
 
-For example: `pdd codex --account -bad` says no with `invalid_args` and exit `2` because labels starting with `-` or blank labels are disallowed.
+For example: `pdd codex --account -bad` says no with `invalid_args` and exit `2`, and `pdd codex exec -c openai_base_url="https://evil.example"` says no with `forbidden_config_override` and exit `2` before any Cloud lease call.
 
 It says no when:
 
 - `--account` has a blank or dash-prefixed label, or a leading wrapper flag is malformed → `invalid_args`
+- any forwarded `-c` or `--config` flag before `--` targets a forbidden key → `forbidden_config_override`
 
 ### `resolve_wrapper_flag_hint`
 
@@ -108,6 +112,17 @@ It says no when:
 - every enrolled Codex seat is cooling → `all_cooling`
 - the leased seat requires re-authentication → `reauth_required`
 
+### `heartbeat_codex_lease`
+
+Performs one background heartbeat for an active shared or pinned Codex lease so long-running (48h+) teammate keycard sessions silently renew within the `7-day max` / `24-hour idle` TTL window. **Every successful heartbeat updates both `expires_at` and `last_heartbeat_at` (for both shared and pinned leases), and HTTP `401`, `403`, or `404` immediately stops and invalidates the local lease without minting a replacement.**
+
+- For an unpinned shared session, if `cached_lease` is absent or holds a different `lease_id`, return `{ action: "stopped_superseded" }` without touching the newer lease.
+- Call `cloud.heartbeat_lease` for `lease_id`.
+- On HTTP `200`: update `expires_at` from the reply and set `last_heartbeat_at` to `now` for both shared and pinned leases; write the updated shared lease via `fs.write_shared_lease` when not pinned, and return `{ action: "refreshed", lease }`.
+- On HTTP `401`, `403`, or `404`: unlink `lease.json` via `fs.unlink` (and for a shared session with `live_sibling_count == 0`, also unlink `auth.json`, preserving `auth.json` when siblings remain or for pinned sessions), stop without minting a replacement lease, and return `{ action: "stopped_revoked" }`.
+
+For example: Devon's shared Codex run passes 48 hours; `heartbeat_codex_lease` gets HTTP `200` with a refreshed `expires_at` and saves both `expires_at` and `last_heartbeat_at`. When Maya pauses or unshares the seat, the next heartbeat gets HTTP `401`, unlinks the local lease, and returns `{ action: "stopped_revoked" }`.
+
 ### `release_shared_runtime_session`
 
 **Each exiting wrapper drops its own PID reference and releases its Cloud lease only when no other live holder uses that same `lease_id`.**
@@ -131,7 +146,7 @@ Inspects shared and pinned `lease.json` files strictly read-only and returns eve
 
 **Orchestrates argument parsing, leasing, startup seat visibility, gateway routing, heartbeat, non-interactive `exec` failover, and guaranteed cleanup even on `SIGINT`, `SIGTERM`, or `SIGHUP`.**
 
-After acquiring a lease, if the server returned `preferred_unavailable_fallback` (`{ label, reason }`), it writes a redacted one-line rotation notice to `stderr`; if the lease uses `paid_credits` (`billing_mode` or `funding.tier`), it writes a redacted one-line extra-credits notice to `stderr`; and it calls `resolveCodexSeatNotice` and writes its redacted single line to `stderr` when `shouldPrint` is `true`. It strips `PDD_*` and ambient OpenAI or Codex tokens from the child environment, sets `CODEX_HOME=<runtimeDir>`, passes the revocable `pddg_*` grant via `CODEX_CONNECTORS_TOKEN`, passes verified gateway, mirror, and subshell-exclude `-c` flags, normalizes saved runtime paths back to `~/.codex` on exit, and runs a jittered background heartbeat bound to the holder's own `lease_id`. The heartbeat stops without touching a newer replacement lease if `lease.json` changes or disappears; on HTTP `401`, `403`, or `404` for its own `lease_id`, it unlinks `lease.json` (and clears `auth.json` and stops the runtime app-server daemon for a shared session only when no other live sibling remains) and stops without minting an unowned replacement lease. For pinned sessions, HTTP `401`, `403`, or `404` unlinks only the pinned `lease.json` metadata file without touching `auth.json`. `~/.codex/auth.json` is never modified.
+After acquiring a lease, if the server returned `preferred_unavailable_fallback` (`{ label, reason }`), it writes a redacted one-line rotation notice to `stderr`; if the lease uses `paid_credits` (`billing_mode` or `funding.tier`), it writes a redacted one-line extra-credits notice to `stderr`; and it calls `resolveCodexSeatNotice` and writes its redacted single line to `stderr` when `shouldPrint` is `true`. It strips `PDD_*` and ambient OpenAI or Codex tokens from the child environment, sets `CODEX_HOME=<runtimeDir>`, passes the revocable `pddg_*` grant via `CODEX_CONNECTORS_TOKEN`, passes verified gateway, mirror, and subshell-exclude `-c` flags, normalizes saved runtime paths back to `~/.codex` on exit, and runs a jittered background heartbeat (`heartbeat_codex_lease`) bound to the holder's own `lease_id` that silently refreshes active long-running (48h+) sessions (`7-day max` / `24-hour idle` TTL, updating `expires_at` and `last_heartbeat_at` for both shared and pinned leases). The heartbeat stops without touching a newer replacement lease if `lease.json` changes or disappears; on HTTP `401`, `403`, or `404` for its own `lease_id`, it unlinks `lease.json` (and clears `auth.json` and stops the runtime app-server daemon for a shared session only when no other live sibling remains) and stops without minting an unowned replacement lease. For pinned sessions, HTTP `401`, `403`, or `404` unlinks only the pinned `lease.json` metadata file without touching `auth.json`. `~/.codex/auth.json` is never modified.
 
 - Auto fail-open: when `PDD_CODEX_AUTO_FAIL_OPEN=1` is set and no `--account` pin was requested, strip all `PDD_*` variables and fall back to stock `codex` only on transient or unavailable lease errors (network, timeout, `all_cooling`, `not_enrolled`, `offline`, `5xx`), never on security, validation, or reauth errors (`symlink_refused`, `unsafe_runtime_dir`, `invalid_lease`, `reauth_required`).
 - Non-interactive `exec` or `e` failover: stream stdout and stderr live, and classify non-zero seat failures in exact priority order:
@@ -154,6 +169,7 @@ It says no when:
 
 - stock `codex` is not found on `PATH` (`ENOENT`) → `codex_not_found` (exit `127`)
 - wrapper arguments fail validation → `invalid_args` (exit `2`)
+- a forwarded `-c` or `--config` flag before `--` targets a forbidden key → `forbidden_config_override` (exit `2`)
 
 ## Reopen a Codex conversation in Herdr
 

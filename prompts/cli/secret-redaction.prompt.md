@@ -69,7 +69,7 @@ Second, a best-effort pattern layer scrubs common credential shapes:
 
 - URL userinfo (`https://user:pass@host`) and secret query parameters.
 - PEM private keys, including unterminated blocks.
-- GitHub (`gh[pousr]_`, `github_pat_`), OpenAI (`sk-`), Google (`AIza`, `ya29.`), PDD Cloud (`pddg_`), OAuth refresh (`rt_`), and 3-segment `eyJ` JWT tokens.
+- GitHub (`gh[pousr]_`, `github_pat_`), Anthropic/Claude (`sk-ant-oat`, `sk-ant-`), OpenAI (`sk-`), Google (`AIza`, `ya29.`), PDD Cloud (`pddg_`), OAuth refresh (`rt_`), and 3-segment `eyJ` JWT tokens.
 - `Authorization` header values, and quoted or unquoted `key`, `token`, `password`, `secret`, `api_key`, `authorization`, `cookie`, and `credential` assignments.
 - Standalone `Bearer` or `Basic` credentials (even across line breaks), while keeping plain-English auth prose words readable (`token`, `tokens`, `auth`, `authentication`, `authorization`, `header`, `credential`, `scheme`, `prefix`, `format`, `mode`, `access`, `flow`) so messages like `Invalid or expired bearer token.` stay clear.
 

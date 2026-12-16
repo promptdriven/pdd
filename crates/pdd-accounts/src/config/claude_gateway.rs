@@ -145,6 +145,42 @@ impl ClaudeSettingsOverlay {
     }
 }
 
+pub(crate) fn is_stripped_claude_env_key(key: &str) -> bool {
+    if key
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"pdd_"))
+    {
+        return true;
+    }
+    matches!(
+        key.to_ascii_uppercase().as_str(),
+        "CLAUDE_CODE_OAUTH_TOKEN"
+            | "ANTHROPIC_API_KEY"
+            | "ANTHROPIC_AUTH_TOKEN"
+            | "ANTHROPIC_BASE_URL"
+            | "CLAUDE_CODE_USE_BEDROCK"
+            | "CLAUDE_CODE_USE_VERTEX"
+            | "CLAUDE_CODE_USE_FOUNDRY"
+            | "GH_TOKEN"
+            | "GITHUB_TOKEN"
+            | "GH_ENTERPRISE_TOKEN"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "FTP_PROXY"
+            | "NODE_EXTRA_CA_CERTS"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "REQUESTS_CA_BUNDLE"
+            | "CURL_CA_BUNDLE"
+            | "NODE_TLS_REJECT_UNAUTHORIZED"
+            | "DENO_CERT"
+            | "AWS_CA_BUNDLE"
+    )
+}
+
 pub fn build_claude_gateway_settings_overlay(
     lease: &Value,
     env: &BTreeMap<String, String>,
@@ -171,6 +207,7 @@ pub fn build_claude_gateway_settings_overlay(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    merged_env.retain(|key, _| !is_stripped_claude_env_key(key));
     merged_env.insert("CLAUDE_CODE_OAUTH_TOKEN".to_string(), Value::String(token));
     merged_env.insert(
         "ANTHROPIC_API_KEY".to_string(),
@@ -552,17 +589,11 @@ pub fn build_claude_step_env(
     base_env: &BTreeMap<String, String>,
     lease: &Value,
 ) -> Result<BTreeMap<String, String>, CloudAccountsError> {
-    let mut out = base_env.clone();
-    for key in [
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-    ] {
-        out.remove(key);
-    }
+    let mut out: BTreeMap<String, String> = base_env
+        .iter()
+        .filter(|(k, _)| !is_stripped_claude_env_key(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let token = lease
         .get("claude_oauth_token")
         .or_else(|| lease.get("gateway_bearer_token"))
@@ -671,5 +702,17 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err2.code(), "io_error");
+    }
+
+    #[test]
+    fn is_stripped_claude_env_key_handles_multibyte_utf8_without_panicking() {
+        assert!(!is_stripped_claude_env_key("a🔥"));
+        assert!(!is_stripped_claude_env_key("🔥pdd_x"));
+        assert!(!is_stripped_claude_env_key("ééx"));
+        assert!(!is_stripped_claude_env_key("é"));
+        assert!(!is_stripped_claude_env_key("SAFE_USER_FLAG"));
+        assert!(is_stripped_claude_env_key("PDD_TOKEN"));
+        assert!(is_stripped_claude_env_key("pdd_custom_🔥"));
+        assert!(is_stripped_claude_env_key("ANTHROPIC_BASE_URL"));
     }
 }

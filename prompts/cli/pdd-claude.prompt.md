@@ -19,13 +19,17 @@ Editing personal Claude config files breaks existing chats, plugins, and hooks, 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `parse_pdd_claude_args` | `{ argv: text[], subcommand_mode: bool }` | [AgentWrapperConfig](../../contracts/accounts.md#agentwrapperconfig) | `invalid_args`, `detached_unsupported` | — |
+| `build_claude_child_env` | `{ base_env, user_settings?, lease }` | `{ child_env, merged_settings }` | `invalid_settings` | — |
 | `acquire_shared_claude_session` | `{ env, user_settings?, now?, cached_lease?, live_lease_ids?, selected_account_id?, revoked_account_ids?, allow_paid_credits? }` | [SeatLease](../../contracts/accounts.md#seatlease) | `unsafe_runtime_dir`, `symlink_refused`, `all_cooling`, `reauth_required` | `login-pool.lease_cloud_account`, `fs.lock`, `fs.read_shared_lease`, `fs.unlink`, `fs.write_shared_lease`, `fs.write` |
 | `acquire_pinned_claude_session` | `{ env, preferred_account, user_settings?, allow_paid_credits? }` | [SeatLease](../../contracts/accounts.md#seatlease) | `unsafe_runtime_dir`, `symlink_refused`, `all_cooling`, `reauth_required` | `login-pool.lease_cloud_account`, `fs.write` |
+| `heartbeat_claude_lease` | `{ lease_id: text, now: text, cached_lease?, pinned?: bool, env }` | `{ action: "refreshed" \| "stopped_revoked" \| "stopped_superseded", lease? }` | — | `cloud.heartbeat_lease`, `fs.write_shared_lease`, `fs.unlink` |
+| `logout_claude_runtime` | `{ env, shared_lease?, pinned_dirs? }` | `{ released_lease_ids: text[], removed_paths: text[], skipped_paths: text[] }` | — | `cloud.release_lease`, `fs.unlink` |
 | `release_shared_claude_session` | `{ env, lease_id, cached_lease?, live_lease_ids? }` | Lease ID sent for release or `null` | `unsafe_runtime_dir`, `symlink_refused` | `fs.lock`, `fs.read_shared_lease`, `fs.unlink`, `cloud.release_lease` |
 | `run_pdd_claude` | `{ argv: text[], cwd, env }` | `{ exit_code: int }` | `claude_not_found`, `invalid_settings` | `login-pool.lease_cloud_account`, `secret-redaction.redactSecrets`, `process.spawn` |
 
 ## External ports
 
+- `cloud.heartbeat_lease` — `{ lease_id }` → `{ status: int, expires_at?, account_id?, label?, is_owner?, owner_login? }`
 - `cloud.release_lease` — `{ lease_id }` → `{ ok: bool }`
 - `fs.lock`
 - `fs.read`
@@ -66,7 +70,7 @@ Because `env` blocks in `~/.claude/settings.json` override process environment v
 
 It accepts leading `--account LABEL`, `--allow-credits`, `--no-credits`, and `--pdd-help` only before `--` or the first non-option token, forwarding `allow_paid_credits` on lease requests when specified. In `pdd claude` subcommand mode, it keeps the entire remainder verbatim after leading PDD flags. Local `--version`, `-v`, `--help`, `-h`, and offline subcommands (`mcp`, `plugin`, `doctor`, `update`, `agents`, `logs`, `auth status`) pass straight through to stock `claude` without acquiring a Cloud lease.
 
-`logout` clears only the PDD shared runtime lease. `login`, `auth login`, and `setup-token` print enrollment guidance without touching personal credentials.
+`logout` clears the PDD shared runtime lease and sweeps every user-owned `pdd-claude-pin-*` directory under the Claude runtime root via `logout_claude_runtime`. `login`, `auth login`, and `setup-token` print enrollment guidance without touching personal credentials.
 
 For example: `pdd claude --account team-a -- --resume` pins `team-a` and forwards `-- --resume`, while `pdd claude --bg` says no immediately with exit `2` because a detached Claude process exits the wrapper right away and revokes its leased session.
 
@@ -74,6 +78,24 @@ It says no when:
 
 - `--account` is missing a valid label or a wrapper flag is malformed → `invalid_args`
 - `--bg` or `--background` is passed → `detached_unsupported`
+
+### `build_claude_child_env`
+
+Builds the sanitized child process environment and merged per-session `--settings` object for a leased `claude` run. **Strips `PDD_*`, ambient Anthropic auth/routing vars, GitHub tokens, proxy variables, and custom CA or TLS bypass variables from both the child process environment and any user `--settings` `env` block.**
+
+Remove the following variables case-insensitively from both `child_env` and `merged_settings.env`:
+- `PDD_*` and ambient Anthropic auth/routing variables (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`).
+- GitHub tokens: `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`.
+- Proxy variables (both upper and lower case): `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `FTP_PROXY`.
+- Custom CA and TLS bypass variables: `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_TLS_REJECT_UNAUTHORIZED`, `DENO_CERT`, `AWS_CA_BUNDLE`.
+
+Preserve safe caller environment variables (such as `PATH`, `HOME`, `LANG`, `TERM`) and safe non-env user settings fields, then merge PDD's gateway `env` (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_BASE_URL`, empty `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and `apiKeyHelper`, plus `"0"` Bedrock, Vertex, and Foundry flags) into `merged_settings`.
+
+It says no when:
+
+- `user_settings` is not a valid JSON object → `invalid_settings`
+
+For example: if `base_env` contains `GH_TOKEN`, `HTTPS_PROXY`, `http_proxy`, `NODE_EXTRA_CA_CERTS`, and `NODE_TLS_REJECT_UNAUTHORIZED`, and `user_settings.env` contains `GITHUB_TOKEN` and `SSL_CERT_FILE`, none of them appear in `child_env` or `merged_settings.env`.
 
 ### `acquire_shared_claude_session`
 
@@ -107,6 +129,27 @@ It says no when:
 
 **A person who pins a label gets a fresh Cloud lease for that label in a private pinned runtime.** The request sets `preferred_label` to the requested label, `auto_rotate` to `false`, and `allow_cooling` to `true`. It keeps any explicit credits setting and uses the same safety and Cloud refusal rules as shared acquisition. The shared lease is untouched.
 
+### `heartbeat_claude_lease`
+
+Performs one background heartbeat for an active shared or pinned Claude lease so long-running (48h+) teammate keycard sessions renew silently within the `7-day max` / `24-hour idle` TTL window. **On HTTP `401` or `403`, the heartbeat stops immediately and clears the local lease without minting a replacement.**
+
+- If an unpinned lease's `cached_lease` is absent or now holds a different `lease_id`, return `{ action: "stopped_superseded" }` without touching the newer lease.
+- Call `cloud.heartbeat_lease` for `lease_id`.
+- On HTTP `200`: update `expires_at` from the reply (extending the active session within the `7-day max` / `24-hour idle` TTL) and set `last_heartbeat_at` to `now`; persist the updated shared lease via `fs.write_shared_lease` when not pinned, and return `{ action: "refreshed", lease }`.
+- On HTTP `401`, `403`, or `404`: unlink the local lease file via `fs.unlink` (only for this holder's own `lease_id`) and return `{ action: "stopped_revoked" }` with zero replacement lease requests.
+
+For example: Devon's shared Claude session runs past hour 48; the heartbeat receives HTTP `200` with a new `expires_at` and updates `expires_at` and `last_heartbeat_at`. When Maya unshares the seat, the next heartbeat receives HTTP `403`, unlinks the local lease, and returns `{ action: "stopped_revoked" }`.
+
+### `logout_claude_runtime`
+
+Clears the shared Claude lease and sweeps every user-owned `pdd-claude-pin-*` directory under the Claude runtime root without touching personal `~/.claude` files. **Symlinks and foreign-owned pinned directories are always skipped.**
+
+- If `shared_lease` has a non-empty `lease_id`, send a best-effort `cloud.release_lease` and unlink the shared `v2/lease.json` and legacy `lease.json`.
+- For each entry in `pinned_dirs`: if `is_symlink` is `true` or `owned_by_user` is `false`, append its `path` to `skipped_paths` and do not release or unlink anything for it.
+- For each user-owned, non-symlink `pdd-claude-pin-*` directory: release its `lease_id` via `cloud.release_lease` (when present), unlink its `lease.json`, every file in `session_files` (`sessions/*`), and the pinned directory `path` itself, recording removed paths in `removed_paths` and released IDs in `released_lease_ids`.
+
+For example: `pdd claude logout` finds two user-owned `pdd-claude-pin-*` directories plus one symlinked directory and one foreign-owned directory. It releases and removes only the two user-owned pinned directories and reports the other two in `skipped_paths`.
+
 ### `release_shared_claude_session`
 
 **Each exiting wrapper in the current runtime drops its own reference and private settings.** If another holder of the same lease remains, the launcher returns `null` and keeps that lease. When the last holder exits, the launcher sends a best-effort release request for that holder's Cloud lease ID and returns that ID even if the cache already holds a different lease. It only unlinks the shared cache when its lease ID matches the exiting holder's lease ID. For example, when `fixture-lease-a` exits after `fixture-lease-b` took over the cache, Cloud receives a release for `fixture-lease-a` and `fixture-lease-b` stays available to its live holders. The same safe-path rules apply.
@@ -115,7 +158,7 @@ It says no when:
 
 **Runs the full `pdd-claude` or `pdd claude` lifecycle with isolated settings, heartbeat, optional JSON effort provenance, and guaranteed cleanup.**
 
-After acquiring a lease, if the server returned `preferred_unavailable_fallback` (`{ label, reason }`) or a `paid_credits` lease (`billing_mode` or `funding.tier`), it writes a redacted one-line notice to `stderr`. It always unlinks the per-session `0600` settings file first on exit or signal before releasing locks or returning. It strips `PDD_*` and ambient Anthropic auth or routing variables from the child environment and redacts secrets from every error line.
+After acquiring a lease, if the server returned `preferred_unavailable_fallback` (`{ label, reason }`) or a `paid_credits` lease (`billing_mode` or `funding.tier`), it writes a redacted one-line notice to `stderr`. It always unlinks the per-session `0600` settings file first on exit or signal before releasing locks or returning. It strips `PDD_*`, ambient Anthropic auth or routing variables, `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `FTP_PROXY` in both cases), and custom CA or TLS bypass variables (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_TLS_REJECT_UNAUTHORIZED`, `DENO_CERT`, `AWS_CA_BUNDLE`) from the child environment and merged user `--settings` `env`, and redacts secrets from every error line. While running, a background heartbeat (`heartbeat_claude_lease`) silently refreshes active long-running (48h+) sessions within the `7-day max` / `24-hour idle` TTL and stops and invalidates the local lease immediately on HTTP `401` or `403`.
 
 When `PDD_CLAUDE_AUTO_FAIL_OPEN=1` is set and no `--account` pin was requested, it falls back to stock `claude` (stripping `PDD_*`) only on transient or unavailable lease errors, never on security, validation, or `reauth_required` errors.
 

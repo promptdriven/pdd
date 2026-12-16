@@ -968,10 +968,19 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
     if let Some(email) = account_email_metadata(account) {
         account["provider_email"] = email;
     }
+    let runtime_permission = account
+        .get("runtime_permission")
+        .and_then(Value::as_str)
+        .filter(|m| matches!(*m, "disabled" | "owner_only" | "pooled"))
+        .map(str::to_string);
     let interpreter_enabled = account
         .get("interpreter_enabled")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or_else(|| {
+            runtime_permission
+                .as_deref()
+                .is_some_and(|mode| mode != "disabled")
+        });
     account["interpreter_enabled"] = Value::Bool(interpreter_enabled);
     let checked = SeatCheckAges::of(account, now_epoch_ms());
     if opt_flag(input.options, "--json") {
@@ -1009,7 +1018,9 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
         "Label:         {label}\nProvider:      {provider}\nOwner:         {owner}\nStatus:        {status}\nSign-in email: {display_email}"
     );
     if account["provider"].as_str() == Some("codex") {
-        let interpreter_state = if interpreter_enabled { "on" } else { "off" };
+        let interpreter_state = runtime_permission
+            .as_deref()
+            .unwrap_or(if interpreter_enabled { "on" } else { "off" });
         message.push_str(&format!("\nInterpreter:   {interpreter_state}"));
     }
     message.push_str(&format!("\nChecked:       {}", checked.text()));
@@ -1020,38 +1031,77 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
     Ok(AccountsCliResult::new(0, redact_secrets(&message, &[])))
 }
 
+const INTERPRETER_OWNER_ONLY_MSG: &str =
+    "Only the account owner can change Prompt Interpreter access. Organization admins cannot change this switch.";
+const INTERPRETER_CODEX_ONLY_MSG: &str = "Prompt Interpreter access is Codex-only today.";
+const INTERPRETER_USAGE: &str =
+    "Usage: pdd accounts interpreter <seat> <disabled|owner_only|pooled> [--provider codex|claude|agy] [--json]";
+
+fn parse_interpreter_operands(operands: &[String]) -> Option<(&str, &'static str)> {
+    let [arg1, arg2] = operands else {
+        return None;
+    };
+    let a1 = arg1.trim();
+    let a2 = arg2.trim();
+    if a1.is_empty() || a2.is_empty() {
+        return None;
+    }
+    match a2 {
+        "disabled" => Some((a1, "disabled")),
+        "owner_only" => Some((a1, "owner_only")),
+        "pooled" => Some((a1, "pooled")),
+        _ => match a1 {
+            "on" => Some((a2, "owner_only")),
+            "off" => Some((a2, "disabled")),
+            _ => None,
+        },
+    }
+}
+
 fn handle_interpreter(
     input: &AccountsCliInput<'_>,
 ) -> Result<AccountsCliResult, CloudAccountsError> {
-    let (enabled, label) = match input.operands {
-        [mode, label] if matches!(mode.as_str(), "on" | "off") && !label.trim().is_empty() => {
-            (mode == "on", label.trim())
-        }
-        _ => {
-            return Ok(AccountsCliResult::new(
-                2,
-                "Usage: pdd accounts interpreter on|off LABEL [--provider codex] [--json]",
-            ))
-        }
+    let Some((label, mode)) = parse_interpreter_operands(input.operands) else {
+        return Ok(AccountsCliResult::new(2, INTERPRETER_USAGE));
     };
-    if opt_str(input.options, "--provider").unwrap_or("codex") != "codex" {
-        return Ok(AccountsCliResult::new(
-            2,
-            "Prompt Interpreter access supports only --provider codex.",
-        ));
+    let explicit_provider = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+    if let Some(provider) = explicit_provider {
+        if provider != "codex" {
+            return Ok(AccountsCliResult::new(2, INTERPRETER_CODEX_ONLY_MSG));
+        }
     }
 
-    let resolved = resolve_account(Some(label), input.cwd, input.env, Some("codex"))?;
+    let resolved = match resolve_account(Some(label), input.cwd, input.env, Some("codex")) {
+        Ok(found) => found,
+        Err(err)
+            if explicit_provider.is_none()
+                && matches!(err.code(), "not_found" | "account_not_found") =>
+        {
+            if let Ok(other) = resolve_account(Some(label), input.cwd, input.env, None) {
+                if other.account()["provider"].as_str() != Some("codex") {
+                    return Ok(AccountsCliResult::new(2, INTERPRETER_CODEX_ONLY_MSG));
+                }
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
+    if resolved.account()["provider"].as_str() != Some("codex") {
+        return Ok(AccountsCliResult::new(2, INTERPRETER_CODEX_ONLY_MSG));
+    }
+    if resolved.account().get("is_owner").and_then(Value::as_bool) == Some(false) {
+        return Ok(AccountsCliResult::new(1, INTERPRETER_OWNER_ONLY_MSG));
+    }
     let account_id = resolved.account()["account_id"]
         .as_str()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| {
             CloudAccountsError::new("The Codex account has no ID.", "missing_account_id")
         })?;
-    let mut reply = set_cloud_account_interpreter(account_id, enabled, input.cwd, input.env)
-        .map_err(|err| {
+    let mut reply =
+        set_cloud_account_interpreter(account_id, mode, input.cwd, input.env).map_err(|err| {
             let message = match err.status() {
-                403 => "Only the account owner or an authorized org admin can change Prompt Interpreter access.",
+                403 => INTERPRETER_OWNER_ONLY_MSG,
                 404 => "The Codex account is unavailable. Check the label with pdd accounts list.",
                 400 => "Prompt Interpreter access requires a Codex account.",
                 _ => return err,
@@ -1067,10 +1117,26 @@ fn handle_interpreter(
                 "invalid_response",
             )
         })?;
+    let effective_mode = account
+        .get("runtime_permission")
+        .and_then(Value::as_str)
+        .filter(|m| matches!(*m, "disabled" | "owner_only" | "pooled"))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if account.get("interpreter_enabled").and_then(Value::as_bool) == Some(false) {
+                "disabled".to_string()
+            } else {
+                mode.to_string()
+            }
+        });
     let is_enabled = account
         .get("interpreter_enabled")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(effective_mode != "disabled");
+    account.insert(
+        "runtime_permission".to_string(),
+        Value::String(effective_mode.clone()),
+    );
     account.insert("interpreter_enabled".to_string(), Value::Bool(is_enabled));
     if opt_flag(input.options, "--json") {
         return Ok(AccountsCliResult::new(
@@ -1081,14 +1147,16 @@ fn handle_interpreter(
     }
 
     let label = sanitize_status_text(account.get("label").and_then(Value::as_str).or(Some(label)));
-    let message = if is_enabled {
-        format!(
-            "Prompt Interpreter for \"{label}\" is ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off {label}"
-        )
-    } else {
-        format!(
-            "Prompt Interpreter for \"{label}\" is OFF. Turn on anytime: pdd accounts interpreter on {label}"
-        )
+    let message = match effective_mode.as_str() {
+        "owner_only" => format!(
+            "Prompt Interpreter for \"{label}\" is owner_only — PDD can use this subscription for your own Interpreter runs. Teammate sharing was not changed. Disable anytime: pdd accounts interpreter {label} disabled"
+        ),
+        "pooled" => format!(
+            "Prompt Interpreter for \"{label}\" is pooled — PDD can use this subscription for pooled Interpreter runs. Teammate sharing was not changed. Disable anytime: pdd accounts interpreter {label} disabled"
+        ),
+        _ => format!(
+            "Prompt Interpreter for \"{label}\" is disabled. Teammate sharing was not changed. Enable anytime: pdd accounts interpreter {label} owner_only"
+        ),
     };
     Ok(AccountsCliResult::new(0, redact_secrets(&message, &[])))
 }
@@ -1133,7 +1201,11 @@ fn dispatch_accounts_inner(
                     let interpreter_enabled = obj
                         .get("interpreter_enabled")
                         .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                        .unwrap_or_else(|| {
+                            obj.get("runtime_permission")
+                                .and_then(Value::as_str)
+                                .is_some_and(|m| matches!(m, "owner_only" | "pooled"))
+                        });
                     obj.insert(
                         "interpreter_enabled".to_string(),
                         Value::Bool(interpreter_enabled),
@@ -1590,7 +1662,7 @@ fn dispatch_accounts_inner(
                 .get("label")
                 .and_then(Value::as_str)
                 .unwrap_or(acc_id);
-            cloud_accounts_request(
+            let delete_resp = cloud_accounts_request(
                 "DELETE",
                 &format!("/v1/accounts/{}", encode_path_segment(acc_id)),
                 &CloudRequestOptions {
@@ -1603,11 +1675,22 @@ fn dispatch_accounts_inner(
                 },
             )?;
             sync_state_after_account_removal(account, resolved.accounts(), input.env);
-            invalidate_seat_runtime(account["provider"].as_str().unwrap_or(""), input.env);
-            Ok(AccountsCliResult::new(
-                0,
-                format!("Removed account \"{lbl}\"."),
-            ))
+            let provider = account["provider"].as_str().unwrap_or("");
+            invalidate_seat_runtime(provider, input.env);
+            let mut message = format!("Removed account \"{lbl}\".");
+            if let Some(days) = delete_resp
+                .get("backup_retention_days")
+                .and_then(Value::as_i64)
+                .filter(|&d| d > 0)
+            {
+                message.push_str(&format!("\nEncrypted backups expire after {days} days."));
+            }
+            if provider == "claude" {
+                message.push_str(
+                    "\nManual revoke steps for Claude:\n  1. Open https://claude.ai/settings\n  2. Find and revoke the Claude Code OAuth session/token for this login.\nNote: These instructions alone do not confirm upstream revocation until you complete them in Claude settings.",
+                );
+            }
+            Ok(AccountsCliResult::new(0, redact_secrets(&message, &[])))
         }
         "log" => {
             let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());

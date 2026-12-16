@@ -19,7 +19,7 @@ use crate::cloud::state::{
 };
 use crate::config::codex_gateway::{
     build_gateway_auth_json, resolve_codex_gateway_endpoints, stop_codex_app_server_daemon,
-    sync_managed_codex_home_links,
+    sync_managed_codex_home_links, validate_codex_config_overrides,
 };
 use crate::config::codex_mirror::{
     ensure_user_codex_home_baseline, needs_codex_config_writeback_normalization,
@@ -186,6 +186,9 @@ pub(crate) fn parse_codex_args(
     let allow_paid_credits = parsed.allow_paid_credits();
     let misplaced_wrapper_flag = parsed.misplaced_wrapper_flag();
     let (preferred_account, show_pdd_help, codex_args) = parsed.into_parts();
+    if !show_pdd_help {
+        validate_codex_config_overrides(&codex_args)?;
+    }
     Ok(ParsedCodexArgs {
         preferred_account,
         allow_paid_credits,
@@ -1471,8 +1474,18 @@ pub fn apply_codex_heartbeat_refresh(
     let _ = write_atomic_private(meta_path, txt.as_bytes(), 0o700, 0o600);
 }
 
-/// A pinned session keeps its seat, so only the lease expiry moves forward.
+/// A pinned session keeps its seat, so the lease expiry and `last_heartbeat_at` move forward.
 pub fn apply_pinned_codex_heartbeat_refresh(meta_path: &Path, target_id: &str, reply: &Value) {
+    apply_pinned_codex_heartbeat_refresh_at(meta_path, target_id, reply, now_epoch_ms());
+}
+
+/// Deterministic timestamp variant of `apply_pinned_codex_heartbeat_refresh`.
+pub fn apply_pinned_codex_heartbeat_refresh_at(
+    meta_path: &Path,
+    target_id: &str,
+    reply: &Value,
+    now_ms: i64,
+) {
     let Some(exp) = reply.get("expires_at").and_then(Value::as_str) else {
         return;
     };
@@ -1483,6 +1496,10 @@ pub fn apply_pinned_codex_heartbeat_refresh(meta_path: &Path, target_id: &str, r
         return;
     }
     cur.insert("expires_at".to_string(), Value::String(exp.to_string()));
+    cur.insert(
+        "last_heartbeat_at".to_string(),
+        Value::String(iso_from_epoch_ms(now_ms)),
+    );
     let txt = format!(
         "{}\n",
         serde_json::to_string_pretty(&Value::Object(cur)).unwrap_or_else(|_| "{}".to_string())

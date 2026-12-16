@@ -21,7 +21,8 @@ use crate::cloud::classify::{is_local_reauth_unresolved, is_reauth_required_acco
 use crate::cloud::client::release_cloud_lease;
 use crate::cloud::state::{is_cloud_accounts_active, read_cloud_accounts_state};
 use crate::config::claude_gateway::{
-    build_claude_gateway_settings_overlay, restore_local_claude_gateway_config,
+    build_claude_gateway_settings_overlay, is_stripped_claude_env_key,
+    restore_local_claude_gateway_config,
 };
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
@@ -48,16 +49,6 @@ use uuid::Uuid;
 
 pub(crate) const SHARED_CLAUDE_RUNTIME_VERSION: &str = "v2";
 
-const STRIPPED_CLAUDE_ENV_VARS: &[&str] = &[
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-];
-
 pub const PDD_CLAUDE_HELP_TEXT: &str = "\
 pdd claude — Launch Claude Code through your PDD Cloud account pool.
 
@@ -79,11 +70,10 @@ Enroll with: pdd accounts add --provider claude  (alias: pdd-claude --account <l
 ";
 
 pub fn build_pdd_claude_child_env(base_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let mut out = strip_pdd_env(base_env);
-    for key in STRIPPED_CLAUDE_ENV_VARS {
-        out.remove(*key);
-    }
-    out
+    strip_pdd_env(base_env)
+        .into_iter()
+        .filter(|(key, _)| !is_stripped_claude_env_key(key))
+        .collect()
 }
 
 pub fn resolve_claude_runtime_root(env: &BTreeMap<String, String>) -> PathBuf {
@@ -813,6 +803,78 @@ pub fn release_pinned_claude_session(
     lease_id
 }
 
+fn sweep_pinned_claude_runtime_dirs(
+    runtime_root: &Path,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    revoked: &mut Vec<String>,
+) -> bool {
+    let uid = current_uid();
+    let Ok(entries) = fs::read_dir(runtime_root) else {
+        return false;
+    };
+    let mut cleared_any = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("pdd-claude-pin-") {
+            continue;
+        }
+        let pin_dir = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&pin_dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() || metadata_uid(&meta) != uid {
+            continue;
+        }
+
+        let lease_path = pin_dir.join("lease.json");
+        let lease_id = read_safe_json_regular_file(&lease_path, Some(uid))
+            .and_then(|m| {
+                m.get("lease_id")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+            })
+            .filter(|id| !id.is_empty());
+
+        let sessions_dir = pin_dir.join("sessions");
+        if let Ok(s_meta) = fs::symlink_metadata(&sessions_dir) {
+            if !s_meta.file_type().is_symlink() && s_meta.is_dir() && metadata_uid(&s_meta) == uid {
+                if let Ok(s_entries) = fs::read_dir(&sessions_dir) {
+                    for s_ent in s_entries.flatten() {
+                        let sp = s_ent.path();
+                        if let Ok(f_meta) = fs::symlink_metadata(&sp) {
+                            if !f_meta.file_type().is_symlink() && f_meta.is_file() {
+                                unlink_quiet(&sp);
+                            }
+                        }
+                    }
+                }
+                let _ = fs::remove_dir(&sessions_dir);
+            }
+        }
+
+        if let Ok(l_meta) = fs::symlink_metadata(&lease_path) {
+            if !l_meta.file_type().is_symlink() && l_meta.is_file() {
+                unlink_quiet(&lease_path);
+            }
+        }
+
+        if let Some(id) = lease_id {
+            if !revoked.contains(&id) {
+                let _ = release_cloud_lease(&id, cwd, env, 2500);
+                revoked.push(id);
+            }
+        }
+
+        let _ = fs::remove_dir(&pin_dir);
+        cleared_any = true;
+    }
+    cleared_any
+}
+
 pub fn logout_shared_claude_runtime(
     cwd: &Path,
     env: &BTreeMap<String, String>,
@@ -820,40 +882,47 @@ pub fn logout_shared_claude_runtime(
     let runtime_root = resolve_claude_runtime_root(env);
     let shared = shared_claude_runtime_dir(env, None);
     let mut revoked = Vec::new();
-    if existing_runtime_dir(&runtime_root)? && existing_runtime_dir(&shared)? {
-        with_claude_runtime_lock(&shared, || {
-            for dir in [shared.join(SHARED_CLAUDE_RUNTIME_VERSION), shared.clone()] {
-                if !existing_runtime_dir(&dir)? {
-                    continue;
-                }
-                let lease_path = dir.join("lease.json");
-                let lease_id = read_safe_json_regular_file(&lease_path, Some(current_uid()))
-                    .and_then(|meta| {
-                        meta.get("lease_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
-                    .filter(|id| !id.is_empty() && !revoked.contains(id));
-                unlink_shared_lease(&lease_path)?;
-                if let Some(id) = lease_id {
-                    // Release a cleared generation before inspecting the next generation.
-                    let _ = release_cloud_lease(&id, cwd, env, 2500);
-                    revoked.push(id);
-                }
-                let sessions = dir.join("sessions");
-                if existing_runtime_dir(&sessions)? {
-                    if let Ok(entries) = fs::read_dir(sessions) {
-                        for entry in entries.flatten() {
-                            unlink_quiet(&entry.path());
+    let mut cleared_pinned = false;
+    if existing_runtime_dir(&runtime_root)? {
+        if existing_runtime_dir(&shared)? {
+            with_claude_runtime_lock(&shared, || {
+                for dir in [shared.join(SHARED_CLAUDE_RUNTIME_VERSION), shared.clone()] {
+                    if !existing_runtime_dir(&dir)? {
+                        continue;
+                    }
+                    let lease_path = dir.join("lease.json");
+                    let lease_id = read_safe_json_regular_file(&lease_path, Some(current_uid()))
+                        .and_then(|meta| {
+                            meta.get("lease_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .filter(|id| !id.is_empty() && !revoked.contains(id));
+                    unlink_shared_lease(&lease_path)?;
+                    if let Some(id) = lease_id {
+                        // Release a cleared generation before inspecting the next generation.
+                        let _ = release_cloud_lease(&id, cwd, env, 2500);
+                        revoked.push(id);
+                    }
+                    let sessions = dir.join("sessions");
+                    if existing_runtime_dir(&sessions)? {
+                        if let Ok(entries) = fs::read_dir(sessions) {
+                            for entry in entries.flatten() {
+                                unlink_quiet(&entry.path());
+                            }
                         }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        }
+        cleared_pinned = sweep_pinned_claude_runtime_dirs(&runtime_root, cwd, env, &mut revoked);
     }
     let _ = restore_local_claude_gateway_config(env, None, true);
-    Ok(revoked.into_iter().next())
+    Ok(revoked
+        .into_iter()
+        .next()
+        .or_else(|| cleared_pinned.then(|| "pinned".to_string())))
 }
 
 fn start_claude_heartbeat(

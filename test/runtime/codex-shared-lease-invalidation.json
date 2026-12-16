@@ -49,6 +49,11 @@
         {"args": {"provider": "codex"}, "result": {"bundle": {"auth_json": {"tokens": {"access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "fixture-subject"}}}}}
       ]
     },
+    "login-pool.prepare_upload_credentials": {
+      "action": "port.write",
+      "world_pointer": "/bundle_calls",
+      "result_template": {"mode": "plaintext_loopback", "bundle": {"auth_json": {"tokens": {"access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "fixture-subject"}}}}
+    },
     "login-pool.lease_cloud_account": {
       "action": "port.write",
       "world_pointer": "/lease_requests",

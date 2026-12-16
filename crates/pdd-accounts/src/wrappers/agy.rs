@@ -780,6 +780,18 @@ pub(super) fn apply_agy_heartbeat_refresh(path: &Path, id: &str, beat: &Value) {
     }
 }
 
+pub(crate) fn apply_agy_heartbeat_invalidation(
+    root: &Path,
+    group: Uuid,
+    lease_path: &Path,
+    id: &str,
+) {
+    if read_json::<Lease>(lease_path).is_some_and(|lease| lease.id == id) {
+        clear_shared_group(root, group);
+        let _ = Lease::invalidate_file(lease_path);
+    }
+}
+
 fn heartbeat(
     root: &Path,
     member: &Membership,
@@ -791,7 +803,7 @@ fn heartbeat(
     let refresh_path = lease_path.clone();
     let invalid_path = lease_path.clone();
     let invalid_root = root.to_path_buf();
-    HeartbeatHandle::start(
+    HeartbeatHandle::start_for_current_lease(
         HeartbeatConfig {
             initial_lease_id: member.lease_id.clone(),
             lease_path,
@@ -809,12 +821,7 @@ fn heartbeat(
             env: env.clone(),
         },
         move |id, beat| apply_agy_heartbeat_refresh(&refresh_path, id, beat),
-        move |id| {
-            if read_json::<Lease>(&invalid_path).is_some_and(|lease| lease.id == id) {
-                unlink_quiet(&invalid_path);
-                clear_shared_group(&invalid_root, group);
-            }
-        },
+        move |id| apply_agy_heartbeat_invalidation(&invalid_root, group, &invalid_path, id),
     )
 }
 
@@ -1364,5 +1371,55 @@ mod startup_gc_tests {
         assert!(!runtime.join("shared.json").exists());
         assert!(live_lease.exists());
         assert!(sym_pids_lease.exists());
+    }
+
+    #[test]
+    fn agy_heartbeat_refreshes_48h_plus_and_invalidates_shared_on_revoke() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("agy-runtime");
+        let group = Uuid::new_v4();
+        let dir = group_dir(&runtime, group);
+        create_private_dir_atomic(&dir, true).unwrap();
+        let lease_path = dir.join("lease.json");
+        let shared_path = runtime.join("shared.json");
+
+        let lease = Lease {
+            id: "lse_agy_48h".into(),
+            route: Url::parse("http://127.0.0.1:9999/v1/agy-gateway/lse_agy_48h").unwrap(),
+            grant: "pddg_lse_agy_fixture".into(),
+            email: "maya@example.test".into(),
+            account_id: "acc_agy_1".into(),
+            label: "maya-agy".into(),
+            is_owner: Some(false),
+            owner_login: Some("maya".into()),
+            invalidated: false,
+            expires_at: "2026-12-16T00:00:00Z".into(),
+            last_heartbeat_at: "2026-12-15T00:00:00Z".into(),
+        };
+        write_json(&lease_path, &lease).unwrap();
+        write_json(&shared_path, &SharedGroup { group }).unwrap();
+
+        // Multi-cycle silent renewal past 48h (within 7-day max / 24h idle TTL).
+        for next_exp in [
+            "2026-12-17T00:00:00Z",
+            "2026-12-18T00:00:00Z",
+            "2026-12-19T00:00:00Z",
+        ] {
+            apply_agy_heartbeat_refresh(
+                &lease_path,
+                "lse_agy_48h",
+                &json!({ "expires_at": next_exp }),
+            );
+            let updated: Lease = read_json(&lease_path).unwrap();
+            assert_eq!(updated.expires_at, next_exp);
+            assert!(!updated.invalidated);
+            assert!(shared_path.exists());
+        }
+
+        // On 401/403 revocation: shared.json is cleared and lease.invalidated becomes true.
+        apply_agy_heartbeat_invalidation(&runtime, group, &lease_path, "lse_agy_48h");
+        assert!(!shared_path.exists());
+        let invalidated: Lease = read_json(&lease_path).unwrap();
+        assert!(invalidated.invalidated);
     }
 }

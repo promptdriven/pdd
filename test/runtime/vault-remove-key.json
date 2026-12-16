@@ -1,0 +1,135 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {
+    "shared_leases": {
+      "codex": {"lease_id": "codex-lease-active"},
+      "claude": {"lease_id": "claude-lease-active"}
+    },
+    "local_calls": []
+  },
+  "simulation": {
+    "http.accounts_request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/noop", "env": {}, "body": {}},
+          "result": {"status": 200, "data": {}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                {
+                  "account_id": "acc-maya-codex",
+                  "label": "maya-codex",
+                  "provider": "codex",
+                  "state": "ready",
+                  "status": "ready",
+                  "is_owner": true,
+                  "runtime_permission": "owner_only",
+                  "interpreter_enabled": true
+                },
+                {
+                  "account_id": "acc-maya-claude",
+                  "label": "maya-claude",
+                  "provider": "claude",
+                  "state": "ready",
+                  "status": "ready",
+                  "is_owner": true,
+                  "runtime_permission": "disabled",
+                  "interpreter_enabled": false
+                }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": {"method": "DELETE", "path": "/v1/accounts/acc-maya-codex", "env": {}},
+          "result": {
+            "status": 200,
+            "data": {
+              "deleted": true,
+              "backup_retention_days": 30
+            }
+          }
+        },
+        {
+          "args": {"method": "DELETE", "path": "/v1/accounts/acc-maya-claude", "env": {}},
+          "result": {
+            "status": 200,
+            "data": {
+              "deleted": true,
+              "backup_retention_days": 30
+            }
+          }
+        }
+      ]
+    },
+    "fs.unlink_shared_lease": "kv.put(/shared_leases, key=/provider, value=/value)",
+    "credentials.read_bundle": "port.write(/local_calls)",
+    "fs.lock": "port.write(/local_calls)",
+    "fs.read": "port.write(/local_calls)",
+    "fs.write": "port.write(/local_calls)",
+    "fs.clear_reauth": "port.write(/local_calls)",
+    "process.spawn": "port.write(/local_calls)",
+    "clock.now": {"action": "port.write", "world_pointer": "/local_calls", "result_template": {"now_ms": 1797249600000}},
+    "agy.sign_in": "port.write(/local_calls)",
+    "accounts_cloud.list": "port.write(/local_calls)",
+    "accounts_cloud.upload": "port.write(/local_calls)",
+    "accounts_state.read": "port.write(/local_calls)",
+    "accounts_state.write": "port.write(/local_calls)"
+  },
+  "steps": [
+    {
+      "id": "remove-codex-with-retention",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "remove",
+        "operands": ["maya-codex"],
+        "options": {},
+        "cwd": "/home/maya",
+        "env": {}
+      },
+      "checks": {
+        "remove-codex-and-clear-cache": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Removed account \"maya-codex\"."],
+          ["calls", "fs.unlink_shared_lease", "=", 1],
+          ["world", "/shared_leases/codex", "=", null]
+        ],
+        "show-backup-retention": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "30 days"]
+        ]
+      }
+    },
+    {
+      "id": "remove-claude-with-manual-revoke-and-honesty-note",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "remove",
+        "operands": ["maya-claude"],
+        "options": {},
+        "cwd": "/home/maya",
+        "env": {}
+      },
+      "checks": {
+        "claude-manual-revoke-steps": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Removed account \"maya-claude\"."],
+          ["result", "/message", "contains", "claude.ai/settings"],
+          ["calls", "fs.unlink_shared_lease", "=", 1],
+          ["world", "/shared_leases/claude", "=", null]
+        ],
+        "honest-upstream-revocation-note": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "do not confirm upstream revocation"],
+          ["result", "/message", "contains", "Claude settings"]
+        ]
+      }
+    }
+  ]
+}

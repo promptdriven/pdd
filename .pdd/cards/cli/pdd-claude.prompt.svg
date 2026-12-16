@@ -1,150 +1,223 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="1022" viewBox="0 0 920 1022" role="img"><title>Inputs, outputs and dependencies of cli/pdd-claude</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1m{fill:#F1F5F9}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1m{fill:#1F2630}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
-<rect x="0.5" y="0.5" width="919" height="1021" rx="12" class="f14 s1a"/>
-<rect x="274.56" y="23" width="280" height="790" rx="10" class="f10" opacity="0.07"/>
-<rect x="273.56" y="20" width="282" height="790" rx="10" class="f1g s1b"/>
-<path d="M273.56 56V30A10 10 0 0 1 283.56 20H545.56A10 10 0 0 1 555.56 30V56Z" class="f10"/>
-<line x1="273.56" y1="147" x2="555.56" y2="147" class="s1a"/>
-<rect x="309.56" y="267.5" width="95" height="18" rx="9" class="fe sf"/>
-<circle cx="319.56" cy="276.5" r="6" class="fd"/>
-<line x1="273.56" y1="389" x2="555.56" y2="389" class="s1a"/>
-<rect x="309.56" y="465.5" width="95" height="18" rx="9" class="fe sf"/>
-<circle cx="319.56" cy="474.5" r="6" class="fd"/>
-<line x1="273.56" y1="543" x2="555.56" y2="543" class="s1a"/>
-<line x1="273.56" y1="697" x2="555.56" y2="697" class="s1a"/>
-<rect x="309.56" y="742" width="95" height="18" rx="9" class="fe sf"/>
-<circle cx="319.56" cy="751" r="6" class="fd"/>
-<rect x="309.56" y="764" width="133.4" height="18" rx="9" class="fe sf"/>
-<circle cx="319.56" cy="773" r="6" class="fd"/>
-<rect x="61.56" y="66" width="174" height="71" rx="7" class="f1h"/>
-<path d="M61.56 90V73A7 7 0 0 1 68.56 66H228.56A7 7 0 0 1 235.56 73V90Z" class="f1j"/>
-<line x1="61.56" y1="90" x2="235.56" y2="90" class="s1b"/>
-<rect x="61.56" y="90" width="174" height="22" class="f1h"/>
-<rect x="180.56" y="93" width="45" height="16" rx="4" class="fe sf"/>
-<path d="M61.56 112H235.56V130A7 7 0 0 1 228.56 137H68.56A7 7 0 0 1 61.56 130Z" class="f1i"/>
-<rect x="186.56" y="115" width="39" height="16" rx="4" class="f2 s3"/>
-<rect x="61.56" y="66" width="174" height="71" rx="7" fill="none" class="s1b"/>
-<rect x="61.56" y="157" width="174" height="222" rx="7" class="f1h"/>
-<path d="M61.56 181V164A7 7 0 0 1 68.56 157H228.56A7 7 0 0 1 235.56 164V181Z" class="f1j"/>
-<line x1="61.56" y1="181" x2="235.56" y2="181" class="s1b"/>
-<rect x="61.56" y="181" width="174" height="22" class="f1h"/>
-<rect x="61.56" y="203" width="174" height="19" class="f1j"/>
-<line x1="61.56" y1="203" x2="235.56" y2="203" class="s1b"/>
-<line x1="61.56" y1="222" x2="235.56" y2="222" class="s1a"/>
-<rect x="61.56" y="222" width="174" height="22" class="f1h"/>
-<rect x="61.56" y="244" width="174" height="22" class="f1i"/>
-<rect x="61.56" y="266" width="174" height="22" class="f1h"/>
-<rect x="61.56" y="288" width="174" height="22" class="f1i"/>
-<rect x="61.56" y="310" width="174" height="22" class="f1h"/>
-<rect x="61.56" y="332" width="174" height="22" class="f1i"/>
-<path d="M61.56 354H235.56V372A7 7 0 0 1 228.56 379H68.56A7 7 0 0 1 61.56 372Z" class="f1h"/>
-<rect x="61.56" y="157" width="174" height="222" rx="7" fill="none" class="s1b"/>
-<rect x="61.56" y="399" width="174" height="134" rx="7" class="f1h"/>
-<path d="M61.56 423V406A7 7 0 0 1 68.56 399H228.56A7 7 0 0 1 235.56 406V423Z" class="f1j"/>
-<line x1="61.56" y1="423" x2="235.56" y2="423" class="s1b"/>
-<rect x="61.56" y="423" width="174" height="22" class="f1h"/>
-<rect x="61.56" y="445" width="174" height="22" class="f1i"/>
-<rect x="61.56" y="467" width="174" height="19" class="f1j"/>
-<line x1="61.56" y1="467" x2="235.56" y2="467" class="s1b"/>
-<line x1="61.56" y1="486" x2="235.56" y2="486" class="s1a"/>
-<rect x="61.56" y="486" width="174" height="22" class="f1h"/>
-<path d="M61.56 508H235.56V526A7 7 0 0 1 228.56 533H68.56A7 7 0 0 1 61.56 526Z" class="f1i"/>
-<rect x="61.56" y="399" width="174" height="134" rx="7" fill="none" class="s1b"/>
-<rect x="61.56" y="553" width="174" height="134" rx="7" class="f1h"/>
-<path d="M61.56 577V560A7 7 0 0 1 68.56 553H228.56A7 7 0 0 1 235.56 560V577Z" class="f1j"/>
-<line x1="61.56" y1="577" x2="235.56" y2="577" class="s1b"/>
-<rect x="61.56" y="577" width="174" height="22" class="f1h"/>
-<rect x="61.56" y="599" width="174" height="22" class="f1i"/>
-<rect x="61.56" y="621" width="174" height="19" class="f1j"/>
-<line x1="61.56" y1="621" x2="235.56" y2="621" class="s1b"/>
-<line x1="61.56" y1="640" x2="235.56" y2="640" class="s1a"/>
-<rect x="61.56" y="640" width="174" height="22" class="f1h"/>
-<path d="M61.56 662H235.56V680A7 7 0 0 1 228.56 687H68.56A7 7 0 0 1 61.56 680Z" class="f1i"/>
-<rect x="61.56" y="553" width="174" height="134" rx="7" fill="none" class="s1b"/>
-<rect x="61.56" y="707" width="174" height="93" rx="7" class="f1h"/>
-<path d="M61.56 731V714A7 7 0 0 1 68.56 707H228.56A7 7 0 0 1 235.56 714V731Z" class="f1j"/>
-<line x1="61.56" y1="731" x2="235.56" y2="731" class="s1b"/>
-<rect x="61.56" y="731" width="174" height="22" class="f1h"/>
-<rect x="180.56" y="734" width="45" height="16" rx="4" class="fe sf"/>
-<rect x="61.56" y="753" width="174" height="22" class="f1i"/>
-<path d="M61.56 775H235.56V793A7 7 0 0 1 228.56 800H68.56A7 7 0 0 1 61.56 793Z" class="f1h"/>
-<rect x="61.56" y="707" width="174" height="93" rx="7" fill="none" class="s1b"/>
-<rect x="593.56" y="88.5" width="264.88" height="26" rx="13" class="f2 s3"/>
-<circle cx="607.56" cy="101.5" r="8" class="f1"/>
-<rect x="593.56" y="354" width="264.88" height="26" rx="13" class="f2 s3"/>
-<circle cx="607.56" cy="367" r="8" class="f1"/>
-<rect x="593.56" y="607" width="264.88" height="26" rx="6" class="f1g s1b"/>
-<rect x="593.56" y="729" width="264.88" height="49" rx="7" class="f1g"/>
-<path d="M593.56 753V736A7 7 0 0 1 600.56 729H851.44A7 7 0 0 1 858.44 736V753Z" class="f1m"/>
-<line x1="593.56" y1="753" x2="858.44" y2="753" class="s1b"/>
-<path d="M593.56 753H858.44V771A7 7 0 0 1 851.44 778H600.56A7 7 0 0 1 593.56 771Z" class="f1g"/>
-<rect x="815.44" y="756" width="33" height="16" rx="4" class="f8 s9"/>
-<rect x="593.56" y="729" width="264.88" height="49" rx="7" fill="none" class="s1b"/>
-<rect x="20" y="840" width="426.88" height="66" rx="10" class="f1g s1b"/>
-<rect x="36" y="868" width="151.68" height="26" rx="13" class="f2 s3"/>
-<circle cx="50" cy="881" r="8" class="f1"/>
-<rect x="195.68" y="868" width="151.68" height="26" rx="13" class="f2 s3"/>
-<circle cx="209.68" cy="881" r="8" class="f1"/>
-<rect x="462.88" y="840" width="437.12" height="162" rx="10" class="f1g s1b"/>
-<rect x="478.88" y="868" width="198.56" height="26" rx="13" class="f8 s9"/>
-<circle cx="492.88" cy="881" r="8" class="f7"/>
-<rect x="685.44" y="868" width="198.56" height="26" rx="13" class="f8 s9"/>
-<circle cx="699.44" cy="881" r="8" class="f7"/>
-<rect x="478.88" y="900" width="198.56" height="26" rx="13" class="f8 s9"/>
-<circle cx="492.88" cy="913" r="8" class="f7"/>
-<rect x="685.44" y="900" width="198.56" height="26" rx="13" class="f8 s9"/>
-<circle cx="699.44" cy="913" r="8" class="f7"/>
-<rect x="478.88" y="932" width="198.56" height="26" rx="13" class="f8 s9"/>
-<circle cx="492.88" cy="945" r="8" class="f7"/>
-<rect x="685.44" y="932" width="198.56" height="26" rx="13" class="f8 s9"/>
-<circle cx="699.44" cy="945" r="8" class="f7"/>
-<rect x="478.88" y="964" width="198.56" height="26" rx="13" class="f8 s9"/>
-<circle cx="492.88" cy="977" r="8" class="f7"/>
-<rect x="685.44" y="964" width="198.56" height="26" rx="13" class="f8 s9"/>
-<circle cx="699.44" cy="977" r="8" class="f7"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1002" height="1430" viewBox="0 0 1002 1430" role="img"><title>Inputs, outputs and dependencies of cli/pdd-claude</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.fw{fill:#F1F5F9}.fz{fill:#334155}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.sx{stroke:#CBD5E1}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.fw{fill:#1C2128}.fz{fill:#C9D1D9}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.sx{stroke:#3D444D}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="1001" height="1429" rx="12" class="f14 s1a"/>
+<rect x="233" y="23" width="280" height="1230" rx="10" class="f10" opacity="0.07"/>
+<rect x="232" y="20" width="282" height="1230" rx="10" class="f1g s1b"/>
+<path d="M232 56V30A10 10 0 0 1 242 20H504A10 10 0 0 1 514 30V56Z" class="f10"/>
+<line x1="232" y1="147" x2="514" y2="147" class="s1a"/>
+<line x1="232" y1="279" x2="514" y2="279" class="s1a"/>
+<rect x="268" y="399.5" width="95" height="18" rx="9" class="fe sf"/>
+<circle cx="278" cy="408.5" r="6" class="fd"/>
+<line x1="232" y1="521" x2="514" y2="521" class="s1a"/>
+<rect x="268" y="597.5" width="95" height="18" rx="9" class="fe sf"/>
+<circle cx="278" cy="606.5" r="6" class="fd"/>
+<line x1="232" y1="675" x2="514" y2="675" class="s1a"/>
+<line x1="232" y1="851" x2="514" y2="851" class="s1a"/>
+<line x1="232" y1="983" x2="514" y2="983" class="s1a"/>
+<line x1="232" y1="1137" x2="514" y2="1137" class="s1a"/>
+<rect x="268" y="1182" width="95" height="18" rx="9" class="fe sf"/>
+<circle cx="278" cy="1191" r="6" class="fd"/>
+<rect x="268" y="1204" width="133.4" height="18" rx="9" class="fe sf"/>
+<circle cx="278" cy="1213" r="6" class="fd"/>
+<rect x="20" y="66" width="174" height="71" rx="7" class="f1h"/>
+<path d="M20 90V73A7 7 0 0 1 27 66H187A7 7 0 0 1 194 73V90Z" class="f1j"/>
+<line x1="20" y1="90" x2="194" y2="90" class="s1b"/>
+<rect x="20" y="90" width="174" height="22" class="f1h"/>
+<rect x="139" y="93" width="45" height="16" rx="4" class="fe sf"/>
+<path d="M20 112H194V130A7 7 0 0 1 187 137H27A7 7 0 0 1 20 130Z" class="f1i"/>
+<rect x="145" y="115" width="39" height="16" rx="4" class="f2 s3"/>
+<rect x="20" y="66" width="174" height="71" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="157" width="174" height="112" rx="7" class="f1h"/>
+<path d="M20 181V164A7 7 0 0 1 27 157H187A7 7 0 0 1 194 164V181Z" class="f1j"/>
+<line x1="20" y1="181" x2="194" y2="181" class="s1b"/>
+<rect x="20" y="181" width="174" height="22" class="f1h"/>
+<rect x="20" y="203" width="174" height="22" class="f1i"/>
+<rect x="20" y="225" width="174" height="19" class="f1j"/>
+<line x1="20" y1="225" x2="194" y2="225" class="s1b"/>
+<line x1="20" y1="244" x2="194" y2="244" class="s1a"/>
+<path d="M20 244H194V262A7 7 0 0 1 187 269H27A7 7 0 0 1 20 262Z" class="f1h"/>
+<rect x="20" y="157" width="174" height="112" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="289" width="174" height="222" rx="7" class="f1h"/>
+<path d="M20 313V296A7 7 0 0 1 27 289H187A7 7 0 0 1 194 296V313Z" class="f1j"/>
+<line x1="20" y1="313" x2="194" y2="313" class="s1b"/>
+<rect x="20" y="313" width="174" height="22" class="f1h"/>
+<rect x="20" y="335" width="174" height="19" class="f1j"/>
+<line x1="20" y1="335" x2="194" y2="335" class="s1b"/>
+<line x1="20" y1="354" x2="194" y2="354" class="s1a"/>
+<rect x="20" y="354" width="174" height="22" class="f1h"/>
+<rect x="20" y="376" width="174" height="22" class="f1i"/>
+<rect x="20" y="398" width="174" height="22" class="f1h"/>
+<rect x="20" y="420" width="174" height="22" class="f1i"/>
+<rect x="20" y="442" width="174" height="22" class="f1h"/>
+<rect x="20" y="464" width="174" height="22" class="f1i"/>
+<path d="M20 486H194V504A7 7 0 0 1 187 511H27A7 7 0 0 1 20 504Z" class="f1h"/>
+<rect x="20" y="289" width="174" height="222" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="531" width="174" height="134" rx="7" class="f1h"/>
+<path d="M20 555V538A7 7 0 0 1 27 531H187A7 7 0 0 1 194 538V555Z" class="f1j"/>
+<line x1="20" y1="555" x2="194" y2="555" class="s1b"/>
+<rect x="20" y="555" width="174" height="22" class="f1h"/>
+<rect x="20" y="577" width="174" height="22" class="f1i"/>
+<rect x="20" y="599" width="174" height="19" class="f1j"/>
+<line x1="20" y1="599" x2="194" y2="599" class="s1b"/>
+<line x1="20" y1="618" x2="194" y2="618" class="s1a"/>
+<rect x="20" y="618" width="174" height="22" class="f1h"/>
+<path d="M20 640H194V658A7 7 0 0 1 187 665H27A7 7 0 0 1 20 658Z" class="f1i"/>
+<rect x="20" y="531" width="174" height="134" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="685" width="174" height="156" rx="7" class="f1h"/>
+<path d="M20 709V692A7 7 0 0 1 27 685H187A7 7 0 0 1 194 692V709Z" class="f1j"/>
+<line x1="20" y1="709" x2="194" y2="709" class="s1b"/>
+<rect x="20" y="709" width="174" height="22" class="f1h"/>
+<rect x="151" y="712" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="20" y="731" width="174" height="22" class="f1i"/>
+<rect x="151" y="734" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="20" y="753" width="174" height="22" class="f1h"/>
+<rect x="20" y="775" width="174" height="19" class="f1j"/>
+<line x1="20" y1="775" x2="194" y2="775" class="s1b"/>
+<line x1="20" y1="794" x2="194" y2="794" class="s1a"/>
+<rect x="20" y="794" width="174" height="22" class="f1h"/>
+<path d="M20 816H194V834A7 7 0 0 1 187 841H27A7 7 0 0 1 20 834Z" class="f1i"/>
+<rect x="145" y="819" width="39" height="16" rx="4" class="f2 s3"/>
+<rect x="20" y="685" width="174" height="156" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="861" width="174" height="112" rx="7" class="f1h"/>
+<path d="M20 885V868A7 7 0 0 1 27 861H187A7 7 0 0 1 194 868V885Z" class="f1j"/>
+<line x1="20" y1="885" x2="194" y2="885" class="s1b"/>
+<rect x="20" y="885" width="174" height="22" class="f1h"/>
+<rect x="20" y="907" width="174" height="19" class="f1j"/>
+<line x1="20" y1="907" x2="194" y2="907" class="s1b"/>
+<line x1="20" y1="926" x2="194" y2="926" class="s1a"/>
+<rect x="20" y="926" width="174" height="22" class="f1h"/>
+<path d="M20 948H194V966A7 7 0 0 1 187 973H27A7 7 0 0 1 20 966Z" class="f1i"/>
+<rect x="20" y="861" width="174" height="112" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="993" width="174" height="134" rx="7" class="f1h"/>
+<path d="M20 1017V1000A7 7 0 0 1 27 993H187A7 7 0 0 1 194 1000V1017Z" class="f1j"/>
+<line x1="20" y1="1017" x2="194" y2="1017" class="s1b"/>
+<rect x="20" y="1017" width="174" height="22" class="f1h"/>
+<rect x="20" y="1039" width="174" height="22" class="f1i"/>
+<rect x="20" y="1061" width="174" height="19" class="f1j"/>
+<line x1="20" y1="1061" x2="194" y2="1061" class="s1b"/>
+<line x1="20" y1="1080" x2="194" y2="1080" class="s1a"/>
+<rect x="20" y="1080" width="174" height="22" class="f1h"/>
+<path d="M20 1102H194V1120A7 7 0 0 1 187 1127H27A7 7 0 0 1 20 1120Z" class="f1i"/>
+<rect x="20" y="993" width="174" height="134" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="1147" width="174" height="93" rx="7" class="f1h"/>
+<path d="M20 1171V1154A7 7 0 0 1 27 1147H187A7 7 0 0 1 194 1154V1171Z" class="f1j"/>
+<line x1="20" y1="1171" x2="194" y2="1171" class="s1b"/>
+<rect x="20" y="1171" width="174" height="22" class="f1h"/>
+<rect x="139" y="1174" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="20" y="1193" width="174" height="22" class="f1i"/>
+<path d="M20 1215H194V1233A7 7 0 0 1 187 1240H27A7 7 0 0 1 20 1233Z" class="f1h"/>
+<rect x="20" y="1147" width="174" height="93" rx="7" fill="none" class="s1b"/>
+<rect x="552" y="88.5" width="430" height="26" rx="13" class="f2 s3"/>
+<circle cx="566" cy="101.5" r="8" class="f1"/>
+<rect x="552" y="177.5" width="430" height="71" rx="7" class="f1g"/>
+<path d="M552 201.5V184.5A7 7 0 0 1 559 177.5H975A7 7 0 0 1 982 184.5V201.5Z" class="f1m"/>
+<line x1="552" y1="201.5" x2="982" y2="201.5" class="s1b"/>
+<rect x="552" y="201.5" width="430" height="22" class="f1g"/>
+<path d="M552 223.5H982V241.5A7 7 0 0 1 975 248.5H559A7 7 0 0 1 552 241.5Z" class="f1l"/>
+<rect x="552" y="177.5" width="430" height="71" rx="7" fill="none" class="s1b"/>
+<rect x="552" y="486" width="430" height="26" rx="13" class="f2 s3"/>
+<circle cx="566" cy="499" r="8" class="f1"/>
+<rect x="552" y="718" width="430" height="90" rx="7" class="f1g"/>
+<path d="M552 742V725A7 7 0 0 1 559 718H975A7 7 0 0 1 982 725V742Z" class="f1m"/>
+<line x1="552" y1="742" x2="982" y2="742" class="s1b"/>
+<rect x="552" y="742" width="430" height="22" class="f1g"/>
+<rect x="616" y="745" width="356" height="16" rx="4" class="fw sx"/>
+<rect x="552" y="764" width="430" height="19" class="f1m"/>
+<line x1="552" y1="764" x2="982" y2="764" class="s1b"/>
+<line x1="552" y1="783" x2="982" y2="783" class="s1a"/>
+<path d="M552 783H982V801A7 7 0 0 1 975 808H559A7 7 0 0 1 552 801Z" class="f1g"/>
+<rect x="552" y="718" width="430" height="90" rx="7" fill="none" class="s1b"/>
+<rect x="552" y="870.5" width="430" height="93" rx="7" class="f1g"/>
+<path d="M552 894.5V877.5A7 7 0 0 1 559 870.5H975A7 7 0 0 1 982 877.5V894.5Z" class="f1m"/>
+<line x1="552" y1="894.5" x2="982" y2="894.5" class="s1b"/>
+<rect x="552" y="894.5" width="430" height="22" class="f1g"/>
+<rect x="927" y="897.5" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="552" y="916.5" width="430" height="22" class="f1l"/>
+<rect x="927" y="919.5" width="45" height="16" rx="4" class="fe sf"/>
+<path d="M552 938.5H982V956.5A7 7 0 0 1 975 963.5H559A7 7 0 0 1 552 956.5Z" class="f1g"/>
+<rect x="927" y="941.5" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="552" y="870.5" width="430" height="93" rx="7" fill="none" class="s1b"/>
+<rect x="552" y="1047" width="430" height="26" rx="6" class="f1g s1b"/>
+<rect x="552" y="1169" width="430" height="49" rx="7" class="f1g"/>
+<path d="M552 1193V1176A7 7 0 0 1 559 1169H975A7 7 0 0 1 982 1176V1193Z" class="f1m"/>
+<line x1="552" y1="1193" x2="982" y2="1193" class="s1b"/>
+<path d="M552 1193H982V1211A7 7 0 0 1 975 1218H559A7 7 0 0 1 552 1211Z" class="f1g"/>
+<rect x="939" y="1196" width="33" height="16" rx="4" class="f8 s9"/>
+<rect x="552" y="1169" width="430" height="49" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="1280" width="302.32" height="130" rx="10" class="f1g s1b"/>
+<rect x="36" y="1324" width="270.32" height="26" rx="13" class="f2 s3"/>
+<circle cx="50" cy="1337" r="8" class="f1"/>
+<rect x="36" y="1356" width="270.32" height="26" rx="13" class="f2 s3"/>
+<circle cx="50" cy="1369" r="8" class="f1"/>
+<rect x="338.32" y="1280" width="643.68" height="130" rx="10" class="f1g s1b"/>
+<rect x="354.32" y="1308" width="198.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="368.32" cy="1321" r="8" class="f7"/>
+<rect x="560.88" y="1308" width="198.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="574.88" cy="1321" r="8" class="f7"/>
+<rect x="767.44" y="1308" width="198.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="781.44" cy="1321" r="8" class="f7"/>
+<rect x="354.32" y="1340" width="198.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="368.32" cy="1353" r="8" class="f7"/>
+<rect x="560.88" y="1340" width="198.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="574.88" cy="1353" r="8" class="f7"/>
+<rect x="767.44" y="1340" width="198.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="781.44" cy="1353" r="8" class="f7"/>
+<rect x="354.32" y="1372" width="198.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="368.32" cy="1385" r="8" class="f7"/>
+<rect x="560.88" y="1372" width="198.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="574.88" cy="1385" r="8" class="f7"/>
+<rect x="767.44" y="1372" width="198.56" height="26" rx="13" class="f8 s9"/>
+<circle cx="781.44" cy="1385" r="8" class="f7"/>
 <g fill="none" stroke-width="1.5">
-<path d="M555.56 101.5H585.56M555.56 268C570.56 268 570.56 367 585.56 367M555.56 466C570.56 466 570.56 367 585.56 367" class="s0"/>
-<path d="M509.22 810V832" class="s6"/>
-<path d="M235.56 101.5H265.56M235.56 268H265.56M235.56 466H265.56M235.56 620H265.56M235.56 753.5H265.56M555.56 620H585.56M555.56 753.5H585.56M360.22 810V832" class="s1d"/>
+<path d="M514 101.5H544M514 400C529 400 529 499 544 499M514 598C529 598 529 499 544 499" class="s0"/>
+<path d="M426.16 1250V1272" class="s6"/>
+<path d="M194 101.5H224M194 213H224M194 400H224M194 598H224M194 763H224M194 917H224M194 1060H224M194 1193.5H224M514 213H544M514 763H544M514 917H544M514 1060H544M514 1193.5H544M277.16 1250V1272" class="s1d"/>
 </g>
-<path d="M592.56 101.5l-8 -5v10zM592.56 367l-8 -5v10z" class="f0"/>
-<path d="M509.22 839l-5 -8h10z" class="f6"/>
-<path d="M272.56 101.5l-8 -5v10zM272.56 268l-8 -5v10zM272.56 466l-8 -5v10zM272.56 620l-8 -5v10zM272.56 753.5l-8 -5v10zM360.22 839l-5 -8h10zM592.56 620l-8 -5v10zM592.56 753.5l-8 -5v10z" class="f1d"/>
-<circle cx="235.56" cy="101.5" r="3" class="f1d"/>
-<circle cx="235.56" cy="268" r="3" class="f1d"/>
-<circle cx="235.56" cy="466" r="3" class="f1d"/>
-<circle cx="235.56" cy="620" r="3" class="f1d"/>
-<circle cx="235.56" cy="753.5" r="3" class="f1d"/>
-<circle cx="555.56" cy="101.5" r="3" class="f0"/>
-<circle cx="555.56" cy="268" r="3" class="f0"/>
-<circle cx="555.56" cy="466" r="3" class="f0"/>
-<circle cx="555.56" cy="620" r="3" class="f1d"/>
-<circle cx="555.56" cy="753.5" r="3" class="f1d"/>
-<circle cx="360.22" cy="810" r="3" class="f1d"/>
-<circle cx="509.22" cy="810" r="3" class="f6"/>
+<path d="M551 101.5l-8 -5v10zM551 499l-8 -5v10z" class="f0"/>
+<path d="M426.16 1279l-5 -8h10z" class="f6"/>
+<path d="M231 101.5l-8 -5v10zM231 1060l-8 -5v10zM231 1193.5l-8 -5v10zM231 213l-8 -5v10zM231 400l-8 -5v10zM231 598l-8 -5v10zM231 763l-8 -5v10zM231 917l-8 -5v10zM277.16 1279l-5 -8h10zM551 1060l-8 -5v10zM551 1193.5l-8 -5v10zM551 213l-8 -5v10zM551 763l-8 -5v10zM551 917l-8 -5v10z" class="f1d"/>
+<circle cx="194" cy="101.5" r="3" class="f1d"/>
+<circle cx="194" cy="213" r="3" class="f1d"/>
+<circle cx="194" cy="400" r="3" class="f1d"/>
+<circle cx="194" cy="598" r="3" class="f1d"/>
+<circle cx="194" cy="763" r="3" class="f1d"/>
+<circle cx="194" cy="917" r="3" class="f1d"/>
+<circle cx="194" cy="1060" r="3" class="f1d"/>
+<circle cx="194" cy="1193.5" r="3" class="f1d"/>
+<circle cx="514" cy="101.5" r="3" class="f0"/>
+<circle cx="514" cy="213" r="3" class="f1d"/>
+<circle cx="514" cy="400" r="3" class="f0"/>
+<circle cx="514" cy="598" r="3" class="f0"/>
+<circle cx="514" cy="763" r="3" class="f1d"/>
+<circle cx="514" cy="917" r="3" class="f1d"/>
+<circle cx="514" cy="1060" r="3" class="f1d"/>
+<circle cx="514" cy="1193.5" r="3" class="f1d"/>
+<circle cx="277.16" cy="1250" r="3" class="f1d"/>
+<circle cx="426.16" cy="1250" r="3" class="f6"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
-<g font-size="11.5" text-anchor="end" class="f12"><text x="539.56" y="43">5 operations</text></g>
-<g font-size="11" font-weight="700" class="f15"><text x="287.56" y="106">1</text><text x="287.56" y="259.5">2</text><text x="287.56" y="457.5">3</text><text x="287.56" y="624.5">4</text><text x="287.56" y="734">5</text></g>
-<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="319.56" y="279.5">P</text><text x="319.56" y="477.5">P</text><text x="319.56" y="754">P</text><text x="319.56" y="776">P</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="61.56" y="43">INPUTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="593.56" y="43">OUTPUTS</text></g>
-<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="225.56" y="81.5">2 req</text><text x="225.56" y="172.5">1 req · 7 opt</text><text x="225.56" y="414.5">2 req · 2 opt</text><text x="225.56" y="568.5">2 req · 2 opt</text><text x="225.56" y="722.5">3 req</text><text x="848.44" y="744.5">1 req</text></g>
-<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="72.56" y="215.8">OPTIONAL (7)</text><text x="72.56" y="479.8">OPTIONAL (2)</text><text x="72.56" y="633.8">OPTIONAL (2)</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="607.56" y="105">C</text><text x="607.56" y="370.5">C</text><text x="50" y="884.5">C</text><text x="209.68" y="884.5">C</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="859">CONTRACTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="478.88" y="859">EXTERNAL PORTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="492.88" y="884.5">E</text><text x="699.44" y="884.5">E</text><text x="492.88" y="916.5">E</text><text x="699.44" y="916.5">E</text><text x="492.88" y="948.5">E</text><text x="699.44" y="948.5">E</text><text x="492.88" y="980.5">E</text><text x="699.44" y="980.5">E</text></g>
+<g font-size="11.5" text-anchor="end" class="f12"><text x="498" y="43">8 operations</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="246" y="106">1</text><text x="246" y="217.5">2</text><text x="246" y="391.5">3</text><text x="246" y="589.5">4</text><text x="246" y="767.5">5</text><text x="246" y="921.5">6</text><text x="246" y="1064.5">7</text><text x="246" y="1174">8</text></g>
+<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="278" y="411.5">P</text><text x="278" y="609.5">P</text><text x="278" y="1194">P</text><text x="278" y="1216">P</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="20" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="552" y="43">OUTPUTS</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="184" y="81.5">2 req</text><text x="184" y="172.5">2 req · 1 opt</text><text x="184" y="304.5">1 req · 7 opt</text><text x="184" y="546.5">2 req · 2 opt</text><text x="184" y="700.5">3 req · 2 opt</text><text x="184" y="876.5">1 req · 2 opt</text><text x="184" y="1008.5">2 req · 2 opt</text><text x="184" y="1162.5">3 req</text><text x="972" y="193">2 req</text><text x="972" y="733.5">1 req · 1 opt</text><text x="972" y="886">3 req</text><text x="972" y="1184.5">1 req</text></g>
+<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="31" y="237.8">OPTIONAL (1)</text><text x="31" y="347.8">OPTIONAL (7)</text><text x="31" y="611.8">OPTIONAL (2)</text><text x="31" y="787.8">OPTIONAL (2)</text><text x="31" y="919.8">OPTIONAL (2)</text><text x="31" y="1073.8">OPTIONAL (2)</text><text x="563" y="776.8">OPTIONAL (1)</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="566" y="105">C</text><text x="566" y="502.5">C</text><text x="50" y="1340.5">C</text><text x="50" y="1372.5">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="1315">CONTRACTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="354.32" y="1299">EXTERNAL PORTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="368.32" y="1324.5">E</text><text x="574.88" y="1324.5">E</text><text x="781.44" y="1324.5">E</text><text x="368.32" y="1356.5">E</text><text x="574.88" y="1356.5">E</text><text x="781.44" y="1356.5">E</text><text x="368.32" y="1388.5">E</text><text x="574.88" y="1388.5">E</text><text x="781.44" y="1388.5">E</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
-<g font-size="13.5" font-weight="700" class="f11"><text x="289.56" y="43">cli/pdd-claude</text></g>
-<g font-size="12" font-weight="700" class="f19"><text x="309.56" y="106">parse_pdd_claude_args</text><text x="309.56" y="259.5">acquire_shared_claude_session</text><text x="309.56" y="457.5">acquire_pinned_claude_session</text><text x="309.56" y="624.5">release_shared_claude_session</text><text x="309.56" y="734">run_pdd_claude</text></g>
-<g font-size="10" class="fh"><text x="330.56" y="280">login-pool</text><text x="330.56" y="478">login-pool</text><text x="330.56" y="754.5">login-pool</text><text x="330.56" y="776.5">secret-redaction</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="203.06" y="104.7">str[]</text><text x="203.06" y="745.7">str[]</text></g>
-<g font-size="10.5" font-weight="700" class="f19"><text x="72.56" y="105">argv</text><text x="72.56" y="127">subcommand_mode</text><text x="72.56" y="196">env</text><text x="72.56" y="438">env</text><text x="72.56" y="460">preferred_account</text><text x="72.56" y="592">env</text><text x="72.56" y="614">lease_id</text><text x="72.56" y="746">argv</text><text x="72.56" y="768">cwd</text><text x="72.56" y="790">env</text><text x="604.56" y="768">exit_code</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="206.06" y="126.7">bool</text></g>
-<g font-size="10.3" class="f1c"><text x="72.56" y="237">user_settings</text><text x="72.56" y="259">now</text><text x="72.56" y="281">cached_lease</text><text x="72.56" y="303">live_lease_ids</text><text x="72.56" y="325">selected_account_id</text><text x="72.56" y="347">revoked_account_ids</text><text x="72.56" y="369">allow_paid_credits</text><text x="72.56" y="501">user_settings</text><text x="72.56" y="523">allow_paid_credits</text><text x="72.56" y="655">cached_lease</text><text x="72.56" y="677">live_lease_ids</text></g>
-<g font-size="11.5" class="f5"><text x="621.56" y="105.5">AgentWrapperConfig</text><text x="621.56" y="371">SeatLease</text><text x="64" y="885">LeaseRequest</text><text x="223.68" y="885">LeaseResponse</text></g>
-<g font-size="11.5" class="f13"><text x="604.56" y="624">Lease ID sent for release or null</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="831.94" y="767.7">int</text></g>
-<g font-size="11.5" class="fb"><text x="506.88" y="885">cloud.release_lease</text><text x="713.44" y="885">fs.lock</text><text x="506.88" y="917">fs.read</text><text x="713.44" y="917">fs.read_shared_lease</text><text x="506.88" y="949">fs.unlink</text><text x="713.44" y="949">fs.write</text><text x="506.88" y="981">fs.write_shared_lease</text><text x="713.44" y="981">process.spawn</text></g>
+<g font-size="13.5" font-weight="700" class="f11"><text x="248" y="43">cli/pdd-claude</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="268" y="106">parse_pdd_claude_args</text><text x="268" y="217.5">build_claude_child_env</text><text x="268" y="391.5">acquire_shared_claude_session</text><text x="268" y="589.5">acquire_pinned_claude_session</text><text x="268" y="767.5">heartbeat_claude_lease</text><text x="268" y="921.5">logout_claude_runtime</text><text x="268" y="1064.5">release_shared_claude_session</text><text x="268" y="1174">run_pdd_claude</text></g>
+<g font-size="10" class="fh"><text x="289" y="412">login-pool</text><text x="289" y="610">login-pool</text><text x="289" y="1194.5">login-pool</text><text x="289" y="1216.5">secret-redaction</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="161.5" y="104.7">str[]</text><text x="167.5" y="723.7">str</text><text x="167.5" y="745.7">str</text><text x="161.5" y="1185.7">str[]</text><text x="949.5" y="909.2">str[]</text><text x="949.5" y="931.2">str[]</text><text x="949.5" y="953.2">str[]</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="31" y="105">argv</text><text x="31" y="127">subcommand_mode</text><text x="31" y="196">base_env</text><text x="31" y="218">lease</text><text x="31" y="328">env</text><text x="31" y="570">env</text><text x="31" y="592">preferred_account</text><text x="31" y="724">lease_id</text><text x="31" y="746">now</text><text x="31" y="768">env</text><text x="31" y="900">env</text><text x="31" y="1032">env</text><text x="31" y="1054">lease_id</text><text x="31" y="1186">argv</text><text x="31" y="1208">cwd</text><text x="31" y="1230">env</text><text x="563" y="216.5">child_env</text><text x="563" y="238.5">merged_settings</text><text x="563" y="757">action</text><text x="563" y="909.5">released_lease_ids</text><text x="563" y="931.5">removed_paths</text><text x="563" y="953.5">skipped_paths</text><text x="563" y="1208">exit_code</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="164.5" y="126.7">bool</text><text x="164.5" y="830.7">bool</text></g>
+<g font-size="10.3" class="f1c"><text x="31" y="259">user_settings</text><text x="31" y="369">user_settings</text><text x="31" y="391">now</text><text x="31" y="413">cached_lease</text><text x="31" y="435">live_lease_ids</text><text x="31" y="457">selected_account_id</text><text x="31" y="479">revoked_account_ids</text><text x="31" y="501">allow_paid_credits</text><text x="31" y="633">user_settings</text><text x="31" y="655">allow_paid_credits</text><text x="31" y="809">cached_lease</text><text x="31" y="831">pinned</text><text x="31" y="941">shared_lease</text><text x="31" y="963">pinned_dirs</text><text x="31" y="1095">cached_lease</text><text x="31" y="1117">live_lease_ids</text><text x="563" y="798">lease</text></g>
+<g font-size="11.5" class="f5"><text x="580" y="105.5">AgentWrapperConfig</text><text x="580" y="503">SeatLease</text><text x="64" y="1341">LeaseRequest</text><text x="64" y="1373">LeaseResponse</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="794" y="756.7">&quot;refreshed&quot; | &quot;stopped_revoked&quot; | &quot;stopped_superseded&quot;</text></g>
+<g font-size="11.5" class="f13"><text x="563" y="1064">Lease ID sent for release or null</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="955.5" y="1207.7">int</text></g>
+<g font-size="11.5" class="fb"><text x="382.32" y="1325">cloud.heartbeat_lease</text><text x="588.88" y="1325">cloud.release_lease</text><text x="795.44" y="1325">fs.lock</text><text x="382.32" y="1357">fs.read</text><text x="588.88" y="1357">fs.read_shared_lease</text><text x="795.44" y="1357">fs.unlink</text><text x="382.32" y="1389">fs.write</text><text x="588.88" y="1389">fs.write_shared_lease</text><text x="795.44" y="1389">process.spawn</text></g>
 </g>
 </svg>

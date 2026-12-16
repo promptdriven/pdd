@@ -1,0 +1,401 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {
+    "files": {
+      "/home/maya/.codex/auth.json": {
+        "tokens": {
+          "access_token": "fixture-access-unchanged",
+          "refresh_token": "fixture-refresh-unchanged",
+          "id_token": "fixture-id-unchanged",
+          "account_id": "fixture-local-codex"
+        }
+      }
+    },
+    "remembered_secrets": [],
+    "local_calls": [],
+    "shared_leases": {
+      "codex": {"lease_id": "old-codex-lease"},
+      "claude": {"lease_id": "old-claude-lease"}
+    },
+    "reauth": {},
+    "spawn_calls": [],
+    "cloud_replies": {
+      "https://accounts.promptdriven.ai/v1/accounts/upload-public-key": {
+        "status": 200,
+        "body": "{\"enabled\":true,\"key_id\":\"kms-key-1\",\"public_key_pem\":\"-----BEGIN PUBLIC KEY-----\\nFIXTURE-RSA-4096\\n-----END PUBLIC KEY-----\",\"key_fingerprint_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"algorithm\":\"RSAES_OAEP_SHA_256\",\"cipher\":\"AES-256-GCM\",\"owner_github_id\":4242}",
+        "data": {
+          "enabled": true,
+          "key_id": "kms-key-1",
+          "public_key_pem": "-----BEGIN PUBLIC KEY-----\nFIXTURE-RSA-4096\n-----END PUBLIC KEY-----",
+          "key_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "algorithm": "RSAES_OAEP_SHA_256",
+          "cipher": "AES-256-GCM",
+          "owner_github_id": 4242
+        }
+      },
+      "https://prod-disabled.example.invalid/v1/accounts/upload-public-key": {
+        "status": 200,
+        "body": "{\"enabled\":false}",
+        "data": {"enabled": false}
+      },
+      "https://prod-weak.example.invalid/v1/accounts/upload-public-key": {
+        "status": 200,
+        "body": "{\"enabled\":true,\"key_id\":\"kms-key-weak\",\"public_key_pem\":\"-----BEGIN PUBLIC KEY-----\\nFIXTURE-RSA-2048\\n-----END PUBLIC KEY-----\",\"key_fingerprint_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"algorithm\":\"RSAES_OAEP_SHA_256\",\"cipher\":\"AES-256-GCM\",\"owner_github_id\":4242}",
+        "data": {
+          "enabled": true,
+          "key_id": "kms-key-weak",
+          "public_key_pem": "-----BEGIN PUBLIC KEY-----\nFIXTURE-RSA-2048\n-----END PUBLIC KEY-----",
+          "key_fingerprint_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "algorithm": "RSAES_OAEP_SHA_256",
+          "cipher": "AES-256-GCM",
+          "owner_github_id": 4242
+        }
+      }
+    }
+  },
+  "simulation": {
+    "http.request": "kv.get(/cloud_replies, key=/url)",
+    "credentials.read_token": {
+      "action": "fixture.lookup",
+      "cases": [
+        {"args": {}, "result": {"token": "fixture-gh-token"}}
+      ],
+      "result_template": {"token": "fixture-gh-token"}
+    },
+    "upload_crypto.inspect_public_key": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"public_key_pem": "-----BEGIN PUBLIC KEY-----\nFIXTURE-RSA-4096\n-----END PUBLIC KEY-----"},
+          "result": {"key_bits": 4096, "spki_sha256_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+        },
+        {
+          "args": {"public_key_pem": "-----BEGIN PUBLIC KEY-----\nFIXTURE-RSA-2048\n-----END PUBLIC KEY-----"},
+          "result": {"key_bits": 2048, "spki_sha256_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+        }
+      ]
+    },
+    "upload_crypto.seal_bundle": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "public_key_pem": "-----BEGIN PUBLIC KEY-----\nFIXTURE-RSA-4096\n-----END PUBLIC KEY-----",
+            "key_id": "kms-key-1",
+            "key_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "algorithm": "RSAES_OAEP_SHA_256",
+            "cipher": "AES-256-GCM",
+            "aad": "{\"key_fingerprint_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner_github_id\":4242,\"provider\":\"codex\",\"schema\":1}",
+            "bundle": {"auth_json": {"tokens": {"access_token": "fixture-codex-access", "refresh_token": "fixture-codex-refresh", "id_token": "fixture-codex-id", "account_id": "fixture-codex-sub"}}}
+          },
+          "result": {
+            "schema": 1,
+            "key_id": "kms-key-1",
+            "key_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "algorithm": "RSAES_OAEP_SHA_256",
+            "cipher": "AES-256-GCM",
+            "wrapped_key": "Zml4dHVyZS13cmFwcGVkLWRlaw==",
+            "nonce": "Zml4dHVyZS1ub25jZQ==",
+            "ciphertext": "Zml4dHVyZS1jaXBoZXJ0ZXh0"
+          }
+        },
+        {
+          "args": {
+            "public_key_pem": "-----BEGIN PUBLIC KEY-----\nFIXTURE-RSA-4096\n-----END PUBLIC KEY-----",
+            "key_id": "kms-key-1",
+            "key_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "algorithm": "RSAES_OAEP_SHA_256",
+            "cipher": "AES-256-GCM",
+            "aad": "{\"key_fingerprint_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner_github_id\":4242,\"provider\":\"claude\",\"schema\":1}",
+            "bundle": {"oauth_token": "synthetic-claude-setup-token"}
+          },
+          "result": {
+            "schema": 1,
+            "key_id": "kms-key-1",
+            "key_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "algorithm": "RSAES_OAEP_SHA_256",
+            "cipher": "AES-256-GCM",
+            "wrapped_key": "Zml4dHVyZS13cmFwcGVkLWRlaw==",
+            "nonce": "Zml4dHVyZS1ub25jZQ==",
+            "ciphertext": "Zml4dHVyZS1jaXBoZXJ0ZXh0"
+          }
+        }
+      ]
+    },
+    "http.accounts_request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {}},
+          "result": {"status": 200, "data": {"accounts": [], "pending_invites": []}}
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/noop", "env": {}, "body": {}},
+          "result": {"status": 200, "data": {}}
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts",
+            "env": {},
+            "body": {
+              "label": "maya-codex",
+              "provider": "codex",
+              "plan": "pro",
+              "encrypted_bundle": {
+                "schema": 1,
+                "key_id": "kms-key-1",
+                "key_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "algorithm": "RSAES_OAEP_SHA_256",
+                "cipher": "AES-256-GCM",
+                "wrapped_key": "Zml4dHVyZS13cmFwcGVkLWRlaw==",
+                "nonce": "Zml4dHVyZS1ub25jZQ==",
+                "ciphertext": "Zml4dHVyZS1jaXBoZXJ0ZXh0"
+              },
+              "runtime_permission": "disabled",
+              "interpreter_enabled": false
+            }
+          },
+          "result": {
+            "status": 201,
+            "data": {
+              "account": {
+                "account_id": "acc-maya-codex",
+                "label": "maya-codex",
+                "provider": "codex",
+                "state": "ready",
+                "is_owner": true,
+                "runtime_permission": "disabled",
+                "interpreter_enabled": false,
+                "shares": []
+              }
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts",
+            "env": {},
+            "body": {
+              "label": "maya-claude",
+              "provider": "claude",
+              "plan": "max",
+              "encrypted_bundle": {
+                "schema": 1,
+                "key_id": "kms-key-1",
+                "key_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "algorithm": "RSAES_OAEP_SHA_256",
+                "cipher": "AES-256-GCM",
+                "wrapped_key": "Zml4dHVyZS13cmFwcGVkLWRlaw==",
+                "nonce": "Zml4dHVyZS1ub25jZQ==",
+                "ciphertext": "Zml4dHVyZS1jaXBoZXJ0ZXh0"
+              }
+            }
+          },
+          "result": {
+            "status": 201,
+            "data": {
+              "account": {
+                "account_id": "acc-maya-claude",
+                "label": "maya-claude",
+                "provider": "claude",
+                "state": "ready",
+                "is_owner": true,
+                "runtime_permission": "disabled",
+                "interpreter_enabled": false,
+                "shares": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    "credentials.read_bundle": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"provider": "codex"},
+          "result": {"bundle": {"auth_json": {"tokens": {"access_token": "fixture-codex-access", "refresh_token": "fixture-codex-refresh", "id_token": "fixture-codex-id", "account_id": "fixture-codex-sub"}}}}
+        },
+        {
+          "args": {"provider": "claude"},
+          "result": {"bundle": {"oauth_token": "synthetic-claude-setup-token"}}
+        }
+      ]
+    },
+    "secret-redaction.rememberSecrets": {
+      "action": "port.write",
+      "world_pointer": "/remembered_secrets",
+      "result_template": {"remembered": 1}
+    },
+    "fs.read": "kv.get(/files, key=/path)",
+    "fs.write": "kv.put(/files, key=/path, value=/content)",
+    "fs.lock": "port.write(/local_calls)",
+    "fs.clear_reauth": "kv.put(/reauth, key=/account_id, value=/value)",
+    "fs.unlink_shared_lease": "kv.put(/shared_leases, key=/provider, value=/value)",
+    "process.spawn": {
+      "action": "port.write",
+      "world_pointer": "/spawn_calls",
+      "result_template": {"exit_code": 0, "stdout": "", "stderr": ""}
+    },
+    "clock.now": {"action": "port.write", "world_pointer": "/local_calls", "result_template": {"now_ms": 1797249600000}},
+    "agy.sign_in": "port.write(/local_calls)",
+    "accounts_cloud.list": "port.write(/local_calls)",
+    "accounts_cloud.upload": "port.write(/local_calls)",
+    "accounts_state.read": "port.write(/local_calls)",
+    "accounts_state.write": "port.write(/local_calls)"
+  },
+  "steps": [
+    {
+      "id": "seal-codex-bundle",
+      "entry_path": "prompts/cli/login-pool.prompt.md",
+      "op": "prepare_upload_credentials",
+      "input": {
+        "provider": "codex",
+        "bundle": {"auth_json": {"tokens": {"access_token": "fixture-codex-access", "refresh_token": "fixture-codex-refresh", "id_token": "fixture-codex-id", "account_id": "fixture-codex-sub"}}},
+        "env": {"PDD_TOKEN": "fixture-gh-token"}
+      },
+      "checks": {
+        "lock-before-upload": [
+          ["result", "/mode", "=", "encrypted"],
+          ["result", "/encrypted_bundle/schema", "=", 1],
+          ["result", "/encrypted_bundle/algorithm", "=", "RSAES_OAEP_SHA_256"],
+          ["result", "/encrypted_bundle/cipher", "=", "AES-256-GCM"],
+          ["result", "/encrypted_bundle/wrapped_key", "=", "Zml4dHVyZS13cmFwcGVkLWRlaw=="],
+          ["calls", "upload_crypto.seal_bundle", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "add-codex-private-encrypted",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "add",
+        "operands": [],
+        "options": {"--provider": "codex", "--plan": "pro", "--label": "maya-codex"},
+        "cwd": "/home/maya",
+        "env": {},
+        "stdin_is_tty": false
+      },
+      "checks": {
+        "lock-before-upload": [
+          ["result", "/exit_code", "=", 0],
+          ["calls", "internal:login-pool", "=", 1],
+          ["calls", "http.accounts_request", "=", 1]
+        ],
+        "default-new-seat-private": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "not_contains", "fixture-codex-refresh"]
+        ]
+      }
+    },
+    {
+      "id": "refuse-production-plaintext",
+      "entry_path": "prompts/cli/login-pool.prompt.md",
+      "op": "prepare_upload_credentials",
+      "input": {
+        "provider": "codex",
+        "bundle": {"auth_json": {"tokens": {"access_token": "fixture-codex-access", "refresh_token": "fixture-codex-refresh", "id_token": "fixture-codex-id", "account_id": "fixture-codex-sub"}}},
+        "env": {"PDD_TOKEN": "fixture-gh-token", "PDD_ACCOUNTS_URL": "https://prod-disabled.example.invalid"}
+      },
+      "checks": {
+        "refuse-unlocked-cloud-upload": [
+          ["error", "/code", "=", "upload_encryption_required"],
+          ["calls", "upload_crypto.seal_bundle", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "refuse-non-4096-key",
+      "entry_path": "prompts/cli/login-pool.prompt.md",
+      "op": "prepare_upload_credentials",
+      "input": {
+        "provider": "codex",
+        "bundle": {"auth_json": {"tokens": {"access_token": "fixture-codex-access", "refresh_token": "fixture-codex-refresh", "id_token": "fixture-codex-id", "account_id": "fixture-codex-sub"}}},
+        "env": {"PDD_TOKEN": "fixture-gh-token", "PDD_ACCOUNTS_URL": "https://prod-weak.example.invalid"}
+      },
+      "checks": {
+        "refuse-unlocked-cloud-upload": [
+          ["error", "/code", "=", "upload_key_invalid"],
+          ["calls", "upload_crypto.seal_bundle", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "refuse-add-on-encryption-failure",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "add",
+        "operands": [],
+        "options": {"--provider": "codex", "--plan": "pro", "--label": "maya-codex"},
+        "cwd": "/home/maya",
+        "env": {"PDD_ACCOUNTS_URL": "https://prod-disabled.example.invalid"},
+        "stdin_is_tty": false
+      },
+      "checks": {
+        "refuse-unlocked-cloud-upload": [
+          ["result", "/exit_code", "=", 1],
+          ["calls", "http.accounts_request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "redact-claude-token-pattern",
+      "entry_path": "prompts/cli/secret-redaction.prompt.md",
+      "op": "redactSecrets",
+      "input": {
+        "value": "Setup complete: sk-ant-oat01-fixture-secret-token-9876543210\n",
+        "secrets": ["sk-ant-oat01-fixture-secret-token-9876543210"]
+      },
+      "checks": {
+        "hide-claude-signin-token": [
+          ["result", "/text", "=", "Setup complete: [redacted]\n"],
+          ["result", "/text", "not_contains", "sk-ant-oat01-fixture-secret-token-9876543210"]
+        ]
+      }
+    },
+    {
+      "id": "add-claude-hides-token",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "add",
+        "operands": [],
+        "options": {"--provider": "claude", "--plan": "max", "--label": "maya-claude"},
+        "cwd": "/home/maya",
+        "env": {},
+        "stdin_is_tty": false,
+        "stdin_text": "synthetic-claude-setup-token\n"
+      },
+      "checks": {
+        "hide-claude-signin-token": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "not_contains", "synthetic-claude-setup-token"],
+          ["result", "/stderr", "not_contains", "synthetic-claude-setup-token"],
+          ["calls", "secret-redaction.rememberSecrets", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "block-codex-import",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.import",
+        "operands": [],
+        "options": {"--provider": "codex", "--label": "maya-codex"},
+        "cwd": "/home/maya",
+        "env": {"HOME": "/home/maya"}
+      },
+      "checks": {
+        "block-active-codex-import": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/message", "contains", "pdd accounts add --provider codex"],
+          ["calls", "http.accounts_request", "=", 0],
+          ["calls", "fs.write", "=", 0],
+          ["calls", "process.spawn", "=", 0],
+          ["world", "/files/~1home~1maya~1.codex~1auth.json/tokens/refresh_token", "=", "fixture-refresh-unchanged"]
+        ]
+      }
+    }
+  ]
+}

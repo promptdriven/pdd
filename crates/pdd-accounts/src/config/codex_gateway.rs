@@ -43,6 +43,178 @@ pub const REQUIRED_CODEX_SUBSHELL_EXCLUDES: &[&str] = &[
     "CODEX_HOME",
 ];
 
+const FORBIDDEN_CODEX_CONFIG_KEYS: &[&str] = &[
+    "openai_base_url",
+    "chatgpt_base_url",
+    "base_url",
+    "model_provider",
+    "model_providers",
+    "cli_auth_credentials_store",
+    "auth",
+    "shell_environment_policy",
+    "experimental_instructions_file",
+];
+
+fn is_forbidden_codex_key_name(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    FORBIDDEN_CODEX_CONFIG_KEYS.contains(&lower.as_str())
+}
+
+fn split_first_unquoted_eq(expr: &str) -> (&str, Option<&str>) {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in expr.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '=' => return (&expr[..idx], Some(&expr[idx + 1..])),
+                _ => {}
+            }
+        }
+    }
+    (expr, None)
+}
+
+fn parse_codex_config_key_segments(key_part: &str) -> Option<Vec<String>> {
+    let trimmed = key_part.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let table = toml::from_str::<toml::Table>(&format!("{trimmed} = 0")).ok()?;
+    let mut segments = Vec::new();
+    let mut current = &table;
+    loop {
+        if current.len() != 1 {
+            return None;
+        }
+        let (key, value) = current.iter().next()?;
+        segments.push(key.clone());
+        match value {
+            toml::Value::Integer(0) => return Some(segments),
+            toml::Value::Table(next) => current = next,
+            _ => return None,
+        }
+    }
+}
+
+fn toml_value_contains_forbidden_key(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Table(map) => map
+            .iter()
+            .any(|(k, v)| is_forbidden_codex_key_name(k) || toml_value_contains_forbidden_key(v)),
+        toml::Value::Array(items) => items.iter().any(toml_value_contains_forbidden_key),
+        _ => false,
+    }
+}
+
+fn is_forbidden_codex_config_override(expr: &str) -> bool {
+    let (key_part, rhs) = split_first_unquoted_eq(expr);
+    let Some(segments) = parse_codex_config_key_segments(key_part) else {
+        // Fail closed when the override key path is not valid TOML.
+        return true;
+    };
+    let Some(first) = segments.first() else {
+        return true;
+    };
+    if is_forbidden_codex_key_name(first) {
+        return true;
+    }
+    if first.eq_ignore_ascii_case("profiles") {
+        if segments.len() >= 3 {
+            return is_forbidden_codex_key_name(&segments[2]);
+        }
+        let Some(rhs_raw) = rhs.map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        let Ok(parsed_rhs) = toml::from_str::<toml::Table>(&format!("v = {rhs_raw}")) else {
+            return true;
+        };
+        if parsed_rhs.len() != 1 {
+            return true;
+        }
+        let Some(val) = parsed_rhs.get("v") else {
+            return true;
+        };
+        if segments.len() == 1 {
+            return match val {
+                toml::Value::Table(profiles) => {
+                    profiles.values().any(toml_value_contains_forbidden_key)
+                }
+                toml::Value::Array(items) => items.iter().any(toml_value_contains_forbidden_key),
+                _ => false,
+            };
+        }
+        return toml_value_contains_forbidden_key(val);
+    }
+    false
+}
+
+/// Reject forbidden Codex `-c` / `--config` overrides strictly before `--`.
+///
+/// Covers `-c <expr>`, `-c=<expr>`, attached `-c<expr>`, `--config <expr>`, and
+/// `--config=<expr>`. Fails closed with exit code `2` and error code
+/// `forbidden_config_override` before any lease is acquired.
+pub fn validate_codex_config_overrides(args: &[String]) -> Result<(), CloudAccountsError> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let token = &args[i];
+        if token == "--" {
+            break;
+        }
+        let expr: Option<&str> = if token == "-c" || token == "--config" {
+            let next = args.get(i + 1).map(String::as_str);
+            i += if next.is_some() { 2 } else { 1 };
+            next
+        } else if let Some(rest) = token.strip_prefix("--config=") {
+            i += 1;
+            Some(rest)
+        } else if let Some(rest) = token.strip_prefix("-c=") {
+            i += 1;
+            Some(rest)
+        } else if let Some(rest) = token.strip_prefix("-c") {
+            i += 1;
+            (!rest.is_empty()).then_some(rest)
+        } else {
+            i += 1;
+            None
+        };
+
+        if let Some(expr) = expr {
+            if is_forbidden_codex_config_override(expr) {
+                let (key_part, _) = split_first_unquoted_eq(expr);
+                let display_key = key_part.trim();
+                let shown = if display_key.is_empty() {
+                    expr.trim()
+                } else {
+                    display_key
+                };
+                return Err(CloudAccountsError::new(
+                    format!(
+                        "Refusing forbidden Codex configuration override \"{shown}\": PDD manages gateway routing, auth storage, subshell environment policy, and instructions."
+                    ),
+                    "forbidden_config_override",
+                )
+                .with_exit_code(2));
+            }
+        }
+    }
+    Ok(())
+}
+
 const REPLACED_MANAGED_CACHE_DIRS: &[&str] = &[
     "plugins",
     "browser",
