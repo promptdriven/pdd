@@ -3,6 +3,7 @@
 pub mod boundary_rules;
 pub mod config;
 pub mod diff_spotlight;
+mod native_artifact;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
 pub mod scope;
@@ -14,6 +15,9 @@ use crate::rules::boundary_rules::{
 use crate::rules::config::{
     load_base_trusted_lint_overrides, load_project_lint_config,
     load_project_lint_config_from_value, LintPolicy,
+};
+use crate::rules::native_artifact::{
+    collect_native_only_stale_path_findings, NATIVE_ONLY_STALE_PATH,
 };
 use crate::rules::prompt_rules::{
     collect_conflict_marker_findings, collect_markdown_integrity_findings,
@@ -500,6 +504,11 @@ pub fn lint_repo_project_with_svg(
         .into_iter()
         .collect();
     let allowed_set: HashSet<String> = allowed_files.iter().cloned().collect();
+    // A caller may narrow `files` to the report scope. Use the full index for lookups.
+    let artifact_index_files = req.scope.as_ref().map_or_else(
+        || allowed_files.clone(),
+        |scope| scope.allowed_files().to_vec(),
+    );
 
     let mut include_fixtures = false;
     if let Some(pp) = req.prompt_paths {
@@ -780,6 +789,20 @@ pub fn lint_repo_project_with_svg(
                 raw_findings.extend(collect_markdown_integrity_findings(&content, prompt_path));
             }
         }
+    }
+    let native_artifact_enabled = !lint_policy.disabled.contains(NATIVE_ONLY_STALE_PATH)
+        && lint_policy
+            .severities
+            .get(NATIVE_ONLY_STALE_PATH)
+            .is_none_or(|severity| severity != "off");
+    if native_artifact_enabled {
+        raw_findings.extend(collect_native_only_stale_path_findings(
+            &target_prompts,
+            &artifact_index_files,
+            &real_root,
+            |path| !policy.allows(path) || is_secret_path(path) || lint_policy.ignores(path),
+            |path| caches.get_prompt(&real_root, path),
+        ));
     }
 
     let target_stories: Vec<String> = if has_explicit_scope {
