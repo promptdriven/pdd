@@ -19,12 +19,12 @@ pub use preflight::{
 };
 
 use crate::prompt_meta::{interface_blocks, prose_sha256_with_blocks};
+use crate::runtime_scope::RuntimeUploadPolicy;
 use crate::scenario::checks::{PatchNullWarning, ScenarioRefusal};
 use crate::scenario::exact_json::{
     parse_scenario_exact_json, stringify_scenario_exact_json, to_serde_value, ExactJson,
 };
 use crate::scenario::{compile_scenario_exact, has_acceptance_heading, V1_SCENARIO_SCHEMA};
-use crate::runtime_scope::RuntimeUploadPolicy;
 use crate::workspace::{discovery_visible_files_with_excluded, WorkspaceError, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::path::posix_basename;

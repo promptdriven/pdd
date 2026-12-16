@@ -56,7 +56,9 @@ impl AllowlistEntry {
     fn matches(&self, path: &str) -> bool {
         match self {
             Self::Exact(exact) => path == exact,
-            Self::DirPrefix(prefix) => path.starts_with(prefix.as_str()) && path.len() > prefix.len(),
+            Self::DirPrefix(prefix) => {
+                path.starts_with(prefix.as_str()) && path.len() > prefix.len()
+            }
             Self::Glob(matcher) => matcher.matches(path),
         }
     }
@@ -119,11 +121,7 @@ impl RuntimeUploadPolicy {
         self.check_path(path, None).is_ok()
     }
 
-    pub fn allows_with_workspace(
-        &self,
-        path: &str,
-        workspace: Option<&WorkspacePolicy>,
-    ) -> bool {
+    pub fn allows_with_workspace(&self, path: &str, workspace: Option<&WorkspacePolicy>) -> bool {
         self.check_path(path, workspace).is_ok()
     }
 
@@ -316,7 +314,9 @@ fn config_unsafe(reason: impl Into<String>) -> RuntimeScopeError {
     RuntimeScopeError::new("runtime-config-unsafe", reason)
 }
 
-pub fn parse_runtime_upload_policy_value(doc: &Value) -> Result<RuntimeUploadPolicy, RuntimeScopeError> {
+pub fn parse_runtime_upload_policy_value(
+    doc: &Value,
+) -> Result<RuntimeUploadPolicy, RuntimeScopeError> {
     let Some(obj) = doc.as_object() else {
         return Err(config_invalid(format!(
             "{RUNTIME_CONFIG_FILE} must be a JSON object."
@@ -404,12 +404,11 @@ pub fn parse_runtime_upload_policy_value(doc: &Value) -> Result<RuntimeUploadPol
     })
 }
 
-pub fn parse_runtime_upload_policy_json(text: &str) -> Result<RuntimeUploadPolicy, RuntimeScopeError> {
-    let doc: Value = serde_json::from_str(text).map_err(|_| {
-        config_invalid(format!(
-            "{RUNTIME_CONFIG_FILE} contains invalid JSON."
-        ))
-    })?;
+pub fn parse_runtime_upload_policy_json(
+    text: &str,
+) -> Result<RuntimeUploadPolicy, RuntimeScopeError> {
+    let doc: Value = serde_json::from_str(text)
+        .map_err(|_| config_invalid(format!("{RUNTIME_CONFIG_FILE} contains invalid JSON.")))?;
     parse_runtime_upload_policy_value(&doc)
 }
 
@@ -439,8 +438,12 @@ pub fn load_runtime_upload_policy(root: &Path) -> Result<RuntimeUploadPolicy, Ru
         }
     }
 
-    let bytes = match read_regular_bytes(&canonical_root, RUNTIME_CONFIG_FILE, MAX_POLICY_BYTES, false)
-    {
+    let bytes = match read_regular_bytes(
+        &canonical_root,
+        RUNTIME_CONFIG_FILE,
+        MAX_POLICY_BYTES,
+        false,
+    ) {
         ReadStatus::Ok(b) => b,
         ReadStatus::Missing => return Ok(RuntimeUploadPolicy::unconfigured()),
         ReadStatus::Symlink | ReadStatus::NonFile | ReadStatus::TooLarge => {
@@ -454,11 +457,8 @@ pub fn load_runtime_upload_policy(root: &Path) -> Result<RuntimeUploadPolicy, Ru
             )));
         }
     };
-    let text = String::from_utf8(bytes).map_err(|_| {
-        config_unsafe(format!(
-            "{RUNTIME_CONFIG_FILE}: must be valid UTF-8 text."
-        ))
-    })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| config_unsafe(format!("{RUNTIME_CONFIG_FILE}: must be valid UTF-8 text.")))?;
     parse_runtime_upload_policy_json(&text)
 }
 

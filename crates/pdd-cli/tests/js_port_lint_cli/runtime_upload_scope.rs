@@ -178,10 +178,14 @@ fn repo_root_local_cli_works_while_hosted_commands_enforce_runtime_scope() {
     assert_eq!(code, 0, "target code failed:\n{out}\n{err}");
 
     // 5. `pdd test --affected --files` scopes ONLY to runtime.upload_allowlist (never includes tests/billing.json).
-    write_file(&root, "runtime/prompts/app.prompt.md", &format!(
-        "{}\n",
-        fs::read_to_string(root.join("runtime/prompts/app.prompt.md")).unwrap()
-    ));
+    write_file(
+        &root,
+        "runtime/prompts/app.prompt.md",
+        &format!(
+            "{}\n",
+            fs::read_to_string(root.join("runtime/prompts/app.prompt.md")).unwrap()
+        ),
+    );
     write_file(
         &root,
         "prompts/modules/billing.prompt.md",
@@ -221,7 +225,10 @@ fn repo_root_local_cli_works_while_hosted_commands_enforce_runtime_scope() {
     assert_eq!(code, 4, "{out}\n{err}");
     let doc: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(doc["exit_code"], 4);
-    assert_eq!(doc["problems"][0]["code"], "runtime-upload-outside-allowlist");
+    assert_eq!(
+        doc["problems"][0]["code"],
+        "runtime-upload-outside-allowlist"
+    );
 }
 
 #[cfg(unix)]
@@ -346,7 +353,9 @@ fn lint_validates_runtime_config_and_cross_root_allowed_external_link_prefixes()
     let doc: Value = serde_json::from_str(&out).unwrap();
     let findings = doc["findings"].as_array().unwrap();
     assert!(
-        findings.iter().any(|f| f["code"] == "broken-dependency-link"),
+        findings
+            .iter()
+            .any(|f| f["code"] == "broken-dependency-link"),
         "{findings:?}"
     );
     assert!(

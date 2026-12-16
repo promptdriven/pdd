@@ -40,7 +40,12 @@ fn story_parse_and_reject_invalid_runtime_scope_configs() {
     assert_eq!(policy.root(), Some("runtime/"));
     assert_eq!(
         policy.upload_allowlist(),
-        Some(&["runtime/prompts/**".to_string(), "runtime/tests/*.json".to_string()][..])
+        Some(
+            &[
+                "runtime/prompts/**".to_string(),
+                "runtime/tests/*.json".to_string()
+            ][..]
+        )
     );
 
     // Unconfigured when absent or null
@@ -109,7 +114,10 @@ fn story_allow_matching_paths_protected_paths_and_workspace_intersection() {
         policy.check_path("runtime/prompts/sub/nested.prompt.md", None),
         Ok(())
     );
-    assert_eq!(policy.check_path("runtime/tests/billing.json", None), Ok(()));
+    assert_eq!(
+        policy.check_path("runtime/tests/billing.json", None),
+        Ok(())
+    );
     assert_eq!(
         policy.check_path("src/billing.py", None),
         Err("outside-runtime-root")
@@ -128,8 +136,8 @@ fn story_allow_matching_paths_protected_paths_and_workspace_intersection() {
     );
 
     // Criterion 4: block-protected-paths-under-glob
-    let broad = parse_runtime_upload_policy_json(r#"{"runtime":{"upload_allowlist":["**"]}}"#)
-        .unwrap();
+    let broad =
+        parse_runtime_upload_policy_json(r#"{"runtime":{"upload_allowlist":["**"]}}"#).unwrap();
     for protected in [
         "runtime/.env",
         "runtime/.env.local",
@@ -218,15 +226,9 @@ fn disk_loader_and_symlink_guards_fail_closed() {
     write_file(&root, "runtime/prompts/app.prompt.md", "# App\n\nRuns.\n");
 
     // Regular file succeeds
-    assert_eq!(
-        check_regular_no_symlink(&root, "runtime/prompts/app.prompt.md").unwrap(),
-        true
-    );
+    assert!(check_regular_no_symlink(&root, "runtime/prompts/app.prompt.md").unwrap());
     // Missing file returns Ok(false)
-    assert_eq!(
-        check_regular_no_symlink(&root, "runtime/prompts/absent.prompt.md").unwrap(),
-        false
-    );
+    assert!(!check_regular_no_symlink(&root, "runtime/prompts/absent.prompt.md").unwrap());
 
     // Leaf symlink pointing inside repo fails closed
     symlink(
@@ -285,7 +287,11 @@ fn discover_project_with_runtime_policy_scopes_hosted_without_affecting_local_di
         "runtime/tests/app.json",
         r#"{"entry_path":"runtime/prompts/app.prompt.md","steps":[]}"#,
     );
-    write_file(&root, "prompts/internal.prompt.md", "# Internal\n\nPrivate.\n");
+    write_file(
+        &root,
+        "prompts/internal.prompt.md",
+        "# Internal\n\nPrivate.\n",
+    );
     write_file(
         &root,
         "user_stories/internal.md",
@@ -299,7 +305,10 @@ fn discover_project_with_runtime_policy_scopes_hosted_without_affecting_local_di
 
     let local = discover_project(&root, true).unwrap();
     let local_tests: Vec<&str> = local.tests().iter().map(|t| t.path()).collect();
-    assert_eq!(local_tests, vec!["runtime/tests/app.json", "tests/internal.json"]);
+    assert_eq!(
+        local_tests,
+        vec!["runtime/tests/app.json", "tests/internal.json"]
+    );
 
     let policy = load_runtime_upload_policy(&root).unwrap();
     let hosted = discover_project_with_runtime_policy(&root, true, &policy).unwrap();
