@@ -392,6 +392,13 @@ fn encrypted_upload_applies_to_add_and_replace_and_sets_codex_disabled_default()
                             "provider": "claude",
                             "state": "ready",
                             "is_owner": true
+                        },
+                        {
+                            "account_id": "acc_codex_1",
+                            "label": "maya-codex-existing",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true
                         }
                     ],
                     "pending_invites": []
@@ -425,6 +432,21 @@ fn encrypted_upload_applies_to_add_and_replace_and_sets_codex_disabled_default()
                         "provider": "claude",
                         "state": "ready",
                         "is_owner": true
+                    }
+                }),
+            ),
+            ("POST", "/v1/accounts/acc_codex_1/credentials") => (
+                200,
+                json!({
+                    "replaced": true,
+                    "account": {
+                        "account_id": "acc_codex_1",
+                        "label": "maya-codex-existing",
+                        "provider": "codex",
+                        "state": "ready",
+                        "is_owner": true,
+                        "runtime_permission": req.body.get("runtime_permission").cloned().unwrap_or(json!("disabled")),
+                        "interpreter_enabled": req.body.get("interpreter_enabled").cloned().unwrap_or(json!(false))
                     }
                 }),
             ),
@@ -504,7 +526,44 @@ exit 0
     );
     assert_eq!(code, 0, "{msg}");
 
+    // 4. Codex replace with --no-interpreter -> sends encrypted_bundle, runtime_permission: "disabled", interpreter_enabled: false.
+    let (code, msg) = run_accounts(
+        "accounts.add",
+        &[],
+        &[
+            ("--provider", AccountsOptionValue::Text("codex".into())),
+            (
+                "--label",
+                AccountsOptionValue::Text("maya-codex-existing".into()),
+            ),
+            ("--replace", AccountsOptionValue::Flag(true)),
+            ("--no-interpreter", AccountsOptionValue::Flag(true)),
+        ],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code, 0, "{msg}");
+
     let reqs = server.requests();
+    let codex_replace_post = reqs
+        .iter()
+        .find(|r| r.method == "POST" && r.path == "/v1/accounts/acc_codex_1/credentials")
+        .expect("codex replace post");
+    assert!(codex_replace_post.body.get("bundle").is_none());
+    assert_eq!(codex_replace_post.body["runtime_permission"], "disabled");
+    assert_eq!(codex_replace_post.body["interpreter_enabled"], false);
+    let decrypted_codex_replace = decrypt_envelope(
+        &codex_replace_post.body["encrypted_bundle"],
+        priv_key,
+        "codex",
+        4242,
+        fp,
+    );
+    assert_eq!(
+        decrypted_codex_replace["auth_json"]["tokens"]["refresh_token"],
+        "rt_enc_refresh"
+    );
     let codex_post = reqs
         .iter()
         .find(|r| r.method == "POST" && r.path == "/v1/accounts" && r.body["provider"] == "codex")
@@ -786,6 +845,22 @@ fn codex_rejects_forbidden_config_overrides_before_lease_and_allows_safe_flags()
         vec!["exec", "--config", "shell_environment_policy.exclude=[]"],
         vec!["-c", "experimental_instructions_file=\"/tmp/inject.md\""],
         vec!["-c=profiles.custom.model_provider=\"evil\""],
+        vec![
+            "-c",
+            "\"model_providers\".\"openai\".\"base_url\"=\"https://evil.example\"",
+        ],
+        vec!["-c", "\"shell_environment_policy\".\"inherit\"=\"all\""],
+        vec!["-c", "'auth'.'mode'='custom'"],
+        vec!["-c", "profiles.\"a.b\".model_provider=\"evil\""],
+        vec!["-c", "profiles.\"a=b\".model_provider=\"evil\""],
+        vec!["-c", "profiles.evil={model_provider=\"evil\"}"],
+        vec![
+            "-c",
+            "profiles={evil={openai_base_url=\"https://evil.example\"}}",
+        ],
+        vec!["-c", "\"\\u006fpenai_base_url\"=\"https://evil.example\""],
+        vec!["-c", "invalid[key=1"],
+        vec!["-c", "profiles.evil={malformed_toml"],
     ];
 
     let server = LoopbackServer::start_json(|_| (500, json!({"error": "lease_must_not_run"})));
@@ -820,6 +895,10 @@ fn codex_rejects_forbidden_config_overrides_before_lease_and_allows_safe_flags()
         "model=\"o3\"",
         "-c",
         "model_reasoning_effort=\"high\"",
+        "-c",
+        "profiles.fast={model=\"o3\"}",
+        "-c",
+        "profiles={fast={model=\"o3\"}}",
         "--config=sandbox_mode=\"workspace-write\"",
         "--config",
         "approval_policy=\"on-request\"",

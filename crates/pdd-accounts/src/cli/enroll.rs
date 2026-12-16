@@ -6,7 +6,7 @@
 
 use super::agy_auth::{import_agy_bundle, login_agy, sweep_agy_login_directories};
 use super::enroll_upload::{
-    ask_prompt_raw, upload_account_with_conflict_and_retry, UploadOutcome, UploadParams,
+    ask_prompt_raw, upload_account_with_conflict_and_retry, LoopState, UploadOutcome, UploadParams,
 };
 use super::format::{
     account_display_state, default_account_label, derive_email_base_label, detect_codex_plan,
@@ -18,8 +18,8 @@ use super::import_auth::{
     resolve_codex_import_source, scrub_imported_codex_source_refresh_token,
 };
 use super::share::{
-    apply_share_payloads_to_accounts, fetch_accounts_list, format_share_suffix,
-    merge_share_payloads, parse_with_targets, resolve_share_payloads, SharePayload,
+    apply_share_payloads_to_accounts, fetch_accounts_list, format_share_suffix, parse_with_targets,
+    resolve_share_payloads, SharePayload,
 };
 use crate::cloud::classify::is_reauth_required_account;
 use crate::cloud::client::report_cloud_account_usage;
@@ -128,8 +128,8 @@ struct LoginRunResult {
     stderr: Zeroizing<String>,
 }
 
-fn strip_ansi_csi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn strip_ansi_csi(text: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(text.len()));
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' && chars.peek() == Some(&'[') {
@@ -146,15 +146,47 @@ fn strip_ansi_csi(text: &str) -> String {
     out
 }
 
-fn emit_redacted_relay_lines<W: Write>(segment: &str, in_wrapped_token: &mut bool, writer: &mut W) {
-    for line in segment.split_inclusive(['\n', '\r']) {
-        let eol_start = line.trim_end_matches(['\n', '\r']).len();
-        let (body, eol) = line.split_at(eol_start);
+fn emit_redacted_relay_lines<W: Write>(
+    segment: &str,
+    in_wrapped_token: &mut bool,
+    prev_ended_cr: &mut bool,
+    writer: &mut W,
+) {
+    let mut rest = segment;
+    if *prev_ended_cr && !rest.is_empty() {
+        *prev_ended_cr = false;
+        if let Some(after_lf) = rest.strip_prefix('\n') {
+            let _ = writer.write_all(b"\n");
+            rest = after_lf;
+        }
+    }
+    let bytes = rest.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+            pos += 1;
+        }
+        let body = &rest[start..pos];
+        let eol_start = pos;
+        if pos < bytes.len() {
+            if bytes[pos] == b'\r' {
+                pos += 1;
+                if pos < bytes.len() && bytes[pos] == b'\n' {
+                    pos += 1;
+                } else if pos == bytes.len() {
+                    *prev_ended_cr = true;
+                }
+            } else {
+                pos += 1;
+            }
+        }
+        let eol = &rest[eol_start..pos];
         let plain = strip_ansi_csi(body);
         let trimmed = plain.trim();
         let redacted = if plain.contains("sk-ant-oat") || plain.contains("sk-ant-") {
             *in_wrapped_token = true;
-            redact_secrets(body, &[])
+            redact_secrets(&plain, &[])
         } else if *in_wrapped_token
             && !trimmed.is_empty()
             && trimmed
@@ -164,7 +196,12 @@ fn emit_redacted_relay_lines<W: Write>(segment: &str, in_wrapped_token: &mut boo
             "[redacted]".to_string()
         } else {
             *in_wrapped_token = false;
-            redact_secrets(body, &[])
+            let redacted_plain = redact_secrets(&plain, &[]);
+            if redacted_plain != *plain {
+                redacted_plain
+            } else {
+                redact_secrets(body, &[])
+            }
         };
         let _ = writer.write_all(redacted.as_bytes());
         let _ = writer.write_all(eol.as_bytes());
@@ -181,16 +218,17 @@ pub(crate) fn relay_and_collect_redacted_stream<R: Read, W: Write>(
 ) -> Zeroizing<String> {
     let mut collected = Zeroizing::new(String::new());
     let mut pending_line = Zeroizing::new(String::new());
-    let mut utf8_carry: Vec<u8> = Vec::new();
+    let mut utf8_carry = Zeroizing::new(Vec::<u8>::new());
     let mut in_wrapped_token = false;
-    let mut buf = [0u8; 4096];
+    let mut prev_ended_cr = false;
+    let mut buf = Zeroizing::new([0u8; 4096]);
 
-    while let Ok(n) = reader.read(&mut buf) {
+    while let Ok(n) = reader.read(&mut *buf) {
         if n == 0 {
             break;
         }
         utf8_carry.extend_from_slice(&buf[..n]);
-        let decoded = match std::str::from_utf8(&utf8_carry) {
+        let decoded = Zeroizing::new(match std::str::from_utf8(&utf8_carry) {
             Ok(valid) => {
                 let s = valid.to_string();
                 utf8_carry.zeroize();
@@ -199,20 +237,21 @@ pub(crate) fn relay_and_collect_redacted_stream<R: Read, W: Write>(
             }
             Err(err) => {
                 let valid_len = err.valid_up_to();
-                let mut s = String::from_utf8_lossy(&utf8_carry[..valid_len]).into_owned();
-                if let Some(invalid_len) = err.error_len() {
+                let mut s = std::str::from_utf8(&utf8_carry[..valid_len])
+                    .unwrap_or_default()
+                    .to_string();
+                let consume = if let Some(invalid_len) = err.error_len() {
                     s.push('\u{FFFD}');
-                    let rest = utf8_carry[valid_len + invalid_len..].to_vec();
-                    utf8_carry.zeroize();
-                    utf8_carry = rest;
+                    valid_len + invalid_len
                 } else {
-                    let rest = utf8_carry[valid_len..].to_vec();
-                    utf8_carry.zeroize();
-                    utf8_carry = rest;
-                }
+                    valid_len
+                };
+                let rest = Zeroizing::new(utf8_carry[consume..].to_vec());
+                utf8_carry.zeroize();
+                utf8_carry = rest;
                 s
             }
-        };
+        });
         if !decoded.is_empty() {
             collected.push_str(&decoded);
             pending_line.push_str(&decoded);
@@ -220,9 +259,10 @@ pub(crate) fn relay_and_collect_redacted_stream<R: Read, W: Write>(
                 emit_redacted_relay_lines(
                     &pending_line[..=last_break],
                     &mut in_wrapped_token,
+                    &mut prev_ended_cr,
                     writer,
                 );
-                let tail = pending_line[last_break + 1..].to_string();
+                let tail = Zeroizing::new(pending_line[last_break + 1..].to_string());
                 pending_line.zeroize();
                 pending_line.push_str(&tail);
             }
@@ -231,14 +271,19 @@ pub(crate) fn relay_and_collect_redacted_stream<R: Read, W: Write>(
     buf.zeroize();
 
     if !utf8_carry.is_empty() {
-        let trailing = String::from_utf8_lossy(&utf8_carry).into_owned();
+        let trailing = Zeroizing::new(String::from_utf8_lossy(&utf8_carry).into_owned());
         utf8_carry.zeroize();
         utf8_carry.clear();
         collected.push_str(&trailing);
         pending_line.push_str(&trailing);
     }
     if !pending_line.is_empty() {
-        emit_redacted_relay_lines(&pending_line, &mut in_wrapped_token, writer);
+        emit_redacted_relay_lines(
+            &pending_line,
+            &mut in_wrapped_token,
+            &mut prev_ended_cr,
+            writer,
+        );
         pending_line.zeroize();
     }
 
@@ -832,156 +877,6 @@ fn ask_loop_continue(question: &str) -> bool {
     };
     let norm = ans.trim().to_ascii_lowercase();
     norm.is_empty() || norm == "y" || norm == "yes"
-}
-
-struct LoopState {
-    has_explicit_prefix: bool,
-    prefix: String,
-    replace: bool,
-    counter: usize,
-    known_accounts: Vec<Value>,
-    known_pending_invites: Vec<Value>,
-    used_labels: BTreeSet<String>,
-    session_enrolled_labels: BTreeSet<String>,
-    by_subject_id: BTreeMap<String, String>,
-    seen_account_ids: BTreeSet<String>,
-    shared_keys: BTreeSet<String>,
-    skipped_shares: BTreeMap<(String, String), Vec<SharePayload>>,
-}
-
-impl LoopState {
-    fn remember_skipped_recreation(
-        &mut self,
-        provider: &str,
-        label: &str,
-        deleted_existing_id: Option<&str>,
-        inherited_shares: Vec<SharePayload>,
-    ) {
-        self.forget_deleted_account(deleted_existing_id);
-        if deleted_existing_id.is_some() && !inherited_shares.is_empty() {
-            let saved = self
-                .skipped_shares
-                .entry((provider.to_owned(), label.to_ascii_lowercase()))
-                .or_default();
-            *saved = merge_share_payloads(saved, &inherited_shares);
-        }
-    }
-
-    fn recover_skipped_shares(
-        &mut self,
-        provider: &str,
-        label: &str,
-        shares: &mut Vec<SharePayload>,
-    ) -> bool {
-        let Some(saved) = self
-            .skipped_shares
-            .remove(&(provider.to_owned(), label.to_ascii_lowercase()))
-        else {
-            return false;
-        };
-        *shares = merge_share_payloads(&saved, shares);
-        true
-    }
-
-    fn forget_deleted_account(&mut self, deleted_existing_id: Option<&str>) {
-        if let Some(id) = deleted_existing_id {
-            self.known_accounts
-                .retain(|seat| seat["account_id"].as_str() != Some(id));
-            self.known_pending_invites
-                .retain(|invite| invite["account_id"].as_str() != Some(id));
-            self.seen_account_ids.remove(id);
-            let share_prefix = format!("{id}:");
-            self.shared_keys
-                .retain(|key| !key.starts_with(&share_prefix));
-        }
-    }
-
-    fn remember_uploaded_account(&mut self, account: &Value, deleted_existing_id: Option<&str>) {
-        self.forget_deleted_account(deleted_existing_id);
-        let Some(id) = account["account_id"].as_str().filter(|id| !id.is_empty()) else {
-            return;
-        };
-        if let Some(known) = self
-            .known_accounts
-            .iter_mut()
-            .find(|seat| seat["account_id"].as_str() == Some(id))
-        {
-            *known = account.clone();
-        } else {
-            self.known_accounts.push(account.clone());
-        }
-        self.seen_account_ids.insert(id.to_owned());
-    }
-
-    fn refresh_after_legacy_recreation(
-        &mut self,
-        account_id: &str,
-        confirmed_shares: &[SharePayload],
-        cwd: &Path,
-        env: &BTreeMap<String, String>,
-    ) {
-        if let Ok(listed) = fetch_accounts_list(cwd, env, false) {
-            (self.known_accounts, self.known_pending_invites) = listed.into_parts();
-        } else if !confirmed_shares.is_empty() {
-            if let Some(row) = self
-                .known_accounts
-                .iter_mut()
-                .find(|row| row["account_id"].as_str() == Some(account_id))
-            {
-                if !row["shares"].is_array() {
-                    row["shares"] = json!([]);
-                }
-                if let Some(shares) = row["shares"].as_array_mut() {
-                    shares.extend(confirmed_shares.iter().map(|share| share.body().clone()));
-                }
-            }
-        }
-    }
-
-    fn peek_next_numbered_label(&mut self) -> String {
-        while !self.replace
-            && self
-                .used_labels
-                .contains(&format!("{}-{}", self.prefix, self.counter).to_ascii_lowercase())
-        {
-            self.counter += 1;
-        }
-        format!("{}-{}", self.prefix, self.counter)
-    }
-
-    fn commit_candidate_label(&mut self, candidate: &str, actual: &str, advance_counter: bool) {
-        self.used_labels.insert(candidate.to_ascii_lowercase());
-        self.session_enrolled_labels
-            .insert(candidate.to_ascii_lowercase());
-        if !actual.is_empty() {
-            self.used_labels.insert(actual.to_ascii_lowercase());
-            self.session_enrolled_labels
-                .insert(actual.to_ascii_lowercase());
-        }
-        if advance_counter {
-            self.counter += 1;
-        }
-    }
-
-    fn commit_iteration_label(
-        &mut self,
-        candidate: &str,
-        actual: &str,
-        advance_counter: bool,
-        duplicate: bool,
-        replaced_in_place: bool,
-    ) {
-        let first_replacement = replaced_in_place
-            && !self
-                .session_enrolled_labels
-                .contains(&candidate.to_ascii_lowercase())
-            && !self
-                .session_enrolled_labels
-                .contains(&actual.to_ascii_lowercase());
-        if !duplicate || first_replacement {
-            self.commit_candidate_label(candidate, actual, advance_counter);
-        }
-    }
 }
 
 struct IterationOutcome {
@@ -1915,54 +1810,75 @@ mod tests {
     use super::relay_and_collect_redacted_stream;
     use std::io::{self, Read};
 
-    struct ChunkedReader {
-        chunks: Vec<Vec<u8>>,
-        index: usize,
-    }
-
-    impl Read for ChunkedReader {
+    struct ChunkedReader<'a>(&'a [&'a [u8]], usize);
+    impl Read for ChunkedReader<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.index >= self.chunks.len() {
+            let Some(chunk) = self.0.get(self.1) else {
                 return Ok(0);
-            }
-            let chunk = &self.chunks[self.index];
+            };
             let n = chunk.len().min(buf.len());
             buf[..n].copy_from_slice(&chunk[..n]);
-            self.index += 1;
+            self.1 += 1;
             Ok(n)
         }
     }
 
-    #[test]
-    fn relay_redacts_claude_setup_token_across_chunk_boundaries_and_eof() {
-        let mut reader = ChunkedReader {
-            chunks: vec![
-                b"Signing in...\n  \x1b[1msk-ant-".to_vec(),
-                b"oat01-ChunkSplitSecretToken1234567890\x1b[0m\n  \x1b[1mWrappedContinuationHalfZz9988\x1b[0m\nStore this token safely.\n".to_vec(),
-                b"Trailing sk-ant-oat01-EofSecret98765".to_vec(),
-            ],
-            index: 0,
-        };
+    fn relay_chunks(chunks: &[&[u8]]) -> (String, String) {
+        let mut reader = ChunkedReader(chunks, 0);
         let mut terminal = Vec::new();
         let collected = relay_and_collect_redacted_stream(&mut reader, &mut terminal);
-        let printed = String::from_utf8(terminal).unwrap();
+        (String::from_utf8(terminal).unwrap(), (*collected).clone())
+    }
 
-        assert!(printed.contains("Signing in..."), "{printed}");
-        assert!(printed.contains("Store this token safely."), "{printed}");
+    #[test]
+    fn relay_redacts_chunks_crlf_and_embedded_ansi_tokens() {
+        let (printed, collected) = relay_chunks(&[
+            b"Signing in...\n  \x1b[1msk-ant-",
+            b"oat01-ChunkSplitSecretToken1234567890\x1b[0m\n  \x1b[1mWrappedContinuationHalfZz9988\x1b[0m\nStore this token safely.\n",
+            b"Trailing sk-ant-oat01-EofSecret98765",
+        ]);
+        assert!(printed.contains("Signing in...") && printed.contains("Store this token safely."));
         assert!(printed.contains("[redacted]"), "{printed}");
-        assert!(
-            !printed.contains("ChunkSplitSecretToken1234567890"),
-            "{printed}"
-        );
-        assert!(
-            !printed.contains("WrappedContinuationHalfZz9988"),
-            "{printed}"
-        );
-        assert!(!printed.contains("EofSecret98765"), "{printed}");
-        assert!(!printed.contains("sk-ant-oat01"), "{printed}");
-
+        for secret in [
+            "ChunkSplitSecretToken1234567890",
+            "WrappedContinuationHalfZz9988",
+            "EofSecret98765",
+            "sk-ant-oat01",
+        ] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
         assert!(collected.contains("sk-ant-oat01-ChunkSplitSecretToken1234567890"));
         assert!(collected.contains("WrappedContinuationHalfZz9988"));
         assert!(collected.contains("sk-ant-oat01-EofSecret98765"));
+
+        // Same-chunk CRLF wrapped token.
+        let (same_crlf, _) =
+            relay_chunks(&[b"sk-ant-oat01-FirstHalf\r\nSecondHalfSecret\r\nStore safely.\r\n"]);
+        assert!(
+            !same_crlf.contains("FirstHalf") && !same_crlf.contains("SecondHalfSecret"),
+            "{same_crlf}"
+        );
+        assert!(same_crlf.contains("Store safely."), "{same_crlf}");
+
+        // Cross-chunk CRLF split (`\r` at end of chunk 1, `\n` at start of chunk 2).
+        let (split_crlf, _) = relay_chunks(&[
+            b"sk-ant-oat01-FirstHalf\r",
+            b"\nSecondHalfSecret\r\nStore safely.\r\n",
+        ]);
+        assert!(
+            !split_crlf.contains("FirstHalf") && !split_crlf.contains("SecondHalfSecret"),
+            "{split_crlf}"
+        );
+        assert!(split_crlf.contains("Store safely."), "{split_crlf}");
+
+        // Embedded ANSI escapes inside tokens (including split prefix & Bearer).
+        let (ansi_mid, _) = relay_chunks(&[
+            b"sk-ant-oat01-\x1b[1mSecretTail\x1b[0m\n",
+            b"sk-\x1b[0mant-oat01-SecretTail\n",
+            b"Authorization: Bearer ghp_\x1b[1mAnsiEmbeddedToken1234567890\x1b[0m\n",
+        ]);
+        for secret in ["SecretTail", "sk-ant-oat", "AnsiEmbeddedToken1234567890"] {
+            assert!(!ansi_mid.contains(secret), "{ansi_mid}");
+        }
     }
 }

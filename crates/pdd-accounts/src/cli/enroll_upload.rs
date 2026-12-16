@@ -328,6 +328,9 @@ pub(super) fn upload_account_with_conflict_and_retry(
                 body["runtime_permission"] = json!("disabled");
                 body["interpreter_enabled"] = json!(false);
             } else if let Some(enabled) = p.interpreter_enabled {
+                if !enabled {
+                    body["runtime_permission"] = json!("disabled");
+                }
                 body["interpreter_enabled"] = json!(enabled);
             }
         }
@@ -622,4 +625,163 @@ pub(super) fn upload_account_with_conflict_and_retry(
         ),
         "enroll_failed",
     ))
+}
+
+pub(super) struct LoopState {
+    pub(super) has_explicit_prefix: bool,
+    pub(super) prefix: String,
+    pub(super) replace: bool,
+    pub(super) counter: usize,
+    pub(super) known_accounts: Vec<Value>,
+    pub(super) known_pending_invites: Vec<Value>,
+    pub(super) used_labels: BTreeSet<String>,
+    pub(super) session_enrolled_labels: BTreeSet<String>,
+    pub(super) by_subject_id: BTreeMap<String, String>,
+    pub(super) seen_account_ids: BTreeSet<String>,
+    pub(super) shared_keys: BTreeSet<String>,
+    pub(super) skipped_shares: BTreeMap<(String, String), Vec<SharePayload>>,
+}
+
+impl LoopState {
+    pub(super) fn remember_skipped_recreation(
+        &mut self,
+        provider: &str,
+        label: &str,
+        deleted_existing_id: Option<&str>,
+        inherited_shares: Vec<SharePayload>,
+    ) {
+        self.forget_deleted_account(deleted_existing_id);
+        if deleted_existing_id.is_some() && !inherited_shares.is_empty() {
+            let saved = self
+                .skipped_shares
+                .entry((provider.to_owned(), label.to_ascii_lowercase()))
+                .or_default();
+            *saved = merge_share_payloads(saved, &inherited_shares);
+        }
+    }
+
+    pub(super) fn recover_skipped_shares(
+        &mut self,
+        provider: &str,
+        label: &str,
+        shares: &mut Vec<SharePayload>,
+    ) -> bool {
+        let Some(saved) = self
+            .skipped_shares
+            .remove(&(provider.to_owned(), label.to_ascii_lowercase()))
+        else {
+            return false;
+        };
+        *shares = merge_share_payloads(&saved, shares);
+        true
+    }
+
+    pub(super) fn forget_deleted_account(&mut self, deleted_existing_id: Option<&str>) {
+        if let Some(id) = deleted_existing_id {
+            self.known_accounts
+                .retain(|seat| seat["account_id"].as_str() != Some(id));
+            self.known_pending_invites
+                .retain(|invite| invite["account_id"].as_str() != Some(id));
+            self.seen_account_ids.remove(id);
+            let share_prefix = format!("{id}:");
+            self.shared_keys
+                .retain(|key| !key.starts_with(&share_prefix));
+        }
+    }
+
+    pub(super) fn remember_uploaded_account(
+        &mut self,
+        account: &Value,
+        deleted_existing_id: Option<&str>,
+    ) {
+        self.forget_deleted_account(deleted_existing_id);
+        let Some(id) = account["account_id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if let Some(known) = self
+            .known_accounts
+            .iter_mut()
+            .find(|seat| seat["account_id"].as_str() == Some(id))
+        {
+            *known = account.clone();
+        } else {
+            self.known_accounts.push(account.clone());
+        }
+        self.seen_account_ids.insert(id.to_owned());
+    }
+
+    pub(super) fn refresh_after_legacy_recreation(
+        &mut self,
+        account_id: &str,
+        confirmed_shares: &[SharePayload],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+    ) {
+        if let Ok(listed) = fetch_accounts_list(cwd, env, false) {
+            (self.known_accounts, self.known_pending_invites) = listed.into_parts();
+        } else if !confirmed_shares.is_empty() {
+            if let Some(row) = self
+                .known_accounts
+                .iter_mut()
+                .find(|row| row["account_id"].as_str() == Some(account_id))
+            {
+                if !row["shares"].is_array() {
+                    row["shares"] = json!([]);
+                }
+                if let Some(shares) = row["shares"].as_array_mut() {
+                    shares.extend(confirmed_shares.iter().map(|share| share.body().clone()));
+                }
+            }
+        }
+    }
+
+    pub(super) fn peek_next_numbered_label(&mut self) -> String {
+        while !self.replace
+            && self
+                .used_labels
+                .contains(&format!("{}-{}", self.prefix, self.counter).to_ascii_lowercase())
+        {
+            self.counter += 1;
+        }
+        format!("{}-{}", self.prefix, self.counter)
+    }
+
+    pub(super) fn commit_candidate_label(
+        &mut self,
+        candidate: &str,
+        actual: &str,
+        advance_counter: bool,
+    ) {
+        self.used_labels.insert(candidate.to_ascii_lowercase());
+        self.session_enrolled_labels
+            .insert(candidate.to_ascii_lowercase());
+        if !actual.is_empty() {
+            self.used_labels.insert(actual.to_ascii_lowercase());
+            self.session_enrolled_labels
+                .insert(actual.to_ascii_lowercase());
+        }
+        if advance_counter {
+            self.counter += 1;
+        }
+    }
+
+    pub(super) fn commit_iteration_label(
+        &mut self,
+        candidate: &str,
+        actual: &str,
+        advance_counter: bool,
+        duplicate: bool,
+        replaced_in_place: bool,
+    ) {
+        let first_replacement = replaced_in_place
+            && !self
+                .session_enrolled_labels
+                .contains(&candidate.to_ascii_lowercase())
+            && !self
+                .session_enrolled_labels
+                .contains(&actual.to_ascii_lowercase());
+        if !duplicate || first_replacement {
+            self.commit_candidate_label(candidate, actual, advance_counter);
+        }
+    }
 }

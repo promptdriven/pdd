@@ -146,7 +146,11 @@ impl ClaudeSettingsOverlay {
 }
 
 pub(crate) fn is_stripped_claude_env_key(key: &str) -> bool {
-    if key.len() >= 4 && key[..4].eq_ignore_ascii_case("pdd_") {
+    if key
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"pdd_"))
+    {
         return true;
     }
     matches!(
@@ -698,5 +702,17 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err2.code(), "io_error");
+    }
+
+    #[test]
+    fn is_stripped_claude_env_key_handles_multibyte_utf8_without_panicking() {
+        assert!(!is_stripped_claude_env_key("a🔥"));
+        assert!(!is_stripped_claude_env_key("🔥pdd_x"));
+        assert!(!is_stripped_claude_env_key("ééx"));
+        assert!(!is_stripped_claude_env_key("é"));
+        assert!(!is_stripped_claude_env_key("SAFE_USER_FLAG"));
+        assert!(is_stripped_claude_env_key("PDD_TOKEN"));
+        assert!(is_stripped_claude_env_key("pdd_custom_🔥"));
+        assert!(is_stripped_claude_env_key("ANTHROPIC_BASE_URL"));
     }
 }
