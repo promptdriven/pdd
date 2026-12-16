@@ -446,4 +446,24 @@ test('createBudgetGuardFetch trips on consecutive retryable 429/503 responses an
   assert.equal(guard.state().trigger, 'max_consecutive_retries');
   const blocked = await guard.fetch('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
   assert.equal(blocked.status, 422);
+  const blockedPoll = await guard.fetch('https://runtime.example/v1/runs/req-9', { method: 'GET' });
+  assert.equal(blockedPoll.status, 422);
+});
+
+test('createBudgetGuardFetch cost micros match Rust tier rates and trips on max_cost_micros', async () => {
+  const guard = createBudgetGuardFetch(async () => new Response(JSON.stringify({
+    run_id: 'run-cost-1',
+    model_usage: {
+      calls: [
+        { tier: 'primary', input_tokens: 100000, cached_input_tokens: 80000, output_tokens: 10000 },
+        { tier: 'fast', input_tokens: 100000, cached_input_tokens: 0, output_tokens: 10000 },
+      ],
+    },
+  }), { status: 200, headers: { 'content-type': 'application/json' } }), { max_cost_micros: 226000 });
+
+  await guard.fetch('https://runtime.example/v1/runs/run-cost-1', { method: 'GET' });
+  // primary: 20k*2.5 + 80k*0.25 + 10k*10 = 170_000; fast: 100k*0.4 + 10k*1.6 = 56_000 => 226_000 micros
+  assert.equal(guard.state().cost_micros, 226000);
+  assert.equal(guard.state().tripped, true);
+  assert.equal(guard.state().trigger, 'max_cost');
 });

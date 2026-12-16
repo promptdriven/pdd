@@ -110,9 +110,7 @@ pub fn normalize_github_repo_slug(origin_url: &str) -> Option<String> {
     if u.is_empty() {
         return None;
     }
-    let path = if let Some(rest) = u.strip_prefix("git@github.com:") {
-        rest
-    } else {
+    let path = if u.contains("://") {
         let (scheme, after_scheme) = u.split_once("://")?;
         let scheme_lc = scheme.to_ascii_lowercase();
         if !matches!(scheme_lc.as_str(), "https" | "ssh" | "git+ssh") {
@@ -125,6 +123,14 @@ pub fn normalize_github_repo_slug(origin_url: &str) -> Option<String> {
             return None;
         }
         rest
+    } else if let Some((prefix, rest)) = u.split_once(':') {
+        let (user, host) = prefix.split_once('@')?;
+        if !user.eq_ignore_ascii_case("git") || !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        rest
+    } else {
+        return None;
     };
 
     let no_qf = path.split(['?', '#']).next().unwrap_or(path);
@@ -435,6 +441,18 @@ pub fn load_project_runtime_config(root: &Path) -> Result<ProjectRuntimeConfig, 
             "invalid_budget_config",
             "pdd.json must be a regular file, not a symlink.",
         )),
+        ReadStatus::NonFile => Err(TelemetryConfigError::new(
+            "invalid_budget_config",
+            "pdd.json must be a regular file.",
+        )),
+        ReadStatus::TooLarge => Err(TelemetryConfigError::new(
+            "invalid_budget_config",
+            format!("pdd.json exceeds maximum supported size ({DEFAULT_MAX_FILE_BYTES} bytes)."),
+        )),
+        ReadStatus::IoError(detail) => Err(TelemetryConfigError::new(
+            "invalid_budget_config",
+            format!("Could not read pdd.json: {detail}"),
+        )),
         ReadStatus::Ok(bytes) => {
             let raw = String::from_utf8(bytes).map_err(|_| {
                 TelemetryConfigError::new("invalid_budget_config", "pdd.json must be valid UTF-8.")
@@ -444,7 +462,6 @@ pub fn load_project_runtime_config(root: &Path) -> Result<ProjectRuntimeConfig, 
             })?;
             parse_budget_and_telemetry_value(&parsed, "pdd.json")
         }
-        _ => Ok(ProjectRuntimeConfig::default()),
     }
 }
 

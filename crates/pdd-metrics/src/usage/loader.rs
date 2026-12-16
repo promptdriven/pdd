@@ -75,7 +75,7 @@ impl RepoWorktreeScope {
         if self.in_git {
             self.worktree_roots.contains(&cand_path) || self.worktree_roots.contains(&cand_canon)
         } else if let Some(ref fallback) = self.fallback_root {
-            &cand_canon == fallback || cand_canon.starts_with(fallback)
+            &cand_canon == fallback
         } else {
             false
         }
@@ -415,15 +415,6 @@ pub fn load_local_batches(
     folders.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (name, folder) in folders {
-        // Fast pre-filter using folder timestamp when a time window is active.
-        let name_ms = parse_batch_name_timestamp_ms(&name);
-        if let (Some((since_ms, until_ms, inclusive_end)), Some(ms)) = (window_bounds, name_ms) {
-            let in_win = ms >= since_ms && if inclusive_end { ms <= until_ms } else { ms < until_ms };
-            if !in_win {
-                continue;
-            }
-        }
-
         let summary_path = folder.join("summary.json");
         let Ok(meta) = fs::symlink_metadata(&summary_path) else {
             continue;

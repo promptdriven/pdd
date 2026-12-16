@@ -248,3 +248,49 @@ fn bridge_fails_closed_before_node_on_invalid_pdd_json_budget_or_telemetry() {
     );
     let _ = BudgetLimits::default();
 }
+
+#[test]
+fn load_project_runtime_config_fails_closed_on_symlink_directory_and_oversized_file() {
+    use pdd_runtime::telemetry::{
+        load_project_runtime_config, normalize_github_repo_slug, parse_budget_and_telemetry_value,
+    };
+
+    // Case-insensitive SCP host works.
+    assert_eq!(
+        normalize_github_repo_slug("git@GitHub.com:Acme/App.git").as_deref(),
+        Some("Acme/App")
+    );
+
+    // Cost boundaries & scientific notation float in pdd.json.
+    assert_eq!(parse_cost_usd_to_micros("10000").unwrap(), 10_000_000_000);
+    assert!(parse_cost_usd_to_micros("10000.000001").is_err());
+    assert!(parse_cost_usd_to_micros("0.0000001").is_err());
+    let sci = parse_budget_and_telemetry_value(&serde_json::json!({"budget": {"max_cost_usd": 1e2}}), "pdd.json").unwrap();
+    assert_eq!(sci.budget.max_cost_micros, Some(100_000_000));
+
+    // Directory at pdd.json -> NonFile -> fails closed.
+    let dir_repo = tempdir().unwrap();
+    fs::create_dir(dir_repo.path().join("pdd.json")).unwrap();
+    assert!(load_project_runtime_config(dir_repo.path()).is_err());
+
+    // Oversized (> 2 MiB) pdd.json -> TooLarge -> fails closed.
+    let big_repo = tempdir().unwrap();
+    let big_pad = " ".repeat(2 * 1024 * 1024 + 64);
+    fs::write(
+        big_repo.path().join("pdd.json"),
+        format!("{{\"budget\":{{\"max_tokens\":100}}}}{big_pad}"),
+    )
+    .unwrap();
+    assert!(load_project_runtime_config(big_repo.path()).is_err());
+
+    // Symlinked pdd.json -> Symlink -> fails closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_repo = tempdir().unwrap();
+        let target = sym_repo.path().join("real.json");
+        fs::write(&target, r#"{"budget":{"max_tokens":100}}"#).unwrap();
+        symlink(&target, sym_repo.path().join("pdd.json")).unwrap();
+        assert!(load_project_runtime_config(sym_repo.path()).is_err());
+    }
+}

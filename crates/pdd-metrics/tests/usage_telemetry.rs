@@ -365,3 +365,125 @@ fn run_usage_command_indexes_linked_worktrees_filters_windows_and_matches_metric
     assert_eq!(conflict.exit_code, 2);
     assert!(conflict.stdout.is_empty());
 }
+
+#[test]
+fn loader_prefers_created_at_over_folder_name_skips_symlinks_and_aligns_extra_ledger_cost() {
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    // Folder name is Dec 01, but receipt created_at is Dec 16 -> MUST be included in --since 2026-12-16!
+    // Also includes an unmatched ledger request (extra_call_records) to verify headline cost == sum(by_tier).
+    write_batch(
+        &state_dir,
+        "20261201-010000-aa01",
+        &json!({
+            "batch": "20261201-010000-aa01",
+            "created_at": "2026-12-16T10:00:00Z",
+            "worktree_root": repo_dir.to_string_lossy(),
+            "rows": [{
+                "story": "checkout",
+                "test": "tests/checkout.json",
+                "state": "passed",
+                "calls": 1,
+                "seconds": 3.0,
+                "request_id": "req-matched",
+                "input_tokens": 100000,
+                "cached_input_tokens": 0,
+                "output_tokens": 10000
+            }],
+            "usage_ledger": {
+                "requests": [
+                    {
+                        "request_id": "req-matched",
+                        "model_usage": {
+                            "calls": [{
+                                "tier": "primary",
+                                "input_tokens": 100000,
+                                "cached_input_tokens": 0,
+                                "output_tokens": 10000,
+                                "dispatch_state": "completed"
+                            }]
+                        }
+                    },
+                    {
+                        "request_id": "req-unmatched-retry",
+                        "model_usage": {
+                            "calls": [{
+                                "tier": "fast",
+                                "input_tokens": 50000,
+                                "cached_input_tokens": 0,
+                                "output_tokens": 5000,
+                                "dispatch_state": "retry"
+                            }]
+                        }
+                    }
+                ]
+            }
+        }),
+    );
+
+    // Folder name is Dec 16, but receipt created_at is Dec 01 -> MUST be excluded from --since 2026-12-16!
+    write_batch(
+        &state_dir,
+        "20261216-120000-bb02",
+        &json!({
+            "batch": "20261216-120000-bb02",
+            "created_at": "2026-12-01T10:00:00Z",
+            "worktree_root": repo_dir.to_string_lossy(),
+            "rows": [{
+                "story": "old-story",
+                "test": "tests/old.json",
+                "state": "passed",
+                "calls": 1,
+                "seconds": 2.0,
+                "input_tokens": 10000,
+                "cached_input_tokens": 0,
+                "output_tokens": 1000
+            }]
+        }),
+    );
+
+    // Symlinked summary.json must be skipped safely
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let secret = tmp.path().join("outside.json");
+        fs::write(&secret, r#"{"batch":"secret","rows":[]}"#).unwrap();
+        let sym_dir = state_dir.join("batches").join("20261216-130000-cc03");
+        fs::create_dir_all(&sym_dir).unwrap();
+        symlink(&secret, sym_dir.join("summary.json")).unwrap();
+    }
+
+    let mut env = BTreeMap::new();
+    env.insert("PDD_STATE_DIR".into(), state_dir.to_string_lossy().into_owned());
+
+    let res = run_usage_command(
+        &["--since".into(), "2026-12-16".into(), "--json".into()],
+        &repo_dir,
+        None,
+        &env,
+        Some(1_797_465_600_000), // 2026-12-17T00:00:00Z
+    );
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    let doc: Value = serde_json::from_str(&res.stdout).unwrap();
+    assert_eq!(doc["batches"], 1, "created_at must override folder name");
+    #[cfg(unix)]
+    assert_eq!(doc["skipped_batches"], 1, "symlinked summary.json must be skipped");
+    assert_eq!(doc["top_stories"][0]["story"], "checkout");
+
+    let headline_cost = doc["tokens"]["estimated_cost_micros"].as_u64().unwrap();
+    let tier_cost_sum: u64 = doc["by_tier"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["estimated_cost_micros"].as_u64().unwrap())
+        .sum();
+    assert_eq!(
+        headline_cost, tier_cost_sum,
+        "headline cost must match sum of by_tier costs including unmatched ledger calls"
+    );
+    // primary: 100k*2.5 + 10k*10 = 250k + 100k = 350_000 micros; fast: 50k*0.4 + 5k*1.6 = 20k + 8k = 28_000 micros
+    assert_eq!(headline_cost, 378_000);
+}

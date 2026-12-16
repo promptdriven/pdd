@@ -394,13 +394,19 @@ pub fn calculate_usage_report(
             .saturating_add(batch.extra_reasoning_output_tokens);
 
         for call in &batch.extra_call_records {
-            record_call_telemetry(
+            let (c_wt, c_cost) = record_call_telemetry(
                 call,
                 &mut by_tier_map,
                 &mut tokens.first_try_calls,
                 &mut tokens.retry_calls,
                 &mut tokens.wasted_retry_tokens,
             );
+            let c_cached = call.cached_input_tokens.min(call.input_tokens);
+            tokens.input_tokens = tokens.input_tokens.saturating_add(call.input_tokens);
+            tokens.cached_input_tokens = tokens.cached_input_tokens.saturating_add(c_cached);
+            tokens.output_tokens = tokens.output_tokens.saturating_add(call.output_tokens);
+            tokens.weighted_tokens = tokens.weighted_tokens.saturating_add(c_wt);
+            tokens.estimated_cost_micros = tokens.estimated_cost_micros.saturating_add(c_cost);
         }
 
         for row in &batch.rows {
