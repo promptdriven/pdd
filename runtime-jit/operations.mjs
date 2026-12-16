@@ -30,7 +30,7 @@ export function captureDigest(sources) {
   return sha256(JSON.stringify(listing));
 }
 
-function walk(root, dir, out, accept, depth = 0) {
+function walk(root, dir, out, accept, depth = 0, onSymlink = null) {
   if (depth > 12) return;
   let entries;
   try { entries = readdirSync(join(root, dir), { withFileTypes: true }); }
@@ -38,8 +38,13 @@ function walk(root, dir, out, accept, depth = 0) {
   for (const entry of entries.sort((a, b) => (a.name > b.name) - (a.name < b.name))) {
     if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'target') continue;
     const path = dir ? dir + '/' + entry.name : entry.name;
-    if (entry.isDirectory()) walk(root, path, out, accept, depth + 1);
-    else if (entry.isFile() && accept(path)) out.add(path);
+    if (entry.isSymbolicLink()) {
+      if (onSymlink) onSymlink(path);
+    } else if (entry.isDirectory()) {
+      walk(root, path, out, accept, depth + 1, onSymlink);
+    } else if (entry.isFile() && accept(path)) {
+      out.add(path);
+    }
   }
 }
 
@@ -60,12 +65,15 @@ export function captureRepository(root) {
   const allowPath = path => {
     if (!policy.configured) return true;
     if (!allowsUploadPath(policy, path, workspaceAllowedPaths).allowed) return false;
-    try {
-      return checkRegularNoSymlink(root, path).exists;
-    } catch {
-      return false;
-    }
+    return checkRegularNoSymlink(root, path).exists;
   };
+  const onSymlink = policy.configured
+    ? path => {
+      if (allowsUploadPath(policy, path, workspaceAllowedPaths).allowed) {
+        checkRegularNoSymlink(root, path);
+      }
+    }
+    : null;
   const paths = new Set();
   const rootDirs = new Set();
   if (policy.configured && policy.root) {
@@ -83,17 +91,17 @@ export function captureRepository(root) {
   }
   for (const prefix of rootDirs) {
     const sub = dir => (prefix ? `${prefix}/${dir}` : dir);
-    walk(root, sub('prompts'), paths, path => path.endsWith('.prompt.md') && allowPath(path));
-    walk(root, sub('user_stories'), paths, path => path.endsWith('.md') && allowPath(path));
+    walk(root, sub('prompts'), paths, path => path.endsWith('.prompt.md') && allowPath(path), 0, onSymlink);
+    walk(root, sub('user_stories'), paths, path => path.endsWith('.md') && allowPath(path), 0, onSymlink);
     for (const dir of [...VECTOR_DIRS, ...SCENARIO_DIRS]) {
-      walk(root, sub(dir), paths, path => path.endsWith('.json') && allowPath(path));
+      walk(root, sub(dir), paths, path => path.endsWith('.json') && allowPath(path), 0, onSymlink);
     }
     if (prefix) {
       walk(root, prefix, paths, path =>
         (path.endsWith('.prompt.md') || path.endsWith('.md') || path.endsWith('.json'))
         && /(?:^|\/)(?:prompts|user_stories|tests?|client-jit)\//.test(path)
         && allowPath(path),
-      );
+      0, onSymlink);
     }
   }
   const sources = new Map();

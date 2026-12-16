@@ -247,13 +247,21 @@ fn hosted_commands_fail_closed_on_symlink_target_and_symlink_pdd_json() {
     init_git_with_commit(&root);
 
     // Symlink inside runtime/ fails closed with runtime-upload-symlink (exit 4)
-    let (code, out, err) = run_pdd(&root, &["test", "runtime/prompts/leak.prompt.md"], &[]);
-    assert_eq!(code, 4, "{out}\n{err}");
-    assert!(err.contains("runtime-upload-symlink"), "{err}");
-
-    let (code, out, err) = run_pdd(&root, &["run", "runtime/prompts/leak.prompt.md"], &[]);
-    assert_eq!(code, 4, "{out}\n{err}");
-    assert!(err.contains("runtime-upload-symlink"), "{err}");
+    // both on explicit operands AND on unscoped `pdd test` / `--files` / `--affected --files`!
+    for args in [
+        &["test", "runtime/prompts/leak.prompt.md"][..],
+        &["run", "runtime/prompts/leak.prompt.md"][..],
+        &["test", "--files"][..],
+        &["test", "--affected", "--files"][..],
+        &["test"][..],
+    ] {
+        let (code, out, err) = run_pdd(&root, args, &[]);
+        assert_eq!(code, 4, "args={args:?}\nout={out}\nerr={err}");
+        assert!(
+            err.contains("runtime-upload-symlink"),
+            "args={args:?}\nerr={err}"
+        );
+    }
 
     // Symlinked pdd.json fails closed across hosted commands
     let outside = tempdir().unwrap();

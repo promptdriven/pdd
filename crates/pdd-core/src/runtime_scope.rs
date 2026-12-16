@@ -526,3 +526,22 @@ pub fn check_regular_no_symlink(
     }
     Ok(true)
 }
+
+/// Fail closed when any Git-visible file allowed by `policy` (intersected with `workspace`)
+/// is a symlink, has a symlink ancestor, or is a non-regular entry.
+pub fn ensure_no_allowlisted_symlinks(
+    real_root: &Path,
+    visible_files: &[String],
+    policy: &RuntimeUploadPolicy,
+    workspace: Option<&WorkspacePolicy>,
+) -> Result<(), RuntimeScopeError> {
+    if !policy.is_configured() {
+        return Ok(());
+    }
+    for rel in visible_files {
+        if policy.check_path(rel, workspace).is_ok() {
+            let _ = check_regular_no_symlink(real_root, rel)?;
+        }
+    }
+    Ok(())
+}

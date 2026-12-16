@@ -500,14 +500,6 @@ export function checkRegularNoSymlink(root, relPath, ioOverrides = {}) {
   return { exists: true };
 }
 
-function isRegularNoSymlinkQuiet(root, relPath, io) {
-  try {
-    return checkRegularNoSymlink(root, relPath, io).exists;
-  } catch {
-    return false;
-  }
-}
-
 export function assertCaptureAllowed(root, policy, workspaceAllowedPaths, capture, ioOverrides = {}) {
   if (!policy?.configured || !capture || typeof capture !== 'object') return capture;
   const io = defaultIo(ioOverrides);
@@ -794,8 +786,9 @@ export function installRuntimeScopeOverlay(root) {
   const allowlistedRegular = [];
   for (const rel of gitVisible) {
     if (!allowsUploadPath(policy, rel, workspaceAllowedPaths).allowed) continue;
+    const checked = checkRegularNoSymlink(rootReal, rel, origIo);
+    if (!checked.exists) continue;
     if (!isValidWorkspaceAllowedPath(rel)) continue;
-    if (!isRegularNoSymlinkQuiet(rootReal, rel, origIo)) continue;
     allowlistedRegular.push(rel);
   }
   // Include 0-byte excluded *.prompt.svg / *.arch.svg card references from allowlisted prompts so

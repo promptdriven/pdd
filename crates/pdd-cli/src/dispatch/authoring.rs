@@ -11,7 +11,7 @@ use pdd_core::discovery::{
     prompt_markdown_targets, read_prompt, DiscoveredProject, MatchedTest,
 };
 use pdd_core::ownership::{find_owners, run_owner};
-use pdd_core::runtime_scope::load_runtime_upload_policy;
+use pdd_core::runtime_scope::{ensure_no_allowlisted_symlinks, load_runtime_upload_policy};
 use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
 use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
@@ -852,6 +852,31 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 return e.exit_code();
             }
         };
+        if let Err(e) = ensure_no_allowlisted_symlinks(
+            &real_root,
+            found.visible(),
+            &runtime_policy,
+            Some(found.workspace()),
+        ) {
+            if has_flag(&plan.options, "--json") {
+                let payload = serde_json::json!({
+                    "repo": real_root.to_string_lossy(),
+                    "exit_code": e.exit_code(),
+                    "ok": false,
+                    "rows": [],
+                    "problems": [{
+                        "path": "pdd.json",
+                        "code": e.code(),
+                        "section": "runtime",
+                        "message": e.message(),
+                    }],
+                });
+                let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+            } else {
+                write_stderr_safe(&format!("{}\n", e.message()));
+            }
+            return e.exit_code();
+        }
         let selected_paths =
             select_tests_affected_by_paths(&real_root, &found, found.tests(), &changed);
         let mut affected_stories: Vec<String> = Vec::new();

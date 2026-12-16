@@ -343,4 +343,15 @@ test('captureRepository and real runtime-client captureSource enforce pdd.json r
       scopeOverlay2.cleanup();
     }
   }
+
+  // 5. A symlink inside an allowlisted directory fails closed in both overlay and Client JIT capture
+  symlinkSync(join(root, 'src/billing.py'), join(root, 'runtime/prompts/escape.prompt.md'));
+  assert.throws(
+    () => installRuntimeScopeOverlay(root),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-symlink' && err.exitCode === 4,
+  );
+  assert.throws(
+    () => captureRepository(root),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-symlink' && err.exitCode === 4,
+  );
 });
