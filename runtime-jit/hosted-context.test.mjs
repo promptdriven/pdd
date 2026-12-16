@@ -482,3 +482,11 @@ test('createBudgetGuardFetch cost micros match Rust tier rates and trips on max_
   assert.equal(guard.state().tripped, true);
   assert.equal(guard.state().trigger, 'max_cost');
 });
+
+test('createBudgetGuardFetch is an exact silent pass-through when no budget limits are configured', async () => {
+  const baseFetch = async () => new Response('{}', { status: 200 });
+  const guard = createBudgetGuardFetch(baseFetch, null);
+  assert.equal(guard.fetch, baseFetch);
+  assert.equal(guard.state().tripped, false);
+  assert.equal(guard.state().outcome, 'ok');
+});

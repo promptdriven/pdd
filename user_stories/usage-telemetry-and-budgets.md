@@ -15,3 +15,4 @@ As a developer running hosted Prompt Interpreter batches across worktrees, I wan
 
 - Local filesystem paths and usernames must never appear in `repo_slug` or `project_id`.
 - Invalid budget flags or `project_id` values must fail with a refusal code before any network call.
+- Default `pdd test` and `pdd run` terminal output must remain uncluttered by token, cost, or PDDC telemetry lines; CLI usage summaries (`pdd usage`, `pdd metrics --runtime`) stay strictly opt-in, while visual cost and usage graphs belong on the website.

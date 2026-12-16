@@ -6,6 +6,7 @@ Hosted runs need repository grouping without ever leaking local usernames or fol
 
 **In short**
 - Starts when `pdd test` or `pdd run` prepares hosted metadata headers, validates `--max-tokens` / `--max-cost` / `--max-consecutive-retries`, or checks a live response against active budget caps.
+- Non-goal: default `pdd test` and `pdd run` terminal output never prints token, cost, or PDDC telemetry lines; budget guards emit output only when an explicitly configured limit trips (`budget_exceeded`, exit `4`), CLI telemetry (`pdd usage`, `pdd metrics --runtime`) stays strictly opt-in, and visual cost and usage graphs belong on the website.
 - Limits: `--max-tokens` is `1..1_000_000_000`, `--max-cost` is `$0.000001..$10000` (stored as integer micro-dollars), `--max-consecutive-retries` is `1..100`, and `project_id` is at most `64` safe characters.
 - When it says no: invalid CLI budget flags or malformed `pdd.json` `budget`/`telemetry` fields exit `2` before starting Node; a tripped circuit-breaker records outcome `budget_exceeded` and stops further dispatches with exit `4`.
 

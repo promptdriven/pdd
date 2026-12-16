@@ -5,7 +5,8 @@ Indexes local hosted Prompt Interpreter batch receipts across repository worktre
 Without a first-class local summary command, teams cannot see where hosted token spend or server time goes across worktrees, cannot separate retry waste from first-try spend, and have to maintain ad-hoc parsing scripts over raw batch directories.
 
 **In short**
-- Starts when a person runs `pdd usage` or `pdd metrics --runtime` to summarize local `<state_dir>/batches/*/summary.json` receipts offline.
+- Starts only when a person explicitly opts in with `pdd usage` or `pdd metrics --runtime` to summarize local `<state_dir>/batches/*/summary.json` receipts offline.
+- Non-goal: default `pdd test` and `pdd run` terminal output never prints token, cost, or PDDC telemetry clutter; CLI telemetry stays strictly opt-in, while visual cost and usage graphs belong on the website.
 - Limits: reads regular non-symlink receipt files up to `16 MiB` each, ranks `1..100` top Stories (default `10`), and runs with `0` AI calls and `0` network calls.
 - When it says no: invalid flags or conflicting time selectors exit `2` with one message on `stderr` and empty `stdout`.
 
@@ -100,7 +101,7 @@ Batch discovery rules:
 
 1. Resolve runtime state directory from `PDD_STATE_DIR` when non-empty, otherwise `<HOME>/.pdd/runtime`.
 2. Refuse symlinks on the batches directory and every `summary.json` file. Skip unreadable, oversized (`> 16 MiB`), or malformed files and count them in `skipped_batches`.
-3. Resolve each batch timestamp from `summary.json` `created_at`, else `batch.json` `created_at` (when present), else the batch folder name `YYYYMMDD-HHMMSS-*` interpreted in UTC.
+3. Resolve each batch timestamp from `summary.json` `created_at`, else `batch.json` `created_at` (when present), else the batch folder name `YYYYMMDD-HHMMSS-*` interpreted in UTC, falling back to `summary.json` modification time only when none of those exist.
 4. Under default `repo` scope inside Git, match every batch whose `git_common_dir_sha256` equals `sha256(canonical_git_common_dir)` OR whose `worktree_root`/`repo` matches a known worktree of the same repository. Under `--all`, include every batch in `<state_dir>/batches/`.
 5. Count distinct matched worktrees in `worktrees_indexed` without emitting raw local user paths in the report.
 
