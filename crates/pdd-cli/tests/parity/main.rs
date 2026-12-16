@@ -11,6 +11,7 @@ mod client_jit_cli;
 mod codex_shared_lease;
 mod draw_cli;
 mod formal_and_full_parity;
+mod headless_call_and_ui_serve;
 mod install_herdr_cli;
 mod lint_local_base_status_warnings_3959;
 mod parity_0157_cli;

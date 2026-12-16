@@ -26,6 +26,8 @@ import {
   watchTryClosedFromWebsite,
   withJobContextHeaders,
 } from './hosted-context.mjs';
+import { redactHostedString, runHeadlessCall } from './headless-call.mjs';
+import { maybeServePlainUiTry } from './plain-ui-serve.mjs';
 const RUNNER_PATH = fileURLToPath(import.meta.url);
 const LOCK_STALE_MS = 10 * 60 * 1000;
 
@@ -1772,7 +1774,30 @@ async function main() {
     return typeof code === 'number' ? code : 0;
   }
 
+  if (command === 'call') {
+    const root = findGitRoot(payload.cwd ?? process.cwd()) ?? (payload.cwd ?? process.cwd());
+    const code = await runHeadlessCall({
+      mod,
+      located,
+      payload: { ...payload, root },
+      ports,
+      env,
+    });
+    return typeof code === 'number' ? code : 0;
+  }
+
   if (command === 'try') {
+    const root = findGitRoot(payload.cwd ?? process.cwd()) ?? (payload.cwd ?? process.cwd());
+    const plainUiCode = await maybeServePlainUiTry({
+      mod,
+      located,
+      payload: { ...payload, root },
+      ports,
+      env,
+    });
+    if (plainUiCode !== null) {
+      return typeof plainUiCode === 'number' ? plainUiCode : 0;
+    }
     // Reporting the parent's TTY must not implicitly start an agent on captured output.
     if (!process.stdout.isTTY && payload.options?.['--agent'] === undefined) ports.agentBridge = false;
     const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
@@ -1891,8 +1916,16 @@ if (isSameScriptPath(process.argv[1], RUNNER_PATH)) {
   main()
     .then(code => exitAfterFlush(code))
     .catch(async err => {
-      const msg = String(err?.message || err).split('\n')[0];
-      process.stderr.write(`${msg}\n`);
-      await exitAfterFlush(typeof err?.exitCode === 'number' ? err.exitCode : 5);
+      const msg = redactHostedString(String(err?.message || err).split('\n')[0]);
+      const exitCode = typeof err?.exitCode === 'number' ? err.exitCode : 5;
+      if (process.argv[2] === 'call' && env.PDD_CALL_JSON_MODE === '1') {
+        process.stdout.write(JSON.stringify({
+          ok: false,
+          error: { code: 'runtime_unavailable', message: msg },
+        }) + '\n');
+      } else {
+        process.stderr.write(`${msg}\n`);
+      }
+      await exitAfterFlush(exitCode);
     });
 }

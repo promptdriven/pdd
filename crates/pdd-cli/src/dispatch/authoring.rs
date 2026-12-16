@@ -22,14 +22,16 @@ use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
 use pdd_runtime::{
-    is_valid_uuid, run_blind_build, run_check, run_check_ext, run_compiled_test_with_verbose,
-    run_request_mode, run_target_both, run_try_ext, BlindBuildOptions, CheckOptions,
-    CheckOptionsExt, LiveLocalOptions, ServeOptions, TargetBothOptions, TryOptions, TryOptionsExt,
+    is_valid_uuid, plan_headless_call, run_blind_build, run_call, run_check, run_check_ext,
+    run_compiled_test_with_verbose, run_request_mode, run_target_both, run_try_ext,
+    BlindBuildOptions, CallRequest, CheckOptions, CheckOptionsExt, HeadlessCallPlanRequest,
+    LiveLocalOptions, ServeOptions, TargetBothOptions, TryOptions, TryOptionsExt,
     LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 
 const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
@@ -1116,6 +1118,150 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         live_local,
     };
     run_try_ext(opts.cwd, &plan.operands, &ext, opts.env)
+}
+
+fn emit_call_input_error(json: bool, code: &str, message: &str) -> i32 {
+    if json {
+        let envelope = serde_json::json!({
+            "ok": false,
+            "error": {
+                "code": code,
+                "message": message,
+            }
+        });
+        let _ = write_stdout_epipe_safe(&format!("{envelope}\n"));
+    } else {
+        write_stderr_safe(&format!("{message}\n"));
+    }
+    2
+}
+
+pub(crate) fn dispatch_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let json = has_flag(&plan.options, "--json");
+    let quiet = has_flag(&plan.options, "--quiet") || has_flag(&plan.options, "-q");
+    let target = plan.operands.first().map(String::as_str).unwrap_or("");
+    let operation = plan.operands.get(1).map(String::as_str).unwrap_or("");
+    let input_json = opt_str(&plan.options, "--input");
+    let input_file = opt_str(&plan.options, "--input-file");
+    let stdin_flag = has_flag(&plan.options, "--stdin");
+    let prompt_opt = opt_str(&plan.options, "--prompt");
+    let fresh = has_flag(&plan.options, "--fresh");
+    let new_session = has_flag(&plan.options, "--new");
+    let max_calls = opt_u64(&plan.options, "--max-calls");
+
+    let checked = plan_headless_call(&HeadlessCallPlanRequest {
+        target,
+        operation,
+        input_json,
+        input_file,
+        stdin: stdin_flag,
+        prompt: prompt_opt,
+        fresh,
+        new_session,
+        max_calls: max_calls.map(|n| n as i64),
+        json,
+        quiet,
+    });
+    if !checked.ok {
+        let code = checked.error_code.as_deref().unwrap_or("invalid_input");
+        let message = match code {
+            "missing_target_or_operation" => {
+                "pdd call requires <STORY|PROMPT.md> and <operation>. Run pdd call --help."
+            }
+            "conflicting_input_sources" => {
+                "Choose at most one of --input, --input-file, or --stdin."
+            }
+            "invalid_prompt_path" => {
+                "--prompt must be a clean repository-relative path without '..' segments."
+            }
+            "invalid_max_calls" => "--max-calls must be an integer from 1 to 1000.",
+            _ => "Invalid arguments for pdd call. Run pdd call --help.",
+        };
+        return emit_call_input_error(json, code, message);
+    }
+
+    let parsed_input: Value = match checked.input_source.as_deref() {
+        Some("inline") => match serde_json::from_str(input_json.unwrap_or("")) {
+            Ok(v) => v,
+            Err(err) => {
+                return emit_call_input_error(
+                    json,
+                    "invalid_json",
+                    &format!("--input is not valid JSON: {err}"),
+                );
+            }
+        },
+        Some("file") => {
+            let raw_path = input_file.unwrap_or("");
+            let path = Path::new(raw_path);
+            let full = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                opts.cwd.join(path)
+            };
+            let text = match fs::read_to_string(&full) {
+                Ok(t) => t,
+                Err(err) => {
+                    return emit_call_input_error(
+                        json,
+                        "input_file_unreadable",
+                        &format!("Could not read --input-file \"{raw_path}\": {err}"),
+                    );
+                }
+            };
+            match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(err) => {
+                    return emit_call_input_error(
+                        json,
+                        "invalid_json",
+                        &format!("--input-file \"{raw_path}\" is not valid JSON: {err}"),
+                    );
+                }
+            }
+        }
+        Some("stdin") => {
+            let mut text = String::new();
+            if let Err(err) = io::stdin().read_to_string(&mut text) {
+                return emit_call_input_error(
+                    json,
+                    "stdin_unreadable",
+                    &format!("Could not read JSON from stdin: {err}"),
+                );
+            }
+            if text.trim().is_empty() {
+                return emit_call_input_error(
+                    json,
+                    "invalid_json",
+                    "--stdin requires a JSON payload on standard input.",
+                );
+            }
+            match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(err) => {
+                    return emit_call_input_error(
+                        json,
+                        "invalid_json",
+                        &format!("Standard input is not valid JSON: {err}"),
+                    );
+                }
+            }
+        }
+        _ => serde_json::json!({}),
+    };
+
+    let req = CallRequest {
+        target: target.trim().to_string(),
+        operation: operation.trim().to_string(),
+        input: parsed_input,
+        prompt: checked.prompt,
+        fresh,
+        new_session,
+        max_calls,
+        json,
+        quiet,
+    };
+    run_call(opts.cwd, &req, opts.env)
 }
 
 pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {

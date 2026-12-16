@@ -25,7 +25,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | Group | Commands |
 |---|---|
 | [Set up your machine and repo](#set-up-your-machine-and-repo) | `pdd setup`, `pdd init`, `pdd status`, `pdd owner`, `pdd update`, `pdd install`, `pdd doctor` |
-| [Check, run and prove prompts](#check-run-and-prove-prompts) | `pdd lint`, `pdd draw`, `pdd test`, `pdd prove`, `pdd run <PROMPT.md\|STORY\|.>` |
+| [Check, run and prove prompts](#check-run-and-prove-prompts) | `pdd lint`, `pdd draw`, `pdd test`, `pdd prove`, `pdd run <PROMPT.md\|STORY\|.>`, `pdd call` |
 | [Autopilot on this machine](#autopilot-on-this-machine) | `pdd autopilot`, `pdd metrics` |
 | [Prompt Interpreter MCP tools](#prompt-interpreter-mcp-tools) | `pdd mcp` |
 | [Other commands](#other-commands) | `pdd help`, `pdd --version`, `pdd completion`, `pdd jobs`, `pdd vector export` |
@@ -90,7 +90,7 @@ The forms that people use most:
 `pdd prove` uses merge-base verification config by default. Use `--trust-worktree` to try local changes. `pdd prove` prints a reminder when the repository has a `.pdd/live-test.md` runbook. [Live testing](workflows.md#live-testing)
 
 <details>
-<summary><b>Every form of <code>pdd test</code>, <code>pdd lint</code>, <code>pdd prove</code> and <code>pdd run</code></b></summary>
+<summary><b>Every form of <code>pdd test</code>, <code>pdd lint</code>, <code>pdd prove</code>, <code>pdd run</code> and <code>pdd call</code></b></summary>
 
 <!-- BEGIN GENERATED: cli-commands:interpreter -->
 | Command | What it does |
@@ -125,9 +125,10 @@ The forms that people use most:
 | `pdd run <STORY\|.> --live-local --command-manifest PATH [--allow-live-writes] [--new] [--max-calls N] [--tab call\|screen\|terminal\|world] [--no-open]` | Run a Story or project session on the Prompt Interpreter against allow-listed local commands defined in PATH on your machine (stays in the foreground; read-only by default; --allow-live-writes enables manifest write commands with fresh terminal yes confirmation). |
 | `pdd run <PROMPT.md\|STORY\|.> --page [--new] [--fresh]` | Open the Prompt Interpreter browser page explicitly. |
 | `pdd run <PROMPT.md\|STORY\|.> --cli [--shell] [--max-calls N] [--new] [--fresh]` | Run your program in your terminal through a Prompt Interpreter session; prints a PATH line, or opens a shell with --shell. Use --shell alone to open the shell. |
-| `pdd run <PROMPT.md\|STORY\|.> --serve [PORT] [--allow-origins CSV] [--trust-proxy] [--serve-token TOKEN] [--serve-header NAME] [--max-calls N] [--new] [--fresh]` | Serve real HTTP requests through your Prompt Interpreter session on 127.0.0.1 (port 0..65535, default 8080; 0 picks an ephemeral port). Opt-in --allow-origins CSV permits listed cross-origin clients (with CORS), --trust-proxy accepts forwarded Host headers from a local tunnel while binding 127.0.0.1, and --serve-token (with optional --serve-header) gates requests behind a bearer or header token. |
+| `pdd run <PROMPT.md\|STORY\|.> --serve [PORT] [--allow-origins CSV] [--trust-proxy] [--serve-token TOKEN] [--serve-header NAME] [--max-calls N] [--new] [--fresh]` | Serve HTTP routes or plain-prose UI screens (render / handle_event) through your Prompt Interpreter session on 127.0.0.1 (port 0..65535, default 8080; 0 picks an ephemeral port). Opt-in --allow-origins CSV permits listed cross-origin clients (with CORS), --trust-proxy accepts forwarded Host headers from a local tunnel while binding 127.0.0.1, and --serve-token (with optional --serve-header) gates requests behind a bearer or header token. |
 | `pdd run --save-last [STORY]` | Save the last terminal command and its output in the original Story test file. |
 | `pdd run --stop [STORY\|PROMPT.md]` | Stop the open Prompt Interpreter session for a Story, prompt, or run ID. |
+| `pdd call <STORY\|PROMPT.md> <operation> [--input JSON \| --input-file PATH \| --stdin] [--prompt REL_PATH] [--fresh] [--new] [--max-calls N] [--json] [--quiet]` | Invoke one operation on a Story or prompt headlessly through the Prompt Interpreter without opening a browser or printing private hosted session URLs. Reuses an open Try session (or starts a fresh one with --new), reads JSON input (default {}), and emits strictly machine-readable JSON ({"ok": true, "result": ...} or {"ok": false, "error": ...}) on stdout with --json. |
 <!-- END GENERATED: cli-commands:interpreter -->
 
 </details>
