@@ -8,10 +8,10 @@ use super::update::{
 };
 use crate::release::pick_latest_release;
 use crate::skills::BUNDLED_VERSION;
+use pdd_infra::subprocess::lookup_env_ci;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 pub const WORKER_ARG: &str = "--internal-auto-update";
 type Env = BTreeMap<String, String>;
@@ -24,7 +24,7 @@ pub(super) fn allowed(env: &Env, terminals: [bool; 3]) -> bool {
             "PDD_PATH_PROBE",
         ]
         .iter()
-        .any(|k| env.get(*k).is_some_and(|v| v == "1"))
+        .any(|k| lookup_env_ci(env, k) == Some("1"))
         && ![
             "CI",
             "CONTINUOUS_INTEGRATION",
@@ -36,10 +36,17 @@ pub(super) fn allowed(env: &Env, terminals: [bool; 3]) -> bool {
             "PDD_AUTOPILOT_CONTEXT",
         ]
         .iter()
-        .any(|k| env.contains_key(*k))
+        .any(|k| lookup_env_ci(env, k).is_some())
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn schedule(_: &Env, _: Option<&Path>, _: [bool; 3]) {}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn schedule(env: &Env, bin: Option<&Path>, terminals: [bool; 3]) {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
     if !allowed(env, terminals) {
         return;
     }
@@ -56,16 +63,7 @@ pub fn schedule(env: &Env, bin: Option<&Path>, terminals: [bool; 3]) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        child.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        child.creation_flags(0x08000000);
-    }
+    child.process_group(0);
     // The parent exits immediately after dispatch. No pipes or join handles tie it to the worker.
     let _ = child.spawn();
 }
@@ -226,7 +224,7 @@ pub fn run_worker(env: &Env, root: Option<&Path>, bin: Option<&Path>) -> Option<
     if channel != Channel::Standalone && !cfg!(any(target_os = "linux", target_os = "macos")) {
         return None;
     }
-    let lock = claim(&install, native.as_deref())?;
+    let lock = claim(&install, native.as_deref(), None, None)?;
     record_attempt(&lock, chrono::Utc::now().timestamp())?;
     if matches!(channel, Channel::Uv | Channel::Pipx) {
         return super::managed::python(&install, bin, env);

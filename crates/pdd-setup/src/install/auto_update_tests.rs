@@ -30,6 +30,8 @@ fn all_terminal_and_environment_combinations() {
         let streams = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
         for key in [
             "CI",
+            "Ci",
+            "pdd_no_auto_update",
             "CONTINUOUS_INTEGRATION",
             "GITHUB_ACTIONS",
             "GITLAB_CI",
@@ -45,7 +47,10 @@ fn all_terminal_and_environment_combinations() {
             for value in ["", "0", "1", "true"] {
                 let skip = match key {
                     "OTHER" => false,
-                    "PDD_NO_AUTO_UPDATE" | "PDD_NO_UPDATE_CHECK" | "PDD_PATH_PROBE" => value == "1",
+                    "pdd_no_auto_update"
+                    | "PDD_NO_AUTO_UPDATE"
+                    | "PDD_NO_UPDATE_CHECK"
+                    | "PDD_PATH_PROBE" => value == "1",
                     _ => true,
                 };
                 assert_eq!(
@@ -62,6 +67,25 @@ fn all_terminal_and_environment_combinations() {
 }
 
 #[test]
+fn lock_checks_use_the_same_owner_as_install_classification() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("pdd");
+    executable(&bin, b"\x7fELF");
+    let install = classify_install_kind(tmp.path(), &BTreeMap::new(), None);
+    let uid = Some(Some(12345));
+    assert!(claim(&install, Some(&bin), uid, Some(&|_, _| 12345)).is_some());
+    let foreign_lock = |path: &Path, _: &fs::Metadata| {
+        if path.ends_with(".pdd-update.lock") {
+            54321
+        } else {
+            12345
+        }
+    };
+    assert!(claim(&install, Some(&bin), uid, Some(&foreign_lock)).is_none());
+    assert!(claim(&install, Some(&bin), Some(None), None).is_some());
+}
+
+#[test]
 fn claim_serializes_manual_and_background_attempts_and_rejects_unsafe_state() {
     if current_uid() == 0 {
         return;
@@ -70,7 +94,14 @@ fn claim_serializes_manual_and_background_attempts_and_rejects_unsafe_state() {
     let bin = tmp.path().join("pdd");
     executable(&bin, b"\x7fELF");
     let install = classify_install_kind(tmp.path(), &BTreeMap::new(), None);
-    let acquire = || claim(&install, Some(&bin));
+    let acquire = || claim(&install, Some(&bin), None, None);
+    for (mode, safe) in [(0o4700, false), (0o2702, false), (0o2700, true)] {
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(acquire().is_some(), safe);
+    }
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o2751)).unwrap();
+    assert!(acquire().is_none());
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o751)).unwrap();
     let lock = acquire().unwrap();
     assert!(acquire().is_none());
     assert!(record_attempt(&lock, 100000).is_some());
@@ -308,6 +339,10 @@ fn npm_and_volta_install_only_matching_registry_native_packages_in_isolation() {
         let manager = if channel == Channel::Npm {
             root.join("bin/npm")
         } else {
+            write(&prefix.join("tools/user/platform.json"), "{}");
+            write(&prefix.join("tools/image/node/22/bin/node"), "node");
+            write(&prefix.join("tools/inventory/node/node-v22-npm"), "10");
+            write(&prefix.join("tools/image/npm/10/bin/npm"), "npm");
             prefix.join("bin/npm")
         };
         for (registry, staged, ok) in [
@@ -321,14 +356,21 @@ fn npm_and_volta_install_only_matching_registry_native_packages_in_isolation() {
                 format!(
                     r#"#!/bin/sh
 set -eu
+if [ -n "${{VOLTA_HOME:-}}" ]; then
+  test -f "$VOLTA_HOME/tools/user/platform.json"
+  test -f "$VOLTA_HOME/tools/image/node/22/bin/node"
+  test "$(cat "$VOLTA_HOME/tools/inventory/node/node-v22-npm")" = 10
+  test -f "$VOLTA_HOME/tools/image/npm/10/bin/npm"
+  if [ "$1" = view ]; then test "$VOLTA_HOME" = "$HOME/volta"; fi
+fi
 if [ "$1" = view ]; then echo '"{registry}"'; exit 0; fi
-case "$*" in *--include=optional*@promptdriven/pdd@99.0.0) ;; *) exit 1;; esac
+case "$*" in "install -g "*"--include=optional @promptdriven/pdd@99.0.0") ;; *) exit 1;; esac
 if [ -n "${{VOLTA_HOME:-}}" ]; then
   case "$*" in *--prefix*) exit 1;; esac
   target="$VOLTA_HOME"
 else
-  test "$4" = --prefix
-  target="$5"
+  test "$3" = --prefix
+  target="$4"
 fi
 test "$target" = "$PWD"
 mkdir -p "$target/{rel}"
@@ -383,7 +425,11 @@ fn python_managers_upgrade_copies_and_failed_installs_leave_live_environment_unc
                 "[tool]\nentrypoints = [{name = \"pdd\", install-path = \"/example/bin/pdd\"}]",
             );
         }
+        let shared = root.join("pipx/shared/lib/python3.12/site-packages");
+        let pth = package.parent().unwrap().join("pipx_shared.pth");
         if tool == "pipx" {
+            write(&shared.join("pip/__init__.py"), "original");
+            write(&pth, format!("{}\n", shared.display()));
             write(
                 &live.join("pipx_metadata.json"),
                 json!({"main_package":{"package_or_url":"pdd-cli","pip_args":[]}}).to_string(),
@@ -403,6 +449,11 @@ if [ "{tool}" = uv ]; then
     grep -Fx 'entrypoints = []' "{store}/uv-receipt.toml"
 else
     test "$*" = "{args}"
+    test "$PIPX_HOME" = "$PWD"
+    shared="$PIPX_HOME/shared/lib/python3.12/site-packages"
+    grep -Fx "$shared" "{store}/lib/python3.12/site-packages/pipx_shared.pth"
+    grep -Fx original "$shared/pip/__init__.py"
+    echo changed > "$shared/pip/__init__.py"
 fi
 test "$PIP_NO_INDEX$UV_NO_INDEX$UV_OFFLINE$UV_NO_CACHE" = 1111
 site="{store}/lib/python3.12/site-packages"
@@ -421,6 +472,16 @@ exit {code}
                 &fs::read(&bin).unwrap(),
                 if code == 0 { &new } else { &old }
             );
+            if tool == "pipx" {
+                assert_eq!(
+                    fs::read_to_string(&pth).unwrap(),
+                    format!("{}\n", shared.display())
+                );
+                assert_eq!(
+                    fs::read_to_string(shared.join("pip/__init__.py")).unwrap(),
+                    "original"
+                );
+            }
             assert_eq!(
                 fs::read_to_string(live.join("bin/pdd")).unwrap(),
                 format!("#!{}/bin/python\n", live.display())

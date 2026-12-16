@@ -1,12 +1,22 @@
 // Prompt: prompts/cli/cli-update.prompt.md
 
-use super::kind::InstallClassification;
+use super::kind::{InstallClassification, PathOwnerUidFn};
 use crate::release::{is_newer_release, parse_release_version};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::Path;
 
 pub(super) fn owned(path: &Path) -> bool {
+    owned_with_uid(path, None, None)
+}
+
+fn owned_with_uid(
+    path: &Path,
+    uid_override: Option<Option<u32>>,
+    owner_uid_override: Option<PathOwnerUidFn<'_>>,
+) -> bool {
+    #[cfg(not(unix))]
+    let _ = (uid_override, owner_uid_override);
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
@@ -16,18 +26,23 @@ pub(super) fn owned(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        meta.uid() != 0
-            && meta.uid() == pdd_infra::fs_safe::current_uid()
+        let uid = uid_override.unwrap_or_else(|| Some(pdd_infra::fs_safe::current_uid()));
+        let owner = owner_uid_override.map_or_else(|| meta.uid(), |lookup| lookup(path, &meta));
+        let forbidden = if meta.is_dir() { 0o4002 } else { 0o6002 };
+        uid.is_none_or(|uid| uid != 0 && owner == uid)
             && meta.mode() & 0o200 != 0
-            && meta.mode() & 0o6002 == 0
+            && meta.mode() & forbidden == 0
             && (!meta.is_dir() || meta.mode() & 0o100 != 0)
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         };
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
         File::options()
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -44,7 +59,13 @@ pub(super) fn owned(path: &Path) -> bool {
 
 // Outside the replaceable tree, so a directory exchange never releases the lock.
 // Manual updates take the same lock but ignore the automatic attempt timestamp.
-pub(super) fn claim(install: &InstallClassification, native: Option<&Path>) -> Option<File> {
+pub(super) fn claim(
+    install: &InstallClassification,
+    native: Option<&Path>,
+    uid_override: Option<Option<u32>>,
+    owner_uid_override: Option<PathOwnerUidFn<'_>>,
+) -> Option<File> {
+    let owned = |path: &Path| owned_with_uid(path, uid_override, owner_uid_override);
     let dir = if let Some(bin) = native {
         let real = bin.canonicalize().ok()?;
         if !owned(&real) {

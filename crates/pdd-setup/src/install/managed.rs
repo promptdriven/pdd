@@ -59,6 +59,39 @@ fn activate(live: &Path, staged: &Path, bin: &Path, version: &str) -> Option<()>
     }
 }
 
+#[cfg(unix)]
+fn stage_volta(home: &Path, stage: &Path) -> Option<()> {
+    fs::create_dir_all(stage.join("tools/user")).ok()?;
+    let platform = "tools/user/platform.json";
+    fs::copy(home.join(platform), stage.join(platform)).ok()?;
+    // Mirror installed runtimes only. Volta can create new versions in the
+    // temporary image without adding anything to the live toolchain.
+    for image in ["tools/image/node", "tools/image/npm"] {
+        let source = home.join(image);
+        if !source.try_exists().ok()? && image == "tools/image/npm" {
+            continue;
+        }
+        let target = stage.join(image);
+        fs::create_dir_all(&target).ok()?;
+        for entry in fs::read_dir(source).ok()? {
+            let entry = entry.ok()?;
+            std::os::unix::fs::symlink(entry.path(), target.join(entry.file_name())).ok()?;
+        }
+    }
+    // Volta's layout migration looks up the bundled npm version here.
+    let inventory = "tools/inventory/node";
+    if home.join(inventory).try_exists().ok()? {
+        fs::create_dir_all(stage.join(inventory)).ok()?;
+        for entry in fs::read_dir(home.join(inventory)).ok()? {
+            let entry = entry.ok()?;
+            if entry.file_name().to_str()?.ends_with("-npm") && entry.file_type().ok()?.is_file() {
+                fs::copy(entry.path(), stage.join(inventory).join(entry.file_name())).ok()?;
+            }
+        }
+    }
+    Some(())
+}
+
 pub(super) fn npm(
     install: &InstallClassification,
     bin: &Path,
@@ -75,10 +108,6 @@ pub(super) fn npm(
     let mut isolated = install.clone();
     let relative = live.strip_prefix(install.prefix.as_ref()?).ok()?;
     isolated.prefix = Some(stage.to_owned());
-    if install.kind == "volta" {
-        // Keep the detected Volta shim, but never point its global installer at the live image.
-        isolated.volta_home = Some(stage.to_owned());
-    }
     let mut clean = manager_env(env);
     clean.insert(
         "npm_config_userconfig".into(),
@@ -97,13 +126,20 @@ pub(super) fn npm(
     if published != version {
         return None;
     }
+    if install.kind == "volta" {
+        // Only the registry query uses the live home. Keep package and shim writes private.
+        #[cfg(unix)]
+        stage_volta(install.volta_home.as_deref()?, stage)?;
+        isolated.volta_home = Some(stage.to_owned());
+    }
     let mut cmd = npm_command_for_install(
         &isolated,
         "install",
         &format!("@promptdriven/pdd@{version}"),
         &clean,
     );
-    cmd.args.insert(1, "--include=optional".into());
+    cmd.args
+        .insert(cmd.args.len() - 1, "--include=optional".into());
     if !run_direct_command(&cmd.command, &cmd.args, stage, &cmd.env, 120_000).ok() {
         return None;
     }
@@ -155,6 +191,8 @@ fn wheel(dir: &Path) -> Option<String> {
     let url = url::Url::parse(asset["url"].as_str()?).ok()?;
     if url.scheme() != "https"
         || url.host_str() != Some("files.pythonhosted.org")
+        || !url.username().is_empty()
+        || url.password().is_some()
         || url.port().is_some()
         || url.path_segments()?.next_back()? != name
         || name.contains(['/', '\\'])
@@ -171,7 +209,9 @@ fn wheel(dir: &Path) -> Option<String> {
         .take(256 * 1024 * 1024)
         .read_to_end(&mut bytes)
         .ok()?;
-    if hex::encode(Sha256::digest(&bytes)) != asset["digests"]["sha256"].as_str()? {
+    if !hex::encode(Sha256::digest(&bytes))
+        .eq_ignore_ascii_case(asset["digests"]["sha256"].as_str()?)
+    {
         return None;
     }
     fs::write(dir.join(name), bytes).ok()?;
@@ -253,6 +293,26 @@ pub(super) fn upgrade_python(
     }
     #[cfg(unix)]
     copy_environment(live, &staged)?;
+    let root = staged.join(
+        install
+            .real_package_root
+            .as_ref()?
+            .strip_prefix(live)
+            .ok()?,
+    );
+    let pth = root.parent()?.join("pipx_shared.pth");
+    let shared = tool.store(live)?.join("shared");
+    let staged_shared = store.join("shared");
+    if tool.program == "pipx" && shared.try_exists().ok()? {
+        if !owned(&shared) {
+            return None;
+        }
+        #[cfg(unix)]
+        copy_environment(&shared, &staged_shared)?;
+        if pth.try_exists().ok()? {
+            rewrite(&pth, &shared, &staged_shared)?;
+        }
+    }
     relocate(&staged, live, &staged)?;
     let mut clean = manager_env(env);
     clean.insert(tool.store_var.into(), store.to_str()?.into());
@@ -291,6 +351,9 @@ entrypoints = []
         return None;
     }
     relocate(&staged, &staged, live)?;
+    if tool.program == "pipx" && pth.try_exists().ok()? {
+        rewrite(&pth, &staged_shared, &shared)?;
+    }
     if tool.program == "uv" {
         fs::copy(live.join("uv-receipt.toml"), staged.join("uv-receipt.toml")).ok()?;
     }
@@ -300,13 +363,6 @@ entrypoints = []
             return None;
         }
     }
-    let root = staged.join(
-        install
-            .real_package_root
-            .as_ref()?
-            .strip_prefix(live)
-            .ok()?,
-    );
     if !root
         .parent()?
         .join(format!("pdd_cli-{version}.dist-info/METADATA"))

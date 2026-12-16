@@ -1476,7 +1476,12 @@ pub fn run_cli_update_with_owner_uid<WOut: Write, WErr: Write>(
         "npm-global" | "volta" | "native-binary"
     ) || install.python_upgrade().is_some()
     {
-        let Some(claim) = super::activation::claim(&install, detected_bin.as_deref()) else {
+        let Some(claim) = super::activation::claim(
+            &install,
+            detected_bin.as_deref(),
+            opts.uid_override,
+            owner_uid_override,
+        ) else {
             let _ = writeln!(stderr, "pdd update could not lock this installation. Check ownership and permissions or retry after another update finishes.");
             return CliUpdateResult {
                 exit_code: 1,
