@@ -1,0 +1,49 @@
+{
+  "entry_path": "prompts/cli/argument-parser.prompt.md",
+  "steps": [
+    {
+      "id": "parse-single-step",
+      "op": "parseArgv",
+      "input": {
+        "argv": ["test", "--step", "s1", "tests/orders.json", "--max-calls", "5"]
+      },
+      "checks": {
+        "parse-single-step": [
+          ["result", "/commandId", "=", "check"],
+          ["result", "/local", "=", "runtime-check"],
+          ["result", "/operands", "=", ["tests/orders.json"]],
+          ["result", "/options/--step", "=", ["s1"]],
+          ["result", "/options/--max-calls", "=", "5"]
+        ]
+      }
+    },
+    {
+      "id": "parse-repeated-step",
+      "op": "parseArgv",
+      "input": {
+        "argv": ["test", "orders", "--step", "s1", "--step", "s2", "--json"]
+      },
+      "checks": {
+        "parse-repeated-step": [
+          ["result", "/commandId", "=", "check"],
+          ["result", "/operands", "=", ["orders"]],
+          ["result", "/options/--step", "=", ["s1", "s2"]],
+          ["result", "/options/--json", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "reject-blank-step",
+      "op": "parseArgv",
+      "input": {
+        "argv": ["test", "orders", "--step", ""]
+      },
+      "expected_error": "command_input_error",
+      "checks": {
+        "reject-blank-step": [
+          ["error", "/code", "=", "command_input_error"]
+        ]
+      }
+    }
+  ]
+}

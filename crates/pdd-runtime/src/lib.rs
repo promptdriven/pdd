@@ -16,6 +16,7 @@ pub use bridge::{
     CapturedSourceSummary, CheckOptions, CheckOptionsExt, LiveLocalOptions,
     SavedStoryEvidenceInput, SavedStoryEvidenceReply, SavedStoryEvidenceRow, ServeOptions,
     TryOptions, TryOptionsExt, LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
+    STEP_MODE_UNSUPPORTED, STEP_TARGET_REQUIRED,
 };
 pub use compiled_test::blind_build::{run_blind_build, BlindBuildOptions};
 pub use compiled_test::target_both::{run_target_both, TargetBothOptions};
