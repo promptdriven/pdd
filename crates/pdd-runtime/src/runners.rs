@@ -5,8 +5,9 @@
 
 use crate::client::auth::sha256_hex;
 use crate::manager::managed_runtime_client_base;
-use pdd_core::discovery::discover_project;
+use pdd_core::discovery::discover_project_with_runtime_policy;
 use pdd_core::discovery::story_plan::{plan, PlanOptions};
+use pdd_core::runtime_scope::load_runtime_upload_policy;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -191,7 +192,10 @@ pub(crate) fn collect_compiled_scenarios_for_root(root: &Path) -> Map<String, Va
 /// MCP must offer every named promise, including those still awaiting a check.
 pub(crate) fn scenario_overlay(root: &Path, for_save: bool) -> Map<String, Value> {
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let Ok(found) = discover_project(&root, false) else {
+    let Ok(runtime_policy) = load_runtime_upload_policy(&root) else {
+        return Map::new();
+    };
+    let Ok(found) = discover_project_with_runtime_policy(&root, false, &runtime_policy) else {
         return Map::new();
     };
     let selected: Vec<_> = found.tests().iter().collect();

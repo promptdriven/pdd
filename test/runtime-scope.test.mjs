@@ -1,0 +1,344 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import {
+  RuntimeScopeError,
+  allowsUploadPath,
+  assertCaptureAllowed,
+  checkRegularNoSymlink,
+  installRuntimeScopeOverlay,
+  loadRuntimeUploadPolicy,
+  parseRuntimeUploadPolicy,
+  validateUploadEntries,
+  withRuntimeScopeFetchGuard,
+} from '../runtime-jit/runtime-scope.mjs';
+import {
+  buildHostPorts,
+  buildTarArchive,
+  resolveRuntimeClientLocation,
+} from '../runtime-jit/runtime-runner.mjs';
+import { captureRepository } from '../runtime-jit/operations.mjs';
+
+function makeTmp(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'pdd-runtime-scope-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function writeRel(root, rel, content) {
+  const full = join(root, rel);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, content, 'utf8');
+}
+
+function initGit(root) {
+  const res = spawnSync('git', ['init', '-q'], { cwd: root, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+}
+
+test('parseRuntimeUploadPolicy and allowsUploadPath enforce fail-closed rules', () => {
+  const policy = parseRuntimeUploadPolicy(JSON.stringify({
+    runtime: {
+      root: 'runtime',
+      upload_allowlist: ['runtime/prompts/**', 'runtime/tests/*.json'],
+    },
+  }));
+  assert.equal(policy.configured, true);
+  assert.equal(policy.root, 'runtime/');
+  assert.deepEqual(policy.upload_allowlist, ['runtime/prompts/**', 'runtime/tests/*.json']);
+
+  assert.deepEqual(allowsUploadPath(policy, 'runtime/prompts/app.prompt.md'), { allowed: true });
+  assert.deepEqual(allowsUploadPath(policy, 'src/billing.py'), { allowed: false, reason: 'outside-runtime-root' });
+  assert.deepEqual(allowsUploadPath(policy, 'runtime/notes/draft.md'), { allowed: false, reason: 'outside-upload-allowlist' });
+  assert.deepEqual(allowsUploadPath(policy, 'runtime/.env'), { allowed: false, reason: 'protected-path' });
+  assert.deepEqual(allowsUploadPath(policy, '.pdd/cache/test/run.json'), { allowed: false, reason: 'protected-path' });
+
+  // Intersection with workspace allowed_paths
+  const broad = parseRuntimeUploadPolicy(JSON.stringify({ runtime: { upload_allowlist: ['runtime/**'] } }));
+  assert.deepEqual(allowsUploadPath(broad, 'runtime/prompts/a.prompt.md', ['runtime/prompts/']), { allowed: true });
+  assert.deepEqual(
+    allowsUploadPath(broad, 'runtime/tests/a.json', ['runtime/prompts/']),
+    { allowed: false, reason: 'outside-workspace' },
+  );
+
+  for (const bad of [
+    '{"runtime":{"allowlist":["runtime/**"]}}',
+    '{"runtime":{"root":"../outside"}}',
+    '{"runtime":{}}',
+    '{"runtime":{"upload_allowlist":["runtime/../src/**"]}}',
+    '{"runtime":{"upload_allowlist":[".git/**"]}}',
+    '{"runtime":{"upload_allowlist":["a/*/*/*/*/*/*/*/*/*/*/*/*/*"]}}',
+  ]) {
+    assert.throws(
+      () => parseRuntimeUploadPolicy(bad),
+      err => err instanceof RuntimeScopeError && err.code === 'runtime-config-invalid' && err.exitCode === 4,
+    );
+  }
+});
+
+test('validateUploadEntries and checkRegularNoSymlink fail closed on symlinks and ancestors', t => {
+  const root = makeTmp(t);
+  writeRel(root, 'src/secret.py', 'SECRET=1\n');
+  writeRel(root, 'runtime/prompts/app.prompt.md', '# App\n');
+  symlinkSync(join(root, 'src/secret.py'), join(root, 'runtime/prompts/leak.prompt.md'));
+  symlinkSync(join(root, 'src'), join(root, 'runtime/linked'));
+
+  const policy = parseRuntimeUploadPolicy(JSON.stringify({
+    runtime: { root: 'runtime', upload_allowlist: ['runtime/**'] },
+  }));
+
+  const validated = validateUploadEntries(policy, [
+    { path: 'runtime/prompts/app.prompt.md', is_symlink: false, has_symlink_ancestor: false },
+    { path: 'runtime/prompts/leak.prompt.md', is_symlink: true, has_symlink_ancestor: false },
+  ]);
+  assert.equal(validated.ok, false);
+  assert.deepEqual(validated.allowed_paths, []);
+  assert.deepEqual(validated.rejected, [{ path: 'runtime/prompts/leak.prompt.md', code: 'runtime-upload-symlink' }]);
+
+  assert.deepEqual(checkRegularNoSymlink(root, 'runtime/prompts/app.prompt.md'), { exists: true });
+  assert.throws(
+    () => checkRegularNoSymlink(root, 'runtime/prompts/leak.prompt.md'),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-symlink' && err.exitCode === 4,
+  );
+  assert.throws(
+    () => checkRegularNoSymlink(root, 'runtime/linked/secret.py'),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-symlink' && err.exitCode === 4,
+  );
+
+  // Symlinked pdd.json fails closed
+  const ext = makeTmp(t);
+  writeRel(ext, 'real.json', '{"runtime":{"root":"runtime"}}');
+  symlinkSync(join(ext, 'real.json'), join(root, 'pdd.json'));
+  assert.throws(
+    () => loadRuntimeUploadPolicy(root),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-config-unsafe' && err.exitCode === 4,
+  );
+});
+
+test('withRuntimeScopeFetchGuard blocks unallowlisted files, symlinks, and malformed uploads before network egress', async t => {
+  const root = makeTmp(t);
+  writeRel(root, 'runtime/prompts/app.prompt.md', '# App\n');
+  writeRel(root, 'src/secret.py', 'SECRET=1\n');
+  symlinkSync(join(root, 'src/secret.py'), join(root, 'runtime/prompts/leak.prompt.md'));
+
+  const policy = parseRuntimeUploadPolicy(JSON.stringify({
+    runtime: { root: 'runtime', upload_allowlist: ['runtime/prompts/**'] },
+  }));
+
+  let called = 0;
+  const guarded = withRuntimeScopeFetchGuard(
+    async () => { called += 1; return new Response('{}', { status: 200 }); },
+    { root, policy },
+  );
+
+  // Allowed /v1/trees passes
+  await guarded('https://runtime.promptdriven.ai/v1/trees', {
+    method: 'POST',
+    body: JSON.stringify({ source_sha256: 'abc', files: { 'runtime/prompts/app.prompt.md': '# App\n' } }),
+  });
+  assert.equal(called, 1);
+
+  // Unallowlisted file in /v1/trees is blocked BEFORE fetchFn runs
+  await assert.rejects(
+    guarded('https://runtime.promptdriven.ai/v1/trees', {
+      method: 'POST',
+      body: JSON.stringify({ source_sha256: 'abc', files: { 'src/secret.py': 'SECRET=1\n' } }),
+    }),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-outside-allowlist' && err.exitCode === 4,
+  );
+  assert.equal(called, 1);
+
+  // Symlink inside allowlist in /v1/sources tar is blocked BEFORE fetchFn runs
+  const symlinkTar = buildTarArchive([{ path: 'runtime/prompts/leak.prompt.md', bytes: Buffer.from('SECRET=1\n') }]);
+  await assert.rejects(
+    guarded('https://runtime.promptdriven.ai/v1/sources', { method: 'POST', body: symlinkTar }),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-symlink' && err.exitCode === 4,
+  );
+  assert.equal(called, 1);
+
+  // Unallowlisted file in FormData /v1/check is blocked BEFORE fetchFn runs
+  const badTar = buildTarArchive([{ path: 'src/secret.py', bytes: Buffer.from('SECRET=1\n') }]);
+  const form = new FormData();
+  form.set('source', new Blob([badTar]));
+  await assert.rejects(
+    guarded('https://runtime.promptdriven.ai/v1/check', { method: 'POST', body: form }),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-outside-allowlist' && err.exitCode === 4,
+  );
+  assert.equal(called, 1);
+
+  // Synthetic direct-program setup files are allowed ONLY when not on disk and entry_path is allowlisted
+  const directTar = buildTarArchive([
+    { path: 'runtime/prompts/app.prompt.md', bytes: Buffer.from('# App\n') },
+    { path: 'user_stories/pdd-direct-program.md', bytes: Buffer.from('# Direct program setup\n\n## Acceptance criteria\n\n1. Generated CLI setup; not behavioral evidence.\n') },
+    {
+      path: 'test/pdd-direct-program.json',
+      bytes: Buffer.from(JSON.stringify({
+        story_path: 'user_stories/pdd-direct-program.md',
+        steps: [{ step_id: 'direct-program', entry_path: 'runtime/prompts/app.prompt.md' }],
+      })),
+    },
+  ]);
+  await guarded('https://runtime.promptdriven.ai/v1/sources', { method: 'POST', body: directTar });
+  assert.equal(called, 2);
+
+  // assertCaptureAllowed blocks unallowlisted tar entries too
+  assert.throws(
+    () => assertCaptureAllowed(root, policy, null, { files: [{ path: 'src/secret.py' }], sources: [], tar: badTar }),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-outside-allowlist',
+  );
+});
+
+test('captureRepository and real runtime-client captureSource enforce pdd.json runtime scope and preserve pdd-bindings.json', async t => {
+  const root = makeTmp(t);
+  initGit(root);
+  writeRel(root, 'pdd.json', JSON.stringify({
+    runtime: {
+      root: 'runtime',
+      upload_allowlist: [
+        'runtime/prompts/**',
+        'runtime/user_stories/**',
+        'runtime/tests/**',
+      ],
+    },
+  }));
+  writeRel(root, 'src/billing.py', 'def charge(): return 1\n');
+  writeRel(root, 'prompts/modules/billing.prompt.md', '# Billing\n\nPrivate.\n');
+  writeRel(root, 'user_stories/internal.md', '# Internal\n\n## Acceptance criteria\n\n1. **ok** Private.\n');
+  writeRel(root, 'tests/internal.json', JSON.stringify({
+    entry_path: 'prompts/modules/billing.prompt.md',
+    steps: [],
+  }));
+  writeRel(
+    root,
+    'runtime/prompts/app.prompt.md',
+    '# App\n\nSee [billing](../../prompts/modules/billing.prompt.md).\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `ping` | `{}` | `{ ok: bool }` | — | — |\n\n</details>\n\n## Ping\n\n### `ping`\n\n**Returns `ok: true`.**\n',
+  );
+  writeRel(
+    root,
+    'runtime/user_stories/app.md',
+    '# Ping app\n\n## Acceptance criteria\n\n1. **ping-ok** Returns `ok: true`.\n',
+  );
+  writeRel(
+    root,
+    'runtime/tests/app.json',
+    JSON.stringify({
+      schema_version: 'prompt-runtime.program-scenario.v1',
+      story_path: 'runtime/user_stories/app.md',
+      criteria: [{ id: 'AC1', text: '**ping-ok** Returns `ok: true`.' }],
+      initial_world: {},
+      steps: [{
+        step_id: 's1',
+        entry_path: 'runtime/prompts/app.prompt.md',
+        operation: 'ping',
+        input: {},
+        checks: [{ criterion_id: 'AC1', target: 'result', path: '/ok', op: 'equals', value: true }],
+      }],
+    }),
+  );
+  writeRel(root, 'pdd-bindings.json', JSON.stringify({
+    schema_version: 'pdd.bindings.v1',
+    modules: [{
+      module: 'src/billing.py',
+      prompt: 'runtime/prompts/app.prompt.md',
+      stories: ['runtime/user_stories/app.md'],
+    }],
+  }));
+
+  // 1. Client JIT captureRepository only collects allowlisted runtime/ files
+  const jitCapture = captureRepository(root);
+  const jitPaths = jitCapture.sources.map(s => s.path).sort();
+  assert.deepEqual(jitPaths, [
+    'runtime/prompts/app.prompt.md',
+    'runtime/tests/app.json',
+    'runtime/user_stories/app.md',
+  ]);
+
+  // 2. Virtual pdd-workspace.json overlay never leaves any file in the repository
+  const overlay = installRuntimeScopeOverlay(root);
+  try {
+    assert.equal(overlay.configured, true);
+    const virtualDoc = JSON.parse(readFileSync(join(root, 'pdd-workspace.json'), 'utf8'));
+    assert.deepEqual(virtualDoc.allowed_paths, [
+      'runtime/prompts/app.prompt.md',
+      'runtime/tests/app.json',
+      'runtime/user_stories/app.md',
+    ]);
+  } finally {
+    overlay.cleanup();
+  }
+  assert.equal(existsSync(join(root, 'pdd-workspace.json')), false);
+
+  // 3. When real @promptdriven/runtime-client is available, test real runCheck --files + pdd-bindings.json coverage!
+  const located = resolveRuntimeClientLocation(process.env);
+  if (located) {
+    const mod = await import(`file://${join(located.dir, 'src', 'runtime', 'index.mjs')}`);
+    const scopeOverlay = installRuntimeScopeOverlay(root);
+    try {
+      let stdout = '';
+      let stderr = '';
+      const ports = {
+        ...buildHostPorts({
+          env: process.env,
+          activeVersion: located.version,
+          runtimeMod: mod,
+          payloadCwd: root,
+          runtimeScope: { ...scopeOverlay, root },
+        }),
+        stdout: { isTTY: false, write: chunk => { stdout += String(chunk); return true; } },
+        stderr: { isTTY: false, write: chunk => { stderr += String(chunk); return true; } },
+      };
+      const code = await mod.runCheck({ cwd: root, words: [], options: { '--files': true, '--json': true } }, ports);
+      assert.equal(code, 0, `runCheck --files failed: stdout=${stdout}\nstderr=${stderr}`);
+      const report = JSON.parse(stdout);
+      const uploadedPaths = (report.files ?? []).map(f => typeof f === 'string' ? f : f.path).sort();
+      assert.deepEqual(uploadedPaths, [
+        'runtime/prompts/app.prompt.md',
+        'runtime/tests/app.json',
+        'runtime/user_stories/app.md',
+      ]);
+      // Binding coverage at repo root is preserved!
+      assert.equal(report.coverage?.available, true, JSON.stringify(report.coverage));
+      assert.equal(report.coverage?.bound, 1, JSON.stringify(report.coverage));
+    } finally {
+      scopeOverlay.cleanup();
+    }
+
+    // 4. Adding a ## Dependencies link to an unallowlisted file fails closed (exit 4)
+    writeRel(
+      root,
+      'runtime/prompts/app.prompt.md',
+      '# App\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `ping` | `{}` | `{ ok: bool }` | — | — |\n\n## Dependencies\n\n- [secret](../../src/billing.py)\n\n</details>\n\n## Ping\n\n### `ping`\n\n**Returns `ok: true`.**\n',
+    );
+    const scopeOverlay2 = installRuntimeScopeOverlay(root);
+    try {
+      let stdout = '';
+      let stderr = '';
+      const ports = {
+        ...buildHostPorts({
+          env: process.env,
+          activeVersion: located.version,
+          runtimeMod: mod,
+          payloadCwd: root,
+          runtimeScope: { ...scopeOverlay2, root },
+        }),
+        stdout: { isTTY: false, write: chunk => { stdout += String(chunk); return true; } },
+        stderr: { isTTY: false, write: chunk => { stderr += String(chunk); return true; } },
+      };
+      const code = await mod.runCheck({ cwd: root, words: [], options: { '--files': true } }, ports);
+      assert.equal(code, 4, `expected exit 4 for unallowlisted dependency; stdout=${stdout}\nstderr=${stderr}`);
+    } finally {
+      scopeOverlay2.cleanup();
+    }
+  }
+});

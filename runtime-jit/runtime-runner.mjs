@@ -26,6 +26,16 @@ import {
   watchTryClosedFromWebsite,
   withJobContextHeaders,
 } from './hosted-context.mjs';
+import {
+  RuntimeScopeError,
+  allowsUploadPath,
+  assertCaptureAllowed,
+  checkRegularNoSymlink,
+  installRuntimeScopeOverlay,
+  loadPhysicalWorkspaceAllowedPaths,
+  loadRuntimeUploadPolicy,
+  withRuntimeScopeFetchGuard,
+} from './runtime-scope.mjs';
 const RUNNER_PATH = fileURLToPath(import.meta.url);
 const LOCK_STALE_MS = 10 * 60 * 1000;
 
@@ -946,7 +956,7 @@ function extractRawExcludedSvgRefs(text, isJson) {
   return decoded;
 }
 
-function collectVirtualExcludedSvgPaths(rootAbs, origSpawnSync, origLstatSync, origReadFileSync) {
+function collectVirtualExcludedSvgPaths(rootAbs, origSpawnSync, origLstatSync, origReadFileSync, scope = null) {
   const extraGitPaths = new Set();
   const virtualDirs = new Set();
   const listed = origSpawnSync('git', ['ls-files', '-z', '-co', '--exclude-standard'], {
@@ -960,6 +970,9 @@ function collectVirtualExcludedSvgPaths(rootAbs, origSpawnSync, origLstatSync, o
     try { origLstatSync(join(rootAbs, rel)); return true; } catch { return false; }
   };
   for (const file of gitVisible) {
+    if (scope?.configured && !allowsUploadPath(scope.policy, file, scope.workspaceAllowedPaths).allowed) {
+      continue;
+    }
     const isMd = file.endsWith('.md');
     const isJson = file === 'pdd-source.json' || (file.endsWith('.json') && /(?:^|\/)tests?\//i.test(file));
     if (!isMd && !isJson) continue;
@@ -968,6 +981,9 @@ function collectVirtualExcludedSvgPaths(rootAbs, origSpawnSync, origLstatSync, o
       const fullPath = join(rootAbs, file);
       const st = origLstatSync(fullPath);
       if (!st.isFile() || st.size > 10 * 1024 * 1024) continue;
+      if (scope?.configured) {
+        checkRegularNoSymlink(rootAbs, file, scope.origIo);
+      }
       text = origReadFileSync(fullPath, 'utf8');
     } catch {
       continue;
@@ -1002,7 +1018,7 @@ function collectVirtualExcludedSvgPaths(rootAbs, origSpawnSync, origLstatSync, o
  * - Oversized *.prompt.svg / *.arch.svg files (>10 MB) never trip LIMITS.bytes.
  * - *.ui.svg and all other files pass through untouched; zero repo files are mutated.
  */
-export function withExcludedPromptSvgOverlay(root, fn) {
+export function withExcludedPromptSvgOverlay(root, fn, scope = null) {
   if (typeof root !== 'string' || !root || !existsSync(root)) return fn();
   const rootAbs = resolve(root);
   let rootReal = rootAbs;
@@ -1022,6 +1038,7 @@ export function withExcludedPromptSvgOverlay(root, fn) {
     origSpawnSync,
     origLstat,
     origReadFile,
+    scope,
   );
   const tmpRoot = mkdtempSync(join(tmpdir(), 'pdd-svg-excl-'));
   const emptyFile = join(tmpRoot, 'empty.svg');
@@ -1264,6 +1281,7 @@ export function buildHostPorts({
   payloadOptions = null,
   payloadCwd = null,
   payloadTargetLabel = '',
+  runtimeScope = null,
 } = {}) {
   const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const folders = value => value.split('/').slice(0, -1);
@@ -1396,13 +1414,40 @@ export function buildHostPorts({
   const outputPort = stream => typeof terminalOutput === 'boolean'
     ? { isTTY: terminalOutput, write: stream.write.bind(stream) }
     : stream;
+  const scopeRoot = runtimeScope?.root
+    ?? (payloadCwd ? (findGitRoot(payloadCwd) ?? payloadCwd) : null);
+  let fetchGuardConfig = null;
+  if (runtimeScope?.configured && scopeRoot) {
+    fetchGuardConfig = {
+      root: scopeRoot,
+      policy: runtimeScope.policy,
+      workspaceAllowedPaths: runtimeScope.workspaceAllowedPaths,
+      ioOverrides: runtimeScope.origIo,
+    };
+  } else if (scopeRoot && existsSync(scopeRoot)) {
+    const loadedPolicy = loadRuntimeUploadPolicy(scopeRoot);
+    if (loadedPolicy.configured) {
+      fetchGuardConfig = {
+        root: scopeRoot,
+        policy: loadedPolicy,
+        workspaceAllowedPaths: loadPhysicalWorkspaceAllowedPaths(scopeRoot),
+      };
+    }
+  }
+  const baseFetch = withJobContextHeaders(
+    createHintAwareFetch({ activeVersion, env }),
+    { cwd: payloadCwd || process.cwd(), env },
+  );
+  const guardedFetch = fetchGuardConfig
+    ? withRuntimeScopeFetchGuard(baseFetch, fetchGuardConfig)
+    : baseFetch;
   const basePorts = {
     env,
     stdout: outputPort(process.stdout),
     stderr: outputPort(process.stderr),
     gh: createGhPort(env),
     clientVersion: pkgVersion,
-    fetch: withJobContextHeaders(createHintAwareFetch({ activeVersion, env }), { cwd: payloadCwd || process.cwd(), env }),
+    fetch: guardedFetch,
     isStoryPath,
     hasAcceptance,
     expectedTestPath,
@@ -1462,9 +1507,35 @@ export function buildHostPorts({
       const effectivePorts = callPorts && typeof callPorts === 'object'
         ? { ...basePorts, ...callPorts, captureSource: undefined, capture: undefined }
         : basePorts;
-      return stripExcludedPromptSvgsFromCapture(
-        withExcludedPromptSvgOverlay(root, () => runtimeMod.captureSource(root, options, effectivePorts)),
-      );
+      const scope = installRuntimeScopeOverlay(root);
+      try {
+        if (scope.configured && Array.isArray(options?.tests)) {
+          for (const rawTest of options.tests) {
+            if (typeof rawTest !== 'string' || !rawTest) continue;
+            const rel = rawTest.replace(/^\.\//, '');
+            const decision = allowsUploadPath(scope.policy, rel, scope.workspaceAllowedPaths);
+            if (!decision.allowed) {
+              throw new RuntimeScopeError(
+                'runtime-upload-outside-allowlist',
+                `${rel}: blocked by pdd.json runtime upload policy (${decision.reason}).`,
+              );
+            }
+            checkRegularNoSymlink(root, rel, scope.origIo);
+          }
+        }
+        const captured = stripExcludedPromptSvgsFromCapture(
+          withExcludedPromptSvgOverlay(
+            root,
+            () => runtimeMod.captureSource(root, options, effectivePorts),
+            scope,
+          ),
+        );
+        return scope.configured
+          ? assertCaptureAllowed(root, scope.policy, scope.workspaceAllowedPaths, captured, scope.origIo)
+          : captured;
+      } finally {
+        scope.cleanup();
+      }
     };
     return { ...basePorts, captureSource, capture: captureSource };
   }
@@ -1684,7 +1755,14 @@ async function main() {
   }
 
   let restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios);
+  const scopeEnabledCommand = ['check', 'try', 'mcp', 'capture-source'].includes(command);
+  const scopeBaseCwd = payload.root ?? payload.cwd ?? process.cwd();
+  const scopeRoot = scopeEnabledCommand ? (findGitRoot(scopeBaseCwd) ?? scopeBaseCwd) : null;
+  const scopeOverlay = scopeRoot
+    ? installRuntimeScopeOverlay(scopeRoot)
+    : { configured: false, policy: null, workspaceAllowedPaths: null, origIo: undefined, cleanup: () => {} };
 
+  try {
   const { mod, located } = await loadRuntimeEntry(env);
   const liveLocal = Boolean(payload.options?.['--live-local']);
   const ports = buildHostPorts({
@@ -1697,6 +1775,7 @@ async function main() {
     payloadOptions: payload.options ?? null,
     payloadCwd: payload.cwd ?? process.cwd(),
     payloadTargetLabel: Array.isArray(payload.words) && payload.words[0] ? storyLabel(payload.words[0]) : '',
+    runtimeScope: scopeRoot ? { ...scopeOverlay, root: scopeRoot } : null,
   });
 
   if (command === 'check') {
@@ -1869,6 +1948,9 @@ async function main() {
 
   process.stderr.write(`Unknown runtime-runner command: ${String(command)}\n`);
   return 2;
+  } finally {
+    scopeOverlay.cleanup();
+  }
 }
 
 function isSameScriptPath(a, b) {

@@ -7,10 +7,11 @@ use crate::catalog::{NAME_LINT, NAME_TEST};
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::discovery::{
-    discover_project, is_story_path, is_test_folder_json, prompt_markdown_targets, read_prompt,
-    DiscoveredProject, MatchedTest,
+    discover_project, discover_project_with_runtime_policy, is_story_path, is_test_folder_json,
+    prompt_markdown_targets, read_prompt, DiscoveredProject, MatchedTest,
 };
 use pdd_core::ownership::{find_owners, run_owner};
+use pdd_core::runtime_scope::load_runtime_upload_policy;
 use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
 use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
@@ -821,7 +822,30 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
             collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default()
         };
-        let found = match discover_project(&real_root, true) {
+        let runtime_policy = match load_runtime_upload_policy(&real_root) {
+            Ok(p) => p,
+            Err(e) => {
+                if has_flag(&plan.options, "--json") {
+                    let payload = serde_json::json!({
+                        "repo": real_root.to_string_lossy(),
+                        "exit_code": e.exit_code(),
+                        "ok": false,
+                        "rows": [],
+                        "problems": [{
+                            "path": "pdd.json",
+                            "code": e.code(),
+                            "section": "runtime",
+                            "message": e.message(),
+                        }],
+                    });
+                    let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+                } else {
+                    write_stderr_safe(&format!("{}\n", e.message()));
+                }
+                return e.exit_code();
+            }
+        };
+        let found = match discover_project_with_runtime_policy(&real_root, true, &runtime_policy) {
             Ok(f) => f,
             Err(e) => {
                 write_stderr_safe(&format!("{}\n", e.message()));

@@ -18,10 +18,14 @@ use crate::manager::{
 use crate::runners::{
     collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_RUNTIME_RUNNER,
 };
-use pdd_core::discovery::discover_project;
+use pdd_core::discovery::discover_project_with_runtime_policy;
 use pdd_core::discovery::story_plan::{summarize, ReportingPlan, RunResults, Verdict};
+use pdd_core::runtime_scope::{
+    check_regular_no_symlink, load_runtime_upload_policy, RuntimeScopeError, RuntimeUploadPolicy,
+};
 use pdd_core::verification_records::{VerificationRun, VerificationScope};
 use pdd_infra::git::git_root;
+use pdd_infra::path::{is_canonical_repo_path, rel_posix};
 use pdd_infra::redact::redact_secrets;
 use pdd_infra::subprocess::{lookup_env_ci, lookup_path_env, write_stdout_epipe_safe};
 use serde::{Deserialize, Serialize};
@@ -979,6 +983,165 @@ fn report_story_results(
     }
 }
 
+fn write_runtime_scope_error(err: &RuntimeScopeError, as_json: bool) -> i32 {
+    if as_json {
+        let _ = write_stdout_epipe_safe(&format!(
+            "{}\n",
+            json!({
+                "exit_code": err.exit_code(),
+                "ok": false,
+                "rows": [],
+                "problems": [{
+                    "path": "pdd.json",
+                    "code": err.code(),
+                    "section": "runtime",
+                    "message": err.message(),
+                }],
+            })
+        ));
+    } else {
+        write_err(&format!("{}\n", err.message()));
+    }
+    err.exit_code()
+}
+
+fn load_runtime_policy_for_cwd(cwd: &Path) -> Result<(PathBuf, RuntimeUploadPolicy), RuntimeScopeError> {
+    let root = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let real_root = fs::canonicalize(&root).unwrap_or(root);
+    let policy = load_runtime_upload_policy(&real_root)?;
+    Ok((real_root, policy))
+}
+
+fn normalize_path_lexical(base: &Path, word: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in base.join(word).components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn looks_like_explicit_path(word: &str, cwd: &Path, root: &Path) -> bool {
+    if word.is_empty() || word == "." || word == "./" {
+        return false;
+    }
+    if word.contains('/')
+        || word.contains('\\')
+        || word.starts_with('.')
+        || word.starts_with('~')
+        || word.ends_with(".md")
+        || word.ends_with(".json")
+        || word.ends_with(".svg")
+    {
+        return true;
+    }
+    fs::symlink_metadata(cwd.join(word)).is_ok() || fs::symlink_metadata(root.join(word)).is_ok()
+}
+
+fn check_dir_no_symlink_ancestors(real_root: &Path, rel_dir: &str) -> Result<(), RuntimeScopeError> {
+    let mut cur = real_root.to_path_buf();
+    for part in rel_dir.split('/').filter(|s| !s.is_empty()) {
+        cur.push(part);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(_) => return Ok(()),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(RuntimeScopeError::new(
+                "runtime-upload-symlink",
+                format!(
+                    "{rel_dir}: symlinks are not allowed when pdd.json runtime upload scoping is configured."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_explicit_words_against_runtime_policy(
+    real_root: &Path,
+    cwd: &Path,
+    words: &[String],
+    policy: &RuntimeUploadPolicy,
+) -> Result<(), RuntimeScopeError> {
+    if !policy.is_configured() {
+        return Ok(());
+    }
+    let real_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| real_root.to_path_buf());
+    for raw in words {
+        let word = raw.trim();
+        if !looks_like_explicit_path(word, &real_cwd, real_root) {
+            continue;
+        }
+        if word.starts_with('~') || word.contains('\\') {
+            return Err(RuntimeScopeError::new(
+                "runtime-upload-outside-allowlist",
+                format!("{word}: blocked by pdd.json runtime upload policy."),
+            ));
+        }
+        let abs = normalize_path_lexical(&real_cwd, word);
+        let Some(rel_raw) = rel_posix(real_root, &abs) else {
+            return Err(RuntimeScopeError::new(
+                "runtime-upload-outside-allowlist",
+                format!("{word}: path escapes repository root and is blocked by pdd.json runtime upload policy."),
+            ));
+        };
+        let rel = rel_raw
+            .strip_prefix("./")
+            .unwrap_or(&rel_raw)
+            .trim_end_matches('/');
+        if rel.is_empty() {
+            continue;
+        }
+        if !is_canonical_repo_path(rel) {
+            return Err(RuntimeScopeError::new(
+                "runtime-upload-outside-allowlist",
+                format!("{word}: path is blocked by pdd.json runtime upload policy."),
+            ));
+        }
+        let full = real_root.join(rel);
+        if let Ok(meta) = fs::symlink_metadata(&full) {
+            if meta.file_type().is_symlink() {
+                return Err(RuntimeScopeError::new(
+                    "runtime-upload-symlink",
+                    format!(
+                        "{rel}: symlinks are not allowed when pdd.json runtime upload scoping is configured."
+                    ),
+                ));
+            }
+            if meta.file_type().is_dir() {
+                check_dir_no_symlink_ancestors(real_root, rel)?;
+                let dir_prefix = format!("{rel}/");
+                if let Some(root_prefix) = policy.root() {
+                    if !dir_prefix.starts_with(root_prefix) && !root_prefix.starts_with(&dir_prefix)
+                    {
+                        return Err(RuntimeScopeError::new(
+                            "runtime-upload-outside-allowlist",
+                            format!(
+                                "{rel}: directory is outside pdd.json runtime.root ({root_prefix})."
+                            ),
+                        ));
+                    }
+                }
+                continue;
+            }
+        }
+        check_regular_no_symlink(real_root, rel)?;
+        if let Err(reason) = policy.check_path(rel, None) {
+            return Err(RuntimeScopeError::new(
+                "runtime-upload-outside-allowlist",
+                format!("{rel}: blocked by pdd.json runtime upload policy ({reason})."),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn hosted_refusal(problem: &pdd_core::discovery::PreflightProblem) -> Value {
     let mut result = json!(problem);
     result["message"] = json!(problem
@@ -1009,7 +1172,13 @@ pub fn run_check_ext(
     let verification = if !ext.suppress_stdout && is_verification(ext) {
         git_root(cwd).and_then(|root| {
             let exclude_fixture_projects = words.is_empty();
-            let found = discover_project(&root, exclude_fixture_projects).ok()?;
+            let runtime_policy = load_runtime_upload_policy(&root).ok()?;
+            let found = discover_project_with_runtime_policy(
+                &root,
+                exclude_fixture_projects,
+                &runtime_policy,
+            )
+            .ok()?;
             Some(VerificationRun::capture(
                 &found,
                 found.tests(),
@@ -1071,6 +1240,24 @@ fn run_check_command(
         write_err(LF_CACHE_RESET_UNSUPPORTED);
         return 2;
     }
+    let (policy_root, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
+        Ok(loaded) => loaded,
+        Err(err) => return write_runtime_scope_error(&err, ext.base.json),
+    };
+    let non_path_words = ext.base.read.is_some()
+        || ext.base.retry.is_some()
+        || ext.base.reconcile.is_some()
+        || ext.base.reconcile_stale;
+    if !non_path_words {
+        if let Err(err) = validate_explicit_words_against_runtime_policy(
+            &policy_root,
+            cwd,
+            words,
+            &runtime_policy,
+        ) {
+            return write_runtime_scope_error(&err, ext.base.json);
+        }
+    }
     let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
@@ -1092,9 +1279,13 @@ fn run_check_command(
     if let Some(root) = git_root(cwd) {
         use pdd_core::discovery::scenario_cmds::normalize_selection_words;
         use pdd_core::discovery::story_plan::{plan, PlanOptions, MIGRATION_WARNING};
-        use pdd_core::discovery::{discover_project, select_tests};
+        use pdd_core::discovery::select_tests;
         let root = fs::canonicalize(&root).unwrap_or(root);
-        if let Ok(found) = discover_project(&root, final_words.is_empty()) {
+        if let Ok(found) = discover_project_with_runtime_policy(
+            &root,
+            final_words.is_empty(),
+            &runtime_policy,
+        ) {
             let normalized = normalize_selection_words(&final_words, cwd, &root, &found);
             let selection = select_tests(&found, &normalized);
             let selected: Vec<_> = selection.selected().iter().collect();
@@ -1228,6 +1419,7 @@ fn run_check_command(
         "verification_receipt": receipt.map(|receipt| &receipt.0),
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
+        "runtime_scope": runtime_policy.to_json(),
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
     });
     // Agent timing reads its logs while the test runs, and sends them only if the runner
@@ -1317,6 +1509,20 @@ pub fn run_try_ext(
         write_err("--product runs the product map; omit prompt files.\n");
         return 2;
     }
+    let (policy_root, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
+        Ok(loaded) => loaded,
+        Err(err) => return write_runtime_scope_error(&err, false),
+    };
+    if let Some(first_word) = words.first() {
+        if let Err(err) = validate_explicit_words_against_runtime_policy(
+            &policy_root,
+            cwd,
+            std::slice::from_ref(first_word),
+            &runtime_policy,
+        ) {
+            return write_runtime_scope_error(&err, false);
+        }
+    }
     let bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
@@ -1332,6 +1538,7 @@ pub fn run_try_ext(
         "options": options_map,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "runtime_scope": runtime_policy.to_json(),
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
     });
     let interactive_door =
@@ -1348,6 +1555,10 @@ pub fn run_try_ext(
 }
 
 pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
+    let (_, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
+        Ok(loaded) => loaded,
+        Err(err) => return write_runtime_scope_error(&err, false),
+    };
     let root = git_root(cwd);
     let compiled_scenarios = root
         .as_deref()
@@ -1378,6 +1589,7 @@ pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
         "words": [],
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "runtime_scope": runtime_policy.to_json(),
     });
     spawn_runner(&bridge, "mcp", cwd, &payload, false, false, true)
 }
@@ -1472,6 +1684,17 @@ pub fn capture_source_summary(
     tests: Option<&[String]>,
     env: &BTreeMap<String, String>,
 ) -> Result<CapturedSourceSummary, String> {
+    let (policy_root, runtime_policy) =
+        load_runtime_policy_for_cwd(root).map_err(|e| e.message().to_string())?;
+    if let Some(explicit) = tests {
+        validate_explicit_words_against_runtime_policy(
+            &policy_root,
+            root,
+            explicit,
+            &runtime_policy,
+        )
+        .map_err(|e| e.message().to_string())?;
+    }
     let bridge = prepare_bridge(root, env, true).map_err(|(_, msg)| msg)?;
     let compiled_scenarios = collect_compiled_scenarios(root);
     let payload = json!({
@@ -1479,6 +1702,7 @@ pub fn capture_source_summary(
         "tests": tests,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "runtime_scope": runtime_policy.to_json(),
     });
     let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
     let mut cmd = Command::new(&bridge.node);

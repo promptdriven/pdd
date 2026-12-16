@@ -21,7 +21,7 @@ use crate::rules::native_artifact::{
 };
 use crate::rules::prompt_rules::{
     collect_conflict_marker_findings, collect_markdown_integrity_findings,
-    collect_prompt_dependency_findings_with_root,
+    collect_prompt_dependency_findings_with_options,
 };
 use crate::rules::scope::{
     is_eligible_production_code_file, is_fixture_dir, scenario_prompt_refs, LintScope, ScopeCaches,
@@ -749,11 +749,12 @@ pub fn lint_repo_project_with_svg(
     }
 
     if !target_prompts.is_empty() {
-        raw_findings.extend(collect_prompt_dependency_findings_with_root(
+        raw_findings.extend(collect_prompt_dependency_findings_with_options(
             &target_prompts,
             &allowed_files,
             |p| caches.get_prompt(&real_root, p),
             Some(&real_root),
+            lint_policy.allowed_external_link_prefixes(),
         ));
     }
 

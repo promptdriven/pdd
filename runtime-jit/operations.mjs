@@ -5,6 +5,12 @@ import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { parseJson, stringifyJson } from './module-host.mjs';
 import { isExcludedPromptSvgPath } from './runtime-runner.mjs';
+import {
+  allowsUploadPath,
+  checkRegularNoSymlink,
+  loadPhysicalWorkspaceAllowedPaths,
+  loadRuntimeUploadPolicy,
+} from './runtime-scope.mjs';
 
 export const VECTOR_DIRS = Object.freeze(['test/client-jit', 'tests/client-jit']);
 const SCENARIO_DIRS = ['test/runtime', 'tests/runtime', 'tests'];
@@ -49,14 +55,51 @@ function readSource(root, path, maxBytes = FILE_BYTES) {
 
 // Read prompts, their linked contracts, Stories, scenarios and approved vectors from a PDD repo.
 export function captureRepository(root) {
+  const policy = loadRuntimeUploadPolicy(root);
+  const workspaceAllowedPaths = policy.configured ? loadPhysicalWorkspaceAllowedPaths(root) : null;
+  const allowPath = path => {
+    if (!policy.configured) return true;
+    if (!allowsUploadPath(policy, path, workspaceAllowedPaths).allowed) return false;
+    try {
+      return checkRegularNoSymlink(root, path).exists;
+    } catch {
+      return false;
+    }
+  };
   const paths = new Set();
-  walk(root, 'prompts', paths, path => path.endsWith('.prompt.md'));
-  walk(root, 'user_stories', paths, path => path.endsWith('.md'));
-  for (const dir of [...VECTOR_DIRS, ...SCENARIO_DIRS]) walk(root, dir, paths, path => path.endsWith('.json'));
+  const rootDirs = new Set();
+  if (policy.configured && policy.root) {
+    rootDirs.add(policy.root.replace(/\/$/, ''));
+  } else {
+    rootDirs.add('');
+    if (policy.configured && Array.isArray(policy.upload_allowlist)) {
+      for (const pattern of policy.upload_allowlist) {
+        const first = pattern.split('/')[0];
+        if (first && !first.includes('*') && !first.includes('?')) {
+          rootDirs.add(first);
+        }
+      }
+    }
+  }
+  for (const prefix of rootDirs) {
+    const sub = dir => (prefix ? `${prefix}/${dir}` : dir);
+    walk(root, sub('prompts'), paths, path => path.endsWith('.prompt.md') && allowPath(path));
+    walk(root, sub('user_stories'), paths, path => path.endsWith('.md') && allowPath(path));
+    for (const dir of [...VECTOR_DIRS, ...SCENARIO_DIRS]) {
+      walk(root, sub(dir), paths, path => path.endsWith('.json') && allowPath(path));
+    }
+    if (prefix) {
+      walk(root, prefix, paths, path =>
+        (path.endsWith('.prompt.md') || path.endsWith('.md') || path.endsWith('.json'))
+        && /(?:^|\/)(?:prompts|user_stories|tests?|client-jit)\//.test(path)
+        && allowPath(path),
+      );
+    }
+  }
   const sources = new Map();
   let total = 0;
   const add = (path, maxBytes = FILE_BYTES) => {
-    if (isExcludedPromptSvgPath(path) || sources.has(path)) return;
+    if (isExcludedPromptSvgPath(path) || sources.has(path) || !allowPath(path)) return;
     const bytes = readSource(root, path, maxBytes);
     if (!bytes || total + bytes.byteLength > CAPTURE_BYTES) return;
     total += bytes.byteLength;

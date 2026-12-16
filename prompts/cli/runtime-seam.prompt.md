@@ -43,6 +43,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 - [Test selection by PDD file names and affected dependency graph](test-selection.prompt.md)
 - [Test ergonomics decision core](test-ergonomics.prompt.md)
 - [Story test plan](story-test-plan.prompt.md)
+- [Runtime upload scope](runtime-upload-scope.prompt.md)
 - [Agent time upload](agent-timing-sync.prompt.md)
 - [RuntimeBinding](../../contracts/cli.md#runtimebinding)
 - [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
@@ -111,7 +112,7 @@ It checks three places in order:
 2. Next to `PDD_PACKAGE_ROOT` and parent folders of the running `pdd` executable.
 3. The embedded runner bundle saved atomically under `~/.pdd/runtime-client/runners/<sha256>/`, or under a private temporary folder outside the repository when `HOME` is read-only.
 
-Every file materialized with the embedded runner, including `hosted-context.mjs`, is a managed runner asset recognized by `pdd uninstall`.
+Every file materialized with the embedded runner, including `hosted-context.mjs` and `runtime-scope.mjs`, is a managed runner asset recognized by `pdd uninstall`.
 
 For example: Dev sets `PDD_RUNTIME_RUNNER_PATH=/tmp/missing-runner.mjs`. The bridge stops right away with `runner_missing` instead of falling back to the embedded copy.
 
@@ -138,6 +139,8 @@ Delegates one hosted command (`test`, `run`, `lint`, `jobs`, or `mcp`) through t
 With `pdd test --affected --base REF`, the hosted check uses the same Git merge-base anchor as the offline preview. The runner passes that commit to the runtime client's affected planner. The planner keeps its historical baseline report and conservative full-coverage fallback. For example, a comparison with `origin/release` uses the shared ancestor even if new commits have advanced that branch.
 
 The bridge attaches PDD's shared secret redactor, the shared Story test plan (keeping raw authored line counts for complexity checks and keeping unselected sibling tests out of upload archives), `--affected --files`, bounded fail-open stale-reservation auto-reconciliation, `--fresh`, `--reconcile`, `--reconcile-stale`, `--serve [PORT]`, uncited-clause reporting after check batches, and stable launcher paths for `.pdd/try/bin/<program>` shims. It never rewrites MCP JSON-RPC `stdout` or user program `stdout`.
+
+When root `pdd.json` configures `"runtime"` (`runtime.root` and/or `runtime.upload_allowlist`), every hosted command (`pdd test`, `pdd test --files`, `pdd test --affected --files`, `pdd lint --remote`, `pdd run`, `pdd mcp`, and the hosted half of `pdd test --target both`) enforces that upload scope fail-closed across bridge preflight, source discovery and capture, and HTTP upload egress. Any symlinked `pdd.json`, malformed `"runtime"` config, symlinked source file or ancestor directory, or path outside the allowlist (intersected with `pdd-workspace.json` when present) stops the hosted command with exit `4` before any bytes leave the machine, while `pdd-bindings.json` stays readable locally at the repository root. Local offline repo-root commands (`pdd lint`, `pdd lint --diff`, `pdd lint --ai`, `pdd prove`, `pdd status`, `pdd owner`, and `pdd test --target code`) remain unscoped at the repository root.
 
 Bare `pdd test` skips fixture subprojects. Explicit paths can still select them. On Unix, send check requests separately from standard input so `--live-local --allow-live-writes` can ask for confirmation at the terminal. Keep the Windows transport available. Redact secrets from human output even when collecting a Story summary.
 
