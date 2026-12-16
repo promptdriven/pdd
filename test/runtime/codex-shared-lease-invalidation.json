@@ -148,7 +148,7 @@
       "op": "run_accounts_cli",
       "input": {"command_id": "pause", "operands": ["fixture-first"], "options": {"--provider": "codex"}, "cwd": "/fixture", "env": {}},
       "checks": {
-        "6": [
+        "warn-on-cleanup": [
           ["result", "/exit_code", "=", 0],
           ["result", "/stderr", "=", "Warning: could not clear the shared codex lease cache.\n"],
           ["calls", "fs.unlink_shared_lease", "=", 1],
@@ -158,7 +158,7 @@
       "simulation_overrides": [
         {
           "operation": "fs.unlink_shared_lease",
-          "criterion_id": "6",
+          "criterion_id": "warn-on-cleanup",
           "failure_quote": "local Codex cache cleanup fails",
           "reason": "The Cloud pause succeeds while the local shared Codex cache cannot be safely cleared.",
           "binding": {
@@ -177,7 +177,7 @@
       "op": "run_accounts_cli",
       "input": {"command_id": "pause", "operands": ["fixture-first"], "options": {"--provider": "codex"}, "cwd": "/fixture", "env": {}},
       "checks": {
-        "1": [
+        "switch-unavailable-seat": [
           ["result", "/exit_code", "=", 0],
           ["calls", "fs.unlink_shared_lease", "=", 1],
           ["world", "/shared_leases/codex", "=", null]
@@ -189,7 +189,7 @@
       "op": "run_accounts_cli",
       "input": {"command_id": "leave", "operands": ["fixture-borrowed"], "options": {"--provider": "codex"}, "cwd": "/fixture", "env": {}},
       "checks": {
-        "1": [
+        "switch-unavailable-seat": [
           ["result", "/exit_code", "=", 0],
           ["calls", "fs.unlink_shared_lease", "=", 1],
           ["world", "/shared_leases/codex", "=", null]
@@ -201,7 +201,7 @@
       "op": "run_accounts_cli",
       "input": {"command_id": "remove", "operands": ["fixture-first"], "options": {"--provider": "codex"}, "cwd": "/fixture", "env": {}},
       "checks": {
-        "1": [
+        "switch-unavailable-seat": [
           ["result", "/exit_code", "=", 0],
           ["calls", "fs.unlink_shared_lease", "=", 1],
           ["world", "/shared_leases/codex", "=", null]
@@ -213,7 +213,7 @@
       "op": "run_accounts_cli",
       "input": {"command_id": "use", "operands": ["fixture-second"], "options": {"--provider": "codex"}, "cwd": "/fixture", "env": {}},
       "checks": {
-        "2": [
+        "follow-seat-selection": [
           ["result", "/exit_code", "=", 0],
           ["calls", "fs.unlink_shared_lease", "=", 1],
           ["world", "/shared_leases/codex", "=", null]
@@ -225,7 +225,7 @@
       "op": "run_accounts_cli",
       "input": {"command_id": "next", "operands": [], "options": {"--provider": "codex"}, "cwd": "/fixture", "env": {}},
       "checks": {
-        "2": [
+        "follow-seat-selection": [
           ["result", "/exit_code", "=", 0],
           ["calls", "fs.unlink_shared_lease", "=", 1],
           ["world", "/shared_leases/codex", "=", null]
@@ -238,13 +238,13 @@
       "op": "acquire_shared_runtime_session",
       "input": {"env": {}, "cwd": "/fixture", "now": "2030-01-01T00:00:00Z", "live_lease_ids": ["fixture-lease-a"], "selected_account_id": "fixture-b", "revoked_account_ids": []},
       "checks": {
-        "1": [
+        "switch-unavailable-seat": [
           ["result", "/account_id", "=", "fixture-b"],
           ["result", "/lease_id", "=", "fixture-lease-b"],
           ["calls", "login-pool.lease_cloud_account", "=", 1],
           ["world", "/shared_leases/codex/lease_id", "=", "fixture-lease-b"]
         ],
-        "2": [
+        "follow-seat-selection": [
           ["result", "/account_id", "=", "fixture-b"],
           ["result", "/lease_id", "=", "fixture-lease-b"]
         ]
@@ -256,7 +256,7 @@
       "op": "release_shared_runtime_session",
       "input": {"env": {}, "lease_id": "fixture-lease-a", "live_lease_ids": ["fixture-lease-b"]},
       "checks": {
-        "1": [
+        "switch-unavailable-seat": [
           ["result", "", "=", "fixture-lease-a"],
           ["calls", "cloud.release_lease", "=", 1],
           ["world", "/released_leases/0/lease_id", "=", "fixture-lease-a"],
@@ -270,11 +270,11 @@
       "op": "acquire_shared_runtime_session",
       "input": {"env": {}, "cwd": "/fixture", "now": "2030-01-01T00:00:00Z", "live_lease_ids": ["fixture-lease-b"], "selected_account_id": "fixture-b", "revoked_account_ids": []},
       "checks": {
-        "1": [
+        "switch-unavailable-seat": [
           ["result", "/lease_id", "=", "fixture-lease-b"],
           ["calls", "login-pool.lease_cloud_account", "=", 0]
         ],
-        "3": [
+        "reuse-live-lease": [
           ["result", "/lease_id", "=", "fixture-lease-b"],
           ["calls", "login-pool.lease_cloud_account", "=", 0]
         ]
@@ -286,7 +286,7 @@
       "op": "acquire_shared_runtime_session",
       "input": {"env": {}, "cwd": "/fixture", "now": "2030-01-01T00:00:00Z", "cached_lease": {"lease_id": "fixture-lease-a", "account_id": "fixture-a", "label": "fixture-first", "provider": "codex", "expires_at": "2030-01-01T00:20:00Z", "auto_rotate": true, "pinned": false, "holder_id": "pdd-codex", "isolated_home": "/fixture/runtime", "gateway_bearer_token": "pddg_synthetic_fixture_grant_a", "selected_account_id": "fixture-a", "billing_mode": "included"}, "live_lease_ids": [], "selected_account_id": "fixture-a", "revoked_account_ids": []},
       "checks": {
-        "3": [
+        "reuse-live-lease": [
           ["result", "/account_id", "=", "fixture-b"],
           ["result", "/lease_id", "=", "fixture-lease-b"],
           ["calls", "login-pool.lease_cloud_account", "=", 1],
@@ -300,7 +300,7 @@
       "op": "acquire_shared_runtime_session",
       "input": {"env": {}, "cwd": "/fixture", "now": "2030-01-01T00:00:00Z", "cached_lease": {"lease_id": "fixture-lease-a", "account_id": "fixture-a", "label": "fixture-first", "provider": "codex", "expires_at": "2030-01-01T00:20:00Z", "auto_rotate": true, "pinned": false, "holder_id": "pdd-codex", "isolated_home": "/fixture/runtime", "gateway_bearer_token": "pddg_synthetic_fixture_grant_a", "selected_account_id": "fixture-a", "billing_mode": "included"}, "live_lease_ids": ["fixture-lease-a"], "selected_account_id": "fixture-a", "revoked_account_ids": ["fixture-a"]},
       "checks": {
-        "4": [
+        "preserve-sibling-auth": [
           ["result", "/account_id", "=", "fixture-b"],
           ["result", "/lease_id", "=", "fixture-lease-b"],
           ["calls", "login-pool.lease_cloud_account", "=", 1],
@@ -314,7 +314,7 @@
       "op": "acquire_shared_runtime_session",
       "input": {"env": {}, "cwd": "/fixture", "now": "2030-01-01T00:00:00Z", "cached_lease": {"lease_id": "fixture-lease-a", "account_id": "fixture-a", "label": "fixture-first", "provider": "codex", "expires_at": "2030-01-01T00:20:00Z", "auto_rotate": true, "pinned": false, "holder_id": "pdd-codex", "isolated_home": "/fixture/runtime", "gateway_bearer_token": "pddg_synthetic_fixture_grant_a", "selected_account_id": "fixture-a", "billing_mode": "included"}, "live_lease_ids": ["fixture-lease-a"], "selected_account_id": "fixture-b", "revoked_account_ids": []},
       "checks": {
-        "4": [
+        "preserve-sibling-auth": [
           ["result", "/account_id", "=", "fixture-b"],
           ["result", "/lease_id", "=", "fixture-lease-b"],
           ["calls", "login-pool.lease_cloud_account", "=", 1],
@@ -328,7 +328,7 @@
       "op": "acquire_shared_runtime_session",
       "input": {"env": {}, "cwd": "/fixture", "now": "2030-01-01T00:00:00Z", "cached_lease": {"lease_id": "fixture-lease-a", "account_id": "fixture-a", "label": "fixture-first", "provider": "codex", "expires_at": "2030-01-01T00:20:00Z", "auto_rotate": true, "pinned": false, "holder_id": "pdd-codex", "isolated_home": "/fixture/runtime", "gateway_bearer_token": "pddg_synthetic_fixture_grant_a", "selected_account_id": "fixture-a", "billing_mode": "paid_credits"}, "live_lease_ids": ["fixture-lease-a"], "selected_account_id": "fixture-a", "revoked_account_ids": [], "allow_paid_credits": false},
       "checks": {
-        "5": [
+        "decline-paid-credits": [
           ["result", "/lease_id", "=", "fixture-lease-b"],
           ["calls", "login-pool.lease_cloud_account", "=", 1],
           ["world", "/lease_requests/6/allow_paid_credits", "=", false]
@@ -340,7 +340,7 @@
       "op": "run_accounts_cli",
       "input": {"command_id": "accept", "operands": ["inv_codex_1"], "options": {}, "cwd": "/fixture", "env": {}},
       "checks": {
-        "2": [
+        "follow-seat-selection": [
           ["result", "/exit_code", "=", 0],
           ["calls", "fs.unlink_shared_lease", "=", 1],
           ["world", "/shared_leases/codex", "=", null]
@@ -352,7 +352,7 @@
       "op": "run_accounts_cli",
       "input": {"command_id": "add", "operands": [], "options": {"--provider": "codex", "--plan": "pro", "--replace": true, "--label": "fixture-first"}, "cwd": "/fixture", "env": {}, "stdin_is_tty": false},
       "checks": {
-        "2": [
+        "follow-seat-selection": [
           ["result", "/exit_code", "=", 0],
           ["calls", "fs.unlink_shared_lease", "=", 1],
           ["world", "/shared_leases/codex", "=", null]

@@ -271,6 +271,7 @@ pub struct ClaudeInvocation {
     has_background_flag: bool,
     output_format: Option<String>,
     effort: Option<String>,
+    pub(super) resume_id: Option<String>,
 }
 
 impl ClaudeInvocation {
@@ -320,6 +321,7 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
     let mut has_session_only_flag = false;
     let mut output_format = None;
     let mut effort = None;
+    let mut resume_id = None;
 
     let mut i = 0usize;
     while i < claude_args.len() {
@@ -360,6 +362,7 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             match flag_name {
                 "--output-format" => output_format = Some(value.to_string()),
                 "--effort" => effort = Some(value.to_string()),
+                "--resume" => resume_id = Some(value.to_string()),
                 _ => {}
             }
             i += 1;
@@ -400,6 +403,9 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
         if CLAUDE_OPTIONAL_VALUE_FLAGS.contains(&token.as_str()) {
             if let Some(next) = claude_args.get(i + 1) {
                 if next != "--" && !next.starts_with('-') {
+                    if token == "--resume" {
+                        resume_id = Some(next.clone());
+                    }
                     i += 1;
                 }
             }
@@ -447,6 +453,7 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
         has_background_flag,
         output_format,
         effort,
+        resume_id,
     }
 }
 

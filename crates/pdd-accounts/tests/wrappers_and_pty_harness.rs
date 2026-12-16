@@ -1037,3 +1037,132 @@ fn bash_profile_cleanup_restores_stock_commands_and_user_aliases() {
 
 #[path = "support/claude_effort.rs"]
 mod claude_effort;
+
+#[test]
+fn herdr_hook_child() {
+    let Ok(path) = std::env::var("FIXTURE_SETTINGS") else {
+        return;
+    };
+    let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let hooks = settings["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[0]["hooks"][0]["command"], "existing");
+    let mut hook = Command::new("sh")
+        .arg("-c")
+        .arg(hooks[1]["hooks"][0]["command"].as_str().unwrap())
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"session_id":"changed-42","ignored":"private"}"#)
+        .unwrap();
+    assert!(hook.wait().unwrap().success());
+}
+
+#[test]
+fn herdr_private_hooks_and_explicit_resume_reach_the_pane() {
+    use std::os::unix::net::UnixListener;
+    for (agent, bin, flag) in [
+        ("codex", env!("CARGO_BIN_EXE_pdd-codex"), "resume"),
+        ("claude", env!("CARGO_BIN_EXE_pdd-claude"), "--resume"),
+    ] {
+        let server = MockWrapperServer::start(vec![
+            json!({"account_id":"fixture","label":"fixture","provider":agent,"state":"ready"}),
+        ]);
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let personal = home.join(format!(".{agent}"));
+        fs::create_dir_all(&personal).unwrap();
+        let original =
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"existing"}]}]}}"#;
+        let config = personal.join(if agent == "claude" {
+            "settings.json"
+        } else {
+            "hooks.json"
+        });
+        fs::write(&config, original).unwrap();
+        let fixture = write_script(
+            dir.path(),
+            "provider",
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = "--version" ]; then echo "codex-cli 0.99.0"; exit; fi
+if [ "$1" = "app-server" ]; then exit; fi
+test -z "${PDD_TOKEN:-}"
+if [ -z "${HERDR_SOCKET_PATH:-}" ]; then
+  test -z "${HERDR_PDD_WRAPPER:-}"
+  if [ -n "${CODEX_HOME:-}" ]; then
+    test -L "$CODEX_HOME/hooks.json"
+  else
+    while [ "$1" != "--settings" ]; do shift; done
+    ! grep -q 'pdd-herdr-session-start' "$2" || exit 1
+  fi
+  exit 17
+fi
+case "$HERDR_PDD_WRAPPER" in
+  codex) test -s "$CODEX_HOME/auth.json"; export FIXTURE_SETTINGS="$CODEX_HOME/hooks.json" ;;
+  claude) while [ "$1" != "--settings" ]; do shift; done; export FIXTURE_SETTINGS="$2" ;;
+esac
+"$FIXTURE_TEST" --exact herdr_hook_child
+"#,
+        );
+        let socket = dir.path().join("herdr.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(dir.path())
+            .env_clear()
+            .envs(base_wrapper_env(
+                &home,
+                &dir.path().join("state"),
+                &server.origin,
+            ))
+            .env(format!("PDD_{}_BIN", agent.to_uppercase()), fixture)
+            .env(
+                format!("PDD_{}_RUNTIME_ROOT", agent.to_uppercase()),
+                dir.path().join("runtime"),
+            )
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "pane-1")
+            .env("HERDR_SOCKET_PATH", &socket)
+            .env("FIXTURE_TEST", std::env::current_exe().unwrap())
+            .args([flag, &format!("{agent}-42")]);
+        if agent == "claude" {
+            cmd.args(["--settings", original]);
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {} {}",
+            agent,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut ids = Vec::new();
+        let start = Instant::now();
+        while ids.len() < 2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let _ = writeln!(stream, "{{\"result\":{{}}}}");
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let args = &msg["params"]["resume_argv"];
+                assert_eq!(*args, json!(["pdd", agent, flag, args[3]]));
+                ids.push(args[3].as_str().unwrap().to_owned());
+            } else {
+                assert!(start.elapsed() < Duration::from_secs(4), "{agent}: {ids:?}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(ids.contains(&format!("{agent}-42")) && ids.contains(&"changed-42".to_string()));
+        let outside = cmd.env_remove("HERDR_SOCKET_PATH").output().unwrap();
+        assert_eq!(outside.status.code(), Some(17));
+        assert!(listener.accept().is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    }
+}

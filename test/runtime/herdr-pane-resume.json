@@ -1,0 +1,29 @@
+{
+  "entry_path": "prompts/cli/herdr-resume.prompt.md",
+  "steps": [
+    {
+      "id": "claude-pane",
+      "op": "resume_argv",
+      "input": {"agent": "claude", "session_id": "claude-42", "herdr_env": "1", "socket_path": "/tmp/herdr.sock", "pane_id": "pane-1"},
+      "checks": {"claude-pane": [["result", "/resume_argv", "=", ["pdd", "claude", "--resume", "claude-42"]]]}
+    },
+    {
+      "id": "codex-pane",
+      "op": "resume_argv",
+      "input": {"agent": "codex", "session_id": "codex-42", "herdr_env": "1", "socket_path": "/tmp/herdr.sock", "pane_id": "pane-2"},
+      "checks": {"codex-pane": [["result", "/resume_argv", "=", ["pdd", "codex", "resume", "codex-42"]]]}
+    },
+    {
+      "id": "agy-pane",
+      "op": "resume_argv",
+      "input": {"agent": "agy", "session_id": "agy-42", "herdr_env": "1", "socket_path": "/tmp/herdr.sock", "pane_id": "pane-3"},
+      "checks": {"agy-pane": [["result", "/resume_argv", "=", ["pdd", "agy", "--conversation", "agy-42"]]]}
+    },
+    {
+      "id": "outside-herdr",
+      "op": "resume_argv",
+      "input": {"agent": "agy", "session_id": "agy-42", "herdr_env": "1", "pane_id": "pane-3"},
+      "checks": {"outside-herdr": [["result", "/resume_argv", "=", null]]}
+    }
+  ]
+}

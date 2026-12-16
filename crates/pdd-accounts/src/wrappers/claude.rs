@@ -281,10 +281,14 @@ fn write_session_settings_file(
     assert_safe_runtime_dir(sessions_dir, false, None, "pdd-claude sessions")?;
     let built = build_claude_gateway_settings_overlay(lease, env, user_settings)?;
     let unique = &Uuid::new_v4().simple().to_string()[..12];
+    let mut settings = built.settings().clone();
+    if super::herdr::Pane::from_env(env).is_some() {
+        super::herdr_socket::append_hook(&mut settings, "claude");
+    }
     let settings_path = sessions_dir.join(format!("settings-{pid}-{unique}.json"));
     let text = format!(
         "{}\n",
-        serde_json::to_string_pretty(built.settings()).unwrap_or_else(|_| "{}".to_string())
+        serde_json::to_string_pretty(&settings).unwrap_or_else(|_| "{}".to_string())
     );
     write_atomic_private(&settings_path, text.as_bytes(), 0o700, 0o600)
         .map_err(|e| CloudAccountsError::new(e, "io_error"))?;
@@ -1049,6 +1053,9 @@ fn run_claude(
     stderr: &mut impl Write,
     wrapper_invocation: WrapperInvocation,
 ) -> i32 {
+    if super::herdr_socket::handle_hook(argv, env, "claude") {
+        return 0;
+    }
     let claude_bin = env
         .get("PDD_CLAUDE_BIN")
         .map(|s| s.trim())
@@ -1293,7 +1300,13 @@ fn run_claude(
         let mut hb = start_claude_heartbeat(&session, cwd, env);
         let final_args =
             inject_claude_settings_arg(extracted.stripped_args(), &session.settings_path);
-        let child_env = build_pdd_claude_child_env(env);
+        let mut child_env = build_pdd_claude_child_env(env);
+        if super::herdr::Pane::from_env(env).is_some() {
+            child_env.insert("HERDR_PDD_WRAPPER".into(), "claude".into());
+            if let Some(id) = inspection.resume_id.as_deref() {
+                super::herdr_socket::report_resume(env, "claude", id);
+            }
+        }
         let res = launch(&final_args, &child_env, Some(&extracted), stderr);
         // SEC-7: Always unlink the 0600 settings token file immediately before any release work.
         unlink_quiet(&session.settings_path);
