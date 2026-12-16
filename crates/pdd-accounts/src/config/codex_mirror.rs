@@ -731,9 +731,14 @@ pub fn normalize_codex_config_writeback(
         return false;
     }
     let write_path = target.write_path();
-    if let Some(surgical) =
-        surgically_normalize_codex_toml(&after_content, &parsed, &resolved_user, &prefixes, env)
-    {
+    if let Some(surgical) = surgically_normalize_codex_toml(
+        &after_content,
+        &parsed,
+        &next,
+        &resolved_user,
+        &prefixes,
+        env,
+    ) {
         return write_atomic_private(write_path, surgical.as_bytes(), 0o700, 0o600).is_ok();
     }
     let Ok(serialized) = serialize_toml_config(&next, &write_path.to_string_lossy()) else {
@@ -742,9 +747,177 @@ pub fn normalize_codex_config_writeback(
     write_atomic_private(write_path, serialized.as_bytes(), 0o700, 0o600).is_ok()
 }
 
+fn toml_escape_basic_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn apply_basic_toml_replacements(segment: &str, replacements: &[(String, String)]) -> String {
+    let mut out = segment.to_string();
+    for (from, to) in replacements {
+        let escaped_from = toml_escape_basic_string(from);
+        if out.contains(escaped_from.as_str()) {
+            let escaped_to = toml_escape_basic_string(to);
+            out = out.replace(escaped_from.as_str(), escaped_to.as_str());
+        }
+    }
+    out
+}
+
+fn apply_literal_toml_replacements(
+    segment: &str,
+    replacements: &[(String, String)],
+    multiline: bool,
+) -> String {
+    let mut out = segment.to_string();
+    let forbidden = if multiline { "'''" } else { "'" };
+    for (from, to) in replacements {
+        if to.contains(forbidden) {
+            continue;
+        }
+        if out.contains(from.as_str()) {
+            out = out.replace(from.as_str(), to.as_str());
+        }
+    }
+    out
+}
+
+fn rewrite_toml_quoted_strings(source: &str, replacements: &[(String, String)]) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        if source[i..].starts_with("\"\"\"") {
+            out.push_str("\"\"\"");
+            i += 3;
+            let start = i;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if source[i..].starts_with("\"\"\"") {
+                    let mut end = i;
+                    while end + 3 < bytes.len() && bytes[end + 3] == b'"' && end - i < 2 {
+                        end += 1;
+                    }
+                    out.push_str(&apply_basic_toml_replacements(
+                        &source[start..end],
+                        replacements,
+                    ));
+                    out.push_str("\"\"\"");
+                    i = end + 3;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                out.push_str(&source[start..]);
+            }
+            continue;
+        }
+        if source[i..].starts_with("'''") {
+            out.push_str("'''");
+            i += 3;
+            let start = i;
+            if let Some(rel_end) = source[start..].find("'''") {
+                let mut end = start + rel_end;
+                while end + 3 < bytes.len()
+                    && bytes[end + 3] == b'\''
+                    && end - (start + rel_end) < 2
+                {
+                    end += 1;
+                }
+                out.push_str(&apply_literal_toml_replacements(
+                    &source[start..end],
+                    replacements,
+                    true,
+                ));
+                out.push_str("'''");
+                i = end + 3;
+            } else {
+                out.push_str(&source[start..]);
+                i = bytes.len();
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            out.push('"');
+            i += 1;
+            let start = i;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    out.push_str(&apply_basic_toml_replacements(
+                        &source[start..i],
+                        replacements,
+                    ));
+                    out.push('"');
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                out.push_str(&source[start..]);
+            }
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            out.push('\'');
+            i += 1;
+            let start = i;
+            if let Some(rel_end) = source[start..].find('\'') {
+                let end = start + rel_end;
+                out.push_str(&apply_literal_toml_replacements(
+                    &source[start..end],
+                    replacements,
+                    false,
+                ));
+                out.push('\'');
+                i = end + 1;
+            } else {
+                out.push_str(&source[start..]);
+                i = bytes.len();
+            }
+            continue;
+        }
+        let ch = source[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn surgically_normalize_codex_toml(
     after_content: &str,
     parsed: &Map<String, Value>,
+    expected_next: &Map<String, Value>,
     resolved_user: &Path,
     prefixes: &[String],
     env: &BTreeMap<String, String>,
@@ -802,53 +975,13 @@ fn surgically_normalize_codex_toml(
     replacements.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
     replacements.dedup();
 
-    let mut rewritten = after_content.to_string();
-    for (from, to) in &replacements {
-        if rewritten.contains(from.as_str()) {
-            rewritten = rewritten.replace(from.as_str(), to.as_str());
-        }
-        let escaped_from = from.replace('\\', "\\\\");
-        if escaped_from != *from && rewritten.contains(escaped_from.as_str()) {
-            let escaped_to = to.replace('\\', "\\\\");
-            rewritten = rewritten.replace(escaped_from.as_str(), escaped_to.as_str());
-        }
-    }
-
+    let rewritten = rewrite_toml_quoted_strings(after_content, &replacements);
     if rewritten == after_content {
         return None;
     }
     let reparsed = parse_codex_toml_quiet(Some(&rewritten))?;
-    // Ensure surgical rewrite cleared all targeted runtime prefixes cleanly.
-    if let Some(markets) = reparsed.get("marketplaces").and_then(Value::as_object) {
-        for table_val in markets.values() {
-            if let Some(source) = table_val
-                .as_object()
-                .and_then(|t| t.get("source"))
-                .and_then(Value::as_str)
-            {
-                if let Some(rel) = strip_codex_home_prefix(source.trim(), prefixes, env) {
-                    if is_mirrored_codex_relative_path(&rel) {
-                        return None;
-                    }
-                }
-            }
-        }
-    }
-    if let Some(state_tbl) = reparsed
-        .get("hooks")
-        .and_then(Value::as_object)
-        .and_then(|h| h.get("state"))
-        .and_then(Value::as_object)
-    {
-        for (key, entry) in state_tbl {
-            if entry.is_object() {
-                if let Some(rest) = strip_codex_home_prefix(key, prefixes, env) {
-                    if is_mirrored_codex_relative_path(rest.split(':').next().unwrap_or("")) {
-                        return None;
-                    }
-                }
-            }
-        }
+    if reparsed != *expected_next {
+        return None;
     }
     Some(rewritten)
 }
@@ -1052,4 +1185,94 @@ pub fn ensure_user_codex_home_baseline(user_home: &Path) -> Result<PathBuf, Clou
     }
 
     Ok(cfg_path)
+}
+
+#[cfg(test)]
+mod windows_toml_normalization_tests {
+    use super::*;
+
+    #[test]
+    fn surgically_normalize_codex_toml_handles_windows_paths_without_escape_corruption() {
+        let env = BTreeMap::new();
+        let resolved_user = Path::new(r"C:\temp\user\.codex");
+        let prefixes = vec![
+            r"C:\runtime\pdd-codex".to_string(),
+            "C:/runtime/pdd-codex".to_string(),
+        ];
+
+        // 1. Basic double-quoted strings (both forward-slash and escaped backslash) with \t / \u hazards
+        let basic_src = "# keep user comment\n[marketplaces.fwd]\nsource = \"C:/runtime/pdd-codex/plugins/demo\"\n\n[marketplaces.back]\nsource = \"C:\\\\runtime\\\\pdd-codex\\\\plugins\\\\demo\"\n";
+        let parsed = parse_codex_toml_quiet(Some(basic_src)).unwrap();
+        let mut expected_dest = resolved_user.to_path_buf();
+        expected_dest.push("plugins");
+        expected_dest.push("demo");
+        let expected_str = expected_dest.to_string_lossy().into_owned();
+        let mut expected_next = parsed.clone();
+        expected_next["marketplaces"]["fwd"]["source"] = Value::String(expected_str.clone());
+        expected_next["marketplaces"]["back"]["source"] = Value::String(expected_str.clone());
+
+        let rewritten = surgically_normalize_codex_toml(
+            basic_src,
+            &parsed,
+            &expected_next,
+            resolved_user,
+            &prefixes,
+            &env,
+        )
+        .expect("surgical rewrite should succeed for Windows basic TOML strings");
+        assert!(rewritten.contains("# keep user comment"), "{rewritten}");
+        let reparsed = parse_codex_toml_quiet(Some(&rewritten)).unwrap();
+        assert_eq!(reparsed, expected_next);
+        assert!(
+            !reparsed["marketplaces"]["fwd"]["source"]
+                .as_str()
+                .unwrap()
+                .contains('\t'),
+            "must never turn \\t into a literal tab"
+        );
+
+        // 2. Literal single-quoted string keeps single backslashes without doubling
+        let literal_src = "# literal comment\n[marketplaces.lit]\nsource = 'C:\\runtime\\pdd-codex\\plugins\\demo'\n";
+        let lit_parsed = parse_codex_toml_quiet(Some(literal_src)).unwrap();
+        let mut lit_expected = lit_parsed.clone();
+        lit_expected["marketplaces"]["lit"]["source"] = Value::String(expected_str.clone());
+        let lit_rewritten = surgically_normalize_codex_toml(
+            literal_src,
+            &lit_parsed,
+            &lit_expected,
+            resolved_user,
+            &prefixes,
+            &env,
+        )
+        .expect("surgical rewrite should succeed for Windows literal TOML strings");
+        assert!(
+            lit_rewritten.contains("# literal comment"),
+            "{lit_rewritten}"
+        );
+        assert_eq!(
+            parse_codex_toml_quiet(Some(&lit_rewritten)).unwrap(),
+            lit_expected
+        );
+
+        // 3. Literal single-quoted string with apostrophe in destination safely falls back (returns None)
+        let apo_user = Path::new(r"C:\temp\o'brien\.codex");
+        let mut apo_dest = apo_user.to_path_buf();
+        apo_dest.push("plugins");
+        apo_dest.push("demo");
+        let mut apo_expected = lit_parsed.clone();
+        apo_expected["marketplaces"]["lit"]["source"] =
+            Value::String(apo_dest.to_string_lossy().into_owned());
+        assert!(
+            surgically_normalize_codex_toml(
+                literal_src,
+                &lit_parsed,
+                &apo_expected,
+                apo_user,
+                &prefixes,
+                &env,
+            )
+            .is_none(),
+            "apostrophe in single-quoted literal path must trigger clean serializer fallback"
+        );
+    }
 }

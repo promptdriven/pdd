@@ -1156,11 +1156,20 @@ pub(super) fn evict_shared_codex_lease(
     }
 }
 
-pub(super) fn release_shared_codex_session_pid(runtime_dir: &Path, pid: u32) {
+pub(super) fn release_shared_codex_session_pid(
+    runtime_dir: &Path,
+    user_codex_home: Option<&Path>,
+    pid: u32,
+) {
     let locked = with_codex_runtime_lock(runtime_dir, || {
         let pids_dir = runtime_dir.join("pids");
         unlink_quiet(&pids_dir.join(pid.to_string()));
-        let _ = sweep_live_pids(&pids_dir, true, &default_is_pid_alive);
+        let remaining = sweep_live_pids(&pids_dir, true, &default_is_pid_alive);
+        if remaining.is_empty() {
+            if let Some(user_home) = user_codex_home {
+                let _ = write_back_new_codex_runtime_entries(user_home, runtime_dir);
+            }
+        }
         Ok(())
     });
     if locked.is_err() {
@@ -1175,11 +1184,12 @@ pub fn release_shared_codex_session(
     env: &BTreeMap<String, String>,
     codex_bin: Option<&str>,
 ) -> Option<String> {
-    release_shared_codex_session_for_lease(runtime_dir, pid, None, cwd, env, codex_bin)
+    release_shared_codex_session_for_lease(runtime_dir, None, pid, None, cwd, env, codex_bin)
 }
 
 pub(super) fn release_shared_codex_session_for_lease(
     runtime_dir: &Path,
+    user_codex_home: Option<&Path>,
     pid: u32,
     expected_lease_id: Option<&str>,
     cwd: &Path,
@@ -1220,6 +1230,9 @@ pub(super) fn release_shared_codex_session_for_lease(
                 unlink_quiet(&runtime_dir.join("auth.json"));
                 unlink_quiet(&runtime_dir.join("lease.json"));
                 stop_codex_app_server_daemon(runtime_dir, env, codex_bin);
+                if let Some(user_home) = user_codex_home {
+                    let _ = write_back_new_codex_runtime_entries(user_home, runtime_dir);
+                }
             }
             return Ok(None);
         };
@@ -1235,6 +1248,9 @@ pub(super) fn release_shared_codex_session_for_lease(
             unlink_quiet(&runtime_dir.join("auth.json"));
             unlink_quiet(&runtime_dir.join("lease.json"));
             stop_codex_app_server_daemon(runtime_dir, env, codex_bin);
+            if let Some(user_home) = user_codex_home {
+                let _ = write_back_new_codex_runtime_entries(user_home, runtime_dir);
+            }
         }
         Ok(Some(lid))
     });
@@ -1759,4 +1775,63 @@ fn herdr_resume_skips_known_options_and_never_uses_picker_prompts() {
         let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
         assert_eq!(inspect_codex_invocation(&args).resume_id(), expected);
     }
+}
+
+#[test]
+fn shared_codex_release_defers_writeback_until_last_live_holder_exits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let user_codex = tmp.path().join("user-codex");
+    let runtime_dir = tmp.path().join("pdd-codex-shared");
+    let pids_dir = runtime_dir.join("pids");
+    fs::create_dir_all(&user_codex).unwrap();
+    fs::create_dir_all(&pids_dir).unwrap();
+    fs::create_dir_all(runtime_dir.join("agents")).unwrap();
+    fs::write(runtime_dir.join("history.jsonl"), b"window-b-entry\n").unwrap();
+    fs::write(runtime_dir.join("agents/draft.toml"), b"name = \"b\"\n").unwrap();
+
+    // Window A (exiting synthetic pid) and Window B (live current process pid) share runtime_dir.
+    let live_pid = std::process::id();
+    let exiting_pid = live_pid.saturating_add(1_000_000);
+    fs::write(pids_dir.join(exiting_pid.to_string()), b"{}").unwrap();
+    fs::write(pids_dir.join(live_pid.to_string()), b"{}").unwrap();
+
+    let env = BTreeMap::new();
+    // Window A exits while Window B is still alive: must NOT move runtime files out from under Window B!
+    let _ = release_shared_codex_session_for_lease(
+        &runtime_dir,
+        Some(&user_codex),
+        exiting_pid,
+        None,
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert!(
+        runtime_dir.join("history.jsonl").is_file(),
+        "Window A exiting must keep history.jsonl in shared runtime_dir for live Window B"
+    );
+    assert!(
+        runtime_dir.join("agents/draft.toml").is_file(),
+        "Window A exiting must keep agents/draft.toml in shared runtime_dir for live Window B"
+    );
+    assert!(!user_codex.join("history.jsonl").exists());
+
+    // Window B (last live holder) exits: files ARE moved cleanly into user_codex!
+    let _ = release_shared_codex_session_for_lease(
+        &runtime_dir,
+        Some(&user_codex),
+        live_pid,
+        None,
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(
+        fs::read_to_string(user_codex.join("history.jsonl")).unwrap(),
+        "window-b-entry\n"
+    );
+    assert_eq!(
+        fs::read_to_string(user_codex.join("agents/draft.toml")).unwrap(),
+        "name = \"b\"\n"
+    );
 }

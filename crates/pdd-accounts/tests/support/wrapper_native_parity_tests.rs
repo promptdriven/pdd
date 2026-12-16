@@ -62,7 +62,8 @@ fn codex_and_claude_native_parity_policy_invariants() {
                                 is_tty,
                                 has_user_color_flag,
                                 is_json_output,
-                                gateway_base_url: "https://gw.example.invalid/v1/codex/".into(),
+                                gateway_base_url: "https://gw.example.invalid/v1/codex-gateway/"
+                                    .into(),
                                 lease_id: "lse_prop".into(),
                             });
                             assert_eq!(res.route, expected_route, "argv={argv:?}");
@@ -72,7 +73,7 @@ fn codex_and_claude_native_parity_policy_invariants() {
                             if is_leased {
                                 assert_eq!(
                                     res.refresh_token_url_override.as_deref(),
-                                    Some("https://gw.example.invalid/v1/codex/oauth/token")
+                                    Some("https://gw.example.invalid/v1/codex-gateway/oauth/token")
                                 );
                             } else {
                                 assert!(res.refresh_token_url_override.is_none());
@@ -351,7 +352,7 @@ exit 0
     assert!(!rep.contains("OPENAI_API_KEY"), "{rep}");
     assert!(
         rep.contains(&format!(
-            "REFRESH_URL={}/v1/accounts/codex-gateway/oauth/token\n",
+            "REFRESH_URL={}/v1/codex-gateway/oauth/token\n",
             server.origin
         )),
         "{rep}"

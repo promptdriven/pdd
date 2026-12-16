@@ -22,7 +22,6 @@ use crate::cloud::state::mark_local_account_reauth_required;
 use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
 };
-use crate::config::codex_mirror::write_back_new_codex_runtime_entries;
 use crate::config::wrapper_native_parity::{resolve_codex_launch_policy, CodexLaunchPolicyInput};
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
 use crate::wrappers::session::signal_to_exit_code;
@@ -449,8 +448,6 @@ pub(super) fn run_codex_exec_with_failover(
             Some(&user_cfg_text),
             ctx.env,
         );
-        let _ =
-            write_back_new_codex_runtime_entries(session.user_codex_home(), session.runtime_dir());
         hb.stop();
 
         if let Some(err) = res.spawn_error() {
@@ -529,7 +526,11 @@ pub(super) fn run_codex_exec_with_failover(
         };
 
         if produced_output {
-            release_shared_codex_session_pid(session.runtime_dir(), session.pid());
+            release_shared_codex_session_pid(
+                session.runtime_dir(),
+                Some(session.user_codex_home()),
+                session.pid(),
+            );
             let msg = redact_secrets(
                 &format!(
                     "pdd-codex: [{failure_code}] Codex seat \"{failed_label}\" failed after producing output ({summary}); evicted cached lease without re-running."
@@ -549,7 +550,11 @@ pub(super) fn run_codex_exec_with_failover(
         }
 
         if stdin_overflow {
-            release_shared_codex_session_pid(session.runtime_dir(), session.pid());
+            release_shared_codex_session_pid(
+                session.runtime_dir(),
+                Some(session.user_codex_home()),
+                session.pid(),
+            );
             let msg = redact_secrets(
                 &format!(
                     "pdd-codex: [{failure_code}] Codex seat \"{failed_label}\" failed ({summary}); evicted cached lease without re-running because piped stdin exceeded replay buffer."
@@ -569,7 +574,11 @@ pub(super) fn run_codex_exec_with_failover(
         }
 
         if attempt >= MAX_CODEX_EXEC_ROTATIONS {
-            release_shared_codex_session_pid(session.runtime_dir(), session.pid());
+            release_shared_codex_session_pid(
+                session.runtime_dir(),
+                Some(session.user_codex_home()),
+                session.pid(),
+            );
             let total_attempts = attempt + 1;
             let msg = redact_secrets(
                 &format!(
@@ -678,6 +687,7 @@ fn release_session(
     } else {
         let _ = release_shared_codex_session_for_lease(
             session.runtime_dir(),
+            Some(session.user_codex_home()),
             session.pid(),
             session.lease_id(),
             cwd,

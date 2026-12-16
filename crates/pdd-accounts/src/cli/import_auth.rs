@@ -713,14 +713,22 @@ pub fn read_local_claude_credential_bundle(
         .map(|p| p.join(".credentials.json"))
         .unwrap_or_else(|| PathBuf::from(".credentials.json"));
     // Prefer full-scope OAuth credentials in .credentials.json if present and valid; fall back to settings.json.
+    let mut first_err: Option<CloudAccountsError> = None;
     for cand in [creds_path, settings_path] {
         if let Ok(raw) = fs::read_to_string(&cand) {
-            if let Some(bundle) =
-                parse_claude_credential_bundle_text(&raw, &cand.to_string_lossy(), now, false)?
-            {
-                return Ok(bundle);
+            match parse_claude_credential_bundle_text(&raw, &cand.to_string_lossy(), now, false) {
+                Ok(Some(bundle)) => return Ok(bundle),
+                Ok(None) => {}
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
         }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Err(CloudAccountsError::new(
         "No Claude OAuth token found. Run pdd accounts add --provider claude or claude setup-token, or pass CLAUDE_CODE_OAUTH_TOKEN.",
@@ -739,16 +747,24 @@ pub fn read_claude_credential_bundle_from_path(
         let creds_path = from_path.join(".credentials.json");
         let mut found_any = false;
         let mut last_path = creds_path.clone();
+        let mut first_err: Option<CloudAccountsError> = None;
         for p in [&creds_path, &settings_path] {
             if let Ok(raw) = fs::read_to_string(p) {
                 found_any = true;
                 last_path = p.clone();
-                if let Some(bundle) =
-                    parse_claude_credential_bundle_text(&raw, &p.to_string_lossy(), now, false)?
-                {
-                    return Ok(bundle);
+                match parse_claude_credential_bundle_text(&raw, &p.to_string_lossy(), now, false) {
+                    Ok(Some(bundle)) => return Ok(bundle),
+                    Ok(None) => {}
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
                 }
             }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         if !found_any {
             return Err(CloudAccountsError::new(
@@ -1103,5 +1119,62 @@ fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
     {
         let _ = meta;
         0
+    }
+}
+
+#[cfg(test)]
+mod claude_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn claude_bundle_reader_falls_back_to_settings_when_credentials_json_is_expired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_dir = tmp.path().join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let now_ms = 1_800_000_000_000i64;
+        let expired_ms = now_ms - 60_000;
+
+        // Expired short-lived OAuth token in .credentials.json
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-oat01-expiredShortLivedToken000000000000",
+                    "expiresAt": expired_ms
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Valid long-lived setup token in settings.json
+        let valid_tok = "sk-ant-oat01-validFallbackSettingsToken00000000";
+        fs::write(
+            claude_dir.join("settings.json"),
+            serde_json::json!({
+                "env": {
+                    "CLAUDE_CODE_OAUTH_TOKEN": valid_tok
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let env = BTreeMap::from([("HOME".into(), tmp.path().display().to_string())]);
+        let local_bundle = read_local_claude_credential_bundle(&env, "", Some(now_ms))
+            .expect("should fall back from expired .credentials.json to valid settings.json");
+        assert_eq!(local_bundle.oauth_token, valid_tok);
+
+        let dir_bundle = read_claude_credential_bundle_from_path(&claude_dir, Some(now_ms))
+            .expect("directory import should fall back from expired .credentials.json to valid settings.json");
+        assert_eq!(dir_bundle.oauth_token, valid_tok);
+
+        // When settings.json has no valid token, both surface the saved expired_local_login error.
+        fs::write(claude_dir.join("settings.json"), "{}").unwrap();
+        let err_local = read_local_claude_credential_bundle(&env, "", Some(now_ms)).unwrap_err();
+        assert_eq!(err_local.code(), "expired_local_login");
+        let err_dir =
+            read_claude_credential_bundle_from_path(&claude_dir, Some(now_ms)).unwrap_err();
+        assert_eq!(err_dir.code(), "expired_local_login");
     }
 }

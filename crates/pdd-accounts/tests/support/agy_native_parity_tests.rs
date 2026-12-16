@@ -1,16 +1,20 @@
 #![cfg(unix)]
 
-use super::{fake_script, pool_account, run_wrapper, wait_for, FakeCloud, TOKEN_PATH};
+use super::{
+    fake_script, pool_account, run_wrapper, wait_for, FakeCloud, LEASE_A, LEASE_B, TOKEN_PATH,
+};
 use pdd_accounts::wrappers::agy::run_pdd_agy_subcommand;
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 #[test]
@@ -494,4 +498,124 @@ fn h2_and_corp_proxy_child() {
     let mut buf = [0u8; 7];
     r2.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"CORP_OK");
+}
+
+#[test]
+fn agy_mid_session_reacquire_restarts_heartbeat_for_new_lease() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    let stop_file = dir.path().join("stop-reacquire-child");
+
+    let cloud = FakeCloud::start(None);
+    {
+        let mut st = cloud.captured.lock().unwrap();
+        st.pool = Some(vec![
+            pool_account("acc_b", "pool-b"),
+            pool_account("acc_a", "pool-a"),
+        ]);
+        st.gateway_status = Some(403);
+        st.gateway_lease_invalid = true;
+    }
+
+    let bin = fake_script(
+        dir.path(),
+        &format!(
+            "exec {} agy_native_parity_tests::reacquire_heartbeat_child --exact --nocapture",
+            std::env::current_exe().unwrap().display()
+        ),
+    );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdd-agy"));
+    cmd.current_dir(dir.path())
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("PDD_STATE_DIR", &state)
+        .env("PDD_ACCOUNTS_URL", &cloud.origin)
+        .env("PDD_TOKEN", "fixture-token")
+        .env("PDD_AGY_BIN", &bin)
+        .env("PDD_AGY_HEARTBEAT_INTERVAL_MS", "60")
+        .env("AGY_REACQUIRE_STOP_FILE", &stop_file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().unwrap();
+
+    // 1. Wait for initial lease (LEASE_A) + mid-session reacquire (LEASE_B) triggered by 403 + X-PDD-Lease-Invalid: 1
+    wait_for(|| cloud.captured.lock().unwrap().leases.len() >= 2);
+    let leases = cloud.captured.lock().unwrap().leases.clone();
+    assert_eq!(leases[1]["skip_account_ids"], json!(["acc_a"]));
+
+    // 2. Wait for the newly acquired LEASE_B to actively receive heartbeats (old group dir is gone)
+    wait_for(|| {
+        cloud
+            .captured
+            .lock()
+            .unwrap()
+            .heartbeats
+            .iter()
+            .any(|id| id == LEASE_B)
+    });
+
+    // 3. Verify only the new LEASE_B group dir remains under agy-runtime
+    let mut group_leases = Vec::new();
+    for entry in fs::read_dir(state.join("agy-runtime")).unwrap().flatten() {
+        let lp = entry.path().join("lease.json");
+        if let Ok(raw) = fs::read_to_string(&lp) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(lid) = val.get("lease_id").and_then(Value::as_str) {
+                    group_leases.push(lid.to_string());
+                }
+            }
+        }
+    }
+    assert_eq!(group_leases, vec![LEASE_B.to_string()]);
+
+    // 4. Signal child to exit cleanly and confirm LEASE_B is released on shutdown
+    fs::write(&stop_file, b"done").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let releases = cloud.captured.lock().unwrap().releases.clone();
+    assert!(
+        releases.iter().any(|id| id == LEASE_A),
+        "expected LEASE_A release after swap: {releases:?}"
+    );
+    assert!(
+        releases.iter().any(|id| id == LEASE_B),
+        "expected LEASE_B release on exit: {releases:?}"
+    );
+}
+
+#[test]
+fn reacquire_heartbeat_child() {
+    let Ok(stop_file) = std::env::var("AGY_REACQUIRE_STOP_FILE") else {
+        return;
+    };
+    let proxy = std::env::var("HTTPS_PROXY").unwrap();
+    let ca_pem = fs::read(std::env::var("AGY_CA_CERT").unwrap()).unwrap();
+    let client = reqwest::blocking::Client::builder()
+        .proxy(reqwest::Proxy::https(&proxy).unwrap())
+        .add_root_certificate(reqwest::Certificate::from_pem(&ca_pem).unwrap())
+        .build()
+        .unwrap();
+    let resp = client
+        .post("https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent")
+        .bearer_auth("pdd-agy-placeholder")
+        .body("{}")
+        .send()
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 403);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !Path::new(&stop_file).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for stop file in reacquire_heartbeat_child"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
 }

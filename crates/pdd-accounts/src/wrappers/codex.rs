@@ -564,7 +564,6 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             Some(&user_cfg_text),
             env,
         );
-        let _ = write_back_new_codex_runtime_entries(session.user_codex_home(), home);
         hb.stop();
         let spawn_failed = if let Some(err) = res.spawn_error() {
             let _ = writeln!(
@@ -584,6 +583,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
     } else {
         let _ = release_shared_codex_session_for_lease(
             session.runtime_dir(),
+            Some(session.user_codex_home()),
             session.pid(),
             session.lease_id(),
             cwd,

@@ -668,6 +668,43 @@ fn lease_invalidator(root: PathBuf, session: PathBuf, initial_group: Uuid) -> Le
     })
 }
 
+type ActiveHeartbeatSlot = Arc<std::sync::Mutex<Option<HeartbeatHandle>>>;
+
+struct ActiveHeartbeat {
+    slot: ActiveHeartbeatSlot,
+}
+
+impl ActiveHeartbeat {
+    fn new(initial: HeartbeatHandle) -> Self {
+        Self {
+            slot: Arc::new(std::sync::Mutex::new(Some(initial))),
+        }
+    }
+
+    fn slot(&self) -> ActiveHeartbeatSlot {
+        Arc::clone(&self.slot)
+    }
+
+    fn stop(&self) {
+        if let Some(mut hb) = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            hb.stop();
+        }
+    }
+}
+
+impl Drop for ActiveHeartbeat {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn replace_active_heartbeat(slot: &ActiveHeartbeatSlot, next: HeartbeatHandle) {
+    let prev = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(next);
+    if let Some(mut old) = prev {
+        old.stop();
+    }
+}
+
 fn lease_reacquirer(
     root: PathBuf,
     session: PathBuf,
@@ -675,9 +712,10 @@ fn lease_reacquirer(
     allow_paid_credits: Option<bool>,
     cwd: PathBuf,
     env: BTreeMap<String, String>,
+    active_beat: ActiveHeartbeatSlot,
 ) -> LeaseReacquirer {
     Arc::new(move || {
-        let (new_route, release_old_lease_id) = locked(&root, || {
+        let (swapped, release_old_lease_id) = locked(&root, || {
             let pid = std::process::id();
             let old_member = read_json::<Membership>(&session.join("membership.json"));
             let old_group = old_member.as_ref().map(|m| m.group);
@@ -762,14 +800,12 @@ fn lease_reacquirer(
                 &new_dir.join("pids").join(pid.to_string()),
                 &json!({ "pid": pid }),
             )?;
-            write_json(
-                &session.join("membership.json"),
-                &Membership {
-                    group: new_group,
-                    lease_id: new_lease.id.clone(),
-                    pid,
-                },
-            )?;
+            let new_member = Membership {
+                group: new_group,
+                lease_id: new_lease.id.clone(),
+                pid,
+            };
+            write_json(&session.join("membership.json"), &new_member)?;
             if created {
                 write_json(&shared_path, &SharedGroup { group: new_group })?;
             }
@@ -787,14 +823,25 @@ fn lease_reacquirer(
             }
 
             Ok((
-                Some(LeaseRoute {
-                    route: new_lease.route,
-                    grant: new_lease.grant,
-                }),
+                Some((
+                    new_member,
+                    LeaseRoute {
+                        route: new_lease.route,
+                        grant: new_lease.grant,
+                    },
+                )),
                 release_old,
             ))
         })
         .unwrap_or((None, None));
+
+        let new_route = if let Some((new_member, route)) = swapped {
+            let next_hb = heartbeat(&root, &new_member, &cwd, &env);
+            replace_active_heartbeat(&active_beat, next_hb);
+            Some(route)
+        } else {
+            None
+        };
 
         if let Some(old_id) = release_old_lease_id {
             let _ = release_cloud_lease(&old_id, &cwd, &env, 2500);
@@ -1032,6 +1079,24 @@ pub(super) fn apply_agy_heartbeat_refresh(path: &Path, id: &str, beat: &Value) {
     }
 }
 
+fn agy_heartbeat_interval_ms(env: &BTreeMap<String, String>) -> u64 {
+    let is_loopback_accounts = env
+        .get("PDD_ACCOUNTS_URL")
+        .and_then(|raw| reqwest::Url::parse(raw.trim()).ok())
+        .and_then(|url| url.host_str().map(str::to_string))
+        .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"));
+    if is_loopback_accounts {
+        if let Some(ms) = env
+            .get("PDD_AGY_HEARTBEAT_INTERVAL_MS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms >= 25)
+        {
+            return ms;
+        }
+    }
+    DEFAULT_HEARTBEAT_INTERVAL_MS
+}
+
 fn heartbeat(
     root: &Path,
     member: &Membership,
@@ -1052,7 +1117,7 @@ fn heartbeat(
             lock_name: ".lock".into(),
             lock_label: LOCK_LABEL.into(),
             timeout_code: "runtime_lock_timeout".into(),
-            interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            interval_ms: agy_heartbeat_interval_ms(env),
             min_spacing_ratio: 0.6,
             jitter_cap_ms: 30_000,
             jitter_ratio: 0.15,
@@ -1412,6 +1477,9 @@ fn run_session(
             .requested_pool()
             .to_string(),
     );
+    // Declared before `proxy` so on any early return `proxy` drops (stopping reacquire)
+    // before `active_beat` stops the active HeartbeatHandle.
+    let active_beat = ActiveHeartbeat::new(heartbeat(&root, &member, cwd, env));
     let reacquire = pinned_label.is_none().then(|| {
         lease_reacquirer(
             root.clone(),
@@ -1420,6 +1488,7 @@ fn run_session(
             parsed.allow_paid_credits(),
             cwd.to_path_buf(),
             env.clone(),
+            active_beat.slot(),
         )
     });
     let proxy = lease.start_proxy(
@@ -1431,7 +1500,6 @@ fn run_session(
     )?;
     let mut child_env = profile.child_env(env);
     proxy.configure_child(&mut child_env);
-    let mut beat = heartbeat(&root, &member, cwd, env);
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));
     }
@@ -1488,7 +1556,7 @@ fn run_session(
         )
     });
     drop(proxy);
-    beat.stop();
+    active_beat.stop();
     if let Some(error) = result.spawn_error() {
         return Err(io_error(error).with_exit_code(result.exit_code()));
     }

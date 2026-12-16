@@ -206,6 +206,24 @@ pub fn build_claude_gateway_settings_overlay_with_options(
         "CLAUDE_CODE_USE_FOUNDRY".to_string(),
         Value::String("0".to_string()),
     );
+    for key in [
+        "CLAUDE_CODE_USE_MANTLE",
+        "CLAUDE_CODE_USE_GATEWAY",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+        "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    ] {
+        merged_env.insert(key.to_string(), Value::String("0".to_string()));
+    }
+    for key in [
+        "ANTHROPIC_UNIX_SOCKET",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_HOST_CREDS_FILE",
+    ] {
+        merged_env.insert(key.to_string(), Value::String(String::new()));
+    }
     merged_env.insert(
         "DISABLE_LOGIN_COMMAND".to_string(),
         Value::String("1".to_string()),
@@ -277,6 +295,10 @@ pub fn build_claude_gateway_settings_overlay_with_options(
             true
         } else {
             merged_env.remove("ANTHROPIC_BASE_URL");
+            merged_env.insert(
+                "CLAUDE_CODE_API_BASE_URL".to_string(),
+                Value::String(String::new()),
+            );
             let user_global = read_json_object_quiet(local_claude_paths(env).settings_path());
             if user_global
                 .as_ref()
@@ -744,5 +766,77 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err2.code(), "io_error");
+    }
+
+    #[test]
+    fn settings_overlay_neutralizes_modern_conflicting_user_settings_env_vars() {
+        let env = BTreeMap::new();
+        let lease = json!({
+            "delivery_mode": "gateway_grant",
+            "claude_oauth_token": "pddg_overlay_neutralize_tok",
+            "gateway_api_base_url": "https://gw.example.invalid",
+        });
+        let user_settings = json!({
+            "env": {
+                "CLAUDE_CODE_USE_MANTLE": "1",
+                "CLAUDE_CODE_USE_GATEWAY": "1",
+                "CLAUDE_CODE_USE_ANTHROPIC_AWS": "1",
+                "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD": "1",
+                "ANTHROPIC_UNIX_SOCKET": "/tmp/user.sock",
+                "ANTHROPIC_CUSTOM_HEADERS": "X-Foo: bar",
+                "CLAUDE_CODE_OAUTH_REFRESH_TOKEN": "rt_user",
+                "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "3",
+                "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR": "4",
+                "CLAUDE_CODE_HOST_CREDS_FILE": "/tmp/creds.json",
+                "CLAUDE_CODE_API_BASE_URL": "https://user-override.invalid",
+                "USER_SAFE_CUSTOM_VAR": "preserve-me"
+            }
+        });
+        let built = build_claude_gateway_settings_overlay_with_options(
+            &lease,
+            &env,
+            user_settings.as_object(),
+            false,
+        )
+        .unwrap();
+        let overlay_env = built.settings()["env"].as_object().unwrap();
+        for key in [
+            "CLAUDE_CODE_USE_MANTLE",
+            "CLAUDE_CODE_USE_GATEWAY",
+            "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+            "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+        ] {
+            assert_eq!(
+                overlay_env.get(key).and_then(Value::as_str),
+                Some("0"),
+                "{key}"
+            );
+        }
+        for key in [
+            "ANTHROPIC_UNIX_SOCKET",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_HOST_CREDS_FILE",
+        ] {
+            assert_eq!(
+                overlay_env.get(key).and_then(Value::as_str),
+                Some(""),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            overlay_env
+                .get("CLAUDE_CODE_API_BASE_URL")
+                .and_then(Value::as_str),
+            Some("https://gw.example.invalid")
+        );
+        assert_eq!(
+            overlay_env
+                .get("USER_SAFE_CUSTOM_VAR")
+                .and_then(Value::as_str),
+            Some("preserve-me")
+        );
     }
 }
