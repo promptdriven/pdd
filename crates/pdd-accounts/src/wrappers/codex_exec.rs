@@ -20,7 +20,8 @@ use crate::cloud::classify::{
 use crate::cloud::client::report_cloud_account_usage;
 use crate::cloud::state::mark_local_account_reauth_required;
 use crate::config::codex_gateway::{
-    build_codex_gateway_cli_args, strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
+    build_codex_gateway_cli_args, strip_codex_cli_env_exclude_args,
+    validate_codex_config_overrides, CodexGatewayCliArgsInput,
 };
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
 use crate::wrappers::session::signal_to_exit_code;
@@ -327,6 +328,11 @@ pub(super) fn run_codex_exec_with_failover(
     ctx: &CodexExecRunContext<'_>,
     stderr: &mut impl Write,
 ) -> i32 {
+    if let Err(err) = validate_codex_config_overrides(ctx.codex_args) {
+        release_session(&initial_session, ctx.cwd, ctx.env, ctx.codex_bin);
+        let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));
+        return err.exit_code();
+    }
     let stdin_is_tty = std::io::stdin().is_terminal();
     let expects_stdin = !stdin_is_tty && exec_expects_stdin(ctx.codex_args);
     let captured_stdin = (!stdin_is_tty)

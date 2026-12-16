@@ -94,10 +94,9 @@
             "key_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "algorithm": "RSAES_OAEP_SHA_256",
             "cipher": "AES-256-GCM",
-            "aad": "{\"key_fingerprint_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner_github_id\":4242,\"provider\":\"codex\",\"schema\":1}",
-            "wrapped_dek_b64": "Zml4dHVyZS13cmFwcGVkLWRlaw==",
-            "nonce_b64": "Zml4dHVyZS1ub25jZQ==",
-            "ciphertext_b64": "Zml4dHVyZS1jaXBoZXJ0ZXh0"
+            "wrapped_key": "Zml4dHVyZS13cmFwcGVkLWRlaw==",
+            "nonce": "Zml4dHVyZS1ub25jZQ==",
+            "ciphertext": "Zml4dHVyZS1jaXBoZXJ0ZXh0"
           }
         },
         {
@@ -116,10 +115,9 @@
             "key_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "algorithm": "RSAES_OAEP_SHA_256",
             "cipher": "AES-256-GCM",
-            "aad": "{\"key_fingerprint_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner_github_id\":4242,\"provider\":\"claude\",\"schema\":1}",
-            "wrapped_dek_b64": "Zml4dHVyZS13cmFwcGVkLWRlaw==",
-            "nonce_b64": "Zml4dHVyZS1ub25jZQ==",
-            "ciphertext_b64": "Zml4dHVyZS1jaXBoZXJ0ZXh0"
+            "wrapped_key": "Zml4dHVyZS13cmFwcGVkLWRlaw==",
+            "nonce": "Zml4dHVyZS1ub25jZQ==",
+            "ciphertext": "Zml4dHVyZS1jaXBoZXJ0ZXh0"
           }
         }
       ]
@@ -150,10 +148,9 @@
                 "key_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "algorithm": "RSAES_OAEP_SHA_256",
                 "cipher": "AES-256-GCM",
-                "aad": "{\"key_fingerprint_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner_github_id\":4242,\"provider\":\"codex\",\"schema\":1}",
-                "wrapped_dek_b64": "Zml4dHVyZS13cmFwcGVkLWRlaw==",
-                "nonce_b64": "Zml4dHVyZS1ub25jZQ==",
-                "ciphertext_b64": "Zml4dHVyZS1jaXBoZXJ0ZXh0"
+                "wrapped_key": "Zml4dHVyZS13cmFwcGVkLWRlaw==",
+                "nonce": "Zml4dHVyZS1ub25jZQ==",
+                "ciphertext": "Zml4dHVyZS1jaXBoZXJ0ZXh0"
               },
               "runtime_permission": "disabled",
               "interpreter_enabled": false
@@ -190,10 +187,9 @@
                 "key_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "algorithm": "RSAES_OAEP_SHA_256",
                 "cipher": "AES-256-GCM",
-                "aad": "{\"key_fingerprint_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner_github_id\":4242,\"provider\":\"claude\",\"schema\":1}",
-                "wrapped_dek_b64": "Zml4dHVyZS13cmFwcGVkLWRlaw==",
-                "nonce_b64": "Zml4dHVyZS1ub25jZQ==",
-                "ciphertext_b64": "Zml4dHVyZS1jaXBoZXJ0ZXh0"
+                "wrapped_key": "Zml4dHVyZS13cmFwcGVkLWRlaw==",
+                "nonce": "Zml4dHVyZS1ub25jZQ==",
+                "ciphertext": "Zml4dHVyZS1jaXBoZXJ0ZXh0"
               }
             }
           },
@@ -266,7 +262,7 @@
           ["result", "/encrypted_bundle/schema", "=", 1],
           ["result", "/encrypted_bundle/algorithm", "=", "RSAES_OAEP_SHA_256"],
           ["result", "/encrypted_bundle/cipher", "=", "AES-256-GCM"],
-          ["result", "/encrypted_bundle/aad", "=", "{\"key_fingerprint_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner_github_id\":4242,\"provider\":\"codex\",\"schema\":1}"],
+          ["result", "/encrypted_bundle/wrapped_key", "=", "Zml4dHVyZS13cmFwcGVkLWRlaw=="],
           ["calls", "upload_crypto.seal_bundle", "=", 1]
         ]
       }

@@ -9,12 +9,15 @@ use super::share::{
     extract_share_payloads_from_account, fetch_accounts_list, is_owned_account,
     merge_share_payloads, SharePayload,
 };
-use crate::cloud::client::{cloud_accounts_request, encode_path_segment, CloudRequestOptions};
+use crate::cloud::client::{
+    cloud_accounts_request, encode_path_segment, remember_agy_bundle_secrets, CloudRequestOptions,
+};
 use crate::cloud::state::record_account_sign_in;
 use crate::cloud::upload_crypto::{
-    encrypt_upload_bundle_with_public_key_pem, fetch_upload_public_key,
+    encrypt_upload_bundle_with_public_key_pem, fetch_upload_public_key, UploadPublicKeyResolution,
 };
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
+use pdd_infra::redact::remember_secrets_from_json;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -235,6 +238,11 @@ pub(super) fn upload_account_with_conflict_and_retry(
     mut p: UploadParams<'_>,
 ) -> Result<UploadOutcome, CloudAccountsError> {
     assert_valid_upload_bundle(p.provider, p.bundle)?;
+    if p.provider == "agy" {
+        remember_agy_bundle_secrets(p.bundle);
+    } else {
+        remember_secrets_from_json(p.bundle);
+    }
     let mut candidate_label = p.initial_label.to_string();
     let mut inherited_shares: Vec<SharePayload> = Vec::new();
     let mut deleted_backup: Option<DeletedBackup> = None;
@@ -267,31 +275,31 @@ pub(super) fn upload_account_with_conflict_and_retry(
         None
     };
 
-    let upload_pub_key = fetch_upload_public_key(p.cwd, p.env);
+    let upload_key_resolution = fetch_upload_public_key(p.cwd, p.env)?;
     let mut setup_approval = false;
     let mut setup_offered = false;
     for _attempt in 0..12 {
-        let mut body = if let Some(ref pub_info) = upload_pub_key {
-            let encrypted_bundle = encrypt_upload_bundle_with_public_key_pem(
-                p.bundle,
-                &pub_info.public_key_pem,
-                &pub_info.key_id,
-                Some(&pub_info.key_fingerprint_sha256),
-                p.provider,
-                pub_info.owner_github_id,
-            )
-            .map_err(|msg| CloudAccountsError::new(msg, "upload_encryption_failed"))?;
-            json!({
-                "provider": p.provider,
-                "plan": p.plan,
-                "encrypted_bundle": encrypted_bundle,
-            })
-        } else {
-            json!({
+        let mut body = match upload_key_resolution {
+            UploadPublicKeyResolution::Encrypted(ref pub_info) => {
+                let encrypted_bundle = encrypt_upload_bundle_with_public_key_pem(
+                    p.bundle,
+                    &pub_info.public_key_pem,
+                    &pub_info.key_id,
+                    &pub_info.key_fingerprint_sha256,
+                    p.provider,
+                    pub_info.owner_github_id,
+                )?;
+                json!({
+                    "provider": p.provider,
+                    "plan": p.plan,
+                    "encrypted_bundle": encrypted_bundle,
+                })
+            }
+            UploadPublicKeyResolution::PlaintextLoopback => json!({
                 "provider": p.provider,
                 "plan": p.plan,
                 "bundle": p.bundle,
-            })
+            }),
         };
         let replacement_id = replacement
             .as_ref()
@@ -315,11 +323,13 @@ pub(super) fn upload_account_with_conflict_and_retry(
             }
             "/v1/accounts".to_string()
         };
-        let interpreter_enabled = p
-            .interpreter_enabled
-            .or_else(|| (p.provider == "codex" && replacement_id.is_none()).then_some(true));
-        if let Some(enabled) = interpreter_enabled {
-            body["interpreter_enabled"] = json!(enabled);
+        if p.provider == "codex" {
+            if replacement_id.is_none() {
+                body["runtime_permission"] = json!("disabled");
+                body["interpreter_enabled"] = json!(false);
+            } else if let Some(enabled) = p.interpreter_enabled {
+                body["interpreter_enabled"] = json!(enabled);
+            }
         }
         let approve_setup = std::mem::take(&mut setup_approval);
         if approve_setup {

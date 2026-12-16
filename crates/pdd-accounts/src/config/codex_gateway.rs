@@ -43,6 +43,101 @@ pub const REQUIRED_CODEX_SUBSHELL_EXCLUDES: &[&str] = &[
     "CODEX_HOME",
 ];
 
+const FORBIDDEN_CODEX_CONFIG_KEYS: &[&str] = &[
+    "openai_base_url",
+    "chatgpt_base_url",
+    "base_url",
+    "model_provider",
+    "model_providers",
+    "cli_auth_credentials_store",
+    "auth",
+    "shell_environment_policy",
+    "experimental_instructions_file",
+];
+
+fn strip_outer_quotes(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn is_forbidden_codex_config_key(raw_key: &str) -> bool {
+    let unwrapped = strip_outer_quotes(raw_key);
+    let segments: Vec<String> = unwrapped
+        .split('.')
+        .map(|seg| strip_outer_quotes(seg).to_ascii_lowercase())
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    let Some(first) = segments.first().map(String::as_str) else {
+        return false;
+    };
+    if FORBIDDEN_CODEX_CONFIG_KEYS.contains(&first) {
+        return true;
+    }
+    // Also reject nested profile overrides such as `profiles.<name>.model_provider=...`.
+    if first == "profiles"
+        && segments
+            .get(2)
+            .map(String::as_str)
+            .is_some_and(|key| FORBIDDEN_CODEX_CONFIG_KEYS.contains(&key))
+    {
+        return true;
+    }
+    false
+}
+
+/// Reject forbidden Codex `-c` / `--config` overrides strictly before `--`.
+///
+/// Covers `-c <expr>`, `-c=<expr>`, attached `-c<expr>`, `--config <expr>`, and
+/// `--config=<expr>`. Fails closed with exit code `2` and error code
+/// `forbidden_config_override` before any lease is acquired.
+pub fn validate_codex_config_overrides(args: &[String]) -> Result<(), CloudAccountsError> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let token = &args[i];
+        if token == "--" {
+            break;
+        }
+        let expr: Option<&str> = if token == "-c" || token == "--config" {
+            let next = args.get(i + 1).map(String::as_str);
+            i += if next.is_some() { 2 } else { 1 };
+            next
+        } else if let Some(rest) = token.strip_prefix("--config=") {
+            i += 1;
+            Some(rest)
+        } else if let Some(rest) = token.strip_prefix("-c=") {
+            i += 1;
+            Some(rest)
+        } else if let Some(rest) = token.strip_prefix("-c") {
+            i += 1;
+            (!rest.is_empty()).then_some(rest)
+        } else {
+            i += 1;
+            None
+        };
+
+        if let Some(expr) = expr {
+            let raw_key = expr.split('=').next().unwrap_or(expr).trim();
+            if is_forbidden_codex_config_key(raw_key) {
+                return Err(CloudAccountsError::new(
+                    format!(
+                        "Refusing forbidden Codex configuration override \"{raw_key}\": PDD manages gateway routing, auth storage, subshell environment policy, and instructions."
+                    ),
+                    "forbidden_config_override",
+                )
+                .with_exit_code(2));
+            }
+        }
+    }
+    Ok(())
+}
+
 const REPLACED_MANAGED_CACHE_DIRS: &[&str] = &[
     "plugins",
     "browser",

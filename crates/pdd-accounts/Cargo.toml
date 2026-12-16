@@ -20,6 +20,10 @@ path = "src/bin/pdd-agy.rs"
 name = "cloud_401_hint"
 path = "tests/support/cloud_401_hint.rs"
 
+[[test]]
+name = "vault_security_4118"
+path = "tests/support/vault_security_4118.rs"
+
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
@@ -44,6 +48,7 @@ serde_json.workspace = true
 rand_core.workspace = true
 ring.workspace = true
 rsa.workspace = true
+zeroize.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 toml.workspace = true

@@ -270,6 +270,8 @@ fn handle_http(
             }
             respond_json(socket, beat);
         }
+    } else if path == "/v1/accounts/upload-public-key" {
+        respond_json(socket, json!({"enabled": false}));
     } else if path == "/v1/accounts/invites/inv_pool_b/accept" {
         let mut cloud = captured.lock().unwrap();
         cloud.accepts += 1;

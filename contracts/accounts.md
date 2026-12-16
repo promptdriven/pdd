@@ -215,7 +215,7 @@ Returned by `GET /v1/accounts/upload-public-key` before uploading credentials; n
 | owner_github_id | integer | no | Positive GitHub user ID bound into canonical AAD; required when `enabled` is true. |
 
 ### EncryptedUploadBundle
-Schema 1 hybrid-encrypted credential envelope sent as `encrypted_bundle` (omitting plaintext `bundle`) to `POST /v1/accounts` and `POST /v1/accounts/{account_id}/credentials`; never logged.
+Schema 1 hybrid-encrypted credential envelope sent as `encrypted_bundle` (omitting plaintext `bundle`) to `POST /v1/accounts` and `POST /v1/accounts/{account_id}/credentials`; never logged. AES-256-GCM sealing binds the canonical compact JSON AAD `{"key_fingerprint_sha256":"<lower64>","owner_github_id":<int>,"provider":"<lower>","schema":1}` without sending `aad` as an extra wire field.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
@@ -224,7 +224,6 @@ Schema 1 hybrid-encrypted credential envelope sent as `encrypted_bundle` (omitti
 | key_fingerprint_sha256 | text | yes | Verified 64 lowercase hex SPKI SHA-256 digest matching the RSA-4096 key. |
 | algorithm | text | yes | Always `RSAES_OAEP_SHA_256`. |
 | cipher | text | yes | Always `AES-256-GCM`. |
-| aad | text | yes | Canonical compact JSON `{"key_fingerprint_sha256":"<lower64>","owner_github_id":<int>,"provider":"<lower>","schema":1}`. |
-| wrapped_dek_b64 | text | yes | Base64 `RSAES_OAEP_SHA_256` ciphertext wrapping a fresh 32-byte `AES-256-GCM` DEK. |
-| nonce_b64 | text | yes | Base64 fresh 12-byte `AES-256-GCM` nonce. |
-| ciphertext_b64 | text | yes | Base64 `AES-256-GCM` ciphertext and authentication tag over the UTF-8 credential bundle JSON. |
+| wrapped_key | text | yes | Base64 `RSAES_OAEP_SHA_256` ciphertext wrapping a fresh 32-byte `AES-256-GCM` DEK. |
+| nonce | text | yes | Base64 fresh 12-byte `AES-256-GCM` nonce. |
+| ciphertext | text | yes | Base64 `AES-256-GCM` ciphertext and authentication tag over the UTF-8 credential bundle JSON using the canonical AAD. |

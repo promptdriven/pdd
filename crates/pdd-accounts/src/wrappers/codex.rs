@@ -12,9 +12,10 @@ use super::codex_exec::{
 };
 pub use super::codex_session::{
     acquire_pinned_codex_session, acquire_shared_codex_session, apply_codex_heartbeat_refresh,
-    apply_pinned_codex_heartbeat_refresh, build_clean_codex_child_env, parse_pdd_codex_args,
-    prepare_runtime_codex_home, release_shared_codex_session, resolve_codex_runtime_root,
-    shared_codex_runtime_dir_path, CodexRuntimeSession, ParsedCodexArgs, PDD_CODEX_HELP_TEXT,
+    apply_pinned_codex_heartbeat_refresh, apply_pinned_codex_heartbeat_refresh_at,
+    build_clean_codex_child_env, parse_pdd_codex_args, prepare_runtime_codex_home,
+    release_shared_codex_session, resolve_codex_runtime_root, shared_codex_runtime_dir_path,
+    CodexRuntimeSession, ParsedCodexArgs, PDD_CODEX_HELP_TEXT,
 };
 use super::codex_session::{
     acquire_pinned_codex_session_with_options, acquire_shared_codex_session_with_options,
@@ -33,7 +34,7 @@ use super::session::{launch_pin_label, pinned_cooling_label_from_active};
 use crate::cloud::state::{is_cloud_accounts_active, local_codex_home};
 use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, resolve_effective_sqlite_home, strip_codex_cli_env_exclude_args,
-    CodexGatewayCliArgsInput,
+    validate_codex_config_overrides, CodexGatewayCliArgsInput,
 };
 use crate::config::codex_mirror::build_codex_home_mirror_cli_args;
 use crate::leases::{
@@ -134,6 +135,10 @@ fn run_codex(
 
     let sig_guard = WrapperSignalGuard::install();
     let codex_args = parsed.codex_args();
+    if let Err(err) = validate_codex_config_overrides(codex_args) {
+        let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));
+        return err.exit_code();
+    }
     let misplaced_flag = parsed.misplaced_wrapper_flag();
     let auto_fail_open = env.get("PDD_CODEX_AUTO_FAIL_OPEN").map(String::as_str) == Some("1")
         && parsed.preferred_account().is_none();

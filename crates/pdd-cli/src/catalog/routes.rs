@@ -536,7 +536,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::text("--label"), OptionSpec::flag("--loop"), OptionSpec::flag("--replace"), OptionSpec::flag("--device-auth"), OptionSpec::flag("--no-interpreter"), OptionSpec::text("--with")],
-        forms: &[HelpForm { form: "pdd accounts add [--provider codex|claude|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--no-interpreter] [--with USER|ORG/TEAM[,...]]", description: "Sign in inside an isolated folder and upload the credential bundle to PDD Cloud (Codex enables Prompt Interpreter by default unless --no-interpreter is passed). Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account." }],
+        forms: &[HelpForm { form: "pdd accounts add [--provider codex|claude|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--no-interpreter] [--with USER|ORG/TEAM[,...]]", description: "Sign in inside an isolated folder, encrypt the credential bundle client-side with the PDD Cloud RSA-4096 upload public key, and upload it to PDD Cloud (new Codex seats default to private with Prompt Interpreter disabled). Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -550,7 +550,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::text("--from"), OptionSpec::text("--label"), OptionSpec::flag("--replace"), OptionSpec::flag("--no-interpreter"), OptionSpec::text("--with")],
-        forms: &[HelpForm { form: "pdd accounts import [--provider codex|claude|agy] [--from PATH] [--label NAME] [--replace] [--no-interpreter] [--with USER|ORG/TEAM[,...]]", description: "Import a Codex, Claude, or agy login into PDD Cloud (Codex enables Prompt Interpreter by default unless --no-interpreter is passed). Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account." }],
+        forms: &[HelpForm { form: "pdd accounts import [--provider codex|claude|agy] [--from PATH] [--label NAME] [--replace] [--no-interpreter] [--with USER|ORG/TEAM[,...]]", description: "Import a Claude or agy login into PDD Cloud using client-side encrypted upload (active Codex login import is blocked to prevent refresh-token reuse; use pdd accounts add --provider codex). Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -696,9 +696,9 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         implies: &[],
         passthrough: false,
         topics: &[],
-        operands: &[OperandSpec { name: "mode", ty: OperandType::Choice(&["on", "off"]), optional: false, repeat: false }, OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
-        options: &[OptionSpec::value("--provider", &["codex"]), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd accounts interpreter on|off LABEL [--provider codex] [--json]", description: "Enable or disable Prompt Interpreter use of a Codex account (owner or authorized org admin)." }],
+        operands: &[OperandSpec { name: "seat", ty: OperandType::Text, optional: false, repeat: false }, OperandSpec { name: "mode", ty: OperandType::Text, optional: false, repeat: false }],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd accounts interpreter SEAT disabled|owner_only|pooled [--provider codex|claude|agy] [--json]", description: "Set Prompt Interpreter access for a Codex seat (disabled, owner_only, or pooled; owner only, independent of teammate sharing)." }],
         hidden_forms: &[],
     },
     RouteSpec {

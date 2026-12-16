@@ -1710,7 +1710,7 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
     assert_eq!(on.code, 0, "{}", on.stderr);
     assert!(
         on.stdout.contains(
-            "Prompt Interpreter for \"work-codex\" is ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off work-codex"
+            "Prompt Interpreter for \"work-codex\" is owner_only — PDD can use this subscription for your own Interpreter runs. Teammate sharing was not changed. Disable anytime: pdd accounts interpreter work-codex disabled"
         ),
         "{}",
         on.stdout
@@ -1809,7 +1809,7 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
     for (label, message) in [
         (
             "borrowed",
-            "Only the account owner or an authorized org admin",
+            "Only the account owner can change Prompt Interpreter access. Organization admins cannot change this switch.",
         ),
         ("missing", "Check the label"),
         ("unsupported", "requires a Codex account"),
@@ -1826,7 +1826,7 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         (
             "POST",
             "/v1/accounts/id%2F42/interpreter",
-            json!({"enabled": true}),
+            json!({"runtime_permission": "owner_only", "enabled": true}),
         ),
         ("GET", "/v1/accounts", Value::Null),
         ("GET", "/v1/accounts/id%2F42", Value::Null),
@@ -1838,29 +1838,24 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         (
             "POST",
             "/v1/accounts/id%2F42/interpreter",
-            json!({"enabled": false}),
+            json!({"runtime_permission": "disabled", "enabled": false}),
         ),
         ("GET", "/v1/accounts", Value::Null),
         ("GET", "/v1/accounts/id%2F42", Value::Null),
         ("GET", "/v1/accounts?refresh=true", Value::Null),
         ("GET", "/v1/accounts?refresh=true", Value::Null),
         ("GET", "/v1/accounts", Value::Null),
-        (
-            "POST",
-            "/v1/accounts/borrowed/interpreter",
-            json!({"enabled": true}),
-        ),
         ("GET", "/v1/accounts", Value::Null),
         (
             "POST",
             "/v1/accounts/missing/interpreter",
-            json!({"enabled": true}),
+            json!({"runtime_permission": "owner_only", "enabled": true}),
         ),
         ("GET", "/v1/accounts", Value::Null),
         (
             "POST",
             "/v1/accounts/unsupported/interpreter",
-            json!({"enabled": true}),
+            json!({"runtime_permission": "owner_only", "enabled": true}),
         ),
     ];
     assert_eq!(requests.len(), expected.len());

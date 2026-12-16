@@ -131,6 +131,7 @@ fn interactive_replace_refreshes_the_existing_seat_and_only_sends_new_invites() 
     );
     let cloud = FakeCloud::start(
         move |req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts/upload-public-key") => (200, json!({"enabled": false})),
             ("GET", "/v1/accounts") => (200, json!({"accounts":[account],"pending_invites":[]})),
             ("POST", "/v1/accounts") => (
                 409,
@@ -207,6 +208,7 @@ fn agy_in_place_replacement_retries_setup_approval_and_clears_local_reauth() {
     );
     let cloud = FakeCloud::start(
         move |req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts/upload-public-key") => (200, json!({"enabled": false})),
             ("GET", "/v1/accounts") => (200, json!({"accounts":[account],"pending_invites":[]})),
             ("POST", "/v1/accounts/fixture-agy/credentials") => {
                 if req.body["approve_agy_setup"] == true {
@@ -305,6 +307,7 @@ fn claude_loop_replace_advances_after_first_replacement_and_keeps_repeat_login_o
     let second = seat("fixture-2", json!({"provider":"claude"}));
     let cloud = FakeCloud::start(
         move |req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts/upload-public-key") => (200, json!({"enabled": false})),
             ("GET", "/v1/accounts") => {
                 (200, json!({"accounts":[first,second],"pending_invites":[]}))
             }
@@ -389,6 +392,7 @@ fn agy_add_replace_uses_id_token_email_without_an_explicit_label() {
     );
     let cloud = FakeCloud::start(
         move |req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts/upload-public-key") => (200, json!({"enabled": false})),
             ("GET", "/v1/accounts") => (200, json!({"accounts":[account],"pending_invites":[]})),
             ("POST", "/v1/accounts/fixture-agy-id/credentials") => {
                 (200, json!({"account":account,"replaced":true}))
@@ -438,6 +442,7 @@ fn legacy_agy_recreation_always_reports_the_deleted_seat_after_setup_decisions()
         let account = seat("fixture-agy", json!({"provider":"agy"}));
         let cloud = FakeCloud::start(move |req, _| {
             match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/accounts/upload-public-key") => (200, json!({"enabled": false})),
                 ("GET", "/v1/accounts") => {
                     (200, json!({"accounts":[account],"pending_invites":[]}))
                 }
@@ -512,6 +517,7 @@ fn claude_loop_replace_reuses_the_recreated_account_id_on_legacy_servers() {
     let cloud = FakeCloud::start(move |req, _| {
         let mut current = account.lock().unwrap();
         match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts/upload-public-key") => (200, json!({"enabled": false})),
             ("GET", "/v1/accounts") => (
                 200,
                 json!({
@@ -607,6 +613,7 @@ fn claude_loop_replace_preserves_restored_legacy_shares_on_repeat_login() {
             let mut current = current.lock().unwrap();
             let (id, shares) = &mut *current;
             match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/accounts/upload-public-key") => (200, json!({"enabled": false})),
                 ("GET", "/v1/accounts") if list_refresh_fails && *id != "fixture-old" => {
                     (403, json!({"detail":"Fixture list unavailable"}))
                 }
@@ -708,6 +715,7 @@ fn claude_loop_replace_forgets_the_deleted_legacy_account_after_skip() {
     let uploads = AtomicUsize::new(0);
     let cloud = FakeCloud::start(
         move |req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts/upload-public-key") => (200, json!({"enabled": false})),
             ("GET", "/v1/accounts") => (
                 200,
                 json!({"accounts":[seat("fixture-1", json!({

@@ -469,10 +469,9 @@ fn codex_add_labels_device_auth_replace_and_loop_guard() {
     assert_eq!(next_disambiguated_label("glt", &used, 2), "glt-3");
     assert_eq!(next_disambiguated_label("new", &used, 2), "new");
 
-    // --replace refreshes the owned row in place.
-    let replacement = sb.root.join("replacement.json");
+    // --replace refreshes the owned row in place via fresh isolated add login.
     write_json(
-        &replacement,
+        &auth_dir.join("5.json"),
         &codex_auth("acct_glt_replaced_999", Some("glt-new@promptdriven.ai")),
     );
     let old_id = cloud
@@ -481,21 +480,22 @@ fn codex_add_labels_device_auth_replace_and_loop_guard() {
         .find(|a| a["label"] == "glt")
         .unwrap()["account_id"]
         .clone();
-    let rep = replacement.display().to_string();
     mark_local_account_reauth_required(old_id.as_str().unwrap(), &sb.env, None).unwrap();
     let before = cloud.requests().len();
-    let (code, _) = sb.cli(
-        "accounts.import",
+    let (code, msg) = sb.cli(
+        "accounts.add",
         &[],
         &[
             ("--provider", "codex"),
-            ("--from", &rep),
             ("--label", "glt"),
             ("--replace", ""),
             ("--no-interpreter", ""),
         ],
     );
-    assert_eq!(code, 0, "replace Codex account glt with accounts.import");
+    assert_eq!(
+        code, 0,
+        "replace Codex account glt with accounts.add: {msg}"
+    );
     let glt: Vec<Value> = cloud
         .accounts()
         .into_iter()
@@ -1514,18 +1514,22 @@ fn codex_replacement_with_omitted_interpreter_flag_preserves_the_disabled_settin
         "is_owner": true,
         "interpreter_enabled": false,
     })]);
-    let sb = Sandbox::new(&cloud);
-    write_json(
-        &sb.root.join("auth.json"),
-        &codex_auth("fixture-subject", None),
+    let mut sb = Sandbox::new(&cloud);
+    let auth_body = codex_auth("fixture-subject", None);
+    let fake_codex = sb.bin(
+        "codex",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  mkdir -p \"$CODEX_HOME\"\n  cat <<'EOF' > \"$CODEX_HOME/auth.json\"\n{auth_body}\nEOF\n  exit 0\nfi\nexit 0\n"
+        ),
     );
+    sb.env
+        .insert("PDD_CODEX_BIN".into(), fake_codex.display().to_string());
     let (code, msg) = sb.cli(
-        "accounts.import",
+        "accounts.add",
         &[],
         &[
             ("--provider", "codex"),
             ("--label", "fixture-codex"),
-            ("--from", "auth.json"),
             ("--replace", ""),
         ],
     );

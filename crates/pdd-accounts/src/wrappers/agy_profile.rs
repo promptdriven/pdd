@@ -201,6 +201,7 @@ fn private_agy_path(relative: &Path) -> bool {
         matches!(
             name.as_str(),
             "antigravity-oauth-token"
+                | "oauth_creds.json"
                 | "acp-auth-state.json"
                 | "plugin-secrets.json"
                 | "daemon"
@@ -809,5 +810,45 @@ mod tests {
             profile.child_env(&env)["GIT_CONFIG_GLOBAL"],
             "explicit-git-config"
         );
+    }
+
+    #[test]
+    fn oauth_creds_json_is_excluded_directly_and_via_indirect_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let personal = temp.path().join("personal");
+        let isolated = temp.path().join("session");
+        let gemini = personal.join(".gemini");
+        fs::create_dir_all(&gemini).unwrap();
+        fs::write(
+            gemini.join("oauth_creds.json"),
+            r#"{"refresh_token":"secret"}"#,
+        )
+        .unwrap();
+        fs::write(gemini.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                gemini.join("oauth_creds.json"),
+                gemini.join("indirect-creds-link.json"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                gemini.join("oauth_creds.json"),
+                personal.join("home-creds-link.json"),
+            )
+            .unwrap();
+        }
+
+        let _profile = Profile::stage(&personal, &isolated).unwrap();
+        assert!(isolated.join(".gemini/settings.json").exists());
+        assert!(fs::symlink_metadata(isolated.join(".gemini/oauth_creds.json")).is_err());
+        #[cfg(unix)]
+        {
+            assert!(
+                fs::symlink_metadata(isolated.join(".gemini/indirect-creds-link.json")).is_err()
+            );
+            assert!(fs::symlink_metadata(isolated.join("home-creds-link.json")).is_err());
+        }
     }
 }

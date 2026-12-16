@@ -106,6 +106,7 @@ impl FakeCloud {
         let path = req.path.split('?').next().unwrap_or("");
         let segs: Vec<&str> = path.trim_start_matches("/v1/accounts").split('/').collect();
         match (req.method.as_str(), segs.as_slice()) {
+            ("GET", ["", "upload-public-key"]) => (200, json!({ "enabled": false })),
             ("GET", [""]) => (
                 200,
                 json!({ "accounts": st.accounts, "pending_invites": [] }),

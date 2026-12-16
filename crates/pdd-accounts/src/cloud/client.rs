@@ -677,10 +677,11 @@ pub fn get_cloud_account(
 
 pub fn set_cloud_account_interpreter(
     account_id: &str,
-    enabled: bool,
+    runtime_permission: &str,
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<Value, CloudAccountsError> {
+    let enabled = runtime_permission != "disabled";
     cloud_accounts_request(
         "POST",
         &format!(
@@ -688,7 +689,10 @@ pub fn set_cloud_account_interpreter(
             encode_path_segment(account_id)
         ),
         &CloudRequestOptions {
-            body: Some(&json!({"enabled": enabled})),
+            body: Some(&json!({
+                "runtime_permission": runtime_permission,
+                "enabled": enabled,
+            })),
             cwd,
             env,
             timeout_ms: 20_000,

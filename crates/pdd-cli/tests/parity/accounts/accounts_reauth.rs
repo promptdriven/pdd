@@ -98,6 +98,7 @@ fn a_saved_rejection_after_replacement_cannot_recreate_the_mark() {
     let simulate_offline = Arc::clone(&offline);
     let fx = TableFixture::with_cloud(FakeCloud::start(move |req, _| {
         match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts/upload-public-key") => (200, json!({ "enabled": false })),
             ("POST", "/v1/accounts/replace-seat/credentials") => {
                 (200, json!({ "replaced": true, "account": healthy }))
             }
@@ -240,6 +241,7 @@ fn a_delayed_live_rejection_cannot_undo_same_id_credential_replacement() {
     rejected["last_refresh_error"] = json!("agy_oauth_invalid_grant");
     let fx = TableFixture::with_cloud(FakeCloud::start(move |req, _| {
         match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts/upload-public-key") => (200, json!({"enabled": false})),
             ("GET", "/v1/accounts") => (200, json!({"accounts": [rejected]})),
             ("POST", "/v1/accounts/replace-seat/credentials") => {
                 (200, json!({"replaced": true, "account": healthy}))
