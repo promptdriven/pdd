@@ -243,6 +243,7 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         cache_clear: has_flag(&plan.options, "--cache-clear"),
         details: has_flag(&plan.options, "--details") || has_flag(&plan.options, "--verbose"),
         json: has_flag(&plan.options, "--json"),
+        no_open: has_flag(&plan.options, "--no-open"),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         max_total_calls: opt_u64(&plan.options, "--max-total-calls"),
         timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),

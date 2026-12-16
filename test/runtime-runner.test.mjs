@@ -389,6 +389,78 @@ test('text reports show named criteria before line breaks and at the end of outp
 
 const RUNNER_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime-jit', 'runtime-runner.mjs');
 
+test('host output streams retain the parent TTY flags through criterion and JSON formatting', () => {
+  for (const terminalOutput of [true, false]) {
+    const { stdout, stderr } = buildHostPorts({ terminalOutput });
+    assert.equal(stdout.isTTY, terminalOutput);
+    assert.equal(stderr.isTTY, terminalOutput);
+    for (const json of [true, false]) {
+      assert.equal(namedCriterionOutput({}, {}, json, stdout).isTTY, terminalOutput);
+    }
+  }
+});
+
+test('check JSON exposes requested_model only for explicit internal telemetry', async t => {
+  const clientDir = makeTmp(t);
+  writeFakeClient(clientDir, '2.4.1');
+  writeFileSync(join(clientDir, 'src/runtime/index.mjs'), `
+    export function runCheck(_, { stdout = process.stdout, stderr = process.stderr }) {
+      stderr.write(JSON.stringify([stdout.isTTY, stderr.isTTY]));
+      stdout.write(JSON.stringify({
+        requested_model: 'top',
+        rows: [{ requested_model: 'first', criteria: [{ id: 'a' }] }, { requested_model: 'second' }],
+      }) + '\\n');
+      return 0;
+    }
+  `);
+  for (const [flags, names, telemetry] of [
+    [{}, {}, undefined],
+    [{ '--read': true }, { a: 'red' }, 'true'],
+    [{ '--retry': true }, {}, '1'],
+    [{}, { a: 'red' }, '1'],
+  ]) {
+    const internal = telemetry === '1';
+    const result = await runRunnerSubprocess('check', {
+      clientDir,
+      env: { PDD_INTERNAL_TELEMETRY: telemetry },
+      payload: { options: { '--json': true, ...flags }, criterion_names: names, terminal_output: true },
+    });
+    assert.equal(result.code, 0, result.stderr);
+    const models = value => internal ? { requested_model: value } : {};
+    assert.deepEqual(JSON.parse(result.stdout), {
+      ...models('top'),
+      rows: [{ ...models('first'), criteria: [{ id: names.a ?? 'a' }] }, models('second')],
+    });
+    assert.deepEqual(JSON.parse(result.stderr), [true, true]);
+  }
+});
+
+test('the billing port launches the exact URL only when the parent terminal allows it', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const dir = makeTmp(t);
+  const log = join(dir, 'opened');
+  const opener = join(dir, process.platform === 'darwin' ? 'open' : 'xdg-open');
+  writeFileSync(opener, '#!/bin/sh\nprintf "%s\\n" "$@" >> "$OPEN_LOG"\n', { mode: 0o755 });
+  const env = { PATH: dir, OPEN_LOG: log, PDD_WEB_ORIGIN: 'https://promptdriven.ai' };
+  const billingUrl = 'https://promptdriven.ai/account?tab=billing';
+  const direct = { direct: true };
+  for (const overrides of [
+    { terminalOutput: false },
+    { payloadOptions: { '--json': true } },
+    { payloadOptions: { '--no-open': true } },
+    ...['CI', 'CODEX_THREAD_ID', 'CLAUDECODE', 'PDD_NO_OPEN'].map(name => ({ env: { ...env, [name]: '1' } })),
+  ]) {
+    const ports = buildHostPorts({ env, terminalOutput: true, ...overrides });
+    assert.equal(await ports.openUrl(billingUrl, direct), false);
+  }
+  const ports = buildHostPorts({ env, terminalOutput: true });
+  assert.equal(await ports.openUrl('https://example.org/account?tab=billing', direct), false);
+  assert.equal(existsSync(log), false);
+  assert.equal(await ports.openUrl(billingUrl, direct), true);
+  assert.equal(readFileSync(log, 'utf8'), `${billingUrl}\n`);
+});
+
 function writeLargePayloadFakeClient(dir) {
   mkdirSync(join(dir, 'src', 'runtime'), { recursive: true });
   writeFileSync(
@@ -437,11 +509,12 @@ export function captureSource() {
   );
 }
 
-function runRunnerSubprocess(subcommand, { clientDir, payload, delayReadMs = 0, destroyStdoutOnFirstData = false }) {
+function runRunnerSubprocess(subcommand, { clientDir, payload, env, delayReadMs = 0, destroyStdoutOnFirstData = false }) {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(process.execPath, [RUNNER_PATH, subcommand], {
       env: {
         ...process.env,
+        ...env,
         PDD_RUNTIME_CLIENT_PATH: clientDir,
         PDD_RUNTIME_PAYLOAD: JSON.stringify(payload),
       },
