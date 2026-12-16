@@ -1,11 +1,11 @@
 # PDD to Runtime seam
 
-Finds or updates the managed `@promptdriven/runtime-client` package, prepares the local runner bundle, and runs hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd call`, `pdd lint --remote`, `pdd jobs`, and `pdd mcp`) with PDD's local checks attached.
+Finds or updates the managed `@promptdriven/runtime-client` package, prepares the local runner bundle, and runs hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd jobs`, and `pdd mcp`) with PDD's local checks attached.
 
 Hosted commands send repository prompts and scenarios over the network with the caller's GitHub token. Without one checked bridge, a bad override, plain HTTP address, or broken sign-in could expose credentials, run a stale client build, or hide why a run stopped.
 
 **In short**
-- Starts when a person runs a hosted command (`pdd test`, `pdd run`, `pdd call`, `pdd lint --remote`, `pdd jobs`, or `pdd mcp`), or refreshes `@promptdriven/runtime-client`.
+- Starts when a person runs a hosted command (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd jobs`, or `pdd mcp`), or refreshes `@promptdriven/runtime-client`.
 - Limits: HTTPS only outside loopback (`127.0.0.1`, `localhost`, `[::1]`), exit codes `0` to `5`, and read-only home fallback outside the repository.
 - When it says no: it stops before starting Node or touching the network, or returns the exact exit code (`2` for bad flags, `5` when `gh` sign-in or the service is unavailable).
 
@@ -21,7 +21,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 | `resolve_runtime_client` | `{ env, package_root?, current_exe?, offline: bool }` | [RuntimeBinding](../../contracts/cli.md#runtimebinding) | `runtime_client_missing`, `invalid_override` | `fs.stat`, `npm.install` |
 | `plan_background_refresh` | `{ installed: text, now: int, marker?: text, disabled?: bool, header?: text, versions?: text[], writable?: bool }` | `{ probe: bool, marker: text or null, target: text or null, wait: bool, stderr: text }` | — | — |
 | `resolve_runtime_runner` | `{ env, package_root?, current_exe? }` | `{ runner_path: text, materialized: bool }` | `runner_missing` | `fs.stat`, `fs.write` |
-| `run_runtime_command` | `{ command: "test" \| "run" \| "call" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.preflight_authored_suites`, `story-test-plan.plan`, `story-test-plan.summarize`, `agent-timing-sync.sync_agent_turns` |
+| `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.preflight_authored_suites`, `story-test-plan.plan`, `story-test-plan.summarize`, `agent-timing-sync.sync_agent_turns` |
 | `plan_headless_call` | `{ target: text, operation: text, input_json?: text, input_file?: text, stdin?: bool, prompt?: text, fresh?: bool, new_session?: bool, max_calls?: int, json?: bool, quiet?: bool }` | `{ ok: bool, input_source?: text, prompt?: text, fresh?: bool, new_session?: bool, json?: bool, quiet?: bool, error_code?: text, exit_code: int }` | — | — |
 | `classify_plain_ui_serve` | `{ has_app_map: bool, has_http_routes: bool, has_surfaces: bool, has_ui_render: bool, has_ui_controls: bool }` | `{ mode: "plain_ui" \| "delegate" }` | — | — |
 | `runtime_origin` | `{ env }` | `{ valid: bool, origin: text }` | `invalid_origin` | — |
@@ -133,7 +133,7 @@ For example: `http://127.0.0.1:8787` returns `valid: true`, while `http://stagin
 
 ### `run_runtime_command`
 
-Delegates one hosted command (`test`, `run`, `call`, `lint`, `jobs`, or `mcp`) through the resolved runner with PDD's local host ports attached.
+Delegates one hosted command (`test`, `run`, `lint`, `jobs`, or `mcp`) through the resolved runner with PDD's local host ports attached.
 
 **Flags are checked before starting Node or touching the network. A passing explicitly selected test file exits `0` when its Story has complete planned coverage, even when the Story is still partial.**
 
@@ -155,7 +155,7 @@ When `try_save_case` saves a check for an established Story, it writes grouped S
 - `--lf` with `--fresh` or `--cache-clear` exits `2` before Node starts, because clearing the cache would drop `--lf` without a word.
 - `--retry-unresolved` exits `2` before Node starts, because the runtime client would run every Story again.
 - `--serve PORT` accepts `0` to `65535` and forwards the port as text, so `"0"` asks for a free port. A bare `--serve` forwards `true`, and the runtime client then uses `8080`. When the target is a plain-prose UI Story or `.prompt.md` with no named HTTP routes, no surface registry, and no Screen app map, the runner serves the UI locally on `http://127.0.0.1:<port>` using the open Try session's `render` and `handle_event` operations so Playwright and `pdd test --screen` can drive live DOM transitions without a bespoke HTTP bridge. The local UI server binds only to `127.0.0.1`, enforces `Host` and `Origin` checks (honoring `--allow-origins`, `--trust-proxy`, `--serve-token`, and `--serve-header`), serves the rendered HTML at `GET /`, serves the interactive event bridge at `GET /__pdd/ui/bridge.js`, handles interactive clicks, form submissions, links, and keys via serialized `POST /__pdd/ui/event`, exposes read-only `GET /__pdd/ui/state` and `POST /__pdd/ui/reset`, and keeps private hosted session URLs out of stdout, stderr, and HTTP responses.
-- `pdd call <STORY|PROMPT.md> <operation>` reuses (or opens with `--new`) the target's Try session without opening a browser or printing private hosted session URLs, resolves the operation (using `--prompt REL_PATH` when multiple prompts in a Story share an operation name), calls `runDoorCall` with the parsed JSON input (default `{}`) and optional `fresh: true` (`--fresh`), and prints the result. In `--json` mode, stdout receives one JSON object (`{"ok": true, "result": ...}` on exit `0` or `{"ok": false, "error": ...}` on non-zero exit), and both stdout and stderr stay free of private session URLs and tokens. Program refusals exit `1`, invalid input/flags exit `2`, unknown outcomes exit `3`, preflight or target refusals exit `4`, and auth or runtime unavailability exits `5`.
+- `pdd run <STORY|PROMPT.md> --call <operation>` (and shorthand `pdd <STORY|PROMPT.md> --call <operation>`) reuses (or opens with `--new`) the target's session without opening a browser or printing private hosted session URLs, resolves the operation (using `--prompt REL_PATH` when multiple prompts in a Story share an operation name), calls `runDoorCall` with the parsed JSON input (default `{}`) and optional `fresh: true` (`--fresh`), and prints the result. In `--json` mode, stdout receives one JSON object (`{"ok": true, "result": ...}` on exit `0` or `{"ok": false, "error": ...}` on non-zero exit), and both stdout and stderr stay free of private session URLs and tokens. Program refusals exit `1`, invalid input/flags exit `2`, unknown outcomes exit `3`, preflight or target refusals exit `4`, and auth or runtime unavailability exits `5`.
 - The bridge leaves out `--no-open` only when the runtime client runs the prompt as a direct program: the first word is a `.prompt.md` file, and program arguments, `--show-data`, `-q`, or `--quiet` follow. The runtime client refuses `--no-open` there. A `--data FILE` run with no program arguments keeps the person's `--no-open`, because the runtime client may open it as a browser session. For example: `pdd run --data world.json prompts/app.prompt.md --no-open` keeps `--no-open`, while `pdd run --no-open prompts/calc.prompt.md add 1 2` leaves it out.
 
 When `~/.pdd/runtime` is read-only in a sandbox, the bridge falls back to a private temporary state folder outside the repository. When an explicit `PDD_STATE_DIR` is unwritable, it exits with code `2`.
@@ -180,7 +180,7 @@ For example: Maya runs `pdd test --json` while signed out of `gh`. The bridge pr
 
 ### `plan_headless_call`
 
-Validates the arguments for one headless `pdd call` invocation before starting Node or touching the network, and returns `{ ok, input_source?, prompt?, fresh?, new_session?, json?, quiet?, error_code?, exit_code }`.
+Validates the arguments for one headless `pdd run --call` invocation before starting Node or touching the network, and returns `{ ok, input_source?, prompt?, fresh?, new_session?, json?, quiet?, error_code?, exit_code }`.
 
 **Check target, operation, input source exclusivity, prompt path, and call budget before any file or network access.**
 

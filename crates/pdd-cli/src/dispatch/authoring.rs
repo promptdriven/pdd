@@ -1099,7 +1099,48 @@ fn select_tests_affected_by_paths(
         .collect()
 }
 
+const CALL_ONLY_TRY_FLAGS: &[&str] = &["--input", "--input-file", "--stdin", "--prompt", "--json"];
+
+const CALL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
+    "--serve",
+    "--allow-origins",
+    "--trust-proxy",
+    "--serve-token",
+    "--serve-header",
+    "--stop",
+    "--save-last",
+    "--page",
+    "--cli",
+    "--shell",
+    "--live-local",
+    "--command-manifest",
+    "--allow-live-writes",
+    "--product",
+    "--parts",
+    "--journey",
+    "--tab",
+    "--maintenance-timeout",
+    "--fail-fast",
+    "--no-open",
+    "--direct",
+    "--no-wait",
+    "--data",
+    "--show-data",
+];
+
 pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    if plan.options.contains_key("--call") {
+        return dispatch_try_call(plan, opts);
+    }
+    for flag in CALL_ONLY_TRY_FLAGS {
+        if plan.options.contains_key(*flag) {
+            write_stderr_safe(&format!(
+                "{flag} on pdd run requires --call <operation>. Run pdd run --help.\n"
+            ));
+            return 2;
+        }
+    }
+
     let live_local = match validate_live_local_plan(plan, opts.cwd, false) {
         Ok(ll) => ll,
         Err(code) => return code,
@@ -1136,11 +1177,27 @@ fn emit_call_input_error(json: bool, code: &str, message: &str) -> i32 {
     2
 }
 
-pub(crate) fn dispatch_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+fn dispatch_try_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let json = has_flag(&plan.options, "--json");
     let quiet = has_flag(&plan.options, "--quiet") || has_flag(&plan.options, "-q");
+    for flag in CALL_INCOMPATIBLE_TRY_FLAGS {
+        if plan.options.contains_key(*flag) {
+            return emit_call_input_error(
+                json,
+                "incompatible_options",
+                &format!("{flag} cannot be combined with --call. Run pdd run --help."),
+            );
+        }
+    }
+    if plan.operands.len() > 1 {
+        return emit_call_input_error(
+            json,
+            "unexpected_arguments",
+            "pdd run --call accepts one <STORY|PROMPT.md> target (pass arguments via --input, --input-file, or --stdin).",
+        );
+    }
     let target = plan.operands.first().map(String::as_str).unwrap_or("");
-    let operation = plan.operands.get(1).map(String::as_str).unwrap_or("");
+    let operation = opt_str(&plan.options, "--call").unwrap_or("");
     let input_json = opt_str(&plan.options, "--input");
     let input_file = opt_str(&plan.options, "--input-file");
     let stdin_flag = has_flag(&plan.options, "--stdin");
@@ -1166,7 +1223,7 @@ pub(crate) fn dispatch_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         let code = checked.error_code.as_deref().unwrap_or("invalid_input");
         let message = match code {
             "missing_target_or_operation" => {
-                "pdd call requires <STORY|PROMPT.md> and <operation>. Run pdd call --help."
+                "pdd run --call requires <STORY|PROMPT.md> and --call <operation>. Run pdd run --help."
             }
             "conflicting_input_sources" => {
                 "Choose at most one of --input, --input-file, or --stdin."
@@ -1175,7 +1232,7 @@ pub(crate) fn dispatch_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 "--prompt must be a clean repository-relative path without '..' segments."
             }
             "invalid_max_calls" => "--max-calls must be an integer from 1 to 1000.",
-            _ => "Invalid arguments for pdd call. Run pdd call --help.",
+            _ => "Invalid arguments for pdd run --call. Run pdd run --help.",
         };
         return emit_call_input_error(json, code, message);
     }

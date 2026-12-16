@@ -17,8 +17,8 @@ pub use crate::dispatch::authoring::{
     build_lint_remote_check_options, build_test_check_options, build_try_options,
 };
 use crate::dispatch::authoring::{
-    dispatch_call, dispatch_draw, dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status,
-    dispatch_test, dispatch_try, dispatch_vector_export,
+    dispatch_draw, dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test,
+    dispatch_try, dispatch_vector_export,
 };
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
 use crate::dispatch::ecosystem::{
@@ -86,7 +86,6 @@ const LEGACY_UPDATE_HANDOFF_ROUTES: &[&str] = &[
     "autopilot",
     "runtime-check",
     "runtime-try",
-    "runtime-call",
     "mcp",
     "version",
     "version-detailed",
@@ -181,7 +180,6 @@ const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "draw",
     "prove",
     "vector-export",
-    "runtime-call",
     "mcp",
     "setup",
     "install",
@@ -721,7 +719,6 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }),
         "jit" => dispatch_jit(&plan, opts),
         "runtime-try" => dispatch_try(&plan, opts),
-        "runtime-call" => dispatch_call(&plan, opts),
         "runtime-jobs" => dispatch_jobs(opts),
         "mcp" => dispatch_mcp(opts),
         "setup" => dispatch_setup(&plan, opts),
@@ -740,11 +737,13 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     };
 
-    let quiet_direct = matches!(plan.local.as_str(), "runtime-try" | "runtime-call")
-        && (plan
-            .options
-            .get("--quiet")
-            .is_some_and(OptionValue::is_flag)
+    let call_mode = plan.local == "runtime-try" && plan.options.contains_key("--call");
+    let quiet_direct = plan.local == "runtime-try"
+        && (call_mode
+            || plan
+                .options
+                .get("--quiet")
+                .is_some_and(OptionValue::is_flag)
             || plan.options.get("-q").is_some_and(OptionValue::is_flag));
     let quiet_accounts = plan.local == "accounts"
         && (plan

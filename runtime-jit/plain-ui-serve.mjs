@@ -9,6 +9,7 @@ import {
   redactHostedOutput,
   redactHostedString,
   resolveCanonicalPromptEntry,
+  sanitizePublicUsage,
 } from './headless-call.mjs';
 
 const MAX_REQUEST_BODY_BYTES = 1_048_576;
@@ -473,7 +474,8 @@ export async function createPlainUiHttpServer({
     } else {
       throw Object.assign(new Error('The prompt render operation did not return HTML.'), { httpStatus: 502 });
     }
-    return { html: lastHtml, state: currentState, usage: answer?.usage ?? null };
+    const cleanUsage = sanitizePublicUsage(answer?.usage) ?? null;
+    return { html: lastHtml, state: currentState, usage: cleanUsage };
   }
 
   async function dispatchUiEvent(event) {
@@ -499,7 +501,8 @@ export async function createPlainUiHttpServer({
     } else if (typeof result === 'string') {
       lastHtml = result;
     }
-    return { html: lastHtml, state: currentState, usage: answer?.usage ?? null };
+    const cleanUsage = sanitizePublicUsage(answer?.usage) ?? null;
+    return { html: lastHtml, state: currentState, usage: cleanUsage };
   }
 
   const server = createServer(async (req, res) => {
@@ -664,8 +667,10 @@ export async function createPlainUiHttpServer({
       }
 
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/') {
-        const doReset = url.searchParams.get('reset') === '1';
-        const doRefresh = url.searchParams.get('refresh') === '1';
+        const fetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+        const allowQueryMutations = fetchSite !== 'cross-site';
+        const doReset = allowQueryMutations && url.searchParams.get('reset') === '1';
+        const doRefresh = allowQueryMutations && url.searchParams.get('refresh') === '1';
         const html = await enqueue(async () => {
           if (doReset) {
             currentState = {};
@@ -806,7 +811,9 @@ export async function maybeServePlainUiTry({ mod, located, payload = {}, ports, 
       secrets,
     });
   } catch (error) {
-    const msg = redactHostedString(String(error?.message || error), secrets);
+    const msg = redactHostedString(String(error?.message || error), secrets, {
+      origin: env.PDD_RUNTIME_URL?.trim() || null,
+    });
     (ports.stderr ?? process.stderr).write(`${msg}\n`);
     return [1, 2, 3, 4, 5].includes(error?.exitCode) ? error.exitCode : 5;
   }
@@ -854,13 +861,16 @@ export async function maybeServePlainUiTry({ mod, located, payload = {}, ports, 
       return mod.runDoorCall(
         {
           root: session.root,
-          programEntry: session.entry,
           origin: session.record.origin,
           sessionId: session.record.id,
           login: session.record.login,
           prompt: promptPath,
           operation: opName,
           allowServerProgramError: true,
+          ...(session.record.prompt_hashes ? { promptHashes: session.record.prompt_hashes } : {}),
+          ...(session.record.effective_prompt_hashes
+            ? { effectivePromptHashes: session.record.effective_prompt_hashes }
+            : {}),
           ...(effectiveFresh ? { fresh: true } : {}),
         },
         input,
@@ -914,7 +924,9 @@ export async function maybeServePlainUiTry({ mod, located, payload = {}, ports, 
   } catch (error) {
     const msg = error?.code === 'EADDRINUSE'
       ? `port ${serveConfig.port} is in use by another program.`
-      : redactHostedString(String(error?.message || error), secrets);
+      : redactHostedString(String(error?.message || error), secrets, {
+        origin: session?.record?.origin ?? env.PDD_RUNTIME_URL?.trim() ?? null,
+      });
     (ports.stderr ?? process.stderr).write(`pdd: ${msg}\n`);
     return 5;
   } finally {

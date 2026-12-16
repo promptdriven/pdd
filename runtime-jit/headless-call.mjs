@@ -5,8 +5,8 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 
-const PDD_HOSTED_SESSION_URL_RE = /https?:\/\/[^/\s"'`<>]*promptdriven\.ai(?::\d+)?\/(?:t|r)\/[^\s"'`<>]+/gi;
-const ANY_TRY_LINK_RE = /https?:\/\/[^\s"'`<>]+\/(?:t|r)\/[^\s"'`<>]+/gi;
+const PDD_HOSTED_SESSION_URL_RE = /https?:\/\/[^/\s"'`<>]*promptdriven\.ai(?::\d+)?\/(?:s|t|r)\/[^\s"'`<>]+/gi;
+const ANY_TRY_LINK_RE = /https?:\/\/[^/\s"'`<>]+\/(?:s|t|r)\/[^\s"'`<>]+/gi;
 const QUERY_TOKEN_RE = /([?&#](?:token|session_token|access_token)=)[^&\s"'`<>#]+/gi;
 const BEARER_RE = /\b(Bearer\s+)[^\s"'`<>]+/gi;
 const GH_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,})\b/g;
@@ -23,7 +23,7 @@ function originSessionRegex(origin) {
   if (typeof origin !== 'string' || !origin.trim()) return null;
   try {
     const cleanOrigin = new URL(origin.trim()).origin;
-    return new RegExp(`${escapeRegExp(cleanOrigin)}\\/(?:t|r)\\/[^\\s"'` + '`' + `<>]+`, 'gi');
+    return new RegExp(`${escapeRegExp(cleanOrigin)}\\/(?:s|t|r)\\/[^\\s"'` + '`' + `<>]+`, 'gi');
   } catch {
     return null;
   }
@@ -59,6 +59,30 @@ export function redactHostedOutput(value, secrets = [], opts = {}) {
     return out;
   }
   return value;
+}
+
+const PUBLIC_USAGE_KEYS = [
+  'calls',
+  'remaining',
+  'cap',
+  'used',
+  'seconds',
+  'input_tokens',
+  'cached_input_tokens',
+  'output_tokens',
+  'cached_input_share',
+];
+
+export function sanitizePublicUsage(usage, env = process.env) {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined;
+  if (env?.PDD_INTERNAL_TELEMETRY === '1') return usage;
+  const out = {};
+  for (const key of PUBLIC_USAGE_KEYS) {
+    if (Object.hasOwn(usage, key) && usage[key] !== undefined && usage[key] !== null) {
+      out[key] = usage[key];
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 export function normalizeRelativePromptPath(raw) {
@@ -138,6 +162,30 @@ export function readProgramSessionRecord(realRoot, entryRel, env = process.env) 
   return null;
 }
 
+function isConfirmedProgramTryReceipt(stateDir, recordId) {
+  if (!stateDir || !recordId) return false;
+  const receiptPath = join(stateDir, 'tries', `${recordId}.json`);
+  if (!existsSync(receiptPath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(receiptPath, 'utf8'));
+    const sessionState = parsed?.session_state ?? parsed?.result?.session?.state;
+    return parsed?.state === 'passed' && (sessionState === 'running' || sessionState === 'paused');
+  } catch {
+    return false;
+  }
+}
+
+function programEntryMatchesSavedHash(realRoot, entryRel, record) {
+  const savedHash = record?.prompt_hashes?.[entryRel];
+  if (typeof savedHash !== 'string' || !savedHash) return false;
+  try {
+    const currentHash = createHash('sha256').update(readFileSync(join(realRoot, entryRel))).digest('hex');
+    return currentHash === savedHash;
+  } catch {
+    return false;
+  }
+}
+
 export function createSilentPorts(ports, secrets) {
   const capturedOut = [];
   const capturedErr = [];
@@ -190,13 +238,15 @@ export function resolveCanonicalPromptEntry(cwd, realRoot, target) {
   const trimmed = String(target ?? '').trim();
   if (!trimmed.endsWith('.prompt.md')) return null;
   const candidate = resolve(cwd, trimmed);
-  const rel = relative(realRoot, candidate).split(sep).join('/');
-  if (!rel || rel.startsWith('../') || rel === '..') return null;
+  let realCandidate;
   try {
-    if (!statSync(candidate).isFile()) return null;
+    realCandidate = realpathSync(candidate);
+    if (!statSync(realCandidate).isFile()) return null;
   } catch {
     return null;
   }
+  const rel = relative(realRoot, realCandidate).split(sep).join('/');
+  if (!rel || rel.startsWith('../') || rel === '..') return null;
   return rel;
 }
 
@@ -290,21 +340,44 @@ export async function openOrReuseTargetSession({
   };
   const promptEntry = resolveCanonicalPromptEntry(cwd, realRoot, target);
   if (promptEntry) {
+    const prior = readProgramSessionRecord(realRoot, promptEntry, env);
+    if (
+      !newSession
+      && prior
+      && programEntryMatchesSavedHash(realRoot, promptEntry, prior.record)
+      && isConfirmedProgramTryReceipt(prior.stateDir, prior.record.id)
+    ) {
+      return {
+        kind: 'program',
+        root: realRoot,
+        entry: promptEntry,
+        record: prior.record,
+        stateDir: prior.stateDir,
+        silentPorts,
+        getCapturedText,
+      };
+    }
     const tryOpts = {
       '--page': true,
       '--no-open': true,
       '--no-wait': true,
-      ...(newSession ? { '--new': true } : {}),
+      ...(newSession || (prior && !programEntryMatchesSavedHash(realRoot, promptEntry, prior.record))
+        ? { '--new': true }
+        : {}),
       ...(maxCalls !== undefined && maxCalls !== null ? { '--max-calls': maxCalls } : {}),
     };
     const code = await mod.runTry({ cwd, words: [promptEntry], options: tryOpts, client }, silentPorts);
-    if (code !== 0) {
+    const found = readProgramSessionRecord(realRoot, promptEntry, env);
+    const confirmedAfterPostStartupCheck = code === 3
+      && found
+      && isConfirmedProgramTryReceipt(found.stateDir, found.record.id)
+      && (!prior || found.record.id !== prior.record.id || programEntryMatchesSavedHash(realRoot, promptEntry, found.record));
+    if (code !== 0 && !confirmedAfterPostStartupCheck) {
       const detail = getCapturedText() || `Could not open a Try session for ${promptEntry}.`;
       const err = new Error(detail);
       err.exitCode = [1, 2, 3, 4, 5].includes(code) ? code : 5;
       throw err;
     }
-    const found = readProgramSessionRecord(realRoot, promptEntry, env);
     if (!found) {
       const err = new Error(`No saved program session was found for ${promptEntry}.`);
       err.exitCode = 5;
@@ -426,7 +499,7 @@ export async function runHeadlessCall({
       stderr,
       exitCode: plan.exit_code,
       code: plan.error_code,
-      message: `Invalid pdd call arguments (${plan.error_code}).`,
+      message: `Invalid pdd run --call arguments (${plan.error_code}).`,
       secrets,
       origin: activeOrigin,
     });
@@ -468,13 +541,14 @@ export async function runHeadlessCall({
       resolvedPrompt = promptOverride ?? session.entry;
       descriptor = {
         root: session.root,
-        programEntry: session.entry,
         origin: session.record.origin,
         sessionId: session.record.id,
         login: session.record.login,
         prompt: resolvedPrompt,
         operation,
         allowServerProgramError: true,
+        ...(session.record.prompt_hashes ? { promptHashes: session.record.prompt_hashes } : {}),
+        ...(session.record.effective_prompt_hashes ? { effectivePromptHashes: session.record.effective_prompt_hashes } : {}),
         ...(fresh ? { fresh: true } : {}),
         ...(maxCalls !== undefined ? { maxCalls } : {}),
       };
@@ -494,6 +568,7 @@ export async function runHeadlessCall({
           code: 'unknown_operation',
           message: `Operation "${operation}"${promptOverride ? ` in "${promptOverride}"` : ''} was not found in "${target}". Available: ${available}.`,
           secrets,
+          origin: activeOrigin,
         });
       }
       if (matches.length > 1) {
@@ -506,6 +581,7 @@ export async function runHeadlessCall({
           code: 'ambiguous_operation',
           message: `Operation "${operation}" matches multiple prompts (${prompts}). Pass --prompt REL_PATH to choose one.`,
           secrets,
+          origin: activeOrigin,
         });
       }
       const entry = matches[0];
@@ -530,7 +606,8 @@ export async function runHeadlessCall({
     const confirmed = await mod.runDoorCall(descriptor, input, session.silentPorts, secrets);
     const isProgramError = confirmed?.error !== undefined && confirmed?.error !== null;
     const redactOpts = { origin: activeOrigin };
-    const cleanUsage = confirmed?.usage ? redactHostedOutput(confirmed.usage, secrets, redactOpts) : undefined;
+    const publicUsage = sanitizePublicUsage(confirmed?.usage, env);
+    const cleanUsage = publicUsage ? redactHostedOutput(publicUsage, secrets, redactOpts) : undefined;
     const runId = confirmed?.id ? redactHostedString(String(confirmed.id), secrets, redactOpts) : undefined;
 
     if (isProgramError) {

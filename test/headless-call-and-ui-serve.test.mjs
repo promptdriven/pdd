@@ -8,6 +8,7 @@ import {
   redactHostedOutput,
   redactHostedString,
   runHeadlessCall,
+  sanitizePublicUsage,
 } from '../runtime-jit/headless-call.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -87,6 +88,7 @@ test('redactHostedOutput strips hosted session URLs, tokens, and explicit secret
       'Bearer tok_abc_9999999',
       'ghp_1234567890abcdef1234567890',
       'https://runtime.promptdriven.ai/r/rep_abcdef123456',
+      'https://runtime.promptdriven.ai/s/sess_zyxwvut987654/',
       'custom-secret-value',
     ],
   };
@@ -97,6 +99,7 @@ test('redactHostedOutput strips hosted session URLs, tokens, and explicit secret
   assert.doesNotMatch(serialized, /tok_abc_9999999/);
   assert.doesNotMatch(serialized, /ghp_1234567890/);
   assert.doesNotMatch(serialized, /rep_abcdef123456/);
+  assert.doesNotMatch(serialized, /sess_zyxwvut987654/);
   assert.doesNotMatch(serialized, /custom-secret-value/);
   assert.equal(redacted.businessPath, '/r/releases2024');
   assert.equal(redacted.businessUrl, 'https://example.com/t/topic-12345');
@@ -104,6 +107,38 @@ test('redactHostedOutput strips hosted session URLs, tokens, and explicit secret
     redactHostedString('visit https://runtime.promptdriven.ai/t/abcdef1234567890 now'),
     'visit [redacted-session-url] now',
   );
+  assert.equal(
+    redactHostedString('visit https://runtime.promptdriven.ai/s/abcdef1234567890/ now'),
+    'visit [redacted-session-url] now',
+  );
+});
+
+test('sanitizePublicUsage drops internal model telemetry while keeping public call counters', () => {
+  const raw = {
+    calls: 1,
+    remaining: 399,
+    cap: 400,
+    used: 1,
+    input_tokens: 1000,
+    output_tokens: 50,
+    actual_model: 'internal-model-x',
+    requested_model: 'internal-model-x',
+    usage_ledger: {
+      actual_model: 'internal-model-x',
+      call_records: [{ provider: 'internal-provider', actual_model: 'internal-model-x' }],
+    },
+  };
+  const cleaned = sanitizePublicUsage(raw, {});
+  assert.deepEqual(cleaned, {
+    calls: 1,
+    remaining: 399,
+    cap: 400,
+    used: 1,
+    input_tokens: 1000,
+    output_tokens: 50,
+  });
+  const internal = sanitizePublicUsage(raw, { PDD_INTERNAL_TELEMETRY: '1' });
+  assert.equal(internal.actual_model, 'internal-model-x');
 });
 
 test('runtime-runner call --json emits valid JSON envelope on early main() rejection', () => {
