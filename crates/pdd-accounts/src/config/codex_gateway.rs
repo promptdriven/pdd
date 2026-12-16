@@ -902,7 +902,7 @@ pub fn build_gateway_auth_json(
         "tokens": {
             "id_token": build_synthetic_gateway_id_token(plan_type),
             "access_token": grant_token,
-            "refresh_token": "",
+            "refresh_token": grant_token,
             "account_id": "acct_pdd_gateway",
         },
         "last_refresh": iso_from_epoch_ms(now_ms.unwrap_or_else(now_epoch_ms)),
@@ -1682,5 +1682,20 @@ mod tests {
             let joined = args.join(" ");
             assert!(!joined.contains("OPENAI_API_KEY"));
         }
+    }
+
+    #[test]
+    fn gateway_auth_json_populates_synthetic_grant_as_refresh_token() {
+        let grant = "pddg_lse_refresh_test_token";
+        let auth = build_gateway_auth_json(grant, Some("pro"), Some(1_750_000_000_000));
+        assert_eq!(
+            auth.pointer("/tokens/access_token").and_then(Value::as_str),
+            Some(grant)
+        );
+        assert_eq!(
+            auth.pointer("/tokens/refresh_token")
+                .and_then(Value::as_str),
+            Some(grant)
+        );
     }
 }

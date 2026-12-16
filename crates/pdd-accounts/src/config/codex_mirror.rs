@@ -805,17 +805,21 @@ fn rewrite_toml_quoted_strings(source: &str, replacements: &[(String, String)]) 
             out.push_str(&source[start..i]);
             continue;
         }
-        if source[i..].starts_with("\"\"\"") {
+        if bytes[i..].starts_with(b"\"\"\"") {
             out.push_str("\"\"\"");
             i += 3;
             let start = i;
             let mut closed = false;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
+                    // Advance past ASCII backslash and the full next UTF-8 codepoint.
+                    i += 1;
+                    if i < bytes.len() {
+                        i += source[i..].chars().next().map_or(0, char::len_utf8);
+                    }
                     continue;
                 }
-                if source[i..].starts_with("\"\"\"") {
+                if bytes[i..].starts_with(b"\"\"\"") {
                     let mut end = i;
                     while end + 3 < bytes.len() && bytes[end + 3] == b'"' && end - i < 2 {
                         end += 1;
@@ -836,7 +840,7 @@ fn rewrite_toml_quoted_strings(source: &str, replacements: &[(String, String)]) 
             }
             continue;
         }
-        if source[i..].starts_with("'''") {
+        if bytes[i..].starts_with(b"'''") {
             out.push_str("'''");
             i += 3;
             let start = i;
@@ -868,7 +872,11 @@ fn rewrite_toml_quoted_strings(source: &str, replacements: &[(String, String)]) 
             let mut closed = false;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
+                    // Advance past ASCII backslash and the full next UTF-8 codepoint.
+                    i += 1;
+                    if i < bytes.len() {
+                        i += source[i..].chars().next().map_or(0, char::len_utf8);
+                    }
                     continue;
                 }
                 if bytes[i] == b'"' {
@@ -1274,5 +1282,59 @@ mod windows_toml_normalization_tests {
             .is_none(),
             "apostrophe in single-quoted literal path must trigger clean serializer fallback"
         );
+    }
+
+    #[test]
+    fn surgically_normalize_codex_toml_handles_non_ascii_utf8_and_multiline_strings() {
+        let env = BTreeMap::new();
+        let resolved_user = Path::new(r"C:\temp\user\.codex");
+        let prefixes = vec![
+            r"C:\runtime\pdd-codex".to_string(),
+            "C:/runtime/pdd-codex".to_string(),
+        ];
+        let mut expected_dest = resolved_user.to_path_buf();
+        expected_dest.push("plugins");
+        expected_dest.push("demo");
+        let expected_str = expected_dest.to_string_lossy().into_owned();
+
+        // Includes non-ASCII UTF-8 (accented, em-dash, emoji, CJK) inside """...""" and '''...''',
+        // a multiline backslash line-ending continuation, and Windows paths inside both multiline forms.
+        let src = concat!(
+            "# comment with UTF-8: café — 🚀 日本語\n",
+            "developer_instructions = \"\"\"\n",
+            "Always keep café — 🚀 日本語 intact \\\n",
+            "across lines.\n",
+            "\"\"\"\n",
+            "notes = '''\n",
+            "Literal café — 🚀 日本語 block\n",
+            "'''\n",
+            "[marketplaces.multi_basic]\n",
+            "source = \"\"\"C:/runtime/pdd-codex/plugins/demo\"\"\"\n",
+            "[marketplaces.multi_lit]\n",
+            "source = '''C:\\runtime\\pdd-codex\\plugins\\demo'''\n",
+        );
+        let parsed = parse_codex_toml_quiet(Some(src)).unwrap();
+        let mut expected_next = parsed.clone();
+        expected_next["marketplaces"]["multi_basic"]["source"] =
+            Value::String(expected_str.clone());
+        expected_next["marketplaces"]["multi_lit"]["source"] = Value::String(expected_str);
+
+        let rewritten = surgically_normalize_codex_toml(
+            src,
+            &parsed,
+            &expected_next,
+            resolved_user,
+            &prefixes,
+            &env,
+        )
+        .expect("multiline UTF-8 TOML should normalize cleanly without panic");
+        assert!(rewritten.contains("café — 🚀 日本語"), "{rewritten}");
+        let reparsed = parse_codex_toml_quiet(Some(&rewritten)).unwrap();
+        assert_eq!(reparsed, expected_next);
+
+        // Edge case: pathological backslash immediately before multi-byte UTF-8 inside """ and " must never panic.
+        let escaped_non_ascii = "a = \"\"\"\\é\"\"\"\nb = \"\\é\"\n";
+        let untouched = rewrite_toml_quoted_strings(escaped_non_ascii, &[]);
+        assert_eq!(untouched, escaped_non_ascii);
     }
 }

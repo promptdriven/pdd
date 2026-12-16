@@ -87,12 +87,13 @@ pub(super) fn heartbeat_seat_updates(
         .get("account")
         .filter(|value| value.is_object())
         .unwrap_or(reply);
-    let nonblank = |key| {
-        seat.get(key)
+    fn nonblank_in<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+        obj.get(key)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-    };
+    }
+    let nonblank = |key| nonblank_in(seat, key).or_else(|| nonblank_in(reply, key));
     let next_id = nonblank("account_id");
     let previous_id = previous_id.map(str::trim).filter(|s| !s.is_empty());
     let switched = matches!((next_id, previous_id), (Some(next), Some(prev)) if next != prev);
@@ -100,16 +101,17 @@ pub(super) fn heartbeat_seat_updates(
     if let Some(id) = next_id {
         updates.insert("account_id".into(), Value::String(id.into()));
     }
-    let owner = seat.get("is_owner").and_then(Value::as_bool).or_else(|| {
-        seat.get("shared")
-            .and_then(Value::as_bool)
-            .map(|shared| !shared)
-    });
+    let owner_in = |obj: &Value| {
+        obj.get("is_owner").and_then(Value::as_bool).or_else(|| {
+            obj.get("shared")
+                .and_then(Value::as_bool)
+                .map(|shared| !shared)
+        })
+    };
+    let owner = owner_in(seat).or_else(|| owner_in(reply));
+    let label = nonblank("label").or_else(|| nonblank("account_label"));
     for (key, value) in [
-        (
-            "label",
-            nonblank("label").map(|label| Value::String(label.into())),
-        ),
+        ("label", label.map(|label| Value::String(label.into()))),
         ("is_owner", owner.map(Value::Bool)),
         (
             "owner_login",
@@ -1816,5 +1818,42 @@ mod heartbeat_tests {
             String::from_utf8(buf).unwrap(),
             "Hint: put --account <label> right after pdd codex, before codex flags.\n"
         );
+    }
+
+    #[test]
+    fn heartbeat_seat_updates_handles_both_nested_and_top_level_account_id() {
+        use super::heartbeat_seat_updates;
+        use serde_json::{json, Value};
+        // Shape A: nested account.account_id alongside seat metadata
+        let nested_reply = json!({
+            "lease_id": "lse_1",
+            "account": {
+                "account_id": "acc_nested_2",
+                "label": "seat-b",
+                "is_owner": false,
+                "owner_login": "teammate-b"
+            }
+        });
+        let nested_updates = heartbeat_seat_updates(Some("acc_1"), &nested_reply);
+        assert_eq!(nested_updates["account_id"], "acc_nested_2");
+        assert_eq!(nested_updates["label"], "seat-b");
+        assert_eq!(nested_updates["is_owner"], false);
+        assert_eq!(nested_updates["owner_login"], "teammate-b");
+
+        // Shape B: top-level account_id with nested account metadata object (live gateway wire shape)
+        let split_reply = json!({
+            "lease_id": "lse_1",
+            "account_id": "acc_split_2",
+            "account": {
+                "label": "seat-owner",
+                "is_owner": true,
+                "owner_login": null
+            }
+        });
+        let split_updates = heartbeat_seat_updates(Some("acc_1"), &split_reply);
+        assert_eq!(split_updates["account_id"], "acc_split_2");
+        assert_eq!(split_updates["label"], "seat-owner");
+        assert_eq!(split_updates["is_owner"], true);
+        assert_eq!(split_updates["owner_login"], Value::Null);
     }
 }
