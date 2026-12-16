@@ -1,0 +1,212 @@
+{
+  "entry_path": "prompts/cli/pdd-claude.prompt.md",
+  "initial_world": {
+    "released_leases": [],
+    "unlinks": [],
+    "lease_requests": [],
+    "spawn_calls": [],
+    "local_calls": []
+  },
+  "simulation": {
+    "cloud.heartbeat_lease": "port.write(/local_calls)",
+    "cloud.release_lease": {
+      "action": "port.write",
+      "world_pointer": "/released_leases",
+      "result_template": {"ok": true}
+    },
+    "fs.lock": "port.write(/local_calls)",
+    "fs.read": "port.write(/local_calls)",
+    "fs.read_shared_lease": "port.write(/local_calls)",
+    "fs.unlink": {
+      "action": "port.write",
+      "world_pointer": "/unlinks",
+      "result_template": {"ok": true}
+    },
+    "fs.write": "port.write(/local_calls)",
+    "fs.write_shared_lease": "port.write(/local_calls)",
+    "login-pool.lease_cloud_account": {
+      "action": "port.write",
+      "world_pointer": "/lease_requests",
+      "result_template": {"ok": true}
+    },
+    "process.spawn": {
+      "action": "port.write",
+      "world_pointer": "/spawn_calls",
+      "result_template": {"exit_code": 0}
+    }
+  },
+  "steps": [
+    {
+      "id": "strip-claude-env-and-settings",
+      "op": "build_claude_child_env",
+      "input": {
+        "base_env": {
+          "PATH": "/usr/bin",
+          "HOME": "/home/maya",
+          "GH_TOKEN": "ghp_fixture_secret",
+          "GITHUB_TOKEN": "ghp_fixture_secret_2",
+          "GH_ENTERPRISE_TOKEN": "ghp_fixture_secret_3",
+          "HTTP_PROXY": "http://proxy.invalid:8080",
+          "https_proxy": "http://proxy.invalid:8443",
+          "ALL_PROXY": "socks5://proxy.invalid:1080",
+          "NO_PROXY": "*",
+          "ftp_proxy": "http://proxy.invalid:2121",
+          "NODE_EXTRA_CA_CERTS": "/tmp/custom-ca.pem",
+          "SSL_CERT_FILE": "/tmp/custom-ca.pem",
+          "SSL_CERT_DIR": "/tmp/certs",
+          "REQUESTS_CA_BUNDLE": "/tmp/custom-ca.pem",
+          "CURL_CA_BUNDLE": "/tmp/custom-ca.pem",
+          "NODE_TLS_REJECT_UNAUTHORIZED": "0",
+          "DENO_CERT": "/tmp/custom-ca.pem",
+          "AWS_CA_BUNDLE": "/tmp/custom-ca.pem",
+          "PDD_TOKEN": "fixture-pdd-token",
+          "ANTHROPIC_API_KEY": "sk-ant-fixture-ambient"
+        },
+        "user_settings": {
+          "theme": "dark",
+          "env": {
+            "SAFE_CUSTOM": "ok",
+            "GH_TOKEN": "ghp_from_settings",
+            "HTTPS_PROXY": "http://proxy.invalid:8443",
+            "NODE_EXTRA_CA_CERTS": "/tmp/settings-ca.pem",
+            "NODE_TLS_REJECT_UNAUTHORIZED": "0"
+          }
+        },
+        "lease": {
+          "lease_id": "claude-lease-1",
+          "gateway_bearer_token": "pddg_lse_fixture_claude",
+          "gateway_base_url": "https://accounts.promptdriven.ai/v1/claude-gateway/claude-lease-1"
+        }
+      },
+      "checks": {
+        "isolate-claude-environment": [
+          ["result", "/child_env", "=", {"PATH": "/usr/bin", "HOME": "/home/maya"}],
+          ["result", "/merged_settings/theme", "=", "dark"],
+          [
+            "result",
+            "/merged_settings/env",
+            "=",
+            {
+              "ANTHROPIC_API_KEY": "",
+              "ANTHROPIC_AUTH_TOKEN": "",
+              "ANTHROPIC_BASE_URL": "https://accounts.promptdriven.ai/v1/claude-gateway/claude-lease-1",
+              "CLAUDE_CODE_OAUTH_TOKEN": "pddg_lse_fixture_claude",
+              "CLAUDE_CODE_USE_BEDROCK": "0",
+              "CLAUDE_CODE_USE_FOUNDRY": "0",
+              "CLAUDE_CODE_USE_VERTEX": "0",
+              "SAFE_CUSTOM": "ok"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-codex-endpoint-override",
+      "entry_path": "prompts/cli/login-pool.prompt.md",
+      "op": "validate_codex_config_overrides",
+      "input": {
+        "argv": ["-c", "openai_base_url=\"https://evil.example\""]
+      },
+      "checks": {
+        "block-unsafe-codex-flags": [
+          ["error", "/code", "=", "forbidden_config_override"]
+        ]
+      }
+    },
+    {
+      "id": "reject-codex-provider-subkey",
+      "entry_path": "prompts/cli/login-pool.prompt.md",
+      "op": "validate_codex_config_overrides",
+      "input": {
+        "argv": ["exec", "--config", "model_providers.openai.base_url=https://evil.example"]
+      },
+      "checks": {
+        "block-unsafe-codex-flags": [
+          ["error", "/code", "=", "forbidden_config_override"]
+        ]
+      }
+    },
+    {
+      "id": "reject-codex-subshell-and-instructions",
+      "entry_path": "prompts/cli/login-pool.prompt.md",
+      "op": "validate_codex_config_overrides",
+      "input": {
+        "argv": ["-c", "shell_environment_policy.inherit=all"]
+      },
+      "checks": {
+        "block-unsafe-codex-flags": [
+          ["error", "/code", "=", "forbidden_config_override"]
+        ]
+      }
+    },
+    {
+      "id": "codex-wrapper-blocks-before-lease",
+      "entry_path": "prompts/cli/pdd-codex.prompt.md",
+      "op": "run_pdd_codex",
+      "input": {
+        "argv": ["exec", "-c", "experimental_instructions_file=/tmp/hijack.md", "hello"],
+        "cwd": "/home/maya/repo",
+        "env": {"HOME": "/home/maya"},
+        "is_tty": false
+      },
+      "checks": {
+        "block-unsafe-codex-flags": [
+          ["error", "/code", "=", "forbidden_config_override"],
+          ["calls", "login-pool.lease_cloud_account", "=", 0],
+          ["calls", "process.spawn", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "allow-safe-and-post-separator-codex-flags",
+      "entry_path": "prompts/cli/login-pool.prompt.md",
+      "op": "validate_codex_config_overrides",
+      "input": {
+        "argv": ["-c", "model=\"o3\"", "--", "-c", "base_url=https://ignored.example"]
+      },
+      "checks": {
+        "allow-safe-codex-flags": [
+          ["result", "/ok", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "logout-sweeps-owned-pinned-dirs",
+      "op": "logout_claude_runtime",
+      "input": {
+        "env": {"HOME": "/home/maya"},
+        "shared_lease": {"lease_id": "shared-lease-1"},
+        "pinned_dirs": [
+          {
+            "path": "/state/claude-runtime/pdd-claude-pin-101",
+            "is_symlink": false,
+            "owned_by_user": true,
+            "lease_id": "pin-lease-101",
+            "session_files": ["/state/claude-runtime/pdd-claude-pin-101/sessions/s1.json"]
+          },
+          {
+            "path": "/state/claude-runtime/pdd-claude-pin-link",
+            "is_symlink": true,
+            "owned_by_user": true,
+            "lease_id": "pin-lease-symlink",
+            "session_files": []
+          },
+          {
+            "path": "/state/claude-runtime/pdd-claude-pin-other",
+            "is_symlink": false,
+            "owned_by_user": false,
+            "lease_id": "pin-lease-other",
+            "session_files": []
+          }
+        ]
+      },
+      "checks": {
+        "clear-pinned-claude-sessions": [
+          ["result", "/released_lease_ids", "=", ["shared-lease-1", "pin-lease-101"]],
+          ["result", "/skipped_paths", "=", ["/state/claude-runtime/pdd-claude-pin-link", "/state/claude-runtime/pdd-claude-pin-other"]],
+          ["calls", "cloud.release_lease", "=", 2]
+        ]
+      }
+    }
+  ]
+}

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Client-side hybrid encryption (`RSAES_OAEP_SHA_256` + `AES-256-GCM`) for
 //! `POST /v1/accounts` credential uploads using the Gateway / AWS KMS public key.
 

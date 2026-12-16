@@ -5,9 +5,9 @@ Talks to PDD Cloud to lease coding-agent seats, writes isolated `0600` credentia
 Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own account, and rotating on brief burst errors throws away warm prompt caches. Strict retry bounds, symlink checks, and credit guards also keep PDD from creating duplicate leases or spending usage-reset credits without explicit permission.
 
 **In short**
-- Starts when a CLI command or agent wrapper calls PDD Cloud, leases or materializes a seat, prepares a disposable step overlay, classifies a rate limit, or selects a local pool login.
-- Limits: at most `1` retry with `250` ms base delay (`Retry-After` capped at `2000` ms, skipped with under `1000` ms left); `0700` managed dirs and `0600` credential files; automatic credit spend defaults to off.
-- When it says no: rejects unsafe endpoints (`invalid_endpoint`), missing auth (`missing_auth_token`), symlinks (`symlink_refused`), unusable seats (`invalid_lease`, `reauth_required`, `all_cooling`), and bad pool files (`invalid_pool`).
+- Starts when a CLI command or agent wrapper calls PDD Cloud, prepares an encrypted credential upload, validates Codex config flags, leases or materializes a seat, prepares a disposable step overlay, classifies a rate limit, or selects a local pool login.
+- Limits: at most `1` retry with `250` ms base delay (`Retry-After` capped at `2000` ms, skipped with under `1000` ms left); `RSA-4096` `RSAES_OAEP_SHA_256` + `AES-256-GCM` upload encryption with `8000` ms key-fetch timeout; `0700` managed dirs and `0600` credential files; automatic credit spend defaults to off.
+- When it says no: rejects unsafe endpoints (`invalid_endpoint`), missing auth (`missing_auth_token`), unencrypted production uploads (`upload_encryption_required`, `upload_key_invalid`, `upload_encryption_failed`), forbidden Codex config flags (`forbidden_config_override`), symlinks (`symlink_refused`), unusable seats (`invalid_lease`, `reauth_required`, `all_cooling`), and bad pool files (`invalid_pool`).
 
 ![Inputs, outputs and dependencies of cli/login-pool](../../.pdd/cards/cli/login-pool.prompt.svg)
 
@@ -19,9 +19,11 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `cloud_accounts_request` | `{ method, path, body?, timeout_ms?, max_retries?, env }` | `{ status: int, data }` | `invalid_endpoint`, `missing_auth_token`, `http_error`, `timeout` | `http.request`, `credentials.read_token`, `secret-redaction.rememberSecrets` |
+| `prepare_upload_credentials` | `{ provider: text, bundle, env }` | `{ mode: "encrypted" \| "plaintext_loopback", encrypted_bundle?, bundle? }` | `upload_encryption_required`, `upload_key_invalid`, `upload_encryption_failed` | `http.request`, `credentials.read_token`, `upload_crypto.inspect_public_key`, `upload_crypto.seal_bundle` |
+| `validate_codex_config_overrides` | `{ argv: text[] }` | `{ ok: bool }` | `forbidden_config_override` | — |
 | `lease_cloud_account` | [LeaseRequest](../../contracts/accounts.md#leaserequest) | [LeaseResponse](../../contracts/accounts.md#leaseresponse) | `invalid_lease`, `reauth_required`, `all_cooling` | `http.request`, `secret-redaction.rememberSecrets` |
 | `materialize_local_codex_auth` | `{ lease, env }` | `{ codex_home, auth_path, config_path }` | `invalid_lease`, `symlink_refused` | `fs.write`, `process.spawn` |
-| `materialize_local_claude_auth` | `{ lease, env }` | `{ settings_path }` | `invalid_lease`, `symlink_refused` | `fs.write` |
+| `materialize_local_claude_auth` | `{ lease, env, user_settings? }` | `{ settings_path, merged_settings? }` | `invalid_lease`, `symlink_refused` | `fs.write` |
 | `prepare_cloud_step_execution` | `{ lease, base_env }` | `{ env, extra_args: text[], overlay_dir, cleanup }` | `invalid_lease` | `fs.write` |
 | `classify_rate_limit_failure` | `{ text, usage_windows? }` | `{ classification: "burst_rate_limit" \| "quota_exhausted" \| "none" }` | — | `codex-limits.parse_codex_usage_windows` |
 | `is_reauth_required_error` | `{ code, message, status, payload? }` | Boolean | — | — |
@@ -40,6 +42,8 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 - `fs.read`
 - `fs.write`
 - `process.spawn`
+- `upload_crypto.inspect_public_key` — `{ public_key_pem: text }` → `{ key_bits: int, spki_sha256_hex: text }`
+- `upload_crypto.seal_bundle` — `{ public_key_pem: text, key_id: text, key_fingerprint_sha256: text, algorithm: text, cipher: text, aad: text, bundle }` → [EncryptedUploadBundle](../../contracts/accounts.md#encrypteduploadbundle)
 
 ## Dependencies
 
@@ -52,6 +56,8 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 - [LeaseRequest](../../contracts/accounts.md#leaserequest)
 - [LeaseResponse](../../contracts/accounts.md#leaseresponse)
 - [UsageLimitWindow](../../contracts/accounts.md#usagelimitwindow)
+- [UploadPublicKey](../../contracts/accounts.md#uploadpublickey)
+- [EncryptedUploadBundle](../../contracts/accounts.md#encrypteduploadbundle)
 
 </details>
 
@@ -73,7 +79,9 @@ Make at most `1` retry (or `0` when `max_retries` is `0`), waiting `Retry-After`
 |---|---|
 | `GET` (any path) | timeout or abort, network error, `502`, `503`, `504`, or `500` with `"retryable": true` |
 | `POST /v1/accounts/lease` | `503`, or `500` with `"retryable": true` only (never on timeout, `502`, or `504` because repeating a lease call can create a second lease) |
-| Any other call (heartbeat, release, reset, policy patch) | Never |
+| Any other call (heartbeat, release, reset, policy patch, interpreter permission) | Never |
+
+`POST /v1/accounts/{account_id}/interpreter` updates Codex Prompt Interpreter access by sending `{ runtime_permission, enabled }`, where `runtime_permission` is `"disabled"`, `"owner_only"`, or `"pooled"` and `enabled` is `runtime_permission != "disabled"`. Updating this switch preserves teammate sharing independently.
 
 It says no when:
 
@@ -84,6 +92,45 @@ It says no when:
 - the request exceeds `timeout_ms` → `timeout`
 
 For example: `POST /v1/accounts/lease` times out after `15000` ms. Because lease creation is never retried on timeout, `cloud_accounts_request` stops immediately with `timeout`.
+
+### `prepare_upload_credentials`
+
+Fetches the server's [UploadPublicKey](../../contracts/accounts.md#uploadpublickey) via `GET /v1/accounts/upload-public-key` (Bearer auth, `timeout_ms: 8000`, `max_retries: 0`), verifies the RSA-4096 key and fingerprint, and encrypts the credential bundle client-side before upload. **On any non-loopback or production origin, plaintext credential upload is unconditionally refused with zero override flags or environment variables.**
+
+- Loopback origins are strictly `127.0.0.1`, `localhost`, and `[::1]`. Plaintext (`{ mode: "plaintext_loopback", bundle }`, omitting `encrypted_bundle`) is allowed only on a loopback origin when the server explicitly returns HTTP `200` with `{"enabled": false}`.
+- Any HTTP error (`401`, `403`, `404`, `5xx`), timeout, network error, or invalid JSON from `GET /v1/accounts/upload-public-key` fails closed on both production and loopback origins.
+- When `enabled` is `true`, validate all key metadata before encrypting:
+  1. `key_id` and `public_key_pem` are non-empty strings.
+  2. `algorithm` equals `"RSAES_OAEP_SHA_256"` and `cipher` equals `"AES-256-GCM"`.
+  3. `owner_github_id` is a positive integer (`> 0`).
+  4. `key_fingerprint_sha256` is a 64-character hex string (normalized to lowercase).
+  5. `upload_crypto.inspect_public_key` confirms the parsed SPKI key is RSA with `key_bits == 4096` and its computed `spki_sha256_hex` (lowercased) matches `key_fingerprint_sha256`.
+- Build canonical compact JSON AAD with sorted keys and no whitespace: `{"key_fingerprint_sha256":"<lower64>","owner_github_id":<int>,"provider":"<lower>","schema":1}`.
+- Call `upload_crypto.seal_bundle` to generate a fresh 32-byte `AES-256-GCM` DEK and fresh 12-byte nonce, encrypt the UTF-8 bundle JSON with the canonical AAD, wrap the DEK with `RSAES_OAEP_SHA_256`, and zeroize the DEK, plaintext JSON bytes, and nonce from RAM immediately after encryption (including error paths).
+- Return `{ mode: "encrypted", encrypted_bundle }` omitting plaintext `bundle`.
+
+It says no when:
+
+- a non-loopback origin returns `enabled: false`, or `GET /v1/accounts/upload-public-key` fails with any HTTP error (`401`, `403`, `404`, `5xx`), timeout, or network error → `upload_encryption_required`
+- `key_id`, `public_key_pem`, or `owner_github_id` is missing/invalid, `algorithm` is not `RSAES_OAEP_SHA_256`, `cipher` is not `AES-256-GCM`, `key_fingerprint_sha256` is missing/not 64 hex/mismatches the key's SPKI SHA-256, or `key_bits` is not `4096` → `upload_key_invalid`
+- local sealing fails → `upload_encryption_failed`
+
+For example: `https://accounts.promptdriven.ai/v1/accounts/upload-public-key` returns HTTP `200` with `{"enabled": false}`. Because the origin is non-loopback, `prepare_upload_credentials` refuses with `upload_encryption_required` and never emits plaintext `bundle`.
+
+### `validate_codex_config_overrides`
+
+Checks forwarded Codex CLI arguments before `--` and rejects any `-c` or `--config` override that could redirect gateway endpoints, alter auth storage, weaken subshell environment filtering, or inject instructions. **Any forbidden Codex `-c` or `--config` key before `--` is rejected with `forbidden_config_override` before acquiring a lease.**
+
+- Inspect tokens before the first `--` for `-c <expr>`, `--config <expr>`, `-c=<expr>`, `--config=<expr>`, or attached `-c<expr>`.
+- Extract the config key before `=`, trim whitespace, strip outer quotes if present, and normalize to lowercase.
+- Reject when the key equals or starts with `<prefix>.` for any forbidden key: `openai_base_url`, `chatgpt_base_url`, `base_url`, `model_provider`, `model_providers`, `cli_auth_credentials_store`, `auth`, `shell_environment_policy`, or `experimental_instructions_file`.
+- Ignore tokens after `--` and allow safe `-c` overrides such as `model="o3"` or `approval_policy="on-request"`.
+
+It says no when:
+
+- any `-c` or `--config` argument before `--` targets a forbidden key or subkey → `forbidden_config_override`
+
+For example: `["-c", "openai_base_url=\"https://evil.example\""]` or `["exec", "--config", "model_providers.openai.base_url=https://evil.example"]` returns `forbidden_config_override`, while `["-c", "model=\"o3\"", "--", "-c", "base_url=https://ignored.example"]` returns `{ ok: true }`.
 
 ### `lease_cloud_account`
 
@@ -120,7 +167,9 @@ For example: if `${stateDir}/codex-home/auth.json` has been replaced by a symlin
 
 ### `materialize_local_claude_auth`
 
-Writes the managed Claude overlay strictly to `${stateDir}/claude-home/settings.json` (`0700` directory, `0600` file) and returns `{ settings_path }`. **It never modifies `~/.claude/settings.json` or `~/.claude.json`.**
+Writes the managed Claude overlay strictly to `${stateDir}/claude-home/settings.json` (`0700` directory, `0600` file) and returns `{ settings_path, merged_settings? }`. **It never modifies `~/.claude/settings.json` or `~/.claude.json`, and strips forbidden GitHub, proxy, and custom CA / TLS bypass keys from any merged user `--settings` `env` block.**
+
+When merging a user's `--settings` `env` object with PDD's gateway `env`, remove (case-insensitively) `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `FTP_PROXY`), and custom CA or TLS bypass variables (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_TLS_REJECT_UNAUTHORIZED`, `DENO_CERT`, `AWS_CA_BUNDLE`) so user settings cannot re-inject stripped credentials or intercept gateway traffic.
 
 It says no when:
 
