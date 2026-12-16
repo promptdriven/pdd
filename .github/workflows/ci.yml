@@ -28,30 +28,31 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      rust: ${{ steps.detect.outputs.rust }}
-      release: ${{ steps.detect.outputs.release }}
+      prompt_only: ${{ steps.detect.outputs.prompt_only }}
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+      fast_path: ${{ steps.detect.outputs.prompt_only == 'true' || steps.detect.outputs.docs_only == 'true' }}
       release_set: ${{ steps.detect.outputs.release_set }}
-      native: ${{ steps.detect.outputs.native }}
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          # Verify ancestry even when the merge ref includes newer main commits.
+          fetch-depth: 0
           persist-credentials: false
-      - name: Detect Rust workspace and release-version changes
+      - name: Detect prompt and docs PRs and release-version changes
         id: detect
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF: ${{ github.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HAS_RELEASE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'test:release') || inputs.release_set == true }}
         run: |
           set -euo pipefail
-          rust=false
-          if [ -f Cargo.toml ]; then rust=true; fi
 
           release=false
           if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
             base_ver=$(git show HEAD^1:package.json 2>/dev/null | jq -r '.version // empty' || true)
-            head_ver=$(jq -r '.version // empty' package.json)
+            head_ver=$(git show HEAD:package.json 2>/dev/null | jq -r '.version // empty' || true)
             if [ -n "$base_ver" ] && [ -n "$head_ver" ] && [ "$base_ver" != "$head_ver" ]; then
               release=true
             fi
@@ -62,26 +63,47 @@ jobs:
             release_set=true
           fi
 
-          # A pull request that changes only Markdown outside crates/ and skills/ (docs, prompts,
-          # README) cannot change the native binaries or the npm package, so it skips the 5 native
-          # builds and the npm evidence jobs. Pushes to main and the merge queue always build.
-          native=true
-          if [ "$EVENT_NAME" = "pull_request" ] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-            changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
-            if [ -n "$changed" ] && ! grep -vE '\.md$' <<<"$changed" >/dev/null && ! grep -E '^(crates|skills)/' <<<"$changed" >/dev/null; then
-              native=false
-            fi
+          # Only verified, nonempty PR diffs can skip the code jobs. Disabling rename
+          # detection exposes the deleted path, which always requires full CI.
+          # skills/ stays on full CI because Rust embeds its contents.
+          prompt_only=false
+          docs_only=false
+          diff_file="$RUNNER_TEMP/ci-changed-paths"
+          if [[ "$EVENT_NAME" == pull_request && "$release_set" == false && -n "$PR_BASE_SHA" && -n "$PR_HEAD_SHA" ]] &&
+             [[ "$(git rev-parse --verify HEAD^2 2>/dev/null)" == "$PR_HEAD_SHA" ]] &&
+             git merge-base --is-ancestor "$PR_BASE_SHA" HEAD^1 &&
+             git diff --no-renames --ignore-submodules=none --name-status -z HEAD^1 HEAD > "$diff_file" &&
+             [[ -s "$diff_file" ]]; then
+            prompt_only=true
+            while IFS= read -r -d '' status; do
+              if ! IFS= read -r -d '' path; then
+                prompt_only=false
+                docs_only=false
+                break
+              fi
+              case "$status:$path" in
+                # These fixtures and Story are inputs to Rust CLI tests.
+                [AM]:test/runtime/owner-migrate.groups.json|[AM]:test/runtime/help-teaches-pdd.json|[AM]:user_stories/help-teaches-pdd.md)
+                  prompt_only=false; docs_only=false; break ;;
+                [AM]:prompts/*|[AM]:user_stories/*|[AM]:contracts/*|[AM]:product/*|[AM]:.pdd/cards/*|[AM]:test/runtime/*|[AM]:examples/*) ;;
+                # Mixed docs and prompt edits also need the docs test.
+                [AM]:README.md|[AM]:AGENTS.md|[AM]:CONTRIBUTING.md|[AM]:REVIEW.md|[AM]:WORKFLOW.md|[AM]:docs/*)
+                  prompt_only=false; docs_only=true ;;
+                *) prompt_only=false; docs_only=false; break ;;
+              esac
+            done < "$diff_file"
           fi
 
           {
-            echo "rust=$rust"
-            echo "release=$release"
+            echo "prompt_only=$prompt_only"
+            echo "docs_only=$docs_only"
             echo "release_set=$release_set"
-            echo "native=$native"
           } >> "$GITHUB_OUTPUT"
 
   tooling:
     name: tooling
+    needs: changes
+    if: needs.changes.outputs.fast_path != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -95,6 +117,8 @@ jobs:
 
   package:
     name: package
+    needs: changes
+    if: needs.changes.outputs.fast_path != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -120,7 +144,7 @@ jobs:
   native:
     name: native
     needs: changes
-    if: needs.changes.outputs.native == 'true'
+    if: needs.changes.outputs.fast_path != 'true'
     uses: ./.github/workflows/rust-matrix.yml
 
   evidence-public:
@@ -236,7 +260,7 @@ jobs:
   rust:
     name: rust
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.fast_path != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -247,6 +271,7 @@ jobs:
         run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: pdd-linux-debug
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install pinned deslop-please release binary
         run: |
@@ -307,12 +332,35 @@ jobs:
             "$RUNNER_TEMP/pdd-prove-smoke.json"
       - run: deslop-please
 
+  docs-check:
+    name: docs-check
+    needs: changes
+    if: needs.changes.outputs.docs_only == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pdd-linux-debug
+          save-if: false
+      - run: cargo test --locked -p pdd-cli --test docs
+      # Keep the checks for skill links and duplicate guides under docs/.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: node --test test/skills.test.mjs
+
   pdd-offline:
     name: pdd-offline
     needs: [changes, native]
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success' &&
-          (needs.native.result == 'success' || needs.native.result == 'skipped') }}
+          ((needs.changes.outputs.fast_path != 'true' && needs.native.result == 'success') ||
+           (needs.changes.outputs.fast_path == 'true' && needs.native.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -324,22 +372,30 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@v8
-        if: needs.changes.outputs.native == 'true'
+        if: needs.changes.outputs.fast_path != 'true'
         with:
           name: pdd-native-linux-x64-musl
           path: ${{ runner.temp }}/pdd-native
       - name: Use the built binary
-        if: needs.changes.outputs.native == 'true'
+        if: needs.changes.outputs.fast_path != 'true'
         run: |
+          set -euo pipefail
           chmod +x "$RUNNER_TEMP/pdd-native/pdd"
           echo "$RUNNER_TEMP/pdd-native" >> "$GITHUB_PATH"
+      - name: Ensure Rust toolchain from rust-toolchain.toml
+        if: needs.changes.outputs.fast_path == 'true'
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
-        if: needs.changes.outputs.native == 'false'
+        if: needs.changes.outputs.fast_path == 'true'
         with:
+          shared-key: pdd-linux-debug
           save-if: false
       - name: Build PDD from HEAD
-        if: needs.changes.outputs.native == 'false'
+        if: needs.changes.outputs.fast_path == 'true'
         run: |
+          set -euo pipefail
           cargo build --locked -p pdd-cli --bin pdd
           echo "$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_PATH"
       - name: Check prompt cards and lint
@@ -347,9 +403,10 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             git merge-base --is-ancestor "$PR_BASE_SHA" HEAD^1
-            test "$(git rev-parse HEAD^2)" = "$PR_HEAD_SHA"
+            test "$(git rev-parse --verify HEAD^2 2>/dev/null)" = "$PR_HEAD_SHA"
           fi
           pdd draw --check
           pdd draw --check examples/
@@ -359,7 +416,7 @@ jobs:
   main-gate:
     name: main-gate
     if: ${{ always() }}
-    needs: [changes, tooling, package, native, evidence-public, rust, release-set, pdd-offline]
+    needs: [changes, tooling, package, native, evidence-public, rust, docs-check, release-set, pdd-offline]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
@@ -367,10 +424,13 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           MAY_SKIP: >-
-            {"rust": ${{ needs.changes.outputs.rust != 'true' }},
-             "native": ${{ needs.changes.outputs.native != 'true' }},
-             "evidence-public": ${{ needs.changes.outputs.native != 'true' }},
-             "release-set": ${{ needs.changes.outputs.release_set != 'true' || needs.changes.outputs.native != 'true' }}}
+            {"tooling": ${{ needs.changes.outputs.fast_path == 'true' }},
+             "package": ${{ needs.changes.outputs.fast_path == 'true' }},
+             "rust": ${{ needs.changes.outputs.fast_path == 'true' }},
+             "native": ${{ needs.changes.outputs.fast_path == 'true' }},
+             "evidence-public": ${{ needs.changes.outputs.fast_path == 'true' }},
+             "docs-check": ${{ needs.changes.outputs.docs_only == 'false' }},
+             "release-set": ${{ needs.changes.outputs.release_set == 'false' }}}
         run: |
           echo "$NEEDS" | jq -e --argjson ok "$MAY_SKIP" \
             'to_entries | all(.value.result == "success" or (.value.result == "skipped" and $ok[.key] == true))'
