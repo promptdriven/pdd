@@ -298,6 +298,8 @@ export async function runDoorCall(descriptor, input) {
       echoed_prompt: descriptor.prompt,
       fresh: Boolean(descriptor.fresh),
       input,
+      business_path: '/r/releases2024',
+      business_url: 'https://example.com/t/topic-12345',
       leaked: 'https://runtime.promptdriven.ai/t/LEAK_RESULT_789012',
     },
     error: null,
@@ -344,6 +346,8 @@ export async function runDoorCall(descriptor, input) {
     assert_eq!(doc["result"]["echoed_op"], "place_order");
     assert_eq!(doc["result"]["fresh"], Value::Bool(true));
     assert_eq!(doc["result"]["input"]["item"], "scone");
+    assert_eq!(doc["result"]["business_path"], "/r/releases2024");
+    assert_eq!(doc["result"]["business_url"], "https://example.com/t/topic-12345");
     assert_eq!(doc["result"]["leaked"], "[redacted-session-url]");
 
     // 2. Program .prompt.md target with --stdin, --new, and --json

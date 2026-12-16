@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   planHeadlessCall,
   redactHostedOutput,
   redactHostedString,
   runHeadlessCall,
 } from '../runtime-jit/headless-call.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const RUNNER_PATH = join(HERE, '..', 'runtime-jit', 'runtime-runner.mjs');
 import {
   UI_BRIDGE_CLIENT_JS,
   analyzePromptForPlainUi,
@@ -71,9 +77,12 @@ test('planHeadlessCall validates inputs, exclusivity, prompt paths, and call bud
   );
 });
 
-test('redactHostedOutput strips hosted session URLs, tokens, and explicit secrets recursively', () => {
+test('redactHostedOutput strips hosted session URLs, tokens, and explicit secrets without corrupting business paths', () => {
   const input = {
     msg: 'Open https://runtime.promptdriven.ai/t/secret_tok_1234567890?tab=call',
+    customOrigin: 'http://127.0.0.1:8787/t/local_tok_999999',
+    businessPath: '/r/releases2024',
+    businessUrl: 'https://example.com/t/topic-12345',
     nested: [
       'Bearer tok_abc_9999999',
       'ghp_1234567890abcdef1234567890',
@@ -81,14 +90,38 @@ test('redactHostedOutput strips hosted session URLs, tokens, and explicit secret
       'custom-secret-value',
     ],
   };
-  const redacted = redactHostedOutput(input, ['custom-secret-value']);
+  const redacted = redactHostedOutput(input, ['custom-secret-value'], { origin: 'http://127.0.0.1:8787' });
   const serialized = JSON.stringify(redacted);
   assert.doesNotMatch(serialized, /secret_tok_1234567890/);
+  assert.doesNotMatch(serialized, /local_tok_999999/);
   assert.doesNotMatch(serialized, /tok_abc_9999999/);
   assert.doesNotMatch(serialized, /ghp_1234567890/);
   assert.doesNotMatch(serialized, /rep_abcdef123456/);
   assert.doesNotMatch(serialized, /custom-secret-value/);
-  assert.match(redactHostedString('visit /t/abcdef1234567890 now'), /\[redacted\]/);
+  assert.equal(redacted.businessPath, '/r/releases2024');
+  assert.equal(redacted.businessUrl, 'https://example.com/t/topic-12345');
+  assert.equal(
+    redactHostedString('visit https://runtime.promptdriven.ai/t/abcdef1234567890 now'),
+    'visit [redacted-session-url] now',
+  );
+});
+
+test('runtime-runner call --json emits valid JSON envelope on early main() rejection', () => {
+  const res = spawnSync(process.execPath, [RUNNER_PATH, 'call'], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH ?? '',
+      PDD_CALL_JSON_MODE: '1',
+      PDD_RUNTIME_CLIENT_PATH: '/nonexistent/runtime-client',
+      PDD_RUNTIME_PAYLOAD: JSON.stringify({ target: 'orders', operation: 'place_order', json: true }),
+    },
+  });
+  assert.equal(res.status, 5);
+  assert.equal(res.stderr, '');
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.error.code, 'runtime_unavailable');
+  assert.match(parsed.error.message, /not installed/i);
 });
 
 test('classifyPlainUiServe and analyzePromptForPlainUi route plain-prose UI prompts cleanly', () => {

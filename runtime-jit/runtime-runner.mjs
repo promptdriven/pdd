@@ -1918,7 +1918,7 @@ if (isSameScriptPath(process.argv[1], RUNNER_PATH)) {
     .catch(async err => {
       const msg = redactHostedString(String(err?.message || err).split('\n')[0]);
       const exitCode = typeof err?.exitCode === 'number' ? err.exitCode : 5;
-      if (process.argv[2] === 'call' && env.PDD_CALL_JSON_MODE === '1') {
+      if (process.argv[2] === 'call' && process.env.PDD_CALL_JSON_MODE === '1') {
         process.stdout.write(JSON.stringify({
           ok: false,
           error: { code: 'runtime_unavailable', message: msg },

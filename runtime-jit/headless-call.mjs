@@ -5,9 +5,9 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 
-const HOSTED_SESSION_URL_RE = /https?:\/\/[^\s"'`<>]+\/(?:t|r)\/[^\s"'`<>]+/gi;
-const SESSION_PATH_TOKEN_RE = /\/(?:t|r)\/[A-Za-z0-9._~-]{8,}(?:[?#][^\s"'`<>]*)?/g;
-const QUERY_TOKEN_RE = /([?&#](?:token|session_token|access_token|auth)=)[^&\s"'`<>#]+/gi;
+const PDD_HOSTED_SESSION_URL_RE = /https?:\/\/[^/\s"'`<>]*promptdriven\.ai(?::\d+)?\/(?:t|r)\/[^\s"'`<>]+/gi;
+const ANY_TRY_LINK_RE = /https?:\/\/[^\s"'`<>]+\/(?:t|r)\/[^\s"'`<>]+/gi;
+const QUERY_TOKEN_RE = /([?&#](?:token|session_token|access_token)=)[^&\s"'`<>#]+/gi;
 const BEARER_RE = /\b(Bearer\s+)[^\s"'`<>]+/gi;
 const GH_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,})\b/g;
 
@@ -15,11 +15,28 @@ function sha256Hex(text) {
   return createHash('sha256').update(text).digest('hex');
 }
 
-export function redactHostedString(raw, secrets = []) {
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function originSessionRegex(origin) {
+  if (typeof origin !== 'string' || !origin.trim()) return null;
+  try {
+    const cleanOrigin = new URL(origin.trim()).origin;
+    return new RegExp(`${escapeRegExp(cleanOrigin)}\\/(?:t|r)\\/[^\\s"'` + '`' + `<>]+`, 'gi');
+  } catch {
+    return null;
+  }
+}
+
+export function redactHostedString(raw, secrets = [], { origin = null } = {}) {
   if (typeof raw !== 'string') return raw;
-  let text = raw
-    .replace(HOSTED_SESSION_URL_RE, '[redacted-session-url]')
-    .replace(SESSION_PATH_TOKEN_RE, '/[redacted]')
+  let text = raw.replace(PDD_HOSTED_SESSION_URL_RE, '[redacted-session-url]');
+  const originRe = originSessionRegex(origin);
+  if (originRe) {
+    text = text.replace(originRe, '[redacted-session-url]');
+  }
+  text = text
     .replace(QUERY_TOKEN_RE, '$1[redacted]')
     .replace(BEARER_RE, '$1[redacted]')
     .replace(GH_TOKEN_RE, '[redacted]');
@@ -31,13 +48,13 @@ export function redactHostedString(raw, secrets = []) {
   return text;
 }
 
-export function redactHostedOutput(value, secrets = []) {
-  if (typeof value === 'string') return redactHostedString(value, secrets);
-  if (Array.isArray(value)) return value.map(item => redactHostedOutput(item, secrets));
+export function redactHostedOutput(value, secrets = [], opts = {}) {
+  if (typeof value === 'string') return redactHostedString(value, secrets, opts);
+  if (Array.isArray(value)) return value.map(item => redactHostedOutput(item, secrets, opts));
   if (value && typeof value === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = redactHostedOutput(v, secrets);
+      out[k] = redactHostedOutput(v, secrets, opts);
     }
     return out;
   }
@@ -124,19 +141,28 @@ export function readProgramSessionRecord(realRoot, entryRel, env = process.env) 
 export function createSilentPorts(ports, secrets) {
   const capturedOut = [];
   const capturedErr = [];
+  const recordHostedLinks = text => {
+    for (const m of String(text).matchAll(ANY_TRY_LINK_RE)) {
+      if (m[0] && !secrets.includes(m[0])) secrets.push(m[0]);
+    }
+  };
   const silentPorts = {
     ...ports,
     stdout: {
       isTTY: false,
       write(chunk) {
-        capturedOut.push(String(chunk));
+        const text = String(chunk);
+        recordHostedLinks(text);
+        capturedOut.push(text);
         return true;
       },
     },
     stderr: {
       isTTY: false,
       write(chunk) {
-        capturedErr.push(String(chunk));
+        const text = String(chunk);
+        recordHostedLinks(text);
+        capturedErr.push(text);
         return true;
       },
     },
@@ -226,15 +252,15 @@ function classifyError(error, fallbackCode = 5) {
   };
 }
 
-function emitCallError({ json, stdout, stderr, exitCode, code, message, runId, secrets }) {
-  const cleanMessage = redactHostedString(String(message || 'The operation call failed.').trim(), secrets);
+function emitCallError({ json, stdout, stderr, exitCode, code, message, runId, secrets, origin }) {
+  const cleanMessage = redactHostedString(String(message || 'The operation call failed.').trim(), secrets, { origin });
   if (json) {
     const envelope = {
       ok: false,
       error: {
         code,
         message: cleanMessage,
-        ...(runId ? { run_id: redactHostedString(String(runId), secrets) } : {}),
+        ...(runId ? { run_id: redactHostedString(String(runId), secrets, { origin }) } : {}),
       },
     };
     stdout.write(JSON.stringify(envelope) + '\n');
@@ -382,6 +408,7 @@ export async function runHeadlessCall({
   const json = Boolean(payload.json);
   const quiet = Boolean(payload.quiet);
   const secrets = [];
+  let activeOrigin = env.PDD_RUNTIME_URL?.trim() || null;
   const plan = planHeadlessCall({
     target: payload.target,
     operation: payload.operation,
@@ -401,6 +428,7 @@ export async function runHeadlessCall({
       code: plan.error_code,
       message: `Invalid pdd call arguments (${plan.error_code}).`,
       secrets,
+      origin: activeOrigin,
     });
   }
 
@@ -435,6 +463,7 @@ export async function runHeadlessCall({
 
     let descriptor;
     let resolvedPrompt;
+    if (session.record?.origin) activeOrigin = session.record.origin;
     if (session.kind === 'program') {
       resolvedPrompt = promptOverride ?? session.entry;
       descriptor = {
@@ -500,11 +529,12 @@ export async function runHeadlessCall({
 
     const confirmed = await mod.runDoorCall(descriptor, input, session.silentPorts, secrets);
     const isProgramError = confirmed?.error !== undefined && confirmed?.error !== null;
-    const cleanUsage = confirmed?.usage ? redactHostedOutput(confirmed.usage, secrets) : undefined;
-    const runId = confirmed?.id ? redactHostedString(String(confirmed.id), secrets) : undefined;
+    const redactOpts = { origin: activeOrigin };
+    const cleanUsage = confirmed?.usage ? redactHostedOutput(confirmed.usage, secrets, redactOpts) : undefined;
+    const runId = confirmed?.id ? redactHostedString(String(confirmed.id), secrets, redactOpts) : undefined;
 
     if (isProgramError) {
-      const cleanError = redactHostedOutput(confirmed.error, secrets);
+      const cleanError = redactHostedOutput(confirmed.error, secrets, redactOpts);
       if (json) {
         const envelope = {
           ok: false,
@@ -526,7 +556,7 @@ export async function runHeadlessCall({
       return 1;
     }
 
-    const cleanResult = redactHostedOutput(confirmed?.result ?? null, secrets);
+    const cleanResult = redactHostedOutput(confirmed?.result ?? null, secrets, redactOpts);
     if (json) {
       const envelope = {
         ok: true,
@@ -555,6 +585,7 @@ export async function runHeadlessCall({
       message: mapped.message,
       runId: error?.requestId,
       secrets,
+      origin: activeOrigin,
     });
   }
 }
