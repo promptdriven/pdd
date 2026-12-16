@@ -9,26 +9,22 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const skills = join(root, 'skills');
 const read = rel => readFileSync(join(skills, rel), 'utf8');
 
-const RETIRED_SKILLS = ['pdd-setup', 'pdd-bug', 'pdd-feature', 'pdd-graph', 'pdd-product', 'pdd-prompting', 'pdd-small-change'];
-const EXPECTED_REFERENCES = [
-  'BREAK-IT.md',
-  'PROMPT-REVIEW-RULES.md',
-  'SOLVE.md',
-  'adversarial-audit.md',
-  'formal.md',
-  'ports-and-cli.md',
+const RETIRED_SKILLS = ['pdd-autopilot', 'pdd-setup', 'pdd-bug', 'pdd-feature', 'pdd-graph', 'pdd-product', 'pdd-prompting', 'pdd-small-change'];
+const EXPECTED_PDD_REFERENCES = [
   'product.md',
   'prompting.md',
+  'review.md',
   'stories.md',
   'ui-and-screens.md',
   'verification.md',
 ];
-const EXPECTED_REVIEW_CHECKLISTS = [
-  'abuse.md',
-  'contract.md',
-  'design.md',
-  'interfaces.md',
-  'trace.md',
+const EXPECTED_AUTOPILOT_FILES = [
+  'SKILL.md',
+  'playbooks/build-and-ship.md',
+  'playbooks/review-and-retro.md',
+  'playbooks/triage-and-pick.md',
+  'templates/REVIEW.md',
+  'templates/WORKFLOW.md',
 ];
 
 const filesUnder = dir => readdirSync(dir, { withFileTypes: true })
@@ -41,8 +37,8 @@ const slugify = heading => heading
   .trim()
   .replace(/\s+/g, '-');
 
-test('SKILLS1: bundled skills are /pdd and /pdd-autopilot, with legacy split skill folders retired', () => {
-  assert.deepEqual(readdirSync(skills).sort(), ['pdd', 'pdd-autopilot']);
+test('SKILLS1: bundled skills are /pdd and /autopilot under line and byte caps, with legacy folders retired', () => {
+  assert.deepEqual(readdirSync(skills).sort(), ['autopilot', 'pdd']);
   for (const name of RETIRED_SKILLS) {
     assert.equal(existsSync(join(skills, name)), false, `${name} is retired`);
   }
@@ -51,28 +47,56 @@ test('SKILLS1: bundled skills are /pdd and /pdd-autopilot, with legacy split ski
   assert.match(pddSkill, /^---\n[\s\S]*?name: pdd\n[\s\S]*?\n---\n/);
   assert.doesNotMatch(pddSkill, /^disable-model-invocation:\s*true$/m);
   const pddLines = pddSkill.trimEnd().split('\n').length;
-  assert.ok(pddLines <= 140, `skills/pdd/SKILL.md should stay concise (${pddLines} lines)`);
+  assert.ok(pddLines <= 140, `skills/pdd/SKILL.md should stay concise (${pddLines} lines <= 140)`);
+  const pddBytes = Buffer.byteLength(pddSkill, 'utf8');
+  assert.ok(pddBytes <= 6144, `skills/pdd/SKILL.md should stay <= 6 KB (${pddBytes} bytes <= 6144)`);
+
+  const autoSkill = read('autopilot/SKILL.md');
+  assert.match(autoSkill, /^---\n[\s\S]*?name: autopilot\n[\s\S]*?\n---\n/);
+  assert.match(autoSkill, /^disable-model-invocation:\s*true$/m);
+  const autoLines = autoSkill.trimEnd().split('\n').length;
+  assert.ok(autoLines <= 100, `skills/autopilot/SKILL.md should stay concise (${autoLines} lines <= 100)`);
+  const autoBytes = Buffer.byteLength(autoSkill, 'utf8');
+  assert.ok(autoBytes <= 6144, `skills/autopilot/SKILL.md should stay <= 6 KB (${autoBytes} bytes <= 6144)`);
 });
 
-test('SKILLS2: skills/pdd co-located references exist, stay bounded, and contain zero dead commands', () => {
-  assert.deepEqual(readdirSync(join(skills, 'pdd/references')).sort(), [...EXPECTED_REFERENCES, 'review'].sort());
-  assert.deepEqual(readdirSync(join(skills, 'pdd/references/review')).sort(), EXPECTED_REVIEW_CHECKLISTS);
+test('SKILLS2: skills/pdd (7 files) and skills/autopilot (6 files) stay bounded with zero dead commands or legacy terms', () => {
+  assert.deepEqual(readdirSync(join(skills, 'pdd/references')).sort(), EXPECTED_PDD_REFERENCES);
   const pddSkill = read('pdd/SKILL.md');
-  for (const ref of EXPECTED_REFERENCES) {
+  for (const ref of EXPECTED_PDD_REFERENCES) {
     assert.ok(pddSkill.includes(`references/${ref}`), `skills/pdd/SKILL.md links references/${ref}`);
-    const bytes = statSync(join(skills, 'pdd/references', ref)).size;
-    assert.ok(bytes > 200 && bytes <= 32768, `references/${ref} size (${bytes} bytes) within bounds`);
-  }
-  for (const checklist of EXPECTED_REVIEW_CHECKLISTS) {
-    assert.ok(pddSkill.includes(`references/review/${checklist}`), `skills/pdd/SKILL.md links references/review/${checklist}`);
-    const text = read(`pdd/references/review/${checklist}`);
-    const words = text.trim().split(/\s+/).filter(Boolean).length;
-    assert.ok(words > 40 && words <= 400, `references/review/${checklist} word count (${words}) must be <= 400`);
+    const full = join(skills, 'pdd/references', ref);
+    const bytes = statSync(full).size;
+    const lines = readFileSync(full, 'utf8').trimEnd().split('\n').length;
+    assert.ok(bytes > 200 && bytes <= 16384, `references/${ref} size (${bytes} bytes) within bounds (<= 16 KB)`);
+    assert.ok(lines <= 200, `references/${ref} line count (${lines}) must be <= 200`);
   }
 
-  for (const file of filesUnder(join(skills, 'pdd'))) {
+  const allPddFiles = filesUnder(join(skills, 'pdd'));
+  assert.equal(allPddFiles.length, 7, `skills/pdd must contain exactly 7 files (got ${allPddFiles.length})`);
+  for (const file of allPddFiles) {
     const text = readFileSync(file, 'utf8');
-    assert.doesNotMatch(text, /\bpdd (?:check|try|session)\b/, `dead command in ${file}`);
+    assert.doesNotMatch(text, /\bpdd (?:check|try|session|product|workflow)\b/i, `dead/retired command in ${file}`);
+    assert.doesNotMatch(text, /--local\b/, `deprecated --local flag in ${file}`);
+    assert.doesNotMatch(text, /\.schema\.json\b|\bapp\.json\b|\bapp-map\b|\bpdd-interface\b|\bRuntime interface\b/i, `retired format mention in ${file}`);
+    assert.doesNotMatch(text, /\bPDD Simulator\b/, `retired PDD Simulator term in ${file}`);
+  }
+
+  const autoDir = join(skills, 'autopilot');
+  const autoRel = filesUnder(autoDir).map(f => f.slice(autoDir.length + 1)).sort();
+  assert.deepEqual(autoRel, EXPECTED_AUTOPILOT_FILES);
+  for (const rel of EXPECTED_AUTOPILOT_FILES) {
+    const full = join(autoDir, rel);
+    const bytes = statSync(full).size;
+    const lines = readFileSync(full, 'utf8').trimEnd().split('\n').length;
+    assert.ok(bytes > 200 && bytes <= 16384, `autopilot/${rel} size (${bytes} bytes) within bounds`);
+    assert.ok(lines <= 160, `autopilot/${rel} line count (${lines}) must be <= 160`);
+    const text = readFileSync(full, 'utf8');
+    assert.doesNotMatch(text, /\bReset Credits\b|\b0 RC\b/, `internal RC leak in autopilot/${rel}`);
+    assert.doesNotMatch(text, /\bPRD\.md\b|\bPRD Impact\b/, `stale PRD.md contradiction in autopilot/${rel}`);
+    assert.doesNotMatch(text, /\bPDD Simulator\b/, `retired PDD Simulator term in autopilot/${rel}`);
+    assert.doesNotMatch(text, /\bpdd (?:check|try|session|product|workflow)\b|--local\b/i, `dead/retired command in autopilot/${rel}`);
+    assert.doesNotMatch(text, /\.schema\.json\b|\bapp\.json\b|\bapp-map\b|\bpdd-interface\b|\bRuntime interface\b/i, `retired format mention in autopilot/${rel}`);
   }
 });
 
@@ -107,47 +131,48 @@ test('SKILLS3: zero broken local markdown links or heading anchors inside skills
   }
 });
 
-test('SKILLS4: root guide mirrors stay removed and autopilot workflow lives in crates/pdd-autopilot/assets/playbooks/WORKFLOW.md', () => {
-  assert.equal(existsSync(join(root, 'crates/pdd-autopilot/assets/playbooks/WORKFLOW.md')), true);
-  assert.equal(existsSync(join(skills, 'pdd/references/WORKFLOW.md')), false, 'autopilot playbooks live outside user-facing skills/');
+test('SKILLS4: root guide mirrors stay removed and autopilot workflow template lives in skills/autopilot/templates/WORKFLOW.md', () => {
+  assert.equal(existsSync(join(root, 'skills/autopilot/templates/WORKFLOW.md')), true);
+  assert.equal(existsSync(join(root, 'crates/pdd-autopilot')), false, 'redundant Rust autopilot orchestrator crate stays removed');
+  assert.equal(existsSync(join(skills, 'pdd/references/WORKFLOW.md')), false, 'autopilot playbooks live outside skills/pdd/');
   assert.equal(existsSync(join(root, 'RUNBOOK.md')), false, 'root RUNBOOK.md mirror removed');
   assert.equal(existsSync(join(root, 'docs/prompting-guide.md')), false, 'docs/prompting-guide.md mirror removed');
   assert.equal(existsSync(join(root, 'docs/story-guide.md')), false, 'docs/story-guide.md mirror removed');
 });
 
-const relFiles = dir => filesUnder(dir).map(f => f.slice(dir.length + 1)).sort();
-
-test('SKILLS5: every bundled skill and its pdd-setup assets match byte for byte', () => {
-  for (const name of ['pdd', 'pdd-autopilot']) {
-    const assets = join(root, 'crates/pdd-setup/assets/skills', name);
-    const files = relFiles(join(skills, name));
-    assert.deepEqual(relFiles(assets), files, `same file list in skills/${name} and crates/pdd-setup/assets/skills/${name}`);
-    for (const rel of files) {
-      assert.ok(
-        readFileSync(join(skills, name, rel)).equals(readFileSync(join(assets, rel))),
-        `crates/pdd-setup/assets/skills/${name}/${rel} differs from skills/${name}/${rel}; copy the skills/${name} file over it`,
-      );
-    }
+test('SKILLS5: pdd-setup embeds canonical skills/pdd/ and skills/autopilot/ directly with zero assets/skills mirror', () => {
+  assert.equal(
+    existsSync(join(root, 'crates/pdd-setup/assets/skills')),
+    false,
+    'crates/pdd-setup/assets/skills mirror must stay deleted',
+  );
+  const bundled = readFileSync(join(root, 'crates/pdd-setup/src/skills/bundled.rs'), 'utf8');
+  assert.match(bundled, /pub const PDD_SKILL_NAMES:\s*&\[&str\]\s*=\s*&\["pdd",\s*"autopilot"\];/);
+  assert.match(bundled, /"pdd-autopilot"/, 'old pdd-autopilot must stay in RETIRED_SKILL_NAMES');
+  for (const rel of ['SKILL.md', ...EXPECTED_PDD_REFERENCES.map(r => `references/${r}`)]) {
+    assert.ok(
+      bundled.includes(`include_str!("../../../../skills/pdd/${rel}")`),
+      `bundled.rs must embed canonical skills/pdd/${rel} directly`,
+    );
+  }
+  for (const rel of EXPECTED_AUTOPILOT_FILES) {
+    assert.ok(
+      bundled.includes(`include_str!("../../../../skills/autopilot/${rel}")`),
+      `bundled.rs must embed canonical skills/autopilot/${rel} directly`,
+    );
   }
 });
 
-test('SKILLS6: review checklists match the built-in pdd lint --ai copies byte for byte', () => {
+test('SKILLS6: built-in pdd lint --ai review checklists stay bounded and wired', () => {
   const source = readFileSync(join(root, 'crates/pdd-lint/src/ai_lint/checklists.rs'), 'utf8');
   const builtins = new Map(
     [...source.matchAll(/pub const CHECKLIST_(\w+)_MD: &str = r####"([\s\S]*?)"####;/g)]
       .map(([, name, text]) => [name.toLowerCase(), text]),
   );
-  const review = join(skills, 'pdd/references/review');
-  const names = readdirSync(review).filter(f => f.endsWith('.md')).map(f => f.slice(0, -3)).sort();
-  // Every review checklist file has a built-in copy; built-in-only checklists have no file to drift from.
-  for (const name of names) assert.ok(builtins.has(name), `checklists.rs has CHECKLIST_${name.toUpperCase()}_MD for review/${name}.md`);
-  for (const name of names) {
-    // The built-in copy is the file without its final newline, matching the trimmed on-disk read.
-    assert.equal(
-      `${builtins.get(name)}\n`,
-      readFileSync(join(review, `${name}.md`), 'utf8'),
-      `CHECKLIST_${name.toUpperCase()}_MD differs from skills/pdd/references/review/${name}.md`,
-    );
+  for (const name of ['contract', 'interfaces', 'trace', 'abuse', 'design', 'architecture']) {
+    assert.ok(builtins.has(name), `checklists.rs defines CHECKLIST_${name.toUpperCase()}_MD`);
+    const words = builtins.get(name).trim().split(/\s+/).filter(Boolean).length;
+    assert.ok(words > 40 && words <= 400, `CHECKLIST_${name.toUpperCase()}_MD word count (${words}) must be <= 400`);
     assert.match(source, new RegExp(`"${name}" => Some\\(CHECKLIST_${name.toUpperCase()}_MD\\)`), `builtin_checklist_text serves ${name}`);
   }
 });

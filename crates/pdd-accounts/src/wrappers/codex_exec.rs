@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-codex.prompt.md
+
 //! Non-interactive `pdd codex exec` / `pdd-codex exec` failure classification,
 //! immediate stale-lease eviction, cloud depletion reporting, bounded failover
 //! rotation, stdin replay, and structured `pdd-codex: [<code>]` stderr errors.
@@ -5,12 +7,12 @@
 use super::codex_session::{
     acquire_shared_codex_session_with_options, build_clean_codex_child_env,
     evict_shared_codex_lease, normalize_writeback_under_lock, release_pinned_codex_session,
-    release_shared_codex_session, release_shared_codex_session_pid, start_codex_heartbeat,
-    CodexRuntimeSession,
+    release_shared_codex_session_for_lease, release_shared_codex_session_pid,
+    start_codex_heartbeat, CodexRuntimeSession,
 };
 use super::session::{
-    is_auto_fail_open_lease_error, spawn_wrapped_binary_tee, CapturedStdinState, TeeStdinMode,
-    WrapperSignalGuard,
+    is_auto_fail_open_lease_error, spawn_wrapped_binary_tee, write_misplaced_wrapper_flag_hint,
+    CapturedStdinState, TeeStdinMode, WrapperSignalGuard,
 };
 use crate::cloud::classify::{
     extract_rate_limit_report, CodexExecFailureKind, CodexExecFailureMatch,
@@ -21,9 +23,9 @@ use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
 };
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
+use crate::wrappers::session::signal_to_exit_code;
 use pdd_infra::fs_safe::resolve_absolute;
 use pdd_infra::redact::redact_secrets;
-use pdd_infra::subprocess::signal_to_exit_code;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{IsTerminal, Write};
@@ -311,10 +313,12 @@ fn wait_for_captured_stdin(
 pub(super) struct CodexExecRunContext<'a> {
     pub codex_bin: &'a str,
     pub codex_args: &'a [String],
+    pub misplaced_flag: Option<&'static str>,
     pub cwd: &'a Path,
     pub env: &'a BTreeMap<String, String>,
     pub passthrough_env: &'a BTreeMap<String, String>,
     pub auto_fail_open: bool,
+    pub allow_paid_credits: Option<bool>,
     pub sig_guard: &'a WrapperSignalGuard,
 }
 
@@ -408,6 +412,14 @@ pub(super) fn run_codex_exec_with_failover(
 
         let Some(failure) = res.classified_failure().cloned() else {
             release_session(&session, ctx.cwd, ctx.env, ctx.codex_bin);
+            write_misplaced_wrapper_flag_hint(
+                stderr,
+                "codex",
+                ctx.misplaced_flag,
+                res.exit_code(),
+                res.spawn_error(),
+                ctx.sig_guard.received_signal_name(),
+            );
             return res.exit_code();
         };
 
@@ -432,6 +444,14 @@ pub(super) fn run_codex_exec_with_failover(
                 &[],
             );
             let _ = writeln!(stderr, "{msg}");
+            write_misplaced_wrapper_flag_hint(
+                stderr,
+                "codex",
+                ctx.misplaced_flag,
+                res.exit_code(),
+                res.spawn_error(),
+                ctx.sig_guard.received_signal_name(),
+            );
             return res.exit_code();
         }
 
@@ -453,6 +473,14 @@ pub(super) fn run_codex_exec_with_failover(
                 &[],
             );
             let _ = writeln!(stderr, "{msg}");
+            write_misplaced_wrapper_flag_hint(
+                stderr,
+                "codex",
+                ctx.misplaced_flag,
+                res.exit_code(),
+                res.spawn_error(),
+                ctx.sig_guard.received_signal_name(),
+            );
             return res.exit_code();
         }
 
@@ -465,6 +493,14 @@ pub(super) fn run_codex_exec_with_failover(
                 &[],
             );
             let _ = writeln!(stderr, "{msg}");
+            write_misplaced_wrapper_flag_hint(
+                stderr,
+                "codex",
+                ctx.misplaced_flag,
+                res.exit_code(),
+                res.spawn_error(),
+                ctx.sig_guard.received_signal_name(),
+            );
             return res.exit_code();
         }
 
@@ -478,6 +514,14 @@ pub(super) fn run_codex_exec_with_failover(
                 &[],
             );
             let _ = writeln!(stderr, "{msg}");
+            write_misplaced_wrapper_flag_hint(
+                stderr,
+                "codex",
+                ctx.misplaced_flag,
+                res.exit_code(),
+                res.spawn_error(),
+                ctx.sig_guard.received_signal_name(),
+            );
             return res.exit_code();
         }
 
@@ -487,6 +531,7 @@ pub(super) fn run_codex_exec_with_failover(
             Some(ctx.codex_bin),
             &skip_account_ids,
             true,
+            ctx.allow_paid_credits,
         ) {
             Ok(next_session) => {
                 let next_label = seat_display_label(&next_session);
@@ -497,6 +542,12 @@ pub(super) fn run_codex_exec_with_failover(
                     &[],
                 );
                 let _ = writeln!(stderr, "{notice}");
+                if next_session.is_paid_credits() {
+                    let paid_notice = crate::leases::format_paid_credits_launch_notice(
+                        next_session.label().or(next_session.account_id()),
+                    );
+                    let _ = writeln!(stderr, "{paid_notice}");
+                }
                 let _ = stderr.flush();
                 session = next_session;
             }
@@ -527,6 +578,14 @@ pub(super) fn run_codex_exec_with_failover(
                             redact_secrets(se, &[])
                         );
                     }
+                    write_misplaced_wrapper_flag_hint(
+                        stderr,
+                        "codex",
+                        ctx.misplaced_flag,
+                        fb.exit_code(),
+                        fb.spawn_error(),
+                        ctx.sig_guard.received_signal_name(),
+                    );
                     return fb.exit_code();
                 }
                 let err_code = normalize_structured_code(lease_err.code());
@@ -553,9 +612,10 @@ fn release_session(
     if session.pinned() {
         release_pinned_codex_session(session, cwd, env);
     } else {
-        let _ = release_shared_codex_session(
+        let _ = release_shared_codex_session_for_lease(
             session.runtime_dir(),
             session.pid(),
+            session.lease_id(),
             cwd,
             env,
             Some(codex_bin),

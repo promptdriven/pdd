@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/agent-adapters.prompt.md
+
 //! Pure read-only AI CLI invocation helpers (`pdd lint --ai`):
 //! provider normalization, secret-scrubbed env construction, sandboxed CLI args,
 //! and balanced JSON object extraction.
@@ -177,18 +179,22 @@ pub fn build_readonly_agent_args(
         _ => {
             let mut a = vec![
                 "--input-format".to_string(),
-                "text".to_string(),
+                "stream-json".to_string(),
                 "--output-format".to_string(),
-                "json".to_string(),
+                "stream-json".to_string(),
                 "--mode".to_string(),
                 "plan".to_string(),
                 "--sandbox".to_string(),
                 "--disable-slash-commands".to_string(),
+                "--settings".to_string(),
+                r#"{"permissions":{"deny":["mcp(*)","write_file(*)","command(*)"]}}"#.to_string(),
             ];
             if let Some(m) = clean_model {
                 a.push("--model".to_string());
                 a.push(m.to_string());
             }
+            // Print consumes its next argument. Send the only user event through stdin.
+            a.extend(["--print".to_string(), String::new()]);
             a
         }
     };
@@ -322,4 +328,58 @@ where
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn audit_agy_print_mode() {
+        let (bin, args) =
+            build_readonly_agent_args("agy", Some("example"), false, None, None).unwrap();
+        assert_eq!(bin, "agy");
+        assert_eq!(
+            args,
+            [
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "plan",
+                "--sandbox",
+                "--disable-slash-commands",
+                "--settings",
+                r#"{"permissions":{"deny":["mcp(*)","write_file(*)","command(*)"]}}"#,
+                "--model",
+                "example",
+                "--print",
+                ""
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the installed Antigravity CLI"]
+    fn agy_help_supports_review_flags() {
+        let (bin, args) = build_readonly_agent_args("agy", None, false, None, None).unwrap();
+        let output = std::process::Command::new(bin)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let help = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for flag in args.iter().filter(|arg| arg.starts_with("--")) {
+            assert!(
+                help.lines()
+                    .any(|line| line.split_whitespace().next() == Some(flag.as_str())),
+                "missing {flag}"
+            );
+        }
+        assert!(help.contains("stream-json"));
+    }
 }

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/doctor.prompt.md
+
 use crate::install::kind::norm_path;
 use crate::install::path_diag::{
     clean_diag_text, resolve_canonical_pdd_target, safe_quote_shell_path, shorten_home_path,
@@ -6,7 +8,7 @@ use crate::install::path_diag::{
 use crate::skills::bundled::{digest_dir, load_bundled_skills};
 use crate::skills::{
     canonical_path, default_primary_skill_root, executable_on_path, has_antigravity_install,
-    has_claude_plugin_install, has_skill, parse_abs_env_path, resolve_claude_base,
+    has_claude_code_install, has_claude_plugin_install, has_skill, parse_abs_env_path,
     skill_frontmatter_version, user_skill_roots, SkillAgent, PDD_SKILL_NAMES, RETIRED_SKILL_NAMES,
     SKILL_MARKER,
 };
@@ -32,8 +34,13 @@ pub(super) fn parse_semver(version: &str) -> Option<[u64; 3]> {
     ])
 }
 
-pub(super) fn compare_semver(a: &str, b: &str) -> Option<std::cmp::Ordering> {
-    Some(parse_semver(a)?.cmp(&parse_semver(b)?))
+fn compare_skill_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let a = a.trim();
+    let b = b.trim();
+    if !crate::skills::is_strict_semver(a) || !crate::skills::is_strict_semver(b) {
+        return None;
+    }
+    Some(crate::skills::compare_versions(a, b))
 }
 
 struct RetiredEntry {
@@ -50,7 +57,7 @@ fn inspect_retired_skill(root: &Path, name: &str) -> Option<RetiredEntry> {
     let has_marker = fs::symlink_metadata(dir.join(SKILL_MARKER))
         .map(|m| m.file_type().is_file())
         .unwrap_or(false);
-    if has_marker {
+    if !dir.join(".git").exists() && (has_marker || skill_frontmatter_version(&dir).is_some()) {
         return Some(RetiredEntry {
             name: name.to_string(),
             marked: true,
@@ -76,25 +83,54 @@ fn inspect_skill_entry(
     bundled_version: &str,
     bundled_digest: Option<&str>,
 ) -> SkillInspectResult {
+    if let Some(newer_ver) = crate::skills::installed_newer_skill_version(dir, bundled_version) {
+        let marked = fs::symlink_metadata(dir.join(SKILL_MARKER))
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+        return SkillInspectResult {
+            state: "newer".to_string(),
+            version: Some(newer_ver),
+            marked,
+        };
+    }
     if let Ok(marker_text) = fs::read_to_string(dir.join(SKILL_MARKER)) {
+        let frontmatter_ver = skill_frontmatter_version(dir);
         let Ok(Value::Object(marker)) = serde_json::from_str::<Value>(&marker_text) else {
+            if frontmatter_ver
+                .as_deref()
+                .and_then(|v| compare_skill_versions(v, bundled_version))
+                == Some(std::cmp::Ordering::Greater)
+            {
+                return SkillInspectResult {
+                    state: "newer".to_string(),
+                    version: frontmatter_ver,
+                    marked: true,
+                };
+            }
             return SkillInspectResult {
                 state: "differs".to_string(),
-                version: None,
+                version: frontmatter_ver,
                 marked: true,
             };
         };
         let marker_version = marker
             .get("version")
             .and_then(|v| v.as_str())
-            .map(str::to_string);
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or(frontmatter_ver);
         let marker_digest = marker.get("digest").and_then(|v| v.as_str());
         let cmp = marker_version
             .as_deref()
-            .and_then(|v| compare_semver(v, bundled_version));
+            .and_then(|v| compare_skill_versions(v, bundled_version));
         return match cmp {
             Some(std::cmp::Ordering::Less) => SkillInspectResult {
                 state: "older".to_string(),
+                version: marker_version,
+                marked: true,
+            },
+            Some(std::cmp::Ordering::Greater) => SkillInspectResult {
+                state: "newer".to_string(),
                 version: marker_version,
                 marked: true,
             },
@@ -130,9 +166,16 @@ fn inspect_skill_entry(
         }
     }
     let fm_ver = skill_frontmatter_version(dir);
+    if fm_ver.is_none() {
+        return SkillInspectResult {
+            state: "collision".to_string(),
+            version: None,
+            marked: false,
+        };
+    }
     let cmp = fm_ver
         .as_deref()
-        .and_then(|v| compare_semver(v, bundled_version));
+        .and_then(|v| compare_skill_versions(v, bundled_version));
     match cmp {
         Some(std::cmp::Ordering::Less) => SkillInspectResult {
             state: "older".to_string(),
@@ -140,7 +183,7 @@ fn inspect_skill_entry(
             marked: false,
         },
         Some(std::cmp::Ordering::Greater) => SkillInspectResult {
-            state: "current".to_string(),
+            state: "newer".to_string(),
             version: fm_ver,
             marked: false,
         },
@@ -241,19 +284,13 @@ pub(super) fn check_skills_health(
 
     let home_path_raw = Path::new(home);
     let home_path = (!home.is_empty()).then_some(home_path_raw);
-    let claude_base = resolve_claude_base(home_path_raw, claude_config_dir.as_deref());
     let claude_plugin = has_claude_plugin_install(home_path_raw, claude_config_dir.as_deref())
         .map(|p| p.to_string_lossy().into_owned());
 
     let agy_detected = has_antigravity_install(home_path_raw, env);
     let gemini_detected = home_path.is_some_and(|h| h.join(".gemini/settings.json").exists())
         || executable_on_path("gemini", env);
-    let claude_detected = claude_base.as_ref().is_some_and(|b| b.exists())
-        || claude_config_dir
-            .as_ref()
-            .is_some_and(|d| d.join(".claude.json").exists())
-        || home_path.is_some_and(|h| h.join(".claude.json").exists())
-        || executable_on_path("claude", env);
+    let claude_detected = has_claude_code_install(home_path_raw, claude_config_dir.as_deref(), env);
     let codex_base = codex_home
         .clone()
         .or_else(|| home_path.map(|h| h.join(".codex")));
@@ -295,9 +332,17 @@ pub(super) fn check_skills_health(
     })
     .collect();
 
+    struct DoctorNewerGroup {
+        installed_version: String,
+        skill_names: Vec<String>,
+        roots: Vec<String>,
+        first_raw_root: String,
+    }
+
     let mut seen_canon = HashSet::new();
     let mut roots = Vec::new();
     let mut findings = Vec::new();
+    let mut newer_groups: Vec<DoctorNewerGroup> = Vec::new();
     let mut remediations = Vec::new();
     let mut rem_seen = HashSet::new();
     let mut add_rem = |r: &str| {
@@ -325,14 +370,14 @@ pub(super) fn check_skills_health(
         let root_str = root_path.to_string_lossy().into_owned();
         let short_root = clean_diag_text(&shorten_home_path(&root_str, Some(home)));
         if !marked.is_empty() {
-            add_rem("pdd setup");
+            add_rem("pdd setup --yes");
             findings.push(DoctorFinding {
                 check: "skills".to_string(),
                 severity: "warn".to_string(),
                 code: "skills-retired".to_string(),
                 message: format!("{short_root} has retired PDD skills: {}", marked.join(", ")),
                 path: Some(root_str.clone()),
-                remediation: Some("pdd setup".to_string()),
+                remediation: Some("pdd setup --yes".to_string()),
             });
         }
         if !unmarked.is_empty() {
@@ -357,7 +402,7 @@ pub(super) fn check_skills_health(
             return Some(fix);
         }
         if !marked.is_empty() {
-            return Some("pdd setup".to_string());
+            return Some("pdd setup --yes".to_string());
         }
         None
     };
@@ -417,7 +462,7 @@ pub(super) fn check_skills_health(
                     remediation: rem,
                 });
             } else if item.required {
-                add_rem("pdd setup");
+                add_rem("pdd setup --yes");
                 roots.push(DoctorSkillRoot {
                     agent: item.agent.to_string(),
                     root: root_str.clone(),
@@ -426,7 +471,7 @@ pub(super) fn check_skills_health(
                     stale: None,
                     stale_skills: Vec::new(),
                     retired_skills: Vec::new(),
-                    remediation: Some("pdd setup".to_string()),
+                    remediation: Some("pdd setup --yes".to_string()),
                 });
                 findings.push(DoctorFinding {
                     check: "skills".to_string(),
@@ -438,7 +483,7 @@ pub(super) fn check_skills_health(
                         clean_diag_text(&shorten_home_path(&root_str, Some(home)))
                     ),
                     path: Some(root_str),
-                    remediation: Some("pdd setup".to_string()),
+                    remediation: Some("pdd setup --yes".to_string()),
                 });
             } else if item.primary || root_exists {
                 roots.push(DoctorSkillRoot {
@@ -484,40 +529,108 @@ pub(super) fn check_skills_health(
                 remediation: None,
             });
         } else {
-            let stale_kind = if stale_details.is_empty() {
-                None
-            } else if stale_details.iter().all(|(_, s, _, _)| s == "older") {
-                Some("older".to_string())
+            let (newer_details, other_stale_details): (Vec<_>, Vec<_>) = stale_details
+                .into_iter()
+                .partition(|(_, state, _, _)| state == "newer");
+
+            let newer_rem = if !newer_details.is_empty() {
+                add_rem("pdd update");
+                let short_root = clean_diag_text(&shorten_home_path(&root_str, Some(home)));
+                for (name, _, ver_opt, _) in &newer_details {
+                    let installed_version = ver_opt
+                        .as_deref()
+                        .map(clean_diag_text)
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let group = if let Some(existing) = newer_groups
+                        .iter_mut()
+                        .find(|g| g.installed_version == installed_version)
+                    {
+                        existing
+                    } else {
+                        newer_groups.push(DoctorNewerGroup {
+                            installed_version,
+                            skill_names: Vec::new(),
+                            roots: Vec::new(),
+                            first_raw_root: root_str.clone(),
+                        });
+                        newer_groups.last_mut().expect("pushed group")
+                    };
+                    if !group.skill_names.iter().any(|n| n == name) {
+                        group.skill_names.push(name.clone());
+                    }
+                    if !group.roots.iter().any(|r| r == &short_root) {
+                        group.roots.push(short_root.clone());
+                    }
+                }
+                Some("pdd update".to_string())
             } else {
-                Some("differs".to_string())
+                None
             };
-            let stale_rem = if !stale_details.is_empty() {
-                let r = if stale_details.iter().all(|(_, _, _, m)| !*m) {
-                    "npx skills add promptdriven/pdd -g"
+
+            let stale_kind = if !other_stale_details.is_empty() {
+                if other_stale_details.iter().all(|(_, s, _, _)| s == "older") {
+                    Some("older".to_string())
                 } else {
-                    "pdd setup"
-                };
-                add_rem(r);
-                let desc = stale_details
+                    Some("differs".to_string())
+                }
+            } else if !newer_details.is_empty() {
+                Some("newer".to_string())
+            } else {
+                None
+            };
+            let stale_rem = if !other_stale_details.is_empty() {
+                let all_collisions = other_stale_details
                     .iter()
-                    .map(|(n, s, v, _)| match v {
-                        Some(ver) => format!("{n} {s} ({})", clean_diag_text(ver)),
-                        None => format!("{n} {s}"),
+                    .all(|(_, s, _, _)| s == "collision");
+                let has_missing = other_stale_details
+                    .iter()
+                    .any(|(_, s, _, _)| s == "missing");
+                let non_collision_unmarked = other_stale_details
+                    .iter()
+                    .filter(|(_, s, _, _)| s != "collision")
+                    .all(|(_, _, _, m)| !*m);
+                let r_opt = if all_collisions {
+                    None
+                } else if non_collision_unmarked {
+                    Some("npx skills add promptdriven/pdd -g")
+                } else if has_missing {
+                    Some("pdd setup --yes")
+                } else {
+                    Some("pdd setup")
+                };
+                if let Some(r) = r_opt {
+                    add_rem(r);
+                }
+                let desc = other_stale_details
+                    .iter()
+                    .map(|(n, s, v, _)| {
+                        if s == "collision" {
+                            format!("{n} name collision (non-PDD skill, left untouched)")
+                        } else {
+                            match v {
+                                Some(ver) => format!("{n} {s} ({})", clean_diag_text(ver)),
+                                None => format!("{n} {s}"),
+                            }
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
                 findings.push(DoctorFinding {
                     check: "skills".to_string(),
                     severity: "warn".to_string(),
-                    code: "skills-stale".to_string(),
+                    code: if all_collisions {
+                        "skills-collision".to_string()
+                    } else {
+                        "skills-stale".to_string()
+                    },
                     message: format!(
                         "{}: {desc}",
                         clean_diag_text(&shorten_home_path(&root_str, Some(home)))
                     ),
                     path: Some(root_str.clone()),
-                    remediation: Some(r.to_string()),
+                    remediation: r_opt.map(String::from),
                 });
-                Some(r.to_string())
+                r_opt.map(String::from)
             } else {
                 None
             };
@@ -526,18 +639,22 @@ pub(super) fn check_skills_health(
             } else {
                 None
             };
-            let status = if !stale_details.is_empty() {
+            let status = if !other_stale_details.is_empty() {
                 "stale".to_string()
+            } else if !newer_details.is_empty() {
+                "newer".to_string()
             } else {
                 "retired".to_string()
             };
+            let mut combined_stale = other_stale_details;
+            combined_stale.extend(newer_details);
             roots.push(DoctorSkillRoot {
                 agent: item.agent.to_string(),
                 root: root_str,
                 status,
                 version: Some(observed_version),
                 stale: stale_kind,
-                stale_skills: stale_details
+                stale_skills: combined_stale
                     .into_iter()
                     .map(|(name, state, version, _)| DoctorStaleSkill {
                         name,
@@ -546,15 +663,37 @@ pub(super) fn check_skills_health(
                     })
                     .collect(),
                 retired_skills: retired_names,
-                remediation: stale_rem.or(retired_rem),
+                remediation: newer_rem.or(stale_rem).or(retired_rem),
             });
         }
+    }
+
+    for group in newer_groups {
+        let skill_noun = if group.skill_names.len() == 1 {
+            "skill"
+        } else {
+            "skills"
+        };
+        findings.push(DoctorFinding {
+            check: "skills".to_string(),
+            severity: "warn".to_string(),
+            code: "skills-newer-than-cli".to_string(),
+            message: format!(
+                "{}: pdd CLI {} is older than installed PDD {skill_noun} {} ({})",
+                group.roots.join(", "),
+                clean_diag_text(pdd_version),
+                group.skill_names.join(", "),
+                group.installed_version,
+            ),
+            path: Some(group.first_raw_root),
+            remediation: Some("pdd update".to_string()),
+        });
     }
 
     if !any_current && findings.is_empty() {
         if let Some(default_root) = default_primary_skill_root(home_path_raw) {
             let root_str = default_root.to_string_lossy().into_owned();
-            add_rem("pdd setup");
+            add_rem("pdd setup --yes");
             findings.push(DoctorFinding {
                 check: "skills".to_string(),
                 severity: "warn".to_string(),
@@ -564,9 +703,12 @@ pub(super) fn check_skills_health(
                     clean_diag_text(&shorten_home_path(&root_str, Some(home)))
                 ),
                 path: Some(root_str),
-                remediation: Some("pdd setup".to_string()),
+                remediation: Some("pdd setup --yes".to_string()),
             });
         }
+    }
+    if remediations.iter().any(|r| r == "pdd setup --yes") {
+        remediations.retain(|r| r != "pdd setup");
     }
 
     let status = if findings.is_empty() { "ok" } else { "warn" }.to_string();
@@ -717,10 +859,11 @@ pub(super) fn check_mcp_health(
         }
     }
     if let Some(cf) = claude_file {
-        if claude_dir.as_ref().is_some_and(|d| d.exists())
-            || cf.exists()
-            || executable_on_path("claude", env)
-        {
+        if has_claude_code_install(
+            home_path.unwrap_or_else(|| Path::new("")),
+            claude_env.as_deref(),
+            env,
+        ) {
             let boundary = if claude_env.is_some() {
                 claude_dir.clone().unwrap_or_else(|| cf.clone())
             } else {

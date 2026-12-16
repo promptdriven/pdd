@@ -1,9 +1,12 @@
+// Prompt: prompts/cli/status.prompt.md
+
 use crate::discovery::discover_project;
 use crate::ownership::changed_map::{
     evaluate_changed_map, format_evaluated_changed_map_text, ChangedMapEvalRequest, DriftedItem,
     EvaluatedChangedMapReport, ReminderItem,
 };
 use crate::ownership::{find_owners, normalize_candidate_rel};
+use crate::verification_records::{inspect_staleness, StalenessWarning};
 use crate::verify_paths::{load_verify_config, match_verify_paths};
 use pdd_infra::fs_safe::read_bounded_utf8;
 use pdd_infra::git::git_root;
@@ -93,6 +96,7 @@ pub struct StatusView {
     tests: Vec<String>,
     orphans: Vec<String>,
     discovery_warnings: Vec<String>,
+    staleness: Vec<StalenessWarning>,
     verify: StatusVerifySection,
     #[serde(skip_serializing_if = "Option::is_none")]
     changed: Option<Vec<String>>,
@@ -350,6 +354,20 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
 
     let discovery_warnings = discovered.warnings().to_vec();
     let discovery_warning_count = discovery_warnings.len();
+    let staleness = if req.files || changed_mode {
+        Vec::new()
+    } else {
+        let paths = prompt_paths.iter().filter(|prompt| {
+            target_paths.is_empty()
+                || target_paths.iter().any(|path| {
+                    *prompt == path
+                        || prompt
+                            .strip_prefix(path)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        });
+        inspect_staleness(&discovered, paths.cloned())
+    };
 
     Ok(StatusView {
         schema_version: "pdd.status.v1",
@@ -370,6 +388,7 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         tests: test_paths,
         orphans: orphan_paths,
         discovery_warnings,
+        staleness,
         verify: StatusVerifySection {
             test: verify_config.test_cmd().map(String::from),
             paths: verify_config
@@ -557,6 +576,10 @@ fn format_status_lines(view: &StatusView, check: bool) -> Vec<String> {
             ));
         }
         lines.push("  (run pdd lint for full prompt/Story warnings)".to_string());
+    }
+
+    for warning in &view.staleness {
+        lines.push(format!("Warning: {warning}"));
     }
 
     if let Some(ref changed_map) = view.changed_map {

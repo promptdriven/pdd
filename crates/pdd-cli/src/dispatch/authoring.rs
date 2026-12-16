@@ -1,23 +1,23 @@
+// Prompt: prompts/cli/pdd-cli.prompt.md
+
 //! Dispatch handlers for core authoring, lint, prove, test, and direct prompt execution commands.
 
 use super::ai_lint::dispatch_adaptive_ai_lint;
 use crate::catalog::{NAME_LINT, NAME_TEST};
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
-use pdd_core::discovery::scenario_cmds::{
-    normalize_selection_words, run_bind_criteria, run_emit_v1,
-};
 use pdd_core::discovery::{
     discover_project, is_story_path, is_test_folder_json, prompt_markdown_targets, read_prompt,
-    select_tests, DiscoveredProject, MatchedTest, NO_TESTS,
+    DiscoveredProject, MatchedTest,
 };
 use pdd_core::ownership::{find_owners, run_owner};
 use pdd_core::status::{run_status_with_options, StatusRequest};
+use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
 use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
-use pdd_infra::path::{join_posix, posix_basename, posix_dirname};
+use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::redact::cause_text;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
-use pdd_lint::runner::{run_local_lint_with_options, LocalLintRequest};
+use pdd_lint::runner::{run_local_lint_with_warning_limit, LocalLintRequest};
 use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_with_options};
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
@@ -25,6 +25,7 @@ use pdd_runtime::{
     is_valid_uuid, run_blind_build, run_check, run_check_ext, run_compiled_test_with_verbose,
     run_request_mode, run_target_both, run_try_ext, BlindBuildOptions, CheckOptions,
     CheckOptionsExt, LiveLocalOptions, ServeOptions, TargetBothOptions, TryOptions, TryOptionsExt,
+    LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -59,28 +60,16 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--resume",
     "--max-total-calls",
     "--no-restart-replacement",
-    "--app-map",
     "--request",
-    "--bind-criteria",
 ];
 
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
-    "--lint",
-    "--codex",
-    "--local",
-    "--remote",
     "--target",
     "--ports",
     "--blind-build",
     "--builds",
     "--agent",
     "--resume",
-    "--ai",
-    "--provider",
-    "--model",
-    "--ai-emit-pack",
-    "--ai-emit-verify",
-    "--ai-apply",
     "--read",
     "--retry",
     "--retry-unresolved",
@@ -88,20 +77,14 @@ const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
     "--reconcile-stale",
     "--files",
     "--explain-bindings",
-    "--app-map",
     "--screen",
     "--drawing",
     "--look",
-    "--emit-v1",
-    "--write",
-    "--bind-criteria",
+    "--full-page",
     "--affected",
     "--journeys",
     "--lf",
     "--cache-clear",
-    "--diff",
-    "--base",
-    "--issue",
     "--request",
 ];
 
@@ -112,7 +95,6 @@ const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
     "--stop",
     "--save-last",
     "--no-wait",
-    "--agent",
     "--cli",
     "--shell",
     "--serve",
@@ -126,41 +108,8 @@ const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
     "-q",
 ];
 
-const DIFF_BASE_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
-    "--affected",
-    "--journeys",
-    "--lf",
-    "--read",
-    "--retry",
-    "--retry-unresolved",
-    "--reconcile",
-    "--reconcile-stale",
-    "--request",
-    "--screen",
-    "--drawing",
-    "--look",
-    "--full-page",
-    "--target",
-    "--ports",
-    "--blind-build",
-    "--builds",
-    "--agent",
-    "--resume",
-    "--live-local",
-    "--command-manifest",
-    "--allow-live-writes",
-    "--local",
-    "--remote",
-    "--codex",
-    "--issue",
-    "--emit-v1",
-    "--write",
-    "--bind-criteria",
-];
-
 fn is_standalone_program_target(word: &str) -> bool {
-    let lower = word.to_ascii_lowercase();
-    lower.ends_with(".prompt.md") || posix_basename(&lower) == "app-map.json"
+    word.to_ascii_lowercase().ends_with(".prompt.md")
 }
 
 fn validate_live_local_plan(
@@ -214,7 +163,7 @@ fn validate_live_local_plan(
             });
         if standalone_arg || solo_no_stories {
             write_stderr_safe(
-                "--live-local applies to Story runs, not standalone .prompt.md or app-map.json targets.\n",
+                "--live-local applies to Story runs, not standalone .prompt.md targets.\n",
             );
             return Err(2);
         }
@@ -249,16 +198,12 @@ fn opt_minutes_to_secs(options: &BTreeMap<String, OptionValue>, key: &str) -> Op
     opt_u64(options, key).map(|mins| mins.saturating_mul(60))
 }
 
-/// Build `CheckOptions` for `pdd lint --remote`, `--emit-v1`, `--write`, or `--bind-criteria`,
-/// converting CLI `--timeout MIN` to seconds.
+/// Build `CheckOptions` for `pdd lint --remote`, converting CLI `--timeout MIN` to seconds.
 pub fn build_lint_remote_check_options(plan: &ParsedPlan) -> CheckOptions {
     CheckOptions {
         lint_only: true,
         local_only: false,
         remote: has_flag(&plan.options, "--remote"),
-        emit_v1: has_flag(&plan.options, "--emit-v1"),
-        write: has_flag(&plan.options, "--write"),
-        bind_criteria: has_flag(&plan.options, "--bind-criteria"),
         json: has_flag(&plan.options, "--json"),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
@@ -281,13 +226,11 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         .map(|v| v.as_str().map(String::from));
 
     CheckOptions {
-        lint_only: has_flag(&plan.options, "--lint"),
-        local_only: has_flag(&plan.options, "--local"),
-        remote: has_flag(&plan.options, "--remote"),
-        emit_v1: has_flag(&plan.options, "--emit-v1"),
-        write: has_flag(&plan.options, "--write"),
-        bind_criteria: has_flag(&plan.options, "--bind-criteria"),
+        lint_only: false,
+        local_only: false,
+        remote: false,
         affected: has_flag(&plan.options, "--affected"),
+        affected_base_sha: None,
         journeys: journeys_opt,
         files: has_flag(&plan.options, "--files"),
         explain_bindings: has_flag(&plan.options, "--explain-bindings"),
@@ -307,7 +250,6 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
         fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_restart_replacement: has_flag(&plan.options, "--no-restart-replacement"),
-        app_map: opt_str(&plan.options, "--app-map").map(String::from),
         poll_ms: None,
     }
 }
@@ -331,13 +273,12 @@ pub fn build_try_options(plan: &ParsedPlan) -> TryOptions {
         product: has_flag(&plan.options, "--product"),
         parts: opt_str(&plan.options, "--parts").map(String::from),
         journey: opt_str(&plan.options, "--journey").map(String::from),
-        app_map: opt_str(&plan.options, "--app-map").map(String::from),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
         fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_open: has_flag(&plan.options, "--no-open"),
+        direct: has_flag(&plan.options, "--direct"),
         no_wait: has_flag(&plan.options, "--no-wait"),
-        agent: opt_str(&plan.options, "--agent").map(String::from),
         data_file: opt_str(&plan.options, "--data").map(String::from),
         show_data: has_flag(&plan.options, "--show-data"),
         quiet: has_flag(&plan.options, "--quiet") || has_flag(&plan.options, "-q"),
@@ -384,6 +325,8 @@ pub(crate) fn dispatch_vector_export(plan: &ParsedPlan, opts: &RunCliOptions<'_>
 pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let explicit_timeout_minutes =
         opt_str(&plan.options, "--timeout").and_then(|s| s.parse::<i32>().ok());
+    let focused_command = opt_str(&plan.options, "--focused").map(String::from);
+    let focused = plan.options.contains_key("--focused");
     let req = ProveRequest {
         cwd: opts.cwd,
         base: opt_str(&plan.options, "--base"),
@@ -396,12 +339,20 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         env: opts.env,
     };
     let prove_opts = ProveOptions {
-        focused: has_flag(&plan.options, "--focused"),
+        contrast: plan.command_id == "prove.contrast",
+        isolated: has_flag(&plan.options, "--isolated"),
+        focused,
+        focused_command,
+        include_untracked: has_flag(&plan.options, "--include-untracked"),
+        trust_base: has_flag(&plan.options, "--trust-base"),
+        trust_worktree: has_flag(&plan.options, "--trust-worktree"),
         require_clean: has_flag(&plan.options, "--require-clean"),
         verbose: has_flag(&plan.options, "--verbose"),
+        exact_base: has_flag(&plan.options, "--exact-base"),
+        no_overlay: has_flag(&plan.options, "--no-overlay"),
+        expect_match: opt_str(&plan.options, "--expect-match").map(String::from),
         explicit_timeout_minutes,
-        idle_timeout_ms: None,
-        repeat_loop_threshold: None,
+        timeout_ms_override: None,
     };
     run_prove_with_options(&req, &prove_opts).exit_code
 }
@@ -416,6 +367,13 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         ));
         return 2;
     }
+
+    let max_warnings = if has_flag(&plan.options, "--fail-on-warning") {
+        Some(0)
+    } else {
+        opt_u64(&plan.options, "--max-warnings")
+            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+    };
 
     if has_flag(&plan.options, "--graph") {
         let extra = plan
@@ -485,15 +443,17 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                     | "--base"
                     | "--json"
                     | "--timeout"
+                    | "--fail-on-warning"
+                    | "--max-warnings"
             )
         });
         if disallowed {
             write_stderr_safe(&format!(
-                "pdd {NAME_LINT} --ai accepts target paths, --diff [BASE], --base REF, --provider NAME (or --agent NAME), --json, and --timeout MIN.\n"
+                "pdd {NAME_LINT} --ai accepts target paths, --diff [BASE], --base REF, --provider NAME (or --agent NAME), --fail-on-warning, --max-warnings <N>, --json, and --timeout MIN.\n"
             ));
             return 2;
         }
-        return dispatch_adaptive_ai_lint(plan, opts);
+        return dispatch_adaptive_ai_lint(plan, opts, max_warnings);
     }
 
     let is_remote = has_flag(&plan.options, "--remote");
@@ -539,6 +499,12 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     }
 
     if is_remote {
+        if max_warnings.is_some() {
+            write_stderr_safe(&format!(
+                "pdd {NAME_LINT} --remote does not support --fail-on-warning or --max-warnings. Use offline pdd {NAME_LINT} with these flags.\n"
+            ));
+            return 2;
+        }
         let check_opts = build_lint_remote_check_options(plan);
         return run_check(opts.cwd, &plan.operands, &check_opts, opts.env);
     }
@@ -575,15 +541,45 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         json: has_flag(&plan.options, "--json"),
         diff,
         base_ref,
-        run_commands: false,
-        trust_working_tree: false,
         include_svg: true,
-        include_upstream: false,
     };
-    run_local_lint_with_options(&req, no_git, has_flag(&plan.options, "--metrics"))
+    run_local_lint_with_warning_limit(
+        &req,
+        no_git,
+        has_flag(&plan.options, "--metrics"),
+        max_warnings,
+    )
 }
 
 pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    if plan.options.contains_key("--retry-unresolved") {
+        write_stderr_safe(RETRY_UNRESOLVED_UNSUPPORTED);
+        return 2;
+    }
+    if has_flag(&plan.options, "--lf")
+        && (has_flag(&plan.options, "--fresh") || has_flag(&plan.options, "--cache-clear"))
+    {
+        write_stderr_safe(LF_CACHE_RESET_UNSUPPORTED);
+        return 2;
+    }
+
+    let explicit_base = opt_str(&plan.options, "--base");
+    if explicit_base.is_some()
+        && (!has_flag(&plan.options, "--affected")
+            || [
+                "--read",
+                "--retry",
+                "--explain-bindings",
+                "--bind-criteria",
+                "--journeys",
+            ]
+            .iter()
+            .any(|flag| plan.options.contains_key(*flag)))
+    {
+        write_stderr_safe("Use --base only with a new pdd test --affected selection.\n");
+        return 2;
+    }
+
     let live_local = match validate_live_local_plan(plan, opts.cwd, true) {
         Ok(ll) => ll,
         Err(code) => return code,
@@ -638,18 +634,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             ..CheckOptions::default()
         };
         return run_check(opts.cwd, &[], &check_opts, opts.env);
-    }
-
-    if has_flag(&plan.options, "--local") {
-        write_stderr_safe("--local requires --lint and accepts only Story words and --json.\n");
-        return 2;
-    }
-
-    if has_flag(&plan.options, "--remote") {
-        write_stderr_safe(&format!(
-            "Use pdd {NAME_LINT} --remote [STORY...] [--json] [--timeout MIN] [--max-calls N].\n"
-        ));
-        return 2;
     }
 
     if let Some(request_val) = plan.options.get("--request") {
@@ -815,27 +799,27 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 2;
     }
 
-    if has_flag(&plan.options, "--bind-criteria") {
-        return run_bind_criteria(opts.cwd, &plan.operands, has_flag(&plan.options, "--json"));
-    }
-
-    if has_flag(&plan.options, "--emit-v1") {
-        return run_emit_v1(
-            opts.cwd,
-            &plan.operands,
-            has_flag(&plan.options, "--write"),
-            has_flag(&plan.options, "--json"),
-        );
-    }
-
     if has_flag(&plan.options, "--affected") && has_flag(&plan.options, "--files") {
         let Some(root) = git_root(opts.cwd) else {
             write_stderr_safe("No Git project root is available.\n");
             return 2;
         };
         let real_root = fs::canonicalize(&root).unwrap_or(root);
-        let base_ref = resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
-        let changed = collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default();
+        let changed = if let Some(base_ref) = explicit_base {
+            let result = explicit_affected_anchor(&real_root, base_ref)
+                .and_then(|anchor| collect_changed_files(&real_root, &anchor));
+            match result {
+                Ok(changed) => changed,
+                Err(message) => {
+                    write_stderr_safe(&format!("{message}\n"));
+                    return 2;
+                }
+            }
+        } else {
+            let base_ref =
+                resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
+            collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default()
+        };
         let found = match discover_project(&real_root, true) {
             Ok(f) => f,
             Err(e) => {
@@ -887,25 +871,24 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 0;
     }
 
-    let effective_operands =
-        if plan.options.contains_key("--diff") || plan.options.contains_key("--base") {
-            match resolve_diff_scoped_tests(plan, opts) {
-                DiffScopeOutcome::Selected(paths) => paths,
-                DiffScopeOutcome::Done(code) => return code,
+    let mut check_opts = build_test_check_options(plan);
+    if let Some(base_ref) = explicit_base {
+        match explicit_affected_anchor(opts.cwd, base_ref) {
+            Ok(anchor) => check_opts.affected_base_sha = Some(anchor),
+            Err(message) => {
+                write_stderr_safe(&format!("{message}\n"));
+                return 2;
             }
-        } else {
-            plan.operands.clone()
-        };
-
-    let check_opts = build_test_check_options(plan);
+        }
+    }
     let ext = CheckOptionsExt {
         base: check_opts,
-        retry_unresolved: opt_str(&plan.options, "--retry-unresolved").map(String::from),
+        retry_unresolved: None,
         live_local,
         skip_auto_reconcile: false,
         suppress_stdout: false,
     };
-    run_check_ext(opts.cwd, &effective_operands, &ext, opts.env)
+    run_check_ext(opts.cwd, &plan.operands, &ext, opts.env)
 }
 
 /// Read-only single-request lookup for `pdd test --request <UUID>` (0 AI calls, never submits work).
@@ -913,9 +896,31 @@ fn dispatch_test_request(req_id: &str, json: bool, opts: &RunCliOptions<'_>) -> 
     run_request_mode(req_id, json, opts.cwd, opts.env)
 }
 
-enum DiffScopeOutcome {
-    Selected(Vec<String>),
-    Done(i32),
+fn explicit_affected_anchor(cwd: &Path, base_ref: &str) -> Result<String, String> {
+    let root = git_root(cwd).ok_or("No Git project root is available.")?;
+    let verify_target = format!("{base_ref}^{{commit}}");
+    let verified = git_exec(
+        &root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &verify_target,
+        ],
+    );
+    if !verified.ok() {
+        return Err(format!(
+            "Could not resolve base ref \"{}\" locally.",
+            cause_text(base_ref, &[])
+        ));
+    }
+    merge_base(&root, "HEAD", verified.stdout_utf8().trim()).ok_or_else(|| {
+        format!(
+            "No merge base with \"{}\" is available locally.",
+            cause_text(base_ref, &[])
+        )
+    })
 }
 
 fn collect_changed_files_from_base(root: &Path, base_ref: &str) -> Result<Vec<String>, String> {
@@ -928,6 +933,10 @@ fn collect_changed_files_from_base(root: &Path, base_ref: &str) -> Result<Vec<St
         ));
     }
     let anchor = merge_base(root, "HEAD", base_ref).unwrap_or_else(|| base_ref.to_string());
+    collect_changed_files(root, &anchor)
+}
+
+fn collect_changed_files(root: &Path, anchor: &str) -> Result<Vec<String>, String> {
     let mut changed = BTreeSet::new();
     let base_diff = git_exec(
         root,
@@ -937,14 +946,14 @@ fn collect_changed_files_from_base(root: &Path, base_ref: &str) -> Result<Vec<St
             "--no-renames",
             "--name-only",
             "-z",
-            &anchor,
+            anchor,
             "--",
         ],
     );
     if !base_diff.ok() {
         return Err(format!(
             "Could not diff against base ref \"{}\".",
-            cause_text(base_ref, &[])
+            cause_text(anchor, &[])
         ));
     }
     for p in split_null_tokens(&base_diff.stdout_utf8()) {
@@ -988,11 +997,7 @@ fn select_tests_affected_by_paths(
     if changed.iter().any(|p| {
         matches!(
             p.as_str(),
-            "app-map.json"
-                | "app/app-map.json"
-                | "pdd-workspace.json"
-                | "pdd-bindings.json"
-                | "pdd-source.json"
+            "app-map.json" | "app/app-map.json" | "pdd-workspace.json" | "pdd-source.json"
         )
     }) {
         return candidates.iter().map(|t| t.path().to_string()).collect();
@@ -1091,115 +1096,6 @@ fn select_tests_affected_by_paths(
         .collect()
 }
 
-/// Scope `pdd test --diff [BASE]` / `pdd test --base REF` to Stories affected since `BASE`.
-fn resolve_diff_scoped_tests(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> DiffScopeOutcome {
-    if DIFF_BASE_INCOMPATIBLE_TEST_FLAGS
-        .iter()
-        .any(|f| plan.options.contains_key(*f))
-    {
-        write_stderr_safe(&format!(
-            "This mix of options does not work together. Run pdd {NAME_TEST} --help.\n"
-        ));
-        return DiffScopeOutcome::Done(2);
-    }
-
-    let base_opt = opt_str(&plan.options, "--base").map(str::trim);
-    let diff_ref = plan
-        .options
-        .get("--diff")
-        .and_then(OptionValue::as_str)
-        .map(str::trim);
-    if let (Some(b), Some(d)) = (base_opt, diff_ref) {
-        if b != d {
-            write_stderr_safe(
-                "Pass one base ref: use either --diff BASE or --base BASE, not two different refs.\n",
-            );
-            return DiffScopeOutcome::Done(2);
-        }
-    }
-    let explicit_base = base_opt.or(diff_ref);
-    if let Some(raw) = explicit_base {
-        if raw.is_empty() || raw.starts_with('-') {
-            write_stderr_safe(&format!(
-                "Invalid base ref \"{}\" for --diff/--base.\n",
-                cause_text(raw, &[])
-            ));
-            return DiffScopeOutcome::Done(2);
-        }
-    }
-
-    let Some(root) = git_root(opts.cwd) else {
-        write_stderr_safe("No Git project root is available.\n");
-        return DiffScopeOutcome::Done(2);
-    };
-    let real_root = fs::canonicalize(&root).unwrap_or(root);
-    let base_ref = match explicit_base {
-        Some(b) => b.to_string(),
-        None => resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string()),
-    };
-
-    let changed = match collect_changed_files_from_base(&real_root, &base_ref) {
-        Ok(c) => c,
-        Err(msg) => {
-            write_stderr_safe(&format!("{msg}\n"));
-            return DiffScopeOutcome::Done(2);
-        }
-    };
-
-    let found = match discover_project(&real_root, plan.operands.is_empty()) {
-        Ok(f) => f,
-        Err(e) => {
-            write_stderr_safe(&format!("{}\n", e.message()));
-            return DiffScopeOutcome::Done(e.exit_code());
-        }
-    };
-    if found.tests().is_empty() {
-        write_stderr_safe(&format!("{NO_TESTS}\n"));
-        return DiffScopeOutcome::Done(2);
-    }
-
-    let candidates: Vec<MatchedTest> = if plan.operands.is_empty() {
-        found.tests().to_vec()
-    } else {
-        let norm_words = normalize_selection_words(&plan.operands, opts.cwd, &real_root, &found);
-        let sel = select_tests(&found, &norm_words);
-        if !sel.unknown().is_empty() || !sel.untested().is_empty() {
-            let mut bad = sel.unknown().to_vec();
-            bad.extend_from_slice(sel.untested());
-            write_stderr_safe(&format!("No selected Story tests: {}\n", bad.join(", ")));
-            return DiffScopeOutcome::Done(2);
-        }
-        sel.selected().to_vec()
-    };
-
-    let selected_paths = select_tests_affected_by_paths(&real_root, &found, &candidates, &changed);
-    if selected_paths.is_empty() {
-        let summary =
-            format!("No Story tests are affected by changes against {base_ref}. 0 AI calls.");
-        if has_flag(&plan.options, "--json") {
-            let payload = serde_json::json!({
-                "schema_version": "pdd-runtime.check-result.v1",
-                "ok": true,
-                "batch": Value::Null,
-                "repo": real_root.to_string_lossy(),
-                "base": base_ref,
-                "changed_paths": changed,
-                "exit_code": 0,
-                "summary_line": summary,
-                "rows": [],
-                "files": [],
-                "warnings": [],
-            });
-            let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
-        } else {
-            let _ = write_stdout_epipe_safe(&format!("{summary}\n"));
-        }
-        return DiffScopeOutcome::Done(0);
-    }
-
-    DiffScopeOutcome::Selected(selected_paths)
-}
-
 pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let live_local = match validate_live_local_plan(plan, opts.cwd, false) {
         Ok(ll) => ll,
@@ -1219,4 +1115,168 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         live_local,
     };
     run_try_ext(opts.cwd, &plan.operands, &ext, opts.env)
+}
+
+pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let check = has_flag(&plan.options, "--check");
+    let json = has_flag(&plan.options, "--json");
+    let theme_str = opt_str(&plan.options, "--theme").unwrap_or("auto");
+    let Some(theme) = Theme::parse(theme_str) else {
+        write_stderr_safe(&format!(
+            "pdd draw: unsupported --theme value {theme_str:?}\n"
+        ));
+        return 2;
+    };
+    let out_dir = opt_str(&plan.options, "--out-dir").map(std::path::PathBuf::from);
+
+    let targets: Vec<std::path::PathBuf> = if plan.operands.is_empty() && out_dir.is_some() {
+        let root = git_root(opts.cwd).unwrap_or_else(|| opts.cwd.to_path_buf());
+        let local_prompts = opts.cwd.join("prompts");
+        let repo_prompts = root.join("prompts");
+        vec![if local_prompts.is_dir() {
+            local_prompts
+        } else if repo_prompts.is_dir() {
+            repo_prompts
+        } else {
+            opts.cwd.to_path_buf()
+        }]
+    } else {
+        plan.operands.iter().map(std::path::PathBuf::from).collect()
+    };
+
+    let report = match draw_paths_in(
+        opts.cwd,
+        &targets,
+        &DrawOptions {
+            check,
+            theme,
+            out_dir,
+        },
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            if json {
+                let payload = serde_json::json!({
+                    "schema_version": "pdd.draw.v1",
+                    "ok": false,
+                    "check": check,
+                    "error": err.message,
+                });
+                let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+            } else {
+                write_stderr_safe(&format!("pdd draw: {}\n", err.message));
+            }
+            return 2;
+        }
+    };
+
+    for warning in &report.warnings {
+        write_stderr_safe(&format!("{warning}\n"));
+    }
+
+    if json {
+        let payload = serde_json::json!({
+            "schema_version": "pdd.draw.v1",
+            "ok": report.ok,
+            "check": report.check,
+            "written": report.written,
+            "unchanged": report.unchanged,
+            "fresh": report.fresh,
+            "stale": report.stale,
+            "missing": report.missing,
+            "orphan": report.orphan,
+            "failed": report.failed,
+            "cards": report.cards,
+            "skipped": report.skipped,
+        });
+        let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+        return if report.ok { 0 } else { 1 };
+    }
+
+    if !report.cards.is_empty() {
+        let mut out = format!(
+            "{:<28} {:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {:<22} {:>7} {:>7}  {}\n",
+            "prompt",
+            "rows",
+            "inputs",
+            "outputs",
+            "merged",
+            "on row",
+            "crossings",
+            "below P / C / S / ports",
+            "height",
+            "bytes",
+            "status"
+        );
+        for card in &report.cards {
+            let status_label = match card.status {
+                CardStatus::Written => "WRITTEN",
+                CardStatus::Unchanged => "OK",
+                CardStatus::Fresh => "OK",
+                CardStatus::Stale => "STALE",
+                CardStatus::Missing => "MISSING",
+                CardStatus::Orphan => "ORPHAN",
+                CardStatus::Failed => "FAILED",
+            };
+            let rows_col = format!("{} {}", card.entries, card.word);
+            let deps_col = format!(
+                "{} / {} / {} / {}",
+                card.deps[0], card.deps[1], card.deps[2], card.deps[3]
+            );
+            let id_col = if card.id.is_empty() {
+                let fallback = if !card.prompt_path.as_os_str().is_empty() {
+                    &card.prompt_path
+                } else {
+                    &card.svg_path
+                };
+                fallback
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                card.id.clone()
+            };
+            out.push_str(&format!(
+                "{id_col:<28} {rows_col:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {deps_col:<22} {:>5}px {:>7}  {status_label}\n",
+                card.inputs,
+                card.outputs,
+                card.merged,
+                card.inline,
+                card.crossings,
+                card.height,
+                card.bytes,
+            ));
+            for pr in card.problems.iter().take(8) {
+                out.push_str(&format!("     - {pr}\n"));
+            }
+        }
+        let _ = write_stdout_epipe_safe(&out);
+    }
+
+    for sk in &report.skipped {
+        let rel = sk.path.strip_prefix(opts.cwd).unwrap_or(&sk.path).display();
+        let _ = write_stdout_epipe_safe(&format!("skipped, no card: {rel} ({})\n", sk.reason));
+    }
+
+    if report.ok {
+        let _ = write_stdout_epipe_safe("all cards OK\n");
+        0
+    } else {
+        if report.stale > 0 || report.missing > 0 {
+            let _ = write_stdout_epipe_safe(&format!(
+                "{} stale, {} missing. Run: pdd draw\n",
+                report.stale, report.missing
+            ));
+        }
+        if report.orphan > 0 {
+            let _ = write_stdout_epipe_safe(&format!(
+                "{} orphan .prompt.svg cards found (remove stale card files)\n",
+                report.orphan
+            ));
+        }
+        if report.failed > 0 {
+            let _ = write_stdout_epipe_safe(&format!("{} cards FAILED\n", report.failed));
+        }
+        1
+    }
 }

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/completion.prompt.md
+
 //! Shell tab-completion generator for bash and zsh.
 
 use crate::catalog::{public_command_routes, OperandType};
@@ -69,7 +71,8 @@ pub fn render_completion(shell: &str) -> Result<String, String> {
                 }
             }
             for op in route.operands {
-                if let OperandType::Choice(choices) = op.ty {
+                if let OperandType::Choice(choices) | OperandType::TextWithChoices(choices) = op.ty
+                {
                     for choice in choices {
                         add(&mut second, route.prefix[0], choice);
                     }
@@ -104,7 +107,8 @@ pub fn render_completion(shell: &str) -> Result<String, String> {
                 }
             }
             for op in route.operands {
-                if let OperandType::Choice(choices) = op.ty {
+                if let OperandType::Choice(choices) | OperandType::TextWithChoices(choices) = op.ty
+                {
                     for choice in choices {
                         add(&mut third, &k, choice);
                     }

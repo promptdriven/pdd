@@ -9,9 +9,9 @@ use super::agy_selection::{
 };
 use super::session::{
     assert_safe_runtime_dir, is_safe_readable_dir, metadata_uid, parse_wrapper_leading_args,
-    read_safe_json_regular_file, spawn_session_binary, sweep_live_pids, HeartbeatConfig,
-    HeartbeatHandle, WrapperInvocation, WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS,
-    MIN_REUSABLE_LEASE_REMAINING_MS,
+    read_safe_json_regular_file, spawn_session_binary, sweep_live_pids,
+    write_misplaced_wrapper_flag_hint, HeartbeatConfig, HeartbeatHandle, WrapperInvocation,
+    WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::client::{heartbeat_cloud_lease, list_cloud_accounts, release_cloud_lease};
 use crate::cloud::state::{
@@ -21,13 +21,17 @@ use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
 };
-use crate::leases::{lease_cloud_account, LeaseRequest};
+use crate::leases::{
+    extract_preferred_unavailable_fallback, format_paid_credits_launch_notice,
+    format_preferred_unavailable_fallback_notice, is_paid_credits_lease_reply, lease_cloud_account,
+    LeaseRequest,
+};
+use crate::wrappers::session::{default_is_pid_alive, signal_to_exit_code};
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, current_uid, read_json_object_quiet, resolve_absolute,
     resolve_pdd_state_base, unlink_quiet, write_atomic_private,
 };
 use pdd_infra::redact::{redact_secrets, remember_secret};
-use pdd_infra::subprocess::{default_is_pid_alive, signal_to_exit_code};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -52,34 +56,36 @@ Usage:
   pdd agy --account <label> [AGY_ARGS...]
   pdd agy --pdd-help
 
-Put --account <label> (or --account=<label>) before Antigravity flags such as
---conversation (for example: pdd agy --account <label> --conversation=ID).
-The pdd-agy alias also works.
+Behavior:
+  - Leaves your personal Antigravity login untouched.
+  - Put --account <label> (or --account=<label>) before Antigravity flags such as
+    --conversation (for example: pdd agy --account <label> --conversation=ID).
+  - The pdd-agy alias also works.
 
-Enroll with pdd accounts add --provider agy or pdd accounts import --provider agy.
+Enroll with: pdd accounts add --provider agy  (or: pdd accounts import --provider agy)
 ";
 
 fn root(env: &BTreeMap<String, String>) -> PathBuf {
     resolve_absolute(&resolve_pdd_state_base(env).join("agy-runtime"))
 }
 
-pub(crate) fn invalidate_shared_agy_lease(env: &BTreeMap<String, String>) {
+pub(crate) fn invalidate_shared_agy_lease(
+    env: &BTreeMap<String, String>,
+) -> Result<(), CloudAccountsError> {
     let root = root(env);
     // A launch holding the lock may still be waiting to publish the pointer.
-    if fs::symlink_metadata(&root).is_ok()
-        && assert_safe_runtime_dir(&root, true, None, LOCK_LABEL).is_ok()
-    {
-        let _ = locked(&root, || {
-            unlink_quiet(&root.join("shared.json"));
-            Ok(())
-        });
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {
+            assert_safe_runtime_dir(&root, true, None, LOCK_LABEL)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(io_error(err)),
     }
-}
-
-pub(crate) fn invalidate_shared_agy_lease_if_agy(provider: &str, env: &BTreeMap<String, String>) {
-    if provider == "agy" {
-        invalidate_shared_agy_lease(env);
-    }
+    locked(&root, || match fs::remove_file(root.join("shared.json")) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_error(err)),
+    })
 }
 
 fn locked<T>(
@@ -118,6 +124,10 @@ struct Lease {
     account_id: String,
     #[serde(default)]
     label: String,
+    #[serde(default)]
+    is_owner: Option<bool>,
+    #[serde(default)]
+    owner_login: Option<String>,
     #[serde(default)]
     invalidated: bool,
     expires_at: String,
@@ -177,6 +187,10 @@ impl Lease {
             email: email.into(),
             account_id: account["account_id"].as_str().unwrap_or_default().into(),
             label: account["label"].as_str().unwrap_or_default().into(),
+            is_owner: account["is_owner"]
+                .as_bool()
+                .or_else(|| account["shared"].as_bool().map(|shared| !shared)),
+            owner_login: account["owner_login"].as_str().map(str::to_string),
             invalidated: false,
             expires_at: expires_at.into(),
             last_heartbeat_at: iso_from_epoch_ms(now_epoch_ms()),
@@ -195,6 +209,22 @@ impl Lease {
         } else {
             &self.email
         }
+    }
+
+    fn start_proxy(
+        self,
+        session: &Path,
+        invalidate: Option<LeaseInvalidator>,
+        direct_upstream: Option<Url>,
+    ) -> Result<SessionProxy, CloudAccountsError> {
+        if direct_upstream.is_some() && !is_loopback_url(&self.route) {
+            return Err(CloudAccountsError::new(
+                "PDD_AGY_DIRECT_UPSTREAM_URL is only allowed with a loopback gateway route.",
+                "invalid_direct_upstream",
+            ));
+        }
+        SessionProxy::start(session, self.route, self.grant, invalidate, direct_upstream)
+            .map_err(io_error)
     }
 
     fn summary<'a>(&self, accounts: &'a [Value]) -> Option<&'a Value> {
@@ -283,8 +313,18 @@ impl Lease {
         if let Some(expiry) = beat["expires_at"].as_str() {
             self.expires_at = expiry.into();
         }
-        if let Some(id) = beat["account_id"].as_str().filter(|id| !id.is_empty()) {
+        let updates = super::session::heartbeat_seat_updates(Some(&self.account_id), beat);
+        if let Some(id) = updates.get("account_id").and_then(Value::as_str) {
             self.account_id = id.into();
+        }
+        if let Some(label) = updates.get("label") {
+            self.label = label.as_str().unwrap_or_default().into();
+        }
+        if let Some(owner) = updates.get("is_owner") {
+            self.is_owner = owner.as_bool();
+        }
+        if let Some(login) = updates.get("owner_login") {
+            self.owner_login = login.as_str().map(str::to_string);
         }
         self.last_heartbeat_at = iso_from_epoch_ms(now_epoch_ms());
     }
@@ -344,11 +384,18 @@ fn valid_lease_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+fn is_loopback_url(url: &Url) -> bool {
+    url.host_str().is_some_and(|h| {
+        matches!(
+            h.to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1" | "[::1]"
+        )
+    })
+}
+
 fn normalize_route(url: &str, id: &str) -> Option<Url> {
     let mut url = Url::parse(url).ok()?;
-    let loopback = url
-        .host_str()
-        .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]"));
+    let loopback = is_loopback_url(&url);
     if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
         || url.host().is_none()
         || !url.username().is_empty()
@@ -369,6 +416,45 @@ fn normalize_route(url: &str, id: &str) -> Option<Url> {
     };
     url.set_path(&path);
     Some(url)
+}
+
+fn parse_direct_upstream_override(
+    env: &BTreeMap<String, String>,
+) -> Result<Option<Url>, CloudAccountsError> {
+    let Some(raw) = env
+        .get("PDD_AGY_DIRECT_UPSTREAM_URL")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    let invalid = || {
+        CloudAccountsError::new(
+            "Invalid PDD_AGY_DIRECT_UPSTREAM_URL: expected a loopback http(s) origin with a loopback Cloud Accounts endpoint.",
+            "invalid_direct_upstream",
+        )
+    };
+    let accounts_raw = env
+        .get("PDD_ACCOUNTS_URL")
+        .or_else(|| env.get("PDD_CLOUD_URL"))
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(invalid)?;
+    let accounts_url = Url::parse(accounts_raw).map_err(|_| invalid())?;
+    if !is_loopback_url(&accounts_url) {
+        return Err(invalid());
+    }
+    let url = Url::parse(raw).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !is_loopback_url(&url)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(Some(url))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -490,9 +576,10 @@ fn join(
     session: &Path,
     preferred: Option<&str>,
     requested: Option<AgyModelGroup>,
+    allow_paid_credits: Option<bool>,
     cwd: &Path,
     env: &BTreeMap<String, String>,
-) -> Result<(Membership, Lease, Option<String>), CloudAccountsError> {
+) -> Result<(Membership, Lease, Vec<String>), CloudAccountsError> {
     let saved_state = read_cloud_accounts_state(env);
     let pinned_default_id = saved_state
         .active_for("agy")
@@ -512,13 +599,13 @@ fn join(
                 accounts: None,
             }
         };
-        let mut notice: Option<String> = None;
+        let mut notices: Vec<String> = Vec::new();
         let (group, lease, created) = if let Some((group, lease)) = lookup.reusable {
             if requested.is_none() {
                 if let Some(accounts) = lookup.accounts.as_deref() {
                     let plan = select_agy_candidate(accounts, None, pinned_default_id.as_deref());
                     if plan.used_gemini_fallback {
-                        notice = Some(lease.gemini_fallback_notice(lease.summary(accounts)));
+                        notices.push(lease.gemini_fallback_notice(lease.summary(accounts)));
                     }
                 }
             }
@@ -530,12 +617,9 @@ fn join(
             let group = Uuid::new_v4();
             let holder = format!("pdd-agy-{group}");
             let (reply, used_gemini_fallback) = if let Some(preferred_label) = preferred {
-                let mut request = LeaseRequest::for_provider("agy");
+                let mut request = LeaseRequest::pinned("agy", preferred_label);
                 request.holder_id = &holder;
-                request.auto_rotate = Some(false);
-                request.preferred_label = Some(preferred_label);
-                request.allow_cooling = true;
-                request.update_state = false;
+                request.allow_paid_credits = allow_paid_credits;
                 (lease_cloud_account(&request, cwd, env)?, false)
             } else {
                 let plan = accounts.as_deref().map(|list| {
@@ -546,6 +630,7 @@ fn join(
                 request.auto_rotate = Some(true);
                 request.preferred_label = None;
                 request.allow_cooling = false;
+                request.allow_paid_credits = allow_paid_credits;
                 request.update_state = false;
                 if let Some(ref p) = plan {
                     if p.preferred_account_id.is_some() {
@@ -564,6 +649,7 @@ fn join(
                             fb_req.current_account_id = Some(None);
                             fb_req.skip_account_ids = fallback_skips;
                             fb_req.allow_cooling = false;
+                            fb_req.allow_paid_credits = allow_paid_credits;
                             fb_req.update_state = false;
                             let fb_reply = lease_cloud_account(&fb_req, cwd, env)?;
                             if fb_reply["state"] == "leased" {
@@ -592,11 +678,24 @@ fn join(
                 .as_deref()
                 .and_then(|list| lease.summary(list))
                 .or_else(|| reply.get("account").filter(|a| a.is_object()));
+            if let Some(fb) = extract_preferred_unavailable_fallback(&reply) {
+                notices.push(format_preferred_unavailable_fallback_notice(
+                    &fb,
+                    Some(&lease.label),
+                ));
+            }
+            if is_paid_credits_lease_reply(&reply) {
+                notices.push(format_paid_credits_launch_notice(Some(&lease.label)));
+            }
             if let Some(pinned_label) = preferred {
                 let target_group = requested.unwrap_or(AgyModelGroup::Gemini);
-                notice = lease.pinned_depleted_warning(summary, pinned_label, target_group);
+                if let Some(warn) =
+                    lease.pinned_depleted_warning(summary, pinned_label, target_group)
+                {
+                    notices.push(warn);
+                }
             } else if used_gemini_fallback {
-                notice = Some(lease.gemini_fallback_notice(summary));
+                notices.push(lease.gemini_fallback_notice(summary));
             }
             (group, lease, true)
         };
@@ -635,7 +734,7 @@ fn join(
             unlink_quiet(&session.join("membership.json"));
             return Err(error);
         }
-        Ok((membership, lease, notice))
+        Ok((membership, lease, notices))
     })
 }
 
@@ -674,6 +773,13 @@ fn clean(
     Ok(())
 }
 
+pub(super) fn apply_agy_heartbeat_refresh(path: &Path, id: &str, beat: &Value) {
+    if let Some(mut lease) = read_json::<Lease>(path).filter(|lease| lease.id == id) {
+        lease.refresh(beat);
+        let _ = write_json(path, &lease);
+    }
+}
+
 fn heartbeat(
     root: &Path,
     member: &Membership,
@@ -702,14 +808,7 @@ fn heartbeat(
             cwd: cwd.into(),
             env: env.clone(),
         },
-        move |id, beat| {
-            if let Some(mut lease) =
-                read_json::<Lease>(&refresh_path).filter(|lease| lease.id == id)
-            {
-                lease.refresh(beat);
-                let _ = write_json(&refresh_path, &lease);
-            }
-        },
+        move |id, beat| apply_agy_heartbeat_refresh(&refresh_path, id, beat),
         move |id| {
             if read_json::<Lease>(&invalid_path).is_some_and(|lease| lease.id == id) {
                 unlink_quiet(&invalid_path);
@@ -904,6 +1003,7 @@ fn run_session(
 ) -> Result<i32, CloudAccountsError> {
     #[cfg(unix)]
     let _launcher = LauncherWatch::start(env).map_err(io_error)?;
+    let direct_upstream = parse_direct_upstream_override(env)?;
     let root = root(env);
     assert_safe_runtime_dir(&root, true, None, LOCK_LABEL)?;
     let personal = resolve_home_dir_opt(env)
@@ -934,15 +1034,17 @@ fn run_session(
     let home = session.join("home");
     let profile = Profile::stage(&canonical_personal, &home).map_err(io_error)?;
     let requested_group = parse_requested_model_group(parsed.rest_args());
-    let (member, lease, notice) = join(
+    let pinned_label = super::session::resolve_launch_pin("agy", parsed.preferred_account(), env);
+    let (member, lease, notices) = join(
         &root,
         &session,
-        parsed.preferred_account(),
+        pinned_label.as_deref(),
         requested_group,
+        parsed.allow_paid_credits(),
         cwd,
         env,
     )?;
-    if let Some(message) = notice {
+    for message in notices {
         let _ = writeln!(stderr, "{}", redact_secrets(&message, &[]));
     }
     if let Some(signal) = signals.received_signal_name() {
@@ -961,12 +1063,10 @@ fn run_session(
         }),
     )?;
 
-    let invalidate = parsed
-        .preferred_account()
+    let invalidate = pinned_label
         .is_none()
         .then(|| lease_invalidator(root.clone(), member.group));
-    let proxy =
-        SessionProxy::start(&session, lease.route, lease.grant, invalidate).map_err(io_error)?;
+    let proxy = lease.start_proxy(&session, invalidate, direct_upstream)?;
     let mut child_env = profile.child_env(env);
     proxy.configure_child(&mut child_env);
     let command = env
@@ -1026,9 +1126,17 @@ fn run_session(
     }
     locked(&root, || profile.write_back().map_err(io_error))?;
     resume_result?;
-    Ok(signals
-        .received_signal_name()
-        .map_or(result.exit_code(), signal_to_exit_code))
+    let received_signal = signals.received_signal_name();
+    let exit_code = received_signal.map_or(result.exit_code(), signal_to_exit_code);
+    write_misplaced_wrapper_flag_hint(
+        stderr,
+        "agy",
+        parsed.misplaced_wrapper_flag(),
+        exit_code,
+        result.spawn_error(),
+        received_signal,
+    );
+    Ok(exit_code)
 }
 
 pub fn run_pdd_agy_cli(

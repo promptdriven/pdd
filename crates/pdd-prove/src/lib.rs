@@ -1,28 +1,24 @@
-pub mod detect;
-mod focused_tests;
-pub mod formal;
-pub mod polyglot;
-pub mod runner;
-mod script_trust;
-pub mod stuck_watch;
-pub mod test_isolation;
+// Prompt: prompts/cli/prove.prompt.md
 
-pub use formal::{
-    discover_formal_scope, inspect_formal_file_binding, is_production_code_file,
-    run_formal_verification, verify_formal_mutation_control, FormalBinding, FormalFileResult,
-    FormalProofRecord, FormalScope, FormalVerificationRequest, FormalVerificationResult,
-    InvariantRule, MutationControlResult,
-};
-pub use polyglot::{
-    build_runner_env, build_runner_invocation, detect_test_runner, extract_test_cases,
-    normalize_runner_kind, parse_cargo_report, parse_go_json_report, parse_junit_xml,
-    parse_pytest_verbose_report, parse_tap_report, parse_test_summary_output,
-    parse_vitest_verbose_report, resolve_pytest_binary, DetectedTestRunner, ParsedReport,
-    RunnerInvocation, TestCaseRecord, TestCounts, TEST_RUNNER_KINDS,
-};
-pub use runner::{
+pub mod contrast;
+pub mod detect;
+pub mod exec;
+mod gates;
+mod lock;
+pub mod runner;
+#[cfg(unix)]
+mod termination;
+pub mod types;
+mod worktree;
+
+pub use contrast::run_bug_contrast;
+pub use detect::{
     detect_repo_test_command, detect_repo_test_command_with_env,
-    detect_repo_test_command_with_probe, run_prove, run_prove_with_options, ProveOptions,
-    ProveOutput, ProveRequest, EXIT_FAILED, EXIT_NOT_PROVED, EXIT_PROVED, EXIT_USAGE,
+    detect_repo_test_command_with_probe, resolve_local_venv_pytest,
+};
+pub use exec::{exec_shell, summarize_output, CommandResult, ExecConfig, DEFAULT_TIMEOUT_MS};
+pub use runner::{run_prove, run_prove_with_options};
+pub use types::{
+    ProveOptions, ProveOutput, ProveRequest, EXIT_FAILED, EXIT_NOT_PROVED, EXIT_PROVED, EXIT_USAGE,
     OUTCOME_FAILED, OUTCOME_NOT_PROVED, OUTCOME_PROVED,
 };

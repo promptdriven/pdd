@@ -1,6 +1,8 @@
 //! Thin Prompt Runtime delegation bridge to managed `@promptdriven/runtime-client`,
 //! plus the Client JIT bridge (`jit`) and local compiled code test runner (`compiled_test`).
 
+pub mod agent_timing;
+pub mod agent_timing_sync;
 pub mod bridge;
 pub mod client;
 pub mod compiled_test;
@@ -13,7 +15,7 @@ pub use bridge::{
     run_check_ext, run_jobs, run_mcp, run_request_mode, run_try, run_try_ext,
     CapturedSourceSummary, CheckOptions, CheckOptionsExt, LiveLocalOptions,
     SavedStoryEvidenceInput, SavedStoryEvidenceReply, SavedStoryEvidenceRow, ServeOptions,
-    TryOptions, TryOptionsExt,
+    TryOptions, TryOptionsExt, LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
 };
 pub use compiled_test::blind_build::{run_blind_build, BlindBuildOptions};
 pub use compiled_test::target_both::{run_target_both, TargetBothOptions};

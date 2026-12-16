@@ -1,15 +1,15 @@
-use crate::markdown::{clean, csv, parse_section_table_rows, SHARED_SURFACE_COLS};
+// Prompt: prompts/cli/prove.prompt.md
+
 use crate::ownership::is_test_owned_path;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::git_exec;
 use pdd_infra::glob_regex::{compile_glob_matcher, GlobMatcher};
 use pdd_infra::path::is_canonical_repo_path;
-use pdd_infra::redact::format_teaching_detail;
+use pdd_infra::subprocess::find_executable_on_path;
 use pdd_infra::test_paths::{
     is_configured_test_path, is_non_production_pyproject_edit, read_pytest_testpaths,
 };
 use regex::Regex;
-use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
@@ -20,11 +20,16 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 const MAX_VERIFY_PATHS: usize = 100;
-const MAX_VERIFY_HOOKS: usize = 25;
-const PROOF_TIERS: &[&str] = &["simulated", "real-host", "adversarial"];
-const EXTERNAL_KINDS: &[&str] = &["cli", "web", "playwright", "command"];
-const FORBIDDEN_METRIC_SEGS: &[&str] = &["__proto__", "constructor", "prototype"];
-
+const PROOF_TIERS: &[&str] = &["simulated", "local-live", "real-host", "adversarial"];
+const VERIFY_KEYS: &[&str] = &[
+    "test",
+    "test_paths",
+    "timeout_minutes",
+    "trust_files",
+    "checks",
+    "paths",
+    "formal_command",
+];
 #[derive(Debug, Clone)]
 pub struct VerifyPathRecipe {
     id: String,
@@ -35,6 +40,7 @@ pub struct VerifyPathRecipe {
     matchers: Vec<GlobMatcher>,
     run: String,
     needs: Vec<String>,
+    legacy_path: bool,
 }
 
 impl VerifyPathRecipe {
@@ -66,6 +72,10 @@ impl VerifyPathRecipe {
         &self.needs
     }
 
+    pub fn is_legacy_path(&self) -> bool {
+        self.legacy_path
+    }
+
     pub fn matches_file(&self, file_path: &str) -> bool {
         self.matchers.iter().any(|m| m.matches(file_path))
     }
@@ -87,14 +97,10 @@ impl MatchedVerifyPath {
     }
 }
 
-mod hooks;
-pub use hooks::{
-    evaluate_perf_budget, extract_perf_metric, match_external_checks, match_perf_checks,
-    PerfBudgetResult, PerfMetricResult, VerifyExternalCheck, VerifyPerfCheck,
-};
-use hooks::{
-    parse_optional_hook_needs, parse_optional_hook_timeout, parse_optional_hook_when,
-    parse_optional_test_paths,
+mod tiers;
+pub use tiers::{
+    classify_verify_path_tier, format_proof_tiers_line, summarize_proof_tiers, ProofTierGroup,
+    ProofTierPathInput, ProofTierTestInput, ProofTiersSummary,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,14 +118,13 @@ pub struct VerifyConfig {
     test: Option<String>,
     test_paths: Vec<String>,
     test_path_matchers: Vec<GlobMatcher>,
-    report: Option<String>,
+    trust_files: Vec<String>,
+    trust_file_matchers: Vec<GlobMatcher>,
     formal_command: Option<String>,
-    mutation_command: Option<String>,
-    integration_exclude_parts: Vec<String>,
+    timeout_minutes: Option<i32>,
     paths: Vec<VerifyPathRecipe>,
-    external: Vec<VerifyExternalCheck>,
-    perf: Vec<VerifyPerfCheck>,
     errors: Vec<String>,
+    warnings: Vec<String>,
     load_status: VerifyLoadStatus,
 }
 
@@ -131,14 +136,13 @@ impl VerifyConfig {
             test: None,
             test_paths: Vec::new(),
             test_path_matchers: Vec::new(),
-            report: None,
+            trust_files: Vec::new(),
+            trust_file_matchers: Vec::new(),
             formal_command: None,
-            mutation_command: None,
-            integration_exclude_parts: Vec::new(),
+            timeout_minutes: None,
             paths: Vec::new(),
-            external: Vec::new(),
-            perf: Vec::new(),
             errors: Vec::new(),
+            warnings: Vec::new(),
             load_status,
         }
     }
@@ -155,8 +159,31 @@ impl VerifyConfig {
         self.test.as_deref()
     }
 
+    pub fn timeout_minutes(&self) -> Option<i32> {
+        self.timeout_minutes
+    }
+
     pub fn test_paths(&self) -> &[String] {
         &self.test_paths
+    }
+
+    pub fn trust_files(&self) -> &[String] {
+        &self.trust_files
+    }
+
+    pub fn matched_trust_files(&self, touched_files: &[String]) -> Vec<String> {
+        if self.trust_file_matchers.is_empty() {
+            return Vec::new();
+        }
+        touched_files
+            .iter()
+            .filter(|raw| {
+                let norm = raw.trim();
+                let norm = norm.strip_prefix("./").unwrap_or(norm);
+                !norm.is_empty() && self.trust_file_matchers.iter().any(|m| m.matches(norm))
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn matches_test_paths(&self, touched_files: &[String]) -> bool {
@@ -168,32 +195,32 @@ impl VerifyConfig {
             })
     }
 
-    pub fn report_path(&self) -> Option<&str> {
-        self.report.as_deref()
-    }
-
     pub fn formal_command(&self) -> Option<&str> {
         self.formal_command.as_deref()
-    }
-
-    pub fn mutation_command(&self) -> Option<&str> {
-        self.mutation_command.as_deref()
-    }
-
-    pub fn integration_exclude_parts(&self) -> &[String] {
-        &self.integration_exclude_parts
     }
 
     pub fn paths(&self) -> &[VerifyPathRecipe] {
         &self.paths
     }
 
-    pub fn external(&self) -> &[VerifyExternalCheck] {
-        &self.external
+    /// Alias for `paths()` covering both `verify.checks[]` and `verify.paths[]`.
+    pub fn checks(&self) -> &[VerifyPathRecipe] {
+        &self.paths
     }
 
-    pub fn perf(&self) -> &[VerifyPerfCheck] {
-        &self.perf
+    /// True when at least one recipe was declared under explicit `verify.checks[]`
+    /// (as opposed to legacy `verify.paths[]`).
+    pub fn has_explicit_checks(&self) -> bool {
+        self.paths.iter().any(|r| !r.legacy_path)
+    }
+
+    /// Recipes declared explicitly under `verify.checks[]` (excluding legacy `verify.paths[]`).
+    pub fn explicit_checks(&self) -> impl Iterator<Item = &VerifyPathRecipe> {
+        self.paths.iter().filter(|r| !r.legacy_path)
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     pub fn errors(&self) -> &[String] {
@@ -247,38 +274,6 @@ impl CapabilityState {
             .filter(|cap| !self.available.contains(cap.as_str()))
             .cloned()
             .collect()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MultiPartGuardResult {
-    applicable: bool,
-    parts: Vec<String>,
-    covered: bool,
-    /// Not-proved findings, most important first. More than one when, for
-    /// example, one integration recipe failed and another was withheld.
-    reasons: Vec<String>,
-}
-
-impl MultiPartGuardResult {
-    pub fn applicable(&self) -> bool {
-        self.applicable
-    }
-
-    pub fn parts(&self) -> &[String] {
-        &self.parts
-    }
-
-    pub fn covered(&self) -> bool {
-        self.covered
-    }
-
-    pub fn reason(&self) -> Option<&str> {
-        self.reasons.first().map(String::as_str)
-    }
-
-    pub fn reasons(&self) -> &[String] {
-        &self.reasons
     }
 }
 
@@ -360,6 +355,53 @@ fn retired_formal_target_errors(root: &Value, section: &Value, source_path: &str
     errors
 }
 
+fn parse_optional_test_paths(
+    sec_obj: &serde_json::Map<String, Value>,
+    source_path: &str,
+    errors: &mut Vec<String>,
+) -> (Vec<String>, Vec<GlobMatcher>) {
+    let Some(val) = sec_obj.get("test_paths") else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(arr) = val.as_array() else {
+        errors.push(format!(
+            "{source_path}: \"verify.test_paths\" must be a non-empty array of glob patterns."
+        ));
+        return (Vec::new(), Vec::new());
+    };
+    if arr.is_empty() {
+        errors.push(format!(
+            "{source_path}: \"verify.test_paths\" must be a non-empty array of glob patterns."
+        ));
+        return (Vec::new(), Vec::new());
+    }
+    if arr.len() > MAX_VERIFY_PATHS {
+        errors.push(format!(
+            "{source_path}: \"verify.test_paths\" exceeds the maximum of {MAX_VERIFY_PATHS} entries."
+        ));
+        return (Vec::new(), Vec::new());
+    }
+    let mut globs = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(raw) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            errors.push(format!(
+                "{source_path}: \"verify.test_paths\" must be a non-empty array of glob patterns."
+            ));
+            return (Vec::new(), Vec::new());
+        };
+        globs.push(raw.to_string());
+    }
+    let compiled: Option<Vec<GlobMatcher>> =
+        globs.iter().map(|g| compile_glob_matcher(g)).collect();
+    let Some(matchers) = compiled else {
+        errors.push(format!(
+            "{source_path}: \"verify.test_paths\" contains an invalid or oversized glob."
+        ));
+        return (Vec::new(), Vec::new());
+    };
+    (globs, matchers)
+}
+
 pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConfig {
     static ID_RE: OnceLock<Regex> = OnceLock::new();
     let id_re =
@@ -399,7 +441,34 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         return cfg;
     };
 
+    let mut warnings = Vec::new();
     let mut errors = retired_errors;
+    if val.get("verify").is_some() {
+        for key in sec_obj
+            .keys()
+            .filter(|key| key.as_str() != "formal_targets" && !VERIFY_KEYS.contains(&key.as_str()))
+        {
+            if matches!(
+                key.as_str(),
+                "report" | "mutation_command" | "external" | "perf" | "integration_exclude_parts"
+            ) {
+                warnings.push(format!("{source_path}: retired setting verify.{key} is ignored. Move any required commands into verify.checks[]."));
+                continue;
+            }
+            errors.push(format!(
+                "{source_path}: unknown verification setting \"verify.{key}\"."
+            ));
+        }
+    }
+    let timeout_minutes = sec_obj.get("timeout_minutes").and_then(|value| {
+        match value.as_i64() {
+            Some(minutes @ 1..=120) => Some(minutes as i32),
+            _ => {
+                errors.push(format!("{source_path}: \"verify.timeout_minutes\" must be a whole number from 1 to 120."));
+                None
+            }
+        }
+    });
     let mut test = None;
     if let Some(v) = sec_obj.get("test") {
         match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -411,17 +480,30 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
     }
     let (test_paths, test_path_matchers) =
         parse_optional_test_paths(sec_obj, source_path, &mut errors);
-    let mut report = None;
-    if let Some(v) = sec_obj.get("report") {
-        match v
-            .as_str()
-            .map(str::trim)
-            .filter(|s| is_canonical_repo_path(s))
-        {
-            Some(s) => report = Some(s.to_string()),
-            None => errors.push(format!(
-                "{source_path}: \"verify.report\" must be a repository-relative file path."
-            )),
+    let mut trust_files = Vec::new();
+    let mut trust_file_matchers = Vec::new();
+    if let Some(tf_val) = sec_obj.get("trust_files") {
+        if let Some(arr) = tf_val.as_array() {
+            for (idx, item) in arr.iter().enumerate() {
+                match item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(pat) => match compile_glob_matcher(pat) {
+                        Some(m) => {
+                            trust_files.push(pat.to_string());
+                            trust_file_matchers.push(m);
+                        }
+                        None => errors.push(format!(
+                            "{source_path}: verify.trust_files[{idx}] contains an invalid or oversized glob."
+                        )),
+                    },
+                    None => errors.push(format!(
+                        "{source_path}: verify.trust_files[{idx}] must be a nonblank glob string."
+                    )),
+                }
+            }
+        } else {
+            errors.push(format!(
+                "{source_path}: \"verify.trust_files\" must be an array of glob strings."
+            ));
         }
     }
     let mut formal_command = None;
@@ -433,471 +515,184 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
             )),
         }
     }
-    let mut mutation_command = None;
-    if let Some(v) = sec_obj.get("mutation_command") {
-        match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => mutation_command = Some(s.to_string()),
-            None => errors.push(format!(
-                "{source_path}: \"verify.mutation_command\" must be a nonblank command string."
-            )),
-        }
-    }
-
     let mut paths = Vec::new();
     let mut seen_ids = HashSet::new();
-    if let Some(paths_val) = sec_obj.get("paths") {
-        if let Some(arr) = paths_val.as_array() {
-            if arr.len() > MAX_VERIFY_PATHS {
-                errors.push(format!(
-                    "{source_path}: \"verify.paths\" exceeds the maximum of {MAX_VERIFY_PATHS} entries."
-                ));
-            } else {
-                for (i, item) in arr.iter().enumerate() {
-                    let Some(obj) = item.as_object() else {
-                        errors.push(format!(
-                            "{source_path}: verify.paths[{i}] must be an object."
-                        ));
-                        continue;
-                    };
-                    let id = obj
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if !id_re.is_match(id) {
-                        errors.push(format!(
-                            "{source_path}: verify.paths[{i}].id must be a valid identifier."
-                        ));
-                        continue;
-                    }
-                    if !seen_ids.insert(id.to_string()) {
-                        errors.push(format!(
-                            "{source_path}: duplicate verify.paths id \"{id}\"."
-                        ));
-                        continue;
-                    }
-                    let name = obj
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(id)
-                        .to_string();
-
-                    let raw_when: Option<Vec<String>> = match obj.get("when") {
-                        Some(Value::String(s)) => Some(vec![s.clone()]),
-                        Some(Value::Array(a))
-                            if !a.is_empty() && a.iter().all(Value::is_string) =>
-                        {
-                            Some(
-                                a.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(String::from)
-                                    .collect(),
-                            )
-                        }
-                        _ => None,
-                    };
-                    let Some(when_list) = raw_when else {
-                        errors.push(format!(
-                            "{source_path}: verify.paths[\"{id}\"].when must be a non-empty glob or array of globs."
-                        ));
-                        continue;
-                    };
-                    let matchers: Option<Vec<GlobMatcher>> =
-                        when_list.iter().map(|g| compile_glob_matcher(g)).collect();
-                    let Some(compiled_matchers) = matchers else {
-                        errors.push(format!(
-                            "{source_path}: verify.paths[\"{id}\"].when contains an invalid or oversized glob."
-                        ));
-                        continue;
-                    };
-
-                    let run = obj
-                        .get("run")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if run.is_empty() {
-                        errors.push(format!(
-                            "{source_path}: verify.paths[\"{id}\"].run must be a nonblank command string."
-                        ));
-                        continue;
-                    }
-
-                    let mut scope = None;
-                    if let Some(sc_val) = obj.get("scope") {
-                        match sc_val.as_str().map(str::trim).filter(|s| id_re.is_match(s)) {
-                            Some(s) => scope = Some(s.to_ascii_lowercase()),
-                            None => {
-                                errors.push(format!(
-                                    "{source_path}: verify.paths[\"{id}\"].scope must be a valid identifier."
-                                ));
-                                continue;
-                            }
-                        }
-                    }
-
-                    let mut tier = None;
-                    if let Some(tier_val) = obj.get("tier") {
-                        let norm_tier = tier_val
-                            .as_str()
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .unwrap_or_default();
-                        if !PROOF_TIERS.contains(&norm_tier.as_str()) {
+    for field in ["checks", "paths"] {
+        if let Some(paths_val) = sec_obj.get(field) {
+            if let Some(arr) = paths_val.as_array() {
+                if paths.len() + arr.len() > MAX_VERIFY_PATHS {
+                    errors.push(format!(
+                        "{source_path}: \"verify.{field}\" exceeds the maximum of {MAX_VERIFY_PATHS} entries."
+                    ));
+                } else {
+                    for (i, item) in arr.iter().enumerate() {
+                        let Some(obj) = item.as_object() else {
                             errors.push(format!(
-                                "{source_path}: verify.paths[\"{id}\"].tier must be one of \"simulated\", \"real-host\", or \"adversarial\"."
+                                "{source_path}: verify.{field}[{i}] must be an object."
+                            ));
+                            continue;
+                        };
+                        let id = obj
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if !id_re.is_match(id) {
+                            errors.push(format!(
+                                "{source_path}: verify.{field}[{i}].id must be a valid identifier."
                             ));
                             continue;
                         }
-                        tier = Some(norm_tier);
-                    }
+                        if !seen_ids.insert(id.to_string()) {
+                            errors.push(format!(
+                                "{source_path}: duplicate verify.{field} id \"{id}\"."
+                            ));
+                            continue;
+                        }
+                        let name = obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(id)
+                            .to_string();
 
-                    let mut needs = Vec::new();
-                    if let Some(needs_val) = obj.get("needs") {
-                        let raw_needs: Option<Vec<&str>> = match needs_val {
-                            Value::String(s) => Some(vec![s.as_str()]),
-                            Value::Array(a) => {
-                                let mut v = Vec::with_capacity(a.len());
-                                let mut ok = true;
-                                for entry in a {
-                                    if let Some(s) = entry.as_str() {
-                                        v.push(s);
-                                    } else {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                                if ok {
-                                    Some(v)
-                                } else {
-                                    None
-                                }
+                        let raw_when: Option<Vec<String>> = match obj.get("when") {
+                            Some(Value::String(s)) => Some(vec![s.clone()]),
+                            Some(Value::Array(a))
+                                if !a.is_empty() && a.iter().all(Value::is_string) =>
+                            {
+                                Some(
+                                    a.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(String::from)
+                                        .collect(),
+                                )
                             }
                             _ => None,
                         };
-                        let valid_needs =
-                            raw_needs.filter(|list| list.iter().all(|c| id_re.is_match(c.trim())));
-                        let Some(list) = valid_needs else {
+                        let Some(when_list) = raw_when else {
                             errors.push(format!(
-                                "{source_path}: verify.paths[\"{id}\"].needs must be an array of capability identifiers."
+                                "{source_path}: verify.{field}[\"{id}\"].when must be a non-empty glob or array of globs."
                             ));
                             continue;
                         };
-                        let mut seen_caps = HashSet::new();
-                        for c in list {
-                            let t = c.trim().to_string();
-                            if seen_caps.insert(t.clone()) {
-                                needs.push(t);
-                            }
-                        }
-                    }
+                        let matchers: Option<Vec<GlobMatcher>> =
+                            when_list.iter().map(|g| compile_glob_matcher(g)).collect();
+                        let Some(compiled_matchers) = matchers else {
+                            errors.push(format!(
+                                "{source_path}: verify.{field}[\"{id}\"].when contains an invalid or oversized glob."
+                            ));
+                            continue;
+                        };
 
-                    paths.push(VerifyPathRecipe {
-                        id: id.to_string(),
-                        name,
-                        scope,
-                        tier,
-                        when: when_list,
-                        matchers: compiled_matchers,
-                        run: run.to_string(),
-                        needs,
-                    });
-                }
-            }
-        } else {
-            errors.push(format!(
-                "{source_path}: \"verify.paths\" must be an array of path recipe objects."
-            ));
-        }
-    }
-
-    let mut external = Vec::new();
-    let mut perf = Vec::new();
-
-    if let Some(raw_ext) = section.get("external") {
-        if let Some(arr) = raw_ext.as_array() {
-            if arr.len() > MAX_VERIFY_HOOKS {
-                errors.push(format!("{source_path}: \"verify.external\" exceeds the maximum of {MAX_VERIFY_HOOKS} entries."));
-            } else {
-                let mut seen = HashSet::new();
-                for (i, item) in arr.iter().enumerate() {
-                    let Some(obj) = item.as_object() else {
-                        errors.push(format!(
-                            "{source_path}: verify.external[{i}] must be an object."
-                        ));
-                        continue;
-                    };
-                    let id = obj
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if !id_re.is_match(id) {
-                        errors.push(format!(
-                            "{source_path}: verify.external[{i}].id must be a valid identifier."
-                        ));
-                        continue;
-                    }
-                    if !seen.insert(id.to_string()) {
-                        errors.push(format!(
-                            "{source_path}: duplicate verify.external id \"{id}\"."
-                        ));
-                        continue;
-                    }
-                    let name = obj
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or(id)
-                        .to_string();
-                    let run = obj
-                        .get("run")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if run.is_empty() {
-                        errors.push(format!("{source_path}: verify.external[\"{id}\"].run must be a nonblank command string."));
-                        continue;
-                    }
-                    let Some((when, matchers)) =
-                        parse_optional_hook_when(obj, source_path, "external", id, &mut errors)
-                    else {
-                        continue;
-                    };
-                    let Some(needs) = parse_optional_hook_needs(
-                        obj,
-                        source_path,
-                        "external",
-                        id,
-                        id_re,
-                        &mut errors,
-                    ) else {
-                        continue;
-                    };
-                    let Some(timeout_ms) =
-                        parse_optional_hook_timeout(obj, source_path, "external", id, &mut errors)
-                    else {
-                        continue;
-                    };
-                    let kind = if let Some(kv) = obj.get("kind") {
-                        let k = kv
-                            .as_str()
-                            .map(|v| v.trim().to_ascii_lowercase())
-                            .unwrap_or_default();
-                        if !EXTERNAL_KINDS.contains(&k.as_str()) {
-                            errors.push(format!("{source_path}: verify.external[\"{id}\"].kind must be one of \"cli\", \"web\", \"playwright\", or \"command\"."));
+                        let run = obj
+                            .get("run")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if run.is_empty() {
+                            errors.push(format!(
+                                "{source_path}: verify.{field}[\"{id}\"].run must be a nonblank command string."
+                            ));
                             continue;
                         }
-                        k
-                    } else {
-                        "command".to_string()
-                    };
-                    external.push(VerifyExternalCheck {
-                        id: id.to_string(),
-                        name,
-                        kind,
-                        when,
-                        matchers,
-                        run: run.to_string(),
-                        needs,
-                        timeout_ms,
-                    });
-                }
-            }
-        } else {
-            errors.push(format!(
-                "{source_path}: \"verify.external\" must be an array."
-            ));
-        }
-    }
 
-    if let Some(raw_perf) = section.get("perf") {
-        static PERF_METRIC_RE: OnceLock<Regex> = OnceLock::new();
-        let metric_re = PERF_METRIC_RE.get_or_init(|| {
-            Regex::new(r"^(?:duration_ms|json:[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)$")
-                .expect("metric re")
-        });
-        if let Some(arr) = raw_perf.as_array() {
-            if arr.len() > MAX_VERIFY_HOOKS {
-                errors.push(format!("{source_path}: \"verify.perf\" exceeds the maximum of {MAX_VERIFY_HOOKS} entries."));
-            } else {
-                let mut seen = HashSet::new();
-                for (i, item) in arr.iter().enumerate() {
-                    let Some(obj) = item.as_object() else {
-                        errors.push(format!(
-                            "{source_path}: verify.perf[{i}] must be an object."
-                        ));
-                        continue;
-                    };
-                    let id = obj
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if !id_re.is_match(id) {
-                        errors.push(format!(
-                            "{source_path}: verify.perf[{i}].id must be a valid identifier."
-                        ));
-                        continue;
-                    }
-                    if !seen.insert(id.to_string()) {
-                        errors.push(format!("{source_path}: duplicate verify.perf id \"{id}\"."));
-                        continue;
-                    }
-                    let name = obj
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or(id)
-                        .to_string();
-                    let run = obj
-                        .get("run")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if run.is_empty() {
-                        errors.push(format!("{source_path}: verify.perf[\"{id}\"].run must be a nonblank command string."));
-                        continue;
-                    }
-                    let Some((when, matchers)) =
-                        parse_optional_hook_when(obj, source_path, "perf", id, &mut errors)
-                    else {
-                        continue;
-                    };
-                    let Some(needs) =
-                        parse_optional_hook_needs(obj, source_path, "perf", id, id_re, &mut errors)
-                    else {
-                        continue;
-                    };
-                    let Some(timeout_ms) =
-                        parse_optional_hook_timeout(obj, source_path, "perf", id, &mut errors)
-                    else {
-                        continue;
-                    };
-                    let metric = match obj.get("metric") {
-                        None => "duration_ms".to_string(),
-                        Some(v) => {
-                            let Some(ms) = v.as_str().map(str::trim) else {
-                                errors.push(format!("{source_path}: verify.perf[\"{id}\"].metric must be \"duration_ms\" or \"json:<field>\"."));
+                        let mut scope = None;
+                        if let Some(sc_val) = obj.get("scope") {
+                            match sc_val.as_str().map(str::trim).filter(|s| id_re.is_match(s)) {
+                                Some(s) => scope = Some(s.to_ascii_lowercase()),
+                                None => {
+                                    errors.push(format!(
+                                        "{source_path}: verify.{field}[\"{id}\"].scope must be a valid identifier."
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let mut tier = None;
+                        if let Some(tier_val) = obj.get("tier") {
+                            let norm_tier = tier_val
+                                .as_str()
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .unwrap_or_default();
+                            if !PROOF_TIERS.contains(&norm_tier.as_str()) {
+                                errors.push(format!(
+                                    "{source_path}: verify.{field}[\"{id}\"].tier must be one of \"simulated\", \"local-live\", \"real-host\", or \"adversarial\"."
+                                ));
+                                continue;
+                            }
+                            tier = Some(norm_tier);
+                        }
+
+                        let mut needs = Vec::new();
+                        if let Some(needs_val) = obj.get("needs") {
+                            let raw_needs: Option<Vec<&str>> = match needs_val {
+                                Value::String(s) => Some(vec![s.as_str()]),
+                                Value::Array(a) => {
+                                    let mut v = Vec::with_capacity(a.len());
+                                    let mut ok = true;
+                                    for entry in a {
+                                        if let Some(s) = entry.as_str() {
+                                            v.push(s);
+                                        } else {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if ok {
+                                        Some(v)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+                            let valid_needs = raw_needs
+                                .filter(|list| list.iter().all(|c| id_re.is_match(c.trim())));
+                            let Some(list) = valid_needs else {
+                                errors.push(format!(
+                                    "{source_path}: verify.{field}[\"{id}\"].needs must be an array of capability identifiers."
+                                ));
                                 continue;
                             };
-                            if !metric_re.is_match(ms)
-                                || ms
-                                    .split([':', '.'])
-                                    .any(|seg| FORBIDDEN_METRIC_SEGS.contains(&seg))
-                            {
-                                errors.push(format!("{source_path}: verify.perf[\"{id}\"].metric must be \"duration_ms\" or \"json:<field>\"."));
-                                continue;
+                            let mut seen_caps = HashSet::new();
+                            for c in list {
+                                let t = c.trim().to_string();
+                                if seen_caps.insert(t.clone()) {
+                                    needs.push(t);
+                                }
                             }
-                            ms.to_string()
                         }
-                    };
-                    let max_regression_pct = match obj.get("max_regression_pct") {
-                        None => 20.0,
-                        Some(v) => match v.as_f64() {
-                            Some(n) if n.is_finite() && (0.0..=500.0).contains(&n) => n,
-                            _ => {
-                                errors.push(format!("{source_path}: verify.perf[\"{id}\"].max_regression_pct must be a number in 0..500."));
-                                continue;
-                            }
-                        },
-                    };
-                    let max_absolute_ms = match obj.get("max_absolute_ms") {
-                        None => None,
-                        Some(v) => match v.as_f64() {
-                            Some(n) if n.is_finite() && n > 0.0 => Some(n),
-                            _ => {
-                                errors.push(format!("{source_path}: verify.perf[\"{id}\"].max_absolute_ms must be a positive number."));
-                                continue;
-                            }
-                        },
-                    };
-                    let default_min_delta = if metric == "duration_ms" { 50.0 } else { 0.0 };
-                    let min_delta_ms = match obj.get("min_delta_ms") {
-                        None => default_min_delta,
-                        Some(v) => match v.as_f64() {
-                            Some(n) if n.is_finite() && n >= 0.0 => n,
-                            _ => {
-                                errors.push(format!("{source_path}: verify.perf[\"{id}\"].min_delta_ms must be a non-negative number."));
-                                continue;
-                            }
-                        },
-                    };
-                    let samples = match obj.get("samples") {
-                        None => 1usize,
-                        Some(v) => match v.as_i64() {
-                            Some(n) if (1..=10).contains(&n) && !v.is_f64() => n as usize,
-                            _ => {
-                                errors.push(format!("{source_path}: verify.perf[\"{id}\"].samples must be an integer in 1..10."));
-                                continue;
-                            }
-                        },
-                    };
-                    perf.push(VerifyPerfCheck {
-                        id: id.to_string(),
-                        name,
-                        when,
-                        matchers,
-                        run: run.to_string(),
-                        needs,
-                        timeout_ms,
-                        metric,
-                        max_regression_pct,
-                        max_absolute_ms,
-                        min_delta_ms,
-                        samples,
-                    });
-                }
-            }
-        } else {
-            errors.push(format!("{source_path}: \"verify.perf\" must be an array."));
-        }
-    }
 
-    let mut integration_exclude_parts = Vec::new();
-    if let Some(raw_excl) = sec_obj.get("integration_exclude_parts") {
-        if let Some(arr) = raw_excl.as_array() {
-            let mut seen_excl = HashSet::new();
-            let mut bad = false;
-            for item in arr {
-                match item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(s) => {
-                        let low = s.to_ascii_lowercase();
-                        if seen_excl.insert(low.clone()) {
-                            integration_exclude_parts.push(low);
-                        }
-                    }
-                    None => {
-                        bad = true;
-                        break;
+                        paths.push(VerifyPathRecipe {
+                            id: id.to_string(),
+                            name,
+                            scope,
+                            tier,
+                            when: when_list,
+                            matchers: compiled_matchers,
+                            run: run.to_string(),
+                            needs,
+                            legacy_path: field == "paths",
+                        });
                     }
                 }
-            }
-            if bad {
-                integration_exclude_parts.clear();
+            } else {
                 errors.push(format!(
-                    "{source_path}: \"verify.integration_exclude_parts\" must be an array of nonblank part names."
+                    "{source_path}: \"verify.{field}\" must be an array of path recipe objects."
                 ));
             }
-        } else {
-            errors.push(format!(
-                "{source_path}: \"verify.integration_exclude_parts\" must be an array of nonblank part names."
-            ));
         }
     }
 
     let configured = test.is_some()
         || !test_paths.is_empty()
-        || report.is_some()
+        || !trust_files.is_empty()
+        || timeout_minutes.is_some()
         || formal_command.is_some()
-        || mutation_command.is_some()
-        || !integration_exclude_parts.is_empty()
         || !paths.is_empty()
-        || !external.is_empty()
-        || !perf.is_empty()
         || !errors.is_empty();
     let load_status = if !errors.is_empty() {
         VerifyLoadStatus::Invalid
@@ -913,16 +708,30 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         test,
         test_paths,
         test_path_matchers,
-        report,
+        trust_files,
+        trust_file_matchers,
         formal_command,
-        mutation_command,
-        integration_exclude_parts,
+        timeout_minutes,
         paths,
-        external,
-        perf,
         errors,
+        warnings,
         load_status,
     }
+}
+
+/// Validate the verification section of a complete project configuration.
+pub fn validate_verify_config(raw: &Value, source_path: &str) -> VerifyConfig {
+    if raw.is_object() && raw.get("verify").is_none() {
+        let mut config =
+            VerifyConfig::empty(Some(source_path.to_string()), VerifyLoadStatus::Absent);
+        config.errors = retired_formal_target_errors(raw, &Value::Null, source_path);
+        if !config.errors.is_empty() {
+            config.configured = true;
+            config.load_status = VerifyLoadStatus::Invalid;
+        }
+        return config;
+    }
+    parse_verify_config(Some(raw), source_path)
 }
 
 pub fn load_verify_config(root: &Path, git_ref: Option<&str>) -> VerifyConfig {
@@ -939,10 +748,10 @@ pub fn load_verify_config(root: &Path, git_ref: Option<&str>) -> VerifyConfig {
         if ls.ok() {
             let entry = ls.stdout_utf8();
             let trimmed = entry.trim();
-            if !trimmed.is_empty()
-                && !trimmed.starts_with("100644 ")
-                && !trimmed.starts_with("100755 ")
-            {
+            if trimmed.is_empty() {
+                return VerifyConfig::empty(Some(src), VerifyLoadStatus::Absent);
+            }
+            if !trimmed.starts_with("100644 ") && !trimmed.starts_with("100755 ") {
                 return VerifyConfig::empty(Some(src), VerifyLoadStatus::Unreadable);
             }
         }
@@ -974,7 +783,7 @@ pub fn load_verify_config(root: &Path, git_ref: Option<&str>) -> VerifyConfig {
     };
 
     match serde_json::from_str::<Value>(&raw_text) {
-        Ok(val) => parse_verify_config(Some(&val), &source_path),
+        Ok(val) => validate_verify_config(&val, &source_path),
         Err(_) => {
             let mut cfg = VerifyConfig::empty(Some(source_path.clone()), VerifyLoadStatus::Invalid);
             cfg.configured = true;
@@ -1142,24 +951,19 @@ fn default_probe_capability(cap: &str, env_map: &HashMap<String, String>) -> boo
                 .status()
                 .is_ok_and(|s| s.success());
     }
-    if let Some(acct) = cap.strip_prefix("account:") {
-        let home = env_map
-            .get("HOME")
-            .filter(|h| !h.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(dirs::home_dir);
-        let Some(h) = home else {
-            return false;
-        };
-        let cfg_dir = h.join(".config").join("pdd");
-        let Some(raw) = read_safe_utf8(&cfg_dir, "autopilot-test-env.json", DEFAULT_MAX_FILE_BYTES)
-        else {
-            return false;
-        };
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) {
-            return obj.contains_key(acct) || obj.contains_key(cap);
-        }
-        return false;
+    if !cap.is_empty()
+        && cap != "."
+        && cap != ".."
+        && !cap.contains(':')
+        && !cap.contains('/')
+        && !cap.contains('\\')
+        && !cap.chars().any(char::is_whitespace)
+    {
+        let env_bt: BTreeMap<String, String> = env_map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        return find_executable_on_path(cap, &env_bt).is_some();
     }
     false
 }
@@ -1211,765 +1015,8 @@ pub fn detect_host_capabilities(
     CapabilityState { available, checked }
 }
 
-fn extract_product_parts_from_plan(
-    plan_text: &str,
-    map_text: &str,
-) -> (Vec<String>, HashMap<String, String>) {
-    static BULLET_RE: OnceLock<Regex> = OnceLock::new();
-    static LEAD_RE: OnceLock<Regex> = OnceLock::new();
-    static FOLDER_RE: OnceLock<Regex> = OnceLock::new();
-    let bullet_re = BULLET_RE
-        .get_or_init(|| Regex::new(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+(.+)$").expect("valid"));
-    let lead_re = LEAD_RE.get_or_init(|| {
-        Regex::new(r"^(?:\*\*`?([a-zA-Z0-9][a-zA-Z0-9_-]*)`?\*\*|`([a-zA-Z0-9][a-zA-Z0-9_-]*)`)")
-            .expect("valid")
-    });
-    let folder_re =
-        FOLDER_RE.get_or_init(|| Regex::new(r"^\s*\(\s*`?([^)`\r\n]+?)`?\s*\)").expect("valid"));
-
-    let mut part_set: BTreeSet<String> = BTreeSet::new();
-    let mut folder_by_part: HashMap<String, String> = HashMap::new();
-    let add_part = |raw: &str,
-                    folder: &str,
-                    part_set: &mut BTreeSet<String>,
-                    folder_by_part: &mut HashMap<String, String>| {
-        let name = clean(raw);
-        let lower = name.to_ascii_lowercase();
-        if name.is_empty() || matches!(lower.as_str(), "-" | "*" | "all") {
-            return;
-        }
-        part_set.insert(name.clone());
-        let clean_folder = clean(folder);
-        let trimmed = clean_folder
-            .strip_prefix("./")
-            .unwrap_or(&clean_folder)
-            .trim_end_matches('/');
-        if !trimmed.is_empty() && !folder_by_part.contains_key(&name) {
-            folder_by_part.insert(name, trimmed.to_string());
-        }
-    };
-
-    let is_part_col = |c: &str| {
-        matches!(
-            c.to_ascii_lowercase().as_str(),
-            "part" | "service" | "app" | "component" | "module"
-        )
-    };
-    let is_folder_col = |c: &str| {
-        matches!(
-            c.to_ascii_lowercase().as_str(),
-            "folder" | "path" | "dir" | "directory" | "root"
-        )
-    };
-
-    for text in [map_text, plan_text] {
-        if text.is_empty() {
-            continue;
-        }
-        let (heading, rows, sec) = parse_section_table_rows(text, "Parts", true);
-        if let Some(h) = heading {
-            let p_idx = h.iter().position(|c| is_part_col(c));
-            let f_idx = h.iter().position(|c| is_folder_col(c));
-            if let Some(pi) = p_idx {
-                for cells in &rows {
-                    let p_val = cells.get(pi).map(String::as_str).unwrap_or("");
-                    let f_val = f_idx
-                        .and_then(|fi| cells.get(fi))
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    add_part(p_val, f_val, &mut part_set, &mut folder_by_part);
-                }
-            }
-        }
-        if let Some(section) = sec {
-            for item in section.lines() {
-                if let Some(bm) = bullet_re.captures(item.text()) {
-                    let body = bm[1].trim();
-                    if let Some(lead) = lead_re.captures(body) {
-                        let part_name = lead
-                            .get(1)
-                            .or_else(|| lead.get(2))
-                            .map(|m| m.as_str())
-                            .unwrap_or("");
-                        let rest = &body[lead[0].len()..];
-                        let folder = folder_re
-                            .captures(rest)
-                            .and_then(|c| c.get(1))
-                            .map(|m| m.as_str())
-                            .unwrap_or("");
-                        add_part(part_name, folder, &mut part_set, &mut folder_by_part);
-                    }
-                }
-            }
-        }
-    }
-
-    let (runs_h, runs_rows, _) = parse_section_table_rows(plan_text, "Runs", true);
-    if let Some(h) = runs_h {
-        let p_idx = h.iter().position(|c| is_part_col(c));
-        let shared_idx = h
-            .iter()
-            .position(|c| SHARED_SURFACE_COLS.contains(&c.to_ascii_lowercase().as_str()));
-        for cells in &runs_rows {
-            if let Some(pi) = p_idx {
-                if let Some(val) = cells.get(pi) {
-                    for tok in csv(val) {
-                        add_part(&tok, "", &mut part_set, &mut folder_by_part);
-                    }
-                }
-            }
-            if let Some(si) = shared_idx {
-                if let Some(val) = cells.get(si) {
-                    for tok in csv(val) {
-                        add_part(&tok, "", &mut part_set, &mut folder_by_part);
-                    }
-                }
-            }
-        }
-    }
-
-    let (prompts_h, prompts_rows, _) = parse_section_table_rows(plan_text, "Prompts", true);
-    if let Some(h) = prompts_h {
-        if let Some(pi) = h.iter().position(|c| is_part_col(c)) {
-            for cells in &prompts_rows {
-                if let Some(val) = cells.get(pi) {
-                    add_part(val, "", &mut part_set, &mut folder_by_part);
-                }
-            }
-        }
-    }
-
-    if part_set.is_empty() {
-        let (b_h, b_rows, _) = parse_section_table_rows(plan_text, "Boundaries", true);
-        if let Some(h) = b_h {
-            let from_idx = h
-                .iter()
-                .position(|c| matches!(c.to_ascii_lowercase().as_str(), "from" | "consumer"));
-            let to_idx = h
-                .iter()
-                .position(|c| matches!(c.to_ascii_lowercase().as_str(), "to" | "provider"));
-            for cells in &b_rows {
-                if let Some(fi) = from_idx {
-                    if let Some(val) = cells.get(fi) {
-                        for tok in csv(val) {
-                            add_part(&tok, "", &mut part_set, &mut folder_by_part);
-                        }
-                    }
-                }
-                if let Some(ti) = to_idx {
-                    if let Some(val) = cells.get(ti) {
-                        for tok in csv(val) {
-                            add_part(&tok, "", &mut part_set, &mut folder_by_part);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    (part_set.into_iter().collect(), folder_by_part)
-}
-
-fn has_contract_markdown_files(real_root: &Path) -> bool {
-    fn walk(dir: &Path, depth: usize) -> bool {
-        if depth > 3 {
-            return false;
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            return false;
-        };
-        for ent in entries.flatten() {
-            let Ok(ft) = ent.file_type() else { continue };
-            if ft.is_symlink() {
-                continue;
-            }
-            let name = ent.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with('.') {
-                continue;
-            }
-            if ft.is_file() && name_str.to_ascii_lowercase().ends_with(".md") {
-                return true;
-            }
-            if ft.is_dir() && walk(&ent.path(), depth + 1) {
-                return true;
-            }
-        }
-        false
-    }
-    let contracts_dir = real_root.join("contracts");
-    let Ok(meta) = fs::symlink_metadata(&contracts_dir) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return false;
-    }
-    walk(&contracts_dir, 0)
-}
-
-fn list_multi_part_candidate_subdirs(real_root: &Path) -> Vec<String> {
-    for base in ["prompts", "src", "services"] {
-        let abs = real_root.join(base);
-        let Ok(meta) = fs::symlink_metadata(&abs) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&abs) else {
-            continue;
-        };
-        let mut subs = Vec::new();
-        for ent in entries.flatten() {
-            let Ok(ft) = ent.file_type() else { continue };
-            if ft.is_symlink() || !ft.is_dir() {
-                continue;
-            }
-            let name = ent.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with('.') || name_str == "__pycache__" {
-                continue;
-            }
-            subs.push(format!("{base}/{name_str}"));
-        }
-        if subs.len() >= 2 {
-            subs.sort();
-            return subs;
-        }
-    }
-    Vec::new()
-}
-
-fn recipe_covers_cross_part_integration(
-    recipe: &VerifyPathRecipe,
-    parts: &[String],
-    folder_by_part: &HashMap<String, String>,
-) -> bool {
-    static SCOPE_RE: OnceLock<Regex> = OnceLock::new();
-    static LABEL_RE: OnceLock<Regex> = OnceLock::new();
-    static PLAN_GLOB_RE: OnceLock<Regex> = OnceLock::new();
-    let scope_re = SCOPE_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:integration|cross[-_]?part|journey|e2e|end[-_]?to[-_]?end)$")
-            .expect("valid")
-    });
-    let label_re = LABEL_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:integration|cross[-_\s]?part|journey|end[-_\s]?to[-_\s]?end|e2e)\b")
-            .expect("valid")
-    });
-    let plan_glob_re = PLAN_GLOB_RE
-        .get_or_init(|| Regex::new(r"(?i)(?:^|/)product/(?:plan\.md|\*+)").expect("valid"));
-
-    if recipe.scope().is_some_and(|s| scope_re.is_match(s.trim())) {
-        return true;
-    }
-    if label_re.is_match(&format!("{} {}", recipe.id(), recipe.name())) {
-        return true;
-    }
-    if recipe
-        .when()
-        .iter()
-        .any(|g| plan_glob_re.is_match(g.trim()))
-    {
-        return true;
-    }
-
-    let mut covered_parts = HashSet::new();
-    for part in parts {
-        let part_re = Regex::new(&format!(r"(?i)(?:^|/){}(?:/|$)", regex::escape(part))).ok();
-        let folder_re = folder_by_part
-            .get(part)
-            .and_then(|f| Regex::new(&format!(r"(?i)(?:^|/){}(?:/|$)", regex::escape(f))).ok());
-        let hits = recipe.when().iter().any(|g| {
-            let clean_g = g.trim().strip_prefix("./").unwrap_or(g.trim());
-            part_re.as_ref().is_some_and(|r| r.is_match(clean_g))
-                || folder_re.as_ref().is_some_and(|r| r.is_match(clean_g))
-        });
-        if hits {
-            covered_parts.insert(part.as_str());
-        }
-    }
-    covered_parts.len() >= 2
-}
-
-fn extract_wired_boundary_parts(plan_text: &str, map_text: &str) -> HashSet<String> {
-    let mut wired = HashSet::new();
-    for text in [plan_text, map_text] {
-        if text.is_empty() {
-            continue;
-        }
-        let (heading_opt, rows, _) = parse_section_table_rows(text, "Boundaries", true);
-        if let Some(heading) = heading_opt {
-            let from_idx = heading
-                .iter()
-                .position(|c| matches!(c.to_ascii_lowercase().as_str(), "from" | "consumer"));
-            let to_idx = heading
-                .iter()
-                .position(|c| matches!(c.to_ascii_lowercase().as_str(), "to" | "provider"));
-            for cells in &rows {
-                if let Some(idx) = from_idx {
-                    if let Some(cell) = cells.get(idx) {
-                        for tok in csv(cell) {
-                            let name = clean(&tok).to_ascii_lowercase();
-                            if !name.is_empty() && !matches!(name.as_str(), "-" | "*" | "all") {
-                                wired.insert(name);
-                            }
-                        }
-                    }
-                }
-                if let Some(idx) = to_idx {
-                    if let Some(cell) = cells.get(idx) {
-                        for tok in csv(cell) {
-                            let name = clean(&tok).to_ascii_lowercase();
-                            if !name.is_empty() && !matches!(name.as_str(), "-" | "*" | "all") {
-                                wired.insert(name);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    wired
-}
-
-fn surface_matching_parts(
-    surface: &str,
-    parts: &[String],
-    folder_by_part: &HashMap<String, String>,
-) -> Vec<String> {
-    let clean_surf = surface.trim().strip_prefix("./").unwrap_or(surface.trim());
-    let low_surf = clean_surf.to_ascii_lowercase();
-    let mut matched = Vec::new();
-    for part in parts {
-        let low_part = part.to_ascii_lowercase();
-        let seg_match = low_surf.split('/').any(|seg| seg == low_part);
-        let folder_match = folder_by_part.get(part).is_some_and(|folder| {
-            let lf = folder.to_ascii_lowercase();
-            !lf.is_empty() && (low_surf == lf || low_surf.starts_with(&format!("{lf}/")))
-        });
-        if folder_match || seg_match {
-            matched.push(low_part);
-        }
-    }
-    matched
-}
-
-fn surfaces_exempt_from_integration(
-    changed_surfaces: &[String],
-    parts: &[String],
-    folder_by_part: &HashMap<String, String>,
-    wired_parts: &HashSet<String>,
-    integration_recipes: &[&VerifyPathRecipe],
-    exclude_parts: &[String],
-) -> bool {
-    let exclude_set: HashSet<String> = exclude_parts
-        .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut touched_parts = HashSet::new();
-    for surf in changed_surfaces {
-        if integration_recipes.iter().any(|r| r.matches_file(surf)) {
-            return false;
-        }
-        let surf_parts = surface_matching_parts(surf, parts, folder_by_part);
-        if surf_parts.is_empty() {
-            return false;
-        }
-        for p in surf_parts {
-            touched_parts.insert(p);
-        }
-    }
-    if touched_parts.is_empty() {
-        return false;
-    }
-    if touched_parts.iter().all(|p| exclude_set.contains(p)) {
-        return true;
-    }
-    if touched_parts.len() == 1 && !wired_parts.is_empty() {
-        let only = touched_parts.iter().next().expect("len 1");
-        if !wired_parts.contains(only) {
-            return true;
-        }
-    }
-    false
-}
-
-/// `matched_outcomes` maps each matched `verify.paths` recipe that did not prove to
-/// its outcome: `withheld` (the caller chose not to run it, for example because of
-/// untrusted script edits), `missing-capabilities`, `failed`, `interrupted` or
-/// `not-proved`. A matched integration recipe is never reported as a `when`-glob
-/// gap (`[multi-part-integration-not-executed]`), because its globs did match (#3971).
-pub fn inspect_multi_part_integration_guard(
-    root: &Path,
-    verify_config: &VerifyConfig,
-    executed_proved_ids: Option<&HashSet<String>>,
-    changed_surfaces: Option<&[String]>,
-    matched_outcomes: Option<&BTreeMap<String, String>>,
-) -> MultiPartGuardResult {
-    let clean_res = MultiPartGuardResult {
-        applicable: false,
-        parts: Vec::new(),
-        covered: true,
-        reasons: Vec::new(),
-    };
-    let Ok(real_root) = fs::canonicalize(root) else {
-        return clean_res;
-    };
-    let Some(plan_text) = read_safe_utf8(&real_root, "product/plan.md", DEFAULT_MAX_FILE_BYTES)
-    else {
-        return clean_res;
-    };
-    if plan_text.trim().is_empty() {
-        return clean_res;
-    }
-    let map_text =
-        read_safe_utf8(&real_root, "product/map.md", DEFAULT_MAX_FILE_BYTES).unwrap_or_default();
-    let (parts, folder_by_part) = extract_product_parts_from_plan(&plan_text, &map_text);
-
-    if parts.len() < 2 {
-        let has_map = !map_text.trim().is_empty();
-        let has_contracts = has_contract_markdown_files(&real_root);
-        let subdirs = list_multi_part_candidate_subdirs(&real_root);
-        if subdirs.len() >= 2 && (parts.is_empty() || has_map || has_contracts) {
-            let preview: Vec<&str> = subdirs.iter().take(4).map(String::as_str).collect();
-            let detail = format_teaching_detail(
-                &format!(
-                    "product/plan.md exists alongside >=2 subdirectories ({}), yet only {} product part(s) could be parsed",
-                    preview.join(", "),
-                    parts.len()
-                ),
-                "Format product/map.md \"## Parts\" as a \"| Part | Folder | What it is |\" table (or bullet list) and product/plan.md \"## Runs\" with a \"Part\" column so multi-part integration checks can verify wiring",
-                "pdd prove",
-            );
-            return MultiPartGuardResult {
-                applicable: true,
-                parts,
-                covered: false,
-                reasons: vec![format!(
-                    "product/plan.md:1 [multi-part-plan-unparseable] {detail}"
-                )],
-            };
-        }
-        return MultiPartGuardResult {
-            applicable: false,
-            parts,
-            covered: true,
-            reasons: Vec::new(),
-        };
-    }
-
-    let integration_recipes: Vec<&VerifyPathRecipe> = verify_config
-        .paths()
-        .iter()
-        .filter(|r| recipe_covers_cross_part_integration(r, &parts, &folder_by_part))
-        .collect();
-    if integration_recipes.is_empty() {
-        if let Some(surfaces) = changed_surfaces {
-            if !surfaces.is_empty() {
-                let wired_parts = extract_wired_boundary_parts(&plan_text, &map_text);
-                if surfaces_exempt_from_integration(
-                    surfaces,
-                    &parts,
-                    &folder_by_part,
-                    &wired_parts,
-                    &integration_recipes,
-                    verify_config.integration_exclude_parts(),
-                ) {
-                    return MultiPartGuardResult {
-                        applicable: true,
-                        parts,
-                        covered: true,
-                        reasons: Vec::new(),
-                    };
-                }
-            }
-        }
-        let first_two: Vec<&str> = parts.iter().take(2).map(String::as_str).collect();
-        let detail = format_teaching_detail(
-            &format!(
-                "multi-part product has >=2 parts in product/plan.md ({}) but no unmocked cross-part integration recipe in pdd.json verify.paths",
-                parts.join(", ")
-            ),
-            &format!(
-                "Add a verify.paths recipe in pdd.json with \"scope\": \"integration\" (covering {} or product/plan.md) that runs an unmocked cross-part integration test",
-                first_two.join(" and ")
-            ),
-            "pdd prove",
-        );
-        return MultiPartGuardResult {
-            applicable: true,
-            parts,
-            covered: false,
-            reasons: vec![format!(
-                "pdd.json:1 [multi-part-integration-missing] {detail}"
-            )],
-        };
-    }
-
-    if let (Some(proved_ids), Some(surfaces)) = (executed_proved_ids, changed_surfaces) {
-        if !surfaces.is_empty() {
-            let integration_ids: Vec<&str> = integration_recipes.iter().map(|r| r.id()).collect();
-            let ran_integration = integration_ids.iter().any(|id| proved_ids.contains(*id));
-            if !ran_integration {
-                let wired_parts = extract_wired_boundary_parts(&plan_text, &map_text);
-                if surfaces_exempt_from_integration(
-                    surfaces,
-                    &parts,
-                    &folder_by_part,
-                    &wired_parts,
-                    &integration_recipes,
-                    verify_config.integration_exclude_parts(),
-                ) {
-                    return MultiPartGuardResult {
-                        applicable: true,
-                        parts,
-                        covered: true,
-                        reasons: Vec::new(),
-                    };
-                }
-                let outcome_of =
-                    |id: &str| matched_outcomes.and_then(|m| m.get(id)).map(String::as_str);
-                let withheld: Vec<&str> = integration_ids
-                    .iter()
-                    .copied()
-                    .filter(|id| outcome_of(id) == Some("withheld"))
-                    .collect();
-                // Recipes that ran (or could not run) and did not pass. A withheld
-                // recipe never hides one of these.
-                let not_passed: Vec<String> = integration_ids
-                    .iter()
-                    .filter_map(|id| match outcome_of(id) {
-                        Some("withheld") | None => None,
-                        Some(o) => Some(format!("{id}: {o}")),
-                    })
-                    .collect();
-                let mut reasons = Vec::new();
-                if !not_passed.is_empty() {
-                    let detail = format_teaching_detail(
-                        &format!(
-                            "cross-part integration recipe ({}) matched the changed production surfaces of multi-part product ({}) but did not pass",
-                            not_passed.join(", "),
-                            parts.join(", ")
-                        ),
-                        "Fix the result reported for that recipe above; the pdd.json `when` globs need no change",
-                        "pdd prove",
-                    );
-                    reasons.push(format!(
-                        "pdd.json:1 [multi-part-integration-not-passed] {detail}"
-                    ));
-                }
-                if !withheld.is_empty() {
-                    let detail = format_teaching_detail(
-                        &format!(
-                            "cross-part integration recipe ({}) matched the changed production surfaces of multi-part product ({}), but pdd prove withheld it because of untrusted working-tree/branch edits it depends on",
-                            withheld.join(", "),
-                            parts.join(", ")
-                        ),
-                        "Get human review of the untrusted edits named above and land them on the base branch; the pdd.json `when` globs need no change",
-                        "pdd prove",
-                    );
-                    reasons.push(format!(
-                        "pdd.json:1 [multi-part-integration-withheld] {detail}"
-                    ));
-                }
-                if !reasons.is_empty() {
-                    return MultiPartGuardResult {
-                        applicable: true,
-                        parts,
-                        covered: false,
-                        reasons,
-                    };
-                }
-                let detail = format_teaching_detail(
-                    &format!(
-                        "multi-part product ({}) changed production surfaces ({}) without executing a passing cross-part integration recipe ({})",
-                        parts.join(", "),
-                        surfaces.join(", "),
-                        integration_ids.join(", ")
-                    ),
-                    "Expand the cross-part integration recipe `when` globs in pdd.json so it executes for touched product surfaces",
-                    "pdd prove",
-                );
-                return MultiPartGuardResult {
-                    applicable: true,
-                    parts,
-                    covered: false,
-                    reasons: vec![format!(
-                        "pdd.json:1 [multi-part-integration-not-executed] {detail}"
-                    )],
-                };
-            }
-        }
-    }
-
-    MultiPartGuardResult {
-        applicable: true,
-        parts,
-        covered: true,
-        reasons: Vec::new(),
-    }
-}
-
-pub fn classify_verify_path_tier(tier: Option<&str>, scope: Option<&str>) -> &'static str {
-    if let Some(raw) = tier {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "simulated" => return "simulated",
-            "real-host" => return "real-host",
-            "adversarial" => return "adversarial",
-            _ => {}
-        }
-    }
-    if let Some(sc) = scope {
-        match sc.trim().to_ascii_lowercase().as_str() {
-            "adversarial" | "break-it" => return "adversarial",
-            "real-host" | "integration" | "cross-part" | "cross_part" | "journey" | "e2e"
-            | "end-to-end" | "end_to_end" => return "real-host",
-            "simulated" | "unit" => return "simulated",
-            _ => {}
-        }
-    }
-    "simulated"
-}
-
 pub fn classify_recipe_tier(recipe: &VerifyPathRecipe) -> &'static str {
     classify_verify_path_tier(recipe.tier(), recipe.scope())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ProofTierGroup {
-    label: String,
-    status: String,
-    runs: Vec<String>,
-}
-
-impl ProofTierGroup {
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-
-    pub fn status(&self) -> &str {
-        &self.status
-    }
-
-    pub fn runs(&self) -> &[String] {
-        &self.runs
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ProofTiersSummary {
-    simulated: ProofTierGroup,
-    #[serde(rename = "realHost")]
-    real_host: ProofTierGroup,
-    adversarial: ProofTierGroup,
-}
-
-impl ProofTiersSummary {
-    pub fn simulated(&self) -> &ProofTierGroup {
-        &self.simulated
-    }
-
-    pub fn real_host(&self) -> &ProofTierGroup {
-        &self.real_host
-    }
-
-    pub fn adversarial(&self) -> &ProofTierGroup {
-        &self.adversarial
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ProofTierTestInput<'a> {
-    pub command: &'a str,
-    pub ok: bool,
-    pub timed_out: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ProofTierPathInput<'a> {
-    pub id: &'a str,
-    pub tier: Option<&'a str>,
-    pub scope: Option<&'a str>,
-    pub status: &'a str,
-}
-
-fn summarize_tier_group(
-    label: &str,
-    test_result: Option<&ProofTierTestInput<'_>>,
-    paths: &[&ProofTierPathInput<'_>],
-) -> ProofTierGroup {
-    let mut runs = Vec::new();
-    let mut has_failed = false;
-    let mut has_proved = false;
-    let mut has_not_proved = false;
-
-    if let Some(tr) = test_result {
-        runs.push(tr.command.to_string());
-        if tr.timed_out {
-            has_not_proved = true;
-        } else if tr.ok {
-            has_proved = true;
-        } else {
-            has_failed = true;
-        }
-    }
-    for entry in paths {
-        runs.push(entry.id.to_string());
-        if entry.status == "failed" {
-            has_failed = true;
-        } else if entry.status == "proved" {
-            has_proved = true;
-        } else {
-            has_not_proved = true;
-        }
-    }
-
-    let status = if has_failed {
-        "Failed"
-    } else if has_proved && !has_not_proved {
-        "Proved"
-    } else {
-        "Not proved"
-    };
-    ProofTierGroup {
-        label: label.to_string(),
-        status: status.to_string(),
-        runs,
-    }
-}
-
-pub fn summarize_proof_tiers(
-    test_result: Option<&ProofTierTestInput<'_>>,
-    path_results: &[ProofTierPathInput<'_>],
-) -> ProofTiersSummary {
-    let mut simulated_paths = Vec::new();
-    let mut real_host_paths = Vec::new();
-    let mut adversarial_paths = Vec::new();
-    for entry in path_results {
-        match classify_verify_path_tier(entry.tier, entry.scope) {
-            "adversarial" => adversarial_paths.push(entry),
-            "simulated" => simulated_paths.push(entry),
-            _ => real_host_paths.push(entry),
-        }
-    }
-    ProofTiersSummary {
-        simulated: summarize_tier_group("simulated", test_result, &simulated_paths),
-        real_host: summarize_tier_group("real-host run", None, &real_host_paths),
-        adversarial: summarize_tier_group("adversarial run", None, &adversarial_paths),
-    }
-}
-
-pub fn format_proof_tiers_line(tiers: &ProofTiersSummary) -> String {
-    format!(
-        "Proof tiers: {}={}, {}={}, {}={}",
-        tiers.simulated.label,
-        tiers.simulated.status,
-        tiers.real_host.label,
-        tiers.real_host.status,
-        tiers.adversarial.label,
-        tiers.adversarial.status
-    )
 }
 
 #[cfg(test)]

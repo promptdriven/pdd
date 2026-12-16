@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/runtime-seam.prompt.md
+
 //! Runtime origin validation, GitHub CLI token lookup, and sandbox-aware
 //! state-dir resolution (`#3743`).
 

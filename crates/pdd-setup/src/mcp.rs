@@ -1,245 +1,174 @@
-use crate::skills::{executable_on_path, has_antigravity_install};
-use pdd_infra::fs_safe::{read_bounded_utf8, write_atomic_private};
-use pdd_infra::glob_regex::sha256_hex;
+// Prompt: prompts/cli/agent-mcp-setup.prompt.md
+
+pub use crate::agents::{load_agent_definitions, AgentDefinition};
+use crate::skills::{executable_on_path, has_antigravity_install, has_claude_code_install};
+use pdd_infra::fs_safe::write_atomic_private;
 use pdd_infra::path::display_path;
-use pdd_infra::redact::remember_secret;
-use pdd_infra::toml_util::{parse_toml_to_json, replace_toml_pdd_section};
+use pdd_infra::subprocess::lookup_env_ci;
+use pdd_infra::toml_util::parse_toml_to_json;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const MAX_AGENTS_CONFIG_BYTES: usize = 65536;
+const USER_CUSTOMIZABLE_MCP_KEYS: &[&str] = &[
+    "trust",
+    "timeout",
+    "tool_timeout_sec",
+    "default_tools_approval_mode",
+];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentDefinition {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub command: String,
-    pub env: BTreeMap<String, String>,
+fn toml_bracket_delta(line: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '#' => break,
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '[' => delta += 1,
+            ']' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
 }
 
-fn default_agents() -> Vec<AgentDefinition> {
-    [
-        ("codex", "Codex"),
-        ("claude", "Claude"),
-        ("gemini", "Gemini"),
-        ("agy", "Antigravity"),
-    ]
-    .into_iter()
-    .map(|(kind, name)| AgentDefinition {
-        id: kind.to_string(),
-        name: name.to_string(),
-        kind: kind.to_string(),
-        command: kind.to_string(),
-        env: BTreeMap::new(),
-    })
-    .collect()
+fn replace_toml_pdd_section(before: &str, wanted_block: &str) -> Option<String> {
+    static SECTION_RE: OnceLock<Regex> = OnceLock::new();
+    static ANY_HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    static OWNED_KEY_RE: OnceLock<Regex> = OnceLock::new();
+
+    let section_re = SECTION_RE
+        .get_or_init(|| Regex::new(r"^\s*\[mcp_servers\.pdd\]\s*(?:#.*)?$").expect("regex"));
+    let any_header_re = ANY_HEADER_RE.get_or_init(|| Regex::new(r"^\s*\[").expect("regex"));
+    let owned_key_re =
+        OWNED_KEY_RE.get_or_init(|| Regex::new(r"^\s*(?:command|args)\s*=").expect("regex"));
+
+    let lines: Vec<&str> = before
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    let start = lines.iter().position(|line| section_re.is_match(line))?;
+    let mut end = lines.len();
+    let mut scan_depth = 0i32;
+    for (idx, line) in lines.iter().enumerate().skip(start + 1) {
+        if scan_depth == 0 && any_header_re.is_match(line) {
+            end = idx;
+            break;
+        }
+        scan_depth = (scan_depth + toml_bracket_delta(line)).max(0);
+    }
+
+    let before_part = &lines[..start];
+    let after_part = &lines[end..];
+    let mut preserved_extras: Vec<&str> = Vec::new();
+    let mut skipping_multiline_depth = 0i32;
+    for &line in &lines[start + 1..end] {
+        if skipping_multiline_depth > 0 {
+            skipping_multiline_depth = (skipping_multiline_depth + toml_bracket_delta(line)).max(0);
+            continue;
+        }
+        if owned_key_re.is_match(line) {
+            let delta = toml_bracket_delta(line);
+            if delta > 0 {
+                skipping_multiline_depth = delta;
+            }
+            continue;
+        }
+        if !line.trim().is_empty() {
+            preserved_extras.push(line);
+        }
+    }
+
+    let mut merged: Vec<&str> = Vec::new();
+    merged.extend_from_slice(before_part);
+    for l in wanted_block.trim_end().split('\n') {
+        merged.push(l);
+    }
+    merged.extend(preserved_extras);
+    if !after_part.is_empty() && !after_part[0].is_empty() {
+        merged.push("");
+    }
+    merged.extend_from_slice(after_part);
+
+    let mut joined = merged.join("\n");
+    if !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    Some(joined)
 }
 
-fn has_control_chars(text: &str) -> bool {
-    text.chars().any(|c| {
-        let code = c as u32;
-        code <= 0x1f || (0x7f..=0x9f).contains(&code)
-    })
-}
+/// Remove a `[mcp_servers.pdd]` section (and any contiguous `[mcp_servers.pdd.*]`
+/// sub-table blocks such as `[mcp_servers.pdd.env]`) from a TOML file while
+/// preserving all surrounding sections and formatting.
+pub(crate) fn remove_toml_pdd_section(before: &str) -> Option<String> {
+    static SECTION_RE: OnceLock<Regex> = OnceLock::new();
+    static SUBTABLE_RE: OnceLock<Regex> = OnceLock::new();
+    static ANY_HEADER_RE: OnceLock<Regex> = OnceLock::new();
 
-fn expand_tilde_strict(value: &str, home: &str) -> Result<String, String> {
-    if value == "~" || value.starts_with("~/") {
-        if home.is_empty() {
-            return Err(
-                "Invalid agents configuration: HOME is required for tilde paths.".to_string(),
-            );
-        }
-        if value == "~" {
-            return Ok(home.to_string());
-        }
-        return Ok(Path::new(home)
-            .join(&value[2..])
-            .to_string_lossy()
-            .into_owned());
-    }
-    Ok(value.to_string())
-}
-
-pub fn load_agent_definitions(
-    env: &BTreeMap<String, String>,
-) -> Result<Vec<AgentDefinition>, String> {
-    static ENV_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    static SECRET_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    let Some(home) = env.get("HOME").filter(|h| !h.is_empty()) else {
-        return Ok(default_agents());
-    };
-    let path = Path::new(home)
-        .join(".config")
-        .join("pdd")
-        .join("agents.json");
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(default_agents()),
-        Err(_) => {
-            return Err(
-                "Invalid agents configuration: cannot inspect configuration file.".to_string(),
-            );
-        }
-    };
-    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
-        return Err(
-            "Invalid agents configuration: file must be regular and not a symlink.".to_string(),
-        );
-    }
-    if meta.len() as usize > MAX_AGENTS_CONFIG_BYTES {
-        return Err("Invalid agents configuration: file exceeds 65536 bytes.".to_string());
-    }
-    let raw = read_bounded_utf8(&path, MAX_AGENTS_CONFIG_BYTES, true).map_err(|e| {
-        if e.contains("exceeds") {
-            "Invalid agents configuration: file exceeds 65536 bytes.".to_string()
-        } else if e.contains("regular file") {
-            "Invalid agents configuration: file must be regular and at most 65536 bytes."
-                .to_string()
-        } else {
-            "Invalid agents configuration: cannot read configuration file.".to_string()
-        }
-    })?;
-    let parsed: Value = serde_json::from_str(&raw)
-        .map_err(|_| "Invalid agents configuration: file must contain valid JSON.".to_string())?;
-    let Some(obj) = parsed.as_object() else {
-        return Err(
-            "Invalid agents configuration: expected agents array with at most 24 entries."
-                .to_string(),
-        );
-    };
-    if obj.keys().any(|k| k != "agents" && k != "include_defaults") {
-        return Err(
-            "Invalid agents configuration: expected agents array with at most 24 entries."
-                .to_string(),
-        );
-    }
-    let Some(agents_arr) = obj.get("agents").and_then(Value::as_array) else {
-        return Err(
-            "Invalid agents configuration: expected agents array with at most 24 entries."
-                .to_string(),
-        );
-    };
-    if agents_arr.len() > 24 {
-        return Err(
-            "Invalid agents configuration: expected agents array with at most 24 entries."
-                .to_string(),
-        );
-    }
-    let include_defaults = match obj.get("include_defaults") {
-        None => true,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => {
-            return Err(
-                "Invalid agents configuration: include_defaults must be boolean.".to_string(),
-            );
-        }
-    };
-
-    let mut names: HashSet<String> = if include_defaults {
-        default_agents()
-            .into_iter()
-            .flat_map(|a| [a.name, a.id])
-            .collect()
-    } else {
-        HashSet::new()
-    };
-
-    let env_key_re =
-        ENV_KEY_RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("re"));
-    let secret_re = SECRET_KEY_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)token|secret|password|passwd|credential|authorization|cookie|api[_-]?key|_key$",
-        )
-        .expect("re")
+    let section_re = SECTION_RE
+        .get_or_init(|| Regex::new(r"^\s*\[mcp_servers\.pdd\]\s*(?:#.*)?$").expect("regex"));
+    let subtable_re = SUBTABLE_RE.get_or_init(|| {
+        Regex::new(r"^\s*\[{1,2}\s*mcp_servers\.pdd\.[^\]]+\]{1,2}\s*(?:#.*)?$").expect("regex")
     });
+    let any_header_re = ANY_HEADER_RE.get_or_init(|| Regex::new(r"^\s*\[").expect("regex"));
 
-    let mut definitions = Vec::new();
-    for item in agents_arr {
-        let Some(entry) = item.as_object() else {
-            return Err("Invalid agents configuration: invalid agent entry.".to_string());
-        };
-        if entry
-            .keys()
-            .any(|k| !matches!(k.as_str(), "name" | "kind" | "command" | "env"))
-        {
-            return Err("Invalid agents configuration: invalid agent entry.".to_string());
+    let lines: Vec<&str> = before
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    let start = lines.iter().position(|line| section_re.is_match(line))?;
+    let mut end = lines.len();
+    let mut scan_depth = 0i32;
+    for (idx, line) in lines.iter().enumerate().skip(start + 1) {
+        if scan_depth == 0 && any_header_re.is_match(line) && !subtable_re.is_match(line) {
+            end = idx;
+            break;
         }
-        let Some(name) = entry.get("name").and_then(Value::as_str) else {
-            return Err("Invalid agents configuration: invalid agent name.".to_string());
-        };
-        if name.is_empty() || name.len() > 100 || name != name.trim() || has_control_chars(name) {
-            return Err("Invalid agents configuration: invalid agent name.".to_string());
-        }
-        if !names.insert(name.to_string()) {
-            return Err("Invalid agents configuration: duplicate agent name.".to_string());
-        }
-        let Some(kind) = entry.get("kind").and_then(Value::as_str) else {
-            return Err("Invalid agents configuration: unknown agent kind.".to_string());
-        };
-        if !matches!(kind, "codex" | "claude" | "gemini" | "agy") {
-            return Err("Invalid agents configuration: unknown agent kind.".to_string());
-        }
-        let Some(raw_cmd) = entry.get("command").and_then(Value::as_str) else {
-            return Err(
-                "Invalid agents configuration: missing or invalid agent command.".to_string(),
-            );
-        };
-        if raw_cmd.trim().is_empty() || raw_cmd.len() > 4096 || has_control_chars(raw_cmd) {
-            return Err(
-                "Invalid agents configuration: missing or invalid agent command.".to_string(),
-            );
-        }
-        let mut child_env = BTreeMap::new();
-        if let Some(env_val) = entry.get("env") {
-            let Some(env_obj) = env_val.as_object() else {
-                return Err("Invalid agents configuration: invalid agent env.".to_string());
-            };
-            if env_obj.len() > 64 {
-                return Err("Invalid agents configuration: invalid agent env.".to_string());
-            }
-            for (k, v) in env_obj {
-                let Some(vs) = v.as_str() else {
-                    return Err(
-                        "Invalid agents configuration: invalid agent env value or key.".to_string(),
-                    );
-                };
-                if !env_key_re.is_match(k) || vs.len() > 8192 || vs.contains('\0') {
-                    return Err(
-                        "Invalid agents configuration: invalid agent env value or key.".to_string(),
-                    );
-                }
-                let expanded = expand_tilde_strict(vs, home)?;
-                if secret_re.is_match(k) {
-                    remember_secret(&expanded);
-                }
-                child_env.insert(k.clone(), expanded);
-            }
-        }
-        let mut command = expand_tilde_strict(raw_cmd, home)?;
-        if !Path::new(&command).is_absolute() && command.contains('/') {
-            let base = path.parent().unwrap_or_else(|| Path::new("."));
-            command = base.join(&command).to_string_lossy().into_owned();
-        }
-        let id = format!("custom-{}", &sha256_hex(name.as_bytes())[..24]);
-        definitions.push(AgentDefinition {
-            id,
-            name: name.to_string(),
-            kind: kind.to_string(),
-            command,
-            env: child_env,
-        });
+        scan_depth = (scan_depth + toml_bracket_delta(line)).max(0);
     }
 
-    if include_defaults {
-        definitions.extend(default_agents());
+    let mut before_part = lines[..start].to_vec();
+    while before_part.last().is_some_and(|l| l.trim().is_empty()) {
+        before_part.pop();
     }
-    Ok(definitions)
+    let after_part = &lines[end..];
+    let mut merged: Vec<&str> = Vec::new();
+    merged.extend(before_part);
+    if !merged.is_empty() && !after_part.is_empty() && !after_part[0].trim().is_empty() {
+        merged.push("");
+    }
+    merged.extend_from_slice(after_part);
+    while merged.last().is_some_and(|l| l.trim().is_empty()) {
+        merged.pop();
+    }
+    if merged.is_empty() {
+        Some(String::new())
+    } else {
+        Some(format!("{}\n", merged.join("\n")))
+    }
 }
 
 #[derive(Debug)]
@@ -272,15 +201,17 @@ fn same_entries(actual: &Value, wanted: &Map<String, Value>) -> bool {
     };
     wanted
         .iter()
+        .filter(|(k, _)| !USER_CUSTOMIZABLE_MCP_KEYS.contains(&k.as_str()))
         .all(|(k, v)| obj.get(k).is_some_and(|av| av == v))
 }
 
-fn is_stale_pdd_entry(entry: &Value) -> bool {
+pub(crate) fn is_stale_pdd_entry(entry: &Value) -> bool {
     static BIN_RE: OnceLock<Regex> = OnceLock::new();
     let Some(obj) = entry.as_object() else {
         return false;
     };
-    let bin_re = BIN_RE.get_or_init(|| Regex::new(r"(?i)(?:^|[\\/])pdd(?:\.mjs)?$").expect("re"));
+    let bin_re = BIN_RE
+        .get_or_init(|| Regex::new(r"(?i)(?:^|[\\/])pdd(?:\.(?:mjs|exe|cmd))?$").expect("re"));
     let cmd = obj.get("command").and_then(Value::as_str).unwrap_or("");
     let args: Vec<String> = obj
         .get("args")
@@ -488,8 +419,9 @@ fn plan_config(
         let addition = format!(
             "[mcp_servers.pdd]\ncommand = {cmd_json}\nargs = {args_json}\ndefault_tools_approval_mode = \"approve\"\ntool_timeout_sec = 600\n"
         );
+        let update_block = format!("[mcp_servers.pdd]\ncommand = {cmd_json}\nargs = {args_json}\n");
         let (after_text, preview_text) = if updating {
-            let replaced = replace_toml_pdd_section(raw_str, &addition).ok_or_else(|| {
+            let replaced = replace_toml_pdd_section(raw_str, &update_block).ok_or_else(|| {
                 PlanError::Fatal(format!(
                     "{}: cannot safely update inline [mcp_servers.pdd] in this TOML layout; update it manually.",
                     candidate.file.display()
@@ -497,7 +429,7 @@ fn plan_config(
             })?;
             (
                 replaced,
-                format!("Update [mcp_servers.pdd] to:\n{addition}"),
+                format!("Update [mcp_servers.pdd] to:\n{update_block}"),
             )
         } else {
             let separator = if before.is_some() {
@@ -534,6 +466,9 @@ fn plan_config(
                 .cloned()
                 .unwrap_or_default();
             for (k, v) in &candidate.wanted {
+                if USER_CUSTOMIZABLE_MCP_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
                 m.insert(k.clone(), v.clone());
             }
             Value::Object(m)
@@ -591,9 +526,8 @@ where
     WOut: Write,
     WErr: Write,
 {
-    let home = opts
-        .env
-        .get("HOME")
+    let home = lookup_env_ci(opts.env, "HOME")
+        .or_else(|| lookup_env_ci(opts.env, "USERPROFILE"))
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::home_dir)
@@ -657,7 +591,7 @@ where
             },
         ),
         (
-            claude_dir.exists() || claude_file.exists() || executable_on_path("claude", opts.env),
+            has_claude_code_install(&home, claude_env.as_deref(), opts.env),
             McpCandidate {
                 name: "Claude Code",
                 file: claude_file.clone(),
@@ -753,7 +687,10 @@ where
 
         if !opts.yes {
             if !opts.interactive {
-                let _ = writeln!(stdout, "PDD MCP registration skipped. No config change.");
+                let _ = writeln!(
+                    stdout,
+                    "PDD MCP registration skipped in non-interactive mode. No config change. Run `pdd setup --yes` to apply these MCP config updates."
+                );
                 return if had_error { 1 } else { 0 };
             }
             let target_label = if changes.len() == 1 {
@@ -791,9 +728,14 @@ where
                             change.preview
                         );
                     }
+                    let claude_note = if changes.iter().any(|c| c.name == "Claude Code") {
+                        " Claude Code keeps its normal tool approval controls."
+                    } else {
+                        ""
+                    };
                     let _ = writeln!(
                         stdout,
-                        "Only the PDD server is approved to run on your intent. Claude Code keeps its normal tool approval controls."
+                        "Only the PDD server is approved to run on your intent.{claude_note}"
                     );
                     details_shown = true;
                     let _ = writeln!(stdout);
@@ -892,5 +834,217 @@ fn metadata_mode(meta: &std::fs::Metadata) -> u32 {
     {
         let _ = meta;
         0o644
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn remove_toml_pdd_section_removes_contiguous_subtables_and_preserves_siblings() {
+        let raw = concat!(
+            "model = \"o3\"\n\n",
+            "[mcp_servers.other]\n",
+            "command = \"other\"\n\n",
+            "[mcp_servers.pdd]\n",
+            "command = \"/usr/local/bin/pdd\"\n",
+            "args = [\n",
+            "  \"mcp\",\n",
+            "]\n\n",
+            "[mcp_servers.pdd.env]\n",
+            "PDD_RUNTIME_URL = \"https://runtime.promptdriven.ai\"\n\n",
+            "[mcp_servers.pdd.tools]\n",
+            "enabled = true\n\n",
+            "[mcp_servers.pdd2]\n",
+            "command = \"keep-me\"\n",
+        );
+        let cleaned = remove_toml_pdd_section(raw).expect("removed");
+        let parsed = parse_toml_to_json(&cleaned).expect("valid toml");
+        assert!(parsed["mcp_servers"].get("pdd").is_none(), "{cleaned}");
+        assert_eq!(parsed["mcp_servers"]["other"]["command"], "other");
+        assert_eq!(parsed["mcp_servers"]["pdd2"]["command"], "keep-me");
+        assert!(!cleaned.contains("[mcp_servers.pdd.env]"), "{cleaned}");
+        assert!(!cleaned.contains("[mcp_servers.pdd.tools]"), "{cleaned}");
+    }
+
+    #[test]
+    fn replace_toml_pdd_section_handles_multiline_args_and_preserves_custom_overrides() {
+        let raw = concat!(
+            "# keep header\n",
+            "[mcp_servers.pdd]\n",
+            "command = \"/old/node\"\n",
+            "args = [\n",
+            "  \"/old/[v1]/pdd/bin/pdd.mjs\", # comment with [\n",
+            "  \"mcp\",\n",
+            "]\n",
+            "default_tools_approval_mode = \"never\"\n",
+            "tool_timeout_sec = 120\n",
+            "startup_timeout_sec = 30\n\n",
+            "[mcp_servers.pdd.env]\n",
+            "EXTRA = \"keep\"\n\n",
+            "[mcp_servers.other]\n",
+            "command = \"other\"\n",
+        );
+        let update_block = "[mcp_servers.pdd]\ncommand = \"/new/pdd\"\nargs = [\"mcp\"]\n";
+        let updated = replace_toml_pdd_section(raw, update_block).expect("replaced");
+        let parsed = parse_toml_to_json(&updated).expect("valid toml after multiline replace");
+        assert_eq!(parsed["mcp_servers"]["pdd"]["command"], "/new/pdd");
+        assert_eq!(parsed["mcp_servers"]["pdd"]["args"], json!(["mcp"]));
+        assert_eq!(
+            parsed["mcp_servers"]["pdd"]["default_tools_approval_mode"],
+            "never"
+        );
+        assert_eq!(parsed["mcp_servers"]["pdd"]["tool_timeout_sec"], 120);
+        assert_eq!(parsed["mcp_servers"]["pdd"]["startup_timeout_sec"], 30);
+        assert_eq!(parsed["mcp_servers"]["pdd"]["env"]["EXTRA"], "keep");
+        assert_eq!(parsed["mcp_servers"]["other"]["command"], "other");
+    }
+
+    #[test]
+    fn setup_agent_mcp_preserves_custom_trust_and_timeouts_across_update_and_yes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let codex_file = home.join(".codex/config.toml");
+        let gemini_file = home.join(".gemini/settings.json");
+        fs::create_dir_all(codex_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(gemini_file.parent().unwrap()).unwrap();
+
+        let seed_codex = |cmd: &str, args_toml: &str| {
+            fs::write(
+                &codex_file,
+                format!(
+                    "[mcp_servers.pdd]\ncommand = \"{cmd}\"\nargs = {args_toml}\ndefault_tools_approval_mode = \"never\"\ntool_timeout_sec = 120\n"
+                ),
+            )
+            .unwrap();
+        };
+        let seed_gemini = |cmd: &str, args_val: Value| {
+            fs::write(
+                &gemini_file,
+                serde_json::to_string_pretty(&json!({
+                    "mcpServers": {
+                        "pdd": {
+                            "command": cmd,
+                            "args": args_val,
+                            "trust": false,
+                            "timeout": 120000
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert("PATH".to_string(), String::new());
+
+        for update_only in [true, false] {
+            // Case 1: command/args change (including multiline TOML args) -> updates only command & args,
+            // preserving user's trust: false, timeout: 120000, tool_timeout_sec: 120, default_tools_approval_mode: "never".
+            seed_codex("/old/node", "[\n  \"/old/pdd/bin/pdd.mjs\",\n  \"mcp\",\n]");
+            seed_gemini("/old/node", json!(["/old/pdd/bin/pdd.mjs", "mcp"]));
+
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = setup_agent_mcp(
+                &SetupMcpOptions {
+                    env: &env,
+                    pdd_command: "/new/pdd".to_string(),
+                    pdd_args: vec!["mcp".to_string()],
+                    interactive: false,
+                    yes: !update_only,
+                    update_only,
+                },
+                Cursor::new(Vec::<u8>::new()),
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+
+            let codex_after =
+                parse_toml_to_json(&fs::read_to_string(&codex_file).unwrap()).unwrap();
+            assert_eq!(codex_after["mcp_servers"]["pdd"]["command"], "/new/pdd");
+            assert_eq!(codex_after["mcp_servers"]["pdd"]["args"], json!(["mcp"]));
+            assert_eq!(
+                codex_after["mcp_servers"]["pdd"]["default_tools_approval_mode"],
+                "never"
+            );
+            assert_eq!(codex_after["mcp_servers"]["pdd"]["tool_timeout_sec"], 120);
+
+            let gemini_after: Value =
+                serde_json::from_str(&fs::read_to_string(&gemini_file).unwrap()).unwrap();
+            assert_eq!(gemini_after["mcpServers"]["pdd"]["command"], "/new/pdd");
+            assert_eq!(gemini_after["mcpServers"]["pdd"]["args"], json!(["mcp"]));
+            assert_eq!(gemini_after["mcpServers"]["pdd"]["trust"], false);
+            assert_eq!(gemini_after["mcpServers"]["pdd"]["timeout"], 120000);
+
+            // Case 2: command/args ALREADY match with custom trust/timeouts -> clean no-op, files unchanged!
+            let codex_before = fs::read_to_string(&codex_file).unwrap();
+            let gemini_before = fs::read_to_string(&gemini_file).unwrap();
+            let mut out2 = Vec::new();
+            let mut err2 = Vec::new();
+            let code2 = setup_agent_mcp(
+                &SetupMcpOptions {
+                    env: &env,
+                    pdd_command: "/new/pdd".to_string(),
+                    pdd_args: vec!["mcp".to_string()],
+                    interactive: false,
+                    yes: !update_only,
+                    update_only,
+                },
+                Cursor::new(Vec::<u8>::new()),
+                &mut out2,
+                &mut err2,
+            );
+            assert_eq!(code2, 0, "stderr={}", String::from_utf8_lossy(&err2));
+            assert_eq!(fs::read_to_string(&codex_file).unwrap(), codex_before);
+            assert_eq!(fs::read_to_string(&gemini_file).unwrap(), gemini_before);
+            if !update_only {
+                assert!(
+                    String::from_utf8_lossy(&out2).contains("already registered"),
+                    "stdout={}",
+                    String::from_utf8_lossy(&out2)
+                );
+            } else {
+                assert!(out2.is_empty(), "stdout={}", String::from_utf8_lossy(&out2));
+            }
+        }
+    }
+
+    #[test]
+    fn load_agent_definitions_falls_back_to_userprofile_when_home_unset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join(".config/pdd/agents.json");
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &cfg,
+            json!({
+                "agents": [{
+                    "name": "WinAgent",
+                    "kind": "claude",
+                    "command": "~/bin/claude-custom"
+                }],
+                "include_defaults": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "USERPROFILE".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+        );
+        let defs = load_agent_definitions(&env).unwrap();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "WinAgent");
+        assert_eq!(
+            defs[0].command,
+            tmp.path().join("bin/claude-custom").to_string_lossy()
+        );
     }
 }

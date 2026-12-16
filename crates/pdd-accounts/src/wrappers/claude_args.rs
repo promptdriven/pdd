@@ -184,6 +184,8 @@ fn is_known_claude_or_wrapper_option(token: &str) -> bool {
     if token == "--"
         || token == "--account"
         || token.starts_with("--account=")
+        || token == "--allow-credits"
+        || token == "--no-credits"
         || token == "--pdd-help"
     {
         return true;
@@ -202,13 +204,19 @@ fn is_known_claude_or_wrapper_option(token: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedClaudeArgs {
     preferred_account: Option<String>,
+    allow_paid_credits: Option<bool>,
     show_pdd_help: bool,
     claude_args: Vec<String>,
+    misplaced_wrapper_flag: Option<&'static str>,
 }
 
 impl ParsedClaudeArgs {
     pub fn preferred_account(&self) -> Option<&str> {
         self.preferred_account.as_deref()
+    }
+
+    pub fn allow_paid_credits(&self) -> Option<bool> {
+        self.allow_paid_credits
     }
 
     pub fn show_pdd_help(&self) -> bool {
@@ -217,6 +225,10 @@ impl ParsedClaudeArgs {
 
     pub fn claude_args(&self) -> &[String] {
         &self.claude_args
+    }
+
+    pub fn misplaced_wrapper_flag(&self) -> Option<&'static str> {
+        self.misplaced_wrapper_flag
     }
 }
 
@@ -238,11 +250,15 @@ pub(super) fn parse_claude_args(
         2,
         invocation,
     )?;
+    let allow_paid_credits = parsed.allow_paid_credits();
+    let misplaced_wrapper_flag = parsed.misplaced_wrapper_flag();
     let (preferred_account, show_pdd_help, claude_args) = parsed.into_parts();
     Ok(ParsedClaudeArgs {
         preferred_account,
+        allow_paid_credits,
         show_pdd_help,
         claude_args,
+        misplaced_wrapper_flag,
     })
 }
 

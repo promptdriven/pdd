@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 use pdd_infra::path::{join_posix, normalize_posix_path};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -203,6 +205,37 @@ pub fn normalize_repo_path(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_string())
+}
+
+/// Resolve a contract destination from a product plan, retaining its section fragment.
+pub(crate) fn normalize_boundary_contract_path(
+    raw: &str,
+    from_dir: Option<&str>,
+) -> Option<String> {
+    let cleaned = clean(raw);
+    let target = cleaned.trim().trim_start_matches('<').trim_end_matches('>');
+    let (file, anchor) = target.split_once('#').unwrap_or((target, ""));
+    if file.starts_with('/')
+        || file.contains(':')
+        || file
+            .split('/')
+            .any(|part| part.eq_ignore_ascii_case(".git"))
+    {
+        return None;
+    }
+    let resolved = from_dir.map_or_else(
+        || file.to_owned(),
+        |dir| normalize_posix_path(&join_posix(dir, file)),
+    );
+    let path = normalize_repo_path(&resolved)?;
+    if !path.ends_with(".md") && !path.ends_with(".json") {
+        return None;
+    }
+    Some(if anchor.is_empty() {
+        path
+    } else {
+        format!("{path}#{anchor}")
+    })
 }
 
 pub fn is_ident_char(ch: char) -> bool {

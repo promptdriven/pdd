@@ -1,18 +1,30 @@
 // Prompt: prompts/cli/runtime-seam.prompt.md
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import childProcess, { spawn, spawnSync } from 'node:child_process';
 import fs, {
   closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync,
   renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { Transform } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TRY_DOORS_URL = pathToFileURL(join(HERE, 'try-doors.mjs')).href;
+import {
+  buildHostedEmbedOpenUrl,
+  detectRepoSlug,
+  finishTryExit,
+  openerCommand,
+  storyLabel,
+  watchTryClosedFromWebsite,
+  withJobContextHeaders,
+} from './hosted-context.mjs';
 const RUNNER_PATH = fileURLToPath(import.meta.url);
 const LOCK_STALE_MS = 10 * 60 * 1000;
 
@@ -65,12 +77,39 @@ export function compareSemver(aRaw, bRaw) {
   return 0;
 }
 
+export const RUNTIME_CLIENT_PACKAGE_NAME = '@promptdriven/runtime-client';
+export const RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE = 3;
+export const RUNTIME_CLIENT_MIN_VERSION = '2.2.0';
+export const RUNTIME_CLIENT_DEFAULT_SPEC =
+  `${RUNTIME_CLIENT_PACKAGE_NAME}@>=${RUNTIME_CLIENT_MIN_VERSION} <${RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE}.0.0`;
+
+export function isWithinSemverCeiling(version) {
+  const parsed = typeof version === 'object' && version !== null ? version : parseSemver(version);
+  return Boolean(parsed && parsed.major < RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE);
+}
+
 export function isHigherSemver(candidate, active) {
   const c = parseSemver(candidate);
   const a = parseSemver(active);
   if (!c) return false;
   if (!a) return true;
   return compareSemver(c, a) > 0;
+}
+
+export function resolveRefreshSpec({ env = process.env, spec = null } = {}) {
+  if (typeof spec === 'string' && spec.trim()) return spec.trim();
+  const hintRaw = env?.PDD_RUNTIME_CLIENT_HINT_VERSION?.trim();
+  if (hintRaw) {
+    const parsed = parseSemver(hintRaw);
+    if (
+      parsed
+      && isWithinSemverCeiling(parsed)
+      && compareSemver(parsed, RUNTIME_CLIENT_MIN_VERSION) >= 0
+    ) {
+      return `${RUNTIME_CLIENT_PACKAGE_NAME}@${parsed.raw}`;
+    }
+  }
+  return RUNTIME_CLIENT_DEFAULT_SPEC;
 }
 
 // ---------------------------------------------------------------------------
@@ -109,7 +148,7 @@ export function findManagedRuntimeClient(env = process.env) {
     join(base, 'current'),
   ]) {
     const valid = validateRuntimeClientDir(rel);
-    if (valid) return { ...valid, source: 'managed' };
+    if (valid && isWithinSemverCeiling(valid.version)) return { ...valid, source: 'managed' };
   }
   return null;
 }
@@ -202,7 +241,9 @@ function acquireRefreshLock(baseDir) {
         const parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
         stale = !isPidAlive(parsed?.pid) || ageMs > LOCK_STALE_MS;
       } catch {
-        stale = true;
+        // A concurrent installer may still be writing the lock metadata.
+        try { stale = Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS; }
+        catch { return null; }
       }
       if (!stale) return null;
       try { unlinkSync(lockPath); } catch { return null; }
@@ -211,7 +252,8 @@ function acquireRefreshLock(baseDir) {
   return null;
 }
 
-export function refreshManagedRuntimeClient({ env = process.env, spec = '@promptdriven/runtime-client@latest' } = {}) {
+export function refreshManagedRuntimeClient({ env = process.env, spec = null } = {}) {
+  const effectiveSpec = resolveRefreshSpec({ env, spec });
   const baseDir = managedRuntimeClientBase(env);
   const release = acquireRefreshLock(baseDir);
   if (!release) {
@@ -226,8 +268,8 @@ export function refreshManagedRuntimeClient({ env = process.env, spec = '@prompt
     const npmBin = env.PDD_NPM_BIN?.trim() || (process.platform === 'win32' ? 'npm.cmd' : 'npm');
     const res = spawnSync(
       npmBin,
-      ['install', '--no-audit', '--no-fund', '--ignore-scripts', '--prefix', staging, spec],
-      { encoding: 'utf8', env, timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] },
+      ['install', '--no-audit', '--no-fund', '--ignore-scripts', '--prefix', staging, effectiveSpec],
+      { encoding: 'utf8', env, windowsHide: true, timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     if (res.error || res.status !== 0) {
       return {
@@ -240,6 +282,20 @@ export function refreshManagedRuntimeClient({ env = process.env, spec = '@prompt
     const valid = validateRuntimeClientDir(installedDir);
     if (!valid) {
       return { ok: false, reason: 'installed package failed verification (missing package.json or src/index.mjs)', active: resolveRuntimeClientLocation(env) };
+    }
+    if (!isWithinSemverCeiling(valid.version)) {
+      return {
+        ok: false,
+        reason: `Downloaded ${RUNTIME_CLIENT_PACKAGE_NAME}@${valid.version} exceeds supported ceiling (<${RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE}.0.0); upgrade pdd first.`,
+        active: resolveRuntimeClientLocation(env),
+      };
+    }
+    const hint = env.PDD_RUNTIME_CLIENT_HINT_VERSION;
+    if (hint && effectiveSpec === `${RUNTIME_CLIENT_PACKAGE_NAME}@${hint}`) {
+      const active = findManagedRuntimeClient(env);
+      if (valid.version !== hint || !isEligibleHint(hint, active?.version)) {
+        return { ok: false, skipped: true, reason: 'no eligible upgrade', active };
+      }
     }
     let swappedOld = false;
     if (existsSync(current)) {
@@ -278,6 +334,17 @@ export function extractServerHintFromJson(payload) {
   return parseSemver(candidate)?.raw ?? null;
 }
 
+function isEligibleHint(hint, active) {
+  const parsed = parseSemver(hint);
+  return parsed && /^2\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(hint)
+    && isWithinSemverCeiling(parsed)
+    && compareSemver(parsed, RUNTIME_CLIENT_MIN_VERSION) >= 0 && isHigherSemver(hint, active);
+}
+
+function isEnvTruthy(value) {
+  return value === '1' || (typeof value === 'string' && value.toLowerCase() === 'true');
+}
+
 export function createHintAwareFetch({
   activeVersion,
   env = process.env,
@@ -285,13 +352,19 @@ export function createHintAwareFetch({
 } = {}) {
   let triggered = false;
   const maybeTrigger = hint => {
-    if (triggered || !hint || env.PDD_RUNTIME_CLIENT_NO_BG_REFRESH === '1') return;
-    if (!isHigherSemver(hint, activeVersion)) return;
+    if (
+      triggered
+      || !hint
+      || isEnvTruthy(env.PDD_RUNTIME_CLIENT_NO_BG_REFRESH)
+      || isEnvTruthy(env.PDD_RUNTIME_CLIENT_NO_INSTALL)
+    ) return;
+    if (!isEligibleHint(hint, activeVersion)) return;
     triggered = true;
     try {
       const child = spawn(process.execPath, [RUNNER_PATH, 'refresh-managed'], {
         env: { ...env, PDD_RUNTIME_CLIENT_HINT_VERSION: hint },
         detached: true,
+        windowsHide: true,
         stdio: 'ignore',
       });
       child.unref();
@@ -375,8 +448,8 @@ function parseProductDocsSimple(input) {
   return { product, ...product };
 }
 
-function createLiveLocalHost(env) {
-  const isTty = Boolean(process.stdin?.isTTY && process.stdout?.isTTY);
+function createLiveLocalHost(env, terminalOutput) {
+  const isTty = Boolean(process.stdin?.isTTY && (terminalOutput ?? process.stdout?.isTTY));
   const journalMem = new Map();
   return {
     readManifest: input => {
@@ -412,7 +485,19 @@ function createLiveLocalHost(env) {
         timedOut: res.error?.code === 'ETIMEDOUT',
       };
     },
-    confirm: async () => false,
+    async confirm({ binding_id, argv, signal }) {
+      if (!isTty || signal?.aborted) return { confirmed: false };
+      const reader = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
+      try {
+        const question = `Allow local write ${JSON.stringify(binding_id)} ${JSON.stringify(argv)}? [y/N]\n`;
+        const answer = await reader.question(question, { signal });
+        return { confirmed: /^(y|yes)$/i.test(answer.trim()) };
+      } catch {
+        return { confirmed: false };
+      } finally {
+        reader.close();
+      }
+    },
     randomUUID: () => randomUUID(),
     sleep: ms => new Promise(r => setTimeout(r, ms)),
     redact: text => String(text ?? ''),
@@ -489,54 +574,686 @@ function isReadOnlyOpenFlags(flags) {
   return false;
 }
 
+const storyCriterionName = item => /^\*\*([a-z0-9]+(?:-[a-z0-9]+)*)\*\*\s+/.exec(item?.text ?? '')?.[1];
+
+export function groupedSavedCase(runtime, source) {
+  const test = runtime.parseScenarioJson(source);
+  if (test?.schema_version !== 'prompt-runtime.program-scenario.v1' || !Array.isArray(test.criteria)) return null;
+  const names = new Map(test.criteria.map(item => [item.id, storyCriterionName(item)]));
+  if (!names.size || [...names.values()].some(name => !name)) return null;
+  for (const step of test.steps) {
+    const grouped = Object.create(null);
+    for (const check of step.checks ?? []) {
+      const name = names.get(check.criterion_id);
+      if (!name) throw new Error('Recorded check has no named Story criterion.');
+      delete check.criterion_id;
+      (grouped[name] ??= []).push(check);
+    }
+    for (const binding of step.simulation_overrides ?? []) {
+      const name = names.get(binding.criterion_id);
+      if (!name) throw new Error('Recorded override has no named Story criterion.');
+      binding.criterion_id = name;
+    }
+    if (Object.keys(grouped).length) step.checks = grouped;
+    else delete step.checks;
+  }
+  for (const key of ['schema_version', 'story_path', 'criteria', 'criteria_scope', 'check_exemptions']) delete test[key];
+  return runtime.stringifyScenarioJson(test, 2) + '\n';
+}
+
+// The managed client keeps custody of the pending case and holds its editor
+// handoff lease through publication. Project only the bytes of the new isolated
+// companion, while its private journal can still reconcile the original payload.
+export function namedCaseFiles(runtime, root) {
+  root = realpathSync(root);
+  const descriptors = new Map();
+  let pending;
+  const read = (fd, options) => {
+    const text = fs.readFileSync(fd, options);
+    const path = descriptors.get(fd);
+    if (typeof text !== 'string' || !path) return text;
+    if (path.endsWith('.transaction.json')) remember(text);
+    return pending && path === pending.path && text === pending.grouped ? pending.long : text;
+  };
+  function remember(text) {
+    let journal;
+    try {
+      journal = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (!journal?.isolated || typeof journal.after !== 'string' || typeof journal.path !== 'string'
+      || !/^(?:tests|test)(?:\/runtime)?\/[a-z0-9._-]+\.try-[a-z0-9-]+\.json$/i.test(journal.path)) return;
+    const grouped = groupedSavedCase(runtime, journal.after);
+    if (grouped) pending = { path: join(root, journal.path), long: journal.after, grouped };
+  }
+  return {
+    lstat: fs.lstatSync, stat: fs.fstatSync, sync: fs.fsyncSync, mkdir: fs.mkdirSync,
+    list: fs.readdirSync, rename: fs.renameSync, unlink: fs.unlinkSync, link: fs.linkSync,
+    realpath: fs.realpathSync, read,
+    open(path, flags, mode) {
+      const fd = fs.openSync(path, flags, mode);
+      descriptors.set(fd, path);
+      return fd;
+    },
+    close(fd) { descriptors.delete(fd); return fs.closeSync(fd); },
+    write(fd, text, ...options) {
+      const path = descriptors.get(fd) ?? '';
+      if (typeof text === 'string' && /\.transaction\.json\..*\.tmp$/.test(path)) remember(text);
+      if (pending && text === pending.long && dirname(path) === dirname(pending.path)
+        && basename(path).startsWith('.pdd-case-') && path.endsWith('.tmp')) {
+        return fs.writeFileSync(fd, pending.grouped, ...options);
+      }
+      return fs.writeFileSync(fd, text, ...options);
+    },
+  };
+}
+
+function scenarioNames(runtime, compiled) {
+  const scenarios = [];
+  for (const [path, text] of Object.entries(compiled)) {
+    if (!path.endsWith('.json')) continue;
+    const doc = runtime.parseScenarioJson(text);
+    const names = new Map((doc.criteria ?? []).filter(storyCriterionName).map(item => [storyCriterionName(item), item.id]));
+    if (names.size) scenarios.push({ path, story: doc.story_path, names });
+  }
+  return scenarios;
+}
+
+export function namedCaseInput(runtime, compiled, input = process.stdin, reload) {
+  let scenarios = scenarioNames(runtime, compiled);
+  if (!scenarios.length && !reload) return input;
+  function rewrite(line) {
+    try {
+      const message = JSON.parse(line);
+      const args = message.params?.arguments;
+      if (message.method !== 'tools/call') return line;
+      if (reload && ['try_open', 'try_save_case'].includes(message.params?.name)) {
+        scenarios = scenarioNames(runtime, reload());
+      }
+      if (message.params?.name !== 'try_save_case'
+        || !args || args.pending_id !== undefined) return line;
+      const selector = args.story?.replaceAll('\\', '/');
+      const candidates = scenarios.filter(({ path, story }) => !selector || selector === story
+        || selector === basename(story ?? '', '.md') || path.replaceAll('\\', '/').endsWith('/' + selector));
+      const ids = new Set(candidates.map(({ names }) => names.get(args.criterion_id)).filter(Boolean));
+      if (ids.size !== 1) {
+        const stories = new Set(candidates.map(entry => entry.story));
+        if (stories.size !== 1 || args.criterion_id !== undefined) return line;
+        args.criterion_id = 'choose-a-named-criterion';
+      } else {
+        args.criterion_id = [...ids][0];
+      }
+      return JSON.stringify(message);
+    } catch {
+      return line;
+    }
+  }
+  const decoder = new StringDecoder('utf8');
+  let pending = '';
+  return input.pipe(new Transform({
+    transform(chunk, _encoding, callback) {
+      pending += decoder.write(chunk);
+      const lines = pending.split('\n');
+      pending = lines.pop();
+      for (const line of lines) this.push(rewrite(line) + '\n');
+      callback();
+    },
+    flush(callback) {
+      pending += decoder.end();
+      if (pending) this.push(rewrite(pending));
+      callback();
+    },
+  }));
+}
+
+export function namedCriterionOutput(runtime, names, asJson, output = process.stdout) {
+  const mapId = id => typeof id === 'string' && Object.hasOwn(names, id) ? names[id] : id;
+  const rewriteRows = report => {
+    for (const row of report.rows ?? []) {
+      for (const criterion of Array.isArray(row.criteria) ? row.criteria : []) {
+        if (criterion && typeof criterion === 'object') {
+          if (Object.hasOwn(criterion, 'id')) criterion.id = mapId(criterion.id);
+          if (Object.hasOwn(criterion, 'criterion_id')) criterion.criterion_id = mapId(criterion.criterion_id);
+        }
+      }
+      for (const item of [...(row.criterion_coverage ?? []), ...(row.failed_checks ?? [])]) {
+        if (Object.hasOwn(item, 'criterion_id')) item.criterion_id = mapId(item.criterion_id);
+      }
+      if (Array.isArray(row.not_checked)) {
+        row.not_checked = row.not_checked.map(item => {
+          if (item && typeof item === 'object') {
+            item.criterion_id = mapId(item.criterion_id);
+            return item;
+          }
+          return mapId(item);
+        });
+      }
+    }
+  };
+  return {
+    write(chunk) {
+      const text = String(chunk);
+      if (asJson && typeof runtime.parseScenarioJson === 'function' && typeof runtime.stringifyScenarioJson === 'function') {
+        try {
+          const report = runtime.parseScenarioJson(text);
+          rewriteRows(report);
+          return output.write(runtime.stringifyScenarioJson(report) + '\n');
+        } catch {
+          return output.write(chunk);
+        }
+      }
+      return output.write(text.replace(/(\bcriterion )(ac-sha256-[a-f0-9]{48})(?=[: ,.)\s]|$)/gi,
+        (_, prefix, id) => prefix + mapId(id)));
+    },
+  };
+}
+
 export function installCompiledScenarioOverlay(compiledMap) {
   if (!compiledMap || typeof compiledMap !== 'object') return () => {};
   const entries = Object.entries(compiledMap);
   if (!entries.length) return () => {};
-  const overlayDir = mkdtempSync(join(tmpdir(), 'pdd-short-json-'));
-  const pathToTmp = new Map();
-  let idx = 0;
-  for (const [origPath, content] of entries) {
+  const stripVerbatim = path => path.startsWith('\\\\?\\UNC\\')
+    ? '\\\\' + path.slice(8)
+    : path.startsWith('\\\\?\\') ? path.slice(4) : path;
+  const documents = new Map();
+  for (const [originalPath, content] of entries) {
     if (typeof content !== 'string') continue;
-    const tmpPath = join(overlayDir, `s-${idx++}.json`);
-    writeFileSync(tmpPath, content, 'utf8');
-    pathToTmp.set(origPath, tmpPath);
-    pathToTmp.set(resolve(origPath), tmpPath);
-    try { pathToTmp.set(realpathSync(origPath), tmpPath); } catch { /* ok */ }
+    const bytes = Buffer.from(content, 'utf8');
+    for (const path of new Set([originalPath, stripVerbatim(originalPath)])) {
+      documents.set(path, bytes);
+      documents.set(resolve(path), bytes);
+      try { documents.set(realpathSync(path), bytes); } catch { /* Alias is unavailable. */ }
+    }
   }
-  if (!pathToTmp.size) {
-    rmSync(overlayDir, { recursive: true, force: true });
-    return () => {};
-  }
-  const mapPath = p => (typeof p === 'string' ? (pathToTmp.get(p) ?? pathToTmp.get(resolve(p)) ?? p) : p);
-  const origLstat = fs.lstatSync;
-  const origStat = fs.statSync;
-  const origOpen = fs.openSync;
-  const origReadFile = fs.readFileSync;
-  fs.lstatSync = function (p, opts) { return origLstat.call(this, mapPath(p), opts); };
-  fs.statSync = function (p, opts) { return origStat.call(this, mapPath(p), opts); };
-  fs.openSync = function (p, flags, mode) {
-    return origOpen.call(this, isReadOnlyOpenFlags(flags) ? mapPath(p) : p, flags, mode);
+  const open = new Map();
+  const names = ['lstatSync', 'statSync', 'fstatSync', 'openSync', 'closeSync', 'readSync', 'readFileSync'];
+  const original = Object.fromEntries(names.map(name => [name, fs[name]]));
+  const contentAt = path => {
+    if (typeof path !== 'string') return undefined;
+    const stripped = stripVerbatim(path);
+    const content = documents.get(path) ?? documents.get(resolve(path))
+      ?? documents.get(stripped) ?? documents.get(resolve(stripped));
+    if (content) return content;
+    try { return documents.get(realpathSync(path)); } catch { return undefined; }
   };
-  fs.readFileSync = function (p, opts) { return origReadFile.call(this, mapPath(p), opts); };
+  const sized = (stat, content) => {
+    if (stat?.isFile() && content) {
+      stat.size = typeof stat.size === 'bigint' ? BigInt(content.length) : content.length;
+    }
+    return stat;
+  };
+  fs.lstatSync = (path, options) => sized(original.lstatSync(path, options), contentAt(path));
+  fs.statSync = (path, options) => sized(original.statSync(path, options), contentAt(path));
+  fs.fstatSync = (fd, options) => sized(original.fstatSync(fd, options), open.get(fd)?.content);
+  fs.openSync = (path, flags, mode) => {
+    const fd = original.openSync(path, flags, mode);
+    const content = isReadOnlyOpenFlags(flags) && contentAt(path);
+    if (content && original.fstatSync(fd).isFile()) open.set(fd, { content, offset: 0 });
+    return fd;
+  };
+  fs.closeSync = fd => {
+    open.delete(fd);
+    return original.closeSync(fd);
+  };
+  fs.readSync = (fd, out, start, length, position) => {
+    const entry = open.get(fd);
+    if (!entry) return original.readSync(fd, out, start, length, position);
+    if (typeof start === 'object' || start === undefined) {
+      const options = start ?? {};
+      start = options.offset ?? 0;
+      length = options.length ?? out.byteLength - start;
+      position = options.position ?? null;
+    }
+    const at = position == null ? entry.offset : Number(position);
+    if (at >= entry.content.length) return 0;
+    const count = entry.content.copy(out, start, at, at + length);
+    if (position == null) entry.offset += count;
+    return count;
+  };
+  fs.readFileSync = (path, options) => {
+    const entry = open.get(path);
+    const content = entry?.content ?? contentAt(path);
+    if (!content) return original.readFileSync(path, options);
+    if (!entry) {
+      const flags = options?.flag ?? 'r';
+      if (!isReadOnlyOpenFlags(flags)) return original.readFileSync(path, options);
+      const fd = original.openSync(path, flags);
+      try {
+        if (!original.fstatSync(fd).isFile()) return original.readFileSync(fd, options);
+      } finally {
+        original.closeSync(fd);
+      }
+    }
+    const bytes = entry ? content.subarray(entry.offset) : content;
+    if (entry) entry.offset = content.length;
+    const encoding = typeof options === 'string' ? options : options?.encoding;
+    return encoding ? bytes.toString(encoding) : Buffer.from(bytes);
+  };
   syncBuiltinESMExports();
   let restored = false;
   const cleanup = () => {
     if (restored) return;
     restored = true;
     process.removeListener('exit', cleanup);
-    fs.lstatSync = origLstat;
-    fs.statSync = origStat;
-    fs.openSync = origOpen;
-    fs.readFileSync = origReadFile;
+    Object.assign(fs, original);
     syncBuiltinESMExports();
-    try { rmSync(overlayDir, { recursive: true, force: true }); } catch { /* ignore */ }
   };
   process.once('exit', cleanup);
   return cleanup;
 }
 
-export function buildHostPorts({ env = process.env, activeVersion = null, clientVersion = null, liveLocal = false } = {}) {
+// ---------------------------------------------------------------------------
+// Visual-card (.prompt.svg / .arch.svg) upload exclusion (keep *.ui.svg)
+// ---------------------------------------------------------------------------
+
+export function isExcludedPromptSvgPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
+  const pathPart = rawPath.trim().split(/[?#]/, 1)[0];
+  let decoded = pathPart;
+  try { decoded = decodeURIComponent(pathPart); } catch {
+    try { decoded = decodeURI(pathPart); } catch { /* keep raw */ }
+  }
+  const base = decoded.replaceAll('\\', '/').split('/').at(-1)?.toLowerCase() ?? '';
+  return base.endsWith('.prompt.svg') || base.endsWith('.arch.svg');
+}
+
+function isSafeRepoRelPath(rel) {
+  if (typeof rel !== 'string' || !rel || rel === '.' || rel.includes('\\') || /[\0-\x1f]/.test(rel)) return false;
+  if (rel.startsWith('/') || /^[A-Za-z]:/.test(rel)) return false;
+  const parts = rel.split('/');
+  return !parts.includes('..') && parts[0] !== '.git';
+}
+
+function stripMarkdownFences(text) {
+  const out = [];
+  let fenceChar = null;
+  let fenceLen = 0;
+  for (const line of String(text).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (fenceChar) {
+      let closeLen = 0;
+      while (closeLen < trimmed.length && trimmed[closeLen] === fenceChar) closeLen += 1;
+      if (closeLen >= fenceLen && trimmed.slice(closeLen).trim() === '') {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const openFence = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    if (openFence && !(openFence[1][0] === '`' && openFence[2].includes('`'))) {
+      fenceChar = openFence[1][0];
+      fenceLen = openFence[1].length;
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+function decodeExcludedSvgTarget(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('#') || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(trimmed)) return null;
+  const pathPart = trimmed.split(/[?#]/, 1)[0];
+  if (!pathPart || pathPart.startsWith('/') || pathPart.includes('\\')) return null;
+  let decoded;
+  try { decoded = decodeURIComponent(pathPart); } catch {
+    try { decoded = decodeURI(pathPart); } catch { return null; }
+  }
+  if (!decoded || decoded.startsWith('/') || decoded.includes('\\') || !isExcludedPromptSvgPath(decoded)) return null;
+  return decoded;
+}
+
+function extractRawExcludedSvgRefs(text, isJson) {
+  if (typeof text !== 'string' || !/\.(?:prompt|arch)\.svg/i.test(text)) return [];
+  const rawTargets = [];
+  if (isJson) {
+    for (const m of text.matchAll(/"([^"\\\r\n]+\.(?:prompt|arch)\.svg(?:[?#][^"\\\r\n]*)?)"/gi)) {
+      rawTargets.push(m[1]);
+    }
+  } else {
+    const prose = stripMarkdownFences(text);
+    for (const m of prose.matchAll(/!?\[[^\]\r\n]*\]\(\s*(?:<([^<>\r\n]+)>|([^\s()<>]+(?:\([^\s()<>]*\)[^\s()<>]*)*))/g)) {
+      rawTargets.push(m[1] ?? m[2]);
+    }
+    for (const m of prose.matchAll(/^ {0,3}\[[^\]\r\n]+\]:[ \t]*(?:<([^>\r\n]+)>|(\S+))/gm)) {
+      rawTargets.push(m[1] ?? m[2]);
+    }
+    for (const m of prose.matchAll(/`([^`\r\n]+)`/g)) {
+      rawTargets.push(m[1]);
+    }
+    for (const m of prose.matchAll(/\b(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi)) {
+      rawTargets.push(m[1] ?? m[2] ?? m[3]);
+    }
+  }
+  const decoded = [];
+  for (const raw of rawTargets) {
+    const target = decodeExcludedSvgTarget(raw);
+    if (target) decoded.push(target);
+  }
+  return decoded;
+}
+
+function collectVirtualExcludedSvgPaths(rootAbs, origSpawnSync, origLstatSync, origReadFileSync) {
+  const extraGitPaths = new Set();
+  const virtualDirs = new Set();
+  const listed = origSpawnSync('git', ['ls-files', '-z', '-co', '--exclude-standard'], {
+    cwd: rootAbs,
+    maxBuffer: 512 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (listed.status !== 0 || !listed.stdout) return { extraGitPaths, virtualDirs };
+  const gitVisible = new Set(listed.stdout.toString('utf8').split('\0').filter(Boolean));
+  const existsOnDisk = rel => {
+    try { origLstatSync(join(rootAbs, rel)); return true; } catch { return false; }
+  };
+  for (const file of gitVisible) {
+    const isMd = file.endsWith('.md');
+    const isJson = file === 'pdd-source.json' || (file.endsWith('.json') && /(?:^|\/)tests?\//i.test(file));
+    if (!isMd && !isJson) continue;
+    let text;
+    try {
+      const fullPath = join(rootAbs, file);
+      const st = origLstatSync(fullPath);
+      if (!st.isFile() || st.size > 10 * 1024 * 1024) continue;
+      text = origReadFileSync(fullPath, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const decoded of extractRawExcludedSvgRefs(text, isJson)) {
+      const relative = posix.normalize(posix.join(posix.dirname(file), decoded));
+      const fromRoot = posix.normalize(decoded.replace(/^\.\//, ''));
+      const relOk = isSafeRepoRelPath(relative) && isExcludedPromptSvgPath(relative);
+      const rootOk = isSafeRepoRelPath(fromRoot) && isExcludedPromptSvgPath(fromRoot);
+      if ((relOk && gitVisible.has(relative)) || (rootOk && gitVisible.has(fromRoot))) continue;
+      if (relOk && existsOnDisk(relative)) extraGitPaths.add(relative);
+      else if (rootOk && fromRoot !== relative && existsOnDisk(fromRoot)) extraGitPaths.add(fromRoot);
+      else if (relOk) extraGitPaths.add(relative);
+      else if (rootOk) extraGitPaths.add(fromRoot);
+    }
+  }
+  for (const rel of extraGitPaths) {
+    const parts = rel.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      const dir = parts.slice(0, i).join('/');
+      if (!existsOnDisk(dir)) virtualDirs.add(dir);
+    }
+  }
+  return { extraGitPaths, virtualDirs };
+}
+
+/**
+ * Scoped read-only pre-capture overlay so @promptdriven/runtime-client treats any
+ * excluded *.prompt.svg / *.arch.svg reference as a 0-byte virtual file during
+ * discovery and capture:
+ * - Undrawn or .gitignore'd *.prompt.svg / *.arch.svg links never fail closed (exit 4).
+ * - Oversized *.prompt.svg / *.arch.svg files (>10 MB) never trip LIMITS.bytes.
+ * - *.ui.svg and all other files pass through untouched; zero repo files are mutated.
+ */
+export function withExcludedPromptSvgOverlay(root, fn) {
+  if (typeof root !== 'string' || !root || !existsSync(root)) return fn();
+  const rootAbs = resolve(root);
+  let rootReal = rootAbs;
+  try { rootReal = realpathSync(rootAbs); } catch { /* keep rootAbs */ }
+  const roots = rootReal === rootAbs ? [rootAbs] : [rootAbs, rootReal];
+  const rootPrefixes = roots.map(r => (r.endsWith(sep) ? r : r + sep));
+  const rootSet = new Set(roots);
+
+  const origLstat = fs.lstatSync;
+  const origStat = fs.statSync;
+  const origOpen = fs.openSync;
+  const origReadFile = fs.readFileSync;
+  const origSpawnSync = childProcess.spawnSync;
+
+  const { extraGitPaths, virtualDirs } = collectVirtualExcludedSvgPaths(
+    rootAbs,
+    origSpawnSync,
+    origLstat,
+    origReadFile,
+  );
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'pdd-svg-excl-'));
+  const emptyFile = join(tmpRoot, 'empty.svg');
+  const emptyDir = join(tmpRoot, 'dir');
+  writeFileSync(emptyFile, Buffer.alloc(0));
+  mkdirSync(emptyDir);
+
+  const relativeUnderRoot = p => {
+    if (typeof p !== 'string') return null;
+    const abs = resolve(p);
+    for (const prefix of rootPrefixes) {
+      if (abs.startsWith(prefix)) {
+        return abs.slice(prefix.length).replaceAll('\\', '/');
+      }
+    }
+    return null;
+  };
+  const mapStatPath = p => {
+    const rel = relativeUnderRoot(p);
+    if (!rel) return p;
+    if (isExcludedPromptSvgPath(rel)) return emptyFile;
+    if (virtualDirs.has(rel)) return emptyDir;
+    return p;
+  };
+  const mapReadPath = p => {
+    const rel = relativeUnderRoot(p);
+    if (rel && isExcludedPromptSvgPath(rel)) return emptyFile;
+    return p;
+  };
+
+  fs.lstatSync = function (p, opts) {
+    const mapped = mapStatPath(p);
+    return arguments.length > 1 ? origLstat.call(this, mapped, opts) : origLstat.call(this, mapped);
+  };
+  fs.statSync = function (p, opts) {
+    const mapped = mapStatPath(p);
+    return arguments.length > 1 ? origStat.call(this, mapped, opts) : origStat.call(this, mapped);
+  };
+  fs.openSync = function (p, flags, mode) {
+    const mapped = isReadOnlyOpenFlags(flags) ? mapReadPath(p) : p;
+    if (arguments.length === 1) return origOpen.call(this, mapped);
+    if (arguments.length === 2) return origOpen.call(this, mapped, flags);
+    return origOpen.call(this, mapped, flags, mode);
+  };
+  fs.readFileSync = function (p, opts) {
+    const mapped = mapReadPath(p);
+    return arguments.length > 1 ? origReadFile.call(this, mapped, opts) : origReadFile.call(this, mapped);
+  };
+  if (extraGitPaths.size > 0) {
+    const sortedExtra = [...extraGitPaths].sort();
+    childProcess.spawnSync = function (cmd, args, opts) {
+      const res = origSpawnSync.apply(this, arguments);
+      if (
+        cmd === 'git'
+        && Array.isArray(args)
+        && args[0] === 'ls-files'
+        && args.includes('-z')
+        && res?.status === 0
+        && res.stdout != null
+      ) {
+        const cwdAbs = resolve(opts?.cwd ?? process.cwd());
+        let cwdReal = cwdAbs;
+        try { cwdReal = realpathSync(cwdAbs); } catch { /* keep */ }
+        if (rootSet.has(cwdAbs) || rootSet.has(cwdReal)) {
+          const rawText = Buffer.isBuffer(res.stdout) ? res.stdout.toString('utf8') : String(res.stdout);
+          const existing = new Set(rawText.split('\0').filter(Boolean));
+          const toAdd = sortedExtra.filter(rel => !existing.has(rel));
+          if (toAdd.length > 0) {
+            const suffix = (rawText.length > 0 && !rawText.endsWith('\0') ? '\0' : '') + toAdd.join('\0') + '\0';
+            res.stdout = Buffer.isBuffer(res.stdout)
+              ? Buffer.concat([res.stdout, Buffer.from(suffix, 'utf8')])
+              : rawText + suffix;
+          }
+        }
+      }
+      return res;
+    };
+  }
+  syncBuiltinESMExports();
+  try {
+    return fn();
+  } finally {
+    fs.lstatSync = origLstat;
+    fs.statSync = origStat;
+    fs.openSync = origOpen;
+    fs.readFileSync = origReadFile;
+    childProcess.spawnSync = origSpawnSync;
+    syncBuiltinESMExports();
+    try { rmSync(tmpRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
+function tarOctal(header, offset, length, value) {
+  header.write(`${value.toString(8).padStart(length - 1, '0')}\0`, offset, length, 'latin1');
+}
+
+function tarHeader(name, size, type) {
+  const header = Buffer.alloc(512);
+  header.write(name, 0, 100, 'utf8');
+  tarOctal(header, 100, 8, 0o600);
+  tarOctal(header, 108, 8, 0);
+  tarOctal(header, 116, 8, 0);
+  tarOctal(header, 124, 12, size);
+  tarOctal(header, 136, 12, 0);
+  header.fill(0x20, 148, 156);
+  header.write(type, 156, 1, 'latin1');
+  header.write('ustar\0', 257, 6, 'latin1');
+  header.write('00', 263, 2, 'latin1');
+  tarOctal(header, 329, 8, 0);
+  tarOctal(header, 337, 8, 0);
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'latin1');
+  return header;
+}
+
+function tarPad(size) {
+  return Buffer.alloc((512 - (size % 512)) % 512);
+}
+
+function tarPaxRecord(key, value) {
+  const body = ` ${key}=${value}\n`;
+  let length = Buffer.byteLength(body) + 1;
+  while (Buffer.byteLength(`${length}${body}`) !== length) length += 1;
+  return Buffer.from(`${length}${body}`, 'utf8');
+}
+
+// Deterministic POSIX ustar archive matching @promptdriven/runtime-client tarFiles().
+export function buildTarArchive(entries) {
+  const parts = [];
+  for (const entry of entries) {
+    const path = entry.path;
+    const bytes = Buffer.isBuffer(entry.bytes) ? entry.bytes : Buffer.from(entry.bytes ?? '');
+    let name = path;
+    if (Buffer.byteLength(path) > 100 || /[^\x20-\x7e]/.test(path)) {
+      const record = tarPaxRecord('path', path);
+      parts.push(tarHeader('PaxHeader', record.length, 'x'), record, tarPad(record.length));
+      name = path.replace(/[^\x20-\x7e]/g, '_').slice(-100);
+    }
+    parts.push(tarHeader(name, bytes.length, '0'), bytes, tarPad(bytes.length));
+  }
+  parts.push(Buffer.alloc(1024));
+  return Buffer.concat(parts);
+}
+
+function entryPathOf(entry) {
+  return typeof entry === 'string' ? entry : entry?.path ?? '';
+}
+
+function isExcludedRef(ref) {
+  if (typeof ref === 'string') return isExcludedPromptSvgPath(ref);
+  if (!ref || typeof ref !== 'object') return false;
+  return isExcludedPromptSvgPath(ref.target ?? ref.path ?? ref.to ?? ref.file ?? '');
+}
+
+export function stripExcludedPromptSvgsFromCapture(capture) {
+  if (!capture || typeof capture !== 'object') return capture;
+  const hasExcluded =
+    (Array.isArray(capture.files) && capture.files.some(entry => isExcludedPromptSvgPath(entryPathOf(entry))))
+    || (Array.isArray(capture.sources) && capture.sources.some(entry => isExcludedPromptSvgPath(entryPathOf(entry))))
+    || (Array.isArray(capture.clauses) && capture.clauses.some(item => isExcludedPromptSvgPath(item?.path)))
+    || (Array.isArray(capture.dirty_files) && capture.dirty_files.some(path => isExcludedPromptSvgPath(path)))
+    || (Array.isArray(capture.reads) && capture.reads.some(item => isExcludedPromptSvgPath(entryPathOf(item))))
+    || (Array.isArray(capture.references) && capture.references.some(isExcludedRef))
+    || (Array.isArray(capture.prunedSiblingPaths) && capture.prunedSiblingPaths.some(path => isExcludedPromptSvgPath(path)))
+    || (capture.raw_file_hashes && typeof capture.raw_file_hashes === 'object'
+      && Object.keys(capture.raw_file_hashes).some(path => isExcludedPromptSvgPath(path)))
+    || (Array.isArray(capture.stories) && capture.stories.some(story =>
+      (Array.isArray(story?.files) && story.files.some(entry => isExcludedPromptSvgPath(entryPathOf(entry))))
+      || (Array.isArray(story?.references) && story.references.some(isExcludedRef))));
+  if (!hasExcluded) return capture;
+
+  const next = { ...capture };
+  if (Array.isArray(capture.files)) {
+    next.files = capture.files.filter(entry => !isExcludedPromptSvgPath(entryPathOf(entry)));
+  }
+  if (Array.isArray(capture.sources)) {
+    next.sources = capture.sources.filter(entry => !isExcludedPromptSvgPath(entryPathOf(entry)));
+  }
+  if (Array.isArray(capture.clauses)) {
+    next.clauses = capture.clauses.filter(item => !isExcludedPromptSvgPath(item?.path));
+  }
+  if (Array.isArray(capture.dirty_files)) {
+    next.dirty_files = capture.dirty_files.filter(path => !isExcludedPromptSvgPath(path));
+    if (capture.source_dirty !== null && capture.source_dirty !== undefined) {
+      next.source_dirty = next.dirty_files.length > 0;
+    }
+  }
+  if (Array.isArray(capture.reads)) {
+    next.reads = capture.reads.filter(item => !isExcludedPromptSvgPath(entryPathOf(item)));
+  }
+  if (Array.isArray(capture.references)) {
+    next.references = capture.references.filter(ref => !isExcludedRef(ref));
+  }
+  if (Array.isArray(capture.prunedSiblingPaths)) {
+    next.prunedSiblingPaths = capture.prunedSiblingPaths.filter(path => !isExcludedPromptSvgPath(path));
+  }
+  if (capture.raw_file_hashes && typeof capture.raw_file_hashes === 'object') {
+    next.raw_file_hashes = Object.fromEntries(
+      Object.entries(capture.raw_file_hashes).filter(([path]) => !isExcludedPromptSvgPath(path)),
+    );
+  }
+  if (Array.isArray(capture.stories)) {
+    next.stories = capture.stories.map(story => {
+      if (!story || typeof story !== 'object') return story;
+      const updated = { ...story };
+      if (Array.isArray(story.files)) {
+        updated.files = story.files.filter(entry => !isExcludedPromptSvgPath(entryPathOf(entry)));
+      }
+      if (Array.isArray(story.references)) {
+        updated.references = story.references.filter(ref => !isExcludedRef(ref));
+      }
+      return updated;
+    });
+  }
+  if (typeof capture.bytes === 'number') {
+    if (Array.isArray(next.files) && next.files.every(file => typeof file?.size === 'number')) {
+      next.bytes = next.files.reduce((sum, file) => sum + file.size, 0);
+    } else if (Array.isArray(next.sources)) {
+      next.bytes = next.sources.reduce((sum, file) => sum + Buffer.byteLength(file.bytes ?? ''), 0);
+    }
+  }
+  if (Array.isArray(next.sources) && (capture.tar !== undefined || typeof capture.sha256 === 'string')) {
+    const tar = buildTarArchive(next.sources);
+    if (capture.tar !== undefined) next.tar = tar;
+    if (typeof capture.sha256 === 'string') {
+      next.sha256 = createHash('sha256').update(tar).digest('hex');
+    }
+  }
+  return next;
+}
+
+export function buildHostPorts({
+  env = process.env,
+  activeVersion = null,
+  clientVersion = null,
+  liveLocal = false,
+  terminalOutput,
+  runtimeMod = null,
+  payloadOptions = null,
+  payloadCwd = null,
+  payloadTargetLabel = '',
+} = {}) {
   const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const folders = value => value.split('/').slice(0, -1);
   const storyName = value => basename(value).replace(/\.md$/, '');
@@ -551,7 +1268,9 @@ export function buildHostPorts({ env = process.env, activeVersion = null, client
   };
   const isCandidateScenarioJson = path => {
     if (typeof path !== 'string' || !path.toLowerCase().endsWith('.json')) return false;
-    const parts = path.replaceAll('\\', '/').split('/');
+    const normalized = path.replaceAll('\\', '/');
+    if (normalized.startsWith('.pdd/records/')) return false;
+    const parts = normalized.split('/');
     const base = parts.at(-1) ?? '';
     const dirs = parts.slice(0, -1);
     let lastTestDir = -1;
@@ -663,11 +1382,11 @@ export function buildHostPorts({ env = process.env, activeVersion = null, client
   const pkgVersion = clientVersion || (() => {
     try { return JSON.parse(readFileSync(join(HERE, '..', 'package.json'), 'utf8')).version ?? null; } catch { return null; }
   })();
-  return {
+  const basePorts = {
     env,
     gh: createGhPort(env),
     clientVersion: pkgVersion,
-    fetch: createHintAwareFetch({ activeVersion, env }),
+    fetch: withJobContextHeaders(createHintAwareFetch({ activeVersion, env }), { cwd: payloadCwd || process.cwd(), env }),
     isStoryPath,
     hasAcceptance,
     expectedTestPath,
@@ -681,6 +1400,26 @@ export function buildHostPorts({ env = process.env, activeVersion = null, client
     exitCodeFor,
     promptTestsLabel: 'Prompt tests',
     tryLauncherUrl: TRY_DOORS_URL,
+    openUrl: (rawUrl) => new Promise((done) => {
+      try {
+        const direct = Boolean(payloadOptions?.['--direct']);
+        const wrapped = buildHostedEmbedOpenUrl(rawUrl, {
+          direct,
+          env,
+          repoSlug: detectRepoSlug(payloadCwd || process.cwd()),
+          label: String(payloadTargetLabel || ''),
+        });
+        const { cmd, args } = openerCommand(wrapped);
+        const child = spawn(cmd, args, { stdio: 'ignore', env, windowsVerbatimArguments: process.platform === 'win32' });
+        let settled = false;
+        const finish = (ok) => { if (!settled) { settled = true; done(ok); } };
+        const timer = setTimeout(() => finish(true), 10000);
+        child.once('error', () => { clearTimeout(timer); finish(false); });
+        child.once('exit', (code) => { clearTimeout(timer); finish(code === 0); });
+      } catch {
+        done(false);
+      }
+    }),
     lintSvgLayouts: () => [],
     promptPath: () => null,
     askApproval: async () => false,
@@ -690,8 +1429,24 @@ export function buildHostPorts({ env = process.env, activeVersion = null, client
     parseProductDocuments: parseProductDocsSimple,
     parseProductWorldWriters: () => [],
     evidenceEligibility: () => ({ state: 'eligible' }),
-    ...(liveLocal ? { liveLocal: createLiveLocalHost(env) } : {}),
+    ...(liveLocal ? { liveLocal: createLiveLocalHost(env, terminalOutput) } : {}),
   };
+  if (typeof runtimeMod?.captureSource === 'function') {
+    // Wrap captureSource (without isDefaultCapture, because runtime-door.mjs directCapture
+    // and runtime-check-plan.mjs bypass ports.captureSource when isDefaultCapture === true)
+    // so every runtime-client path (check, --files, --affected, try, try-doors, mcp,
+    // saved-evidence) pre-excludes and post-strips *.prompt.svg and *.arch.svg visual cards.
+    const captureSource = (root, options = {}, callPorts) => {
+      const effectivePorts = callPorts && typeof callPorts === 'object'
+        ? { ...basePorts, ...callPorts, captureSource: undefined, capture: undefined }
+        : basePorts;
+      return stripExcludedPromptSvgsFromCapture(
+        withExcludedPromptSvgOverlay(root, () => runtimeMod.captureSource(root, options, effectivePorts)),
+      );
+    };
+    return { ...basePorts, captureSource, capture: captureSource };
+  }
+  return basePorts;
 }
 
 // ---------------------------------------------------------------------------
@@ -871,8 +1626,15 @@ async function main() {
   const env = process.env;
 
   if (command === 'refresh-managed') {
-    const spec = process.argv[3] || '@promptdriven/runtime-client@latest';
-    const result = refreshManagedRuntimeClient({ env, spec });
+    const spec = resolveRefreshSpec({ env, spec: process.argv[3] || null });
+    let result = refreshManagedRuntimeClient({ env, spec });
+    // A daily install may hold the lock when a newer server hint arrives.
+    const deadline = Date.now() + 120_000;
+    while (env.PDD_RUNTIME_CLIENT_HINT_VERSION && result.reason === 'lock-busy'
+      && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      result = refreshManagedRuntimeClient({ env, spec });
+    }
     if (env.PDD_REFRESH_PRINT_JSON === '1') {
       process.stdout.write(JSON.stringify(result) + '\n');
     }
@@ -880,15 +1642,22 @@ async function main() {
   }
 
   let payload = {};
-  if (env.PDD_RUNTIME_PAYLOAD_FILE) {
+  if (env.PDD_RUNTIME_PAYLOAD_FD) {
+    const fd = Number(env.PDD_RUNTIME_PAYLOAD_FD);
+    try {
+      payload = JSON.parse(readFileSync(fd, 'utf8'));
+    } finally {
+      closeSync(fd);
+    }
+  } else if (env.PDD_RUNTIME_PAYLOAD_STDIN === '1') {
+    payload = JSON.parse(readFileSync(0, 'utf8'));
+  } else if (env.PDD_RUNTIME_PAYLOAD_FILE) {
     payload = JSON.parse(readFileSync(env.PDD_RUNTIME_PAYLOAD_FILE, 'utf8'));
   } else if (env.PDD_RUNTIME_PAYLOAD) {
     payload = JSON.parse(env.PDD_RUNTIME_PAYLOAD);
   }
 
-  if (payload.compiled_scenarios) {
-    installCompiledScenarioOverlay(payload.compiled_scenarios);
-  }
+  let restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios);
 
   const { mod, located } = await loadRuntimeEntry(env);
   const liveLocal = Boolean(payload.options?.['--live-local']);
@@ -897,14 +1666,63 @@ async function main() {
     activeVersion: located.version,
     clientVersion: payload.client_version ?? null,
     liveLocal,
+    terminalOutput: payload.terminal_output,
+    runtimeMod: mod,
+    payloadOptions: payload.options ?? null,
+    payloadCwd: payload.cwd ?? process.cwd(),
+    payloadTargetLabel: Array.isArray(payload.words) && payload.words[0] ? storyLabel(payload.words[0]) : '',
   });
 
   if (command === 'check') {
+    let passedTests = [];
+    if (typeof payload.verification_receipt === 'string') {
+      // The outcome port receives the same rows used for JSON and human output, including
+      // fully cached passes where the runtime client creates no saved batch.
+      const exitCodeFor = ports.exitCodeFor;
+      ports.exitCodeFor = (rows, options, outcomePorts) => {
+        const exitCode = exitCodeFor(rows, options, outcomePorts);
+        passedTests = exitCode === 0 ? rows
+          .filter(row => row.state === 'passed' && !row.unsent && !row.diagnostic_subset
+            && row.checks?.total > 0 && row.checks.passed === row.checks.total)
+          .map(row => row.test) : [];
+        return exitCode;
+      };
+    }
+    const { '--base': affectedBase, ...options } = payload.options ?? {};
+    // The client accepts a resolved commit through its affected-plan host port.
+    if (affectedBase !== undefined) ports.workflowBaseSha = affectedBase;
+    if (Object.keys(payload.criterion_names ?? {}).length) {
+      ports.stdout = namedCriterionOutput(mod, payload.criterion_names, options['--json']);
+    }
+    let storyRows;
+    if (payload.report_story_results) {
+      const exitFor = ports.exitCodeFor;
+      ports.exitCodeFor = (rows, ...args) => {
+        storyRows = rows.map(row => ({
+          test: row.test,
+          state: row.state,
+          note_code: row.note?.code,
+          checks: row.checks,
+          report_url: row.report_url,
+          all_checks: (row.all_checks ?? []).map(check => ({
+            step_id: check.step_id, target: check.target, path: check.path,
+            criterion_id: check.criterion_id, passed: check.passed,
+          })),
+          failed_checks: (row.failed_checks ?? []).map(failure => ({
+            step_id: failure.step_id,
+            target: failure.target,
+            path: failure.path,
+            criterion_id: payload.criterion_names?.[failure.criterion_id] ?? failure.criterion_id,
+          })),
+        }));
+        return exitFor(rows, ...args);
+      };
+    }
     const code = await mod.runCheck(
       {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
-        options: payload.options ?? {},
+        options,
         cache: payload.cache !== false,
         client: {
           version: ports.clientVersion,
@@ -914,6 +1732,11 @@ async function main() {
       },
       ports,
     );
+    if (code === 0 && passedTests.length) {
+      try { writeFileSync(payload.verification_receipt, JSON.stringify(passedTests)); }
+      catch { process.stderr.write('Warning: could not collect verification evidence for this check.\n'); }
+    }
+    if (storyRows) process.stderr.write(`pdd: internal Story results ${JSON.stringify(storyRows)}\n`);
     return typeof code === 'number' ? code : 0;
   }
 
@@ -923,6 +1746,8 @@ async function main() {
   }
 
   if (command === 'try') {
+    const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
+    if (websiteClose) ports.fetch = websiteClose.fetch;
     const code = await mod.runTry(
       {
         cwd: payload.cwd ?? process.cwd(),
@@ -936,10 +1761,34 @@ async function main() {
       },
       ports,
     );
-    return typeof code === 'number' ? code : 0;
+    const closed = Boolean(websiteClose && await websiteClose.closedFromWebsite());
+    const result = finishTryExit(code, closed);
+    if (result.message) process.stdout.write(result.message);
+    return result.code;
   }
 
   if (command === 'mcp') {
+    if (payload.root && payload.compiled_scenarios && typeof mod.parseScenarioJson === 'function') {
+      const reload = payload.snapshot_executable && (() => {
+        const snapshot = spawnSync(payload.snapshot_executable, ['mcp'], {
+          cwd: payload.root, env: { ...env, PDD_INTERNAL_MCP_SNAPSHOT: '1' },
+          encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30000,
+        });
+        restoreOverlay();
+        const documents = snapshot.status === 0 ? JSON.parse(snapshot.stdout) : {};
+        restoreOverlay = installCompiledScenarioOverlay(documents);
+        return documents;
+      });
+      ports.stdin = namedCaseInput(mod, payload.compiled_scenarios, process.stdin, reload);
+      if (reload && typeof mod.readTryOwner === 'function') {
+        // Re-read through the current overlay, retaining the client's drift checks.
+        ports.readTryOwner = (...args) => mod.readTryOwner(...args);
+      }
+      if (typeof mod.applyPendingCaseWithHandoff === 'function' && typeof mod.stringifyScenarioJson === 'function') {
+        ports.applyPendingCaseWithHandoff = (input, runtimePorts) =>
+          mod.applyPendingCaseWithHandoff(input, { ...runtimePorts, files: namedCaseFiles(mod, payload.root) });
+      }
+    }
     const code = await mod.runMcp(
       {
         cwd: payload.cwd ?? process.cwd(),
@@ -978,11 +1827,10 @@ async function main() {
   }
 
   if (command === 'capture-source') {
-    const captured = mod.captureSource(
-      payload.root,
-      { ...(Array.isArray(payload.tests) ? { tests: payload.tests } : {}) },
-      ports,
-    );
+    const captureOpts = { ...(Array.isArray(payload.tests) ? { tests: payload.tests } : {}) };
+    const captured = typeof ports.captureSource === 'function'
+      ? ports.captureSource(payload.root, captureOpts)
+      : stripExcludedPromptSvgsFromCapture(mod.captureSource(payload.root, captureOpts, ports));
     process.stdout.write(JSON.stringify({
       sha256: captured.sha256,
       files: (captured.files ?? []).map(f => f.path ?? f),

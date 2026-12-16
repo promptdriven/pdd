@@ -1,4 +1,9 @@
-use crate::scenario::exact_json::{stringify_exact_json, ExactJson, ExactObj};
+// Prompt: prompts/cli/scenario-compile.prompt.md
+
+use super::html_selector;
+use crate::scenario::exact_json::{
+    stringify_scenario_exact_json as stringify_exact_json, ExactJson, ExactObj,
+};
 use pdd_infra::path::posix_basename;
 use regex::Regex;
 use serde::Serialize;
@@ -120,6 +125,9 @@ const INT_REL_MAX_DEPTH: usize = 8;
 const INT_REL_MAX_NODES: usize = 64;
 
 fn is_valid_rfc6901_pointer(ptr: &str) -> bool {
+    if ptr.is_empty() {
+        return true;
+    }
     if !ptr.starts_with('/') {
         return false;
     }
@@ -169,7 +177,7 @@ pub fn validate_integer_relation_value(
 ) -> Result<(), ScenarioRefusal> {
     let Some(obj) = val.as_object() else {
         return Err(ScenarioRefusal::new(
-            "invalid-predicate",
+            "invalid-check",
             section,
             "integer_relation check value must be a JSON object with exact keys \"left\", \"compare\", and \"right\".",
             None,
@@ -197,7 +205,7 @@ pub fn validate_integer_relation_value(
         }
         msg.push('.');
         return Err(ScenarioRefusal::new(
-            "invalid-predicate",
+            "invalid-check",
             section,
             msg,
             None,
@@ -208,7 +216,7 @@ pub fn validate_integer_relation_value(
         Some("eq" | "le" | "ge") => {}
         _ => {
             return Err(ScenarioRefusal::new(
-                "invalid-predicate",
+                "invalid-check",
                 format!("{section}.compare"),
                 format!(
                     "integer_relation \"compare\" must be one of \"eq\", \"le\", or \"ge\", got {}.",
@@ -228,7 +236,7 @@ pub fn validate_integer_relation_value(
     ) -> Result<(), ScenarioRefusal> {
         if depth > INT_REL_MAX_DEPTH {
             return Err(ScenarioRefusal::new(
-                "invalid-predicate",
+                "invalid-check",
                 expr_sec,
                 format!("integer_relation expression exceeds maximum nesting depth of {INT_REL_MAX_DEPTH}."),
                 None,
@@ -238,7 +246,7 @@ pub fn validate_integer_relation_value(
         *nodes += 1;
         if *nodes > INT_REL_MAX_NODES {
             return Err(ScenarioRefusal::new(
-                "invalid-predicate",
+                "invalid-check",
                 expr_sec,
                 format!(
                     "integer_relation expression exceeds maximum of {INT_REL_MAX_NODES} AST nodes."
@@ -249,7 +257,7 @@ pub fn validate_integer_relation_value(
         }
         let Some(eobj) = expr.as_object() else {
             return Err(ScenarioRefusal::new(
-                "invalid-predicate",
+                "invalid-check",
                 expr_sec,
                 "integer_relation operand must be a JSON object ({\"field\": \"/ptr\"}, {\"integer\": \"123\"}, {\"ref_target\": \"...\", \"ref_path\": \"/ptr\"}, {\"sum\": [...]}, or {\"product\": [...]}).",
                 None,
@@ -261,7 +269,7 @@ pub fn validate_integer_relation_value(
                 if !fv.as_str().is_some_and(is_valid_rfc6901_pointer) {
                     let sample = fv.as_str().unwrap_or("count").trim_start_matches('/');
                     return Err(ScenarioRefusal::new(
-                        "invalid-predicate",
+                        "invalid-check",
                         format!("{expr_sec}.field"),
                         format!(
                             "integer_relation \"field\" operand {fv} must be an RFC 6901 JSON Pointer starting with \"/\" (for example \"/{sample}\")."
@@ -275,7 +283,7 @@ pub fn validate_integer_relation_value(
             if let Some(iv) = eobj.get("integer") {
                 let Some(s) = iv.as_str() else {
                     return Err(ScenarioRefusal::new(
-                        "invalid-predicate",
+                        "invalid-check",
                         format!("{expr_sec}.integer"),
                         format!(
                             "integer_relation \"integer\" operand must be a base-10 string (for example \"{iv}\"), not a JSON number or other type."
@@ -288,7 +296,7 @@ pub fn validate_integer_relation_value(
                     Ok(()) => return Ok(()),
                     Err("bounds") => {
                         return Err(ScenarioRefusal::new(
-                            "invalid-predicate",
+                            "invalid-check",
                             format!("{expr_sec}.integer"),
                             format!("integer_relation \"integer\" operand \"{s}\" is outside signed 64-bit integer bounds."),
                             None,
@@ -297,7 +305,7 @@ pub fn validate_integer_relation_value(
                     }
                     Err(_) => {
                         return Err(ScenarioRefusal::new(
-                            "invalid-predicate",
+                            "invalid-check",
                             format!("{expr_sec}.integer"),
                             format!("integer_relation \"integer\" operand \"{s}\" must be a canonical base-10 integer string (matching 0 or -?[1-9][0-9]*)."),
                             None,
@@ -310,7 +318,7 @@ pub fn validate_integer_relation_value(
                 if let Some(arr_val) = eobj.get(op_key) {
                     let Some(items) = arr_val.as_array() else {
                         return Err(ScenarioRefusal::new(
-                            "invalid-predicate",
+                            "invalid-check",
                             format!("{expr_sec}.{op_key}"),
                             format!("integer_relation \"{op_key}\" operand must be an array of 2 to 8 expressions."),
                             None,
@@ -319,7 +327,7 @@ pub fn validate_integer_relation_value(
                     };
                     if !(2..=8).contains(&items.len()) {
                         return Err(ScenarioRefusal::new(
-                            "invalid-predicate",
+                            "invalid-check",
                             format!("{expr_sec}.{op_key}"),
                             format!("integer_relation \"{op_key}\" operand must be an array of 2 to 8 expressions."),
                             None,
@@ -343,11 +351,11 @@ pub fn validate_integer_relation_value(
             let bad: Vec<&str> = eobj
                 .keys()
                 .map(String::as_str)
-                .filter(|k| !matches!(*k, "ref_target" | "ref_path" | "ref_json_path"))
+                .filter(|k| !matches!(*k, "ref_target" | "ref_path"))
                 .collect();
             if !bad.is_empty() {
                 return Err(ScenarioRefusal::new(
-                    "invalid-predicate",
+                    "invalid-check",
                     expr_sec,
                     format!(
                         "integer_relation ref operand has unexpected keys: {}.",
@@ -362,7 +370,7 @@ pub fn validate_integer_relation_value(
                 Some("result" | "input" | "world")
             ) {
                 return Err(ScenarioRefusal::new(
-                    "invalid-predicate",
+                    "invalid-check",
                     format!("{expr_sec}.ref_target"),
                     format!(
                         "integer_relation \"ref_target\" must be \"result\", \"input\", or \"world\", got {}.",
@@ -378,32 +386,21 @@ pub fn validate_integer_relation_value(
                 .is_some_and(is_valid_rfc6901_pointer)
             {
                 return Err(ScenarioRefusal::new(
-                    "invalid-predicate",
+                    "invalid-check",
                     format!("{expr_sec}.ref_path"),
                     format!(
-                        "integer_relation \"ref_path\" {} must be an RFC 6901 JSON Pointer starting with \"/\".",
+                        "integer_relation \"ref_path\" {} must be \"\" or an RFC 6901 JSON Pointer starting with \"/\".",
                         eobj.get("ref_path").map(Value::to_string).unwrap_or_else(|| "null".into())
                     ),
                     None,
                     step,
                 ));
             }
-            if let Some(jp) = eobj.get("ref_json_path") {
-                if !jp.as_str().is_some_and(is_valid_rfc6901_pointer) {
-                    return Err(ScenarioRefusal::new(
-                        "invalid-predicate",
-                        format!("{expr_sec}.ref_json_path"),
-                        format!("integer_relation \"ref_json_path\" {jp} must be an RFC 6901 JSON Pointer starting with \"/\"."),
-                        None,
-                        step,
-                    ));
-                }
-            }
             return Ok(());
         }
         let keys_desc: Vec<&str> = eobj.keys().map(String::as_str).collect();
         Err(ScenarioRefusal::new(
-            "invalid-predicate",
+            "invalid-check",
             expr_sec,
             format!(
                 "Invalid integer_relation expression keys ({}). Use one of: {{\"field\": \"/ptr\"}}, {{\"integer\": \"123\"}}, {{\"ref_target\": \"result\"|\"input\"|\"world\", \"ref_path\": \"/ptr\"}}, {{\"sum\": [...]}}, or {{\"product\": [...]}}.",
@@ -1054,144 +1051,8 @@ fn parse_html_selector(
     section: &str,
     step: Option<usize>,
 ) -> Result<ExactJson, ScenarioRefusal> {
-    static TAG_OBJ_RE: OnceLock<Regex> = OnceLock::new();
-    static TAG_STR_RE: OnceLock<Regex> = OnceLock::new();
-    static ID_RE: OnceLock<Regex> = OnceLock::new();
-    static CLS_RE: OnceLock<Regex> = OnceLock::new();
-    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
-
-    if let Some(obj) = spec.as_object() {
-        let re = TAG_OBJ_RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9-]*$").expect("valid"));
-        let valid_tag = obj
-            .get("tag")
-            .and_then(ExactJson::as_str)
-            .is_some_and(|t| re.is_match(t));
-        if !valid_tag {
-            return Err(ScenarioRefusal::new(
-                "invalid-check",
-                section,
-                "HTML selector object requires a lowercase \"tag\" name.",
-                None,
-                step,
-            ));
-        }
-        return Ok(spec.clone());
-    }
-    let Some(raw_str) = spec.as_str() else {
-        return Err(ScenarioRefusal::new(
-            "invalid-check",
-            section,
-            "HTML selector must be a tag string (such as \"button\" or \"button#start\") or selector object.",
-            None,
-            step,
-        ));
-    };
-    let mut rest = raw_str.trim();
-    if rest.is_empty() {
-        return Err(ScenarioRefusal::new(
-            "invalid-check",
-            section,
-            "HTML selector must be a tag string (such as \"button\" or \"button#start\") or selector object.",
-            None,
-            step,
-        ));
-    }
-    let tag_re = TAG_STR_RE.get_or_init(|| Regex::new(r"^([a-zA-Z][a-zA-Z0-9-]*)").expect("valid"));
-    let Some(tag_cap) = tag_re.captures(rest) else {
-        let example = if raw_str.starts_with('#') {
-            format!("button{raw_str}")
-        } else {
-            "button#id".to_string()
-        };
-        return Err(ScenarioRefusal::new(
-            "invalid-check",
-            section,
-            format!("HTML selector \"{raw_str}\" needs a tag name, such as \"{example}\"."),
-            None,
-            step,
-        ));
-    };
-    let tag = tag_cap[1].to_ascii_lowercase();
-    rest = &rest[tag_cap[0].len()..];
-
-    let id_re = ID_RE.get_or_init(|| Regex::new(r"^#([A-Za-z0-9_:-]+)").expect("valid"));
-    let cls_re = CLS_RE.get_or_init(|| Regex::new(r"^\.([A-Za-z0-9_:-]+)").expect("valid"));
-    let attr_re = ATTR_RE.get_or_init(|| {
-        Regex::new(r#"^\[([a-zA-Z_:][a-zA-Z0-9_.:-]*)=("([^"]*)"|'([^']*)'|([^\]]*))\]"#)
-            .expect("valid")
-    });
-
-    let mut attrs = ExactObj::new();
-    while !rest.is_empty() {
-        if rest.starts_with('#') {
-            let Some(cap) = id_re.captures(rest) else {
-                return Err(ScenarioRefusal::new(
-                    "invalid-check",
-                    section,
-                    format!("Invalid #id in HTML selector \"{raw_str}\"."),
-                    None,
-                    step,
-                ));
-            };
-            attrs.insert("id".to_string(), ExactJson::Str(cap[1].to_string()));
-            rest = &rest[cap[0].len()..];
-            continue;
-        }
-        if rest.starts_with('.') {
-            let Some(cap) = cls_re.captures(rest) else {
-                return Err(ScenarioRefusal::new(
-                    "invalid-check",
-                    section,
-                    format!("Invalid .class in HTML selector \"{raw_str}\"."),
-                    None,
-                    step,
-                ));
-            };
-            let next_cls = match attrs.get("class").and_then(ExactJson::as_str) {
-                Some(prev) => format!("{prev} {}", &cap[1]),
-                None => cap[1].to_string(),
-            };
-            attrs.insert("class".to_string(), ExactJson::Str(next_cls));
-            rest = &rest[cap[0].len()..];
-            continue;
-        }
-        if rest.starts_with('[') {
-            let Some(cap) = attr_re.captures(rest) else {
-                return Err(ScenarioRefusal::new(
-                    "invalid-check",
-                    section,
-                    format!("Invalid [attr=value] in HTML selector \"{raw_str}\"."),
-                    None,
-                    step,
-                ));
-            };
-            let val = cap
-                .get(3)
-                .or_else(|| cap.get(4))
-                .or_else(|| cap.get(5))
-                .map(|m| m.as_str())
-                .unwrap_or("");
-            attrs.insert(cap[1].to_string(), ExactJson::Str(val.to_string()));
-            rest = &rest[cap[0].len()..];
-            continue;
-        }
-        return Err(ScenarioRefusal::new(
-            "invalid-check",
-            section,
-            format!(
-                "Unsupported HTML selector syntax \"{rest}\" in \"{raw_str}\". Selectors match one element only (tag, tag#id, or tag[attr=val] — no CSS combinators like >, spaces, or :not(); use html_attr for multi-class elements)."
-            ),
-            None,
-            step,
-        ));
-    }
-
-    let mut out = ExactObj::new();
-    out.insert("tag".to_string(), ExactJson::Str(tag));
-    if !attrs.is_empty() {
-        out.insert("attributes".to_string(), ExactJson::Object(attrs));
-    }
-    Ok(ExactJson::Object(out))
+    html_selector::parse_html_selector(spec)
+        .map_err(|detail| ScenarioRefusal::new("invalid-check", section, detail, None, step))
 }
 
 fn normalize_calls_path(
@@ -1372,6 +1233,9 @@ where
         } else {
             ExactJson::Bool(true)
         };
+        if norm.op == "integer_relation" {
+            validate_integer_relation_exact(&val, &format!("{section}[3]"), step)?;
+        }
         let html_path = validate_html_path(tuple.get(4), "html_text", section, step)?;
         let mut html = ExactObj::new();
         html.insert("selector".into(), selector);
@@ -1381,6 +1245,9 @@ where
         obj.insert("target".into(), ExactJson::Str("result".into()));
         obj.insert("path".into(), ExactJson::Str(html_path.into()));
         obj.insert("op".into(), ExactJson::Str(norm.op));
+        if let Some(m) = norm.measure {
+            obj.insert("measure".into(), ExactJson::Str(m));
+        }
         obj.insert("value".into(), val);
         obj.insert("html".into(), ExactJson::Object(html));
         return Ok(vec![ExactJson::Object(obj)]);
@@ -1411,6 +1278,9 @@ where
         } else {
             ExactJson::Bool(true)
         };
+        if norm.op == "integer_relation" {
+            validate_integer_relation_exact(&val, &format!("{section}[4]"), step)?;
+        }
         let html_path = validate_html_path(tuple.get(5), "html_attr", section, step)?;
         let mut html = ExactObj::new();
         html.insert("selector".into(), selector);
@@ -1421,6 +1291,79 @@ where
         obj.insert("target".into(), ExactJson::Str("result".into()));
         obj.insert("path".into(), ExactJson::Str(html_path.into()));
         obj.insert("op".into(), ExactJson::Str(norm.op));
+        if let Some(m) = norm.measure {
+            obj.insert("measure".into(), ExactJson::Str(m));
+        }
+        obj.insert("value".into(), val);
+        obj.insert("html".into(), ExactJson::Object(html));
+        return Ok(vec![ExactJson::Object(obj)]);
+    }
+    if head == "html_count" {
+        if !(4..=5).contains(&tuple.len()) {
+            return Err(ScenarioRefusal::new(
+                "invalid-check",
+                section,
+                "html_count tuple takes [\"html_count\", cssSelector, op, value, htmlPath?].",
+                None,
+                step,
+            ));
+        }
+        let Some(css) = tuple[1].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(ScenarioRefusal::new(
+                "invalid-check",
+                section,
+                "html_count requires a nonblank CSS selector string.",
+                None,
+                step,
+            ));
+        };
+        let norm = normalize_op(&tuple[2], section, step)?;
+        let count_op = if norm.op == "equals" {
+            "count".to_string()
+        } else {
+            norm.op
+        };
+        if !matches!(
+            count_op.as_str(),
+            "count" | "at_least" | "at_most" | "gt" | "gte" | "lt" | "lte"
+        ) {
+            return Err(ScenarioRefusal::new(
+                "invalid-check",
+                section,
+                format!(
+                    "html_count does not support operator \"{count_op}\"; use count (=), at_least (>=), at_most (<=), gt (>), or lt (<)."
+                ),
+                None,
+                step,
+            ));
+        }
+        let val = expand_val(&tuple[3], &format!("{section}[3]"))?;
+        let non_neg_int = match &val {
+            ExactJson::Int(n) => *n >= 0,
+            ExactJson::Float(f) => f.is_finite() && *f >= 0.0 && f.fract() == 0.0,
+            _ => false,
+        };
+        if !non_neg_int {
+            return Err(ScenarioRefusal::new(
+                "invalid-check",
+                format!("{section}[3]"),
+                "html_count expected value must be a non-negative integer.",
+                None,
+                step,
+            ));
+        }
+        let html_path = validate_html_path(tuple.get(4), "html_count", section, step)?;
+        let mut html = ExactObj::new();
+        html.insert("selector".into(), ExactJson::Str(css.to_string()));
+        html.insert("kind".into(), ExactJson::Str("element".into()));
+        let mut obj = ExactObj::new();
+        obj.insert("criterion_id".into(), ExactJson::Str(criterion_id.into()));
+        obj.insert("target".into(), ExactJson::Str("result".into()));
+        obj.insert("path".into(), ExactJson::Str(html_path.into()));
+        obj.insert("op".into(), ExactJson::Str(count_op.clone()));
+        if matches!(count_op.as_str(), "at_least" | "at_most") {
+            obj.insert("measure".into(), ExactJson::Str("value".into()));
+        }
         obj.insert("value".into(), val);
         obj.insert("html".into(), ExactJson::Object(html));
         return Ok(vec![ExactJson::Object(obj)]);
@@ -1492,7 +1435,7 @@ where
             "invalid-check",
             section,
             format!(
-                "Unknown check target \"{head_disp}\". Allowed targets: result, world, calls, error, html, html_exists, html_text, html_attr."
+                "Unknown check target \"{head_disp}\". Allowed targets: result, world, calls, error, html, html_exists, html_text, html_attr, html_count."
             ),
             None,
             step,
@@ -1508,11 +1451,38 @@ where
             step,
         ));
     }
-    let path = if head == "calls" {
-        normalize_calls_path(&tuple[1], entry_path, section, step)?
+    let (path, json_path): (String, Option<String>) = if head == "calls" {
+        (
+            normalize_calls_path(&tuple[1], entry_path, section, step)?,
+            None,
+        )
     } else {
         match tuple[1].as_str() {
-            Some(s) if s.is_empty() || s.starts_with('/') => s.to_string(),
+            Some(s) if s.contains("#json:") => {
+                let (outer, inner) = s.split_once("#json:").expect("checked");
+                if !is_valid_rfc6901_pointer(outer) || !is_valid_rfc6901_pointer(inner) {
+                    return Err(ScenarioRefusal::new(
+                        "invalid-check",
+                        section,
+                        format!(
+                            "Check path \"{s}\" must use valid RFC 6901 JSON Pointers on both sides of \"#json:\"."
+                        ),
+                        None,
+                        step,
+                    ));
+                }
+                if head == "error" {
+                    return Err(ScenarioRefusal::new(
+                        "invalid-check",
+                        section,
+                        "\"#json:\" json_path shorthand is supported on \"result\" and \"world\" targets, not \"error\".",
+                        None,
+                        step,
+                    ));
+                }
+                (outer.to_string(), Some(inner.to_string()))
+            }
+            Some(s) if s.is_empty() || s.starts_with('/') => (s.to_string(), None),
             _ => {
                 return Err(ScenarioRefusal::new(
                     "invalid-check",
@@ -1573,6 +1543,9 @@ where
                 obj.insert("criterion_id".into(), ExactJson::Str(criterion_id.into()));
                 obj.insert("target".into(), ExactJson::Str(head.into()));
                 obj.insert("path".into(), ExactJson::Str(path.clone()));
+                if let Some(ref jp) = json_path {
+                    obj.insert("json_path".into(), ExactJson::Str(jp.clone()));
+                }
                 obj.insert("op".into(), ExactJson::Str("contains".into()));
                 obj.insert("value".into(), sub.clone());
                 ExactJson::Object(obj)
@@ -1586,6 +1559,9 @@ where
         obj.insert("criterion_id".into(), ExactJson::Str(criterion_id.into()));
         obj.insert("target".into(), ExactJson::Str(head.into()));
         obj.insert("path".into(), ExactJson::Str(path));
+        if let Some(jp) = json_path {
+            obj.insert("json_path".into(), ExactJson::Str(jp));
+        }
         obj.insert("op".into(), ExactJson::Str("exists".into()));
         obj.insert("value".into(), ExactJson::Bool(true));
         return Ok(vec![ExactJson::Object(obj)]);
@@ -1610,6 +1586,9 @@ where
     obj.insert("criterion_id".into(), ExactJson::Str(criterion_id.into()));
     obj.insert("target".into(), ExactJson::Str(head.into()));
     obj.insert("path".into(), ExactJson::Str(path));
+    if let Some(jp) = json_path {
+        obj.insert("json_path".into(), ExactJson::Str(jp));
+    }
     obj.insert("op".into(), ExactJson::Str(norm.op));
     if let Some(m) = norm.measure {
         obj.insert("measure".into(), ExactJson::Str(m));
@@ -1618,264 +1597,6 @@ where
     Ok(vec![ExactJson::Object(obj)])
 }
 
-fn is_py_space(ch: char) -> bool {
+pub(super) fn is_py_space(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '\x1c'..='\x1f' | '\u{0085}')
-}
-
-fn py_strip(text: &str) -> &str {
-    text.trim_matches(is_py_space)
-}
-
-fn py_words(text: &str) -> String {
-    text.split(is_py_space)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn py_split_lines(text: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let bytes = text.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < text.len() {
-        let ch = text[i..].chars().next().expect("char");
-        let is_break = matches!(
-            ch,
-            '\n' | '\r'
-                | '\x0b'
-                | '\x0c'
-                | '\x1c'
-                | '\x1d'
-                | '\x1e'
-                | '\u{0085}'
-                | '\u{2028}'
-                | '\u{2029}'
-        );
-        if is_break {
-            lines.push(&text[start..i]);
-            if ch == '\r' && bytes.get(i + 1) == Some(&b'\n') {
-                i += 2;
-            } else {
-                i += ch.len_utf8();
-            }
-            start = i;
-        } else {
-            i += ch.len_utf8();
-        }
-    }
-    if start < text.len() {
-        lines.push(&text[start..]);
-    }
-    lines
-}
-
-fn ac_heading_level(line: &str) -> Option<usize> {
-    let (level, rest) = if let Some(r) = line.strip_prefix("###") {
-        (3usize, r)
-    } else {
-        let r = line.strip_prefix("##")?;
-        (2usize, r)
-    };
-    let trimmed = rest.trim_start_matches([' ', '\t']);
-    if trimmed.len() == rest.len() {
-        return None;
-    }
-    let clean = trimmed
-        .trim_end_matches([' ', '\t'])
-        .strip_suffix(':')
-        .unwrap_or(trimmed.trim_end_matches([' ', '\t']))
-        .trim_end_matches([' ', '\t']);
-    let mut parts = clean.split([' ', '\t']).filter(|p| !p.is_empty());
-    let first = parts.next()?;
-    if !first.eq_ignore_ascii_case("acceptance") {
-        return None;
-    }
-    match parts.next() {
-        None => Some(level),
-        Some(second) if second.eq_ignore_ascii_case("criteria") && parts.next().is_none() => {
-            Some(level)
-        }
-        _ => None,
-    }
-}
-
-fn find_ac_heading_end_with_level(source: &str) -> Option<(usize, usize)> {
-    let mut offset = 0usize;
-    for raw_line in source.split_inclusive('\n') {
-        let no_nl = raw_line.strip_suffix('\n').unwrap_or(raw_line);
-        let line = no_nl.strip_suffix('\r').unwrap_or(no_nl);
-        if let Some(level) = ac_heading_level(line) {
-            return Some((offset + line.len(), level));
-        }
-        offset += raw_line.len();
-    }
-    None
-}
-
-fn find_ac_heading_end(source: &str) -> Option<usize> {
-    find_ac_heading_end_with_level(source).map(|(end, _)| end)
-}
-
-fn parse_numbered_item_line(line: &str) -> Option<(usize, &str)> {
-    let bytes = line.as_bytes();
-    if bytes.is_empty() || !(b'1'..=b'9').contains(&bytes[0]) {
-        return None;
-    }
-    let mut i = 1usize;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i >= bytes.len() || (bytes[i] != b'.' && bytes[i] != b')') {
-        return None;
-    }
-    let n = line[..i].parse::<usize>().ok()?;
-    i += 1;
-    let ws_start = i;
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-        i += 1;
-    }
-    if i == ws_start || i >= bytes.len() {
-        return None;
-    }
-    Some((n, &line[i..]))
-}
-
-pub fn normalize_line_endings(text: &str) -> String {
-    if text.is_empty() {
-        return String::new();
-    }
-    let without_bom = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    if !without_bom.contains('\r') {
-        return without_bom.to_string();
-    }
-    without_bom.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-pub fn has_acceptance_heading(text: &str) -> bool {
-    let normalized = normalize_line_endings(text);
-    if normalized.is_empty() {
-        return false;
-    }
-    find_ac_heading_end(&normalized).is_some()
-}
-
-pub fn numbered_story_criteria(source: Option<&str>, require_heading: bool) -> Vec<String> {
-    let Some(src) = source else {
-        return Vec::new();
-    };
-    let normalized = normalize_line_endings(src);
-    if normalized.is_empty() {
-        return Vec::new();
-    }
-    let heading_end = find_ac_heading_end(&normalized);
-    if require_heading && heading_end.is_none() {
-        return Vec::new();
-    }
-    let body = match heading_end {
-        Some(idx) => &normalized[idx..],
-        None => normalized.as_str(),
-    };
-
-    let mut result = Vec::new();
-    let mut current: Option<Vec<&str>> = None;
-    let mut expected = 1usize;
-
-    for line in py_split_lines(body) {
-        if let Some((n, rest)) = parse_numbered_item_line(line) {
-            if n != expected {
-                if !result.is_empty() || current.is_some() {
-                    break;
-                }
-                continue;
-            }
-            if let Some(prev) = current.take() {
-                result.push(prev.join(" "));
-            }
-            current = Some(vec![py_strip(rest)]);
-            expected += 1;
-        } else if let Some(ref mut cur) = current {
-            let stripped = py_strip(line);
-            if stripped.is_empty() || line.starts_with('#') {
-                result.push(cur.join(" "));
-                current = None;
-            } else {
-                cur.push(stripped);
-            }
-        }
-    }
-    if let Some(cur) = current {
-        result.push(cur.join(" "));
-    }
-    result
-}
-
-fn find_next_heading_offset(body: &str, max_level: usize) -> Option<usize> {
-    let mut offset = 0usize;
-    for raw_line in body.split_inclusive('\n') {
-        let bytes = raw_line.as_bytes();
-        let mut hashes = 0usize;
-        while hashes < bytes.len() && bytes[hashes] == b'#' {
-            hashes += 1;
-        }
-        if hashes >= 1
-            && hashes <= max_level
-            && hashes < bytes.len()
-            && (bytes[hashes] == b' ' || bytes[hashes] == b'\t')
-        {
-            return Some(offset);
-        }
-        offset += raw_line.len();
-    }
-    None
-}
-
-fn parse_bullet_line(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    let after_marker = trimmed
-        .strip_prefix('-')
-        .or_else(|| trimmed.strip_prefix('*'))?;
-    let rest = after_marker.trim_start_matches([' ', '\t']);
-    if rest.len() == after_marker.len() || rest.is_empty() {
-        return None;
-    }
-    Some(rest)
-}
-
-pub fn extract_story_criteria(source: Option<&str>) -> Vec<String> {
-    let Some(src) = source else {
-        return Vec::new();
-    };
-    let normalized = normalize_line_endings(src);
-    if normalized.is_empty() {
-        return Vec::new();
-    }
-    let numbered = numbered_story_criteria(Some(&normalized), false);
-    if !numbered.is_empty() {
-        return numbered;
-    }
-    let Some((heading_end, level)) = find_ac_heading_end_with_level(&normalized) else {
-        return Vec::new();
-    };
-    let body = &normalized[heading_end..];
-    let section = match find_next_heading_offset(body, level) {
-        Some(idx) => &body[..idx],
-        None => body,
-    };
-
-    let mut bullets: Vec<String> = Vec::new();
-    for raw_line in section.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if let Some(rest) = parse_bullet_line(line) {
-            bullets.push(rest.to_string());
-        } else if let Some(last) = bullets.last_mut() {
-            last.push('\n');
-            last.push_str(line);
-        }
-    }
-    bullets
-        .into_iter()
-        .map(|item| py_words(&item))
-        .filter(|s| !s.is_empty())
-        .collect()
 }

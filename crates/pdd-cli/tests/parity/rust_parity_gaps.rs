@@ -748,7 +748,7 @@ fi
     assert_eq!(miss_json["ai_status"], "unavailable");
     assert_eq!(miss_json["provider"], "MissingCustom");
 
-    // 4. Custom agent with unsupported kind (agy) exits 0 (advisory unavailable), NOT exit 2
+    // 4. An explicitly selected custom agy agent can review the repository.
     let agy_custom_out = Command::new(pdd)
         .args([
             "lint",
@@ -767,7 +767,7 @@ fi
         .unwrap();
     assert_eq!(agy_custom_out.status.code(), Some(0));
     let agy_custom_json: Value = serde_json::from_slice(&agy_custom_out.stdout).unwrap();
-    assert_eq!(agy_custom_json["ai_status"], "unavailable");
+    assert_eq!(agy_custom_json["ai_status"], "ok");
 
     // 5. Unknown provider STILL exits 2 with helpful message mentioning agents.json
     let unknown_out = Command::new(pdd)
@@ -919,7 +919,7 @@ fn bug2_prompt_page_opens_browser_and_respects_guards() {
         .env("PDD_RUNTIME_URL", &origin)
         .env_remove("GH_TOKEN")
         .env_remove("PDD_RUNTIME_TOKEN")
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("DISPLAY", ":0")
         .env_remove("PDD_NO_BROWSER")
         .env("PATH", &full_path)
@@ -954,7 +954,7 @@ fn bug2_prompt_page_opens_browser_and_respects_guards() {
         .env("PDD_RUNTIME_URL", &origin)
         .env_remove("GH_TOKEN")
         .env_remove("PDD_RUNTIME_TOKEN")
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("DISPLAY", ":0")
         .env_remove("PDD_NO_BROWSER")
         .env("PATH", &full_path)
@@ -975,7 +975,7 @@ fn bug2_prompt_page_opens_browser_and_respects_guards() {
         .env("PDD_RUNTIME_URL", &origin)
         .env_remove("GH_TOKEN")
         .env_remove("PDD_RUNTIME_TOKEN")
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("DISPLAY", ":0")
         .env("PDD_NO_BROWSER", "1")
         .env("PATH", &full_path)
@@ -998,7 +998,7 @@ fn bug2_prompt_page_opens_browser_and_respects_guards() {
             .env("PDD_RUNTIME_URL", &origin)
             .env_remove("GH_TOKEN")
             .env_remove("PDD_RUNTIME_TOKEN")
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("PDD_NO_BROWSER")
@@ -1125,7 +1125,7 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
         .env("PDD_RUNTIME_URL", &evil_origin)
         .env_remove("GH_TOKEN")
         .env_remove("PDD_RUNTIME_TOKEN")
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("DISPLAY", ":0")
         .env_remove("PDD_NO_BROWSER")
         .env("PATH", &full_path)
@@ -1214,7 +1214,7 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
         .env("PDD_RUNTIME_URL", &js_origin)
         .env_remove("GH_TOKEN")
         .env_remove("PDD_RUNTIME_TOKEN")
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("DISPLAY", ":0")
         .env_remove("PDD_NO_BROWSER")
         .env("PATH", &full_path)
@@ -1278,7 +1278,7 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
         .env("PDD_RUNTIME_URL", &rep_origin)
         .env_remove("GH_TOKEN")
         .env_remove("PDD_RUNTIME_TOKEN")
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();
@@ -1301,7 +1301,7 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
         .env("PDD_RUNTIME_URL", &rep_origin)
         .env_remove("GH_TOKEN")
         .env_remove("PDD_RUNTIME_TOKEN")
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", &full_path)
         .output()
         .unwrap();
@@ -1584,7 +1584,7 @@ fn saved_batch_report_links_are_validated_in_text_and_json() {
             .current_dir(repo.path())
             .env("PDD_STATE_DIR", state.path())
             .env("PATH", &full_path)
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .output()
             .unwrap();
         assert!(

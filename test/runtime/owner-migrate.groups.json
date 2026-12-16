@@ -1,0 +1,70 @@
+{
+  "entry_path": "prompts/cli/owner-migrate.prompt.md",
+  "simulation": {
+    "repo.list": "world.read(/visible)",
+    "repo.read": "kv.get(/files, key=/path)",
+    "repo.write": "kv.put(/files, key=/path, value=/content)"
+  },
+  "initial_world": {
+    "visible": [
+      "user_stories/echo.md",
+      "tests/echo.json",
+      "prompts/echo.prompt.md",
+      "user_stories/broken.md",
+      "tests/broken.json",
+      "prompts/broken.prompt.md"
+    ],
+    "files": {
+      "user_stories/echo.md": "# Echo\n\nAs a caller, I want to receive my label.\n\n## Acceptance criteria\n\n1. Return red.\n",
+      "tests/echo.json": "{\"entry_path\":\"prompts/echo.prompt.md\",\"steps\":[{\"id\":\"red\",\"op\":\"echo\",\"input\":{\"label\":\"red\"},\"checks\":{\"1\":[[\"result\",\"/label\",\"=\",\"red\"]]}}]}\n",
+      "prompts/echo.prompt.md": "# Echo\n\n### `echo`\n\nReturn the input label.\n",
+      "user_stories/broken.md": "# Broken\n\nAs a caller, I want to receive my label.\n\n## Acceptance criteria\n\n1. Return red.\n",
+      "tests/broken.json": "{\"entry_path\":\"prompts/broken.prompt.md\",\"steps\":[{\"id\":\"red\",\"op\":\"broken\",\"input\":{\"label\":\"red\"},\"checks\":{\"1\":[[\"result\",\"/label\",\"=\",\"red\"]]}}]}\n",
+      "prompts/broken.prompt.md": "# Broken\n\n## Operations and ports\n\n- `broken`\n  Calls: missing.target\n",
+      "pdd-bindings.json": "{\"schema_version\":\"pdd.bindings.v1\",\"modules\":[]}"
+    }
+  },
+  "steps": [
+    {
+      "id": "broken-companion",
+      "op": "main",
+      "input": {
+        "argv": []
+      },
+      "checks": {
+        "independent-groups": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/stderr",
+            "contains",
+            "tests/broken.json"
+          ],
+          [
+            "world",
+            "/files/user_stories~1broken.md",
+            "=",
+            "# Broken\n\nAs a caller, I want to receive my label.\n\n## Acceptance criteria\n\n1. Return red.\n"
+          ],
+          [
+            "world",
+            "/files/pdd-bindings.json",
+            "=",
+            "{\"schema_version\":\"pdd.bindings.v1\",\"modules\":[]}"
+          ],
+          [
+            "world",
+            "/files/user_stories~1echo.md",
+            "=",
+            "# Echo\n\nAs a caller, I want to receive my label.\n\n## Acceptance criteria\n\n1. **return-red** Return red.\n"
+          ]
+        ]
+      }
+    }
+  ]
+}

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Prompt: prompts/cli/test-suite-queue.prompt.md
 # Run on pdd-vm: scripts/vm-suite.sh <full commit SHA>. Logs stay outside the repo.
 # The full suite of one pdd commit: cargo fmt, clippy -D warnings, cargo test, the JS tooling
 # tests (`npm run test:tooling`: npm launcher, PyPI and release scripts) and the public evidence

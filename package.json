@@ -1,6 +1,6 @@
 {
   "name": "@promptdriven/pdd",
-  "version": "0.1.68",
+  "version": "0.2.3",
   "description": "PDD: local Prompting guide, skills and recipes for your coding agent",
   "type": "module",
   "repository": {
@@ -31,30 +31,22 @@
     "docs/cli.md",
     "docs/cli-internals.md",
     "docs/workflows.md",
-    "docs/runtime-boundaries.md",
     "docs/build-a-whole-product.md",
     "docs/ISSUES.md",
-    "docs/lint-capacity.md",
-    "docs/runtime-bindings.md",
-    "docs/runtime-interface-admission.md",
-    "docs/prompt-reentry-verification.md",
     "skills/",
     "examples/",
-    "runtime-jit/",
-    "test/runtime/fake-*.json",
-    "user_stories/fake-*.md"
+    "runtime-jit/"
   ],
   "scripts": {
     "test": "cargo test --locked --workspace && npm run test:tooling",
-    "test:tooling": "node --test --test-reporter=tap test/npm-launcher.test.mjs test/cloud-tool-subcommands.test.mjs test/stage-native-packages.test.mjs test/publish-release.test.mjs test/pypi-release-sync.test.mjs test/vm-suite.test.mjs test/skill-frontmatter.test.mjs test/skills.test.mjs test/benchmark-review-eval.test.mjs test/evidence-upgrade-candidate.test.mjs",
-    "version": "node scripts/sync-pypi-version.mjs && git add python/pyproject.toml python/pdd_cli/__init__.py Cargo.toml Cargo.lock skills/pdd/SKILL.md crates/pdd-setup/assets/skills/pdd/SKILL.md skills/pdd-autopilot/SKILL.md crates/pdd-setup/assets/skills/pdd-autopilot/SKILL.md",
-    "release:publish": "node scripts/publish-release.mjs"
+    "test:tooling": "node --test --test-reporter=tap test/npm-launcher.test.mjs test/cloud-tool-subcommands.test.mjs test/stage-native-packages.test.mjs test/pypi-release-sync.test.mjs test/runtime-runner.test.mjs test/vm-suite.test.mjs test/skill-frontmatter.test.mjs test/skills.test.mjs test/benchmark-review-eval.test.mjs test/evidence-upgrade-candidate.test.mjs runtime-jit/hosted-context.test.mjs",
+    "version": "node scripts/sync-pypi-version.mjs && git add python/pyproject.toml python/pdd_cli/__init__.py Cargo.toml Cargo.lock skills/pdd/SKILL.md skills/autopilot/SKILL.md"
   },
   "engines": {
-    "node": ">=16"
+    "node": ">=22.16.0"
   },
   "dependencies": {
-    "@promptdriven/runtime-client": "^2.2.0"
+    "@promptdriven/runtime-client": "^2.4.1"
   },
   "license": "MIT",
   "publishConfig": {

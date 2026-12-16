@@ -8,13 +8,15 @@ const [cmd, sbx] = process.argv.slice(2);
 if (!cmd || !sbx) { console.error('Usage: setup-messy.mjs <pdd-cmd> <sandbox>'); process.exit(2); }
 
 const home = join(sbx, 'home');
-const res = spawnSync(cmd, ['setup', '--yes'], { encoding: 'utf8', timeout: 60_000 });
+const env = { ...process.env, PDD_SETUP_NO_INSTALL: '1' };
+const res = spawnSync(cmd, ['setup', '--yes'], { encoding: 'utf8', timeout: 60_000, env });
 if (res.status !== 0) {
   console.error(`setup --yes failed (exit ${res.status}): ${(res.stderr || res.stdout || '').trim()}`);
   process.exit(res.status ?? 1);
 }
-if (!String(res.stdout).includes('Done!')) {
-  console.error(`setup --yes missing Done! marker: ${res.stdout}`);
+const out = String(res.stdout);
+if (!/^Setup (complete\.|incomplete: )/m.test(out)) {
+  console.error(`setup --yes missing completion marker: ${out}`);
   process.exit(1);
 }
 if (!existsSync(join(home, '.agents/skills/pdd/SKILL.md'))) {

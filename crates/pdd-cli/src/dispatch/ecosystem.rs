@@ -1,29 +1,104 @@
-//! Dispatch handlers for setup, init, doctor, update, version, product, contracts,
+// Prompt: prompts/cli/interpreter-version.prompt.md
+
+//! Dispatch handlers for setup, init, doctor, update, version, contracts,
 //! issue graph, jobs, and stdio MCP.
 
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
+use pdd_accounts::cli::share::fetch_saved_accounts_list;
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
+use pdd_accounts::cloud::state::{
+    read_cloud_accounts_state, write_cloud_accounts_state, StateUpdate,
+};
+use pdd_accounts::config::claude_gateway::{
+    has_local_claude_gateway_config, restore_local_claude_gateway_config,
+};
 use pdd_infra::fs_safe::read_json_object_quiet;
-use pdd_infra::git::git_context;
+use pdd_infra::project_ignore::{IgnoreUpgrade, CUSTOM_PROJECT_IGNORE_WARNING};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
-use pdd_product::cli::{run_product, ProductCommandInput};
-use pdd_product::tracker::github_state::NativeProductPorts;
-use pdd_runtime::manager::{refresh_managed_runtime_client, RefreshOutcome};
-use pdd_runtime::{read_saved_story_evidence, run_jobs, run_mcp, SavedStoryEvidenceInput};
+use pdd_runtime::manager::{
+    refresh_managed_runtime_client, resolve_runtime_client, RefreshOutcome, ResolveOptions,
+    RUNTIME_CLIENT_NO_INSTALL_ENV,
+};
+use pdd_runtime::{run_jobs, run_mcp};
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
 use pdd_setup::install::kind::python_update_command;
+use pdd_setup::install::tool::{run_install_tool_with_stdin, InstallToolOptions};
 use pdd_setup::install::update::{check_cli_update, run_cli_update, CliUpdateOptions};
 use pdd_setup::project::{init_project_with_env, preview_repository_setup, InstructionChange};
 use pdd_setup::release::{
     check_release_notice, run_detailed_version_with_options, DetailedVersionPorts,
     ReleaseNoticeOptions,
 };
-use pdd_setup::skills::{find_skills, parse_abs_env_path};
-use pdd_setup::{format_retired_line, format_stale_line, run_setup, RunSetupOptions};
+use pdd_setup::skills::{
+    complete_legacy_update_skill_handoff, find_skills, parse_abs_env_path, SyncSkillsOptions,
+};
+use pdd_setup::uninstall::{run_uninstall_with_skills_dirs, UninstallOptions};
+use pdd_setup::{
+    format_retired_line, format_stale_line, parse_agent_option, run_setup_with_cloud_status,
+    RunSetupOptions, SetupHooks,
+};
+use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+
+/// `BufRead` adapter over `io::stdin()` that acquires and drops `io::stdin().lock()`
+/// per read instead of holding the global non-reentrant `StdinLock` across setup hooks.
+/// This prevents self-deadlocks when Step 5 `accounts_hook` calls `accounts.add` on
+/// the same thread and `enroll_upload` locks `io::stdin()`.
+struct LineLockingStdin {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl LineLockingStdin {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl Read for LineLockingStdin {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let avail = self.fill_buf()?;
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for LineLockingStdin {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            let mut guard = io::stdin().lock();
+            guard.read_until(b'\n', &mut self.buf)?;
+        }
+        Ok(&self.buf[self.pos..])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.buf.len());
+    }
+
+    fn read_line(&mut self, out: &mut String) -> io::Result<usize> {
+        if self.pos < self.buf.len() {
+            let mut tmp = Vec::new();
+            let n = self.read_until(b'\n', &mut tmp)?;
+            let text = String::from_utf8(tmp)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            out.push_str(&text);
+            return Ok(n);
+        }
+        let mut guard = io::stdin().lock();
+        guard.read_line(out)
+    }
+}
 
 fn has_flag(options: &BTreeMap<String, OptionValue>, key: &str) -> bool {
     options.get(key).is_some_and(OptionValue::is_flag)
@@ -71,6 +146,22 @@ pub(crate) fn dispatch_version(detailed: bool, plan: &ParsedPlan, opts: &RunCliO
     let home = resolve_home(opts.env);
     let claude_config_dir = parse_abs_env_path(opts.env, "CLAUDE_CONFIG_DIR");
     let codex_home = parse_abs_env_path(opts.env, "CODEX_HOME");
+    let state_root = opts
+        .env
+        .get("PDD_STATE_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if !home.as_os_str().is_empty() {
+        let _ = complete_legacy_update_skill_handoff(&SyncSkillsOptions {
+            package_root: opts.package_root,
+            home: &home,
+            claude_config_dir: claude_config_dir.as_deref(),
+            codex_home: codex_home.as_deref(),
+            state_root: state_root.as_deref(),
+            env: opts.env,
+            force: false,
+        });
+    }
     if let Ok(rows) = find_skills(
         opts.package_root,
         opts.cwd,
@@ -131,33 +222,405 @@ pub(crate) fn dispatch_version(detailed: bool, plan: &ParsedPlan, opts: &RunCliO
     0
 }
 
+fn provider_display_name(provider: &str) -> &'static str {
+    match provider {
+        "codex" => "Codex",
+        "claude" => "Claude Code",
+        "agy" => "Antigravity",
+        _ => "Cloud",
+    }
+}
+
+fn ensure_provider_auto_rotate_on(provider: &str, env: &BTreeMap<String, String>) {
+    let saved = read_cloud_accounts_state(env);
+    let mut next_active = saved.active().clone();
+    let Some(entry) = next_active.get_mut(provider).and_then(Value::as_object_mut) else {
+        return;
+    };
+    if entry.get("auto_rotate").and_then(Value::as_bool) == Some(false) {
+        entry.insert("auto_rotate".to_string(), Value::Bool(true));
+        let _ = write_cloud_accounts_state(
+            &StateUpdate {
+                enrolled: saved.enrolled(),
+                providers: saved.providers().to_vec(),
+                active: next_active,
+                cooling: saved.cooling().clone(),
+                reauth: Some(saved.reauth().clone()),
+                managed_claude_token_hashes: Some(saved.managed_claude_token_hashes().to_vec()),
+            },
+            env,
+            None,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_setup_accounts_step<R, WOut>(
+    interactive: bool,
+    yes: bool,
+    is_ci: bool,
+    installed_providers: &[&str],
+    stdin: &mut R,
+    stdout: &mut WOut,
+    mut count_for_provider: impl FnMut(&str) -> usize,
+    mut add_for_provider: impl FnMut(&str) -> String,
+    mut accept_share: impl FnMut(&str) -> String,
+    mut ensure_auto_rotate: impl FnMut(&str),
+) -> Vec<String>
+where
+    R: BufRead,
+    WOut: Write,
+{
+    let providers: Vec<&str> = ["codex", "claude", "agy"]
+        .into_iter()
+        .filter(|p| installed_providers.contains(p))
+        .collect();
+    if providers.is_empty() {
+        return Vec::new();
+    }
+    if !interactive || yes || is_ci {
+        let mut without_account = Vec::new();
+        for provider in &providers {
+            let label = provider_display_name(provider);
+            let count = count_for_provider(provider);
+            if count > 0 {
+                ensure_auto_rotate(provider);
+                let _ = writeln!(
+                    stdout,
+                    "  ✓ {label}: {count} account(s) connected (auto-rotate: on)"
+                );
+            } else {
+                without_account.push((*provider).to_string());
+                let _ = writeln!(
+                    stdout,
+                    "  • {label}: connect an account anytime with `pdd accounts add --provider {provider}` or `pdd accounts accept <CODE>`."
+                );
+            }
+        }
+        return without_account;
+    }
+
+    // Providers that have an account, or where the person just added or accepted one.
+    let mut handled: Vec<&str> = Vec::new();
+    for provider in &providers {
+        let label = provider_display_name(provider);
+        let count = count_for_provider(provider);
+        if count > 0 {
+            handled.push(provider);
+            ensure_auto_rotate(provider);
+            let _ = writeln!(
+                stdout,
+                "  ✓ {label}: {count} account(s) connected (auto-rotate: on)"
+            );
+            let _ = write!(stdout, "  Add another {label} account? [y/N] ");
+            let _ = stdout.flush();
+            let mut reply = String::new();
+            let wants_add = stdin.read_line(&mut reply).ok().is_some_and(|n| {
+                n > 0 && matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+            });
+            if wants_add {
+                let msg = add_for_provider(provider);
+                let trimmed = msg.trim_end_matches('\n');
+                if !trimmed.is_empty() {
+                    let _ = writeln!(stdout, "{trimmed}");
+                }
+                ensure_auto_rotate(provider);
+            }
+            continue;
+        }
+
+        let _ = writeln!(stdout, "  {label} PDD Cloud accounts:");
+        let _ = writeln!(stdout, "    1) Add my {label} account now");
+        let _ = writeln!(stdout, "    2) Accept a team share code");
+        let _ = writeln!(stdout, "    3) Skip for now");
+        let _ = write!(stdout, "  Choose [1-3]: ");
+        let _ = stdout.flush();
+        let mut reply = String::new();
+        let Ok(n) = stdin.read_line(&mut reply) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        match reply.trim().to_ascii_lowercase().as_str() {
+            "1" | "add" => {
+                handled.push(provider);
+                let msg = add_for_provider(provider);
+                let trimmed = msg.trim_end_matches('\n');
+                if !trimmed.is_empty() {
+                    let _ = writeln!(stdout, "{trimmed}");
+                }
+                ensure_auto_rotate(provider);
+            }
+            "2" | "accept" => {
+                let _ = write!(stdout, "  Enter share code: ");
+                let _ = stdout.flush();
+                let mut code_reply = String::new();
+                if stdin.read_line(&mut code_reply).ok().unwrap_or(0) == 0 {
+                    break;
+                }
+                let share_code = code_reply.trim().to_string();
+                if share_code.is_empty() {
+                    let _ = writeln!(stdout, "  • Skipped {label} accounts for now.");
+                    continue;
+                }
+                handled.push(provider);
+                let msg = accept_share(&share_code);
+                let trimmed = msg.trim_end_matches('\n');
+                if !trimmed.is_empty() {
+                    let _ = writeln!(stdout, "{trimmed}");
+                }
+                ensure_auto_rotate(provider);
+            }
+            _ => {
+                let _ = writeln!(stdout, "  • Skipped {label} accounts for now.");
+            }
+        }
+    }
+    providers
+        .into_iter()
+        .filter(|p| !handled.contains(p))
+        .map(str::to_string)
+        .collect()
+}
+
 pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let agent_values: Vec<String> = match plan.options.get("--agent") {
+        Some(OptionValue::List(items)) => items.clone(),
+        Some(OptionValue::Text(text)) => vec![text.clone()],
+        _ => Vec::new(),
+    };
+    let agents = match parse_agent_option(&agent_values) {
+        Ok(agents) => agents,
+        Err(message) => {
+            write_stderr_safe(&format!("{message}\n"));
+            return 2;
+        }
+    };
+    let interactive = opts.stdin_is_tty && opts.stdout_is_tty;
+    let yes = has_flag(&plan.options, "--yes");
+    let update = has_flag(&plan.options, "--update");
+    let skip_repo = has_flag(&plan.options, "--skip-repo");
+    let is_ci = opts
+        .env
+        .get("CI")
+        .is_some_and(|value| !value.trim().is_empty());
     let setup_opts = RunSetupOptions {
         package_root: opts.package_root,
         current_bin: opts.current_bin,
         cwd: opts.cwd,
         env: opts.env,
-        yes: has_flag(&plan.options, "--yes"),
-        update: has_flag(&plan.options, "--update"),
-        interactive: opts.stdin_is_tty && opts.stdout_is_tty,
+        yes,
+        update,
+        interactive,
         skills_dir: opt_str(&plan.options, "--skills-dir"),
         skip_host_warnings: false,
+        agents: &agents,
+        prompt_space: has_flag(&plan.options, "--prompt-space"),
     };
-    let mut stdin = io::stdin().lock();
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
-    let mut code = run_setup(&setup_opts, &mut stdin, &mut stdout, &mut stderr);
-    if setup_opts.interactive
-        && !setup_opts.update
-        && !has_flag(&plan.options, "--skip-repo")
-        && !opts.env.get("CI").is_some_and(|value| !value.is_empty())
-    {
-        if let Err(err) = offer_repository_setup(opts, &mut stdin, &mut stdout) {
-            let _ = writeln!(stderr, "pdd setup: {err}");
-            code = 1;
+
+    let exe_fallback = std::env::current_exe().ok();
+    let effective_bin = opts.current_bin.or(exe_fallback.as_deref());
+
+    let mut cloud_access_hook = |stdin: &mut LineLockingStdin, stdout: &mut io::Stdout| {
+        super::request_access::offer_from_setup_io(opts, interactive && !is_ci, yes, stdin, stdout)
+    };
+
+    let mut stage_rc_hook = |node_supported: bool, stdout: &mut io::Stdout| -> bool {
+        let resolve_opts = ResolveOptions {
+            env: opts.env,
+            cwd: opts.cwd,
+            package_root: opts.package_root,
+            current_exe: effective_bin,
+            allow_first_run_install: false,
+        };
+        if let Ok(resolved) = resolve_runtime_client(&resolve_opts) {
+            let _ = writeln!(
+                stdout,
+                "  ✓ Runtime client ready (@promptdriven/runtime-client@{} [{}]).",
+                resolved.version,
+                resolved.source.as_str()
+            );
+            return true;
         }
-    }
-    code
+        let no_install = opts
+            .env
+            .get(RUNTIME_CLIENT_NO_INSTALL_ENV)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if no_install {
+            return true;
+        }
+        if !node_supported {
+            let _ = writeln!(
+                stdout,
+                "  • Runtime client will be staged automatically once Node.js >= 22.16.0 is installed."
+            );
+            return false;
+        }
+        match refresh_managed_runtime_client(opts.env, opts.package_root, effective_bin, None) {
+            RefreshOutcome::Updated { version, .. } => {
+                let _ = writeln!(
+                    stdout,
+                    "  ✓ Pre-staged @promptdriven/runtime-client@{version} (managed)."
+                );
+                true
+            }
+            RefreshOutcome::SkippedLockBusy { .. } => {
+                let _ = writeln!(
+                    stdout,
+                    "  • Runtime client staging already in progress in another process."
+                );
+                true
+            }
+            RefreshOutcome::Failed { reason, .. } => {
+                let _ = writeln!(
+                    stdout,
+                    "  ⚠ Could not pre-stage @promptdriven/runtime-client ({reason}). Retry with `pdd setup` or `pdd update`."
+                );
+                false
+            }
+        }
+    };
+
+    let mut accounts_hook = |cloud_access_active: bool,
+                             installed_providers: &[&str],
+                             stdin: &mut LineLockingStdin,
+                             stdout: &mut io::Stdout|
+     -> Vec<String> {
+        if !cloud_access_active {
+            return installed_providers
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect();
+        }
+        let listed = fetch_saved_accounts_list(opts.cwd, opts.env).ok();
+        let local_state = read_cloud_accounts_state(opts.env);
+        let count_for_provider = |provider: &str| -> usize {
+            if let Some(ref l) = listed {
+                l.accounts()
+                    .iter()
+                    .filter(|a| {
+                        a.get("revoked").and_then(Value::as_bool) != Some(true)
+                            && a.get("provider").and_then(Value::as_str) == Some(provider)
+                    })
+                    .count()
+            } else if local_state.active_for(provider).is_some()
+                || local_state.providers().iter().any(|p| p == provider)
+            {
+                1
+            } else {
+                0
+            }
+        };
+        let add_for_provider = |provider: &str| -> String {
+            let mut add_opts = BTreeMap::new();
+            add_opts.insert(
+                "--provider".to_string(),
+                AccountsOptionValue::Text(provider.to_string()),
+            );
+            let res = run_accounts_cli(&AccountsCliInput {
+                command_id: "accounts.add",
+                operands: &[],
+                options: &add_opts,
+                cwd: opts.cwd,
+                env: opts.env,
+                stdin_is_tty: opts.stdin_is_tty,
+                stdout_is_tty: opts.stdout_is_tty,
+                stdin_text: None,
+            });
+            res.message().to_string()
+        };
+        let accept_share = |share_code: &str| -> String {
+            let res = run_accounts_cli(&AccountsCliInput {
+                command_id: "accounts.accept",
+                operands: &[share_code.to_string()],
+                options: &BTreeMap::new(),
+                cwd: opts.cwd,
+                env: opts.env,
+                stdin_is_tty: opts.stdin_is_tty,
+                stdout_is_tty: opts.stdout_is_tty,
+                stdin_text: None,
+            });
+            res.message().to_string()
+        };
+        run_setup_accounts_step(
+            interactive,
+            yes,
+            is_ci,
+            installed_providers,
+            stdin,
+            stdout,
+            count_for_provider,
+            add_for_provider,
+            accept_share,
+            |provider| ensure_provider_auto_rotate_on(provider, opts.env),
+        )
+    };
+
+    let want_repo_offer = interactive && !update && !skip_repo && !is_ci;
+    let mut repo_hook = |stdin: &mut LineLockingStdin, stdout: &mut io::Stdout| {
+        offer_repository_setup(opts, stdin, stdout)
+    };
+
+    let hooks = SetupHooks {
+        check_cloud_access: None,
+        stage_runtime_client: Some(&mut stage_rc_hook),
+        setup_accounts: Some(&mut accounts_hook),
+        offer_repo_setup: want_repo_offer.then_some(&mut repo_hook as &mut _),
+        run_command: None,
+        privilege: None,
+    };
+
+    let stdin = LineLockingStdin::new();
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    run_setup_with_cloud_status(
+        &setup_opts,
+        hooks,
+        Some(&mut cloud_access_hook),
+        stdin,
+        &mut stdout,
+        &mut stderr,
+    )
+}
+
+pub(crate) fn dispatch_uninstall(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let uninstall_opts = UninstallOptions {
+        env: opts.env,
+        yes: has_flag(&plan.options, "--yes"),
+        dry_run: has_flag(&plan.options, "--dry-run"),
+        interactive: opts.stdin_is_tty && opts.stdout_is_tty,
+    };
+    let extra_skills_dirs: Vec<PathBuf> = opt_str(&plan.options, "--skills-dir")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                opts.cwd.join(p)
+            }
+        })
+        .into_iter()
+        .collect();
+    let has_claude_gateway = has_local_claude_gateway_config(opts.env);
+    let mut restore_claude = || -> Result<(), String> {
+        restore_local_claude_gateway_config(opts.env, None, true)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let stdin = LineLockingStdin::new();
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    run_uninstall_with_skills_dirs(
+        &uninstall_opts,
+        &extra_skills_dirs,
+        has_claude_gateway.then_some(&mut restore_claude as &mut _),
+        stdin,
+        &mut stdout,
+        &mut stderr,
+    )
 }
 
 fn offer_repository_setup(
@@ -237,7 +700,7 @@ pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
                 .map(|f| format_init_rel(f, &res.root, &home))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let msg = if res.changed {
+            let msg = if !res.updated_files.is_empty() {
                 format!("Wrote the PDD block in {shown}.\n")
             } else {
                 let verb = if target_list.len() == 1 {
@@ -245,9 +708,29 @@ pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
                 } else {
                     "have"
                 };
-                format!("{shown} already {verb} this PDD block. No change.\n")
+                if res.changed {
+                    format!("{shown} already {verb} this PDD block.\n")
+                } else {
+                    format!("{shown} already {verb} this PDD block. No change.\n")
+                }
             };
             let _ = write_stdout_epipe_safe(&msg);
+            if res.gitattributes_changed {
+                let _ = write_stdout_epipe_safe(
+                    "Updated .gitattributes with generated prompt-card rules.\n",
+                );
+            }
+            match res.project_ignore {
+                IgnoreUpgrade::Updated => {
+                    let _ = write_stdout_epipe_safe(
+                        "Updated .pdd/.gitignore with generated project rules.\n",
+                    );
+                }
+                IgnoreUpgrade::Custom => {
+                    write_stderr_safe(&format!("{CUSTOM_PROJECT_IGNORE_WARNING}\n"));
+                }
+                IgnoreUpgrade::Unchanged => {}
+            }
             if !res.in_git {
                 let _ = write_stdout_epipe_safe(
                     "Note: this folder is not a Git repository. Run `git init` before using other pdd commands.\n",
@@ -267,7 +750,7 @@ pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
                 ));
             }
             let _ = write_stdout_epipe_safe(
-                "Next: type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex), or run `pdd status`.\n",
+                "Next: type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex), or run `pdd status`, `pdd draw`, or `pdd run .`.\n",
             );
             0
         }
@@ -375,62 +858,24 @@ pub(crate) fn dispatch_update(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
     }
 }
 
-pub(crate) fn dispatch_product(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
-    let Some(ctx) = git_context(opts.cwd) else {
-        write_stderr_safe("The product command failed. Reason: No product repository was found.\n");
-        return 1;
-    };
-    let subcmd = plan.local.strip_prefix("product-").unwrap_or("status");
-    let input = ProductCommandInput {
-        command: subcmd,
-        run: plan.operands.first().map(String::as_str),
-        no_run: has_flag(&plan.options, "--no-run"),
-        agent: opt_str(&plan.options, "--agent").unwrap_or("codex"),
-        through: opt_str(&plan.options, "--through"),
-        base: opt_str(&plan.options, "--base"),
+pub(crate) fn dispatch_install(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let home = resolve_home(opts.env);
+    let install_opts = InstallToolOptions {
+        tool: plan.operands.first().map(String::as_str),
+        dry_run: has_flag(&plan.options, "--dry-run"),
         json: has_flag(&plan.options, "--json"),
-        cwd: &ctx.toplevel,
+        yes: has_flag(&plan.options, "--yes"),
+        interactive: opts.stdin_is_tty && opts.stdout_is_tty,
+        cwd: opts.cwd,
+        env: opts.env,
+        home: (!home.as_os_str().is_empty()).then_some(home.as_path()),
+        platform_override: None,
+        spawn_override: None,
     };
-    let ports = NativeProductPorts::new(opts.env.clone()).with_saved_evidence_reader(Box::new(
-        |root, comparison_root, env| {
-            let reply = read_saved_story_evidence(
-                &SavedStoryEvidenceInput {
-                    root,
-                    comparison_root,
-                    any_root: false,
-                    limit: None,
-                },
-                env,
-            );
-            Ok(
-                pdd_product::tracker::github_state::SavedStoryEvidenceReply {
-                    stories: reply
-                        .stories
-                        .into_iter()
-                        .map(
-                            |row| pdd_product::tracker::github_state::SavedStoryEvidenceRow {
-                                story: row.story,
-                                pass: row.pass,
-                                current: row.current,
-                                remote: false,
-                                result: row.result,
-                                at: row.at,
-                            },
-                        )
-                        .collect(),
-                    warnings: reply.warnings,
-                },
-            )
-        },
-    ));
-    let res = run_product(&input, &ports);
-    let msg = res.message.trim_end_matches('\n');
-    if res.exit_code == 0 {
-        let _ = write_stdout_epipe_safe(&format!("{msg}\n"));
-    } else {
-        write_stderr_safe(&format!("{msg}\n"));
-    }
-    res.exit_code
+    let mut stdin = LineLockingStdin::new();
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    run_install_tool_with_stdin(&install_opts, &mut stdin, &mut stdout, &mut stderr).exit_code
 }
 
 pub(crate) fn dispatch_jobs(opts: &RunCliOptions<'_>) -> i32 {
@@ -481,4 +926,153 @@ pub(crate) fn dispatch_accounts(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> 
         }
     }
     res.exit_code()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// P0-1 regression: Step 5 `setup_accounts` hook calls `accounts.add` on the
+    /// same thread, which locks `io::stdin()` via `ask_prompt_raw`. Because
+    /// `dispatch_setup` passes `LineLockingStdin` and unlocked `io::stdout()` /
+    /// `io::stderr()`, re-acquiring `io::stdin().lock()` and `io::stdout().lock()`
+    /// inside Step 5 must never self-deadlock.
+    #[test]
+    fn setup_step5_accounts_hook_can_reacquire_stdin_lock_without_deadlocking() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let home = tmp.path().join("home");
+            let proj = tmp.path().join("proj");
+            let empty_bin = tmp.path().join("bin");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&proj).unwrap();
+            std::fs::create_dir_all(&empty_bin).unwrap();
+
+            let fake_codex = empty_bin.join("codex");
+            std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+
+            let mut env = BTreeMap::new();
+            env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+            env.insert("PATH".to_string(), empty_bin.to_string_lossy().into_owned());
+            env.insert("GH_TOKEN".to_string(), "gho_test_token".to_string());
+            env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+            env.insert("PDD_RUNTIME_CLIENT_NO_INSTALL".to_string(), "1".to_string());
+
+            let setup_opts = RunSetupOptions {
+                package_root: None,
+                current_bin: None,
+                cwd: &proj,
+                env: &env,
+                yes: true,
+                update: false,
+                interactive: false,
+                skills_dir: None,
+                skip_host_warnings: true,
+                agents: &[],
+                prompt_space: false,
+            };
+
+            let mut hook_called = false;
+            let mut accounts_hook = |_cloud_active: bool,
+                                     _detected: &[&str],
+                                     _stdin: &mut LineLockingStdin,
+                                     _stdout: &mut io::Stdout| {
+                hook_called = true;
+                // Re-acquire the exact global locks taken by `enroll_upload::ask_prompt_raw`
+                // on the same thread while `run_setup_with_cloud_status` owns `LineLockingStdin`.
+                let stdin_guard = io::stdin().lock();
+                let stdout_guard = io::stdout().lock();
+                let stderr_guard = io::stderr().lock();
+                drop(stderr_guard);
+                drop(stdout_guard);
+                drop(stdin_guard);
+                Vec::new()
+            };
+            let mut approved_hook = |_stdin: &mut LineLockingStdin, _stdout: &mut io::Stdout| {
+                pdd_setup::CloudAccessStatus::Approved
+            };
+            let hooks = SetupHooks {
+                check_cloud_access: None,
+                stage_runtime_client: None,
+                setup_accounts: Some(&mut accounts_hook),
+                offer_repo_setup: None,
+                run_command: None,
+                privilege: None,
+            };
+
+            let stdin = LineLockingStdin::new();
+            let mut stdout = io::stdout();
+            let mut stderr = io::stderr();
+            let code = run_setup_with_cloud_status(
+                &setup_opts,
+                hooks,
+                Some(&mut approved_hook),
+                stdin,
+                &mut stdout,
+                &mut stderr,
+            );
+            let _ = tx.send((code, hook_called));
+        });
+
+        let (code, hook_called) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Step 4 setup_accounts hook deadlocked re-acquiring io::stdin().lock()");
+        assert_eq!(code, 0);
+        assert!(hook_called, "Step 4 setup_accounts hook must be invoked");
+    }
+
+    #[test]
+    fn step4_accounts_prompts_strictly_installed_providers_and_enables_auto_rotate() {
+        let mut out = Vec::new();
+        let mut added = Vec::new();
+        let mut accepted = Vec::new();
+        let mut rotated = Vec::new();
+        // Installed: codex (2 existing accounts -> answer 'n' to add another), claude (0 -> choose 2 + code), agy NOT installed.
+        let mut stdin = std::io::Cursor::new(b"n\n2\nTEAM-123\n".to_vec());
+        let without_account = run_setup_accounts_step(
+            true,
+            false,
+            false,
+            &["codex", "claude"],
+            &mut stdin,
+            &mut out,
+            |p| if p == "codex" { 2 } else { 0 },
+            |p| {
+                added.push(p.to_string());
+                format!("Added {p}")
+            },
+            |code| {
+                accepted.push(code.to_string());
+                format!("Accepted {code}")
+            },
+            |p| rotated.push(p.to_string()),
+        );
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("✓ Codex: 2 account(s) connected (auto-rotate: on)"),
+            "{text}"
+        );
+        assert!(text.contains("Add another Codex account? [y/N]"), "{text}");
+        assert!(text.contains("1) Add my Claude Code account now"), "{text}");
+        assert!(text.contains("2) Accept a team share code"), "{text}");
+        assert!(text.contains("3) Skip for now"), "{text}");
+        assert!(
+            !text.contains("Antigravity"),
+            "uninstalled provider must never be prompted: {text}"
+        );
+        assert!(added.is_empty());
+        assert_eq!(accepted, vec!["TEAM-123"]);
+        // Codex has accounts and Claude just accepted a share code: nothing is left.
+        assert!(without_account.is_empty(), "{without_account:?}");
+        assert_eq!(rotated, vec!["codex", "claude"]);
+    }
 }

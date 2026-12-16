@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="346" viewBox="0 0 920 346" role="img"><title>Inputs, outputs and dependencies of agent/host-daemon</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.fp{fill:#B45309}.fq{fill:#FFFBEB}.fs{fill:#FFFFFF}.ft{fill:#92400E}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.sr{stroke:#FDE68A}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.fp{fill:#FBBF24}.fq{fill:#2A1F0A}.fs{fill:#451A03}.ft{fill:#FCD34D}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.sr{stroke:#78350F}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="345" rx="12" class="f14 s1a"/>
+<rect x="296" y="23" width="328" height="194" rx="10" class="f10" opacity="0.07"/>
+<rect x="295" y="20" width="330" height="194" rx="10" class="f1g s1b"/>
+<path d="M295 56V30A10 10 0 0 1 305 20H615A10 10 0 0 1 625 30V56Z" class="f10"/>
+<line x1="295" y1="135" x2="625" y2="135" class="s1a"/>
+<rect x="331" y="182" width="120.6" height="18" rx="9" class="fe sf"/>
+<circle cx="341" cy="191" r="6" class="fd"/>
+<rect x="62.44" y="82.5" width="176.56" height="26" rx="6" class="f1e s1b"/>
+<rect x="62.44" y="154" width="176.56" height="41" rx="6" class="f1e s1b"/>
+<rect x="681" y="60" width="209.28" height="71" rx="6" class="f1g s1b"/>
+<rect x="681" y="139" width="209.28" height="71" rx="13" class="f2 s3"/>
+<circle cx="695" cy="152" r="8" class="f1"/>
+<rect x="20" y="244" width="487.43" height="82" rx="10" class="f1g s1b"/>
+<rect x="163.82" y="256" width="327.62" height="26" rx="13" class="fq sr"/>
+<circle cx="177.82" cy="269" r="8" class="fp"/>
+<rect x="163.82" y="288" width="327.62" height="26" rx="13" class="fq sr"/>
+<circle cx="177.82" cy="301" r="8" class="fp"/>
+<rect x="523.43" y="244" width="376.57" height="82" rx="10" class="f1g s1b"/>
+<rect x="671.15" y="256" width="212.85" height="26" rx="13" class="f8 s9"/>
+<circle cx="685.15" cy="269" r="8" class="f7"/>
+<rect x="671.15" y="288" width="212.85" height="26" rx="13" class="f8 s9"/>
+<circle cx="685.15" cy="301" r="8" class="f7"/>
+<g fill="none" stroke-width="1.5">
+<path d="M625 174.5H673" class="s0"/>
+<path d="M574.22 214V243" class="s6"/>
+<path d="M239 95.5H287M239 174.5H287M625 95.5H673M401.22 214V236" class="s1d"/>
+</g>
+<path d="M680 174.5l-8 -5v10z" class="f0"/>
+<path d="M294 174.5l-8 -5v10zM294 95.5l-8 -5v10zM401.22 243l-5 -8h10zM680 95.5l-8 -5v10z" class="f1d"/>
+<circle cx="239" cy="95.5" r="3" class="f1d"/>
+<circle cx="239" cy="174.5" r="3" class="f1d"/>
+<circle cx="625" cy="95.5" r="3" class="f1d"/>
+<circle cx="625" cy="174.5" r="3" class="f0"/>
+<circle cx="401.22" cy="214" r="3" class="f1d"/>
+<circle cx="574.22" cy="214" r="3" class="f6"/>
+<circle cx="574.22" cy="243" r="3" class="f6"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11.5" text-anchor="end" class="f12"><text x="609" y="43">2 commands</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="309" y="92">1</text><text x="309" y="158">2</text></g>
+<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="341" y="194">P</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="62.44" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="681" y="43">OUTPUTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="695" y="155.5">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="ft"><text x="36" y="273">SHARED STATE</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fs"><text x="177.82" y="272.5">S</text><text x="177.82" y="304.5">S</text></g>
+<g font-size="10.5" text-anchor="end" class="ft"><text x="479.43" y="273">r/w</text><text x="479.43" y="305">r/w</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="539.43" y="273">PORT BINDINGS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="685.15" y="272.5">E</text><text x="685.15" y="304.5">E</text></g>
+<g font-size="10.5" text-anchor="end" class="fb"><text x="872" y="273">provides</text><text x="872" y="305">provides</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="311" y="43">agent/host-daemon</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="331" y="92">pocket-agent pair --relay</text><text x="331" y="108">&lt;https-url&gt;</text><text x="331" y="158">pocket-agent daemon --relay</text><text x="331" y="174">&lt;https-url&gt;</text></g>
+<g font-size="10" class="fh"><text x="352" y="194.5">session-bridge</text></g>
+<g font-size="11.5" class="f13"><text x="73.44" y="99.5">the relay URL</text><text x="73.44" y="171">the relay URL and the</text><text x="73.44" y="186">stored pairing token</text><text x="692" y="77">the computer name and a</text><text x="692" y="92">6-digit code on screen,</text><text x="692" y="107">and one pairing token</text><text x="692" y="122">in the OS keyring</text></g>
+<g font-size="11.5" class="f5"><text x="709" y="156">AttentionPublishMessage</text><text x="709" y="171">and</text><text x="709" y="186">DeliveryOutcomeMessage</text><text x="709" y="201">messages for the relay</text></g>
+<g font-size="11.5" font-weight="700" class="ft"><text x="191.82" y="273">agent_sessions<tspan font-size="11.5" font-weight="400" class="ft"> ·</tspan><tspan font-size="11.5" font-weight="400" class="ft"> AgentSession</tspan></text><text x="191.82" y="305">agent_audit<tspan font-size="11.5" font-weight="400" class="ft"> ·</tspan><tspan font-size="11.5" font-weight="400" class="ft"> LocalActionLog</tspan></text></g>
+<g font-size="11.5" class="fb"><text x="699.15" y="273">local_store.get</text><text x="699.15" y="305">local_store.put</text></g>
+</g>
+</svg>

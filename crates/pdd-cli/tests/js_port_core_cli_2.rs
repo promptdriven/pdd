@@ -6,10 +6,13 @@
 //! Part 2 of the tests ported from JS; shared helpers are repeated in each part.
 #![allow(dead_code, unused_imports)]
 
+#[path = "parity/mock_lint.rs"]
+mod mock_lint;
+
 use pdd_core::ownership::changed_map::reminder_for_module;
 use pdd_core::ownership::git_diff::extract_diff_summary;
 use pdd_core::ownership::{
-    find_owners, find_test_prompt_violations, header_entries, header_hash_state, header_prompts,
+    find_test_prompt_violations, header_entries, header_hash_state, header_prompts,
     is_test_owned_path, is_test_prompt_path, module_content_hash, prompt_claims,
     prompt_header_hash, update_header_hash,
 };
@@ -131,20 +134,6 @@ impl Repo {
     }
 }
 
-fn bindings(modules: &[(&str, &str)]) -> String {
-    let rows: Vec<Value> = modules
-        .iter()
-        .map(|(m, p)| json!({"module": m, "prompt": p}))
-        .collect();
-    format!(
-        "{}\n",
-        serde_json::to_string_pretty(
-            &json!({"schema_version": "pdd.bindings.v1", "modules": rows})
-        )
-        .unwrap()
-    )
-}
-
 fn by_path<'a>(map: &'a Value, path: &str) -> &'a Value {
     map["modules"]
         .as_array()
@@ -178,7 +167,7 @@ fn owner_prints_text_and_json_and_refuses_paths_outside_the_repo() {
     assert_eq!(
         out,
         "src/b.mjs: prompts/b.prompt.md (header)\n\
-         src/a.mjs: no owner\n  named only in the opening sentence of prompts/a.prompt.md; add a // Prompt: header or a pdd-bindings.json entry\n\
+         src/a.mjs: no owner\n  named only in the opening sentence of prompts/a.prompt.md; add a // Prompt: header\n\
          docs/none.md: no owner\n"
     );
 
@@ -218,9 +207,9 @@ fn owner_prints_text_and_json_and_refuses_paths_outside_the_repo() {
 }
 
 #[test]
-fn owner_only_bindings_and_headers_own_files_and_other_matches_are_advisory_notes() {
+fn owner_only_headers_own_files_and_other_matches_are_advisory_notes() {
     let prose = |names: &str| {
-        format!("named only in the opening sentence of {names}; add a // Prompt: header or a pdd-bindings.json entry")
+        format!("named only in the opening sentence of {names}; add a // Prompt: header")
     };
     let mut files: Vec<(String, String)> = ["a", "b", "c"]
         .iter()
@@ -231,21 +220,13 @@ fn owner_only_bindings_and_headers_own_files_and_other_matches_are_advisory_note
             )
         })
         .collect();
-    let binding_doc = json!({"schema_version": "pdd.bindings.v1", "modules": [
-        {"module": "src/bound.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/a.prompt.md"},
-        {"module": "src/both.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/a.prompt.md"},
-        {"module": "src/unbound.mjs", "stories": ["user_stories/s.md"], "reason": "device", "port_attempt": "tried"},
-        {"module": "src/gone.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/gone.prompt.md"},
-        "junk"
-    ]});
     for (p, t) in [
-        ("pdd-bindings.json", binding_doc.to_string()),
         (
             "src/b.mjs",
             "// Generated from prompts/b.prompt.md.\n".into(),
         ),
         (
-            "src/both.mjs",
+            "src/ordered.mjs",
             "// Generated from prompts/b.prompt.md.\n// Generated from prompts/a.prompt.md.\n"
                 .into(),
         ),
@@ -280,15 +261,12 @@ fn owner_only_bindings_and_headers_own_files_and_other_matches_are_advisory_note
 
     let row = |path: &str, owners: &[&str], source: Option<&str>, certain: bool, note: &str| json!({"path": path, "owner": owners.first(), "owners": owners, "source": source, "certain": certain, "note": note});
     let query = [
-        "src/bound.mjs",
         "src/b.mjs",
-        "src/both.mjs",
+        "src/ordered.mjs",
         "src/two.mjs",
         "src/a.mjs",
         "src/shared.mjs",
         "src/dangling.mjs",
-        "src/gone.mjs",
-        "src/unbound.mjs",
         "docs/x.md",
         "src/b.mjs",
         "src/verify-token.mjs",
@@ -313,50 +291,27 @@ fn owner_only_bindings_and_headers_own_files_and_other_matches_are_advisory_note
     assert_eq!(
         got,
         vec![
-            row("src/bound.mjs", &["prompts/a.prompt.md"], Some("binding"), true, ""),
             row("src/b.mjs", &["prompts/b.prompt.md"], Some("header"), true, ""),
-            row("src/both.mjs", &["prompts/a.prompt.md", "prompts/b.prompt.md"], Some("binding"), true, ""),
+            row("src/ordered.mjs", &["prompts/b.prompt.md", "prompts/a.prompt.md"], Some("header"), true, ""),
             row("src/two.mjs", &["prompts/c.prompt.md", "prompts/b.prompt.md"], Some("header"), true, ""),
             row("src/a.mjs", &[], None, true, &prose("prompts/a.prompt.md")),
             row("src/shared.mjs", &[], None, true, &prose("prompts/a.prompt.md, prompts/b.prompt.md, prompts/c.prompt.md")),
             row("src/dangling.mjs", &["prompts/none.prompt.md"], Some("header"), false, &not_visible("prompts/none.prompt.md")),
-            row("src/gone.mjs", &["prompts/gone.prompt.md"], Some("binding"), false, &not_visible("prompts/gone.prompt.md")),
-            row("src/unbound.mjs", &[], Some("binding"), true, "pdd-bindings.json declares it with no prompt"),
             row("docs/x.md", &[], None, true, ""),
-            row("src/verify-token.mjs", &[], None, true, "matched by file name to prompts/cli/verify-token.prompt.md; add a // Prompt: header or a pdd-bindings.json entry"),
+            row("src/verify-token.mjs", &[], None, true, "matched by file name to prompts/cli/verify-token.prompt.md; add a // Prompt: header"),
             row("src/x/index.mjs", &[], None, true, ""),
         ]
     );
-
-    // Unreadable or wrong-schema bindings make unowned rows uncertain; header owners stay certain.
-    for bad in [
-        "{".to_string(),
-        json!({"schema_version": "pdd.bindings.v2", "modules": []}).to_string(),
-        json!({"schema_version": "pdd.bindings.v1"}).to_string(),
-    ] {
-        repo.write("pdd-bindings.json", &bad);
-        let (_, out, _) = repo.pdd(&["owner", "--json", "docs/x.md", "src/b.mjs"]);
-        let doc: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(doc["files"][0]["certain"], false, "{bad}");
-        assert_eq!(
-            doc["files"][0]["note"],
-            "pdd-bindings.json could not be read, so a binding may be missing",
-            "{bad}"
-        );
-        assert_eq!(doc["files"][1]["source"], "header", "{bad}");
-        assert_eq!(doc["files"][1]["certain"], true, "{bad}");
-    }
 }
 
 #[test]
-fn owner_reads_headers_in_first_4kib_and_refuses_oversized_or_ignored_bindings() {
+fn owner_reads_headers_in_first_4kib() {
     let cut = "// Generated from prompts/cut-header.prompt.md";
     let repo = Repo::new(&[
-        ("pdd-bindings.json", &bindings(&[("src/bound.mjs", "prompts/bound.prompt.md")])),
         ("prompts/bound.prompt.md", "# Bound\n"),
         ("prompts/late.prompt.md", "# Late\n"),
         ("src/late.mjs", &format!("{}// Generated from prompts/late.prompt.md (sha256: {HEX}).\nexport const x = 1;\n", "// license\n".repeat(11))),
-        ("src/bound.mjs", "export {};\n"),
+        ("src/bound.mjs", "// Prompt: prompts/bound.prompt.md\n\nexport {};\n"),
         ("prompts/cut-header.prompt.md", "# Cut\n"),
         ("src/cut.mjs", &format!("{}\n{cut} (sha256: {HEX}).\n", " ".repeat(4096 - cut.len() - 1))),
     ]);
@@ -387,50 +342,6 @@ fn owner_reads_headers_in_first_4kib_and_refuses_oversized_or_ignored_bindings()
             ),
             (json!("src/cut.mjs"), Value::Null, json!(true)),
         ]
-    );
-
-    // pdd-bindings.json over 64 KiB (up to 1 MiB) is read cleanly (matching changed-map & runtime-client 2.1.0).
-    let medium_padded = format!(
-        "{}{}",
-        bindings(&[("src/bound.mjs", "prompts/bound.prompt.md")]),
-        " ".repeat(70 * 1024)
-    );
-    repo.write("pdd-bindings.json", &medium_padded);
-    assert_eq!(
-        summary(&repo, &["src/bound.mjs"]),
-        vec![(
-            json!("src/bound.mjs"),
-            json!("prompts/bound.prompt.md"),
-            json!(true)
-        )]
-    );
-
-    // pdd-bindings.json over 1 MiB is not read: unowned rows become uncertain.
-    let padded = format!("{}{}", bindings(&[]), " ".repeat(1024 * 1024 + 1024));
-    repo.write("pdd-bindings.json", &padded);
-    let (_, out, _) = repo.pdd(&["owner", "--json", "README.md"]);
-    let doc: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(doc["files"][0]["certain"], false);
-    assert!(doc["files"][0]["note"]
-        .as_str()
-        .unwrap()
-        .contains("pdd-bindings.json could not be read"));
-
-    // A gitignored pdd-bindings.json does not count.
-    let ignored = Repo::new(&[
-        (".gitignore", "pdd-bindings.json\n"),
-        (
-            "pdd-bindings.json",
-            &bindings(&[("src/a.mjs", "prompts/a.prompt.md")]),
-        ),
-        ("prompts/a.prompt.md", "# A\n"),
-        ("src/a.mjs", "export {};\n"),
-    ]);
-    assert_eq!(summary(&ignored, &["src/a.mjs"])[0].1, Value::Null);
-    assert!(
-        find_owners(&ignored.root(), &["src/a.mjs".to_string()], None).files()[0]
-            .owner()
-            .is_none()
     );
 }
 
@@ -503,20 +414,28 @@ fn owner_flags_test_prompts_and_test_file_claims_without_following_symlinks() {
     assert!(is_test_owned_path("test/ok.test.mjs"));
 
     let repo = Repo::new(&[
-        ("pdd-bindings.json", &json!({"schema_version": "pdd.bindings.v1", "modules": [
-            {"module": "test/bound.e2e.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/bound.prompt.md"},
-            {"module": "test/mixed.test.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/tests/bad.prompt.md"}
-        ]}).to_string()),
         ("prompts/prod.prompt.md", "# Prod\n\nOwn `src/prod.mjs`.\n"),
-        ("prompts/clean.prompt.md", "# Clean\n\nOwn `src/clean.mjs`.\n"),
+        (
+            "prompts/clean.prompt.md",
+            "# Clean\n\nOwn `src/clean.mjs`.\n",
+        ),
         ("prompts/bound.prompt.md", "# Bound test\n\nVerify suite.\n"),
-        ("prompts/header.prompt.md", "# Header test\n\nVerify suite.\n"),
-        ("prompts/prose.prompt.md", "# Prose test\n\nOwn `src/unit.test.mjs`.\n"),
+        (
+            "prompts/header.prompt.md",
+            "# Header test\n\nVerify suite.\n",
+        ),
+        (
+            "prompts/prose.prompt.md",
+            "# Prose test\n\nOwn `src/unit.test.mjs`.\n",
+        ),
         ("prompts/tests/bad.prompt.md", "# Bad test prompt\n"),
         ("src/prod.mjs", "// Prompt: prompts/prod.prompt.md\n"),
-        ("test/bound.e2e.mjs", "export {};\n"),
+        ("test/bound.e2e.mjs", "// Prompt: prompts/bound.prompt.md\n"),
         ("tests/header.mjs", "// Prompt: prompts/header.prompt.md\n"),
-        ("test/mixed.test.mjs", "// Prompt: prompts/prod.prompt.md\n"),
+        (
+            "test/mixed.test.mjs",
+            "// Prompt: prompts/tests/bad.prompt.md\n// Prompt: prompts/prod.prompt.md\n",
+        ),
         ("src/unit.test.mjs", "export {};\n"),
     ]);
     let (code, _, err) = repo.pdd(&["owner", "src/prod.mjs"]);
@@ -524,7 +443,7 @@ fn owner_flags_test_prompts_and_test_file_claims_without_following_symlinks() {
     let (code, _, err) = repo.pdd(&["owner", "test/bound.e2e.mjs", "tests/header.mjs"]);
     assert_eq!(code, 0);
     for want in [
-        "Warning: misplaced prompt owner: test/bound.e2e.mjs is claimed by prompts/bound.prompt.md (binding)",
+        "Warning: misplaced prompt owner: test/bound.e2e.mjs is claimed by prompts/bound.prompt.md (header)",
         "Warning: misplaced prompt owner: tests/header.mjs is claimed by prompts/header.prompt.md (header)",
     ] {
         assert!(err.contains(want), "{want}\n{err}");
@@ -580,14 +499,15 @@ fn owner_flags_test_prompts_and_test_file_claims_without_following_symlinks() {
     .unwrap();
     let guarded = Repo::new(&[
         (".gitignore", "test/ignored.test.mjs\n"),
-        ("pdd-bindings.json", &json!({"schema_version": "pdd.bindings.v1", "modules": [
-            {"module": "../outside.test.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/bound.prompt.md"},
-            {"module": "test/ignored.test.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/bound.prompt.md"},
-            {"module": "test/link.test.mjs", "stories": ["user_stories/s.md"], "prompt": "prompts/bound.prompt.md"}
-        ]}).to_string()),
-        ("prompts/bound.prompt.md", "# Bound\n\nOwn `test/prose-absent.test.mjs`.\n"),
+        (
+            "prompts/bound.prompt.md",
+            "# Bound\n\nOwn `test/prose-absent.test.mjs`.\n",
+        ),
         ("prompts/leak.prompt.md", "# Leak\n\nVerify nothing.\n"),
-        ("test/ignored.test.mjs", "// Generated from prompts/leak.prompt.md.\n"),
+        (
+            "test/ignored.test.mjs",
+            "// Generated from prompts/leak.prompt.md.\n",
+        ),
     ]);
     symlink(
         outside.path().join("outside.test.mjs"),
@@ -597,7 +517,7 @@ fn owner_flags_test_prompts_and_test_file_claims_without_following_symlinks() {
     let (code, _, err) =
         guarded.pdd(&["owner", "prompts/bound.prompt.md", "prompts/leak.prompt.md"]);
     assert_eq!(code, 0);
-    assert_eq!(err, "Warning: misplaced prompt owner: prompts/bound.prompt.md claims test/ignored.test.mjs, test/link.test.mjs, test/prose-absent.test.mjs. Prompts own production modules, not test files.\n");
+    assert_eq!(err, "Warning: misplaced prompt owner: prompts/bound.prompt.md claims test/prose-absent.test.mjs. Prompts own production modules, not test files.\n");
 }
 
 // ---------------------------------------------------------------- owner helpers (public API)
@@ -626,9 +546,9 @@ fn header_prompts_read_every_strict_form_in_the_first_4kib_only() {
         .map(|c| format!("prompts/{c}.prompt.md"))
         .collect();
     assert_eq!(header_prompts(&forms), want);
-    assert_eq!(
-        header_prompts("---\ntitle: Docs\nprompt: prompts/page.prompt.md\n---\n# Hello\n"),
-        ["prompts/page.prompt.md"]
+    assert!(
+        header_prompts("---\ntitle: Docs\nprompt: prompts/page.prompt.md\n---\n# Hello\n")
+            .is_empty()
     );
     let cut = "// Generated from prompts/cut.prompt.md";
     for (text, why) in [
@@ -895,7 +815,7 @@ fn scen_pdd(dir: &Path, args: &[&str]) -> (i32, String, String) {
         .env("HOME", dir.join("home"))
         .env("PDD_STATE_DIR", dir.join("home/state"))
         .env("PDD_RUNTIME_URL", "http://127.0.0.1:9")
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PDD_NO_SKILL_SYNC", "1")
         .output()
         .expect("run pdd");
@@ -1108,8 +1028,8 @@ fn scen_test_selection_offline_names_missing_tests_and_unknown_stories() {
 }
 
 #[test]
-fn scen_story_lint_and_unbound_criteria_findings_match_for_lf_crlf_and_cr_stories() {
-    use pdd_lint::story::{collect_story_unbound_criteria_findings, lint_story};
+fn scen_story_lint_matches_for_lf_crlf_and_cr_stories() {
+    use pdd_lint::story::lint_story;
     let lf = SCEN_FLOW_STORY;
     let lint = |text: &str| {
         serde_json::to_value(lint_story(text, "user_stories/greet.md", false)).unwrap()
@@ -1117,42 +1037,6 @@ fn scen_story_lint_and_unbound_criteria_findings_match_for_lf_crlf_and_cr_storie
     for variant in [lf.replace('\n', "\r\n"), lf.replace('\n', "\r")] {
         assert_eq!(lint(&variant), lint(lf), "{variant:?}");
     }
-    let partial = json!({
-        "schema_version": "prompt-runtime.program-scenario.v1",
-        "story_path": "user_stories/greet.md",
-        "criteria": [
-            {"id": "AC1", "text": "Prints hello on stdout with trailing newline."},
-            {"id": "AC2", "text": "Exits with code 0."}
-        ],
-        "initial_world": {},
-        "steps": [{"step_id": "s1", "entry_path": "prompts/greet.prompt.md", "operation": "cli", "input": {},
-                   "checks": [{"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "equals", "value": "hello\n"}]}]
-    })
-    .to_string();
-    let findings = |story: String| {
-        let found = collect_story_unbound_criteria_findings(
-            &["user_stories/greet.md".to_string()],
-            &[
-                "user_stories/greet.md".to_string(),
-                "tests/greet.json".to_string(),
-            ],
-            |p| {
-                Some(if p == "user_stories/greet.md" {
-                    story.clone()
-                } else {
-                    partial.clone()
-                })
-            },
-            false,
-        );
-        format!("{found:?}")
-    };
-    let lf_findings = findings(lf.to_string());
-    assert!(
-        lf_findings.contains("story-unbound-criteria"),
-        "{lf_findings}"
-    );
-    assert_eq!(findings(lf.replace('\n', "\r\n")), lf_findings);
 }
 
 #[test]
@@ -1261,9 +1145,8 @@ fn prove_pdd(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, S
     )
 }
 
-// prove.test.mjs #3633 + #3760, formal-verify Test C: what `pdd prove` prints for people.
 #[test]
-fn prove_cli_human_output_shows_tiers_formal_and_shadow_bin_guidance() {
+fn prove_cli_human_output_shows_inline_tiers_and_shadow_bin_guidance() {
     let (_t, root) = prove_repo(&[
         (
             "pdd.json",
@@ -1277,21 +1160,14 @@ fn prove_cli_human_output_shows_tiers_formal_and_shadow_bin_guidance() {
     let (code, out, err) = prove_pdd(&root, &["prove"], &[]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.lines().any(|l| l == "Proved."), "{out}");
-    assert!(
-        !out.contains("Proof tiers:") && !out.contains("Formal: not-applicable"),
-        "{out}"
-    );
+    assert!(out.contains("cli-smoke [real-host]"), "{out}");
+    assert!(!out.contains("adversarial run=Not proved"), "{out}");
     let (code, out, err) = prove_pdd(&root, &["prove", "--verbose"], &[]);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(
-        out.contains(
-            "Proof tiers: simulated=Proved, real-host run=Proved, adversarial run=Not proved"
-        ),
-        "{out}"
-    );
-    assert!(out.contains("Formal: not-applicable"), "{out}");
+    assert!(out.contains("cli-smoke [real-host]"), "{out}");
+    assert!(!out.contains("adversarial run=Not proved"), "{out}");
 
-    // A failing adversarial recipe fails the run and says so in the tier line.
+    // A failing adversarial check shows its tag and fails the run.
     let (_t, adv) = prove_repo(&[
         (
             "pdd.json",
@@ -1303,12 +1179,8 @@ fn prove_cli_human_output_shows_tiers_formal_and_shadow_bin_guidance() {
     prove_put(&adv, "src/app.sh", "echo 2\n");
     let (code, out, err) = prove_pdd(&adv, &["prove", "--verbose"], &[]);
     assert_eq!(code, 1, "{out}{err}");
-    assert!(
-        format!("{out}{err}").contains(
-            "Proof tiers: simulated=Proved, real-host run=Not proved, adversarial run=Failed"
-        ),
-        "{out}{err}"
-    );
+    assert!(err.contains("break-it [adversarial]"), "{out}{err}");
+    assert!(!err.contains("real-host run=Not proved"), "{err}");
 
     // An untracked, unignored .venv/bin/pytest blocks the run before any test executes.
     let (_t, py) = prove_repo(&[
@@ -1363,7 +1235,7 @@ fn prove_cli_failed_git_status_reports_unknown_scope() {
     prove_put(
         fake.path(),
         "git",
-        &format!("#!/bin/sh\nif [ \"$1\" = status ]; then echo 'fatal: index corrupt' >&2; exit 128; fi\nexec {real_git} \"$@\"\n"),
+        &format!("#!/bin/sh\nif [ \"$1\" = -c ] && [ \"$3\" = -c ]; then is_status=$5; else is_status=$1; fi\nif [ \"$is_status\" = status ]; then echo 'fatal: index corrupt' >&2; exit 128; fi\nexec {real_git} \"$@\"\n"),
     );
     fs::set_permissions(fake.path().join("git"), fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!(
@@ -1381,32 +1253,7 @@ fn prove_cli_failed_git_status_reports_unknown_scope() {
     assert_eq!(receipt["proofScope"], json!("unknown"), "{out}");
 }
 
-// redteam-hardening "Dogfood fixes": a repo with no origin remote gets an actionable error.
-#[test]
-fn prove_cli_product_status_without_origin_remote_says_how_to_fix() {
-    let (_t, root) = prove_repo(&[
-        (
-            "product/map.md",
-            "# Demo Product: map\nSentence: \"A demo product.\"\nSize: medium (1 CORE Story, 1 part)\n\n## Parts\n| Part | Folder | What it is |\n|---|---|---|\n| api | user_stories/api | Backend API. |\n\n## Stories\n| Id | Tag | Part | Slice | Story |\n|---|---|---|---|---|\n| S01 | CORE | api | 1 | First story |\n",
-        ),
-        (
-            "product/plan.md",
-            "# Demo Product: plan\n\n## Runs\n| Run | Part | Slice | Stories | Needs |\n|---|---|---|---|---|\n| r1 | api | 1 | S01 | - |\n",
-        ),
-    ]);
-    for args in [&["product", "status"][..], &["product", "next"][..]] {
-        let (code, out, err) = prove_pdd(&root, args, &[]);
-        assert_eq!(code, 1, "{args:?}: {out}{err}");
-        assert!(err.contains("No Git \"origin\" remote configured"), "{err}");
-        assert!(
-            err.contains("git remote add origin") && !err.contains("Could not run git"),
-            "{err}"
-        );
-    }
-}
-
-// #3958: untiered paths default to simulated, --focused guards unrun modified tests,
-// --require-clean fails closed on dirty worktrees, and dirty exit-0 emits a prominent warning.
+// Untiered checks default to simulated and --require-clean refuses dirty worktrees.
 #[test]
 fn prove_cli_3958_dirty_warning_require_clean_tier_and_focused_tests() {
     let (_tmp, root) = prove_repo(&[
@@ -1444,7 +1291,7 @@ fn prove_cli_3958_dirty_warning_require_clean_tier_and_focused_tests() {
     let rec: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
     assert_eq!(rec["dirty"], json!(true));
     assert_eq!(rec["proofScope"], json!("working-tree"));
-    assert_eq!(rec["paths"][0]["tier"], json!("simulated"));
+    assert_eq!(rec["checks"][0]["tier"], json!("simulated"));
     assert_eq!(rec["proofTiers"]["simulated"]["status"], json!("Proved"));
     assert_eq!(rec["proofTiers"]["realHost"]["status"], json!("Not proved"));
     assert!(
@@ -1464,8 +1311,8 @@ fn prove_cli_3958_dirty_warning_require_clean_tier_and_focused_tests() {
         "expected dirty-worktree diagnostic:\n{out}"
     );
 
-    // 4. Modify tests/test_outbound.py and commit: clean worktree passes --require-clean,
-    //    but --focused fails closed (exit 3) because tests/test_outbound.py is unrun.
+    // 4. Modify tests/test_outbound.py and commit: clean worktree passes --require-clean
+    //    both with bare --focused and with explicit --focused <cmd>.
     prove_put(
         &root,
         "tests/test_outbound.py",
@@ -1474,22 +1321,55 @@ fn prove_cli_3958_dirty_warning_require_clean_tier_and_focused_tests() {
     prove_git(&root, &["add", "-A"]);
     prove_git(&root, &["commit", "-q", "-m", "commit outbound and test"]);
 
+    // 4a. Explicit merge-base trust refuses custom `--focused CMD` overrides.
     let (code, out, err) = prove_pdd(
         &root,
         &[
             "prove",
             "--base",
             "main",
+            "--trust-base",
             "--focused",
+            "echo focused-ok",
             "--require-clean",
             "--json",
         ],
         &[],
     );
     assert_eq!(code, 3, "out={out}\nerr={err}");
+    let refused: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(refused["trustMode"], json!("base"));
+    assert_eq!(refused["trustBase"], json!(true));
+    assert_eq!(refused["trustWorktree"], json!(false));
+    assert!(
+        out.contains("[trust-base-focused-command]"),
+        "expected trust-base-focused-command diagnostic:\n{out}"
+    );
+
+    // 4b. Explicit working-tree trust permits an explicit `--focused CMD`.
+    let (code, out, err) = prove_pdd(
+        &root,
+        &[
+            "prove",
+            "--base",
+            "main",
+            "--trust-worktree",
+            "--focused",
+            "echo focused-ok",
+            "--require-clean",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "out={out}\nerr={err}");
     let rec: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rec["schema_version"], json!("pdd.prove.v2"));
+    assert_eq!(rec["trustMode"], json!("worktree"));
+    assert_eq!(rec["trustBase"], json!(false));
     assert_eq!(rec["dirty"], json!(false));
-    assert_eq!(rec["unrunModifiedTests"], json!(["tests/test_outbound.py"]));
+    assert_eq!(rec["test"]["focused"], json!(true));
+    assert_eq!(rec["test"]["command"], json!("echo focused-ok"));
+    assert_eq!(rec["test"]["ok"], json!(true));
 
     // 5. Full prove (no --focused) on clean committed tree with --require-clean exits 0 with NO dirty warning.
     let (code, out, err) = prove_pdd(&root, &["prove", "--base", "main", "--require-clean"], &[]);
@@ -1504,11 +1384,377 @@ fn prove_cli_3958_dirty_warning_require_clean_tier_and_focused_tests() {
     let (code, help_out, help_err) = prove_pdd(&root, &["prove", "--help"], &[]);
     assert_eq!(code, 0, "{help_out}{help_err}");
     assert!(help_out.contains("--require-clean"), "{help_out}");
+    assert!(help_out.contains("--isolated"), "{help_out}");
+    assert!(help_out.contains("pdd prove contrast"), "{help_out}");
     for line in help_out.lines() {
         assert!(
             line.chars().count() <= 79,
             "pdd prove --help line exceeds 79 chars ({}): {line:?}",
             line.chars().count()
         );
+    }
+}
+
+#[test]
+fn prove_cli_routes_contrast_and_legacy_alias_and_rejects_mixed_flags() {
+    let (_tmp, root) = prove_repo(&[("src/app.sh", "echo ERR_EMPTY\nexit 1\n")]);
+    prove_git(&root, &["checkout", "-q", "-b", "feat"]);
+    prove_put(&root, "src/app.sh", "echo ready\n");
+    prove_git(&root, &["commit", "-q", "-am", "fix the defect"]);
+
+    let (code, out, err) = prove_pdd(&root, &["prove", "contrast", "--help"], &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.starts_with("Usage: pdd prove contrast"), "{out}");
+    assert!(!out.contains("--focused"), "{out}");
+
+    for prefix in [&["prove", "contrast"][..], &["prove"][..]] {
+        let mut args = prefix.to_vec();
+        args.extend([
+            "--base",
+            "main",
+            "--test",
+            "sh src/app.sh",
+            "--expect",
+            "ERR_EMPTY",
+            "--json",
+        ]);
+        let (code, out, err) = prove_pdd(&root, &args, &[]);
+        assert_eq!(code, 0, "{args:?}: {out}{err}");
+        let receipt: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(receipt["mode"], json!("bug-contrast"));
+        assert_eq!(receipt["outcome"], json!("Proved"));
+
+        for flag in [
+            "--focused",
+            "--trust-base",
+            "--trust-worktree",
+            "--isolated",
+            "--verbose",
+        ] {
+            args.push(flag);
+            let (code, out, err) = prove_pdd(&root, &args, &[]);
+            assert_eq!(code, 2, "{args:?}: {out}{err}");
+            args.pop();
+        }
+    }
+
+    let (code, out, err) = prove_pdd(&root, &["prove", "contrast"], &[]);
+    assert_eq!(code, 2, "{out}{err}");
+}
+
+#[cfg(unix)]
+mod prove_overhaul {
+    use serde_json::Value;
+    use std::fs;
+    use std::path::Path;
+    use std::process::{Command, Output};
+    use tempfile::TempDir;
+
+    fn git(root: &Path, args: &[&str]) -> Output {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output
+    }
+
+    fn setup(files: &[(&str, &str)]) -> TempDir {
+        let workspace = tempfile::tempdir().unwrap();
+        git(workspace.path(), &["init", "-q", "-b", "main"]);
+        for (path, body) in files {
+            let path = workspace.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        git(workspace.path(), &["add", "."]);
+        git(workspace.path(), &["commit", "-qm", "base"]);
+        workspace
+    }
+
+    fn prove(root: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_pdd"))
+            .args(["prove", "--base", "main", "--json"])
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap()
+    }
+
+    fn receipt(output: &Output, code: i32) -> Value {
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    #[test]
+    fn prompt_only_proof_reminds_about_the_runbook() {
+        let workspace = setup(&[
+            ("prompts/coffee.prompt.md", "# Coffee\n"),
+            (".pdd/live-test.md", "touch should-never-run\n"),
+        ]);
+        let root = workspace.path();
+        fs::write(root.join("prompts/coffee.prompt.md"), "# Coffee orders\n").unwrap();
+        let output = prove(root, &[]);
+        let result = receipt(&output, 0);
+        assert_eq!(result["summary"], "Lint clean · no code files changed");
+        assert_eq!(result["liveTestRunbook"], ".pdd/live-test.md");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("Live-test runbook: .pdd/live-test.md"));
+        assert!(result["test"].is_null());
+        assert!(!root.join("should-never-run").exists());
+    }
+
+    #[test]
+    fn isolated_proof_runs_the_working_tree_and_leaves_no_output_in_the_caller() {
+        let workspace = setup(&[
+            (
+                "pdd.json",
+                r#"{"verify":{"timeout_minutes":25,"test":"grep working src.txt && touch build-output","formal_command":"echo formal"}}"#,
+            ),
+            ("src.txt", "committed\n"),
+        ]);
+        let root = workspace.path();
+        fs::write(root.join("src.txt"), "working\n").unwrap();
+        let output = prove(root, &["--isolated"]);
+        let result = receipt(&output, 0);
+        assert_eq!(result["timeoutMinutes"], 25);
+        assert_eq!(
+            result["test"]["command"],
+            "grep working src.txt && touch build-output"
+        );
+        assert_eq!(result["formal"]["summary"], "formal");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("Move verify.formal_command into verify.checks[]"));
+        assert!(!root.join("build-output").exists());
+        let worktrees = git(root, &["worktree", "list", "--porcelain"]);
+        assert_eq!(
+            String::from_utf8_lossy(&worktrees.stdout)
+                .matches("worktree ")
+                .count(),
+            1
+        );
+        assert_eq!(
+            receipt(&prove(root, &["--isolated", "--timeout", "1"]), 0)["timeoutMinutes"],
+            1
+        );
+    }
+
+    #[test]
+    fn strict_auto_detection_withholds_a_changed_runner_manifest() {
+        let workspace = setup(&[("package.json", r#"{"scripts":{"test":"exit 0"}}"#)]);
+        let root = workspace.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"touch was-run"}}"#,
+        )
+        .unwrap();
+        let output = prove(root, &["--trust-base"]);
+        let result = receipt(&output, 3);
+        assert!(result["notProvedReasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("trust-base-test-discovery"));
+        assert!(result["test"].is_null());
+        assert!(!root.join("was-run").exists());
+    }
+
+    #[test]
+    fn prompt_only_changes_still_run_an_explicit_test_selected_by_path() {
+        let workspace = setup(&[
+            (
+                "pdd.json",
+                r#"{"verify":{"test":"exit 7","test_paths":["docs/**"]}}"#,
+            ),
+            ("docs/guide.md", "# Before\n"),
+        ]);
+        fs::write(workspace.path().join("docs/guide.md"), "# After\n").unwrap();
+        let result = receipt(&prove(workspace.path(), &[]), 1);
+        assert_eq!(result["test"]["exitCode"], 7);
+        assert!(result.get("summary").is_none());
+    }
+
+    #[test]
+    fn untracked_fixture_replacing_a_deleted_scenario_requires_code_proof() {
+        let workspace = setup(&[(
+            "tests/demo.json",
+            r#"{"entry_path":"prompts/demo.prompt.md","steps":[]}"#,
+        )]);
+        let root = workspace.path();
+        git(root, &["rm", "--cached", "tests/demo.json"]);
+        fs::write(root.join("tests/demo.json"), r#"{"fixture":true}"#).unwrap();
+        let result = receipt(&prove(root, &["--include-untracked"]), 3);
+        assert!(result.get("summary").is_none());
+        assert!(result["notProvedReasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("no standard test runner detected"));
+    }
+    #[test]
+    fn proof_signals_unregister_worktrees_and_discard_temporary_files() {
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        for (signal, contrast) in [("-INT", false), ("-TERM", true)] {
+            let repo = setup(&[
+                ("app.py", "before"),
+                (
+                    "pdd.json",
+                    r#"{"verify":{"test":"pwd; touch \"$TMPDIR/started\"; sleep 30"}}"#,
+                ),
+            ]);
+            let root = repo.path();
+            fs::write(root.join("app.py"), "after").unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdd"));
+            cmd.current_dir(root).env("TMPDIR", tmp.path()).arg("prove");
+            if contrast {
+                cmd.args([
+                    "contrast",
+                    "--test",
+                    r#"touch "$TMPDIR/started"; sleep 30"#,
+                    "--expect",
+                    "bug",
+                ]);
+            } else {
+                cmd.arg("--isolated");
+            }
+            let mut child = cmd
+                .args(["--base", "main", "--json"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while !tmp.path().join("started").exists()
+                && start.elapsed() < Duration::from_secs(8)
+                && child.try_wait().unwrap().is_none()
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success());
+            let output = child.wait_with_output().unwrap();
+            assert!(tmp.path().join("started").exists(), "{output:?}");
+            receipt(&output, 3);
+            assert_eq!(
+                String::from_utf8_lossy(&git(root, &["worktree", "list", "--porcelain"]).stdout)
+                    .matches("worktree ")
+                    .count(),
+                1
+            );
+            assert!(fs::read_dir(tmp.path()).unwrap().all(|p| !p
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("pdd-prove-")));
+        }
+    }
+
+    #[test]
+    fn contention_waits_for_the_lock_and_reports_elapsed_time() {
+        let repo = setup(&[("pdd.json", r#"{"verify":{"test":"true"}}"#)]);
+        let root = repo.path();
+        let lock = fs::File::create(root.join(".git/pdd-prove.lock")).unwrap();
+        lock.lock().unwrap();
+        fs::write(
+            root.join(".git/pdd-prove.lock.holder"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| prove(root, &[]));
+            std::thread::sleep(std::time::Duration::from_millis(550));
+            drop(lock);
+            let out = waiter.join().unwrap();
+            assert!(receipt(&out, 0)["lockWaitMs"].as_u64().unwrap() > 0);
+            assert!(String::from_utf8_lossy(&out.stderr)
+                .contains(&format!("pdd prove (PID {})", std::process::id())));
+        });
+    }
+
+    #[test]
+    fn contrast_relocates_virtual_env_after_linking_and_keeps_pnpm_links() {
+        let repo = setup(&[
+            ("app", "bug"),
+            (
+                "pdd.json",
+                r#"{"verify":{"test":"test -L node_modules && test -d node_modules/pkg"}}"#,
+            ),
+        ]);
+        let root = repo.path();
+        fs::write(root.join("app"), "fixed").unwrap();
+        fs::create_dir_all(root.join(".venv/bin")).unwrap();
+        fs::create_dir_all(root.join("node_modules/.pnpm/pkg/node_modules/pkg")).unwrap();
+        std::os::unix::fs::symlink(".pnpm/pkg/node_modules/pkg", root.join("node_modules/pkg"))
+            .unwrap();
+        fs::write(root.join("node_modules/pkg/package.json"), "{}").unwrap();
+        receipt(&prove(root, &["--isolated", "--include-untracked"]), 0);
+        let test = r#"test "$VIRTUAL_ENV" = "$PWD/.venv" && test -d node_modules/pkg || exit 2; grep -q fixed app || { echo reproduced; exit 1; }"#;
+        let output = Command::new(env!("CARGO_BIN_EXE_pdd"))
+            .current_dir(root)
+            .env("VIRTUAL_ENV", root.join(".venv"))
+            .args([
+                "prove",
+                "contrast",
+                "--include-untracked",
+                "--base",
+                "main",
+                "--json",
+                "--test",
+                test,
+                "--expect",
+                "reproduced",
+            ])
+            .output()
+            .unwrap();
+        let result = receipt(&output, 0);
+        assert_eq!(result["proofScope"], "working-tree");
+        assert_eq!(result["touchedFiles"], serde_json::json!(["app"]));
+        assert_eq!(result["timeoutMinutes"], 10);
+        assert!(root.join("node_modules/pkg").is_symlink());
+    }
+
+    #[test]
+    fn retired_settings_warn_and_do_not_execute() {
+        let repo = setup(&[(
+            "pdd.json",
+            r#"{"verify":{"report":"proof.json","mutation_command":"touch retired","test":"true"}}"#,
+        )]);
+        let output = prove(repo.path(), &[]);
+        receipt(&output, 0);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("verify.report") && stderr.contains("verify.mutation_command"),
+            "{stderr}"
+        );
+        assert!(!repo.path().join("retired").exists());
+    }
+
+    #[test]
+    fn branch_check_runs_only_with_explicit_worktree_trust() {
+        let repo = setup(&[
+            ("app.py", "before"),
+            ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ]);
+        let root = repo.path();
+        fs::write(root.join("app.py"), "after").unwrap();
+        fs::write(root.join("pdd.json"),r#"{"verify":{"test":"true","checks":[{"id":"unit","when":["app.py"],"run":"touch ran"}]}}"#).unwrap();
+        for flags in [&[][..], &["--trust-base"][..]] {
+            let result = receipt(&prove(root, flags), 3);
+            assert_eq!(result["trustMode"], "base");
+            assert_eq!(result["checks"], serde_json::json!([]));
+            assert!(!root.join("ran").exists());
+        }
+        let result = receipt(&prove(root, &["--trust-worktree"]), 0);
+        assert_eq!(result["trustMode"], "worktree");
+        assert_eq!(result["checks"][0]["id"], "unit");
+        assert!(root.join("ran").exists());
     }
 }

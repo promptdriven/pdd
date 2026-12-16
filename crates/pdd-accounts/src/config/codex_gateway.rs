@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Canonical #3531 Codex gateway URL/WebSocket builder, CLI `-c` flag synthesis,
 //! managed Codex home symlink mirroring, daemon stop, restore, and local auth materialization.
 

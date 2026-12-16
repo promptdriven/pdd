@@ -9,6 +9,9 @@
 #[path = "parity/mock_lint.rs"]
 mod mock_lint;
 
+#[path = "parity/verification_records.rs"]
+mod verification_records;
+
 use pdd_cli::parse_argv;
 use pdd_cli::parser::ResolvedDirectTarget;
 use serde_json::{json, Value};
@@ -159,7 +162,8 @@ where
                         (
                             "200 OK",
                             json!({"id": rid, "requestId": rid, "command": "check", "state": state,
-                                "result": {"passed": state == "passed", "checks": checks, "failed_checks": failed},
+                                "result": {"passed": state == "passed", "checks": checks, "failed_checks": failed,
+                                    "report": checks.is_object().then_some(checks)},
                                 "usage": {"calls": 1, "accounting_complete": true}}),
                         )
                     }
@@ -229,7 +233,7 @@ fn pdd(cwd: &Path, sb: &Sandbox, origin: &str, args: &[&str]) -> (i32, String, S
         .env("XDG_CONFIG_HOME", sb.home.join("config"))
         .env("PDD_STATE_DIR", &sb.state)
         .env("PDD_RUNTIME_URL", origin)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", path)
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
@@ -324,12 +328,18 @@ fn test_json_and_read_keep_prompt_tests_lines_and_criterion_coverage() {
             "{total_line}"
         );
         assert!(!out.contains("Runtime check"), "{out}");
+        let ac1_id = pdd_core::scenario::criterion_content_id(
+            "Adding 2 and 3 prints 5.",
+            "user_stories/calc.md",
+        );
+        let ac2_id =
+            pdd_core::scenario::criterion_content_id("It exits 0.", "user_stories/calc.md");
         let coverage = row["criterion_coverage"].clone();
         assert_eq!(
             coverage,
             json!([
-                {"criterion_id": "AC1", "check_count": 1, "exit_code_only": false},
-                {"criterion_id": "AC2", "check_count": 1, "exit_code_only": true}
+                {"criterion_id": ac1_id, "check_count": 1, "exit_code_only": false},
+                {"criterion_id": ac2_id, "check_count": 1, "exit_code_only": true}
             ]),
             "{out}"
         );
@@ -375,6 +385,64 @@ fn affected_project(root: &Path) {
     let doc = fs::read_to_string(root.join("tests/A.json")).unwrap();
     write_file(root, "tests/A.recorded.json", &doc);
     commit_all(root);
+}
+
+#[test]
+fn affected_base_matches_online_and_offline_selection_on_diverged_branches() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    affected_project(root);
+    git(root, &["checkout", "-b", "release"]);
+    let base_path = root.join("prompts/C.prompt.md");
+    let base_prompt = fs::read_to_string(&base_path).unwrap();
+    fs::write(&base_path, format!("{base_prompt}\nBase branch change.\n")).unwrap();
+    commit_all(root);
+    git(root, &["checkout", "-"]);
+    let pr_path = root.join("prompts/A.prompt.md");
+    let pr_prompt = fs::read_to_string(&pr_path).unwrap();
+    fs::write(&pr_path, format!("{pr_prompt}\nTopic branch change.\n")).unwrap();
+    commit_all(root);
+
+    let sb = sandbox();
+    let (origin, seen) = fake_runtime(|_| ("passed".to_string(), runtime_checks(true)));
+    let expected = ["tests/A.json", "tests/A.recorded.json"];
+    let (code, out, err) = pdd(
+        root,
+        &sb,
+        &origin,
+        &[
+            "test",
+            "--affected",
+            "--base",
+            "release",
+            "--files",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(parse_json(&out)["affected_tests"], json!(expected));
+    assert!(check_posts(&seen).is_empty());
+
+    for args in [
+        vec!["test", "--base", "release"],
+        vec!["test", "--affected", "--base"],
+        vec!["test", "--affected", "--base", "missing-ref"],
+        vec!["test", "--affected", "--base", "missing-ref", "--files"],
+    ] {
+        let (code, out, err) = pdd(root, &sb, &origin, &args);
+        assert_eq!(code, 2, "{args:?}\n{out}\n{err}");
+        assert!(out.is_empty(), "{out}");
+    }
+    assert!(check_posts(&seen).is_empty());
+
+    let (code, out, err) = pdd(
+        root,
+        &sb,
+        &origin,
+        &["test", "--affected", "--base", "release", "--json"],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(scenarios(&check_posts(&seen)), expected);
 }
 
 /// JS: affected-story-selection.vectors (dispatch membership), affected-checks.formal.
@@ -677,22 +745,23 @@ fn target_code_expected_error_launch_failure_and_untested_story() {
     );
 }
 
-/// JS: compiled-story-tests. Two runs in a repo without a root `.gitignore` both stay clean;
-/// a `.pdd/.gitignore` symlink is refused (exit 1) and its target is never written.
+/// A passing run leaves committable records. Repeating it after committing the record stays
+/// clean. A `.pdd/.gitignore` symlink is refused and its target is never written.
 #[test]
 fn target_code_reports_clean_and_refuses_gitignore_symlink() {
     let sb = sandbox();
     let root = tempdir().unwrap();
     code_project(root.path(), Some("python3 app.py"), |_| {});
-    for _ in 0..2 {
-        let (code, data, err) = code_run(root.path(), &sb, &["demo"]);
-        assert_eq!(code, 0, "{err}");
-        assert_eq!(data["dirty"], false);
-    }
-    assert_eq!(
-        fs::read_to_string(root.path().join(".pdd/.gitignore")).unwrap(),
-        "*\n"
-    );
+    let (code, data, err) = code_run(root.path(), &sb, &["demo"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(data["dirty"], false);
+    let record_path = root.path().join(".pdd/records/prompts/app.json");
+    let first = fs::read(&record_path).unwrap();
+    commit_all(root.path());
+    let (code, data, err) = code_run(root.path(), &sb, &["demo"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(data["dirty"], false);
+    assert_eq!(fs::read(&record_path).unwrap(), first);
     let (code, text, _) = pdd(
         root.path(),
         &sb,
@@ -750,7 +819,7 @@ fn target_both_keeps_interpreter_exit_when_no_rows_come_back() {
         .env("HOME", &sb.home)
         .env("PDD_STATE_DIR", &sb.state)
         .env("PDD_RUNTIME_URL", CLOSED)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
         .env_remove("PDD_RUNTIME_TOKEN")
@@ -1217,7 +1286,7 @@ impl BbProject {
             .env("TMPDIR", &self.tmpdir)
             .env("PDD_STATE_DIR", self.home.join("state"))
             .env("PDD_RUNTIME_URL", runtime)
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .output()
@@ -1622,7 +1691,7 @@ fn pd_run(cwd: &Path, args: &[&str], home: &Path, state: &Path, gh: &Path, origi
         .env("HOME", home)
         .env("PDD_STATE_DIR", state)
         .env("PDD_RUNTIME_URL", origin)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PDD_NO_OPEN", "1")
         .env("PATH", format!("{}:{sys_path}", gh.display()))
         .env_remove("GH_TOKEN")

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/compiled-test.prompt.md
+
 //! Compiled Code Test Runner (`pdd test --target code` and `pdd test --target both`):
 //! Runs Story scenarios directly against declared `cli`, `http`, or `mcp` code targets
 //! (`pdd.json` `code.targets` / `code.entries` / `code.commands` or interface `implementation`),
@@ -8,7 +10,7 @@ pub mod binding;
 pub mod blind_build;
 pub mod checks;
 pub mod ergonomics;
-pub mod exact_json;
+pub use pdd_core::scenario::exact_json;
 pub mod target_both;
 pub mod transports;
 
@@ -17,24 +19,21 @@ use checks::{
     evaluate_code_check, resolve_step_input_refs, CodeCheckResult, PriorStepOutcome,
     StepObservation,
 };
-use ergonomics::{
-    classify_targeted_scenario_criteria, preflight_authored_suites, scenario_checked_criterion_ids,
-};
-use exact_json::{
-    parse_exact_json, stringify_exact_json, stringify_exact_json_pretty, BigInt, ExactValue,
+use exact_json::{stringify_exact_json, stringify_exact_json_pretty, BigInt, ExactValue};
+use pdd_core::discovery::story_plan::{
+    plan as plan_story_tests, summarize, PlanOptions, RunResults, StoryPlan, Verdict,
+    MIGRATION_WARNING,
 };
 use pdd_core::discovery::{
     discover_project, read_prompt, select_tests, DiscoveredProject, MatchedTest,
 };
 use pdd_core::ownership::normalize_candidate_rel;
-use pdd_core::scenario::{compile_scenario_text, extract_story_criteria, needs_scenario_compile};
-use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
+use pdd_core::verification_records::{VerificationRun, VerificationScope};
 use pdd_infra::git::{git_root, resolve_commit};
 use pdd_infra::subprocess::{run_direct_command, write_stderr_safe, write_stdout_epipe_safe};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use transports::{
     build_http_request, parse_http_route_title, run_cli_step, HttpSession, McpSession,
@@ -65,6 +64,7 @@ pub struct RecordedRunEntry {
 }
 
 pub struct CodeTestExecution {
+    legacy_criteria: bool,
     pub exit: i32,
     pub report: Option<ExactValue>,
     pub runs: Vec<RecordedRunEntry>,
@@ -72,6 +72,7 @@ pub struct CodeTestExecution {
     pub root: Option<PathBuf>,
     pub found: Option<DiscoveredProject>,
     pub selected: Vec<MatchedTest>,
+    verification: Option<VerificationRun>,
 }
 
 pub fn parse_safe_cli_command(command: &str) -> Option<Vec<String>> {
@@ -287,7 +288,9 @@ fn validate_step_plan(
 
     if ports_mode != "real" {
         if let Some(ov) = step.get("simulation_overrides") {
-            if !ov.as_object().is_some_and(|m| m.is_empty()) {
+            let is_empty = ov.as_object().is_some_and(|m| m.is_empty())
+                || ov.as_array().is_some_and(|a| a.is_empty());
+            if !is_empty {
                 return Err(unrun_step(
                     step_id,
                     "Step simulation overrides are not supported.",
@@ -588,48 +591,12 @@ pub fn write_local_report(repo_root: &Path, rel_parts: &[&str], body: &str) -> b
             return false;
         }
     }
-    if fs::symlink_metadata(&gi).is_err() {
-        if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&gi) {
-            let _ = f.write_all(b"*\n");
-        }
-    }
+    let _ = pdd_infra::project_ignore::ensure_project_ignore(repo_root, true);
     if let Err(e) = fs::write(&target, body) {
         write_stderr_safe(&format!("Could not write local report: {e}\n"));
         return false;
     }
     true
-}
-
-fn load_exact_scenario_doc(
-    root: &Path,
-    test: &MatchedTest,
-    story_path: &str,
-) -> Option<ExactValue> {
-    let ReadStatus::Ok(raw_bytes) =
-        read_regular_bytes(root, test.path(), DEFAULT_MAX_FILE_BYTES, false)
-    else {
-        return None;
-    };
-    let raw_text = String::from_utf8(raw_bytes).ok()?;
-    let ReadStatus::Ok(story_bytes) =
-        read_regular_bytes(root, story_path, DEFAULT_MAX_FILE_BYTES, false)
-    else {
-        return None;
-    };
-    let story_text = String::from_utf8(story_bytes).ok()?;
-    if let Ok(parsed_val) = serde_json::from_str::<Value>(&raw_text) {
-        if !needs_scenario_compile(&parsed_val) {
-            if let Ok(exact) = parse_exact_json(&raw_text) {
-                return Some(exact);
-            }
-        }
-    }
-    let compiled =
-        compile_scenario_text(&raw_text, test.path(), Some(story_path), Some(&story_text)).ok()?;
-    if compiled.refusal().is_some() {
-        return None;
-    }
-    parse_exact_json(compiled.text()).ok()
 }
 
 fn build_story_entries_report(
@@ -698,13 +665,152 @@ fn build_story_entries_report(
     (ExactValue::Object(top), all_passed)
 }
 
+fn append_story_results(report: &mut ExactValue, plan: &StoryPlan<'_>) {
+    let ExactValue::Object(fields) = report else {
+        return;
+    };
+    let Some((_, ExactValue::Array(stories))) = fields.iter_mut().find(|(key, _)| key == "stories")
+    else {
+        return;
+    };
+    let mut results = RunResults::default();
+    let mut step_indices = HashMap::new();
+    for (path, file) in &plan.files {
+        let Some(doc) = file.exact_document() else {
+            continue;
+        };
+        for (index, step) in doc
+            .get("steps")
+            .and_then(ExactValue::as_array)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            if let Some(id) = step.get("step_id").and_then(ExactValue::as_str) {
+                step_indices.insert((path.clone(), id.to_string()), index);
+            }
+        }
+    }
+    for story in stories.iter_mut() {
+        let ExactValue::Object(story_fields) = story else {
+            continue;
+        };
+        let Some((_, ExactValue::Array(steps))) =
+            story_fields.iter_mut().find(|(key, _)| key == "steps")
+        else {
+            continue;
+        };
+        for step in steps {
+            let Some(path) = step
+                .get("scenario")
+                .and_then(ExactValue::as_str)
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let verdict = code_verdict(step.get("status"));
+            results
+                .files
+                .entry(path.clone())
+                .and_modify(|existing| {
+                    if verdict == Verdict::Failed
+                        || (*existing == Verdict::Passed && verdict == Verdict::Partial)
+                    {
+                        *existing = verdict;
+                    }
+                })
+                .or_insert(verdict);
+            let Some(step_index) = step
+                .get("step_id")
+                .and_then(ExactValue::as_str)
+                .and_then(|id| step_indices.get(&(path.clone(), id.to_string())))
+            else {
+                continue;
+            };
+            let Some(file) = plan.files.get(&path) else {
+                continue;
+            };
+            let ExactValue::Object(step_fields) = step else {
+                continue;
+            };
+            let Some((_, ExactValue::Array(checks))) =
+                step_fields.iter_mut().find(|(key, _)| key == "checks")
+            else {
+                continue;
+            };
+            for (index, check) in checks.iter_mut().enumerate() {
+                results.checks.insert(
+                    (path.clone(), *step_index, index),
+                    code_verdict(check.get("status")),
+                );
+                if let ExactValue::Object(check_fields) = check {
+                    if let Some((_, ExactValue::String(id))) = check_fields
+                        .iter_mut()
+                        .find(|(key, _)| key == "criterion_id")
+                    {
+                        if let Some(name) = file.names_by_id.get(id).filter(|_| !file.legacy()) {
+                            *id = name.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for result in summarize(&plan.reporting(), &results) {
+        if !plan.stories[&result.path]
+            .members
+            .iter()
+            .any(|path| !plan.files[path].legacy())
+        {
+            continue;
+        }
+        let Some(ExactValue::Object(story)) = stories
+            .iter_mut()
+            .find(|row| row.get("story").and_then(ExactValue::as_str) == Some(&result.path))
+        else {
+            continue;
+        };
+        if matches!(result.state, Verdict::Partial) {
+            if let Some((_, ExactValue::String(status))) = story
+                .iter_mut()
+                .find(|(key, value)| key == "status" && value.as_str() == Some("passed"))
+            {
+                *status = "partial".to_string();
+            }
+        }
+        story.push((
+            "criteria".to_string(),
+            ExactValue::from_serde(&serde_json::json!(result.criteria)),
+        ));
+    }
+}
+
+fn code_verdict(value: Option<&ExactValue>) -> Verdict {
+    match value.and_then(ExactValue::as_str) {
+        Some("passed") => Verdict::Passed,
+        Some("failed") => Verdict::Failed,
+        _ => Verdict::Partial,
+    }
+}
+
 pub fn execute_code_test_report(
     cwd: &Path,
     words: &[String],
     opts: &CodeTestOptions,
     env: &BTreeMap<String, String>,
 ) -> CodeTestExecution {
+    execute_code_test(cwd, words, opts, env, false)
+}
+
+fn execute_code_test(
+    cwd: &Path,
+    words: &[String],
+    opts: &CodeTestOptions,
+    env: &BTreeMap<String, String>,
+    record_verification: bool,
+) -> CodeTestExecution {
     let fail = |msg: String| CodeTestExecution {
+        legacy_criteria: false,
         exit: 2,
         report: None,
         runs: Vec::new(),
@@ -712,6 +818,7 @@ pub fn execute_code_test_report(
         root: None,
         found: None,
         selected: Vec::new(),
+        verification: None,
     };
 
     let Some(root) = git_root(cwd) else {
@@ -724,7 +831,8 @@ pub fn execute_code_test_report(
         .clone()
         .unwrap_or_else(|| real_root.clone());
 
-    let found = match discover_project(&real_root, words.is_empty()) {
+    let exclude_fixture_projects = words.is_empty();
+    let found = match discover_project(&real_root, exclude_fixture_projects) {
         Ok(f) => f,
         Err(err) => return fail(err.message().to_string()),
     };
@@ -800,6 +908,10 @@ pub fn execute_code_test_report(
         });
     }
 
+    let verification = (record_verification && !opts.dry && opts.implementation_root.is_none())
+        .then(|| {
+            VerificationRun::capture(&found, selection.selected(), true, exclude_fixture_projects)
+        });
     let commit = resolve_commit(&real_root, "HEAD");
     let dirty_out = run_direct_command(
         "git",
@@ -824,29 +936,14 @@ pub fn execute_code_test_report(
         load_code_config(&real_root, Some(found.visible_set()))
     };
 
-    let explicit_scenario_paths: HashSet<String> = normalized
-        .iter()
-        .map(|w| w.trim_start_matches("./").to_string())
-        .filter(|w| {
-            w.ends_with(".json") && selection.selected().iter().any(|t| t.path() == w.as_str())
-        })
-        .collect();
-    let mut selected_by_story: HashMap<String, Vec<String>> = HashMap::new();
-    for t in selection.selected() {
-        if let Some(sp) = t.story_path() {
-            selected_by_story
-                .entry(sp.to_string())
-                .or_default()
-                .push(t.path().to_string());
-        }
-    }
-
-    let authored = preflight_authored_suites(
+    let selected: Vec<_> = selection.selected().iter().collect();
+    let story_plan = plan_story_tests(
         &found,
-        selection.selected(),
-        |path| explicit_scenario_paths.contains(path),
-        true,
-        &mut pdd_core::discovery::preflight::PreflightCache::default(),
+        &selected,
+        PlanOptions {
+            include_documents: true,
+            explicit_file: matches!(normalized.as_slice(), [word] if word.ends_with(".json")),
+        },
     );
     let mut groups: BTreeMap<String, Vec<(Option<String>, ExactValue)>> = BTreeMap::new();
     for item in &missing {
@@ -867,37 +964,23 @@ pub fn execute_code_test_report(
             .unwrap_or_else(|| test.story().to_string());
         let steps_out = groups.entry(story.clone()).or_default();
 
-        if test.error().is_some() {
-            steps_out.push((
-                Some(test.path().to_string()),
-                unrun_step(test.path(), "Scenario is invalid or unavailable."),
-            ));
+        let Some(file) = story_plan.files.get(test.path()) else {
             continue;
-        }
-        let Some(story_path) = test.story_path() else {
+        };
+        let Some(doc) = file.exact_document() else {
+            let reason = file
+                .inspection
+                .refusals()
+                .first()
+                .map_or("Scenario is invalid or unavailable.", |problem| {
+                    problem.message()
+                });
             steps_out.push((
                 Some(test.path().to_string()),
-                unrun_step(test.path(), "Scenario is invalid or unavailable."),
+                unrun_step(test.path(), reason),
             ));
             continue;
         };
-
-        let Some(doc) = load_exact_scenario_doc(&real_root, test, story_path) else {
-            steps_out.push((
-                Some(test.path().to_string()),
-                unrun_step(test.path(), "Scenario is invalid or unavailable."),
-            ));
-            continue;
-        };
-
-        let story_criteria_list: Vec<String> =
-            match read_regular_bytes(&real_root, story_path, DEFAULT_MAX_FILE_BYTES, false) {
-                ReadStatus::Ok(b) => String::from_utf8(b)
-                    .ok()
-                    .map(|s| extract_story_criteria(Some(&s)))
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            };
 
         // Native-only check precedes general admission refusal (matches src/compiled-test.mjs).
         let mut native_reasons: Vec<String> = Vec::new();
@@ -936,140 +1019,19 @@ pub fn execute_code_test_report(
             continue;
         }
 
-        let authored_file = authored.files.get(test.path());
-        if let Some(problem) = authored_file.and_then(|refusals| {
-            refusals
-                .first()
-                .or_else(|| authored.stories.get(story_path))
-        }) {
+        if let Some(problem) = file.inspection.refusals().first() {
             steps_out.push((
                 Some(test.path().to_string()),
                 unrun_step(test.path(), problem.message()),
             ));
             continue;
         }
-
-        // Apply ordinary admission and sibling reconciliation to unscoped scenarios.
-        let mut preflight_refused = false;
-        if let Some(raw_doc_sp) = doc.get("story_path").and_then(ExactValue::as_str) {
-            if raw_doc_sp != story_path {
-                preflight_refused = true;
-            }
-        }
-        let mut doc_crit_texts: Vec<String> = doc
-            .get("criteria")
-            .and_then(ExactValue::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|c| c.get("text").and_then(ExactValue::as_str).map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut story_crit_sorted = story_criteria_list.clone();
-        doc_crit_texts.sort();
-        story_crit_sorted.sort();
-        if story_crit_sorted.is_empty() || doc_crit_texts != story_crit_sorted {
-            preflight_refused = true;
-        }
-        if authored_file.is_none() && !preflight_refused {
-            let (refusals, _warns) = pdd_core::discovery::preflight_test_problems_with_options(
-                &found, test, true, false,
-            );
-            if !refusals.is_empty() {
-                preflight_refused = true;
-            }
-        }
-        if authored_file.is_none() && preflight_refused {
+        if let Some(problem) = story_plan.coverage_problem(&story) {
             steps_out.push((
                 Some(test.path().to_string()),
-                unrun_step(test.path(), "Scenario is invalid or unavailable."),
+                unrun_step(test.path(), problem.message()),
             ));
             continue;
-        }
-
-        // Check criterion coverage (including targeted sibling slice support).
-        let is_targeted_slice = authored_file.is_none()
-            && explicit_scenario_paths.contains(test.path())
-            && selected_by_story
-                .get(story_path)
-                .is_some_and(|list| list.len() == 1);
-        let mut sibling_coverage_valid = false;
-        if is_targeted_slice {
-            let siblings: Vec<&MatchedTest> = found
-                .tests()
-                .iter()
-                .filter(|t| t.story_path() == Some(story_path) && t.path() != test.path())
-                .collect();
-            if !siblings.is_empty() {
-                let mut sibling_covered: Vec<String> = Vec::new();
-                for sib in &siblings {
-                    if let Some(sdoc) = sib.doc() {
-                        sibling_covered.extend(scenario_checked_criterion_ids(sdoc));
-                    }
-                }
-                let explicit_vec: Vec<String> = explicit_scenario_paths.iter().cloned().collect();
-                let own_ids: Vec<String> = test
-                    .doc()
-                    .map(|d| scenario_checked_criterion_ids(d).into_iter().collect())
-                    .unwrap_or_default();
-                let story_ids: Vec<String> = doc
-                    .get("criteria")
-                    .and_then(ExactValue::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|c| {
-                                c.get("id").and_then(ExactValue::as_str).map(String::from)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_else(|| {
-                        (1..=story_criteria_list.len())
-                            .map(|i| format!("AC{i}"))
-                            .collect()
-                    });
-                let cls = classify_targeted_scenario_criteria(
-                    &explicit_vec,
-                    test.path(),
-                    &story_ids,
-                    &own_ids,
-                    &sibling_covered,
-                );
-                sibling_coverage_valid = cls.can_pass_as_targeted_slice;
-            }
-        }
-
-        let covered: HashSet<String> = doc
-            .get("steps")
-            .and_then(ExactValue::as_array)
-            .unwrap_or(&[])
-            .iter()
-            .flat_map(|s| {
-                s.get("checks")
-                    .and_then(ExactValue::as_array)
-                    .unwrap_or(&[])
-                    .iter()
-            })
-            .filter_map(|c| {
-                c.get("criterion_id")
-                    .and_then(ExactValue::as_str)
-                    .map(String::from)
-            })
-            .collect();
-        let has_missing_crit = doc
-            .get("criteria")
-            .and_then(ExactValue::as_array)
-            .unwrap_or(&[])
-            .iter()
-            .any(|c| {
-                c.get("id")
-                    .and_then(ExactValue::as_str)
-                    .is_some_and(|id| !covered.contains(id))
-            });
-        if authored_file.is_none() && !sibling_coverage_valid && has_missing_crit {
-            steps_out.push((
-                Some(test.path().to_string()),
-                unrun_step(test.path(), "A Story criterion has no check."),
-            ));
         }
 
         let mut sessions: HashMap<String, ActiveSession> = HashMap::new();
@@ -1248,8 +1210,16 @@ pub fn execute_code_test_report(
         }
     }
 
-    let (report, all_passed) =
+    let (mut report, all_passed) =
         build_story_entries_report(commit.clone(), dirty, opts.ports.as_deref(), &groups);
+    append_story_results(&mut report, &story_plan);
+    let story_incomplete = story_plan.stories.iter().any(|(path, story)| {
+        story
+            .members
+            .iter()
+            .all(|member| story_plan.files[member].selected)
+            && story_plan.coverage_problem(path).is_some()
+    });
     let stories_arr = report
         .get("stories")
         .and_then(ExactValue::as_array)
@@ -1276,14 +1246,16 @@ pub fn execute_code_test_report(
                             })
                 })
         });
-    let exit = if all_passed {
+    let exit = if all_passed && !story_incomplete {
         0
     } else if none_ran {
         5
     } else {
         1
     };
+    let legacy_criteria = story_plan.migration_warning();
     CodeTestExecution {
+        legacy_criteria,
         exit,
         report: Some(report),
         runs,
@@ -1291,7 +1263,42 @@ pub fn execute_code_test_report(
         root: Some(real_root),
         found: Some(found),
         selected: selected_owned,
+        verification,
     }
+}
+
+fn checked_scenarios(report: &ExactValue) -> BTreeSet<String> {
+    let steps = report
+        .get("stories")
+        .and_then(ExactValue::as_array)
+        .unwrap_or(&[])
+        .iter()
+        .flat_map(|story| {
+            story
+                .get("steps")
+                .and_then(ExactValue::as_array)
+                .unwrap_or(&[])
+        });
+    let mut checked = BTreeSet::new();
+    let mut incomplete = BTreeSet::new();
+    for step in steps {
+        let Some(scenario) = step.get("scenario").and_then(ExactValue::as_str) else {
+            continue;
+        };
+        if step.get("status").and_then(ExactValue::as_str) != Some("passed") {
+            incomplete.insert(scenario);
+        } else if step
+            .get("checks")
+            .and_then(ExactValue::as_array)
+            .is_some_and(|checks| !checks.is_empty())
+        {
+            checked.insert(scenario);
+        }
+    }
+    checked
+        .difference(&incomplete)
+        .map(|path| (*path).to_string())
+        .collect()
 }
 
 pub fn run_compiled_test(
@@ -1321,7 +1328,7 @@ pub fn run_compiled_test_with_verbose(
     ports: Option<&str>,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    let exec = execute_code_test_report(
+    let exec = execute_code_test(
         cwd,
         words,
         &CodeTestOptions {
@@ -1329,10 +1336,14 @@ pub fn run_compiled_test_with_verbose(
             ..CodeTestOptions::default()
         },
         env,
+        true,
     );
     if let Some(err) = exec.error {
         write_stderr_safe(&format!("{err}\n"));
         return exec.exit;
+    }
+    if exec.legacy_criteria {
+        write_stderr_safe(&format!("Warning: {MIGRATION_WARNING}\n"));
     }
     let (Some(report), Some(repo_root)) = (exec.report, exec.root) else {
         write_stderr_safe("The code run did not produce a report.\n");
@@ -1344,6 +1355,11 @@ pub fn run_compiled_test_with_verbose(
         return 1;
     }
 
+    if exec.exit == 0 {
+        if let Some(verification) = exec.verification {
+            verification.save_passed(VerificationScope::Code, &checked_scenarios(&report));
+        }
+    }
     if json {
         let _ = write_stdout_epipe_safe(&format!("{}\n", stringify_exact_json(&report)));
     } else {
@@ -1485,4 +1501,139 @@ pub fn run_compiled_test_with_verbose(
     }
 
     exec.exit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact_json::parse_exact_json;
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    #[test]
+    fn checked_scenarios_exclude_skipped_steps_even_after_a_passing_check() {
+        let report = parse_exact_json(
+            r#"{"stories":[{"steps":[
+                {"scenario":"partial.json","status":"passed","checks":[{"status":"passed"}]},
+                {"scenario":"complete.json","status":"passed","checks":[]},
+                {"scenario":"complete.json","status":"passed","checks":[{"status":"passed"}]},
+                {"scenario":"unchecked.json","status":"passed","checks":[]},
+                {"scenario":"partial.json","status":"not run"}
+            ]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            checked_scenarios(&report),
+            BTreeSet::from(["complete.json".to_string()])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_simulation_overrides_array_and_object_are_accepted_while_nonempty_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::create_dir_all(root.join("user_stories")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+
+        let cli_bin = root.join("bin/echo-ok");
+        fs::write(&cli_bin, "#!/bin/sh\nprintf 'ok'\n").unwrap();
+        fs::set_permissions(&cli_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            root.join("pdd.json"),
+            serde_json::json!({
+                "code": {
+                    "commands": {
+                        "prompts/echo.prompt.md": cli_bin.to_string_lossy()
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("prompts/echo.prompt.md"),
+            "# Echo\n\nPrints ok to stdout.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("user_stories/echo.md"),
+            "# Echo\n\n## Acceptance criteria\n\n1. Prints ok.\n",
+        )
+        .unwrap();
+
+        let write_scenario = |overrides: Value| {
+            let scenario = serde_json::json!({
+                "schema_version": "prompt-runtime.program-scenario.v1",
+                "story_path": "user_stories/echo.md",
+                "criteria": [{ "id": "AC1", "text": "Prints ok." }],
+                "initial_world": {},
+                "steps": [{
+                    "step_id": "s1",
+                    "entry_path": "prompts/echo.prompt.md",
+                    "operation": "main",
+                    "input": { "argv": [] },
+                    "simulation_overrides": overrides,
+                    "checks": [{
+                        "criterion_id": "AC1",
+                        "target": "result",
+                        "path": "/stdout",
+                        "op": "equals",
+                        "value": "ok"
+                    }]
+                }]
+            });
+            fs::write(
+                root.join("tests/echo.json"),
+                serde_json::to_string_pretty(&scenario).unwrap(),
+            )
+            .unwrap();
+        };
+
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+
+        // Empty array `[]` must be accepted and pass.
+        write_scenario(serde_json::json!([]));
+        let res_arr = execute_code_test_report(root, &[], &CodeTestOptions::default(), &env);
+        assert_eq!(
+            res_arr.exit, 0,
+            "empty [] overrides failed: {:?}",
+            res_arr.report
+        );
+
+        // Empty object `{}` remains accepted and passes.
+        write_scenario(serde_json::json!({}));
+        let res_obj = execute_code_test_report(root, &[], &CodeTestOptions::default(), &env);
+        assert_eq!(
+            res_obj.exit, 0,
+            "empty {{}} overrides failed: {:?}",
+            res_obj.report
+        );
+
+        // Non-empty array is still refused cleanly.
+        write_scenario(serde_json::json!([{
+            "operation": "clock.now",
+            "criterion_id": "AC1",
+            "returns": { "now": 1 }
+        }]));
+        let res_nonempty = execute_code_test_report(root, &[], &CodeTestOptions::default(), &env);
+        assert_ne!(res_nonempty.exit, 0);
+        let report_text = stringify_exact_json(res_nonempty.report.as_ref().unwrap());
+        assert!(
+            report_text.contains("Step simulation overrides are not supported."),
+            "unexpected report: {report_text}"
+        );
+    }
 }

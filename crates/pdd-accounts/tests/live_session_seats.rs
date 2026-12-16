@@ -240,3 +240,51 @@ fn live_agy_lease_groups_report_live_seats_and_skip_invalidated_or_dead() {
     assert_eq!(agy, ["agy-live"]);
     assert!(!state.join("accounts-state.json").exists());
 }
+
+#[test]
+fn orphaned_claude_v2_replacement_is_not_attributed_to_the_previous_holder() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("claude-runtime");
+    let env = BTreeMap::from([
+        (
+            "PDD_STATE_DIR".to_string(),
+            tmp.path().join("state").display().to_string(),
+        ),
+        (
+            "PDD_CLAUDE_RUNTIME_ROOT".to_string(),
+            root.display().to_string(),
+        ),
+    ]);
+    let current = root.join(format!("pdd-claude-{}/v2", uid()));
+    let pids = current.join("pids");
+    fs::create_dir_all(&pids).unwrap();
+    fs::write(
+        current.join("lease.json"),
+        json!({
+            "lease_id": "lease-b", "account_id": "seat-b", "expires_at": FUTURE,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let holder = |pid: u32, lease_id: &str| {
+        let record = pids.join(pid.to_string());
+        fs::write(&record, json!({"pid":pid, "lease_id":lease_id}).to_string()).unwrap();
+        let lock = fs::File::create(record.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        lock
+    };
+    let previous = holder(std::process::id(), "lease-a");
+    let replacement = holder(std::process::id() + 1, "lease-b");
+    assert_eq!(
+        live_session_seats(&env, NOW)["claude"],
+        ["seat-b".to_string()].into()
+    );
+    drop(replacement);
+    assert!(!live_session_seats(&env, NOW).contains_key("claude"));
+    assert!(current.join("lease.json").exists());
+    drop(previous);
+}
+
+#[cfg(unix)]
+#[path = "support/codex_shared_lease_invalidation.rs"]
+mod codex_shared_lease_invalidation;

@@ -1,5 +1,9 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 use pdd_infra::glob_regex::sha256_hex;
-use pdd_infra::path::{is_canonical_repo_path, join_posix, posix_dirname};
+use pdd_infra::path::{
+    decode_uri_component_lossy, is_canonical_repo_path, join_posix, posix_dirname,
+};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
@@ -104,6 +108,7 @@ pub struct RelativeMarkdownLink {
     raw_target: String,
     target: String,
     canonical: bool,
+    image: bool,
     line: usize,
     in_dependencies: bool,
     in_caller_navigation: bool,
@@ -121,6 +126,10 @@ impl RelativeMarkdownLink {
 
     pub fn is_canonical(&self) -> bool {
         self.canonical
+    }
+
+    pub fn is_image(&self) -> bool {
+        self.image
     }
 
     pub fn line(&self) -> usize {
@@ -964,27 +973,6 @@ fn normalize_ref_label(text: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn decode_uri_component_lossy(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((hi << 4) | lo) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
-}
-
 pub fn strip_inline_code_spans_preserving_lines(prose_lines: &[NumberedLine]) -> Vec<NumberedLine> {
     static HEADING_RE: OnceLock<Regex> = OnceLock::new();
     let heading_re =
@@ -1117,7 +1105,7 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
     let base_dir = posix_dirname(prompt_path);
 
     let mut push_target =
-        |raw_target: &str, hash: &str, line_no: usize, in_d: bool, in_cn: bool| {
+        |raw_target: &str, hash: &str, line_no: usize, in_d: bool, in_cn: bool, image: bool| {
             let trimmed = raw_target
                 .trim()
                 .split('?')
@@ -1146,6 +1134,7 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
                         anchors: Vec::new(),
                         raw_target: trimmed.to_string(),
                         canonical: is_canonical_repo_path(&resolved),
+                        image,
                         target: resolved,
                         line: line_no,
                         in_dependencies: in_d,
@@ -1153,6 +1142,7 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
                     });
                     links.len() - 1
                 });
+            links[index].image &= image;
             if let Some(anchor) = anchor {
                 let anchors = &mut links[index].anchors;
                 if !anchors.contains(&anchor) {
@@ -1161,7 +1151,16 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
             }
         };
 
+    static DETAILS_CLOSE_RE: OnceLock<Regex> = OnceLock::new();
+    let details_close_re =
+        DETAILS_CLOSE_RE.get_or_init(|| Regex::new(r"(?i)^ {0,3}</details\s*>$").expect("re"));
+
     for item in &masked {
+        if details_close_re.is_match(item.text.trim_end()) {
+            in_deps = false;
+            in_caller_nav = false;
+            continue;
+        }
         if let Some(cap) = h2_re.captures(&item.text) {
             let title = cap[1].trim();
             in_deps = deps_re.is_match(title);
@@ -1182,14 +1181,28 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
                 .or_else(|| cap.get(4))
                 .map(|m| m.as_str())
                 .unwrap_or("");
-            push_target(target, hash, item.line_no, in_deps, in_caller_nav);
+            push_target(
+                target,
+                hash,
+                item.line_no,
+                in_deps,
+                in_caller_nav,
+                cap[0].starts_with('!'),
+            );
         }
         for cap in ref_use_re.captures_iter(&item.text) {
             let raw_lbl = if !cap[2].is_empty() { &cap[2] } else { &cap[1] };
             let label = normalize_ref_label(raw_lbl);
             if !label.is_empty() {
                 if let Some((target, hash)) = ref_map.get(&label) {
-                    push_target(target, hash, item.line_no, in_deps, in_caller_nav);
+                    push_target(
+                        target,
+                        hash,
+                        item.line_no,
+                        in_deps,
+                        in_caller_nav,
+                        cap[0].starts_with('!'),
+                    );
                 }
             }
         }

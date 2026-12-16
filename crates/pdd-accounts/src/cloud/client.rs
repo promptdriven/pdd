@@ -1,8 +1,10 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! PDD Cloud Accounts HTTP client, token/endpoint resolution, and machine identity.
 
 use super::classify::normalize_usage_percent_int;
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
-use pdd_infra::redact::{remember_secret, remember_secrets_from_json};
+use pdd_infra::redact::{redact_secrets, remember_secret, remember_secrets_from_json};
 use pdd_infra::subprocess::run_direct_command;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
@@ -16,7 +18,6 @@ const URI_COMPONENT_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'\'')
     .remove(b'(')
     .remove(b')');
-use reqwest::blocking::Client;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -417,6 +418,14 @@ pub fn cloud_accounts_request(
     path: &str,
     opts: &CloudRequestOptions<'_>,
 ) -> Result<Value, CloudAccountsError> {
+    cloud_accounts_request_with_status(method, path, opts).map(|(_, body)| body)
+}
+
+pub(crate) fn cloud_accounts_request_with_status(
+    method: &str,
+    path: &str,
+    opts: &CloudRequestOptions<'_>,
+) -> Result<(u16, Value), CloudAccountsError> {
     let upper_method = method.to_ascii_uppercase();
     let normalized_path = if path.starts_with('/') {
         path.to_string()
@@ -493,7 +502,7 @@ pub fn cloud_accounts_request(
             remaining_ms.max(1) as u64
         };
 
-        let client = Client::builder()
+        let client = pdd_infra::http::no_redirect_client_builder()
             .timeout(Duration::from_millis(attempt_limit))
             .no_proxy()
             .build()
@@ -515,6 +524,13 @@ pub fn cloud_accounts_request(
         let (status, body, retry_after, failure, error) = match req.send() {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                if resp.status().is_redirection() {
+                    return Err(CloudAccountsError::new(
+                        format!("Cloud Accounts {upper_method} {path} failed (HTTP {status})"),
+                        "http_error",
+                    )
+                    .with_status(status));
+                }
                 let ok = resp.status().is_success();
                 let retry_after = resp
                     .headers()
@@ -522,23 +538,34 @@ pub fn cloud_accounts_request(
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
                 let raw_text = resp.text().unwrap_or_default();
-                let parsed: Option<Value> = if raw_text.trim().is_empty() {
+                let detail = raw_text.trim();
+                let credentials_route_404 = status == 404
+                    && upper_method == "POST"
+                    && pathname_only.ends_with("/credentials");
+                let parsed: Option<Value> = if detail.is_empty() {
                     None
                 } else {
-                    serde_json::from_str(&raw_text).ok()
+                    serde_json::from_str(&raw_text).ok().or_else(|| {
+                        // Older gateways may return a plain-text 404 for the credentials route.
+                        (credentials_route_404
+                            && detail.len() <= 256
+                            && !detail.chars().any(char::is_control))
+                        .then(|| json!({"detail": detail}))
+                    })
                 };
                 if let Some(ref p) = parsed {
                     remember_lease_secrets(p);
                 }
                 if ok {
-                    return Ok(parsed.unwrap_or_else(|| json!({})));
+                    return Ok((status, parsed.unwrap_or_else(|| json!({}))));
                 }
                 let (code, message, payload) = extract_cloud_error_info(parsed.as_ref(), status);
                 let base_message =
                     format!("Cloud Accounts {upper_method} {path} failed ({status}): {message}");
                 let full_message = if status == 401 {
                     format!(
-                        "{base_message}\n{}",
+                        "{}\n{}",
+                        redact_secrets(&base_message, &[]),
                         format_unauthorized_hint(resolved_token.source)
                     )
                 } else {
@@ -546,7 +573,12 @@ pub fn cloud_accounts_request(
                 };
                 let error = CloudAccountsError::new(full_message, code)
                     .with_status(status)
-                    .with_payload(payload);
+                    // Flattening detail can hide conflicting top-level error fields.
+                    .with_payload(if credentials_route_404 {
+                        parsed.clone()
+                    } else {
+                        payload
+                    });
                 (Some(status), parsed, retry_after, None, error)
             }
             Err(err) => {
@@ -791,6 +823,35 @@ pub fn reset_cloud_account_usage(
         &format!("/v1/accounts/{}/reset", encode_path_segment(trimmed)),
         &CloudRequestOptions {
             body: Some(&body),
+            cwd,
+            env,
+            timeout_ms: effective_timeout,
+            max_retries: Some(0),
+            deadline_ms: None,
+        },
+    )
+}
+
+pub fn update_cloud_account_policy(
+    account_id: &str,
+    patch: &Value,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: i64,
+) -> Result<Value, CloudAccountsError> {
+    let trimmed = account_id.trim();
+    if trimmed.is_empty() {
+        return Err(CloudAccountsError::new(
+            "Account ID is required to update account policy.",
+            "invalid_argument",
+        ));
+    }
+    let effective_timeout = if timeout_ms > 0 { timeout_ms } else { 20_000 };
+    cloud_accounts_request(
+        "PATCH",
+        &format!("/v1/accounts/{}/policy", encode_path_segment(trimmed)),
+        &CloudRequestOptions {
+            body: Some(patch),
             cwd,
             env,
             timeout_ms: effective_timeout,

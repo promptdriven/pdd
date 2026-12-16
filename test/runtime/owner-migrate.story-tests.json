@@ -1,0 +1,81 @@
+{
+  "entry_path": "prompts/cli/owner-migrate.prompt.md",
+  "simulation": {
+    "repo.list": "world.read(/visible)",
+    "repo.read": "kv.get(/files, key=/path)",
+    "repo.write": "kv.put(/files, key=/path, value=/content)"
+  },
+  "initial_world": {
+    "visible": [
+      "user_stories/echo.md",
+      "tests/echo.json",
+      "prompts/echo.prompt.md"
+    ],
+    "files": {
+      "user_stories/echo.md": "# Echo\n\nAs a caller, I want to receive my label.\n\n## Acceptance criteria\n\n1. Return red.\n",
+      "tests/echo.json": "{\"entry_path\":\"prompts/echo.prompt.md\",\"steps\":[{\"id\":\"red\",\"op\":\"echo\",\"input\":{\"label\":\"red\"},\"checks\":{\"1\":[[\"result\",\"/label\",\"=\",\"red\"]]}}]}\n",
+      "prompts/echo.prompt.md": "# Echo\n\n### `echo`\n\nReturn the input label.\n"
+    }
+  },
+  "steps": [
+    {
+      "id": "convert-story",
+      "op": "main",
+      "input": {
+        "argv": []
+      },
+      "checks": {
+        "name-checks": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "world",
+            "/files/user_stories~1echo.md",
+            "=",
+            "# Echo\n\nAs a caller, I want to receive my label.\n\n## Acceptance criteria\n\n1. **return-red** Return red.\n"
+          ],
+          [
+            "world",
+            "/files/tests~1echo.json#json:/steps/0/checks/return-red",
+            "=",
+            [
+              [
+                "result",
+                "/label",
+                "=",
+                "red"
+              ]
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "id": "rerun-story",
+      "op": "main",
+      "input": {
+        "argv": []
+      },
+      "checks": {
+        "name-checks": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "repo.write",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

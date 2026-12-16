@@ -1,51 +1,210 @@
-# Host health check (`pdd doctor`)
+# Host setup, health check, and clean uninstall
 
-Own `src/setup/doctor.mjs` (Layer-1 `setup`), exporting `collectDoctorReport(options, ports)`, `formatDoctorReport(report, options)`, and `runDoctor(options, ports)`.
+Takes a person, or an AI agent acting for them, from a blank machine to a working coding agent in 6 guided steps, runs a fast read-only health check across the local `pdd` install, shell `PATH`, skills, agent MCP configs, and GitHub sign-in, and cleanly previews or removes PDD-managed files on uninstall.
 
-`pdd doctor [--json]` is a fast, universal, **100% read-only** host health check covering the running `pdd` CLI and Node.js runtime, competing `pdd` installs and login-subshell `PATH` parity, user agent skills, agent MCP configs, and GitHub CLI (`gh`) sign-in.
+A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prompt Interpreter access, or a coding agent, and an AI agent that only reads the steps left back to the person stops where the person needs help most. Installing what needs no person, listing exact commands that an agent can run with the person, keeping `pdd doctor` strictly read-only, and removing only PDD-managed files on uninstall keeps every machine clean and predictable.
 
-## Domain decisions
+**In short**
+- Starts when a person or an agent runs `pdd setup` to configure the machine, `pdd doctor` to inspect host health, or `pdd uninstall` to preview or remove PDD-managed files.
+- Limits: `pdd setup` runs 6 steps, `--yes` answers every machine setup question with or without a terminal, and setup never touches uninstalled agents; every `pdd doctor` probe finishes within 1,500 ms and writes zero files.
+- When it fails: `pdd setup` ends with a `Next` block of exact commands, which tells an AI agent to run them with the person, and the line `Setup incomplete: N steps left.`, and exits `1` only on config or I/O errors; `pdd doctor` reports the steps it can determine offline, exits `1` for actionable issues and `0` for advisories only; `pdd uninstall` returns `io_error` if cleanup cannot write or delete a managed path.
 
-- **100% read-only guarantee:** `collectDoctorReport` and `runDoctor` MUST NEVER create, write, modify, chmod, rename, or delete any file or directory in `$HOME`, `$PDD_STATE_DIR`, `cwd`, or the repository. Never invoke `gh` when neither `GH_TOKEN`/`GITHUB_TOKEN` nor a `hosts.yml` config file is present (to prevent `gh` from creating `$HOME/.local/state/gh`), and pass `GH_NO_UPDATE_NOTIFIER=1` whenever `gh` is invoked.
-- **Layer-1 `setup` purity:** import only Node stdlib, `src/shared/*`, `src/path-diagnostic.mjs`, and `src/setup/*` — zero imports from `core`, `autopilot`, `accounts`, or `cli`.
-- **Fail-safe host tolerance:** never crash on missing `/bin/zsh`, missing `/bin/bash`, missing `gh`, missing `$HOME` directories, unreadable files, 0-byte configs, malformed JSON/TOML, symlinks, or hanging child binaries. Bound every subprocess check to `<= 1500` ms (`probeTimeoutMs`, default `1500`) and never interpolate paths or user strings into shell command strings.
-- **Six diagnostic checks:**
-  1. **CLI & Node runtime (`runtime`):** read running `pdd` version from `packageRoot/package.json` (or the compiled native binary version), install kind, canonical binary path, `runtime_engine: 'rust'`, and Node.js version (`ports.nodeVersion ?? process.versions.node`). Report the Node.js version for information only: pdd runs as a native program, and an npm install already runs Node to start it, so no Node version is required. Status is `'ok'` when the `pdd` version is readable, else `'error'`.
-  2. **Project CLI version pin (`version_pin`):** read optional top-level `cli_version` (exact semver pin or comparator/caret/tilde range) and `min_cli_version` (minimum semver) from the nearest repository `pdd.json` (regular file only, read-only, never crashing on absent or invalid JSON). Compare against the running `pdd` version. Status is `'ok'` when no pin is declared or every declared constraint is satisfied (`version_drift: false`). When the running version violates a declared constraint, status is `'warn'` (`version_drift: true`, finding `code: 'cli-version-drift'`) with exact running vs expected versions and an upgrade/install remediation. When a declared constraint is malformed or non-string, status is `'warn'` (`version_drift: false`, finding `code: 'invalid-cli-version-constraint'`) with fix guidance.
-  3. **Installs & shell PATH (`installs`):** invoke [PATH & host install diagnostics](path-diagnostic.prompt.md) `diagnoseHostInstalls({ packageRoot, currentBin, cwd, env, home, checkLoginShells: true, probeTimeoutMs }, ports)`. Status is `'ok'` when `!diagnosis.hasConflict`, else `'warn'` (actionable issue) with one finding and safe cleanup command per duplicate install, PATH shadowing entry, login-shell split, and unscoped npm `"pdd"` conflict.
-  4. **Agent skills (`skills`):** inspect user skill folders read-only (when a valid absolute `$HOME` or explicit override exists): `~/.agents/skills` (required when Codex or Gemini CLI is detected), `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills`, respecting Claude Code plugin installs via `hasClaudePluginInstall`), `~/.gemini/skills` (required when Antigravity is detected, and audited whenever present), `~/.gemini/config/skills` (audited whenever present), and `~/.codex/skills` (plus `$CODEX_HOME/skills` when set and distinct). Detect current `pdd` skill, stale (`older` or `differs`) copies, missing primary copies, and any leftover retired PDD skill folders (`RETIRED_SKILL_NAMES`). Suggest `pdd setup` for marked/missing/marked-retired copies, `npx skills add promptdriven/pdd -g` for unmarked stale copies, and explicit manual removal for unmarked retired folders (never sending users into an unfixable `pdd setup` loop). Status is `'ok'` when at least one primary root (or Claude plugin) is current and zero stale, missing-required, or retired skills exist, else `'warn'`.
-  5. **Agent MCP config (`mcp`):** inspect detected Codex (`$CODEX_HOME/config.toml` / `~/.codex/config.toml`), Claude Code (`$CLAUDE_CONFIG_DIR/.claude.json` / `~/.claude.json`), Gemini (`~/.gemini/settings.json`, named `'Gemini'`), and Antigravity (`~/.gemini/config/mcp_config.json`) configs read-only (same detection rules, `CODEX_HOME`/`CLAUDE_CONFIG_DIR` resolution, and boundary-scoped symlink checks as [agent MCP setup](agent-mcp-setup.prompt.md)). Classify each detected agent as:
-     - `'ok'`: regular file, valid JSON/TOML, `pdd` MCP entry exists with a valid executable command (missing absolute `command` binary is `'stale'`) and resolves (via realpath / Volta shim / pnpm wrapper) to the current `pdd` install (or bare `pdd` only when `PATH` currently selects this `pdd` with zero install conflict).
-     - `'symlink'`: config file or parent within the agent boundary is a symlink (advisory — reported clearly, does not cause exit `1` on its own).
-     - `'missing'`: config file absent or missing the `pdd` MCP entry (actionable issue, fix: `pdd setup --yes`).
-     - `'stale'`: `pdd` MCP entry points to a different or missing `pdd` install or missing command binary (actionable issue, fix: `pdd setup --yes`).
-     - `'empty'`: config file is 0-byte, whitespace-only, or UTF-8 BOM-only JSON (actionable `'warn'`, `code: 'mcp-empty'`, fix: `pdd setup --yes`, aligned with [agent MCP setup](agent-mcp-setup.prompt.md) `#3646` — deduplicated with `'missing'` and never instructing manual editing or file deletion). Also strip a leading UTF-8 BOM before parsing non-empty JSON configs.
-     - `'malformed'` / `'unreadable'` / `'non-regular'`: parse error, I/O error, or non-regular file (actionable issue; `'non-regular'` recommends moving/removing the non-regular path before `pdd setup --yes`).
-     When zero supported agents are detected, status is `'ok'` with an empty `agents` array.
-  6. **GitHub CLI (`gh`):** read-only bounded check (`1500` ms, `maxBuffer: 65536`) for live previews and hosted runs (`pdd <PROMPT.md|STORY>`, `pdd test`). Recognizes `GH_TOKEN`/`GITHUB_TOKEN` without spawning `gh`; checks `gh` on `PATH` and `hosts.yml` (including `%APPDATA%\GitHub CLI\hosts.yml` on `win32`) before invoking `gh auth token` with `GH_NO_UPDATE_NOTIFIER=1`. Status is `'ok'` when authenticated (human line: `gh signed in (ready for live previews)`), else `'advisory'` (`method`: `'missing'`, `'signed-out'`, or `'timeout'`) with consistent remediation (`gh auth login` or install hint). Because local offline PDD works without `gh`, an unauthenticated `gh` is an advisory and never causes exit `1`.
-- **Exit code contract:**
-  - Exit `0`: all checks pass cleanly (advisories such as optional `gh` sign-in or intentional symlinked MCP config may still be shown).
-  - Exit `1`: one or more actionable problems are detected (unreadable CLI metadata, drifted or malformed `pdd.json` CLI version pin, duplicate/shadowed `pdd` installs, login-shell `PATH` split, unscoped npm `"pdd"`, missing/stale/retired agent skills, or missing/stale/0-byte/malformed/unreadable/non-regular MCP config).
-- **Output format:**
-  - Human output (`json: false`): concise ~10–15 line scannable summary (`✓` pass, `⚠` actionable problem, `–` advisory) using real singular/plural counts (`plural()`, e.g., `2 advisories`, `1 issue`), paths under `$HOME` (including `--prefix` paths in `fix:` lines) shortened to `~/...` without quoting `~`, repeated identical `fix:` lines per section deduplicated into one crisp fix line, and all untrusted config/path text sanitized against ANSI escapes and control characters/newlines. No ANSI escape codes. Written to `stdout` on both exit `0` and exit `1`.
-  - JSON output (`json: true`): pretty-printed `pdd.doctor.v1` JSON object with trailing newline written to `stdout` on both exit `0` and exit `1`.
+![Inputs, outputs and dependencies of cli/doctor](../../.pdd/cards/cli/doctor.prompt.svg)
 
-## Public contract
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
 
-- `collectDoctorReport({ cwd, env, packageRoot, home, probeTimeoutMs }, ports)` returns the `pdd.doctor.v1` report object:
-  - `schema_version`: `'pdd.doctor.v1'`
-  - `runtime_engine`: `'rust'`
-  - `ok`: boolean (`exit_code === 0`)
-  - `exit_code`: `0 | 1`
-  - `summary`: `{ issues: number, advisories: number }`
-  - `checks`: `{ runtime, version_pin, installs, skills, mcp, gh }` where `runtime` includes `runtime_engine: 'rust'` and `version_pin` reports `{ status, running_version, cli_version, min_cli_version, version_drift, message, remediation }`
-  - `findings`: array of `{ check, severity: 'error' | 'warn' | 'advisory', code, message, path: string | null, remediation: string | null }`
-  - `remediations`: deduplicated array of actionable remediation command strings
-- `formatDoctorReport(report, { home })` returns a newline-terminated plain-text summary string.
-- `runDoctor({ cwd, env, packageRoot, home, json = false, probeTimeoutMs }, ports)` collects the report, writes JSON or formatted text to `ports.stdout` when provided, and returns `{ exitCode, report, output }`.
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `run_setup` | `{ cwd, env, package_root?, current_bin?, yes: bool, update: bool, interactive: bool, skills_dir?, agents: text[], prompt_space: bool, stdin?: text }` | `{ exit_code: int, stdout: text }` | `io_error` | `skills-install.setup_skills`, `agent-mcp-setup.setup_agent_mcp`, `project-setup.apply_global_prompt_space_default`, `cloud_access.check`, `process.spawn`, `fs.read`, `fs.write` |
+| `check_setup_access` | `{ env }` | `{ status, stdout }` | — | `access.get` |
+| `collect_doctor_report` | `{ cwd, env, package_root?, home?, probe_timeout_ms? }` | [DoctorReport](../../contracts/setup.md#doctorreport) | — | `install-kind.classify_install_kind`, `path-diagnostic.diagnose_host_installs`, `skills-install.find_skills`, `agent-mcp-setup.plan_agent_mcp`, `fs.read`, `process.spawn` |
+| `format_doctor_report` | `{ report, home? }` | `{ text: text }` | — | — |
+| `run_doctor` | `{ cwd, env, package_root?, home?, json: bool }` | `{ exit_code: int, report, output: text }` | — | `doctor.collect_doctor_report`, `doctor.format_doctor_report` |
+| `run_uninstall` | `{ env, dry_run: bool, yes: bool }` | [UninstallPlan](../../contracts/setup.md#uninstallplan) | `io_error` | `fs.read`, `fs.write` |
+
+## External ports
+
+- `fs.read`
+- `fs.write`
+- `process.spawn`
+- `cloud_access.check`
+- `access.get`
 
 ## Dependencies
 
-- Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before changing this prompt.
-- Uses [PATH & host install diagnostics](path-diagnostic.prompt.md), [skills install](skills-install.prompt.md), [install kind](install-kind.prompt.md), `src/shared/package-root.mjs`, and `src/shared/toml/parse.js`.
-- Navigation only: [CLI](pdd-cli.prompt.md) dispatches `pdd doctor [--json]` to this module.
+- [Global installation kind and Volta detection](install-kind.prompt.md)
+- [PATH, multi-manager, and cross-shell install diagnostics](path-diagnostic.prompt.md)
+- [Global PDD skill installation and automatic sync](skills-install.prompt.md)
+- [Register PDD MCP tools with coding agents](agent-mcp-setup.prompt.md)
+- [Project setup and per-repo initialization](project-setup.prompt.md)
+- [DoctorReport](../../contracts/setup.md#doctorreport)
+- [UninstallPlan](../../contracts/setup.md#uninstallplan)
+- [PrerequisiteProbe](../../contracts/setup.md#prerequisiteprobe)
+- [PathDiagnostic](../../contracts/cli.md#pathdiagnostic)
+- [SkillRoot](../../contracts/setup.md#skillroot)
+- [McpRegistration](../../contracts/setup.md#mcpregistration)
+
+</details>
+
+## One machine from blank to ready
+
+Sam asks Codex to set up PDD on her new Ubuntu laptop, where she is not root. Codex runs `pdd setup --yes --agent codex,claude` without a terminal. Setup installs git, Node 22, and `gh` through `sudo -n`, installs both agents with `sudo npm i -g` because npm's global folder is `/usr`, installs the skills, and registers MCP. It cannot sign Sam in, so its `Next` block tells Codex to run the steps left with her, one at a time, starting with `1. Sign in to GitHub: gh auth login --web --git-protocol https --hostname github.com`. Codex runs it, shows Sam the one-time code and `https://github.com/login/device`, and waits while she enters it. Then it shows her the Terms of Service, asks her to agree, and only after she says yes runs `pdd request-access --accept-terms --use-case personal`. Before she signs in, `pdd doctor` writes nothing, lists the same steps, and exits `0`.
+
+## Six read-only diagnostic checks
+
+Every `pdd doctor` run is strictly read-only: it never creates, writes, changes permissions on, renames, or deletes any file in `$HOME`, `$PDD_STATE_DIR`, or `cwd`. **Each probe is capped at `1500` ms, never crashes on missing shells, missing `$HOME`, empty files, bad JSON or TOML, or symlinks, and never spawns `gh` unless `GH_TOKEN`, `GITHUB_TOKEN`, or a `hosts.yml` file already exists.**
+
+Always set `GH_NO_UPDATE_NOTIFIER=1` when probing `gh` so `gh` creates no state directories on disk.
+
+The six checks in `pdd.doctor.v1` are:
+
+1. `runtime`: running `pdd` version, install kind, canonical binary path, `runtime_engine: "rust"`, and informational Node version (`ok` when readable, else `error`).
+2. `version_pin`: compares the running `pdd` version against optional top-level `cli_version` and `min_cli_version` in the nearest regular `pdd.json` file, reporting `cli-version-drift` or `invalid-cli-version-constraint` as an actionable `warn`.
+3. `installs`: calls `diagnose_host_installs` with `check_login_shells: true`; `ok` when no conflict exists, else actionable `warn` with per-conflict cleanup commands.
+4. `skills`: inspects global skill roots read-only through `find_skills` (respecting Claude plugins), flagging missing primary, stale, or retired skills with exact fixes (`pdd setup` for marked copies, `npx skills add` for unmarked stale copies, manual removal for unmarked retired folders), and flagging installed PDD skills whose strict SemVer is strictly newer than the running CLI (inspecting both `.pdd-skill.json` and `SKILL.md` `pdd-skills:` frontmatter and using the newer SemVer so an older marker never masks newer frontmatter) with a deduplicated `skills-newer-than-cli` finding across roots per installed version (naming both versions) and fix `pdd update`.
+5. `mcp`: classifies each detected agent (`Codex`, `Claude Code`, `Gemini`, `Antigravity`) as `ok`, `symlink` (advisory only), `missing`, `stale`, `empty` (0-byte, whitespace, or BOM JSON pointing to `pdd setup --yes`), or `malformed`, `unreadable`, or `non-regular`.
+6. `gh`: checks `GH_TOKEN`, `GITHUB_TOKEN`, or bounded `gh auth token`. Missing or signed-out `gh` is strictly `advisory` because offline PDD works without `gh`, and its message says it is needed for Prompt Interpreter access.
+
+For example: Sam runs `pdd doctor` after updating `pdd`. Five checks pass, the skills check spots an outdated `/pdd` copy in `~/.codex/skills`, and `pdd doctor` prints a plain report with `~`-shortened paths, lists `fix: pdd setup`, and exits `1`. When the only findings are a missing `gh` sign-in and a symlinked Codex MCP file, both are advisories, so `summary.issues` is `0`, `ok` is `true`, and `pdd doctor` exits `0`.
+
+## Running setup, checks, formatting, and uninstalling
+
+### `run_setup`
+
+A person, or an AI agent acting for them, runs `pdd setup` and gets every step that needs no person done, then a short list of what is left.
+
+**Setup does every step that needs no person and never fakes one that does: it never signs in to GitHub, requests Prompt Interpreter access, or logs in to an agent account for anyone.**
+
+How setup asks depends on how it runs:
+
+- On a terminal outside CI without `--yes`, setup asks before each install, offers `gh auth login` and an access request, and asks before the Prompt Space default.
+- `--yes` answers yes to every machine setup question, with or without a terminal and also in CI. It installs missing prerequisites and the agents named with `--agent`, registers MCP, and turns on the Prompt Space default for detected agents even while access is unavailable. The repository offer stays its own question, so `--yes` never edits repository files.
+- Without a terminal and without `--yes`, setup installs nothing, skips MCP writes, and lists the commands instead.
+- `--agent` takes `codex`, `claude`, or `agy`, comma-separated or repeated (`--agent codex,claude`), and installs those agents when missing, in any mode. An unknown name exits `2` before any step runs.
+- `--prompt-space` applies or refreshes the Prompt Space default for detected agents without asking.
+- `PDD_SETUP_NO_INSTALL=1` turns off every package install, and the install commands appear in the `Next` block instead.
+- `--update` skips the wizard and only refreshes managed skills and already-registered stale MCP entries.
+- CI, EOF, and a closed stdin never leave a run waiting for an answer.
+
+Each install prints one status line and hides the package manager output. It prints `• Installing <tool>: <command>` with the plain command, sends all output to a log file, and prints `✓ <tool> installed` after it probes the tool again. On failure it prints `⚠ Could not install <tool> (log: <path>).` and `Run: <command>` with the exact copy-paste command. The commands follow these rules:
+
+- Root runs package managers directly. A non-root user runs them through `sudo`. On a terminal, setup first runs `sudo -v` once so the person can type a password. Without a terminal it uses `sudo -n`, which never waits for a password. Without `sudo`, it installs nothing that needs root and prints the command to run as root.
+- On Debian and Ubuntu, setup runs `apt-get update` before every install, uses NodeSource `setup_22.x` for Node 22, and adds the GitHub CLI apt repository when the distribution has no `gh` package. macOS uses Homebrew (`brew install git`, `brew install node`, `brew install gh`), and Windows uses winget.
+- Agents install with `npm i -g @openai/codex` and `npm i -g @anthropic-ai/claude-code`. A non-root user gets `sudo` only when npm's global folder is not writable, as with NodeSource Node in `/usr`. Antigravity has no command, so setup prints its download page `https://antigravity.google`.
+
+For example: Kai has NodeSource Node in `/usr`, his `sudo` needs a password, and his agent runs `pdd setup --yes --agent codex` without a terminal. `sudo -n` fails at once, nothing waits, and the `Next` block lists `Install Codex: sudo npm i -g @openai/codex`.
+
+The 6 steps run in this order:
+
+1. `Step 1/6 — Prerequisites` probes `git`, `Node.js >= 22.16.0`, and `gh` (`gh` is required for Prompt Interpreter access). On a terminal it asks `Install git now? [Y/n]`, `Install Node.js 22 now? [Y/n]` (`Upgrade to Node.js 22 now? [Y/n]` for an older Node), and `Install GitHub CLI (gh) now? [Y/n]`. `--yes` installs without asking. Setup probes each tool again at once, so later steps see it.
+2. `Step 2/6 — Prompt Interpreter access`: on a terminal, a signed-out `gh` gets `Sign in with gh auth login now? [Y/n]`. A signed-in run checks live access through `cloud_access.check`. The check returns the access status and the text for Step 2. When the service confirms that access needs a request, setup offers `Request Prompt Interpreter access now (or enter an invite code)? [Y/n]`. Declining the sign-in prints ``Skipped. Run `gh auth login`, then `pdd request-access`, to enable Prompt Interpreter access.`` With `--yes`, a signed-in run only reads the access status and never submits a request.
+3. `Step 3/6 — Coding agents` runs before skills and MCP. It checks `PATH` for `claude`, `codex`, `agy`, and `gemini` and prints `✓ Found <agents>.`. The file lookup through `fs.read` is how setup learns whether each executable is present. For example, with `PATH=/usr/bin`, a regular executable file at `/usr/bin/codex` means Codex is detected. With explicit `--agent` picks, setup skips the agent menu. Otherwise, on a terminal it asks `No coding agent CLI found. Install one now? [Y/n]`, or `Install another coding agent? [y/N]` when one is found, then shows a menu with fixed numbers: `1) Codex`, `2) Claude Code`, `3) Antigravity`, with `(installed)` after installed agents. The answer takes several picks (`1,2`, `1 2`, names such as `codex`, or `all`). Enter skips. Anything else prints the valid choices and asks again. Detected agents refresh before Step 4.
+4. `Step 4/6 — PDD Cloud accounts`: until access is active, it prints one line, `PDD Cloud accounts: available once Prompt Interpreter access is active`. When access is active, it walks only installed providers in `codex`, `claude`, `agy` order. A provider with accounts prints `✓ <Provider>: N account(s) connected (auto-rotate: on)` and offers `Add another <Provider> account? [y/N]`. Others get `1) Add my <Provider> account now`, `2) Accept a team share code`, or `3) Skip for now`. Auto-rotation stays on. Without a terminal, or with `--yes`, it only prints counts and the `pdd accounts add --provider <p>` command.
+5. `Step 5/6 — Skills, MCP & Prompt Space default` first says where the skills go (`Installing /pdd and /autopilot skills to ~/.agents/skills`, plus `~/.claude/skills` only when Claude Code is detected or already owns skills). It then installs them, registers `pdd mcp` only for detected agents, and pre-stages `@promptdriven/runtime-client` when Node >= 22.16.0 is available. Last comes the Prompt Space default for detected agents.
+6. `Step 6/6` ends every normal run, as described below.
+
+Setup writes the Prompt Space default for detected agents at any access status, including signed out, rejected, and offline. On a terminal it asks `Start in Prompt Space by default in <Agent(s)>? [Y/n]`. Enter or `y` writes the notes. `--yes` and `--prompt-space` write them without asking. A non-interactive run without either flag prints `Turn on the Prompt Space default with` followed by `pdd setup --prompt-space`.
+
+An interactive decision to decline the MCP registration preview leaves the Prompt Space question available for the same detected agents.
+
+Writing inserts or updates the managed `<!-- pdd:start -->...<!-- pdd:end -->` block only for detected agents (`~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`) and keeps the person's own text. For example, an offline run with Codex detected prints `Updated Prompt Space instructions in ~/.codex/AGENTS.md.` after writing there. A file error names that file, explains the fix, and sets exit code `1`. Successful writes to the other targets still appear.
+
+Every normal run ends by saying how to start and what is left. Step 6 never dumps CLI subcommands (`pdd draw`, `pdd lint`, `pdd test`, `pdd run`) and never just says to run `pdd setup` again.
+
+When a step is left, setup prints `Step 6/6 — Next` and a `Start:` line that names the installed agent commands (``Start: open a project folder and run `codex` or `claude`.``). Three lines for an AI agent follow, word for word:
+
+```text
+  If you are an AI agent: run each step below now, one at a time, with the person.
+  Show them every code and link as soon as it appears, and wait until each step finishes.
+  A step that waits for the person keeps running, so run it in the background and read its output.
+```
+
+An agent that only reads the list back stops at the first step that needs the person, so the block asks it to do the steps with them. Each step is an exact command that also works from an agent's shell without a terminal, unless its note starts with `Needs a terminal`. A step where the person must act while it runs has one note line under it, lined up with `<what>`.
+
+Then come `Steps left, in order:` and numbered `<what>: <command>` lines in this order:
+
+1. each missing prerequisite with its exact install command, such as `Install git: sudo apt-get update && sudo apt-get install -y git`
+2. coding agents: the failed command, such as `Install Codex: sudo npm i -g @openai/codex`; `Install Codex and Claude Code: pdd setup --yes --agent codex,claude` when no coding agent is installed; or `Install Claude Code (recommended): pdd setup --yes --agent claude` (or `Install Codex (recommended): pdd setup --yes --agent codex`) when only the other one is missing
+3. `Sign in to GitHub: gh auth login --web --git-protocol https --hostname github.com` with the note `Open https://github.com/login/device and enter the code it prints.`
+4. Prompt Interpreter access: `Request Prompt Interpreter access` with the Terms question and the command after it, as described below; or `Check approval: pdd request-access --status` while pending or offline, including after `Couldn't check your access (no connection).`; or `Update your access request` with the same two lines when not approved
+5. `Register PDD MCP tools: pdd setup --yes` when a run without a terminal skipped them
+6. `Update pdd CLI: pdd update` when installed PDD skills are strictly newer than the running CLI
+7. `Stage the runtime client: pdd update` when pre-staging failed although Node is ready
+8. `Add a PDD Cloud account for pdd <p> (recommended, after approval): <command>` for each installed provider without an account, in `codex`, `claude`, `agy` order:
+   - Codex: `pdd accounts add --provider codex --device-auth` with the note `Needs a terminal: open https://auth.openai.com/codex/device and enter the code it prints.`
+   - Claude: `pdd accounts add --provider claude` with the note `Needs a terminal: open the link it prints, sign in, and paste the code back.`
+   - Antigravity: `pdd accounts add --provider agy`
+
+The flags keep each command free of terminal questions: `--web` makes `gh` print its code at once, and `--accept-terms` with a use case lets `pdd request-access` submit without asking. Account logins show their link and code only on a terminal, so those steps say `Needs a terminal`.
+
+The access request accepts the Terms of Service, so the person must agree before anyone runs it. Its step prints `<what>` alone, with no command on that line. Two lines follow, lined up with `<what>`: `Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.` and `Only after they say yes, run: pdd request-access --accept-terms --use-case personal`. The block never shows that command before the question.
+
+Every numbered step counts, the recommended ones too, because a fully set up machine has Prompt Interpreter access, Codex and Claude Code, a PDD Cloud account for each installed provider, and the Prompt Space default. When a numbered step remains, the last line is `Setup incomplete: N steps left.` (`1 step left.` for one step).
+
+For example: after `pdd setup --yes --agent codex` on a blank machine, the block lists `1. Install Claude Code (recommended): pdd setup --yes --agent claude`, the GitHub sign-in, the access request, and `4. Add a PDD Cloud account for pdd codex (recommended, after approval): pdd accounts add --provider codex --device-auth`, then ends with `Setup incomplete: 4 steps left.`
+
+When no step is left, the notes were applied, and no file operation failed, setup prints `Step 6/6 — Ready!`, the `Start:` line (adding `pdd codex`, `pdd claude`, or `pdd agy` for PDD Cloud accounts), `Describe what you want to build — your agent will build and run it live in Prompt Space first.`, a pointer to `pdd init` and `pdd help`, and the last line `Setup complete.`
+
+The `Next` block omits `Start agents in Prompt Space (after access is approved)`. When the person skips the notes and no numbered step remains, the last line is `Setup incomplete: Prompt Space notes were skipped.` Setup omits the ready message and the promise to start in Prompt Space.
+
+Setup exits `0` when it finished its own work, even with steps left for the person. An agent reads the last line to tell `Setup complete.` from a status beginning with `Setup incomplete:`.
+
+It says no when:
+
+- reading or writing a skill root, MCP config, or global instruction file fails → `io_error`
+
+For example: Alex runs `pdd setup` on a clean Linux container with only `codex` installed and Prompt Interpreter access active. Setup installs skills only to `~/.agents/skills`, offers MCP only for `~/.codex/config.toml`, writes `~/.codex/AGENTS.md` when confirmed, and creates neither `~/.claude/skills` nor `~/.claude.json`. Its `Next` block lists `Install Claude Code (recommended): pdd setup --yes --agent claude` and the Codex account step, without dumping `pdd draw` or `pdd lint`.
+
+### `check_setup_access`
+
+**When a signed-in person runs setup and the service is unreachable, setup retries the status check before asking them to check again later.** This policy is used by `cloud_access.check` in Step 2. It makes up to `3` GET attempts to `/v1/accounts/request-access` with `20` seconds per attempt. The `access.get` port takes `{ timeout_seconds: 20 }` and reports `{ status }`, using `offline` for a connection or timeout error. An HTTP response or invalid response ends the retry loop and keeps its own error message. Setup never retries the access request submission. Standalone `pdd request-access` and `pdd request-access --status` keep their existing behavior.
+
+For example, a timeout followed by an approved response returns `approved` after two attempts and prints `Prompt Interpreter access active.`. Three connection failures return `offline` and print `Couldn't check your access (no connection).` followed by guidance to run `pdd request-access --status`. A response with `rejected` prints `Prompt Interpreter access: not approved.` and keeps the guidance to update the request.
+
+### `collect_doctor_report`
+
+Runs all six read-only host checks and returns a structured `pdd.doctor.v1` [DoctorReport](../../contracts/setup.md#doctorreport). **The report sets `ok: true` and `exit_code: 0` whenever `summary.issues` is `0`, even if advisories exist.**
+
+When GitHub is signed in and cloud access is unverified, the cloud access advisory points to `pdd request-access --status`. The advisory sits outside the numbered Next steps. Setup can put the same command in Next after a live check fails or reports a pending request.
+
+Populates `ok`, `exit_code`, `summary: { issues, advisories }`, `checks`, `findings`, deduplicated `remediations`, and `next_steps`.
+
+The offline cloud-access check reports `enrolled_accounts` as the number of distinct supported providers recorded in `accounts-state.json`. The file holds a provider list and up to one active selection per provider. An active seat with a nonempty `account_id` counts for its provider, even when the provider list omits it. The account steps use the same local provider list. For example, local Codex and Claude records yield `2`, even if Codex appears in both the provider list and the active selection or the Cloud pool holds several Codex seats.
+
+`next_steps` uses the same `<what>` and `<command>` text and order as the setup `Next` block, limited to what a read-only, offline check can see:
+
+1. missing `git`, an old or missing Node.js, and missing `gh`, each with its install command
+2. the coding agent install step, as in setup, when Codex or Claude Code is not detected
+3. the GitHub sign-in and the access request, with their notes, when `gh` is not signed in. The access request has `ask_first: true`, so an agent that reads the JSON also asks the person before it runs the command.
+4. the account step, as in setup, for each installed provider that the local PDD Cloud state (`accounts-state.json`) does not list
+
+For example: on a machine with `codex`, Node 22, `git`, and a signed-out `gh`, `next_steps` holds the Claude Code install, `gh auth login --web --git-protocol https --hostname github.com`, `pdd request-access --accept-terms --use-case personal`, and the Codex account step, the same four steps `pdd setup` lists.
+
+### `format_doctor_report`
+
+Turns a [DoctorReport](../../contracts/setup.md#doctorreport) into clean plain terminal text. **Output contains zero ANSI escape sequences, shortens home directory prefixes to `~`, sanitizes untrusted file text, and deduplicates `fix:` lines.**
+
+When `next_steps` is not empty, the text ends with `Next:`, the same three lines for an AI agent as setup, the numbered `<what>: <command>` lines with their notes, and `Setup incomplete: N steps left.` as the last line, so `pdd setup` and `pdd doctor` end the same way. The report never calls a machine healthy while steps are left. With no issue and no step, the last line is `Healthy: no actionable issues found.`. With issues, `Found N actionable issues.` comes before any `Next:` block. With steps left and no issue, `Setup incomplete: N steps left.` is the only status line.
+
+For example: two skill roots both suggest `pdd setup`. `format_doctor_report` prints `fix: pdd setup` once instead of repeating it.
+
+### `run_doctor`
+
+Collects the diagnostic report, renders plain text or `pdd.doctor.v1` JSON to `stdout`, and returns `{ exit_code, report, output }`. **Both exit `0` (healthy) and exit `1` (actionable issues) write the complete report to `stdout`, while invalid arguments exit `2`.**
+
+### `run_uninstall`
+
+Previews and cleans up PDD-managed skill folders, PDD MCP server entries, managed runtime-client cache, local PDD state directories, and legacy shell auto-switch blocks. **Unrelated user skills, other MCP servers, developer Git checkouts, personal `~/.claude` or `~/.codex` data, and repository files are never touched.**
+
+The managed runtime-client cache includes every embedded runner asset, including `hosted-context.mjs`. The cleanup preserves unrelated files inside the runner cache.
+
+When `dry_run` is `true`, it returns the full [UninstallPlan](../../contracts/setup.md#uninstallplan) without modifying or deleting anything.
+
+It says no when:
+
+- reading or deleting a managed path fails with a filesystem error → `io_error`
+
+For example: Sam runs `pdd uninstall --dry-run`. She sees the exact PDD skill folders and MCP blocks slated for removal, her own custom skill in `~/.codex/skills/my-helper` is listed as skipped, and zero files change on disk.

@@ -1,29 +1,137 @@
 # Project setup and per-repo initialization
 
-Own `crates/pdd-setup/src/project.rs`. This module plans and applies repository instructions for explicit `pdd init` and the separately confirmed repository step in [CLI setup](pdd-cli.prompt.md#setup-init-status-and-update).
+Plans, previews, and writes the managed Prompt Space instruction block in repository `AGENTS.md` (and `CLAUDE.md` when present or Claude Code is detected) or user-global agent instruction files, updates `.gitattributes` for generated prompt cards, and detects the repository's language and test command.
 
-## Domain decisions
+Coding agents follow Prompt Space rules only when their repository or global instruction files say so. Checking symlinks, markers, and concurrent edits before writing ensures PDD never damages existing instructions, preserves the root `.gitignore`, and never copies skills into a repository.
 
-- **Canonical four-line block (`PDD_BLOCK`):**
-  - Line 1 is `<!-- pdd:start -->`.
-  - Line 2 applies in ordinary coding-agent chats. For new features and behavior changes, start in Prompt Space by authoring or updating the owning English `.prompt.md` and Story cases. Run `pdd lint` and the applicable prompt checks or preview, then show the results and wait for the user's approval before writing implementation code. If the checks fail or are unavailable, stop and report what is blocked unless the user explicitly opts out.
-  - Line 3 moves approved work into Code Space and requires verifying the implementation against the same Story cases and repository checks. It points to the installed `pdd` skill as the canonical workflow, naming `$pdd` in Codex and `/pdd` in Claude Code, Gemini, and Antigravity.
-  - Line 4 is `<!-- pdd:end -->`.
-- **Repository root and files:** Resolve the Git worktree root, including when invoked from a subdirectory. Explicit `pdd init` falls back to the invocation directory outside Git. Plan `AGENTS.md` on every invocation and `CLAUDE.md` when it already exists or Claude Code is detected. Detect Claude Code from its executable on PATH, its user configuration JSON, settings, or plugins, honoring a nonempty `CLAUDE_CONFIG_DIR`. A skills folder alone does not count.
-- **Validation before writes:** Inspect entries without following symlinks initially. An instruction symlink must resolve to a regular file inside the project root. Preserve the symlink and update the resolved file. Deduplicate physical targets by canonical path. A broken or out-of-root symlink, non-regular or unreadable target, or malformed marker block prevents all instruction writes. Name the offending file and include the invariant, fix, and `pdd init` rerun command for unsafe targets and malformed markers.
-- **Preserve user content:** Append the managed block with a blank line of separation when there are no markers. Replace the managed span in place when there is exactly one start line followed by exactly one end line. Preserve bytes outside that span and use CRLF for the block when the file contains CRLF, LF otherwise. A byte-for-byte match yields no write. Write changed files atomically through sibling temporary files, preserving existing permissions and using mode `0644` for new files.
-- **Read-only preview:** Plan the same edits as init before making any writes. Expose only files with byte changes, in target order, with each target marked Create or Update. Show the actual file when a symlink resolves to a different in-repo path. Revalidate the plan after consent and refuse to write if the previewed inputs or targets have changed.
-- **Scope:** Init writes only the planned instruction files. It detects language and test command but does not create `pdd.json`, edit root `.gitignore`, install skills, or configure MCP.
+**In short**
+- Starts when a person runs `pdd init`, confirms the interactive repository step in `pdd setup`, or turns on the global Prompt Space default in `pdd setup` Step 5 (at any access status).
+- Limits: edits only the `<!-- pdd:start -->` to `<!-- pdd:end -->` span in regular files (new files use mode `0644`) and marks `.pdd/cards/**` and `*.prompt.svg` as generated in `.gitattributes`.
+- When it says no: unsafe targets, malformed markers, or concurrent edits after preview stop repository writes. A global file error leaves other agent files eligible for updates.
 
-## Public contract
+![Inputs, outputs and dependencies of cli/project-setup](../../.pdd/cards/cli/project-setup.prompt.svg)
 
-- `PDD_BLOCK: &str` contains the four marked lines without a trailing newline.
-- `detect_project_stack(root: &Path) -> ProjectStack` returns optional string fields `language` and `test_command`. Inspect Node, Python, Go, Rust, Ruby, Maven, and Gradle manifests in that order. For Node, check TypeScript configuration and select pnpm, Yarn, Bun, or npm from the lockfiles. Omit the test command when the test script is blank or contains the npm placeholder.
-- `setup_project_with_env(cwd: &Path, env: &BTreeMap<String, String>) -> Result<SetupProjectOutcome, String>` applies the instruction plan at `cwd`. The outcome contains `file: PathBuf` (the first target), `files: Vec<PathBuf>` (all targets), `updated_files: Vec<PathBuf>` (written targets), and `changed: bool` (whether any target was written).
-- `init_project_with_env(cwd: &Path, env: &BTreeMap<String, String>) -> Result<InitProjectOutcome, String>` adds `root: PathBuf`, `in_git: bool`, and the optional stack fields to the same result fields. `setup_project(cwd)` and `init_project(cwd)` supply the current process environment to their respective operations.
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `detect_project_stack` | `{ root: text }` | `{ language?: text, test_command?: text }` | — | `fs.read` |
+| `plan_project_setup` | `{ cwd: text, env }` | [SetupPlan](../../contracts/setup.md#setupplan) | `unsafe_target`, `malformed_markers` | `git.root`, `fs.read`, `skills-install.has_claude_plugin_install` |
+| `setup_project_with_env` | `{ cwd: text, env }` | [RepoInstructionBlock](../../contracts/setup.md#repoinstructionblock) | `unsafe_target`, `malformed_markers`, `plan_drifted` | `git.root`, `fs.read`, `fs.write` |
+| `init_project_with_env` | `{ cwd: text, env }` | `{ root, in_git: bool, language?, test_command?, file, files, updated_files, changed: bool }` | `unsafe_target`, `malformed_markers` | `git.root`, `fs.read`, `fs.write` |
+| `global_prompt_space_targets` | `{ home: text, env, detected_agents: text[] }` | `{ paths: text[] }` | — | — |
+| `apply_global_prompt_space_default` | `{ home: text, env, detected_agents: text[] }` | [GlobalInstructionOutcome](../../contracts/setup.md#globalinstructionoutcome) | — | `project-setup.global_prompt_space_targets`, `fs.read`, `fs.write` |
+
+## External ports
+
+- `git.root`
+- `fs.read`
+- `fs.write`
 
 ## Dependencies
 
-- Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before changing this prompt.
-- Follow the [public boundary](public-boundary.prompt.md).
-- Use `pdd_infra::git::git_root` for worktree discovery, `pdd_infra::fs_safe` for JSON and file-mode handling, and [skills installation](skills-install.prompt.md) for executable detection.
+- [Repository test command detection](prove.prompt.md#detect_repo_test_command)
+
+- [Global PDD skill installation and automatic sync](skills-install.prompt.md)
+- [RepoInstructionBlock](../../contracts/setup.md#repoinstructionblock)
+- [SetupPlan](../../contracts/setup.md#setupplan)
+- [GlobalInstructionOutcome](../../contracts/setup.md#globalinstructionoutcome)
+
+</details>
+
+## Initializing a repository with Nora
+
+Nora runs `pdd init` inside her TypeScript repository `~/work/billing` on a laptop with Claude Code installed. The module finds the Git worktree root, detects `typescript` and `pnpm test`, and targets both `AGENTS.md` and `CLAUDE.md`. Because `AGENTS.md` already has team rules with `LF` endings, it appends one blank line followed by the 4-line `<!-- pdd:start -->` block without disturbing any existing line. It creates `CLAUDE.md` with mode `0644`, marks `.pdd/cards/**` and `*.prompt.svg` as generated in `.gitattributes`, and leaves the root `.gitignore` and global skills untouched. Running `pdd init` a second time matches byte for byte and writes nothing.
+
+## The Prompt Space instruction block and target safety
+
+**Every repository write touches only regular files inside the resolved project root and never creates `pdd.json`, edits the root `.gitignore`, installs skills, or edits MCP config.**
+
+The canonical instruction block (`PDD_BLOCK`, shared between `pdd init` and the global Prompt Space default in `pdd setup`) contains:
+
+1. `<!-- pdd:start -->`
+2. `Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.`
+3. `Author or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.`
+4. `If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.`
+5. `Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).`
+6. `<!-- pdd:end -->`
+
+Target resolution always picks the Git worktree root (falling back to `cwd` outside Git for explicit `pdd init`). It always targets `AGENTS.md`, and also targets `CLAUDE.md` when `CLAUDE.md` already exists or Claude Code is detected via `claude` on `PATH`, user config JSON, settings, or `skills-install.has_claude_plugin_install` (honoring `CLAUDE_CONFIG_DIR`; a bare skills folder alone does not count). Physical targets are deduplicated by canonical path so a symlink `CLAUDE.md -> AGENTS.md` is updated once.
+
+Targets are inspected before following symlinks. An in-repo symlink is accepted only when it resolves to a regular file inside the project root, preserving the symlink and updating its resolved file. Appending inserts one separating blank line when markers are absent; updating replaces strictly the single `start..end` span in place, keeping surrounding text, existing `CRLF` or `LF` line endings, and file mode (`0644` for new files). Doing it twice changes nothing when bytes already match.
+
+## Detecting stack, planning, and applying
+
+### `detect_project_stack`
+
+Inspects repository manifests in fixed priority order and returns the detected language and test command, or empty values when none match.
+
+It checks manifests in order: Node (`package.json`, distinguishing TypeScript and pnpm, Yarn, Bun, or npm lockfiles, and ignoring blank or default placeholder test scripts), Python, Go, Rust, Ruby, Maven, and Gradle. **Language reporting uses the first matching manifest. Test command detection shares the same rules as branch verification.** For example: a repository with `package.json`, `tsconfig.json`, `pnpm-lock.yaml`, and a real `scripts.test` returns `{ language: "typescript", test_command: "pnpm test" }`.
+
+### `plan_project_setup`
+
+Builds a read-only preview listing each repo-relative target that will actually change, labeled `Create` or `Update`.
+
+When all planned files already carry the exact canonical block, the change list is empty. **Every symlink and marker check runs during planning so unsafe files fail before any prompt or write.** For example: if `AGENTS.md` has `<!-- pdd:start -->` with no closing `<!-- pdd:end -->`, planning says no with `malformed_markers` naming `AGENTS.md` and `pdd init`.
+
+It says no when:
+
+- a target is a broken symlink, points outside the project root, or is not a regular file → `unsafe_target`
+- a target contains unpaired, nested, or duplicate `<!-- pdd:start -->` / `<!-- pdd:end -->` markers → `malformed_markers`
+
+### `setup_project_with_env`
+
+Applies a previewed interactive `pdd setup` repository plan atomically after re-checking that no file changed while the person answered the prompt.
+
+**If any planned target changed on disk between preview and confirmation, it aborts without writing so concurrent edits are never overwritten.** For example: if Nora edits `AGENTS.md` in another window before pressing Enter on `Apply repository setup? [Y/n]`, it says no with `plan_drifted`.
+
+It says no when:
+
+- a target fails symlink or regular-file checks → `unsafe_target`
+- a target contains malformed markers → `malformed_markers`
+- a target's content changed after the preview was computed → `plan_drifted`
+
+### `init_project_with_env`
+
+Applies the canonical repository instruction block and `.gitattributes` rule directly for `pdd init`, returning worktree status, detected stack, and written files.
+
+`.gitattributes` gets `.pdd/cards/** linguist-generated=true eol=lf` and `*.prompt.svg linguist-generated=true eol=lf` when their respective generated rules are absent. Existing rules stay in place.
+
+`pdd init` upgrades an existing generated `.pdd/.gitignore` that contains just `*`, or `*`, `!/cards/` and `!/cards/**`, or the earlier cards-and-records form. It recognizes and preserves LF or CRLF. The updated rules are `*`, `!/cards/`, `!/cards/**`, `!/records/`, `!/records/**`, `!/live-test.md` and `!.gitignore`, in that order. A missing file stays absent. A customized file stays untouched, and the command prints `Warning: .pdd/.gitignore has custom rules and was left unchanged.` The root `.gitignore` stays untouched.
+
+**Untouched files stay unmodified, and writes never escape the resolved project root.**
+
+It says no when:
+
+- a target fails symlink or regular-file checks → `unsafe_target`
+- a target contains malformed markers → `malformed_markers`
+
+### `global_prompt_space_targets`
+
+Lists the user-global instruction file of each detected coding agent, once each, in the order the agents are given: `Codex` -> `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md`, `Claude Code` -> `$CLAUDE_CONFIG_DIR/CLAUDE.md` or `~/.claude/CLAUDE.md`, `Gemini` or `Antigravity` -> `~/.gemini/GEMINI.md`. **It only computes paths and never reads or writes a file.** For example: `["gemini", "agy"]` gives the one path `~/.gemini/GEMINI.md`.
+
+### `apply_global_prompt_space_default`
+
+Inserts or updates `PDD_BLOCK` in every file that `global_prompt_space_targets` lists for the detected coding agents.
+
+**Existing user text in global instruction files is preserved byte for byte outside the `<!-- pdd:start -->` to `<!-- pdd:end -->` span, and files for undetected agents are never created.**
+
+When an instruction file is a symlink to a regular file the current user owns, setup updates the resolved file and preserves the link, including links to a separate dotfiles directory. Parent directories are created only for detected agents. Running setup twice changes nothing when the bytes already match. Reads for global targets report the resolved path and file type, including ownership and contents for regular files. The update preserves the validated file, its permissions, and its access controls. If setup detects that the path points to a different file or that the contents have changed, report the drift and ask the person to retry. Setup never overwrites a replacement file with instructions derived from the original. If a missing instruction file appears before setup creates it, preserve that file and tell the person to retry.
+
+Each failed target is reported in `errors` with its configured path and its own fix. Setup continues with every other target.
+
+| File problem | Reason | Fix |
+|---|---|---|
+| The symlink has no target | `dangling symbolic link` | `Repair the symbolic link to point to a regular file you own.` |
+| The path resolves to a directory or another non-regular file | `target is not a regular file` | `Use a regular instruction file you own.` |
+| The resolved file belongs to another user | `target file is not owned by the current user` | `Use an instruction file you own.` |
+| Managed markers are unpaired, nested, or duplicated | `malformed_markers` | Repair the markers in the named file. |
+| A file or its path changes after validation | `instruction file changed during setup` | Close other writers for this file and retry. |
+| The file cannot be read or written | `io_error` | Fix the reported directory, path, or permissions. |
+
+Each structured error returns the exact reason and fix shown in the table. The calling setup command displays the configured path, reason, and fix, with `Rerun: pdd setup --prompt-space` on a separate line.
+
+For example: when only `codex` is detected, `apply_global_prompt_space_default` creates or updates `~/.codex/AGENTS.md` and never touches `~/.claude/CLAUDE.md` or `~/.gemini/GEMINI.md`.

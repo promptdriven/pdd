@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Local `pool.json` loader, cooldown ledger, agent auth status parsers, and login selector
 //! matching `src/autopilot/local-pool.mjs` and `src/shared/agent-process.mjs`.
 

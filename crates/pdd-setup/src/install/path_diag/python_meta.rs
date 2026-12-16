@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/path-diagnostic.prompt.md
+
 use super::super::kind::norm_path;
 use pdd_infra::redact::strip_ansi;
 use regex::Regex;

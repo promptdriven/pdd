@@ -23,14 +23,6 @@
   "architecture_docs": [],
   "nodes": [
     {
-      "id": "app/maps/barista.json",
-      "kind": "app_map"
-    },
-    {
-      "id": "app/maps/phone.json",
-      "kind": "app_map"
-    },
-    {
       "id": "contracts/phone-server.md",
       "kind": "contract",
       "title": "Phone and server"
@@ -97,16 +89,6 @@
     }
   ],
   "edges": [
-    {
-      "from": "app/maps/barista.json",
-      "to": "prompts/barista/board.prompt.md",
-      "kind": "maps"
-    },
-    {
-      "from": "app/maps/phone.json",
-      "to": "prompts/phone/phone.prompt.md",
-      "kind": "maps"
-    },
     {
       "from": "prompts/barista/board.prompt.md",
       "to": "contracts/server-barista.md",

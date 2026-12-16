@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Codex home baseline, symlink guards, path mirroring, and config writeback normalization
 //! matching `src/accounts/codex-mirror.mjs`.
 

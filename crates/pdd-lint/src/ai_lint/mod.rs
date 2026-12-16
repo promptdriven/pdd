@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/ai-lint.prompt.md
+
 pub mod checklists;
 pub mod verify;
 pub use verify::resolve_ai_lint_cache_dir;
@@ -92,11 +94,6 @@ pub fn classify_ai_lint_target_kind(rel_path: &str) -> &'static str {
         "story"
     } else if lower.ends_with(".ui.svg") {
         "svg"
-    } else if lower.ends_with("app-map.json")
-        || lower.ends_with(".app-map.json")
-        || lower.contains("/app/maps/")
-    {
-        "app-map"
     } else if is_test_scenario_json_path(rel_path) {
         "scenario"
     } else if is_custom_rule_test_file(rel_path) {
@@ -223,11 +220,10 @@ pub fn find_architecture_docs(real_root: &Path, allowed_files: &[String]) -> Vec
     architecture_docs(allowed_files, &parts)
 }
 
-/// Files bare `pdd lint --ai` reviews: prompts, Stories, app maps and architecture docs.
+/// Files bare `pdd lint --ai` reviews: prompts, Stories and architecture docs.
 pub fn is_ai_lint_primary_path(rel: &str, architecture_docs: &[String]) -> bool {
     rel.ends_with(".prompt.md")
         || rel.starts_with("user_stories/")
-        || rel.ends_with("app-map.json")
         || architecture_docs.iter().any(|d| d == rel)
 }
 
@@ -326,7 +322,14 @@ pub fn architecture_summary(graph: &ArchGraph, architecture_docs: &[String]) -> 
     let boundaries = graph
         .boundaries
         .iter()
-        .map(|b| json!({ "from": b.from, "to": b.to, "contract": b.contract, "line": b.line }))
+        .map(|b| {
+            let mut row =
+                json!({ "from": b.from, "to": b.to, "contract": b.contract, "line": b.line });
+            if !b.contracts.is_empty() {
+                row["contracts"] = json!(b.contracts);
+            }
+            row
+        })
         .collect();
     let writers = graph
         .world_writers

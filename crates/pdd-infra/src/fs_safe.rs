@@ -1,6 +1,8 @@
+// Prompt: prompts/cli/infra-fs-safe.prompt.md
+
 use crate::path::{is_canonical_repo_path, sanitize_one_line};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::Read;
+use std::io::{self, BufRead, BufReader, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
@@ -13,6 +15,23 @@ pub fn set_unix_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     {
         let _ = (path, mode);
         Ok(())
+    }
+}
+
+/// Remove a symlink cleanly across Unix and Windows (where directory symlinks
+/// require `remove_dir` rather than `remove_file`).
+pub fn remove_symlink_cross_platform(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(windows)]
+            {
+                if fs::remove_dir(path).is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(err)
+        }
     }
 }
 
@@ -86,7 +105,7 @@ fn metadata_uid(meta: &fs::Metadata) -> u32 {
     }
 }
 
-fn metadata_mode(meta: &fs::Metadata) -> u32 {
+pub(crate) fn metadata_mode(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         meta.permissions().mode() & 0o777
@@ -241,6 +260,57 @@ pub fn read_regular_bytes(root: &Path, rel_path: &str, limit: usize, truncate: b
     read_bounded_file(file, observed, limit, truncate)
 }
 
+pub fn sha256_regular_file(root: &Path, rel_path: &str) -> Option<String> {
+    if !is_canonical_repo_path(rel_path)
+        || (cfg!(windows)
+            && rel_path
+                .split('/')
+                .any(|part| part.contains(':') || part.ends_with(['.', ' '])))
+    {
+        return None;
+    }
+    let (path, observed) = verify_repo_path_segments(root, rel_path).ok()?;
+    let file = open_nofollow_regular(&path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || observed.is_some_and(|id| metadata_dev_ino(&metadata) != id) {
+        return None;
+    }
+    sha256_lf(BufReader::new(file)).ok()
+}
+
+/// Hash bytes with CRLF line endings normalized to LF, including across buffer boundaries.
+pub fn sha256_lf(mut input: impl BufRead) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    let mut pending_cr = false;
+    loop {
+        let bytes = input.fill_buf()?;
+        if bytes.is_empty() {
+            break;
+        }
+        if pending_cr && !bytes.starts_with(b"\n") {
+            hash.update(b"\r");
+        }
+        pending_cr = bytes.ends_with(b"\r");
+        let complete = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        for line in complete.split_inclusive(|byte| *byte == b'\n') {
+            if let Some(body) = line.strip_suffix(b"\r\n") {
+                hash.update(body);
+                hash.update(b"\n");
+            } else {
+                hash.update(line);
+            }
+        }
+        let consumed = bytes.len();
+        input.consume(consumed);
+    }
+    if pending_cr {
+        hash.update(b"\r");
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 pub fn read_safe_utf8(root: &Path, rel_path: &str, max_bytes: usize) -> Option<String> {
     match read_regular_bytes(root, rel_path, max_bytes, false) {
         ReadStatus::Ok(bytes) => {
@@ -308,31 +378,6 @@ pub fn read_bounded_utf8(
         ));
     }
     String::from_utf8(buf).map_err(|err| format!("{}: invalid UTF-8: {err}", file_path.display()))
-}
-
-pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("missing parent directory for {}", path.display()))?;
-    fs::create_dir_all(parent).map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("pdd-tmp");
-    let tmp = parent.join(format!(".{name}.pdd-tmp-{}", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    open_options_nofollow(&mut opts);
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("open temp {}: {e}", tmp.display()))?;
-    std::io::Write::write_all(&mut file, content)
-        .map_err(|e| format!("write temp {}: {e}", tmp.display()))?;
-    drop(file);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename {} -> {}: {e}", tmp.display(), path.display())
-    })
 }
 
 fn assert_dir_within(base_real: &Path, full_path: &Path, rel_path: &str) -> Result<(), String> {
@@ -758,58 +803,30 @@ pub fn assert_safe_private_dir(
     Ok(target)
 }
 
-/// Atomically update a user shell profile file while preserving dotfiles symlinks
-/// (Stow/chezmoi) by resolving the symlink target before atomic write+rename, and
-/// preserving existing file mode bits (defaulting to `default_mode` for new files).
-pub fn write_atomic_preserving_symlink_and_mode(
-    target_path: &Path,
-    content: &[u8],
-    default_mode: u32,
-) -> Result<(PathBuf, u32), String> {
-    let mut write_path = target_path.to_path_buf();
-    let mut mode = default_mode;
-    if let Ok(lstat) = fs::symlink_metadata(target_path) {
-        if lstat.file_type().is_symlink() {
-            if let Ok(real) = fs::canonicalize(target_path) {
-                write_path = real;
-            }
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+
+    #[test]
+    fn sha256_regular_file_treats_crlf_and_lf_equally() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        let lf = b"abc\n\ninterior\rbyte\nlast\r";
+        let crlf = b"abc\r\n\r\ninterior\rbyte\r\nlast\r";
+        fs::write(root.join("lf"), lf).unwrap();
+        fs::write(root.join("crlf"), crlf).unwrap();
+        let expected = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(lf));
+        assert_eq!(
+            sha256_regular_file(&root, "lf").as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            sha256_regular_file(&root, "crlf").as_deref(),
+            Some(expected.as_str())
+        );
+        for capacity in 1..=crlf.len() {
+            let input = BufReader::with_capacity(capacity, crlf.as_slice());
+            assert_eq!(sha256_lf(input).unwrap(), expected, "capacity {capacity}");
         }
-        if let Ok(st) = fs::metadata(&write_path) {
-            let m = metadata_mode(&st);
-            if m != 0 {
-                mode = m;
-            }
-        }
     }
-    if let Some(parent) = write_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    let tmp_path = sibling_temp_path(&write_path);
-    let write_res = (|| -> Result<(), String> {
-        let mut fopts = OpenOptions::new();
-        fopts.write(true).create_new(true);
-        open_options_mode(&mut fopts, mode);
-        open_options_nofollow(&mut fopts);
-        let mut f = fopts
-            .open(&tmp_path)
-            .map_err(|e| format!("open {}: {e}", tmp_path.display()))?;
-        std::io::Write::write_all(&mut f, content)
-            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
-        let _ = set_file_unix_mode(&f, mode);
-        drop(f);
-        fs::rename(&tmp_path, &write_path).map_err(|e| {
-            format!(
-                "rename {} -> {}: {e}",
-                tmp_path.display(),
-                write_path.display()
-            )
-        })?;
-        let _ = set_unix_mode(&write_path, mode);
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res?;
-    Ok((write_path, mode))
 }

@@ -54,12 +54,8 @@ fn prove_json(root: &Path) -> pdd_prove::runner::ProveOutput {
         env: &env,
     };
     let opts = ProveOptions {
-        focused: false,
-        require_clean: false,
-        verbose: false,
         explicit_timeout_minutes: Some(2),
-        idle_timeout_ms: None,
-        repeat_loop_threshold: None,
+        ..Default::default()
     };
     run_prove_with_options(&req, &opts)
 }
@@ -72,6 +68,7 @@ fn prove_records_cli_version_check_for_unconstrained_matching_drifted_and_malfor
     assert_eq!(out1.exit_code, 0);
     assert_eq!(out1.outcome, "Proved");
     let rec1 = out1.receipt.unwrap();
+    assert_eq!(rec1["schema_version"], "pdd.prove.v2");
     assert_eq!(rec1["cliVersionCheck"]["status"], "unconstrained");
     assert_eq!(rec1["cliVersionCheck"]["drifted"], false);
 

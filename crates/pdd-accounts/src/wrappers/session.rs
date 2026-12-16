@@ -1,9 +1,11 @@
+// Prompt: prompts/cli/pdd-codex.prompt.md
+
 //! Shared runtime-session engine for `pdd-codex` and `pdd-claude`:
 //! ancestor-safe private dirs, unified leading arg parsing, PID sweeping,
 //! guarded lease heartbeat thread, signal-forwarding inherited process spawning,
 //! and fail-open/fail-closed error classification.
 
-use crate::cloud::classify::{classify_codex_exec_failure_line, CodexExecFailureMatch};
+use crate::cloud::classify::{CodexExecFailureMatch, CodexExecStderr};
 use crate::cloud::client::heartbeat_cloud_lease;
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
@@ -12,7 +14,6 @@ use pdd_infra::fs_safe::{
     assert_safe_private_dir, create_private_dir_atomic, current_uid, read_json_object_quiet,
     resolve_absolute, resolve_pdd_state_base, unlink_quiet,
 };
-use pdd_infra::subprocess::{default_is_pid_alive, signal_to_exit_code};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -28,6 +29,111 @@ use std::time::Duration;
 use uuid::Uuid;
 
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 10 * 60 * 1000;
+
+pub(super) fn pinned_cooling_label_from_active(
+    active: Option<&Map<String, Value>>,
+) -> Option<String> {
+    let active = active?;
+    let is_cooling = active.get("state").and_then(Value::as_str) == Some("cooling");
+    let no_auto = active.get("auto_rotate").and_then(Value::as_bool) == Some(false);
+    // `auto_rotate: false` is also what a legacy seat selected while ready
+    // leaves behind when it later cools. Only an explicit cooling pin from
+    // `pdd accounts use <cooling seat>` or `--pin` may divert a plain launch
+    // away from ready-account selection. A missing, false, null, or non-boolean
+    // marker is never a pin.
+    let explicitly_pinned =
+        active.get("pinned_while_cooling").and_then(Value::as_bool) == Some(true);
+    if is_cooling && no_auto && explicitly_pinned {
+        active
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    }
+}
+
+/// The seat a launch pins to: an explicit `--account` always wins, otherwise
+/// only a deliberately recorded cooling pin diverts a plain launch.
+pub(super) fn launch_pin_label(
+    preferred_account: Option<&str>,
+    active: Option<&Map<String, Value>>,
+) -> Option<String> {
+    preferred_account
+        .map(str::to_string)
+        .or_else(|| pinned_cooling_label_from_active(active))
+}
+
+pub(super) fn resolve_launch_pin(
+    provider: &str,
+    preferred_account: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
+    if preferred_account.is_some() {
+        return launch_pin_label(preferred_account, None);
+    }
+    let saved = crate::cloud::state::read_saved_active_entry(env, provider);
+    launch_pin_label(None, saved.as_ref())
+}
+
+/// Only fields supplied by the heartbeat change unless the lease switched seats.
+pub(super) fn heartbeat_seat_updates(
+    previous_id: Option<&str>,
+    reply: &Value,
+) -> Map<String, Value> {
+    let seat = reply
+        .get("account")
+        .filter(|value| value.is_object())
+        .unwrap_or(reply);
+    let nonblank = |key| {
+        seat.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let next_id = nonblank("account_id");
+    let previous_id = previous_id.map(str::trim).filter(|s| !s.is_empty());
+    let switched = matches!((next_id, previous_id), (Some(next), Some(prev)) if next != prev);
+    let mut updates = Map::new();
+    if let Some(id) = next_id {
+        updates.insert("account_id".into(), Value::String(id.into()));
+    }
+    let owner = seat.get("is_owner").and_then(Value::as_bool).or_else(|| {
+        seat.get("shared")
+            .and_then(Value::as_bool)
+            .map(|shared| !shared)
+    });
+    for (key, value) in [
+        (
+            "label",
+            nonblank("label").map(|label| Value::String(label.into())),
+        ),
+        ("is_owner", owner.map(Value::Bool)),
+        (
+            "owner_login",
+            nonblank("owner_login").map(|login| Value::String(login.into())),
+        ),
+    ] {
+        if let Some(value) = value.or_else(|| switched.then_some(Value::Null)) {
+            updates.insert(key.into(), value);
+        }
+    }
+    updates
+}
+
+pub(crate) fn signal_to_exit_code(signal: &str) -> i32 {
+    match signal {
+        "SIGINT" => 130,
+        "SIGTERM" => 143,
+        "SIGHUP" => 129,
+        _ => 1,
+    }
+}
+
+pub(crate) use crate::core::lock::default_is_pid_alive;
+
 pub const MIN_REUSABLE_LEASE_REMAINING_MS: i64 = 5 * 60 * 1000;
 
 const AUTO_FAIL_CLOSED_CODES: &[&str] = &[
@@ -83,13 +189,19 @@ pub fn assert_safe_runtime_dir(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedLeadingArgs {
     preferred_account: Option<String>,
+    allow_paid_credits: Option<bool>,
     show_pdd_help: bool,
     rest_args: Vec<String>,
+    misplaced_wrapper_flag: Option<&'static str>,
 }
 
 impl ParsedLeadingArgs {
     pub fn preferred_account(&self) -> Option<&str> {
         self.preferred_account.as_deref()
+    }
+
+    pub fn allow_paid_credits(&self) -> Option<bool> {
+        self.allow_paid_credits
     }
 
     pub fn show_pdd_help(&self) -> bool {
@@ -100,8 +212,56 @@ impl ParsedLeadingArgs {
         &self.rest_args
     }
 
+    pub fn misplaced_wrapper_flag(&self) -> Option<&'static str> {
+        self.misplaced_wrapper_flag
+    }
+
     pub fn into_parts(self) -> (Option<String>, bool, Vec<String>) {
         (self.preferred_account, self.show_pdd_help, self.rest_args)
+    }
+}
+
+/// Inspect forwarded arguments (before `--`) for the first PDD wrapper flag
+/// that was passed after wrapped tool arguments. Returns a secret-safe display
+/// token (`--account <label>` instead of echoing any supplied label/value).
+pub fn detect_misplaced_wrapper_flag(args: &[String]) -> Option<&'static str> {
+    for token in args {
+        if token == "--" {
+            break;
+        }
+        if token == "--account" || token.starts_with("--account=") {
+            return Some("--account <label>");
+        }
+        if token == "--allow-credits" {
+            return Some("--allow-credits");
+        }
+        if token == "--no-credits" {
+            return Some("--no-credits");
+        }
+        if token == "--pdd-help" {
+            return Some("--pdd-help");
+        }
+    }
+    None
+}
+
+/// Format the 1-line flag-ordering hint for a wrapped CLI (`codex`, `claude`, `agy`).
+pub fn format_wrapper_flag_hint(tool: &str, flag: &str) -> String {
+    format!("Hint: put {flag} right after pdd {tool}, before {tool} flags.")
+}
+
+pub(crate) fn write_misplaced_wrapper_flag_hint(
+    stderr: &mut dyn Write,
+    tool: &str,
+    misplaced_flag: Option<&str>,
+    exit_code: i32,
+    spawn_error: Option<&str>,
+    received_signal: Option<&str>,
+) {
+    if exit_code != 0 && spawn_error.is_none() && received_signal.is_none() {
+        if let Some(flag) = misplaced_flag {
+            let _ = writeln!(stderr, "{}", format_wrapper_flag_hint(tool, flag));
+        }
     }
 }
 
@@ -124,12 +284,15 @@ where
     F: Fn(&str) -> bool,
 {
     let mut preferred_account: Option<String> = None;
+    let mut allow_paid_credits: Option<bool> = None;
     let mut show_pdd_help = false;
+    let mut stopped_at_separator = false;
     let mut idx = 0usize;
 
     while idx < argv.len() {
         let token = &argv[idx];
         if token == "--" {
+            stopped_at_separator = true;
             let next_is_dash_prompt = argv
                 .get(idx + 1)
                 .is_some_and(|n| n.starts_with('-') && !is_known_option(n));
@@ -140,6 +303,16 @@ where
         }
         if token == "--pdd-help" {
             show_pdd_help = true;
+            idx += 1;
+            continue;
+        }
+        if token == "--allow-credits" {
+            allow_paid_credits = Some(true);
+            idx += 1;
+            continue;
+        }
+        if token == "--no-credits" {
+            allow_paid_credits = Some(false);
             idx += 1;
             continue;
         }
@@ -166,10 +339,19 @@ where
         break;
     }
 
+    let rest_args = argv[idx..].to_vec();
+    let misplaced_wrapper_flag = if stopped_at_separator {
+        None
+    } else {
+        detect_misplaced_wrapper_flag(&rest_args)
+    };
+
     Ok(ParsedLeadingArgs {
         preferred_account,
+        allow_paid_credits,
         show_pdd_help,
-        rest_args: argv[idx..].to_vec(),
+        rest_args,
+        misplaced_wrapper_flag,
     })
 }
 
@@ -259,6 +441,31 @@ impl HeartbeatHandle {
         FRef: Fn(&str, &Value) + Send + 'static,
         FInv: Fn(&str) + Send + 'static,
     {
+        Self::start_inner(cfg, true, on_refresh, on_invalidated)
+    }
+
+    pub(crate) fn start_for_current_lease<FRef, FInv>(
+        cfg: HeartbeatConfig,
+        on_refresh: FRef,
+        on_invalidated: FInv,
+    ) -> Self
+    where
+        FRef: Fn(&str, &Value) + Send + 'static,
+        FInv: Fn(&str) + Send + 'static,
+    {
+        Self::start_inner(cfg, false, on_refresh, on_invalidated)
+    }
+
+    fn start_inner<FRef, FInv>(
+        cfg: HeartbeatConfig,
+        follow_replacements: bool,
+        on_refresh: FRef,
+        on_invalidated: FInv,
+    ) -> Self
+    where
+        FRef: Fn(&str, &Value) + Send + 'static,
+        FInv: Fn(&str) + Send + 'static,
+    {
         if cfg.initial_lease_id.is_empty() || cfg.interval_ms == 0 {
             return Self::noop();
         }
@@ -310,6 +517,9 @@ impl HeartbeatHandle {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
+                        if !follow_replacements && lid != cfg.initial_lease_id {
+                            break;
+                        }
                         target_lease_id = lid.to_string();
                         if let Some(last_beat_ms) = meta
                             .get("last_heartbeat_at")
@@ -719,17 +929,6 @@ impl SpawnWrappedTeeResult {
     }
 }
 
-fn update_best_failure(best: &mut Option<CodexExecFailureMatch>, line: &str) {
-    if let Some(cand) = classify_codex_exec_failure_line(line) {
-        if best
-            .as_ref()
-            .is_none_or(|cur| cand.kind.priority() > cur.kind.priority())
-        {
-            *best = Some(cand);
-        }
-    }
-}
-
 /// Spawn a non-interactive wrapped binary (e.g. `codex exec`), streaming `stdout` and `stderr`
 /// directly to the parent streams in real time while counting `stdout` bytes, scanning `stderr`
 /// lines for seat/credit/quota failures, and optionally capturing/replaying piped `stdin`.
@@ -882,7 +1081,7 @@ pub(super) fn spawn_wrapped_binary_tee(
             let mut err_out = io::stderr();
             let mut buf = [0u8; 8192];
             let mut line_buf = Vec::new();
-            let mut best: Option<CodexExecFailureMatch> = None;
+            let mut classifier = CodexExecStderr::default();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -894,7 +1093,7 @@ pub(super) fn spawn_wrapped_binary_tee(
                             if b == b'\n' || b == b'\r' {
                                 if !line_buf.is_empty() {
                                     let line = String::from_utf8_lossy(&line_buf);
-                                    update_best_failure(&mut best, &line);
+                                    classifier.push(&line);
                                     line_buf.clear();
                                 }
                             } else if line_buf.len() < MAX_STDERR_SCAN_LINE_BYTES {
@@ -908,9 +1107,9 @@ pub(super) fn spawn_wrapped_binary_tee(
             }
             if !line_buf.is_empty() {
                 let line = String::from_utf8_lossy(&line_buf);
-                update_best_failure(&mut best, &line);
+                classifier.push(&line);
             }
-            best
+            classifier.finish()
         })
     });
 
@@ -1056,7 +1255,7 @@ fn list_live_pids_read_only(
     seen.into_iter().collect()
 }
 
-fn build_runtime_lease_snapshot(
+pub(crate) fn build_runtime_lease_snapshot(
     meta: &Map<String, Value>,
     mode: &str,
     pinned: bool,
@@ -1151,15 +1350,41 @@ pub(crate) fn read_live_runtime_leases_in(
         if let Some(meta) =
             read_safe_json_regular_file(&shared_dir.join("lease.json"), expected_uid)
         {
-            let live_pids =
-                list_live_pids_read_only(&shared_dir.join("pids"), is_pid_alive, expected_uid);
-            if !live_pids.is_empty() {
-                results.push(build_runtime_lease_snapshot(
-                    &meta,
-                    "shared",
-                    false,
-                    live_pids.len(),
-                ));
+            if meta.get("invalidated").and_then(Value::as_bool) != Some(true) {
+                let pids_dir = shared_dir.join("pids");
+                let lease_id = meta
+                    .get("lease_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let live_pids: Vec<u32> =
+                    list_live_pids_read_only(&pids_dir, is_pid_alive, expected_uid)
+                        .into_iter()
+                        .filter(|&pid| match lease_id {
+                            Some(lid) => read_safe_json_regular_file(
+                                &pids_dir.join(pid.to_string()),
+                                expected_uid,
+                            )
+                            .and_then(|entry| {
+                                entry
+                                    .get("lease_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            })
+                            .is_none_or(|holder_lid| holder_lid == lid),
+                            None => true,
+                        })
+                        .collect();
+                if !live_pids.is_empty() {
+                    results.push(build_runtime_lease_snapshot(
+                        &meta,
+                        "shared",
+                        false,
+                        live_pids.len(),
+                    ));
+                }
             }
         }
     }
@@ -1278,5 +1503,191 @@ pub(crate) fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
     {
         let _ = meta;
         0
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::{HeartbeatConfig, HeartbeatHandle};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn fixed_heartbeat_stops_when_the_shared_lease_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lease.json");
+        fs::write(&path, r#"{"lease_id":"fixture-replacement"}"#).unwrap();
+        let worker = HeartbeatHandle::start_for_current_lease(
+            HeartbeatConfig {
+                initial_lease_id: "fixture-original".to_string(),
+                lease_path: path,
+                runtime_dir: temp.path().to_owned(),
+                shared: true,
+                lock_name: ".lock".to_string(),
+                lock_label: "fixture".to_string(),
+                timeout_code: "runtime_lock_timeout".to_string(),
+                interval_ms: 10,
+                min_spacing_ratio: 0.0,
+                jitter_cap_ms: 0,
+                jitter_ratio: 0.0,
+                heartbeat_timeout_ms: 100,
+                cwd: temp.path().to_owned(),
+                env: BTreeMap::from([("PDD_ACCOUNTS_URL".to_string(), "invalid-url".to_string())]),
+            },
+            |_, _| {},
+            |_| {},
+        );
+        let thread = worker.thread.as_ref().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !thread.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            thread.is_finished(),
+            "older holder kept heartbeating the shared runtime"
+        );
+    }
+
+    #[test]
+    fn misplaced_wrapper_flag_detection_and_formatting() {
+        use super::{
+            detect_misplaced_wrapper_flag, format_wrapper_flag_hint, parse_wrapper_leading_args,
+            write_misplaced_wrapper_flag_hint, WrapperInvocation,
+        };
+
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--full-auto", "--account", "team-a"])),
+            Some("--account <label>")
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--full-auto", "--account=secret-123"])),
+            Some("--account <label>")
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--print", "--no-credits"])),
+            Some("--no-credits")
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--model", "opus", "--allow-credits"])),
+            Some("--allow-credits")
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--conversation", "c-1", "--pdd-help"])),
+            Some("--pdd-help")
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--full-auto", "--", "--account", "team-a"])),
+            None
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--", "--no-credits"])),
+            None
+        );
+        assert_eq!(
+            detect_misplaced_wrapper_flag(&s(&["--print", "--account-id", "123"])),
+            None
+        );
+
+        assert_eq!(
+            format_wrapper_flag_hint("codex", "--account <label>"),
+            "Hint: put --account <label> right after pdd codex, before codex flags."
+        );
+        assert_eq!(
+            format_wrapper_flag_hint("claude", "--no-credits"),
+            "Hint: put --no-credits right after pdd claude, before claude flags."
+        );
+        assert_eq!(
+            format_wrapper_flag_hint("agy", "--pdd-help"),
+            "Hint: put --pdd-help right after pdd agy, before agy flags."
+        );
+
+        // Standalone mode consumes `--` after leading flags when followed by a known option;
+        // tokens after that consumed separator must NOT be treated as misplaced flags.
+        let standalone_sep = parse_wrapper_leading_args(
+            &s(&["--no-credits", "--", "--account", "team-a"]),
+            |tok| tok == "--account",
+            "missing",
+            "missing",
+            "invalid_args",
+            2,
+            WrapperInvocation::Standalone,
+        )
+        .unwrap();
+        assert_eq!(standalone_sep.rest_args(), &s(&["--account", "team-a"]));
+        assert_eq!(standalone_sep.misplaced_wrapper_flag(), None);
+
+        // Leading flag followed by tool flags with no misplaced wrapper flag produces None.
+        let leading_only = parse_wrapper_leading_args(
+            &s(&["--account", "team-a", "--full-auto"]),
+            |_| false,
+            "missing",
+            "missing",
+            "invalid_args",
+            2,
+            WrapperInvocation::Subcommand,
+        )
+        .unwrap();
+        assert_eq!(leading_only.misplaced_wrapper_flag(), None);
+
+        // Leading flag followed by tool flags AND another wrapper flag detects the misplaced one.
+        let mixed = parse_wrapper_leading_args(
+            &s(&["--no-credits", "--full-auto", "--account=secret"]),
+            |_| false,
+            "missing",
+            "missing",
+            "invalid_args",
+            2,
+            WrapperInvocation::Subcommand,
+        )
+        .unwrap();
+        assert_eq!(mixed.misplaced_wrapper_flag(), Some("--account <label>"));
+
+        let mut buf = Vec::new();
+        write_misplaced_wrapper_flag_hint(
+            &mut buf,
+            "codex",
+            Some("--account <label>"),
+            0,
+            None,
+            None,
+        );
+        assert!(buf.is_empty(), "exit 0 must not print hint");
+
+        write_misplaced_wrapper_flag_hint(
+            &mut buf,
+            "codex",
+            Some("--account <label>"),
+            127,
+            Some("ENOENT"),
+            None,
+        );
+        assert!(buf.is_empty(), "spawn error must not print hint");
+
+        write_misplaced_wrapper_flag_hint(
+            &mut buf,
+            "codex",
+            Some("--account <label>"),
+            130,
+            None,
+            Some("SIGINT"),
+        );
+        assert!(buf.is_empty(), "signal exit must not print hint");
+
+        write_misplaced_wrapper_flag_hint(
+            &mut buf,
+            "codex",
+            Some("--account <label>"),
+            2,
+            None,
+            None,
+        );
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "Hint: put --account <label> right after pdd codex, before codex flags.\n"
+        );
     }
 }

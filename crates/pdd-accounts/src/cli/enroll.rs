@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
 //! Interactive provider login, temp private dir management, local lease materialization,
 //! upload conflict/retry resolution, and single/loop enrollment orchestration
 //! matching `src/accounts/enroll-{login,upload,iteration}.mjs`.
@@ -16,16 +18,17 @@ use super::import_auth::{
     resolve_codex_import_source, scrub_imported_codex_source_refresh_token,
 };
 use super::share::{
-    apply_share_payloads_to_accounts, fetch_accounts_list, format_share_suffix, parse_with_targets,
-    resolve_share_payloads, SharePayload,
+    apply_share_payloads_to_accounts, fetch_accounts_list, format_share_suffix,
+    merge_share_payloads, parse_with_targets, resolve_share_payloads, SharePayload,
 };
 use crate::cloud::classify::is_reauth_required_account;
 use crate::cloud::client::report_cloud_account_usage;
 use crate::cloud::codex_limits::read_codex_usage_windows;
 use crate::cloud::state::{
-    managed_claude_settings_path, managed_codex_auth_path, managed_codex_config_path,
-    mark_local_account_reauth_required, pdd_managed_codex_home, read_cloud_accounts_state,
-    save_active_lease_metadata, write_cloud_accounts_state, SaveLeaseMetadataOptions, StateUpdate,
+    claude_token_fingerprint, managed_claude_settings_path, managed_codex_auth_path,
+    managed_codex_config_path, mark_local_account_reauth_required, pdd_managed_codex_home,
+    read_cloud_accounts_state, record_account_sign_in, save_active_lease_metadata,
+    write_cloud_accounts_state, SaveLeaseMetadataOptions, StateUpdate,
 };
 use crate::config::claude_gateway::materialize_local_claude_auth;
 use crate::config::codex_gateway::{materialize_local_codex_auth, stop_codex_app_server_daemon};
@@ -36,16 +39,42 @@ use pdd_infra::fs_safe::{
 };
 use pdd_infra::redact::redact_secrets;
 use pdd_infra::subprocess::run_direct_command;
-use pdd_infra::subprocess::{exit_status_is_sigint, terminate_child_pid};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+fn exit_status_is_sigint(status: &std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        status.signal() == Some(libc::SIGINT)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
+}
+
+fn terminate_child_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        if pid > 0 && pid <= i32::MAX as u32 {
+            unsafe {
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
 
 pub fn create_temp_private_dir(
     prefix: &str,
@@ -311,6 +340,34 @@ pub fn apply_materialized_lease(
     env: &BTreeMap<String, String>,
     now_ms: Option<i64>,
 ) -> Result<(), CloudAccountsError> {
+    apply_materialized_lease_with_selection(
+        lease_reply,
+        env,
+        now_ms,
+        &SaveLeaseMetadataOptions::default(),
+    )
+}
+
+/// Materialize a lease while carrying validated selection context into
+/// `accounts-state.json`: the resolved seat state (used only when the reply
+/// omits it) and an explicit cooling-selection or `--pin` intent from `pdd accounts use`.
+pub fn apply_materialized_lease_with_selection(
+    lease_reply: &Value,
+    env: &BTreeMap<String, String>,
+    now_ms: Option<i64>,
+    selection: &SaveLeaseMetadataOptions,
+) -> Result<(), CloudAccountsError> {
+    fn save(
+        lease_reply: &Value,
+        env: &BTreeMap<String, String>,
+        selection: &SaveLeaseMetadataOptions,
+        mut opts: SaveLeaseMetadataOptions,
+    ) {
+        opts.selection_state = selection.selection_state.clone();
+        opts.cooling_pin = selection.cooling_pin;
+        opts.explicit_pin = selection.explicit_pin;
+        save_active_lease_metadata(lease_reply, env, &opts);
+    }
     let saved = read_cloud_accounts_state(env);
     let provider = lease_reply
         .pointer("/account/provider")
@@ -355,10 +412,11 @@ pub fn apply_materialized_lease(
                 now_ms,
             )?;
             stop_codex_app_server_daemon(mat.codex_home(), env, None);
-            save_active_lease_metadata(
+            save(
                 lease_reply,
                 env,
-                &SaveLeaseMetadataOptions {
+                selection,
+                SaveLeaseMetadataOptions {
                     materialized_local: Some(true),
                     managed_codex_gateway: Some(mat.managed_codex_gateway()),
                     codex_gateway_url: Some(mat.codex_gateway_url().map(String::from)),
@@ -380,10 +438,11 @@ pub fn apply_materialized_lease(
                 now_ms,
             )?;
             stop_codex_app_server_daemon(mat.codex_home(), env, None);
-            save_active_lease_metadata(
+            save(
                 lease_reply,
                 env,
-                &SaveLeaseMetadataOptions {
+                selection,
+                SaveLeaseMetadataOptions {
                     materialized_local: Some(true),
                     managed_codex_gateway: Some(false),
                     codex_gateway_url: Some(None),
@@ -398,10 +457,11 @@ pub fn apply_materialized_lease(
 
     if provider == "claude" {
         let mat = materialize_local_claude_auth(lease, env)?;
-        save_active_lease_metadata(
+        save(
             lease_reply,
             env,
-            &SaveLeaseMetadataOptions {
+            selection,
+            SaveLeaseMetadataOptions {
                 materialized_local: Some(true),
                 managed_base_url: Some(mat.managed_base_url()),
                 now_ms,
@@ -498,6 +558,24 @@ fn probe_initial_codex_usage_if_unpopulated(
     acc
 }
 
+fn stop_imported_codex_daemon(source: &Path, env: &BTreeMap<String, String>) {
+    let Some(source_home) = source
+        .parent()
+        .filter(|_| source.file_name().is_some_and(|name| name == "auth.json"))
+    else {
+        return;
+    };
+    let managed_home = pdd_managed_codex_home(env);
+    let same_home = resolve_absolute(source_home) == resolve_absolute(&managed_home)
+        || fs::canonicalize(source_home)
+            .ok()
+            .zip(fs::canonicalize(&managed_home).ok())
+            .is_some_and(|(source, managed)| source == managed);
+    if !same_home {
+        stop_codex_app_server_daemon(source_home, env, None);
+    }
+}
+
 fn lease_and_sync_after_enroll(
     provider: &str,
     acc: &Value,
@@ -506,8 +584,6 @@ fn lease_and_sync_after_enroll(
     env: &BTreeMap<String, String>,
     now_ms: i64,
 ) -> bool {
-    crate::cloud::state::record_account_sign_in(acc, env, now_ms);
-
     let mut req = LeaseRequest::for_provider(provider);
     req.preferred_label = acc.get("label").and_then(Value::as_str);
     req.holder_id = "local-cli";
@@ -574,26 +650,34 @@ fn lease_and_sync_after_enroll(
             }
             let mut active = current.active().clone();
             let now_iso = iso_from_epoch_ms(now_ms);
-            active.insert(
-                provider.to_string(),
-                json!({
-                    "account_id": acc.get("account_id").and_then(Value::as_str),
-                    "label": acc.get("label").and_then(Value::as_str).unwrap_or(fallback_label),
-                    "provider": provider,
-                    "provider_email": super::format::account_email_metadata(acc),
-                    "state": account_display_state(acc, None, None),
-                    "lease_id": Value::Null,
-                    "leased_at": now_iso,
-                    "expires_at": iso_from_epoch_ms(now_ms + 5 * 60 * 1000),
-                    "last_refresh_at": acc.get("last_refresh_at").and_then(Value::as_str).unwrap_or(&now_iso),
-                    "materialized_local": false,
-                    "delivery_mode": "gateway_grant",
-                    "five_hour_used_percent": acc.get("five_hour_used_percent").filter(|v| v.is_number()),
-                    "five_hour_reset_at": acc.get("five_hour_reset_at").and_then(Value::as_str),
-                    "weekly_used_percent": acc.get("weekly_used_percent").filter(|v| v.is_number()),
-                    "weekly_reset_at": acc.get("weekly_reset_at").and_then(Value::as_str),
-                }),
-            );
+            let mut pending = json!({
+                "account_id": acc.get("account_id").and_then(Value::as_str),
+                "label": acc.get("label").and_then(Value::as_str).unwrap_or(fallback_label),
+                "provider": provider,
+                "provider_email": super::format::account_email_metadata(acc),
+                "state": account_display_state(acc, None, None),
+                "lease_id": Value::Null,
+                "leased_at": now_iso,
+                "expires_at": iso_from_epoch_ms(now_ms + 5 * 60 * 1000),
+                "last_refresh_at": acc.get("last_refresh_at").and_then(Value::as_str).unwrap_or(&now_iso),
+                "materialized_local": false,
+                "delivery_mode": "gateway_grant",
+                "five_hour_used_percent": acc.get("five_hour_used_percent").filter(|v| v.is_number()),
+                "five_hour_reset_at": acc.get("five_hour_reset_at").and_then(Value::as_str),
+                "weekly_used_percent": acc.get("weekly_used_percent").filter(|v| v.is_number()),
+                "weekly_reset_at": acc.get("weekly_reset_at").and_then(Value::as_str),
+            });
+            if let Some(previous) = current.active_for(provider).filter(|previous| {
+                previous["account_id"] == acc["account_id"]
+                    && acc["state"]
+                        .as_str()
+                        .is_none_or(|state| state.trim() == "cooling")
+                    && previous["pinned_while_cooling"] == true
+            }) {
+                pending["auto_rotate"] = previous["auto_rotate"].clone();
+                pending["pinned_while_cooling"] = Value::Bool(true);
+            }
+            active.insert(provider.to_string(), pending);
             let _ = write_cloud_accounts_state(
                 &StateUpdate {
                     enrolled: true,
@@ -656,9 +740,98 @@ struct LoopState {
     by_subject_id: BTreeMap<String, String>,
     seen_account_ids: BTreeSet<String>,
     shared_keys: BTreeSet<String>,
+    skipped_shares: BTreeMap<(String, String), Vec<SharePayload>>,
 }
 
 impl LoopState {
+    fn remember_skipped_recreation(
+        &mut self,
+        provider: &str,
+        label: &str,
+        deleted_existing_id: Option<&str>,
+        inherited_shares: Vec<SharePayload>,
+    ) {
+        self.forget_deleted_account(deleted_existing_id);
+        if deleted_existing_id.is_some() && !inherited_shares.is_empty() {
+            let saved = self
+                .skipped_shares
+                .entry((provider.to_owned(), label.to_ascii_lowercase()))
+                .or_default();
+            *saved = merge_share_payloads(saved, &inherited_shares);
+        }
+    }
+
+    fn recover_skipped_shares(
+        &mut self,
+        provider: &str,
+        label: &str,
+        shares: &mut Vec<SharePayload>,
+    ) -> bool {
+        let Some(saved) = self
+            .skipped_shares
+            .remove(&(provider.to_owned(), label.to_ascii_lowercase()))
+        else {
+            return false;
+        };
+        *shares = merge_share_payloads(&saved, shares);
+        true
+    }
+
+    fn forget_deleted_account(&mut self, deleted_existing_id: Option<&str>) {
+        if let Some(id) = deleted_existing_id {
+            self.known_accounts
+                .retain(|seat| seat["account_id"].as_str() != Some(id));
+            self.known_pending_invites
+                .retain(|invite| invite["account_id"].as_str() != Some(id));
+            self.seen_account_ids.remove(id);
+            let share_prefix = format!("{id}:");
+            self.shared_keys
+                .retain(|key| !key.starts_with(&share_prefix));
+        }
+    }
+
+    fn remember_uploaded_account(&mut self, account: &Value, deleted_existing_id: Option<&str>) {
+        self.forget_deleted_account(deleted_existing_id);
+        let Some(id) = account["account_id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if let Some(known) = self
+            .known_accounts
+            .iter_mut()
+            .find(|seat| seat["account_id"].as_str() == Some(id))
+        {
+            *known = account.clone();
+        } else {
+            self.known_accounts.push(account.clone());
+        }
+        self.seen_account_ids.insert(id.to_owned());
+    }
+
+    fn refresh_after_legacy_recreation(
+        &mut self,
+        account_id: &str,
+        confirmed_shares: &[SharePayload],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+    ) {
+        if let Ok(listed) = fetch_accounts_list(cwd, env, false) {
+            (self.known_accounts, self.known_pending_invites) = listed.into_parts();
+        } else if !confirmed_shares.is_empty() {
+            if let Some(row) = self
+                .known_accounts
+                .iter_mut()
+                .find(|row| row["account_id"].as_str() == Some(account_id))
+            {
+                if !row["shares"].is_array() {
+                    row["shares"] = json!([]);
+                }
+                if let Some(shares) = row["shares"].as_array_mut() {
+                    shares.extend(confirmed_shares.iter().map(|share| share.body().clone()));
+                }
+            }
+        }
+    }
+
     fn peek_next_numbered_label(&mut self) -> String {
         while !self.replace
             && self
@@ -681,6 +854,26 @@ impl LoopState {
         }
         if advance_counter {
             self.counter += 1;
+        }
+    }
+
+    fn commit_iteration_label(
+        &mut self,
+        candidate: &str,
+        actual: &str,
+        advance_counter: bool,
+        duplicate: bool,
+        replaced_in_place: bool,
+    ) {
+        let first_replacement = replaced_in_place
+            && !self
+                .session_enrolled_labels
+                .contains(&candidate.to_ascii_lowercase())
+            && !self
+                .session_enrolled_labels
+                .contains(&actual.to_ascii_lowercase());
+        if !duplicate || first_replacement {
+            self.commit_candidate_label(candidate, actual, advance_counter);
         }
     }
 }
@@ -859,7 +1052,7 @@ fn enroll_single_iteration(
                 label_was_explicit,
                 replace,
                 plan: &plan,
-                interpreter_enabled: Some(!no_interpreter),
+                interpreter_enabled: no_interpreter.then_some(false),
                 bundle,
                 share_payloads,
                 source_hint: import_source_path.as_deref(),
@@ -871,30 +1064,73 @@ fn enroll_single_iteration(
                 env,
             })?;
 
-            let (created, eff_shares, upload_invites) = match upload {
-                UploadOutcome::Skipped {
-                    candidate_label: cl,
-                    message,
-                } => {
-                    return Ok(IterationOutcome {
-                        exit_code: 0,
-                        aborted: false,
-                        skipped: true,
-                        duplicate: false,
-                        label: cl,
+            let (created, replaced_in_place, deleted_existing_id, mut eff_shares, upload_invites) =
+                match upload {
+                    UploadOutcome::Skipped {
+                        candidate_label: cl,
                         message,
-                    });
-                }
-                UploadOutcome::Created {
-                    created,
-                    candidate_label: cl,
-                    effective_share_payloads,
-                    pending_invites,
-                } => {
-                    candidate_label = cl;
-                    (created, effective_share_payloads, pending_invites)
-                }
-            };
+                        deleted_existing_id,
+                        inherited_shares,
+                    } => {
+                        if let Some(ls) = loop_state {
+                            ls.remember_skipped_recreation(
+                                provider,
+                                &cl,
+                                deleted_existing_id.as_deref(),
+                                inherited_shares,
+                            );
+                        }
+                        return Ok(IterationOutcome {
+                            exit_code: 0,
+                            aborted: false,
+                            skipped: true,
+                            duplicate: false,
+                            label: cl,
+                            message,
+                        });
+                    }
+                    UploadOutcome::Created {
+                        created,
+                        replaced_in_place,
+                        deleted_existing_id,
+                        candidate_label: cl,
+                        effective_share_payloads,
+                        pending_invites,
+                    } => {
+                        candidate_label = cl;
+                        (
+                            created,
+                            replaced_in_place,
+                            deleted_existing_id,
+                            effective_share_payloads,
+                            pending_invites,
+                        )
+                    }
+                };
+
+            let (import_note, scrub_warning) = import_source_path
+                .as_deref()
+                .map(|source| {
+                    // Stop any daemon holding the source credentials before rewriting them.
+                    stop_imported_codex_daemon(source, env);
+                    let uploaded_refresh_token = bundle
+                        .pointer("/auth_json/tokens/refresh_token")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let path = source.display();
+                    match scrub_imported_codex_source_refresh_token(source, uploaded_refresh_token, env) {
+                        Ok(true) => (
+                            format!(" (scrubbed single-use refresh_token from {path} so local codex cannot invalidate Cloud refresh.)"),
+                            String::new(),
+                        ),
+                        Ok(false) => (String::new(), String::new()),
+                        Err(_) => (
+                            String::new(),
+                            format!("\nWarning: Could not clear refresh_token from {path}. Stock codex may sign this seat out if it refreshes the token."),
+                        ),
+                    }
+                })
+                .unwrap_or_default();
 
             let mut acc = created.get("account").cloned().unwrap_or_else(|| {
                 json!({
@@ -911,49 +1147,25 @@ fn enroll_single_iteration(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let is_duplicate = created.get("already_enrolled").and_then(Value::as_bool)
-                == Some(true)
+            let is_duplicate = replaced_in_place
+                || created.get("already_enrolled").and_then(Value::as_bool) == Some(true)
                 || seen_label.is_some()
                 || loop_state.as_deref().is_some_and(|ls| {
                     !acc_id_str.is_empty() && ls.seen_account_ids.contains(&acc_id_str)
                 });
 
+            if let Some(ref mut ls) = loop_state {
+                ls.remember_uploaded_account(&acc, deleted_existing_id.as_deref());
+            }
             acc = probe_initial_codex_usage_if_unpopulated(acc, auth_json, cwd, env);
             remove_temp_private_dir(temp_login_dir.as_deref());
             temp_login_dir = None;
 
+            if !replaced_in_place {
+                record_account_sign_in(&acc, env, now_ms);
+            }
             let lease_materialized =
                 lease_and_sync_after_enroll("codex", &acc, &candidate_label, cwd, env, now_ms);
-
-            let scrubbed_source = if mode == "import" && lease_materialized {
-                if let Some(ref src_path) = import_source_path {
-                    scrub_imported_codex_source_refresh_token(src_path, env).unwrap_or(false)
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            if scrubbed_source {
-                if let Some(ref src_path) = import_source_path {
-                    if let Some(src_home) = src_path.parent() {
-                        let managed_home = pdd_managed_codex_home(env);
-                        let mut same_home =
-                            resolve_absolute(src_home) == resolve_absolute(&managed_home);
-                        if !same_home {
-                            if let (Ok(rs), Ok(rm)) =
-                                (fs::canonicalize(src_home), fs::canonicalize(&managed_home))
-                            {
-                                same_home = rs == rm;
-                            }
-                        }
-                        if !same_home {
-                            stop_codex_app_server_daemon(src_home, env, None);
-                        }
-                    }
-                }
-            }
 
             let final_label = acc
                 .get("label")
@@ -965,15 +1177,19 @@ fn enroll_single_iteration(
                 if !subject_acc_id.is_empty() {
                     ls.by_subject_id.insert(subject_acc_id, final_label.clone());
                 }
-                if !acc_id_str.is_empty() {
-                    ls.seen_account_ids.insert(acc_id_str);
-                }
-                if !is_duplicate {
-                    let advance = ls.has_explicit_prefix || email_base.is_empty();
-                    ls.commit_candidate_label(&candidate_label, &final_label, advance);
-                }
+                let advance = ls.has_explicit_prefix || email_base.is_empty();
+                ls.commit_iteration_label(
+                    &candidate_label,
+                    &final_label,
+                    advance,
+                    is_duplicate,
+                    replaced_in_place,
+                );
             }
 
+            let recovered_shares = loop_state.as_deref_mut().is_some_and(|ls| {
+                ls.recover_skipped_shares(provider, &final_label, &mut eff_shares)
+            });
             let share_notes = if eff_shares.is_empty() {
                 Vec::new()
             } else {
@@ -983,9 +1199,23 @@ fn enroll_single_iteration(
                     cwd,
                     env,
                     &upload_invites,
-                    loop_state.map(|ls| &mut ls.shared_keys),
-                )?
+                    loop_state.as_deref_mut().map(|ls| &mut ls.shared_keys),
+                )
+                .map_err(|err| {
+                    if scrub_warning.is_empty() {
+                        return err;
+                    }
+                    CloudAccountsError::new(format!("{}{scrub_warning}", err.message()), err.code())
+                        .with_status(err.status())
+                        .with_payload(err.payload().cloned())
+                        .with_exit_code(err.exit_code())
+                })?
             };
+            if let Some(ls) =
+                loop_state.filter(|_| deleted_existing_id.is_some() || recovered_shares)
+            {
+                ls.refresh_after_legacy_recreation(&acc_id_str, &eff_shares, cwd, env);
+            }
             let share_suffix = format_share_suffix(&share_notes);
             let effective_interpreter = acc
                 .get("interpreter_enabled")
@@ -1010,7 +1240,7 @@ fn enroll_single_iteration(
                     duplicate: true,
                     label: final_label.clone(),
                     message: format!(
-                        "Already enrolled as {final_label} — refreshed credentials. Existing shares remain active.{share_suffix}\n{interpreter_notice}"
+                        "Already enrolled as {final_label} — refreshed credentials. Existing shares remain active.{share_suffix}\n{interpreter_notice}{scrub_warning}"
                     ),
                 });
             }
@@ -1026,26 +1256,6 @@ fn enroll_single_iteration(
             } else {
                 format!("lease pending for {managed_disp}")
             };
-            let import_note = if scrubbed_source {
-                format!(
-                    " (scrubbed single-use refresh_token from {} so local codex cannot invalidate Cloud refresh.)",
-                    import_source_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
-                )
-            } else if mode == "import" && import_source_path.is_some() && !lease_materialized {
-                format!(
-                    " (left {} unscrubbed because local lease materialization did not complete.)",
-                    import_source_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
-                )
-            } else {
-                String::new()
-            };
-
             Ok(IterationOutcome {
                 exit_code: 0,
                 aborted: false,
@@ -1053,7 +1263,7 @@ fn enroll_single_iteration(
                 duplicate: false,
                 label: final_label.clone(),
                 message: format!(
-                    "Enrolled Codex account \"{final_label}\" in PDD Cloud ({identity_note}{mat_note}).{share_suffix}{import_note}\n{interpreter_notice}"
+                    "Enrolled Codex account \"{final_label}\" in PDD Cloud ({identity_note}{mat_note}).{share_suffix}{import_note}\n{interpreter_notice}{scrub_warning}"
                 ),
             })
         })();
@@ -1153,7 +1363,32 @@ fn enroll_single_iteration(
         || loop_state
             .as_deref()
             .is_some_and(|ls| ls.has_explicit_prefix);
-    let candidate_label = if let Some(ref mut ls) = loop_state {
+    let login_key = loop_state.as_deref().filter(|ls| ls.replace).and_then(|_| {
+        if provider == "agy" {
+            bundle["id_token_email"]
+                .as_str()
+                .map(str::trim)
+                .filter(|email| !email.is_empty())
+                .map(str::to_ascii_lowercase)
+                .or_else(|| {
+                    bundle
+                        .pointer("/token/refresh_token")
+                        .and_then(Value::as_str)
+                        .map(claude_token_fingerprint)
+                })
+        } else {
+            bundle["oauth_token"].as_str().map(claude_token_fingerprint)
+        }
+    });
+    let seen_label = login_key.as_ref().and_then(|key| {
+        loop_state
+            .as_deref()
+            .and_then(|ls| ls.by_subject_id.get(key))
+            .cloned()
+    });
+    let candidate_label = if let Some(label) = seen_label.as_ref() {
+        label.clone()
+    } else if let Some(ref mut ls) = loop_state {
         ls.peek_next_numbered_label()
     } else if let Some(req_lbl) = requested_label.filter(|s| !s.trim().is_empty()) {
         sanitize_label(req_lbl, "")
@@ -1201,11 +1436,28 @@ fn enroll_single_iteration(
         env,
     })?;
 
-    let (created, resolved_label, eff_shares, upload_invites) = match upload {
+    let (
+        created,
+        replaced_in_place,
+        deleted_existing_id,
+        resolved_label,
+        mut eff_shares,
+        upload_invites,
+    ) = match upload {
         UploadOutcome::Skipped {
             candidate_label: cl,
             message,
+            deleted_existing_id,
+            inherited_shares,
         } => {
+            if let Some(ls) = loop_state {
+                ls.remember_skipped_recreation(
+                    provider,
+                    &cl,
+                    deleted_existing_id.as_deref(),
+                    inherited_shares,
+                );
+            }
             return Ok(IterationOutcome {
                 exit_code: 0,
                 aborted: false,
@@ -1217,10 +1469,19 @@ fn enroll_single_iteration(
         }
         UploadOutcome::Created {
             created,
+            replaced_in_place,
+            deleted_existing_id,
             candidate_label: cl,
             effective_share_payloads,
             pending_invites,
-        } => (created, cl, effective_share_payloads, pending_invites),
+        } => (
+            created,
+            replaced_in_place,
+            deleted_existing_id,
+            cl,
+            effective_share_payloads,
+            pending_invites,
+        ),
     };
 
     let acc = created.get("account").cloned().unwrap_or_else(|| {
@@ -1235,11 +1496,16 @@ fn enroll_single_iteration(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let is_duplicate = created.get("already_enrolled").and_then(Value::as_bool) == Some(true)
+    let is_duplicate = replaced_in_place
+        || seen_label.is_some()
+        || created.get("already_enrolled").and_then(Value::as_bool) == Some(true)
         || loop_state
             .as_deref()
             .is_some_and(|ls| !acc_id_str.is_empty() && ls.seen_account_ids.contains(&acc_id_str));
 
+    if !replaced_in_place {
+        record_account_sign_in(&acc, env, now_ms);
+    }
     if provider == "claude" {
         let _ = lease_and_sync_after_enroll(provider, &acc, &resolved_label, cwd, env, now_ms);
     }
@@ -1250,14 +1516,22 @@ fn enroll_single_iteration(
         .to_string();
 
     if let Some(ref mut ls) = loop_state {
-        if !acc_id_str.is_empty() {
-            ls.seen_account_ids.insert(acc_id_str);
+        if let Some(key) = login_key {
+            ls.by_subject_id.insert(key, final_label.clone());
         }
-        if !is_duplicate {
-            ls.commit_candidate_label(&resolved_label, &final_label, true);
-        }
+        ls.remember_uploaded_account(&acc, deleted_existing_id.as_deref());
+        ls.commit_iteration_label(
+            &resolved_label,
+            &final_label,
+            true,
+            is_duplicate,
+            replaced_in_place,
+        );
     }
 
+    let recovered_shares = loop_state
+        .as_deref_mut()
+        .is_some_and(|ls| ls.recover_skipped_shares(provider, &final_label, &mut eff_shares));
     let share_notes = if eff_shares.is_empty() {
         Vec::new()
     } else {
@@ -1267,9 +1541,12 @@ fn enroll_single_iteration(
             cwd,
             env,
             &upload_invites,
-            loop_state.map(|ls| &mut ls.shared_keys),
+            loop_state.as_deref_mut().map(|ls| &mut ls.shared_keys),
         )?
     };
+    if let Some(ls) = loop_state.filter(|_| deleted_existing_id.is_some() || recovered_shares) {
+        ls.refresh_after_legacy_recreation(&acc_id_str, &eff_shares, cwd, env);
+    }
     let share_suffix = format_share_suffix(&share_notes);
 
     let message = if is_duplicate {
@@ -1394,6 +1671,7 @@ pub fn enroll_or_import_account(
         by_subject_id: BTreeMap::new(),
         seen_account_ids,
         shared_keys: BTreeSet::new(),
+        skipped_shares: BTreeMap::new(),
     };
 
     let mut enrolled_labels: Vec<String> = Vec::new();

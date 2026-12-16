@@ -1,0 +1,9 @@
+*
+!/.gitignore
+!/autopilot/
+!/autopilot/**
+!/cards/
+!/cards/**
+!/records/
+!/records/**
+!/live-test.md

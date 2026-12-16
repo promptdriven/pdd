@@ -16,6 +16,10 @@ path = "src/bin/pdd-claude.rs"
 name = "pdd-agy"
 path = "src/bin/pdd-agy.rs"
 
+[[test]]
+name = "cloud_401_hint"
+path = "tests/support/cloud_401_hint.rs"
+
 [dependencies]
 base64.workspace = true
 bytes.workspace = true

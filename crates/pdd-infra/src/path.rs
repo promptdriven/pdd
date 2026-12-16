@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/infra-path.prompt.md
+
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -46,6 +48,27 @@ fn is_windows_drive_path(value: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
+pub fn decode_uri_component_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
 pub fn normalize_posix_path(input: &str) -> String {
     let is_abs = input.starts_with('/');
     let mut stack: Vec<&str> = Vec::new();
@@ -92,6 +115,22 @@ pub fn posix_basename(path: &str) -> &str {
     }
 }
 
+/// Byte-safe ASCII case-insensitive suffix check (never panics on non-ASCII UTF-8).
+pub fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let fb = suffix.as_bytes();
+    sb.len() >= fb.len() && sb[sb.len() - fb.len()..].eq_ignore_ascii_case(fb)
+}
+
+/// Byte-safe ASCII case-insensitive suffix strip (never panics on non-ASCII UTF-8).
+pub fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if ends_with_ascii_ci(s, suffix) {
+        s.get(..s.len() - suffix.len())
+    } else {
+        None
+    }
+}
+
 pub fn join_posix(base_dir: &str, target: &str) -> String {
     if target.starts_with('/') {
         return normalize_posix_path(target);
@@ -134,18 +173,6 @@ pub fn is_secret_path(file_path: &str) -> bool {
         || lower.ends_with("/.pdd/agents.json")
         || lower == ".config/pdd/agents.json"
         || lower.ends_with("/.config/pdd/agents.json")
-}
-
-pub fn is_blocked_secret_path(file_path: &str) -> bool {
-    if is_secret_path(file_path) {
-        return true;
-    }
-    let base_lower = posix_basename(file_path).to_ascii_lowercase();
-    base_lower == ".env"
-        || base_lower.starts_with(".env.")
-        || base_lower == "credentials"
-        || base_lower.starts_with("credentials.")
-        || base_lower == ".aws-credentials"
 }
 
 fn has_installed_pdd_skill(root: &Path) -> bool {

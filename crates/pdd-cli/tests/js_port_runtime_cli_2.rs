@@ -2,7 +2,7 @@
 //! lines and `criterion_coverage` in `--json` and `--read`, paid `--affected` dispatch
 //! membership and option rejection, `--target code` step rules, `--target both` exit
 //! handling, `--blind-build` and `--live-local` refusals, direct runs (`pdd <prompt>`,
-//! `pdd --product`), saved-batch isolation, `--lf --fresh`, and `pdd -VV`.
+//! `pdd --product`), saved-batch isolation, `--lf` (and the refused `--lf --fresh`), and `pdd -VV`.
 //! Every hosted call goes to a loopback fake runtime (`PDD_RUNTIME_URL`).
 //! Part 2 of the tests ported from JS; shared helpers are repeated in each part.
 #![allow(dead_code, unused_imports)]
@@ -230,7 +230,7 @@ fn pdd(cwd: &Path, sb: &Sandbox, origin: &str, args: &[&str]) -> (i32, String, S
         .env("XDG_CONFIG_HOME", sb.home.join("config"))
         .env("PDD_STATE_DIR", &sb.state)
         .env("PDD_RUNTIME_URL", origin)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", path)
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
@@ -564,7 +564,7 @@ impl BbProject {
             .env("TMPDIR", &self.tmpdir)
             .env("PDD_STATE_DIR", self.home.join("state"))
             .env("PDD_RUNTIME_URL", runtime)
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .output()
@@ -644,7 +644,7 @@ fn live_local_bad_manifest_files_and_incompatible_flags_exit_2_without_network()
             .env("HOME", &home)
             .env("PDD_STATE_DIR", home.join("state"))
             .env("PDD_RUNTIME_URL", &net.origin)
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .env("GH_TOKEN", "gho_fixture_token_not_used")
             .output()
             .unwrap();
@@ -901,7 +901,7 @@ fn pd_run(cwd: &Path, args: &[&str], home: &Path, state: &Path, gh: &Path, origi
         .env("HOME", home)
         .env("PDD_STATE_DIR", state)
         .env("PDD_RUNTIME_URL", origin)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PDD_NO_OPEN", "1")
         .env("PATH", format!("{}:{sys_path}", gh.display()))
         .env_remove("GH_TOKEN")
@@ -1067,7 +1067,6 @@ fn pd_direct_run_argv_grid_keeps_program_args_and_pdd_options_apart() {
     };
     // (argv, operands, option keys). Empty operands with "help" key means focused direct help.
     let ok: &[(&[&str], &[&str], &[&str])] = &[
-        (&["app-map.json"], &["app-map.json"], &[]),
         (
             &["prompts/calc.prompt.md", "add", "--a", "1"],
             &["prompts/calc.prompt.md", "add", "--a", "1"],
@@ -1171,7 +1170,6 @@ fn pd_direct_run_argv_grid_keeps_program_args_and_pdd_options_apart() {
         &["help", "."],
         &["--product", "--help"],
         &["--stop", "todo", "--help"],
-        &["app-map.json", "--help"],
     ] {
         let a: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         let p = parse_argv(&a, rt).unwrap();
@@ -1184,7 +1182,10 @@ fn pd_direct_run_argv_grid_keeps_program_args_and_pdd_options_apart() {
     for argv in [
         &["--foo.prompt.md"][..],
         &[".prompt.md"],
+        &["app-map.json"],
+        &["app-map.json", "--help"],
         &["app-map.json", "foo", "bar"],
+        &["run", "app-map.json"],
         &[".", "extra"],
         &["--fresh=1"],
         &["--serve", "70000"],
@@ -1382,9 +1383,7 @@ fn pd_auto_screen_tab_for_plain_prose_ui_without_hijacking_other_sessions() {
 // new upload, and `--product --fresh` implies `--new` (stop, then a fresh upload).
 #[test]
 fn pd_product_capability_reopen_and_fresh_implies_new() {
-    let mut doc = pd_test_doc("prompts/counter.prompt.md", "counter", "render");
-    doc["app_maps"] = json!(["app/maps/counter.json"]);
-    let doc = doc.to_string();
+    let doc = pd_test_doc("prompts/counter.prompt.md", "counter", "render").to_string();
     let st = pd_story("counter");
     let map = json!({
         "schema_version": "prompt-runtime.app-map.v1",
@@ -1689,11 +1688,24 @@ fn pd_fail_only_citations_keep_check_citation_without_uncited_summary() {
     }
 }
 
-// test/runtime-client-upgrade-3594.test.mjs (#3594 R1): `pdd test --lf --fresh` reruns only
-// the last failed Story and sends it with fresh: true.
+// `pdd test --lf --fresh` exits 2 before any check: the runtime client's `--fresh` clears the
+// cache that `--lf` reads. `--lf` alone reruns only the last failed Story, and `--fresh` alone
+// sends `fresh: true`.
 #[test]
-fn pd_lf_fresh_reruns_only_the_last_failed_story_fresh() {
+fn pd_lf_reruns_only_the_last_failed_story_and_refuses_fresh() {
     let repo = pd_calc_repo(true);
+    let second = repo.path().join("tests/calc2.json");
+    let contents = fs::read_to_string(&second).unwrap();
+    fs::write(
+        second,
+        contents.replace("prompts/calc.prompt.md", "prompts/calc2.prompt.md"),
+    )
+    .unwrap();
+    fs::copy(
+        repo.path().join("prompts/calc.prompt.md"),
+        repo.path().join("prompts/calc2.prompt.md"),
+    )
+    .unwrap();
     let (home, state, gh) = (
         tempdir().unwrap(),
         tempdir().unwrap(),
@@ -1719,7 +1731,7 @@ fn pd_lf_fresh_reruns_only_the_last_failed_story_fresh() {
     assert_eq!(first.code, 1, "{}", first.err);
     assert_eq!(checks().len(), 2);
     fail.store(false, Ordering::SeqCst);
-    let lf = pd_run(
+    let lf_fresh = pd_run(
         repo.path(),
         &["test", "--lf", "--fresh", "--json"],
         home.path(),
@@ -1727,11 +1739,31 @@ fn pd_lf_fresh_reruns_only_the_last_failed_story_fresh() {
         gh.path(),
         &srv.origin,
     );
+    assert_eq!(lf_fresh.code, 2, "{}", lf_fresh.err);
+    assert!(lf_fresh.err.contains("--cache-clear"), "{}", lf_fresh.err);
+    assert_eq!(checks().len(), 2, "a refused --lf --fresh sends no check");
+    let lf = pd_run(
+        repo.path(),
+        &["test", "--lf", "--json"],
+        home.path(),
+        state.path(),
+        gh.path(),
+        &srv.origin,
+    );
     assert_eq!(lf.code, 0, "{}", lf.err);
+    assert!(!repo.path().join(".pdd/records").exists());
+    assert!(!repo
+        .path()
+        .join(".pdd/cache/verification-records.lock")
+        .exists());
     let sent = checks();
     assert_eq!(sent.len(), 3, "only the failed Story runs again");
     assert!(sent[2].to_string().contains("calc2"));
-    // Standalone `--fresh` without `--lf` clears the cache and sends `fresh: true`.
+    assert!(
+        sent[2].get("fresh").is_none(),
+        "plain --lf does not ask for fresh checks"
+    );
+    // Standalone `--fresh` clears the cache (like `--cache-clear`) and sends `fresh: true`.
     let fresh_run = pd_run(
         repo.path(),
         &["test", "calc2", "--fresh", "--json"],
@@ -1777,7 +1809,7 @@ fn pd_detailed_version_token_deadline_redirects_and_quiet_help() {
             .env("PATH", format!("{}:/usr/bin:/bin", d.path().display()))
             .env("PDD_RUNTIME_URL", origin)
             .env("PD_GH_MODE", mode)
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .stdin(Stdio::null())

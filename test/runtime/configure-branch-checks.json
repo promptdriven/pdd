@@ -1,0 +1,38 @@
+{
+  "entry_path": "prompts/cli/prove.prompt.md",
+  "steps": [
+    {
+      "id": "recipe-and-timeout",
+      "op": "parse_verify_config",
+      "input": {
+        "raw": {"verify": {"checks": [{"id": "coffee", "when": ["src/coffee.rs"], "run": "echo coffee"}], "timeout_minutes": 25}},
+        "source_path": "pdd.json"
+      },
+      "checks": {
+        "match-check": [["result", "/checks/0/id", "=", "coffee"], ["result", "/checks/0/when/0", "=", "src/coffee.rs"], ["result", "/checks/0/run", "=", "echo coffee"], ["result", "/errors", "=", []]],
+        "validate-timeout": [["result", "/timeout_minutes", "=", 25]]
+      }
+    },
+    {
+      "id": "bad-timeout",
+      "op": "parse_verify_config",
+      "input": {"raw": {"verify": {"timeout_minutes": 0}}, "source_path": "pdd.json"},
+      "checks": {"validate-timeout": [["result", "/errors", "count", 1]]}
+    },
+    {
+      "id": "accepted-aliases",
+      "op": "parse_verify_config",
+      "input": {
+        "raw": {"verify": {"paths": [{"id": "coffee", "when": ["src/coffee.rs"], "run": "echo coffee"}], "formal_command": "echo formal"}},
+        "source_path": "pdd.json"
+      },
+      "checks": {"accept-legacy-config": [["result", "/checks/0/id", "=", "coffee"], ["result", "/checks/0/run", "=", "echo coffee"], ["result", "/formal_command", "=", "echo formal"], ["result", "/errors", "=", []]]}
+    },
+    {
+      "id": "retired-report",
+      "op": "parse_verify_config",
+      "input": {"raw": {"verify": {"report": "proof.json"}}, "source_path": "pdd.json"},
+      "checks": {"warn-retired-report": [["result", "/warnings", "count", 1], ["result", "/errors", "=", []]]}
+    }
+  ]
+}

@@ -7,8 +7,10 @@
 //! through the single managed `@promptdriven/runtime-client@2.2.0+` package while preserving
 //! secret redaction, clean exit codes, and server-hinted non-blocking refresh.
 
+pub(crate) mod verification;
+
 use crate::client::auth::CLIENT_VERSION;
-use crate::jit::{check_node, NodeCheck, NODE_REQUIRED_MESSAGE};
+use crate::jit::{check_node, NodeCheck, NODE_EXEC_PATH_ENV};
 use crate::manager::{
     resolve_runtime_client, ResolveOptions, RESOLVED_RUNTIME_CLIENT_DIR_ENV,
     RESOLVED_RUNTIME_CLIENT_SOURCE_ENV,
@@ -16,19 +18,32 @@ use crate::manager::{
 use crate::runners::{
     collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_RUNTIME_RUNNER,
 };
+use pdd_core::discovery::discover_project;
+use pdd_core::discovery::story_plan::{summarize, ReportingPlan, RunResults, Verdict};
+use pdd_core::verification_records::{VerificationRun, VerificationScope};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::redact_secrets;
+use pdd_infra::subprocess::{lookup_env_ci, lookup_path_env, write_stdout_epipe_safe};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use verification::is_verification;
 
 pub const RUNTIME_RUNNER_PATH_ENV: &str = "PDD_RUNTIME_RUNNER_PATH";
 pub const RUNTIME_RUNNER_RELATIVE_PATH: &str = "runtime-jit/runtime-runner.mjs";
+pub const RUNTIME_NODE_REQUIRED_MESSAGE: &str =
+    "Hosted Prompt Interpreter, live preview, and `pdd mcp` commands require Node.js >= 22.16.0 (offline Rust commands such as lint, draw, status, and prove run without Node).";
+/// `pdd test --retry-unresolved` fails closed: the runtime client would run every Story again.
+pub const RETRY_UNRESOLVED_UNSUPPORTED: &str = "pdd test --retry-unresolved is not supported by the runtime client. Run `pdd test --reconcile <BATCH>` followed by `pdd test --retry <BATCH>` (for unstarted checks) or `pdd test --lf` (for failed Stories).\n";
+/// `pdd test --lf` with `--fresh` or `--cache-clear` fails closed: both clear the test cache that
+/// `--lf` reads, so the runtime client would drop `--lf` and run the normal selection.
+pub const LF_CACHE_RESET_UNSUPPORTED: &str = "pdd test --lf cannot be combined with --fresh or --cache-clear: both clear the test cache that --lf reads. Run `pdd test --lf` for the last failures or `pdd test --cache-clear` for fresh checks.\n";
 const EXE_ANCESTOR_LEVELS: usize = 8;
 
 #[derive(Debug, Clone, Default)]
@@ -36,10 +51,8 @@ pub struct CheckOptions {
     pub lint_only: bool,
     pub local_only: bool,
     pub remote: bool,
-    pub emit_v1: bool,
-    pub write: bool,
-    pub bind_criteria: bool,
     pub affected: bool,
+    pub affected_base_sha: Option<String>,
     pub journeys: Option<Option<String>>,
     pub files: bool,
     pub explain_bindings: bool,
@@ -59,7 +72,6 @@ pub struct CheckOptions {
     pub maintenance_timeout_secs: Option<u64>,
     pub fail_fast: bool,
     pub no_restart_replacement: bool,
-    pub app_map: Option<String>,
     pub poll_ms: Option<u64>,
 }
 
@@ -93,13 +105,12 @@ pub struct TryOptions {
     pub product: bool,
     pub parts: Option<String>,
     pub journey: Option<String>,
-    pub app_map: Option<String>,
     pub max_calls: Option<u64>,
     pub maintenance_timeout_secs: Option<u64>,
     pub fail_fast: bool,
     pub no_open: bool,
+    pub direct: bool,
     pub no_wait: bool,
-    pub agent: Option<String>,
     pub data_file: Option<String>,
     pub show_data: bool,
     pub quiet: bool,
@@ -255,10 +266,14 @@ pub fn locate_runtime_runner(
     })
 }
 
+type CheckOutput = Arc<Mutex<Option<String>>>;
+
 struct BridgeEnv {
     node: PathBuf,
     runner: PathBuf,
     child_env: BTreeMap<String, String>,
+    check_output: Option<CheckOutput>,
+    report_plan: Option<ReportingPlan>,
 }
 
 fn collect_compiled_scenarios(cwd: &Path) -> Map<String, Value> {
@@ -278,10 +293,11 @@ fn prepare_bridge(
         "PATH",
         "HOME",
         "USERPROFILE",
+        NODE_EXEC_PATH_ENV,
         "PDD_RUNTIME_CLIENT_HOME",
         "PDD_RUNTIME_CLIENT_PATH",
     ] {
-        if !lookup_env.contains_key(key) {
+        if lookup_env_ci(&lookup_env, key).is_none() {
             if let Ok(val) = std::env::var(key) {
                 if !val.trim().is_empty() {
                     lookup_env.insert(key.to_string(), val);
@@ -292,10 +308,7 @@ fn prepare_bridge(
     let node = match check_node(&lookup_env) {
         NodeCheck::Supported { path, .. } => path,
         NodeCheck::Missing | NodeCheck::TooOld { .. } => {
-            return Err((
-                5,
-                format!("Prompt Runtime commands require Node.js 22+. {NODE_REQUIRED_MESSAGE}"),
-            ));
+            return Err((5, RUNTIME_NODE_REQUIRED_MESSAGE.to_string()));
         }
     };
     let current_exe = std::env::current_exe().ok();
@@ -322,9 +335,14 @@ fn prepare_bridge(
     .map_err(|e| (5, e.message()))?;
 
     let mut child_env = env.clone();
-    if !child_env.contains_key("PATH") {
-        if let Some(sys_path) = lookup_env.get("PATH") {
-            child_env.insert("PATH".to_string(), sys_path.clone());
+    if lookup_path_env(&child_env).is_none() {
+        if let Some(sys_path) = lookup_path_env(&lookup_env) {
+            child_env.insert("PATH".to_string(), sys_path.to_string());
+        }
+    }
+    if lookup_env_ci(&child_env, NODE_EXEC_PATH_ENV).is_none() {
+        if let Some(node_exec) = lookup_env_ci(&lookup_env, NODE_EXEC_PATH_ENV) {
+            child_env.insert(NODE_EXEC_PATH_ENV.to_string(), node_exec.to_string());
         }
     }
     child_env.insert(
@@ -339,6 +357,8 @@ fn prepare_bridge(
         node,
         runner,
         child_env,
+        check_output: None,
+        report_plan: None,
     })
 }
 
@@ -366,17 +386,11 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     if o.remote {
         map.insert("--remote".to_string(), Value::Bool(true));
     }
-    if o.emit_v1 {
-        map.insert("--emit-v1".to_string(), Value::Bool(true));
-    }
-    if o.write {
-        map.insert("--write".to_string(), Value::Bool(true));
-    }
-    if o.bind_criteria {
-        map.insert("--bind-criteria".to_string(), Value::Bool(true));
-    }
     if o.affected {
         map.insert("--affected".to_string(), Value::Bool(true));
+        if let Some(ref anchor) = o.affected_base_sha {
+            map.insert("--base".to_string(), Value::String(anchor.clone()));
+        }
     }
     if let Some(ref j) = o.journeys {
         map.insert("--journeys".to_string(), Value::Bool(true));
@@ -403,12 +417,6 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     if let Some(ref retry) = o.retry {
         map.insert("--retry".to_string(), Value::String(retry.clone()));
     }
-    if let Some(ref retry_u) = ext.retry_unresolved {
-        map.insert(
-            "--retry-unresolved".to_string(),
-            Value::String(retry_u.clone()),
-        );
-    }
     if let Some(ref rec) = o.reconcile {
         map.insert("--reconcile".to_string(), Value::String(rec.clone()));
     }
@@ -418,9 +426,10 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     if o.last_failed {
         map.insert("--lf".to_string(), Value::Bool(true));
     }
-    // In @promptdriven/runtime-client, `--cache-clear` skips `--lf` filtering;
-    // when `--lf` is active, pass `--lf` so only last-failed stories rerun.
-    if (o.fresh && !o.last_failed) || o.cache_clear {
+    // The runtime client has no check `--fresh`; its `--cache-clear` clears the
+    // test cache and requests `fresh: true`. `--lf` with either is refused before
+    // this point because a cleared cache would drop `--lf`.
+    if o.fresh || o.cache_clear {
         map.insert("--cache-clear".to_string(), Value::Bool(true));
     }
     if o.details {
@@ -452,9 +461,6 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     }
     if o.no_restart_replacement {
         map.insert("--no-restart-replacement".to_string(), Value::Bool(true));
-    }
-    if let Some(ref am) = o.app_map {
-        map.insert("--app-map".to_string(), Value::String(am.clone()));
     }
     if ext.live_local.enabled {
         map.insert("--live-local".to_string(), Value::Bool(true));
@@ -515,9 +521,6 @@ fn build_try_options_json(
     if let Some(ref journey) = o.journey {
         map.insert("--journey".to_string(), Value::String(journey.clone()));
     }
-    if let Some(ref am) = o.app_map {
-        map.insert("--app-map".to_string(), Value::String(am.clone()));
-    }
     if let Some(mc) = o.max_calls {
         map.insert("--max-calls".to_string(), Value::Number(mc.into()));
     }
@@ -530,7 +533,12 @@ fn build_try_options_json(
     if o.fail_fast {
         map.insert("--fail-fast".to_string(), Value::Bool(true));
     }
-    let is_direct_cli_prompt = words.len() > 1
+    // The same rule the runtime client uses to run a prompt as a direct program, which refuses
+    // `--no-open`. A lone `--data` is not in it: that run may open a browser session, so it keeps
+    // the person's `--no-open`.
+    let runs_as_direct_program = words.first().is_some_and(|w| w.ends_with(".prompt.md"))
+        && (words.len() > 1 || o.show_data || o.quiet);
+    let is_direct_cli_prompt = runs_as_direct_program
         || (words.len() == 1
             && words[0].ends_with(".prompt.md")
             && !o.page
@@ -558,7 +566,7 @@ fn build_try_options_json(
         }
     };
     let is_non_browser_try = o.save_last || o.stop || is_direct_cli_prompt;
-    if o.no_open
+    if (o.no_open && !runs_as_direct_program)
         || (!is_non_browser_try
             && (headless_linux
                 || env.get("PDD_NO_BROWSER").is_some_and(|v| {
@@ -567,11 +575,11 @@ fn build_try_options_json(
     {
         map.insert("--no-open".to_string(), Value::Bool(true));
     }
+    if o.direct {
+        map.insert("--direct".to_string(), Value::Bool(true));
+    }
     if o.no_wait {
         map.insert("--no-wait".to_string(), Value::Bool(true));
-    }
-    if let Some(ref agent) = o.agent {
-        map.insert("--agent".to_string(), Value::String(agent.clone()));
     }
     if let Some(ref data_file) = o.data_file {
         map.insert("--data".to_string(), Value::String(data_file.clone()));
@@ -646,6 +654,27 @@ fn attach_payload_env(cmd: &mut Command, payload_str: String) -> Option<PayloadT
     None
 }
 
+#[cfg(unix)]
+fn attach_payload_pipe(cmd: &mut Command) -> io::Result<(io::PipeReader, io::PipeWriter)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let (reader, writer) = io::pipe()?;
+    let source = reader.as_raw_fd();
+    let target = if source == 63 { 62 } else { 63 };
+    cmd.env("PDD_RUNTIME_PAYLOAD_FD", target.to_string());
+    // The reader stays open in the parent until spawn completes. The child
+    // inherits just the duplicate and closes it after consuming the snapshot.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(source, target) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok((reader, writer))
+}
+
 fn spawn_runner(
     bridge: &BridgeEnv,
     subcommand: &str,
@@ -662,27 +691,50 @@ fn spawn_runner(
         .env_clear()
         .envs(&bridge.child_env)
         .current_dir(cwd);
-    let _payload_guard = attach_payload_env(&mut cmd, payload_str);
+    for key in [
+        "PDD_RUNTIME_PAYLOAD_FD",
+        "PDD_RUNTIME_PAYLOAD_STDIN",
+        "PDD_RUNTIME_PAYLOAD_FILE",
+        "PDD_RUNTIME_PAYLOAD",
+    ] {
+        cmd.env_remove(key);
+    }
+    #[cfg(unix)]
+    let (payload_reader, payload_writer) = if subcommand == "check"
+        || payload["compiled_scenarios"]
+            .as_object()
+            .is_some_and(|files| !files.is_empty())
+    {
+        match attach_payload_pipe(&mut cmd) {
+            Ok((reader, writer)) => (Some(reader), Some(writer)),
+            Err(err) => {
+                write_err(&format!(
+                    "Could not allocate hosted scenario transport: {err}\n"
+                ));
+                return 5;
+            }
+        }
+    } else {
+        (None, None)
+    };
+    #[cfg(not(unix))]
+    let (payload_reader, payload_writer): (Option<io::PipeReader>, Option<io::PipeWriter>) =
+        (None, None);
+    let _payload_guard = if payload_writer.is_none() {
+        attach_payload_env(&mut cmd, payload_str.clone())
+    } else {
+        None
+    };
 
     if inherit_all_stdio {
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        return match cmd.status() {
-            Ok(st) => st.code().unwrap_or(1),
-            Err(err) => {
-                write_err(&format!(
-                    "Could not start PDD runtime bridge: {}\n",
-                    redact_secrets(&err.to_string(), &[])
-                ));
-                5
-            }
-        };
+    } else {
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
     }
-
-    cmd.stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -694,32 +746,241 @@ fn spawn_runner(
         }
     };
 
-    let stderr = child.stderr.take().expect("piped stderr");
-    let stderr_thread = thread::spawn(move || forward_lines(stderr, io::stderr()));
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stdout_thread = thread::spawn(move || {
-        if suppress_stdout {
-            let mut reader = stdout;
-            let _ = io::copy(&mut reader, &mut io::sink());
-        } else if json_stdout {
-            let mut raw = Vec::new();
-            let mut reader = stdout;
-            let _ = reader.read_to_end(&mut raw);
-            let mut w = io::stdout().lock();
-            let _ = w.write_all(&raw);
-            let _ = w.flush();
-        } else {
-            forward_lines(stdout, io::stdout());
+    drop(payload_reader);
+    // Drain both output streams while the child reads large snapshots.
+    let sender = payload_writer
+        .map(|mut pipe| thread::spawn(move || pipe.write_all(payload_str.as_bytes())));
+    if inherit_all_stdio {
+        if let Some(sender) = sender {
+            let _ = sender.join();
         }
-    });
-
-    let status = child.wait();
-    let _ = stdout_thread.join();
-    let _ = stderr_thread.join();
-    match status {
-        Ok(st) => st.code().unwrap_or(1),
-        Err(_) => 1,
+        return child
+            .wait()
+            .ok()
+            .and_then(|status| status.code())
+            .unwrap_or(1);
     }
+
+    let stderr = child.stderr.take().expect("piped stderr");
+    let capture_story_rows = bridge.report_plan.is_some();
+    let stderr_thread = thread::spawn(move || capture_story_results(stderr, capture_story_rows));
+    let stdout = child.stdout.take().expect("piped stdout");
+    let capture_check_output = bridge.check_output.is_some();
+    let stdout_thread = thread::spawn(move || {
+        let mut reader = stdout;
+        if (json_stdout && (!suppress_stdout || capture_check_output))
+            || (!suppress_stdout && capture_story_rows)
+        {
+            let mut raw = Vec::new();
+            let _ = reader.read_to_end(&mut raw);
+            return raw;
+        } else if suppress_stdout {
+            let _ = io::copy(&mut reader, &mut io::sink());
+        } else {
+            forward_lines(reader, io::stdout());
+        }
+        Vec::new()
+    });
+    if let Some(sender) = sender {
+        let _ = sender.join();
+    }
+    let mut code = child
+        .wait()
+        .ok()
+        .and_then(|status| status.code())
+        .unwrap_or(1);
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let receipt = stderr_thread.join().ok().flatten();
+    let mut output = stdout;
+    if let (Some(plan), Some(rows)) = (bridge.report_plan.as_ref(), receipt) {
+        output = report_story_results(plan, &rows, code, json_stdout, output, &mut code);
+    }
+    if json_stdout {
+        if let Some(slot) = bridge.check_output.as_ref() {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = String::from_utf8(output.clone()).ok();
+            }
+        }
+    }
+    if !suppress_stdout && !output.is_empty() {
+        let mut writer = io::stdout().lock();
+        if json_stdout {
+            let _ = writer.write_all(&output);
+        } else {
+            forward_lines(output.as_slice(), &mut writer);
+        }
+        let _ = writer.flush();
+    }
+    code
+}
+
+const STORY_RESULTS_PREFIX: &str = "pdd: internal Story results ";
+
+fn capture_story_results<R: Read>(reader: R, capture: bool) -> Option<Vec<Value>> {
+    if !capture {
+        forward_lines(reader, io::stderr());
+        return None;
+    }
+    let mut results = None;
+    for line in BufReader::new(reader).lines().map_while(Result::ok) {
+        if let Some(value) = line.strip_prefix(STORY_RESULTS_PREFIX) {
+            results = serde_json::from_str(value).ok();
+        } else {
+            write_err(&format!("{}\n", redact_secrets(&line, &[])));
+        }
+    }
+    results
+}
+
+fn report_story_results(
+    plan: &ReportingPlan,
+    rows: &[Value],
+    bridge_exit: i32,
+    json_mode: bool,
+    output: Vec<u8>,
+    exit: &mut i32,
+) -> Vec<u8> {
+    let mut results = RunResults::default();
+    let mut passed_slices = BTreeMap::new();
+    for row in rows {
+        let Some(path) = row["test"].as_str() else {
+            continue;
+        };
+        let Some(checks) = plan.files.get(path) else {
+            continue;
+        };
+        let all_passed = !checks.is_empty()
+            && row["checks"]["passed"].as_u64() == Some(checks.len() as u64)
+            && row["checks"]["total"].as_u64() == Some(checks.len() as u64);
+        let passed_slice = plan.explicit_file
+            && bridge_exit == 5
+            && all_passed
+            && matches!(row["state"].as_str(), Some("not_run" | "not run"))
+            && row["note_code"].as_str() == Some("criteria-not-checked");
+        let state = match row["state"].as_str() {
+            Some("passed") if all_passed => Verdict::Passed,
+            Some("failed") => Verdict::Failed,
+            _ if passed_slice => Verdict::Passed,
+            _ => Verdict::Partial,
+        };
+        if passed_slice {
+            passed_slices.insert(path, row["report_url"].as_str());
+        }
+        results.files.insert(path.to_string(), state);
+        let actual = row["all_checks"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut used = vec![false; actual.len()];
+        for check in checks {
+            let matches = |result: &Value| {
+                result["step_id"].as_str() == Some(check.step_id.as_str())
+                    && ((result["target"].as_str() == Some(check.target.as_str())
+                        && result["path"].as_str() == Some(check.path.as_str()))
+                        || (check.html
+                            && result["target"].as_str().is_some_and(|target| {
+                                target == "result" || target.starts_with("html")
+                            })))
+                    && result["criterion_id"]
+                        .as_str()
+                        .is_some_and(|id| id == check.wire_id || id == check.name)
+            };
+            let recorded = actual
+                .iter()
+                .enumerate()
+                .find(|(index, value)| !used[*index] && matches(value))
+                .and_then(|(index, value)| {
+                    used[index] = true;
+                    value["passed"].as_bool()
+                });
+            let failed = row["failed_checks"]
+                .as_array()
+                .is_some_and(|failed| failed.iter().any(matches));
+            let verdict = match recorded {
+                Some(true) => Verdict::Passed,
+                Some(false) => Verdict::Failed,
+                None if failed => Verdict::Failed,
+                None if all_passed && state == Verdict::Passed => Verdict::Passed,
+                None => Verdict::Partial,
+            };
+            results
+                .checks
+                .insert((path.to_string(), check.step, check.check), verdict);
+        }
+    }
+    let stories = summarize(plan, &results);
+    if stories.is_empty() {
+        return output;
+    }
+    let partial = !passed_slices.is_empty()
+        && results
+            .files
+            .values()
+            .all(|state| *state == Verdict::Passed);
+    let partial_line = passed_slices
+        .keys()
+        .map(|path| format!("{path} passed. Story partial."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if partial {
+        *exit = 0;
+    }
+    if json_mode {
+        let Ok(mut body) = serde_json::from_slice::<Value>(&output) else {
+            return output;
+        };
+        if partial {
+            body["exit_code"] = json!(0);
+            body["summary_line"] = json!(partial_line);
+            if let Some(scope) = body.get_mut("check_scope") {
+                scope["target"]["state"] = json!("passed");
+                scope["target"]["passed"] = json!(passed_slices.keys().collect::<Vec<_>>());
+                scope["target"]["unresolved"] = json!([]);
+                scope["guidance"] = json!("The selected file passed. The Story is partial.");
+            }
+            for row in body["rows"].as_array_mut().into_iter().flatten() {
+                if row["test"]
+                    .as_str()
+                    .is_some_and(|path| passed_slices.contains_key(path))
+                {
+                    row["state"] = json!("passed");
+                    row["summary_line"] = json!(partial_line);
+                    if let Some(row) = row.as_object_mut() {
+                        row.remove("reason");
+                    }
+                }
+            }
+        }
+        body["stories"] = json!(stories);
+        return format!("{body}\n").into_bytes();
+    }
+    if partial {
+        let mut text = format!("{partial_line}\n");
+        for url in passed_slices.values().flatten() {
+            text.push_str(&format!("Report: {url}\n"));
+        }
+        for story in stories {
+            for (name, verdict) in story.criteria {
+                let state = match verdict {
+                    Verdict::Passed => "passed",
+                    Verdict::Failed => "failed",
+                    Verdict::Partial => "not run",
+                };
+                text.push_str(&format!("  {name}: {state}\n"));
+            }
+        }
+        text.into_bytes()
+    } else {
+        output
+    }
+}
+
+fn hosted_refusal(problem: &pdd_core::discovery::PreflightProblem) -> Value {
+    let mut result = json!(problem);
+    result["message"] = json!(problem
+        .message()
+        .replace(": invalid JSON:", ": not valid JSON:"));
+    result
 }
 
 pub fn run_check(
@@ -741,13 +1002,79 @@ pub fn run_check_ext(
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let verification = if !ext.suppress_stdout && is_verification(ext) {
+        git_root(cwd).and_then(|root| {
+            let exclude_fixture_projects = words.is_empty();
+            let found = discover_project(&root, exclude_fixture_projects).ok()?;
+            Some(VerificationRun::capture(
+                &found,
+                found.tests(),
+                false,
+                exclude_fixture_projects,
+            ))
+        })
+    } else {
+        None
+    };
+    let receipt = verification.as_ref().and_then(|_| {
+        let path =
+            std::env::temp_dir().join(format!("pdd-verification-{}.json", uuid::Uuid::new_v4()));
+        write_private_payload_file(&path, b"").ok()?;
+        Some(PayloadTempFile(path))
+    });
+    let code = run_check_command(cwd, words, ext, env, receipt.as_ref(), None);
+    if code == 0 {
+        if let (Some(verification), Some(receipt)) = (verification, receipt) {
+            let tests: BTreeSet<String> = fs::read(&receipt.0)
+                .ok()
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default();
+            verification.save_passed(VerificationScope::Prompt, &tests);
+        }
+    }
+    code
+}
+
+pub(crate) fn run_check_for_comparison(
+    cwd: &Path,
+    words: &[String],
+    ext: &CheckOptionsExt,
+    env: &BTreeMap<String, String>,
+) -> (i32, Option<String>) {
+    let output = CheckOutput::default();
+    let code = run_check_command(cwd, words, ext, env, None, Some(output.clone()));
+    (
+        code,
+        Arc::into_inner(output)
+            .and_then(|slot| slot.into_inner().ok())
+            .flatten(),
+    )
+}
+
+fn run_check_command(
+    cwd: &Path,
+    words: &[String],
+    ext: &CheckOptionsExt,
+    env: &BTreeMap<String, String>,
+    receipt: Option<&PayloadTempFile>,
+    check_output: Option<CheckOutput>,
+) -> i32 {
+    if ext.retry_unresolved.is_some() {
+        write_err(RETRY_UNRESOLVED_UNSUPPORTED);
+        return 2;
+    }
+    if ext.base.last_failed && (ext.base.fresh || ext.base.cache_clear) {
+        write_err(LF_CACHE_RESET_UNSUPPORTED);
+        return 2;
+    }
+    let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
             return code;
         }
     };
+    bridge.check_output = check_output;
     let (options_map, extra_word) = build_check_options_json(ext);
     let mut final_words = words.to_vec();
     if let Some(w) = extra_word {
@@ -756,7 +1083,137 @@ pub fn run_check_ext(
         }
     }
     let cache = !ext.base.fresh;
-    let compiled_scenarios = collect_compiled_scenarios(cwd);
+    let mut compiled_scenarios = Map::new();
+    let mut criterion_names = BTreeMap::new();
+    if let Some(root) = git_root(cwd) {
+        use pdd_core::discovery::scenario_cmds::normalize_selection_words;
+        use pdd_core::discovery::story_plan::{plan, PlanOptions, MIGRATION_WARNING};
+        use pdd_core::discovery::{discover_project, select_tests};
+        let root = fs::canonicalize(&root).unwrap_or(root);
+        if let Ok(found) = discover_project(&root, final_words.is_empty()) {
+            let normalized = normalize_selection_words(&final_words, cwd, &root, &found);
+            let selection = select_tests(&found, &normalized);
+            let selected: Vec<_> = selection.selected().iter().collect();
+            let ordinary = ![
+                "--lf",
+                "--retry",
+                "--request",
+                "--read",
+                "--reconcile",
+                "--reconcile-stale",
+                "--screen",
+                "--drawing",
+                "--affected",
+                "--journeys",
+                "--files",
+                "--explain-bindings",
+                "--live-local",
+            ]
+            .iter()
+            .any(|flag| options_map.contains_key(*flag));
+            let all: Vec<_> = found.tests().iter().collect();
+            let plan = plan(
+                &found,
+                if ordinary { &selected } else { &all },
+                PlanOptions {
+                    include_documents: true,
+                    explicit_file: ordinary
+                        && matches!(normalized.as_slice(), [word] if word.ends_with(".json")),
+                },
+            );
+            if ordinary {
+                if plan.migration_warning() {
+                    write_err(&format!("Warning: {MIGRATION_WARNING}\n"));
+                }
+                let problems: Vec<_> = plan
+                    .files
+                    .values()
+                    .filter(|file| file.selected)
+                    .flat_map(|file| file.inspection.refusals().iter())
+                    .cloned()
+                    .chain(
+                        plan.stories
+                            .keys()
+                            .filter_map(|path| plan.coverage_problem(path)),
+                    )
+                    .collect();
+                if !problems.is_empty() {
+                    if ext.base.json {
+                        let rows: Vec<_> = plan
+                            .files
+                            .values()
+                            .filter(|file| file.selected)
+                            .filter_map(|file| {
+                                let refusals: Vec<_> = file
+                                    .inspection
+                                    .refusals()
+                                    .iter()
+                                    .cloned()
+                                    .chain(
+                                        file.test
+                                            .story_path()
+                                            .and_then(|story| plan.coverage_problem(story)),
+                                    )
+                                    .map(|problem| hosted_refusal(&problem))
+                                    .collect();
+                                (!refusals.is_empty()).then(|| {
+                                    json!({
+                                        "story": file.test.story(), "test": file.test.path(),
+                                        "state": "refused", "refusals": refusals,
+                                    })
+                                })
+                            })
+                            .collect();
+                        let _ = write_stdout_epipe_safe(&format!(
+                            "{}\n",
+                            json!({"exit_code": 4, "rows": rows, "problems": problems.iter().map(hosted_refusal).collect::<Vec<_>>()})
+                        ));
+                    } else {
+                        for problem in problems {
+                            write_err(&format!(
+                                "{} [{}]: {}\n",
+                                problem.path(),
+                                problem.code(),
+                                problem
+                                    .message()
+                                    .replace(": invalid JSON:", ": not valid JSON:")
+                            ));
+                        }
+                    }
+                    return 4;
+                }
+            }
+            if ordinary
+                && !ext.base.lint_only
+                && (matches!(normalized.as_slice(), [word] if word.ends_with(".json"))
+                    || plan.files.values().any(|file| !file.legacy()))
+            {
+                let reporting = plan.reporting();
+                if !reporting.files.is_empty() {
+                    bridge.report_plan = Some(reporting);
+                }
+            }
+            for (path, story) in plan.stories {
+                if let Some(text) = story.hosted_text {
+                    compiled_scenarios.insert(
+                        root.join(path).to_string_lossy().into_owned(),
+                        Value::String(text),
+                    );
+                }
+            }
+            for (path, file) in plan.files {
+                if !file.legacy() {
+                    criterion_names.extend(file.names_by_id.clone());
+                }
+                if let Some(compiled) = file.hosted_document() {
+                    compiled_scenarios.insert(
+                        root.join(path).to_string_lossy().into_owned(),
+                        Value::String(compiled),
+                    );
+                }
+            }
+        }
+    }
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": final_words,
@@ -764,8 +1221,21 @@ pub fn run_check_ext(
         "cache": cache,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "verification_receipt": receipt.map(|receipt| &receipt.0),
+        "criterion_names": criterion_names,
+        "report_story_results": bridge.report_plan.is_some(),
+        "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
     });
-    spawn_runner(
+    // Agent timing reads its logs while the test runs, and sends them only if the runner
+    // really submitted a hosted check (it creates the marker file then).
+    let timing = home_dir(env).and_then(|home| {
+        crate::agent_timing_sync::start(cwd, env, &home, crate::client::auth::read_gh_token)
+    });
+    if let Some(t) = &timing {
+        let (key, value) = t.marker_env();
+        bridge.child_env.insert(key, value);
+    }
+    let code = spawn_runner(
         &bridge,
         "check",
         cwd,
@@ -773,7 +1243,18 @@ pub fn run_check_ext(
         ext.base.json,
         ext.suppress_stdout,
         false,
-    )
+    );
+    if let Some(t) = timing {
+        let _ = t.finish(crate::agent_timing_sync::EXIT_WAIT);
+    }
+    code
+}
+
+fn home_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    env.get("HOME")
+        .filter(|h| !h.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
 }
 
 pub fn run_request_mode(
@@ -811,18 +1292,25 @@ pub fn run_try(
     run_try_ext(cwd, words, &ext, env)
 }
 
+fn is_app_map_operand(word: &str) -> bool {
+    word.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .eq_ignore_ascii_case("app-map.json")
+}
+
 pub fn run_try_ext(
     cwd: &Path,
     words: &[String],
     ext: &TryOptionsExt,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    if ext.base.product
-        && words
-            .iter()
-            .any(|w| w.ends_with(".prompt.md") || w.ends_with("app-map.json"))
-    {
-        write_err("--product runs the product map; omit prompt files or app-map.json.\n");
+    if words.iter().any(|w| is_app_map_operand(w)) {
+        write_err("app-map.json was removed; pass a .prompt.md, Story, or . target instead.\n");
+        return 2;
+    }
+    if ext.base.product && words.iter().any(|w| w.ends_with(".prompt.md")) {
+        write_err("--product runs the product map; omit prompt files.\n");
         return 2;
     }
     let bridge = match prepare_bridge(cwd, env, true) {
@@ -855,6 +1343,22 @@ pub fn run_try_ext(
 }
 
 pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
+    let root = git_root(cwd);
+    let compiled_scenarios = root
+        .as_deref()
+        .map(|path| crate::runners::scenario_overlay(path, true))
+        .unwrap_or_default();
+    // The running MCP host requests a fresh offline snapshot before saving.
+    if env
+        .get("PDD_INTERNAL_MCP_SNAPSHOT")
+        .is_some_and(|v| v == "1")
+    {
+        return if serde_json::to_writer(io::stdout().lock(), &compiled_scenarios).is_ok() {
+            0
+        } else {
+            1
+        };
+    }
     let bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
@@ -864,8 +1368,11 @@ pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
     };
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
+        "snapshot_executable": std::env::current_exe().ok(),
+        "root": root,
         "words": [],
         "client_version": CLIENT_VERSION,
+        "compiled_scenarios": compiled_scenarios,
     });
     spawn_runner(&bridge, "mcp", cwd, &payload, false, false, true)
 }
@@ -1024,5 +1531,245 @@ mod payload_file_tests {
             !path.exists(),
             "temp payload file should be removed when guard drops"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_bridge_honors_node_exec_path_and_preserves_case_insensitive_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_path_dir = tmp.path().join("empty-bin");
+        let node_dir = tmp.path().join("custom-node");
+        let client_dir = tmp.path().join("runtime-client");
+        let runner = tmp.path().join("runtime-runner.mjs");
+        fs::create_dir_all(&empty_path_dir).unwrap();
+        fs::create_dir_all(&node_dir).unwrap();
+        fs::create_dir_all(client_dir.join("src/runtime")).unwrap();
+        fs::write(&runner, "// stub\n").unwrap();
+        fs::write(
+            client_dir.join("package.json"),
+            r#"{"name":"@promptdriven/runtime-client","version":"2.2.0","type":"module"}"#,
+        )
+        .unwrap();
+        fs::write(client_dir.join("src/index.mjs"), "export {};\n").unwrap();
+        fs::write(client_dir.join("src/runtime/index.mjs"), "export {};\n").unwrap();
+
+        let fake_node = node_dir.join("node");
+        fs::write(&fake_node, "#!/bin/sh\necho v22.16.0\n").unwrap();
+        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Windows-style `Path` with no Node + explicit `PDD_NODE_EXEC_PATH` succeeds and preserves `Path`.
+        let mut env = BTreeMap::new();
+        env.insert(
+            "Path".to_string(),
+            empty_path_dir.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            NODE_EXEC_PATH_ENV.to_string(),
+            fake_node.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "PDD_RUNTIME_CLIENT_PATH".to_string(),
+            client_dir.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            RUNTIME_RUNNER_PATH_ENV.to_string(),
+            runner.to_string_lossy().into_owned(),
+        );
+
+        let bridge = prepare_bridge(tmp.path(), &env, false).expect("bridge should resolve node");
+        assert_eq!(bridge.node, fake_node);
+        assert_eq!(
+            bridge.child_env.get("Path").map(String::as_str),
+            Some(empty_path_dir.to_string_lossy().as_ref())
+        );
+        assert!(
+            !bridge.child_env.contains_key("PATH"),
+            "must not shadow Windows-style Path with duplicate PATH"
+        );
+        assert_eq!(
+            bridge.child_env.get(NODE_EXEC_PATH_ENV).map(String::as_str),
+            Some(fake_node.to_string_lossy().as_ref())
+        );
+
+        // Missing Node yields exit 5 with accurate non-contradictory error wording.
+        let mut missing_env = BTreeMap::new();
+        missing_env.insert(
+            "PATH".to_string(),
+            empty_path_dir.to_string_lossy().into_owned(),
+        );
+        missing_env.insert(NODE_EXEC_PATH_ENV.to_string(), String::new());
+        let (code, msg) = match prepare_bridge(tmp.path(), &missing_env, false) {
+            Ok(_) => panic!("expected prepare_bridge to fail when Node is missing"),
+            Err(err) => err,
+        };
+        assert_eq!(code, 5);
+        assert_eq!(msg, RUNTIME_NODE_REQUIRED_MESSAGE);
+        assert!(!msg.contains("Client JIT"));
+        assert!(!msg.contains("regular pdd commands"));
+        assert!(msg.contains("22.16.0"));
+    }
+}
+
+#[cfg(test)]
+mod flag_forwarding_tests {
+    use super::*;
+
+    fn words(items: &[&str]) -> Vec<String> {
+        items.iter().map(|w| w.to_string()).collect()
+    }
+
+    fn display_env(no_browser: bool) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::from([("DISPLAY".to_string(), ":0".to_string())]);
+        if no_browser {
+            env.insert("PDD_NO_BROWSER".to_string(), "1".to_string());
+        }
+        env
+    }
+
+    #[test]
+    fn check_fresh_is_forwarded_as_cache_clear() {
+        let ext = CheckOptionsExt {
+            base: CheckOptions {
+                fresh: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        let (map, _) = build_check_options_json(&ext);
+        assert_eq!(map.get("--cache-clear"), Some(&Value::Bool(true)));
+        assert!(!map.contains_key("--fresh"));
+    }
+
+    #[test]
+    fn affected_check_forwards_the_resolved_anchor() {
+        let mut ext = CheckOptionsExt::default();
+        ext.base.affected = true;
+        let (flags, _) = build_check_options_json(&ext);
+        assert!(!flags.contains_key("--base"));
+        let anchor = "e7fdf7640066d71ad16a86fbcbb9c6a10a18af4f";
+        ext.base.affected_base_sha = Some(anchor.to_string());
+        let (flags, _) = build_check_options_json(&ext);
+        assert_eq!(
+            flags.get("--base"),
+            Some(&Value::String(anchor.to_string()))
+        );
+    }
+
+    #[test]
+    fn unsupported_check_forms_fail_closed_before_node() {
+        let cwd = tempfile::tempdir().unwrap();
+        let env = BTreeMap::new();
+        let lf_fresh = CheckOptionsExt {
+            base: CheckOptions {
+                last_failed: true,
+                fresh: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        assert_eq!(run_check_ext(cwd.path(), &[], &lf_fresh, &env), 2);
+        let lf_cache_clear = CheckOptionsExt {
+            base: CheckOptions {
+                last_failed: true,
+                cache_clear: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        assert_eq!(run_check_ext(cwd.path(), &[], &lf_cache_clear, &env), 2);
+        let retry_unresolved = CheckOptionsExt {
+            retry_unresolved: Some("20261125-100000-ab12".to_string()),
+            ..CheckOptionsExt::default()
+        };
+        assert_eq!(run_check_ext(cwd.path(), &[], &retry_unresolved, &env), 2);
+    }
+
+    #[test]
+    fn serve_sends_explicit_ports_as_text_and_bare_flag_as_true() {
+        let serve = |port: u16, explicit_port: bool| {
+            let ext = TryOptionsExt {
+                base: TryOptions {
+                    serve: Some(port),
+                    ..TryOptions::default()
+                },
+                serve_options: ServeOptions {
+                    explicit_port,
+                    ..ServeOptions::default()
+                },
+                ..TryOptionsExt::default()
+            };
+            build_try_options_json(&ext, &words(&["."]), &display_env(false))
+                .get("--serve")
+                .cloned()
+        };
+        assert_eq!(serve(0, true), Some(Value::String("0".to_string())));
+        assert_eq!(serve(9000, true), Some(Value::String("9000".to_string())));
+        assert_eq!(serve(0, false), Some(Value::Bool(true)));
+    }
+
+    #[test]
+    fn no_open_is_kept_off_direct_cli_runs_only() {
+        let no_open = |argv: &[&str], base: TryOptions, no_browser: bool| {
+            let ext = TryOptionsExt {
+                base,
+                ..TryOptionsExt::default()
+            };
+            build_try_options_json(&ext, &words(argv), &display_env(no_browser))
+                .contains_key("--no-open")
+        };
+        let asked = TryOptions {
+            no_open: true,
+            ..TryOptions::default()
+        };
+        // A direct program run (prompt plus program args, --show-data, -q or --quiet) never
+        // gets --no-open, because the runtime client refuses it there.
+        assert!(!no_open(
+            &["prompts/calc.prompt.md", "add", "1"],
+            asked.clone(),
+            false
+        ));
+        assert!(!no_open(
+            &["prompts/calc.prompt.md"],
+            TryOptions {
+                quiet: true,
+                ..asked.clone()
+            },
+            false
+        ));
+        assert!(!no_open(
+            &["prompts/calc.prompt.md", "add"],
+            TryOptions::default(),
+            true
+        ));
+        // Browser and session runs keep --no-open.
+        assert!(no_open(
+            &["prompts/app.prompt.md"],
+            TryOptions {
+                page: true,
+                ..asked.clone()
+            },
+            false
+        ));
+        assert!(no_open(&["my-story"], asked.clone(), false));
+        // A lone --data may open a browser session, so the person's --no-open stays; with program
+        // args it is a direct program run and --no-open is left out.
+        let with_data = TryOptions {
+            data_file: Some("world.json".to_string()),
+            ..asked.clone()
+        };
+        assert!(no_open(
+            &["prompts/app.prompt.md"],
+            with_data.clone(),
+            false
+        ));
+        assert!(!no_open(
+            &["prompts/calc.prompt.md", "add"],
+            with_data.clone(),
+            false
+        ));
+        // Extra words after a Story are not a direct CLI run, so PDD_NO_BROWSER still applies.
+        assert!(no_open(&["my-story", "extra"], TryOptions::default(), true));
     }
 }
