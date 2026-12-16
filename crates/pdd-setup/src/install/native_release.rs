@@ -1,12 +1,12 @@
 // Prompt: prompts/cli/cli-update.prompt.md
 
-use super::kind::is_native_binary_magic;
-use pdd_infra::fs_safe::write_atomic_private;
+use super::activation::{newer, owned, version_matches};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,10 +17,18 @@ pub struct NativeReleaseAsset {
     pub is_direct_binary: bool,
 }
 
-fn is_trusted_release_download_url(url: &str) -> bool {
-    url.starts_with("https://github.com/promptdriven/pdd/")
-        || url.starts_with("https://objects.githubusercontent.com/")
-        || url.starts_with("https://release-assets.githubusercontent.com/")
+pub(super) fn trusted(url: &url::Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && match url.host_str() {
+            Some("github.com") => url
+                .path()
+                .starts_with("/promptdriven/pdd/releases/download/"),
+            Some("objects.githubusercontent.com" | "release-assets.githubusercontent.com") => true,
+            _ => false,
+        }
 }
 
 fn parse_sha256_digest(raw: &str) -> Option<String> {
@@ -77,17 +85,31 @@ pub fn find_native_release_asset(
         let Some(url) = asset.get("browser_download_url").and_then(Value::as_str) else {
             continue;
         };
-        if !is_trusted_release_download_url(url) {
+        let Ok(parsed) = url::Url::parse(url) else {
+            continue;
+        };
+        let parts: Vec<_> = parsed.path().split('/').collect();
+        if !trusted(&parsed)
+            || parsed.host_str() != Some("github.com")
+            || parts.len() != 7
+            || parts[6] != name
+            || release.get("tag_name").is_some_and(|tag| tag != parts[5])
+        {
             continue;
         }
         let sha256 = asset
             .get("digest")
             .and_then(Value::as_str)
             .and_then(parse_sha256_digest);
-        let is_direct_binary = !(lower.ends_with(".tar.gz")
-            || lower.ends_with(".tgz")
-            || lower.ends_with(".zip")
-            || lower.ends_with(".tar.xz"));
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        let is_direct_binary = os_tokens.iter().any(|os| {
+            arch_tokens.iter().any(|arch| {
+                let base = format!("pdd-{os}-{arch}");
+                stem == base
+                    || (*os == "linux"
+                        && (stem == format!("{base}-musl") || stem == format!("{base}-gnu")))
+            })
+        }) && (!lower.ends_with(".exe") || os == "windows");
         let candidate = NativeReleaseAsset {
             name: name.to_string(),
             url: url.to_string(),
@@ -104,56 +126,117 @@ pub fn find_native_release_asset(
     fallback_archive
 }
 
-fn old_binary_backup_path(real_bin: &Path) -> PathBuf {
-    let mut os = real_bin.as_os_str().to_os_string();
-    os.push(".old");
-    PathBuf::from(os)
+fn platform_executable(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 {
+        return false;
+    }
+    let arm = cfg!(target_arch = "aarch64");
+    match std::env::consts::OS {
+        "linux" => {
+            bytes.starts_with(b"\x7fELF\x02\x01")
+                && matches!(bytes[16..18], [2 | 3, 0])
+                && bytes[18..20] == [if arm { 183 } else { 62 }, 0]
+        }
+        "macos" => {
+            bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+                && bytes[4..8] == [if arm { 12 } else { 7 }, 0, 0, 1]
+                && bytes[12..16] == [2, 0, 0, 0]
+        }
+        "windows" => {
+            let offset = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
+            bytes.starts_with(b"MZ")
+                && bytes
+                    .get(offset..)
+                    .is_some_and(|pe| pe.starts_with(b"PE\0\0\x64\x86"))
+        }
+        _ => false,
+    }
 }
 
-fn replace_native_binary_bytes_with<F>(
-    real_bin: &Path,
+pub(super) fn replace_verified(
+    target: &Path,
     bytes: &[u8],
-    allow_rename_fallback: bool,
-    mut write_fn: F,
-) -> Result<(), String>
-where
-    F: FnMut(&Path, &[u8]) -> Result<(), String>,
-{
-    let old_path = old_binary_backup_path(real_bin);
-    let _ = fs::remove_file(&old_path);
-    match write_fn(real_bin, bytes) {
-        Ok(()) => Ok(()),
-        Err(first_err) if allow_rename_fallback && real_bin.exists() => {
-            let _ = fs::remove_file(&old_path);
-            fs::rename(real_bin, &old_path).map_err(|e| {
-                format!(
-                    "{first_err}; fallback rename to {} failed: {e}",
-                    old_path.display()
-                )
-            })?;
-            if let Err(write_err) = write_fn(real_bin, bytes) {
-                let _ = fs::rename(&old_path, real_bin);
-                return Err(write_err);
-            }
-            let _ = fs::remove_file(&old_path);
-            Ok(())
-        }
-        Err(err) => Err(err),
+    expected: &str,
+    current: &str,
+    next: &str,
+    probe: impl Fn(&Path, &str) -> bool,
+) -> Result<(), String> {
+    if !newer(next, current)
+        || !platform_executable(bytes)
+        || expected.len() != 64
+        || !hex::encode(Sha256::digest(bytes)).eq_ignore_ascii_case(expected)
+    {
+        return Err("invalid executable, version or SHA-256 mismatch".into());
     }
+    let parent = target.parent().ok_or("missing binary directory")?;
+    let before = fs::symlink_metadata(target).map_err(|e| e.to_string())?;
+    if !owned(target) || !owned(parent) || !before.is_file() {
+        return Err("unsafe binary ownership".into());
+    }
+    let stage = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let staged = stage
+        .path()
+        .join(target.file_name().ok_or("invalid target")?);
+    {
+        let mut file = fs::File::create_new(&staged).map_err(|e| e.to_string())?;
+        file.write_all(bytes)
+            .and_then(|_| file.set_permissions(before.permissions()))
+            .and_then(|_| file.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    if !probe(&staged, next)
+        || !probe(target, current)
+        || !owned(target)
+        || !owned(parent)
+        || !owned(&staged)
+        || fs::read(&staged).map_err(|e| e.to_string())? != bytes
+    {
+        return Err("installed or staged executable changed".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after = fs::symlink_metadata(target).map_err(|e| e.to_string())?;
+        if (
+            before.dev(),
+            before.ino(),
+            before.mode(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) != (
+            after.dev(),
+            after.ino(),
+            after.mode(),
+            after.ctime(),
+            after.ctime_nsec(),
+        ) {
+            return Err("installation changed".into());
+        }
+    }
+    fs::rename(staged, target).map_err(|e| e.to_string())
 }
 
 pub(crate) fn download_and_replace_native_binary(
     asset: &NativeReleaseAsset,
     target_bin: &Path,
+    current: &str,
+    next: &str,
 ) -> Result<(), String> {
     const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
     let Some(expected_sha256) = asset.sha256.as_deref() else {
         return Err("release asset has no SHA-256 digest".to_string());
     };
-    if !is_trusted_release_download_url(&asset.url) {
+    if !asset.is_direct_binary || !url::Url::parse(&asset.url).is_ok_and(|u| trusted(&u)) {
         return Err("refusing untrusted release asset URL".to_string());
     }
     let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() < 5 && trusted(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
@@ -173,26 +256,19 @@ pub(crate) fn download_and_replace_native_binary(
     if bytes.len() as u64 > MAX_BINARY_BYTES {
         return Err("release asset exceeded size limit".to_string());
     }
-    if bytes.len() < 4 || !is_native_binary_magic(&[bytes[0], bytes[1], bytes[2], bytes[3]]) {
-        return Err("downloaded release asset is not a valid native executable".to_string());
-    }
-    let actual_sha256 = hex::encode(Sha256::digest(&bytes));
-    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
-        return Err(format!(
-            "SHA-256 mismatch (expected {expected_sha256}, got {actual_sha256})"
-        ));
-    }
-
-    let real_bin = fs::canonicalize(target_bin).unwrap_or_else(|_| target_bin.to_path_buf());
-    replace_native_binary_bytes_with(&real_bin, &bytes, cfg!(windows), |dst, data| {
-        write_atomic_private(dst, data, 0o755, 0o755)
-    })
+    replace_verified(
+        target_bin,
+        &bytes,
+        expected_sha256,
+        current,
+        next,
+        version_matches,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
     #[test]
     fn native_update_skips_wrapper_assets_even_when_they_appear_first() {
@@ -223,45 +299,5 @@ mod tests {
             assert_eq!(selected.name, "pdd-linux-x64");
             assert!(selected.is_direct_binary);
         }
-    }
-
-    #[test]
-    fn windows_rename_fallback_moves_locked_exe_to_old_cleans_stale_and_rolls_back_on_error() {
-        let tmp = tempfile::tempdir().unwrap();
-        let exe = tmp.path().join("pdd.exe");
-        let stale_old = old_binary_backup_path(&exe);
-        assert_eq!(stale_old, tmp.path().join("pdd.exe.old"));
-        fs::write(&exe, b"MZold").unwrap();
-        fs::write(&stale_old, b"MZstale").unwrap();
-
-        // Simulate Windows locked in-place overwrite: first write fails while target exists,
-        // second write succeeds after current pdd.exe was renamed to pdd.exe.old.
-        let calls = Cell::new(0);
-        replace_native_binary_bytes_with(&exe, b"MZnew", true, |dst, data| {
-            calls.set(calls.get() + 1);
-            if calls.get() == 1 {
-                assert!(dst.exists());
-                return Err("sharing violation".to_string());
-            }
-            assert!(!dst.exists(), "locked target must be moved aside first");
-            assert_eq!(fs::read(&stale_old).unwrap(), b"MZold");
-            write_atomic_private(dst, data, 0o755, 0o755)
-        })
-        .unwrap();
-        assert_eq!(calls.get(), 2);
-        assert_eq!(fs::read(&exe).unwrap(), b"MZnew");
-        assert!(
-            !stale_old.exists(),
-            "unlocked .old backup should be cleaned"
-        );
-
-        // If second write fails too, rollback restores original pdd.exe cleanly.
-        let err = replace_native_binary_bytes_with(&exe, b"MZbroken", true, |_, _| {
-            Err("disk full".to_string())
-        })
-        .unwrap_err();
-        assert!(err.contains("disk full"), "{err}");
-        assert_eq!(fs::read(&exe).unwrap(), b"MZnew");
-        assert!(!stale_old.exists());
     }
 }

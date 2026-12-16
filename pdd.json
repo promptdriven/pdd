@@ -3,6 +3,24 @@
     "test": "cargo test --locked --workspace",
     "checks": [
       {
+        "id": "cli-auto-update",
+        "name": "Background CLI updates and safe activation",
+        "when": [
+          "crates/pdd-setup/Cargo.toml",
+          "crates/pdd-setup/src/install/**",
+          "crates/pdd-setup/src/project.rs",
+          "crates/pdd-setup/src/project/global_file.rs",
+          "crates/pdd-cli/src/main.rs",
+          "crates/pdd-cli/src/dispatch/mod.rs",
+          "crates/pdd-cli/tests/auto_update.rs",
+          "prompts/cli/cli-update.prompt.md",
+          "user_stories/cli-auto-update.md",
+          "test/runtime/cli-auto-update*.json"
+        ],
+        "needs": ["cargo", "python3"],
+        "run": "cargo test --locked -p pdd-setup --lib -- --test-threads=1 && cargo test --locked -p pdd-cli --test auto_update"
+      },
+      {
         "id": "verification-records",
         "name": "Verification records and status CLI flow",
         "when": [

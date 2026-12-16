@@ -1,0 +1,170 @@
+{
+  "entry_path": "prompts/cli/cli-update.prompt.md",
+  "steps": [
+    {
+      "id": "first-check",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":true,"stdin_tty":true,"stdout_tty":true,"stderr_tty":true,"env":{},"install_kind":"standalone","writable":true},
+      "checks": {
+        "background-update": [
+          ["result","/start","=",true],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "one-second-early",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":true,"stdin_tty":true,"stdout_tty":true,"stderr_tty":true,"env":{},"install_kind":"standalone","writable":true,"elapsed_seconds":86399},
+      "checks": {
+        "background-update": [
+          ["result","/start","=",false],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "next-day",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":true,"stdin_tty":true,"stdout_tty":true,"stderr_tty":true,"env":{},"install_kind":"standalone","writable":true,"elapsed_seconds":86400},
+      "checks": {
+        "background-update": [
+          ["result","/start","=",true],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "explicit-opt-out",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":true,"stdin_tty":true,"stdout_tty":true,"stderr_tty":true,"env":{"PDD_NO_AUTO_UPDATE":"1"},"install_kind":"standalone","writable":true},
+      "checks": {
+        "skip-automatic-update": [
+          ["result","/start","=",false],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "existing-opt-out",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":true,"stdin_tty":true,"stdout_tty":true,"stderr_tty":true,"env":{"PDD_NO_UPDATE_CHECK":"1"},"install_kind":"standalone","writable":true},
+      "checks": {
+        "skip-automatic-update": [
+          ["result","/start","=",false],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "ci",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":true,"stdin_tty":true,"stdout_tty":true,"stderr_tty":true,"env":{"CI":""},"install_kind":"standalone","writable":true},
+      "checks": {
+        "skip-automatic-update": [
+          ["result","/start","=",false],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "github-actions",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":true,"stdin_tty":true,"stdout_tty":true,"stderr_tty":true,"env":{"GITHUB_ACTIONS":"true"},"install_kind":"standalone","writable":true},
+      "checks": {
+        "skip-automatic-update": [
+          ["result","/start","=",false],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "redirected-stdin",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":true,"stdin_tty":false,"stdout_tty":true,"stderr_tty":true,"env":{},"install_kind":"standalone","writable":true},
+      "checks": {
+        "skip-automatic-update": [
+          ["result","/start","=",false],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "redirected-stdout",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":true,"stdin_tty":true,"stdout_tty":false,"stderr_tty":true,"env":{},"install_kind":"standalone","writable":true},
+      "checks": {
+        "skip-automatic-update": [
+          ["result","/start","=",false],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "redirected-stderr",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":true,"stdin_tty":true,"stdout_tty":true,"stderr_tty":false,"env":{},"install_kind":"standalone","writable":true},
+      "checks": {
+        "skip-automatic-update": [
+          ["result","/start","=",false],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "non-interactive",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":false,"stdin_tty":true,"stdout_tty":true,"stderr_tty":true,"env":{},"install_kind":"standalone","writable":true},
+      "checks": {
+        "skip-automatic-update": [
+          ["result","/start","=",false],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "offline-command",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":false,"interactive":true,"stdin_tty":true,"stdout_tty":true,"stderr_tty":true,"env":{},"install_kind":"standalone","writable":true},
+      "checks": {
+        "skip-automatic-update": [
+          ["result","/start","=",false],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "plain-pip",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":true,"stdin_tty":true,"stdout_tty":true,"stderr_tty":true,"env":{},"install_kind":"pip","writable":true},
+      "checks": {
+        "skip-automatic-update": [
+          ["result","/start","=",false],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "unwritable-install",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":true,"stdin_tty":true,"stdout_tty":true,"stderr_tty":true,"env":{},"install_kind":"standalone","writable":false},
+      "checks": {
+        "skip-automatic-update": [
+          ["result","/start","=",false],
+          ["result","/wait","=",false]
+        ]
+      }
+    },
+    {
+      "id": "upgrade-already-running",
+      "op": "plan_auto_update",
+      "input": {"eligible_command":true,"interactive":true,"stdin_tty":true,"stdout_tty":true,"stderr_tty":true,"env":{},"install_kind":"standalone","writable":true,"busy":true},
+      "checks": {
+        "background-update": [
+          ["result","/start","=",false],
+          ["result","/wait","=",false]
+        ]
+      }
+    }
+  ]
+}

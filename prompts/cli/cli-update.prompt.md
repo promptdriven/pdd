@@ -1,13 +1,13 @@
 # Global PDD CLI updater and companion tool installer
 
-Safely updates user-owned global `pdd` installations across npm, Volta, standalone native binaries, `uv tool`, and `pipx`, refreshes `@promptdriven/runtime-client`, delegates post-update skill and stale-MCP sync to the new binary, warns about competing host installs, and installs optional companion tools such as `herdr`.
+Updates user-owned global `pdd` installations and installs optional companion tools such as `herdr`.
 
 Running an updater against a Git checkout, a root-owned prefix, or the wrong package manager can break a developer's environment or strip away native binaries. Channel-aware guards, optional native-binary preservation, safe repeat companion checks, and post-update verification keep global installs safe and reversible.
 
 **In short**
-- Starts when a person runs `pdd update` or `pdd install herdr` (optionally with `--dry-run` or `--json`).
-- Limits: post-update `setup --update` times out at 60 seconds; companion installs time out at 180 seconds; `pdd install` accepts `herdr` only; `pdd update` refuses Git checkouts, plain `pip`, `pnpm`, `npx`, local `node_modules/`, foreign/root prefixes, and `--main`.
-- When it says no: `pdd update` exits `1` with four-part remediation (never suggesting `sudo pdd update`), unsupported tools or flags like `--main` exit `2`, and failed companion installs exit `1` with a manual retry command.
+- Starts in the background after eligible interactive commands, or on demand with `pdd update` or `pdd install herdr`.
+- Automatic checks run at most once every `24` hours per supported installation. Standalone upgrades require a verified SHA-256 digest and an atomic swap.
+- A failed automatic update leaves the installed CLI usable and preserves the command's output and exit code. Manual updates and tool installs report their own errors.
 
 ![Inputs, outputs and dependencies of cli/cli-update](../../.pdd/cards/cli/cli-update.prompt.svg)
 
@@ -18,6 +18,8 @@ Running an updater against a Git checkout, a root-owned prefix, or the wrong pac
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
+| `plan_auto_update` | `{ eligible_command: bool, interactive: bool, stdin_tty: bool, stdout_tty: bool, stderr_tty: bool, env, install_kind: text, writable: bool, elapsed_seconds?: int, busy?: bool }` | `{ start: bool, wait: bool }` | — | — |
+| `apply_auto_update` | `{ install_kind: text, current_version: text, candidate?, command_result: {stdout: text, stderr: text, exit_code: int} }` | `{ installed_version: text, command_result }` | — | `install.activate` |
 | `run_cli_update` | `{ cwd, env, package_root?, dry_run: bool }` | `{ exit_code: int }` | `unowned_prefix`, `git_checkout_refused`, `npm_failed`, `native_binary_missing` | `install-kind.classify_install_kind`, `install-kind.npm_command_for_install`, `release-notice.pick_latest_release`, `path-diagnostic.format_host_install_warnings`, `skills-install.sync_owned_user_skills`, `process.spawn`, `http.get` |
 | `run_install_tool` | `{ tool?: text, dry_run: bool, json: bool, cwd, env }` | `{ exit_code: int, ok: bool, tool?, installed: bool, version?, path?, platform, command?, executed: bool, error? }` | `unsupported_tool`, `install_failed` | `process.spawn` |
 
@@ -25,6 +27,7 @@ Running an updater against a Git checkout, a root-owned prefix, or the wrong pac
 
 - `process.spawn`
 - `http.get`
+- `install.activate`
 
 ## Dependencies
 
@@ -36,6 +39,53 @@ Running an updater against a Git checkout, a root-owned prefix, or the wrong pac
 - [PathDiagnostic](../../contracts/cli.md#pathdiagnostic)
 
 </details>
+
+## An update while Tessa works
+
+Tessa runs `pdd test` in a terminal using her user-owned standalone `0.2.3` binary. The test command returns its normal result and a background check finds the stable `0.2.4` release. PDD verifies the downloaded executable's SHA-256 digest and replaces the installed binary atomically. Tessa's next invocation uses `0.2.4`.
+
+### `plan_auto_update`
+
+**An eligible terminal command can start a quiet background update without waiting for any network, download, or install work.**
+
+```mermaid
+flowchart TD
+  A["CLI command finishes"] --> B{"Automatic check allowed?"}
+  B -- No --> C["Keep command result"]
+  B -- Yes --> D["Check in background"]
+  D --> E{"Newer verified release?"}
+  E -- No --> F["Keep installed CLI"]
+  E -- Yes --> G{"Safe activation succeeds?"}
+  G -- No --> F
+  G -- Yes --> H["Use new CLI next time"]
+```
+
+Use the automatic update in place of the warn-only release notice for eligible invocations of supported installs. Eligibility starts with the interactive CLI routes that previously offered a post-command release notice, including `pdd test`. Help, version probes, offline commands, explicit installation or maintenance commands such as `pdd update`, MCP, and machine-readable modes such as `--json` cannot start an automatic update. Those invocations retain their existing behavior.
+
+The invocation must be interactive and all three streams must be terminals. Skip before any automatic-update I/O when `PDD_NO_AUTO_UPDATE=1`, `PDD_NO_UPDATE_CHECK=1`, or `PDD_PATH_PROBE=1`, or when `CI`, `CONTINUOUS_INTEGRATION`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `TF_BUILD`, `PDD_AGENT_SESSION`, or `PDD_AUTOPILOT_CONTEXT` is set, even to an empty value. The automatic opt-out leaves explicit `pdd update` available.
+
+Classify the active executable with the existing install-kind safety rules. The normalized supported kinds are `npm`, `volta`, `uv`, `pipx`, and `standalone`. Use `uv` or `pipx` for a managed PyPI wheel and `pip` for a plain PyPI wheel. Unknown, ambiguous, ephemeral, project-local, and foreign or root-owned installs never reach the update source. A writable, user-owned install is required. Restricted installations can still use the existing manual notice where allowed by its own guards.
+
+Return `start: true` only when eligible, supported, writable, idle, and due. A missing `elapsed_seconds` means no previous attempt. An elapsed time of `0` through `86399` seconds suppresses a retry, and `86400` seconds makes the installation due. Treat a future timestamp as due. Return `start: false` otherwise and `wait: false` in all cases. Record attempts even when the source is offline. Only one automatic or manual upgrade may change the same installation at a time. If PDD cannot safely record the attempt or claim the installation, it skips the update.
+
+### `apply_auto_update`
+
+**The background updater activates only a strictly newer stable release for the same installation and preserves the command's stdout, stderr, and exit code exactly.**
+
+Candidate discovery and staging run with bounded timeouts in the background. The checkable operation receives those external results as `candidate`, with `null` or omission for an unavailable candidate. A candidate carries `version` and `source`. Accept a stable SemVer only. A draft, prerelease, equal version, or older version never changes the install. The channel determines which source, preparation, and activation are allowed:
+
+| Install kind | Source | Activation |
+|---|---|---|
+| `npm` or `volta` | `npm` | Use the detected npm or Volta manager and prefix rules. Require the selected GitHub release to be published at the same version on npm. Keep the platform-native optional package with `--include=optional`. |
+| `uv` | `pypi` | Use `uv tool upgrade pdd-cli` for the existing managed tool. |
+| `pipx` | `pypi` | Use `pipx upgrade pdd-cli` for the existing managed tool. |
+| `standalone` | `github` | Download the direct `pdd` executable for the current OS and architecture from the official `promptdriven/pdd` GitHub Releases download hosts. |
+
+Package-managed candidates require `integrity_verified: true` from the package manager after staged package verification. The selected version must be the version staged and verified. The manager must preserve the old working installation on failure and keep ownership of the launcher and package. Skip if the channel cannot provide that guarantee. Automatic updates skip migrations that require uninstalling the working package first.
+
+Standalone candidates require `executable: true` and a matching `expected_sha256` and `downloaded_sha256`. The expected digest must come from the trusted release metadata for that exact platform asset. Compare the two 64-digit hexadecimal SHA-256 values without regard to letter case. Reject missing or malformed digests, archives, wrappers, wrong-platform assets, and downloads or redirects outside trusted release hosts. Check the staged bytes and their executable format before changing the installed path. Atomically replace the executable on the same filesystem so any invocation sees a complete old or new binary. Preserve executable permissions and leave the installed path intact if an atomic replacement is unavailable.
+
+Call `install.activate` with `{ install_kind, version }` only for a verified candidate. It reports `{ ok: true }` after activation succeeds or `{ ok: false }` on failure. Recheck ownership and installed version before activation so concurrent or manual updates cannot redirect the swap or cause a downgrade. On success return the candidate as `installed_version`. An offline source, a checksum mismatch, an install or permission error, or any other failure leaves `installed_version` at `current_version`, discards staged files, and adds no automatic-update output. The original command remains in the current process and returns its original `command_result` even if the update fails.
 
 ## One upgrade with Tessa
 

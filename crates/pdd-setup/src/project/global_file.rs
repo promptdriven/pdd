@@ -420,7 +420,10 @@ fn global_instruction_owned_by_user(_: &fs::File, metadata: &fs::Metadata) -> io
 }
 
 #[cfg(windows)]
-fn global_instruction_owned_by_user(file: &fs::File, _: &fs::Metadata) -> io::Result<bool> {
+pub(crate) fn global_instruction_owned_by_user(
+    file: &fs::File,
+    _: &fs::Metadata,
+) -> io::Result<bool> {
     use std::mem::size_of;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr::null_mut;
