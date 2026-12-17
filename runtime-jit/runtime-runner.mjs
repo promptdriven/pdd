@@ -21,11 +21,24 @@ import {
   buildHostedEmbedOpenUrl,
   detectRepoSlug,
   finishTryExit,
+  isRepoMetadataOptedOut,
   openerCommand,
   storyLabel,
   watchTryClosedFromWebsite,
   withJobContextHeaders,
 } from './hosted-context.mjs';
+import { redactHostedString, runHeadlessCall } from './headless-call.mjs';
+import { maybeServePlainUiTry } from './plain-ui-serve.mjs';
+import {
+  RuntimeScopeError,
+  allowsUploadPath,
+  assertCaptureAllowed,
+  checkRegularNoSymlink,
+  installRuntimeScopeOverlay,
+  loadPhysicalWorkspaceAllowedPaths,
+  loadRuntimeUploadPolicy,
+  withRuntimeScopeFetchGuard,
+} from './runtime-scope.mjs';
 const RUNNER_PATH = fileURLToPath(import.meta.url);
 const LOCK_STALE_MS = 10 * 60 * 1000;
 
@@ -946,7 +959,7 @@ function extractRawExcludedSvgRefs(text, isJson) {
   return decoded;
 }
 
-function collectVirtualExcludedSvgPaths(rootAbs, origSpawnSync, origLstatSync, origReadFileSync) {
+function collectVirtualExcludedSvgPaths(rootAbs, origSpawnSync, origLstatSync, origReadFileSync, scope = null) {
   const extraGitPaths = new Set();
   const virtualDirs = new Set();
   const listed = origSpawnSync('git', ['ls-files', '-z', '-co', '--exclude-standard'], {
@@ -960,6 +973,9 @@ function collectVirtualExcludedSvgPaths(rootAbs, origSpawnSync, origLstatSync, o
     try { origLstatSync(join(rootAbs, rel)); return true; } catch { return false; }
   };
   for (const file of gitVisible) {
+    if (scope?.configured && !allowsUploadPath(scope.policy, file, scope.workspaceAllowedPaths).allowed) {
+      continue;
+    }
     const isMd = file.endsWith('.md');
     const isJson = file === 'pdd-source.json' || (file.endsWith('.json') && /(?:^|\/)tests?\//i.test(file));
     if (!isMd && !isJson) continue;
@@ -968,6 +984,9 @@ function collectVirtualExcludedSvgPaths(rootAbs, origSpawnSync, origLstatSync, o
       const fullPath = join(rootAbs, file);
       const st = origLstatSync(fullPath);
       if (!st.isFile() || st.size > 10 * 1024 * 1024) continue;
+      if (scope?.configured) {
+        checkRegularNoSymlink(rootAbs, file, scope.origIo);
+      }
       text = origReadFileSync(fullPath, 'utf8');
     } catch {
       continue;
@@ -1002,7 +1021,7 @@ function collectVirtualExcludedSvgPaths(rootAbs, origSpawnSync, origLstatSync, o
  * - Oversized *.prompt.svg / *.arch.svg files (>10 MB) never trip LIMITS.bytes.
  * - *.ui.svg and all other files pass through untouched; zero repo files are mutated.
  */
-export function withExcludedPromptSvgOverlay(root, fn) {
+export function withExcludedPromptSvgOverlay(root, fn, scope = null) {
   if (typeof root !== 'string' || !root || !existsSync(root)) return fn();
   const rootAbs = resolve(root);
   let rootReal = rootAbs;
@@ -1022,6 +1041,7 @@ export function withExcludedPromptSvgOverlay(root, fn) {
     origSpawnSync,
     origLstat,
     origReadFile,
+    scope,
   );
   const tmpRoot = mkdtempSync(join(tmpdir(), 'pdd-svg-excl-'));
   const emptyFile = join(tmpRoot, 'empty.svg');
@@ -1264,6 +1284,8 @@ export function buildHostPorts({
   payloadOptions = null,
   payloadCwd = null,
   payloadTargetLabel = '',
+  runtimeScope = null,
+  repoMetadata = null,
 } = {}) {
   const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const folders = value => value.split('/').slice(0, -1);
@@ -1396,13 +1418,40 @@ export function buildHostPorts({
   const outputPort = stream => typeof terminalOutput === 'boolean'
     ? { isTTY: terminalOutput, write: stream.write.bind(stream) }
     : stream;
+  const scopeRoot = runtimeScope?.root
+    ?? (payloadCwd ? (findGitRoot(payloadCwd) ?? payloadCwd) : null);
+  let fetchGuardConfig = null;
+  if (runtimeScope?.configured && scopeRoot) {
+    fetchGuardConfig = {
+      root: scopeRoot,
+      policy: runtimeScope.policy,
+      workspaceAllowedPaths: runtimeScope.workspaceAllowedPaths,
+      ioOverrides: runtimeScope.origIo,
+    };
+  } else if (scopeRoot && existsSync(scopeRoot)) {
+    const loadedPolicy = loadRuntimeUploadPolicy(scopeRoot);
+    if (loadedPolicy.configured) {
+      fetchGuardConfig = {
+        root: scopeRoot,
+        policy: loadedPolicy,
+        workspaceAllowedPaths: loadPhysicalWorkspaceAllowedPaths(scopeRoot),
+      };
+    }
+  }
+  const baseFetch = withJobContextHeaders(
+    createHintAwareFetch({ activeVersion, env }),
+    { cwd: payloadCwd || process.cwd(), env, repoMetadata },
+  );
+  const guardedFetch = fetchGuardConfig
+    ? withRuntimeScopeFetchGuard(baseFetch, fetchGuardConfig)
+    : baseFetch;
   const basePorts = {
     env,
     stdout: outputPort(process.stdout),
     stderr: outputPort(process.stderr),
     gh: createGhPort(env),
     clientVersion: pkgVersion,
-    fetch: withJobContextHeaders(createHintAwareFetch({ activeVersion, env }), { cwd: payloadCwd || process.cwd(), env }),
+    fetch: guardedFetch,
     isStoryPath,
     hasAcceptance,
     expectedTestPath,
@@ -1427,7 +1476,11 @@ export function buildHostPorts({
         }) : buildHostedEmbedOpenUrl(rawUrl, {
           direct: Boolean(payloadOptions?.['--direct']),
           env,
-          repoSlug: detectRepoSlug(payloadCwd || process.cwd()),
+          repoSlug: isRepoMetadataOptedOut(env, repoMetadata)
+            ? ''
+            : (repoMetadata && typeof repoMetadata === 'object'
+              ? String(repoMetadata.repo_slug || '')
+              : detectRepoSlug(payloadCwd || process.cwd())),
           label: String(payloadTargetLabel || ''),
         });
         if (url === null) { done(false); return; }
@@ -1462,9 +1515,35 @@ export function buildHostPorts({
       const effectivePorts = callPorts && typeof callPorts === 'object'
         ? { ...basePorts, ...callPorts, captureSource: undefined, capture: undefined }
         : basePorts;
-      return stripExcludedPromptSvgsFromCapture(
-        withExcludedPromptSvgOverlay(root, () => runtimeMod.captureSource(root, options, effectivePorts)),
-      );
+      const scope = installRuntimeScopeOverlay(root);
+      try {
+        if (scope.configured && Array.isArray(options?.tests)) {
+          for (const rawTest of options.tests) {
+            if (typeof rawTest !== 'string' || !rawTest) continue;
+            const rel = rawTest.replace(/^\.\//, '');
+            const decision = allowsUploadPath(scope.policy, rel, scope.workspaceAllowedPaths);
+            if (!decision.allowed) {
+              throw new RuntimeScopeError(
+                'runtime-upload-outside-allowlist',
+                `${rel}: blocked by pdd.json runtime upload policy (${decision.reason}).`,
+              );
+            }
+            checkRegularNoSymlink(root, rel, scope.origIo);
+          }
+        }
+        const captured = stripExcludedPromptSvgsFromCapture(
+          withExcludedPromptSvgOverlay(
+            root,
+            () => runtimeMod.captureSource(root, options, effectivePorts),
+            scope,
+          ),
+        );
+        return scope.configured
+          ? assertCaptureAllowed(root, scope.policy, scope.workspaceAllowedPaths, captured, scope.origIo)
+          : captured;
+      } finally {
+        scope.cleanup();
+      }
     };
     return { ...basePorts, captureSource, capture: captureSource };
   }
@@ -1595,6 +1674,79 @@ async function runRequestLookup({ mod, located, payload, env }) {
   return exitCode;
 }
 
+const BINDING_HEADER_RE = /^Bindings: .+; boundary: /;
+const BINDING_ENTRY_RE = /^[^:\n]+: [^:\n]+: [^:\n]+: (?:bound|missing|ambiguous|unresolved|skipped|unmatched)(?:;|$)/;
+const FILES_NOISE_RE = /^(?:Local read \([^)\n]+\): |(?:Runtime|Interpreter) coverage: |Module binding coverage unavailable: )/;
+
+export function isBindingTraceLine(line) {
+  return BINDING_HEADER_RE.test(line)
+    || (BINDING_ENTRY_RE.test(line) && line.includes('; considered: '));
+}
+
+export function isFilesStderrNoiseLine(line) {
+  return isBindingTraceLine(line) || FILES_NOISE_RE.test(line);
+}
+
+export function formatExplainBindingLine(line, { verbose = false } = {}) {
+  if (verbose || !BINDING_ENTRY_RE.test(line)) return line;
+  const marker = '; considered: ';
+  const idx = line.indexOf(marker);
+  if (idx < 0) return line;
+  const prefix = line.slice(0, idx + marker.length);
+  const rest = line.slice(idx + marker.length);
+  const repairIdx = rest.indexOf('; repair: ');
+  const consideredPart = repairIdx >= 0 ? rest.slice(0, repairIdx) : rest;
+  const suffix = repairIdx >= 0 ? rest.slice(repairIdx) : '';
+  const items = consideredPart.split(', ').filter(Boolean);
+  const kept = [];
+  let omitted = 0;
+  for (const item of items) {
+    if (item.endsWith(' (wrong-name)')) omitted += 1;
+    else kept.push(item);
+  }
+  if (omitted === 0) return line;
+  const noun = omitted === 1 ? 'candidate' : 'candidates';
+  const summary = kept.length > 0
+    ? `${kept.join(', ')} (+${omitted} wrong-name ${noun} omitted; pass --verbose for all)`
+    : `${omitted} wrong-name ${noun} omitted; pass --verbose for all`;
+  return `${prefix}${summary}${suffix}`;
+}
+
+export function wrapLineFilteredStream(stream, transformLine) {
+  const decoder = new StringDecoder('utf8');
+  let pending = '';
+  const emit = text => {
+    if (text) stream.write(text);
+  };
+  return {
+    isTTY: Boolean(stream?.isTTY),
+    write(chunk, encoding, cb) {
+      const done = typeof encoding === 'function' ? encoding : cb;
+      pending += typeof chunk === 'string'
+        ? chunk
+        : decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      let nl = pending.indexOf('\n');
+      while (nl >= 0) {
+        const line = pending.slice(0, nl);
+        pending = pending.slice(nl + 1);
+        const mapped = transformLine(line);
+        if (mapped !== null && mapped !== undefined) emit(`${mapped}\n`);
+        nl = pending.indexOf('\n');
+      }
+      if (typeof done === 'function') done();
+      return true;
+    },
+    flush() {
+      pending += decoder.end();
+      if (!pending) return;
+      const line = pending;
+      pending = '';
+      const mapped = transformLine(line);
+      if (mapped !== null && mapped !== undefined) emit(mapped);
+    },
+  };
+}
+
 export function flushStream(stream) {
   return new Promise(resolveFlush => {
     if (
@@ -1684,7 +1836,14 @@ async function main() {
   }
 
   let restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios);
+  const scopeEnabledCommand = ['check', 'try', 'call', 'mcp', 'capture-source'].includes(command);
+  const scopeBaseCwd = payload.root ?? payload.cwd ?? process.cwd();
+  const scopeRoot = scopeEnabledCommand ? (findGitRoot(scopeBaseCwd) ?? scopeBaseCwd) : null;
+  const scopeOverlay = scopeRoot
+    ? installRuntimeScopeOverlay(scopeRoot)
+    : { configured: false, policy: null, workspaceAllowedPaths: null, origIo: undefined, cleanup: () => {} };
 
+  try {
   const { mod, located } = await loadRuntimeEntry(env);
   const liveLocal = Boolean(payload.options?.['--live-local']);
   const ports = buildHostPorts({
@@ -1697,6 +1856,8 @@ async function main() {
     payloadOptions: payload.options ?? null,
     payloadCwd: payload.cwd ?? process.cwd(),
     payloadTargetLabel: Array.isArray(payload.words) && payload.words[0] ? storyLabel(payload.words[0]) : '',
+    runtimeScope: scopeRoot ? { ...scopeOverlay, root: scopeRoot } : null,
+    repoMetadata: payload.repo_metadata ?? null,
   });
 
   if (command === 'check') {
@@ -1715,11 +1876,32 @@ async function main() {
       };
     }
     const { '--base': affectedBase, '--no-open': _noOpen, ...options } = payload.options ?? {};
+    const localVerbose = Boolean(options['--verbose'] || options['--details']);
+    // `@promptdriven/runtime-client` already emits complete candidate lists for
+    // `--explain-bindings` (and complete JSON for `--json`), and rejects `--details`
+    // alongside `--explain-bindings` or `--files` with exit 2. Keep `--verbose` /
+    // `--details` strictly local to runner output filtering here.
+    if (options['--explain-bindings'] || options['--files']) {
+      delete options['--verbose'];
+      delete options['--details'];
+    }
     // The client accepts a resolved commit through its affected-plan host port.
     if (affectedBase !== undefined) ports.workflowBaseSha = affectedBase;
     const names = payload.criterion_names ?? {};
     if (options['--json'] || Object.keys(names).length) {
       ports.stdout = namedCriterionOutput(mod, names, options['--json'], ports.stdout, env);
+    }
+    let filteredStderr = null;
+    let filteredStdout = null;
+    if (options['--files'] && !options['--explain-bindings'] && !localVerbose) {
+      filteredStderr = wrapLineFilteredStream(ports.stderr, line =>
+        (isFilesStderrNoiseLine(line) ? null : line));
+      ports.stderr = filteredStderr;
+    }
+    if (options['--explain-bindings'] && !options['--json'] && !localVerbose) {
+      filteredStdout = wrapLineFilteredStream(ports.stdout, line =>
+        formatExplainBindingLine(line, { verbose: false }));
+      ports.stdout = filteredStdout;
     }
     let storyRows;
     if (payload.report_story_results) {
@@ -1745,20 +1927,26 @@ async function main() {
         return exitFor(rows, ...args);
       };
     }
-    const code = await mod.runCheck(
-      {
-        cwd: payload.cwd ?? process.cwd(),
-        words: payload.words ?? [],
-        options,
-        cache: payload.cache !== false,
-        client: {
-          version: ports.clientVersion,
-          pddVersion: ports.clientVersion,
-          runtimeClientVersion: located.version,
+    let code;
+    try {
+      code = await mod.runCheck(
+        {
+          cwd: payload.cwd ?? process.cwd(),
+          words: payload.words ?? [],
+          options,
+          cache: payload.cache !== false,
+          client: {
+            version: ports.clientVersion,
+            pddVersion: ports.clientVersion,
+            runtimeClientVersion: located.version,
+          },
         },
-      },
-      ports,
-    );
+        ports,
+      );
+    } finally {
+      filteredStderr?.flush();
+      filteredStdout?.flush();
+    }
     if (code === 0 && passedTests.length) {
       try { writeFileSync(payload.verification_receipt, JSON.stringify(passedTests)); }
       catch { process.stderr.write('Warning: could not collect verification evidence for this check.\n'); }
@@ -1772,7 +1960,30 @@ async function main() {
     return typeof code === 'number' ? code : 0;
   }
 
+  if (command === 'call') {
+    const root = findGitRoot(payload.cwd ?? process.cwd()) ?? (payload.cwd ?? process.cwd());
+    const code = await runHeadlessCall({
+      mod,
+      located,
+      payload: { ...payload, root },
+      ports,
+      env,
+    });
+    return typeof code === 'number' ? code : 0;
+  }
+
   if (command === 'try') {
+    const root = findGitRoot(payload.cwd ?? process.cwd()) ?? (payload.cwd ?? process.cwd());
+    const plainUiCode = await maybeServePlainUiTry({
+      mod,
+      located,
+      payload: { ...payload, root },
+      ports,
+      env,
+    });
+    if (plainUiCode !== null) {
+      return typeof plainUiCode === 'number' ? plainUiCode : 0;
+    }
     // Reporting the parent's TTY must not implicitly start an agent on captured output.
     if (!process.stdout.isTTY && payload.options?.['--agent'] === undefined) ports.agentBridge = false;
     const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
@@ -1869,6 +2080,9 @@ async function main() {
 
   process.stderr.write(`Unknown runtime-runner command: ${String(command)}\n`);
   return 2;
+  } finally {
+    scopeOverlay.cleanup();
+  }
 }
 
 function isSameScriptPath(a, b) {
@@ -1891,8 +2105,19 @@ if (isSameScriptPath(process.argv[1], RUNNER_PATH)) {
   main()
     .then(code => exitAfterFlush(code))
     .catch(async err => {
-      const msg = String(err?.message || err).split('\n')[0];
-      process.stderr.write(`${msg}\n`);
-      await exitAfterFlush(typeof err?.exitCode === 'number' ? err.exitCode : 5);
+      const msg = redactHostedString(String(err?.message || err).split('\n')[0]);
+      const exitCode = typeof err?.exitCode === 'number' ? err.exitCode : 5;
+      if (process.argv[2] === 'call' && process.env.PDD_CALL_JSON_MODE === '1') {
+        process.stdout.write(JSON.stringify({
+          ok: false,
+          error: {
+            code: typeof err?.code === 'string' && err.code ? err.code : 'runtime_unavailable',
+            message: msg,
+          },
+        }) + '\n');
+      } else {
+        process.stderr.write(`${msg}\n`);
+      }
+      await exitAfterFlush(exitCode);
     });
 }

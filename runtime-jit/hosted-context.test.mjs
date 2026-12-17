@@ -8,6 +8,7 @@ import {
   billingOpenUrl,
   buildHostedEmbedOpenUrl,
   finishTryExit,
+  isRepoMetadataOptedOut,
   openerCommand,
   slugFromRemote,
   storyLabel,
@@ -337,6 +338,66 @@ test('a successful hosted check submit leaves the marker for agent timing; nothi
     const fetch2 = withJobContextHeaders(async () => ({ status: 202 }), { cwd: dir, env: { PDD_HOSTED_CHECK_MARKER: other } });
     await fetch2('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
     assert.equal(existsSync(other), false, 'only a pdd marker file name is written');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('withJobContextHeaders forwards bridge repo metadata on check, try, and try call and honors opt-out', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pdd-meta-'));
+  try {
+    const seen = [];
+    const meta = {
+      opt_out: false,
+      repo_slug: 'example-org/demo-app',
+      project_id: 'sha256:' + 'a'.repeat(64),
+    };
+    const fetch = withJobContextHeaders(
+      async (url, init) => { seen.push({ url, headers: init?.headers ?? {} }); return { status: 202 }; },
+      { cwd: dir, env: {}, repoMetadata: meta },
+    );
+    await fetch('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
+    await fetch('https://runtime.example/v1/try', { method: 'POST', body: '{}' });
+    await fetch('https://runtime.example/v1/try/run-1/call', { method: 'POST', body: '{}' });
+    await fetch('https://runtime.example/v1/runs/run-1', { method: 'GET', headers: { Accept: 'application/json' } });
+    for (const idx of [0, 1, 2]) {
+      assert.equal(seen[idx].headers['X-PDD-Repo-Slug'], 'example-org/demo-app');
+      assert.equal(seen[idx].headers['X-PDD-Project-Id'], meta.project_id);
+    }
+    assert.equal(seen[3].headers['X-PDD-Repo-Slug'], undefined);
+    assert.equal(seen[3].headers['X-PDD-Project-Id'], undefined);
+
+    // Local-only bridge metadata omits X-PDD-Repo-Slug while sending opaque X-PDD-Project-Id.
+    const localSeen = [];
+    const localFetch = withJobContextHeaders(
+      async (_url, init) => { localSeen.push(init?.headers ?? {}); return { status: 202 }; },
+      { cwd: dir, env: {}, repoMetadata: { opt_out: false, repo_slug: null, project_id: meta.project_id } },
+    );
+    await localFetch('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
+    assert.equal(localSeen[0]['X-PDD-Repo-Slug'], undefined);
+    assert.equal(localSeen[0]['X-PDD-Project-Id'], meta.project_id);
+
+    // Opt-out via bridge flag, PDD_NO_REPO_METADATA=1, or PDD_TELEMETRY=0 suppresses both headers.
+    for (const cfg of [
+      { env: {}, repoMetadata: { opt_out: true, repo_slug: 'example-org/demo-app', project_id: meta.project_id } },
+      { env: { PDD_NO_REPO_METADATA: '1' }, repoMetadata: meta },
+      { env: { PDD_TELEMETRY: '0' }, repoMetadata: meta },
+      { env: { PDD_TELEMETRY: 'off' }, repoMetadata: null },
+    ]) {
+      assert.equal(isRepoMetadataOptedOut(cfg.env, cfg.repoMetadata), true);
+      const out = [];
+      const f = withJobContextHeaders(
+        async (_url, init) => { out.push(init?.headers ?? {}); return { status: 202 }; },
+        { cwd: dir, env: cfg.env, repoMetadata: cfg.repoMetadata },
+      );
+      await f('https://runtime.example/v1/check', { method: 'POST', body: '{}' });
+      await f('https://runtime.example/v1/try', { method: 'POST', body: '{}' });
+      await f('https://runtime.example/v1/try/run-1/call', { method: 'POST', body: '{}' });
+      for (const h of out) {
+        assert.equal(h['X-PDD-Repo-Slug'], undefined);
+        assert.equal(h['X-PDD-Project-Id'], undefined);
+      }
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -7,7 +7,19 @@
 //! through the single managed `@promptdriven/runtime-client@2.2.0+` package while preserving
 //! secret redaction, clean exit codes, and server-hinted non-blocking refresh.
 
+mod call;
+pub(crate) mod metadata;
+mod scope;
 pub(crate) mod verification;
+
+pub use call::{
+    classify_plain_ui_serve, plan_headless_call, run_call, CallRequest, HeadlessCallPlanRequest,
+    HeadlessCallPlanResult, PlainUiServeInput, PlainUiServeMode,
+};
+pub use metadata::{
+    normalize_remote_to_repo_slug, repo_metadata_opted_out, resolve_repo_metadata,
+    RepoMetadataHeaders,
+};
 
 use crate::client::auth::CLIENT_VERSION;
 use crate::jit::{check_node, NodeCheck, NODE_EXEC_PATH_ENV};
@@ -18,12 +30,17 @@ use crate::manager::{
 use crate::runners::{
     collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_RUNTIME_RUNNER,
 };
-use pdd_core::discovery::discover_project;
+use pdd_core::discovery::discover_project_with_runtime_policy;
 use pdd_core::discovery::story_plan::{summarize, ReportingPlan, RunResults, Verdict};
+use pdd_core::runtime_scope::load_runtime_upload_policy;
 use pdd_core::verification_records::{VerificationRun, VerificationScope};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::redact_secrets;
 use pdd_infra::subprocess::{lookup_env_ci, lookup_path_env, write_stdout_epipe_safe};
+use scope::{
+    load_runtime_policy_for_cwd, validate_explicit_words_against_runtime_policy,
+    write_runtime_scope_error,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +61,12 @@ pub const RETRY_UNRESOLVED_UNSUPPORTED: &str = "pdd test --retry-unresolved is n
 /// `pdd test --lf` with `--fresh` or `--cache-clear` fails closed: both clear the test cache that
 /// `--lf` reads, so the runtime client would drop `--lf` and run the normal selection.
 pub const LF_CACHE_RESET_UNSUPPORTED: &str = "pdd test --lf cannot be combined with --fresh or --cache-clear: both clear the test cache that --lf reads. Run `pdd test --lf` for the last failures or `pdd test --cache-clear` for fresh checks.\n";
+/// `pdd test --step` is strictly for an ordinary new hosted diagnostic subset run.
+pub const STEP_MODE_UNSUPPORTED: &str =
+    "--step accepts an ordinary new test selection; start a fresh selected pdd test.\n";
+/// `pdd test --step` requires exactly one scenario or Story operand.
+pub const STEP_TARGET_REQUIRED: &str =
+    "Diagnostic --step selection requires one unambiguous scenario or Story target.\n";
 const EXE_ANCESTOR_LEVELS: usize = 8;
 
 #[derive(Debug, Clone, Default)]
@@ -66,6 +89,7 @@ pub struct CheckOptions {
     pub details: bool,
     pub json: bool,
     pub no_open: bool,
+    pub no_repo_metadata: bool,
     pub max_calls: Option<u64>,
     pub max_total_calls: Option<u64>,
     pub timeout_secs: Option<u64>,
@@ -73,6 +97,7 @@ pub struct CheckOptions {
     pub maintenance_timeout_secs: Option<u64>,
     pub fail_fast: bool,
     pub no_restart_replacement: bool,
+    pub steps: Vec<String>,
     pub poll_ms: Option<u64>,
 }
 
@@ -110,6 +135,7 @@ pub struct TryOptions {
     pub maintenance_timeout_secs: Option<u64>,
     pub fail_fast: bool,
     pub no_open: bool,
+    pub no_repo_metadata: bool,
     pub direct: bool,
     pub no_wait: bool,
     pub data_file: Option<String>,
@@ -466,6 +492,12 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     if o.no_restart_replacement {
         map.insert("--no-restart-replacement".to_string(), Value::Bool(true));
     }
+    if !o.steps.is_empty() {
+        map.insert(
+            "--step".to_string(),
+            Value::Array(o.steps.iter().cloned().map(Value::String).collect()),
+        );
+    }
     if ext.live_local.enabled {
         map.insert("--live-local".to_string(), Value::Bool(true));
         if let Some(ref cm) = ext.live_local.command_manifest {
@@ -705,6 +737,7 @@ fn spawn_runner(
     }
     #[cfg(unix)]
     let (payload_reader, payload_writer) = if subcommand == "check"
+        || subcommand == "call"
         || payload["compiled_scenarios"]
             .as_object()
             .is_some_and(|files| !files.is_empty())
@@ -1009,7 +1042,13 @@ pub fn run_check_ext(
     let verification = if !ext.suppress_stdout && is_verification(ext) {
         git_root(cwd).and_then(|root| {
             let exclude_fixture_projects = words.is_empty();
-            let found = discover_project(&root, exclude_fixture_projects).ok()?;
+            let runtime_policy = load_runtime_upload_policy(&root).ok()?;
+            let found = discover_project_with_runtime_policy(
+                &root,
+                exclude_fixture_projects,
+                &runtime_policy,
+            )
+            .ok()?;
             Some(VerificationRun::capture(
                 &found,
                 found.tests(),
@@ -1071,6 +1110,55 @@ fn run_check_command(
         write_err(LF_CACHE_RESET_UNSUPPORTED);
         return 2;
     }
+    if !ext.base.steps.is_empty() {
+        if ext.base.steps.iter().any(|s| s.trim().is_empty()) {
+            write_err("--step needs one or more nonblank step IDs.\n");
+            return 2;
+        }
+        let o = &ext.base;
+        if o.lint_only
+            || o.local_only
+            || o.remote
+            || o.affected
+            || o.affected_base_sha.is_some()
+            || o.journeys.is_some()
+            || o.files
+            || o.explain_bindings
+            || o.read.is_some()
+            || o.retry.is_some()
+            || o.reconcile.is_some()
+            || o.reconcile_stale
+            || o.last_failed
+            || o.fresh
+            || o.cache_clear
+            || ext.live_local.enabled
+        {
+            write_err(STEP_MODE_UNSUPPORTED);
+            return 2;
+        }
+        if words.len() != 1 {
+            write_err(STEP_TARGET_REQUIRED);
+            return 2;
+        }
+    }
+    let (policy_root, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
+        Ok(loaded) => loaded,
+        Err(err) => return write_runtime_scope_error(&err, ext.base.json),
+    };
+    let non_path_words = ext.base.read.is_some()
+        || ext.base.retry.is_some()
+        || ext.base.reconcile.is_some()
+        || ext.base.reconcile_stale;
+    if !non_path_words {
+        if let Err(err) = validate_explicit_words_against_runtime_policy(
+            &policy_root,
+            cwd,
+            words,
+            &runtime_policy,
+        ) {
+            return write_runtime_scope_error(&err, ext.base.json);
+        }
+    }
     let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
@@ -1086,19 +1174,23 @@ fn run_check_command(
             final_words.push(w);
         }
     }
-    let cache = !ext.base.fresh;
+    let cache = !ext.base.fresh && ext.base.steps.is_empty();
     let mut compiled_scenarios = Map::new();
     let mut criterion_names = BTreeMap::new();
     if let Some(root) = git_root(cwd) {
         use pdd_core::discovery::scenario_cmds::normalize_selection_words;
+        use pdd_core::discovery::select_tests;
         use pdd_core::discovery::story_plan::{plan, PlanOptions, MIGRATION_WARNING};
-        use pdd_core::discovery::{discover_project, select_tests};
         let root = fs::canonicalize(&root).unwrap_or(root);
-        if let Ok(found) = discover_project(&root, final_words.is_empty()) {
+        if let Ok(found) =
+            discover_project_with_runtime_policy(&root, final_words.is_empty(), &runtime_policy)
+        {
             let normalized = normalize_selection_words(&final_words, cwd, &root, &found);
             let selection = select_tests(&found, &normalized);
             let selected: Vec<_> = selection.selected().iter().collect();
+            let is_step = !ext.base.steps.is_empty();
             let ordinary = ![
+                "--step",
                 "--lf",
                 "--retry",
                 "--request",
@@ -1118,7 +1210,7 @@ fn run_check_command(
             let all: Vec<_> = found.tests().iter().collect();
             let plan = plan(
                 &found,
-                if ordinary { &selected } else { &all },
+                if ordinary || is_step { &selected } else { &all },
                 PlanOptions {
                     include_documents: true,
                     explicit_file: ordinary
@@ -1218,6 +1310,7 @@ fn run_check_command(
             }
         }
     }
+    let repo_metadata = resolve_repo_metadata(cwd, env, ext.base.no_repo_metadata);
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": final_words,
@@ -1228,6 +1321,8 @@ fn run_check_command(
         "verification_receipt": receipt.map(|receipt| &receipt.0),
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
+        "runtime_scope": runtime_policy.to_json(),
+        "repo_metadata": repo_metadata,
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
     });
     // Agent timing reads its logs while the test runs, and sends them only if the runner
@@ -1317,6 +1412,20 @@ pub fn run_try_ext(
         write_err("--product runs the product map; omit prompt files.\n");
         return 2;
     }
+    let (policy_root, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
+        Ok(loaded) => loaded,
+        Err(err) => return write_runtime_scope_error(&err, false),
+    };
+    if let Some(first_word) = words.first() {
+        if let Err(err) = validate_explicit_words_against_runtime_policy(
+            &policy_root,
+            cwd,
+            std::slice::from_ref(first_word),
+            &runtime_policy,
+        ) {
+            return write_runtime_scope_error(&err, false);
+        }
+    }
     let bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
@@ -1326,12 +1435,15 @@ pub fn run_try_ext(
     };
     let options_map = build_try_options_json(ext, words, env);
     let compiled_scenarios = collect_compiled_scenarios(cwd);
+    let repo_metadata = resolve_repo_metadata(cwd, env, ext.base.no_repo_metadata);
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": words,
         "options": options_map,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "runtime_scope": runtime_policy.to_json(),
+        "repo_metadata": repo_metadata,
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
     });
     let interactive_door =
@@ -1348,6 +1460,10 @@ pub fn run_try_ext(
 }
 
 pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
+    let (_, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
+        Ok(loaded) => loaded,
+        Err(err) => return write_runtime_scope_error(&err, false),
+    };
     let root = git_root(cwd);
     let compiled_scenarios = root
         .as_deref()
@@ -1371,6 +1487,7 @@ pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
             return code;
         }
     };
+    let repo_metadata = resolve_repo_metadata(cwd, env, false);
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "snapshot_executable": std::env::current_exe().ok(),
@@ -1378,6 +1495,8 @@ pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
         "words": [],
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "runtime_scope": runtime_policy.to_json(),
+        "repo_metadata": repo_metadata,
     });
     spawn_runner(&bridge, "mcp", cwd, &payload, false, false, true)
 }
@@ -1472,6 +1591,17 @@ pub fn capture_source_summary(
     tests: Option<&[String]>,
     env: &BTreeMap<String, String>,
 ) -> Result<CapturedSourceSummary, String> {
+    let (policy_root, runtime_policy) =
+        load_runtime_policy_for_cwd(root).map_err(|e| e.message().to_string())?;
+    if let Some(explicit) = tests {
+        validate_explicit_words_against_runtime_policy(
+            &policy_root,
+            root,
+            explicit,
+            &runtime_policy,
+        )
+        .map_err(|e| e.message().to_string())?;
+    }
     let bridge = prepare_bridge(root, env, true).map_err(|(_, msg)| msg)?;
     let compiled_scenarios = collect_compiled_scenarios(root);
     let payload = json!({
@@ -1479,6 +1609,7 @@ pub fn capture_source_summary(
         "tests": tests,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "runtime_scope": runtime_policy.to_json(),
     });
     let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
     let mut cmd = Command::new(&bridge.node);
@@ -1648,6 +1779,24 @@ mod flag_forwarding_tests {
     }
 
     #[test]
+    fn check_step_is_forwarded_as_string_array_and_skips_verification() {
+        let ext = CheckOptionsExt {
+            base: CheckOptions {
+                steps: vec!["s1".to_string(), "s2".to_string()],
+                max_calls: Some(5),
+                max_total_calls: Some(12),
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        let (map, _) = build_check_options_json(&ext);
+        assert_eq!(map.get("--step"), Some(&json!(["s1", "s2"])));
+        assert_eq!(map.get("--max-calls"), Some(&json!(5)));
+        assert_eq!(map.get("--max-total-calls"), Some(&json!(12)));
+        assert!(!verification::is_verification(&ext));
+    }
+
+    #[test]
     fn check_no_open_is_forwarded_only_when_requested() {
         let mut ext = CheckOptionsExt::default();
         assert!(!build_check_options_json(&ext).0.contains_key("--no-open"));
@@ -1700,6 +1849,43 @@ mod flag_forwarding_tests {
             ..CheckOptionsExt::default()
         };
         assert_eq!(run_check_ext(cwd.path(), &[], &retry_unresolved, &env), 2);
+        let step_with_lf = CheckOptionsExt {
+            base: CheckOptions {
+                steps: vec!["s1".to_string()],
+                last_failed: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        assert_eq!(run_check_ext(cwd.path(), &[], &step_with_lf, &env), 2);
+        let step_blank = CheckOptionsExt {
+            base: CheckOptions {
+                steps: vec!["   ".to_string()],
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        assert_eq!(
+            run_check_ext(cwd.path(), &["orders".to_string()], &step_blank, &env),
+            2
+        );
+        let step_no_target = CheckOptionsExt {
+            base: CheckOptions {
+                steps: vec!["s1".to_string()],
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        assert_eq!(run_check_ext(cwd.path(), &[], &step_no_target, &env), 2);
+        assert_eq!(
+            run_check_ext(
+                cwd.path(),
+                &["a".to_string(), "b".to_string()],
+                &step_no_target,
+                &env
+            ),
+            2
+        );
     }
 
     #[test]

@@ -872,3 +872,356 @@ fn canonical_pdd_run_help_passthrough_and_removed_targets() {
         assert_eq!(err.exit_code, 2, "{words:?}");
     }
 }
+
+#[test]
+fn cli_ux_polish_parser_errors_inline_values_and_focused_help() {
+    let sb = sandbox();
+    let generic =
+        "Unsupported command or options in pdd. Run pdd --help for local authoring tools.";
+
+    // P0-1: specific, actionable single-line errors (exit 2), never generic fallback.
+    let err_cases: &[(&[&str], &[&str])] = &[
+        (&["owner"], &["pdd owner", "<file...>", "pdd owner --help"]),
+        (
+            &["accounts", "show"],
+            &["pdd accounts show", "<label>", "pdd accounts show --help"],
+        ),
+        (
+            &["completion"],
+            &["pdd completion", "bash, zsh", "pdd completion --help"],
+        ),
+        (
+            &["draw", "--theme", "sepia"],
+            &["--theme", "sepia", "auto, light, dark", "pdd draw --help"],
+        ),
+        (
+            &["test", "--timeout", "abc"],
+            &["--timeout", "abc", "1..120", "pdd test --help"],
+        ),
+        (
+            &["test", "--timeout", "999"],
+            &["--timeout", "999", "1..120", "pdd test --help"],
+        ),
+        (
+            &["lint", "--diff", "--diff"],
+            &["--diff", "more than once", "pdd lint --help"],
+        ),
+        (
+            &["accounts", "bogus"],
+            &["bogus", "Valid subcommands:", "pdd accounts --help"],
+        ),
+        (
+            &["vector", "bogus"],
+            &["bogus", "export", "pdd vector --help"],
+        ),
+        (
+            &["jit", "bogus"],
+            &["bogus", "status", "compile", "invalidate", "pdd jit --help"],
+        ),
+        (
+            &["lint", "--json=true"],
+            &["--json", "does not take a value", "pdd lint --help"],
+        ),
+        (&["prove", "--base="], &["--base", "pdd prove --help"]),
+        (
+            &["lint", "--secret-flag=TOPSECRETVALUE"],
+            &["--secret-flag", "pdd lint --help"],
+        ),
+    ];
+    for (words, needles) in err_cases {
+        let out = pdd(&sb, words);
+        assert_eq!(out.code, 2, "{words:?}: {}", out.stderr);
+        assert_eq!(out.stdout, "", "{words:?}");
+        assert_eq!(out.stderr.lines().count(), 1, "{words:?}: {}", out.stderr);
+        assert_ne!(out.stderr.trim(), generic, "{words:?}");
+        assert!(
+            !out.stderr.contains("TOPSECRETVALUE"),
+            "unknown option error must not echo inline value: {}",
+            out.stderr
+        );
+        for needle in *needles {
+            assert!(
+                out.stderr.contains(needle),
+                "{words:?} missing {needle:?} in: {}",
+                out.stderr
+            );
+        }
+    }
+
+    // P0-2: global --option=value parsing (preserving -- passthrough and wrapper passthrough).
+    let p_timeout = parse_argv(&argv(&["test", "--timeout=5"]), |_| None).unwrap();
+    assert_eq!(p_timeout.options["--timeout"].as_str(), Some("5"));
+
+    let p_warn = parse_argv(&argv(&["lint", "--max-warnings=0"]), |_| None).unwrap();
+    assert_eq!(p_warn.options["--max-warnings"].as_str(), Some("0"));
+
+    let p_theme = parse_argv(&argv(&["draw", "--theme=dark"]), |_| None).unwrap();
+    assert_eq!(p_theme.options["--theme"].as_str(), Some("dark"));
+
+    let p_base = parse_argv(&argv(&["prove", "--base=main"]), |_| None).unwrap();
+    assert_eq!(p_base.options["--base"].as_str(), Some("main"));
+
+    let p_from = parse_argv(&argv(&["status", "--from=HEAD~1"]), |_| None).unwrap();
+    assert_eq!(p_from.options["--from"].as_str(), Some("HEAD~1"));
+
+    let p_step = parse_argv(&argv(&["test", "orders", "--step=s1", "--step=s2"]), |_| {
+        None
+    })
+    .unwrap();
+    assert_eq!(
+        p_step.options["--step"].as_list(),
+        Some(&["s1".to_string(), "s2".to_string()][..])
+    );
+
+    let p_call = parse_argv(
+        &argv(&[
+            "run",
+            "prompts/app.prompt.md",
+            "--call=render",
+            "--input={\"a\":\"x=y\"}",
+        ]),
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(p_call.options["--call"].as_str(), Some("render"));
+    assert_eq!(p_call.options["--input"].as_str(), Some("{\"a\":\"x=y\"}"));
+
+    let p_passthrough = parse_argv(
+        &argv(&["run", "prompts/app.prompt.md", "--", "--timeout=5"]),
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(
+        p_passthrough.operands,
+        vec!["prompts/app.prompt.md", "--timeout=5"]
+    );
+    assert!(!p_passthrough.options.contains_key("--timeout"));
+
+    let p_agy = parse_argv(
+        &argv(&["agy", "--account=work", "--conversation=c1"]),
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(p_agy.operands, vec!["--account=work", "--conversation=c1"]);
+
+    // P1: bare `pdd vector` prints `pdd vector --help` and exits 0.
+    let vec_bare = pdd(&sb, &["vector"]);
+    let vec_help = pdd(&sb, &["vector", "--help"]);
+    assert_eq!(vec_bare.code, 0);
+    assert_eq!(vec_bare.stderr, "");
+    assert_eq!(vec_bare.stdout, vec_help.stdout);
+    assert!(vec_bare.stdout.contains("Usage: pdd vector"));
+    assert_lines_fit("pdd vector --help", &vec_bare.stdout, 79);
+
+    // P1: focused --help pages for metrics, jit *, completion, and remaining accounts subcommands.
+    let focused_pages: &[(&[&str], &[&str])] = &[
+        (
+            &["metrics", "--help"],
+            &[
+                "Usage: pdd metrics",
+                "Options:",
+                "--day-start",
+                "9am-9am PT",
+            ],
+        ),
+        (
+            &["jit", "--help"],
+            &["Usage: pdd jit", "status", "compile", "invalidate"],
+        ),
+        (
+            &["jit", "status", "--help"],
+            &["Usage: pdd jit status", "--json"],
+        ),
+        (
+            &["jit", "compile", "--help"],
+            &["Usage: pdd jit compile", "--operation", "--provider"],
+        ),
+        (
+            &["jit", "invalidate", "--help"],
+            &["Usage: pdd jit invalidate", "--all"],
+        ),
+        (
+            &["completion", "--help"],
+            &["Usage: pdd completion bash|zsh", "eval"],
+        ),
+        (
+            &["accounts", "list", "--help"],
+            &["Usage: pdd accounts list", "--verify"],
+        ),
+        (
+            &["accounts", "show", "--help"],
+            &["Usage: pdd accounts show LABEL", "--provider"],
+        ),
+        (
+            &["accounts", "import", "--help"],
+            &["Usage: pdd accounts import", "--from PATH"],
+        ),
+        (
+            &["accounts", "next", "--help"],
+            &["Usage: pdd accounts next", "--provider"],
+        ),
+        (
+            &["accounts", "reset", "--help"],
+            &["Usage: pdd accounts reset LABEL", "--dry-run"],
+        ),
+        (
+            &["accounts", "codex", "--help"],
+            &["Usage: pdd accounts codex", "--pdd-help"],
+        ),
+        (
+            &["accounts", "sync", "--help"],
+            &["Usage: pdd accounts sync", "--timeout-ms"],
+        ),
+        (
+            &["accounts", "pause", "--help"],
+            &["Usage: pdd accounts pause LABEL"],
+        ),
+        (
+            &["accounts", "unpause", "--help"],
+            &["Usage: pdd accounts unpause LABEL"],
+        ),
+        (
+            &["accounts", "accept", "--help"],
+            &["Usage: pdd accounts accept INVITE"],
+        ),
+        (
+            &["accounts", "unshare", "--help"],
+            &["Usage: pdd accounts unshare", "--with"],
+        ),
+        (
+            &["accounts", "leave", "--help"],
+            &["Usage: pdd accounts leave LABEL"],
+        ),
+        (
+            &["accounts", "remove", "--help"],
+            &["Usage: pdd accounts remove LABEL"],
+        ),
+        (
+            &["accounts", "log", "--help"],
+            &["Usage: pdd accounts log LABEL", "--json"],
+        ),
+        (
+            &["uninstall", "--help"],
+            &["Usage: pdd uninstall", "--verbose"],
+        ),
+        (&["draw", "--help"], &["Usage: pdd draw", "--verbose"]),
+    ];
+    for (words, needles) in focused_pages {
+        let out = pdd(&sb, words);
+        assert_eq!(out.code, 0, "{words:?}: {}", out.stderr);
+        assert_eq!(out.stderr, "", "{words:?}");
+        assert_lines_fit(&format!("{words:?}"), &out.stdout, 79);
+        assert!(
+            !out.stdout.starts_with("PDD: prompt-driven development"),
+            "{words:?} fell back to raw synopsis dump:\n{}",
+            out.stdout
+        );
+        for needle in *needles {
+            assert!(
+                out.stdout.contains(needle),
+                "{words:?} missing {needle:?}:\n{}",
+                out.stdout
+            );
+        }
+    }
+
+    // P1: basic Story example restored in `pdd test --help` (<= 30 lines, <= 79 cols).
+    let test_help = pdd(&sb, &["test", "--help"]);
+    assert_eq!(test_help.code, 0);
+    assert!(
+        test_help.stdout.lines().count() <= 30,
+        "pdd test --help exceeded 30 lines ({}):\n{}",
+        test_help.stdout.lines().count(),
+        test_help.stdout
+    );
+    assert_lines_fit("pdd test --help", &test_help.stdout, 79);
+    assert!(
+        test_help.stdout.contains("pdd test place-order --fresh"),
+        "pdd test --help missing basic Story example:\n{}",
+        test_help.stdout
+    );
+}
+
+#[test]
+fn cli_ux_polish_story_vectors_replay_on_the_binary() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let raw = fs::read_to_string(js_fixture("runtime/cli-ux-polish.json")).unwrap();
+    let story = fs::read_to_string(repo_root.join("user_stories/cli-ux-polish.md")).unwrap();
+    let raw_doc: Value = serde_json::from_str(&raw).unwrap();
+    let compiled = pdd_core::scenario::compile_scenario(
+        &raw_doc,
+        "test/runtime/cli-ux-polish.json",
+        Some("user_stories/cli-ux-polish.md"),
+        Some(&story),
+    );
+    assert!(
+        compiled.refusal().is_none(),
+        "compile_scenario refused: {:?}",
+        compiled.refusal()
+    );
+    let scenario = compiled.doc();
+    let steps = scenario["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 10);
+    let sb = sandbox();
+    for step in steps {
+        let id = step["step_id"].as_str().unwrap();
+        let words: Vec<&str> = step["input"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect();
+        let out = pdd(&sb, &words);
+        let result = serde_json::json!({
+            "exit_code": out.code,
+            "stdout": out.stdout,
+            "stderr": out.stderr,
+        });
+        for check in step["checks"].as_array().unwrap() {
+            let path = check["path"].as_str().unwrap();
+            let actual = result.pointer(path).unwrap();
+            let want = &check["value"];
+            match check["op"].as_str().unwrap() {
+                "equals" => assert_eq!(actual, want, "{id} {path}"),
+                "contains" => assert!(
+                    actual.as_str().unwrap().contains(want.as_str().unwrap()),
+                    "{id} {path}: expected {want} in {actual}"
+                ),
+                other => panic!("unexpected op {other} in {id}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn no_repo_metadata_parses_across_test_run_shorthand_and_call() {
+    use pdd_cli::parser::ResolvedDirectTarget;
+    let rt = |w: &str| match w {
+        "my-story" => Some(ResolvedDirectTarget {
+            kind: "story".into(),
+            operand: "my-story".into(),
+        }),
+        _ => None,
+    };
+    for words in [
+        &["test", "--no-repo-metadata"][..],
+        &["test", "my-story", "--fresh", "--no-repo-metadata"],
+        &["run", "--no-repo-metadata", "prompts/a.prompt.md"],
+        &["run", "prompts/a.prompt.md", "--no-repo-metadata"],
+        &["prompts/a.prompt.md", "--no-repo-metadata"],
+        &["my-story", "--no-repo-metadata"],
+        &["run", "my-story", "--call", "ping", "--no-repo-metadata"],
+        &["my-story", "--call", "ping", "--no-repo-metadata"],
+    ] {
+        let plan =
+            parse_argv(&argv(words), rt).unwrap_or_else(|e| panic!("{words:?}: {}", e.message));
+        assert!(
+            plan.options.contains_key("--no-repo-metadata"),
+            "missing --no-repo-metadata for {words:?}"
+        );
+    }
+    let test_plan = parse_argv(&argv(&["test", "--no-repo-metadata"]), rt).unwrap();
+    assert!(pdd_cli::dispatch::build_test_check_options(&test_plan).no_repo_metadata);
+    let run_plan = parse_argv(&argv(&["prompts/a.prompt.md", "--no-repo-metadata"]), rt).unwrap();
+    assert!(pdd_cli::dispatch::build_try_options(&run_plan).no_repo_metadata);
+}

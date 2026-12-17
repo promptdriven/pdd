@@ -590,6 +590,7 @@ pub(crate) fn dispatch_uninstall(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
         yes: has_flag(&plan.options, "--yes"),
         dry_run: has_flag(&plan.options, "--dry-run"),
         interactive: opts.stdin_is_tty && opts.stdout_is_tty,
+        verbose: has_flag(&plan.options, "--verbose"),
     };
     let extra_skills_dirs: Vec<PathBuf> = opt_str(&plan.options, "--skills-dir")
         .map(str::trim)

@@ -37,6 +37,7 @@ Broken dependency links, missing contract anchors, or boundary crossings waste t
 - [File owner lookup](file-owner.prompt.md)
 - [SVG layout structural lint](svg-layout.prompt.md)
 - [Architecture graph](arch-graph.prompt.md)
+- [Runtime upload scope](runtime-upload-scope.prompt.md)
 - [LintFinding](../../contracts/lint-and-prove.md#lintfinding)
 - [PromptSpine](../../contracts/lint-and-prove.md#promptspine)
 - [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
@@ -53,8 +54,8 @@ Clara edits a record heading in `contracts/cli.md` and runs `pdd lint --diff mai
 **Offline lint reports mechanical defects and documented Prompt Interpreter admission failures.**
 
 - Read prompt and Story Markdown as UTF-8. Report unresolved conflict markers and unclosed code fences. Use `conflict-marker` for unresolved markers in changed files during `--diff`.
-- Read JSON syntax in `pdd.json` and Story scenarios. Validate both `lint` and `verify` settings in `pdd.json`. Use the verification recipe rules for both `verify.checks` and `verify.paths`. Retired formal target settings in existing projects produce a suppressible `retired-verify-key` warning. Malformed active settings still fail. Accept previous rule names in `ignore` and `lint.ignore` as aliases for current codes. Project rule overrides apply before counting warnings.
-- Check exact-case links under `## Dependencies`. Other relative links are checked when their targets are prompts, Markdown contracts, Stories, or `.ui.svg` drawings. Validate contract anchors, dependency cycles, and the direction of dependencies on `kind: native-only` prompts. Validate frontmatter and each checkable prompt's `64 KiB` contract budget even when no Story uses it. A `native-only` declaration in a runtime interface inside `<details>` has the same budget exemption as frontmatter.
+- Read JSON syntax in `pdd.json` and Story scenarios. Validate `lint`, `verify`, and `runtime` (`runtime.root` and `runtime.upload_allowlist`) settings in `pdd.json`. Use the verification recipe rules for both `verify.checks` and `verify.paths`. Retired formal target settings in existing projects produce a suppressible `retired-verify-key` warning. Malformed active settings still fail. Accept previous rule names in `ignore` and `lint.ignore` as aliases for current codes. Project rule overrides apply before counting warnings. Offline lint runs at the full repository root and does not hide local repository files behind `pdd.json` `runtime` upload scoping.
+- Check exact-case links under `## Dependencies`. Other relative links are checked when their targets are prompts, Markdown contracts, Stories, or `.ui.svg` drawings. Non-`## Dependencies` relative links whose raw or resolved path starts with an entry in `lint.allowed_external_link_prefixes` do not report `broken-relative-link`; `## Dependencies` links are never exempted and still fail with `broken-dependency-link`. Validate contract anchors, dependency cycles, and the direction of dependencies on `kind: native-only` prompts. Validate frontmatter and each checkable prompt's `64 KiB` contract budget even when no Story uses it. A `native-only` declaration in a runtime interface inside `<details>` has the same budget exemption as frontmatter.
 - Report `native-only-stale-path` as a configurable warning at each line of a scoped `kind: native-only` prompt that cites a missing or mis-cased repository artifact. Check concrete repo-relative paths with a file extension in inline code against the full visible workspace index and exact-case paths on disk. Skip fenced code, comments, globs, URLs, placeholders, planned, illustrative, and historical references, and the `Dependencies` and `Caller navigation` sections. A path must start under a known top-level repository directory unless an `Own` statement explicitly claims it. Apply workspace and lint path exclusions. Report the actual spelling when a case mismatch is found and suggest updating or restoring a missing reference.
 - Read ownership from supported comment headers within the first `4 KiB` of code files, including files with preambles. Report missing prompt targets and conflicting owners. Honor the workspace's allowed paths.
 - When `product/plan.md` exists, check prompt inventory and declared product boundaries. Resolve Markdown boundary links from the plan's location or the workspace root for repository paths such as `prompts/cart.prompt.md` and preserve their section anchors.
@@ -71,9 +72,9 @@ For example: if a prompt links `../../contracts/cli.md#missing` on line `22`, li
 
 ### `load_project_lint_config`
 
-**Loads `pdd.json` lint overrides from disk, or strictly from `base_ref` when `enforce_base_trust` is `true`.**
+**Loads `pdd.json` lint overrides (including `lint.allowed_external_link_prefixes`) from disk, or strictly from `base_ref` when `enforce_base_trust` is `true`.**
 
-For example: when `pdd prove` runs with `enforce_base_trust: true`, disabling a rule in the working tree's `pdd.json` cannot weaken the merge-base rule set.
+For example: when `pdd prove` runs with `enforce_base_trust: true`, disabling a rule or adding `lint.allowed_external_link_prefixes` in the working tree's `pdd.json` cannot weaken the merge-base rule set.
 
 The proof runner owns enforcement against lint overrides changed on a branch and shadow binaries. The lint loader supplies the selected config and validation errors.
 

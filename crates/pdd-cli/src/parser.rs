@@ -29,6 +29,7 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--maintenance-timeout",
     "--fail-fast",
     "--no-open",
+    "--no-repo-metadata",
     "--direct",
     "--stop",
     "--no-wait",
@@ -118,20 +119,231 @@ fn sanitize_token(word: &str) -> String {
         .collect()
 }
 
+fn split_option_token(word: &str) -> (&str, Option<&str>) {
+    if word.starts_with("--") && word.len() > 2 {
+        if let Some((name, value)) = word.split_once('=') {
+            return (name, Some(value));
+        }
+    }
+    (word, None)
+}
+
+fn route_cmd_name(route: &RouteSpec) -> String {
+    if route.prefix.is_empty() {
+        "pdd run".to_string()
+    } else {
+        format!("pdd {}", route.prefix.join(" "))
+    }
+}
+
+fn route_help_cmd(route: &RouteSpec) -> String {
+    if route.prefix.is_empty() || route.prefix[0].starts_with('-') {
+        "pdd --help".to_string()
+    } else {
+        format!("pdd {} --help", route.prefix.join(" "))
+    }
+}
+
 fn fail_unknown_option(route: &RouteSpec, word: &str) -> CommandInputError {
-    if route.prefix == ["test"] && word == "--bind-criteria" {
+    let (opt_name, _) = split_option_token(word);
+    if route.prefix == ["test"] && opt_name == "--bind-criteria" {
         return CommandInputError::new(
             "--bind-criteria was removed. Run pdd migrate instead.".to_string(),
         );
     }
-    if route.prefix.is_empty() || route.prefix[0].starts_with('-') {
-        return fail();
+    let clean = sanitize_token(opt_name);
+    if route.prefix.is_empty() {
+        return CommandInputError::new(format!(
+            "Unsupported command or options in pdd: unknown option \"{clean}\". Run pdd --help."
+        ));
     }
-    let cmd = format!("pdd {}", route.prefix.join(" "));
+    let cmd = route_cmd_name(route);
+    let help = route_help_cmd(route);
     CommandInputError::new(format!(
-        "Unsupported command or options in pdd: unknown option \"{}\" for {cmd}. Run {cmd} --help.",
-        sanitize_token(word)
+        "Unsupported command or options in pdd: unknown option \"{clean}\" for {cmd}. Run {help}."
     ))
+}
+
+fn fail_duplicate_option(route: &RouteSpec, opt_name: &str) -> CommandInputError {
+    let cmd = route_cmd_name(route);
+    let help = route_help_cmd(route);
+    CommandInputError::new(format!(
+        "Option {opt_name} was passed more than once for {cmd}. Run {help}."
+    ))
+}
+
+fn fail_flag_unexpected_value(route: &RouteSpec, opt_name: &str) -> CommandInputError {
+    let help = route_help_cmd(route);
+    CommandInputError::new(format!(
+        "Option {opt_name} does not take a value. Run {help}."
+    ))
+}
+
+fn fail_option_value(
+    route: &RouteSpec,
+    option: &OptionSpec,
+    raw_val: Option<&str>,
+) -> CommandInputError {
+    let name = option.name;
+    let help = route_help_cmd(route);
+    let expected = match option.kind {
+        OptionKind::Value(choices) => format!("Expected: {}", choices.join(", ")),
+        OptionKind::Integer { min, max } | OptionKind::OptionalInteger { min, max } => {
+            if max == i64::MAX {
+                if min == 0 {
+                    "Expected a nonnegative integer".to_string()
+                } else {
+                    format!("Expected an integer >= {min}")
+                }
+            } else {
+                format!("Expected integer {min}..{max}")
+            }
+        }
+        OptionKind::Uuid => "Expected a UUID".to_string(),
+        OptionKind::UuidOrBatch => "Expected a UUID or batch ID (YYYYMMDD-HHMMSS-xxxx)".to_string(),
+        OptionKind::Text | OptionKind::RepeatText | OptionKind::OptionalText => String::new(),
+        OptionKind::Flag => return fail_flag_unexpected_value(route, name),
+    };
+    let msg = match raw_val {
+        None => {
+            if expected.is_empty() {
+                format!("Missing value for {name}. Run {help}.")
+            } else {
+                format!("Missing value for {name}. {expected}. Run {help}.")
+            }
+        }
+        Some(v) if v.trim().is_empty() && expected.is_empty() => {
+            format!("Invalid empty value for {name}. Run {help}.")
+        }
+        Some(v) => {
+            let clean = sanitize_token(v);
+            if expected.is_empty() {
+                format!("Invalid value \"{clean}\" for {name}. Run {help}.")
+            } else {
+                format!("Invalid value \"{clean}\" for {name}. {expected}. Run {help}.")
+            }
+        }
+    };
+    CommandInputError::new(msg)
+}
+
+fn subcommands_for(parent: &str) -> Vec<&'static str> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for route in public_command_routes() {
+        if route.prefix.len() >= 2
+            && route.prefix[0] == parent
+            && !route.prefix[1].starts_with('-')
+            && seen.insert(route.prefix[1])
+        {
+            out.push(route.prefix[1]);
+        }
+    }
+    out
+}
+
+fn fail_unknown_subcommand(parent: &str, bad: &str) -> CommandInputError {
+    let subs = subcommands_for(parent);
+    let clean = sanitize_token(bad);
+    let list_part = if subs.is_empty() {
+        String::new()
+    } else {
+        format!(" Valid subcommands: {}.", subs.join(", "))
+    };
+    let kind = if bad.starts_with('-') {
+        "Unknown option"
+    } else {
+        "Unknown subcommand"
+    };
+    CommandInputError::new(format!(
+        "{kind} \"{clean}\" for pdd {parent}.{list_part} Run pdd {parent} --help."
+    ))
+}
+
+fn fail_missing_operands(route: &RouteSpec, provided: usize) -> CommandInputError {
+    let cmd = route_cmd_name(route);
+    let help = route_help_cmd(route);
+    let required: Vec<&crate::catalog::OperandSpec> = route
+        .operands
+        .iter()
+        .filter(|op| !op.optional)
+        .skip(provided)
+        .collect();
+    if let [single] = required.as_slice() {
+        if let OperandType::Choice(choices) = single.ty {
+            return CommandInputError::new(format!(
+                "{cmd}: missing required argument <{}> ({}). Run {help}.",
+                single.name,
+                choices.join(", ")
+            ));
+        }
+    }
+    let placeholders: Vec<String> = required
+        .iter()
+        .map(|op| {
+            let dots = if op.repeat { "..." } else { "" };
+            format!("<{}{dots}>", op.name)
+        })
+        .collect();
+    let arg_label = if placeholders.is_empty() {
+        "argument".to_string()
+    } else {
+        placeholders.join(" ")
+    };
+    if let Some(first_form) = route.forms.first() {
+        CommandInputError::new(format!(
+            "{cmd}: missing required argument {arg_label}. Usage: {}. Run {help}.",
+            first_form.form
+        ))
+    } else {
+        CommandInputError::new(format!(
+            "{cmd}: missing required argument {arg_label}. Run {help}."
+        ))
+    }
+}
+
+fn fail_extra_operand(route: &RouteSpec, extra: &str) -> CommandInputError {
+    if route.operands.is_empty()
+        && route.prefix.len() == 1
+        && !subcommands_for(route.prefix[0]).is_empty()
+    {
+        return fail_unknown_subcommand(route.prefix[0], extra);
+    }
+    let cmd = route_cmd_name(route);
+    let help = route_help_cmd(route);
+    let clean = sanitize_token(extra);
+    if route.operands.is_empty() {
+        CommandInputError::new(format!(
+            "Unexpected argument \"{clean}\" for {cmd}. Run {help}."
+        ))
+    } else {
+        CommandInputError::new(format!(
+            "Too many arguments for {cmd}: unexpected \"{clean}\". Run {help}."
+        ))
+    }
+}
+
+fn fail_invalid_operand(
+    route: &RouteSpec,
+    spec: &crate::catalog::OperandSpec,
+    word: &str,
+) -> CommandInputError {
+    let cmd = route_cmd_name(route);
+    let help = route_help_cmd(route);
+    let clean = sanitize_token(word);
+    match spec.ty {
+        OperandType::Choice(choices) => CommandInputError::new(format!(
+            "Invalid value \"{clean}\" for <{}> in {cmd}. Expected: {}. Run {help}.",
+            spec.name,
+            choices.join(", ")
+        )),
+        OperandType::Issue => CommandInputError::new(format!(
+            "Invalid issue \"{clean}\" for {cmd}. Expected an issue number, owner/repo#N, or GitHub issue URL. Run {help}."
+        )),
+        _ => CommandInputError::new(format!(
+            "Invalid argument \"{clean}\" for {cmd}. Run {help}."
+        )),
+    }
 }
 
 fn explicit_routes_sorted() -> Vec<&'static RouteSpec> {
@@ -269,7 +481,17 @@ fn help_for(words: &[String], show_all: bool) -> Result<ParsedPlan, CommandInput
     {
         return Ok(help_plan_ext(words, None, show_all));
     }
-    Err(fail())
+    Err(CommandInputError::new(format!(
+        "Unknown help command \"{}\". Run pdd --help to see the commands.",
+        sanitize_token(&words.join(" "))
+    )))
+}
+
+fn is_valid_integer_in_range(val: &str, min: i64, max: i64) -> bool {
+    !val.is_empty()
+        && val.bytes().all(|byte| byte.is_ascii_digit())
+        && (val == "0" || !val.starts_with('0'))
+        && val.parse::<i64>().is_ok_and(|n| (min..=max).contains(&n))
 }
 
 fn valid_option_value(spec: &OptionSpec, value: Option<&str>) -> bool {
@@ -280,11 +502,7 @@ fn valid_option_value(spec: &OptionSpec, value: Option<&str>) -> bool {
         return false;
     };
     match spec.kind {
-        OptionKind::Integer { min, max } => {
-            val.bytes().all(|byte| byte.is_ascii_digit())
-                && (val == "0" || !val.starts_with('0'))
-                && val.parse::<i64>().is_ok_and(|n| n >= min && n <= max)
-        }
+        OptionKind::Integer { min, max } => is_valid_integer_in_range(val, min, max),
         OptionKind::Uuid => UUID_RE
             .get_or_init(|| {
                 Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -319,7 +537,8 @@ fn consume_option(
     speculative: bool,
 ) -> Result<Option<usize>, CommandInputError> {
     let word = &words[index];
-    let Some(option) = route.options.iter().find(|o| o.name == word) else {
+    let (opt_name, inline_val) = split_option_token(word);
+    let Some(option) = route.options.iter().find(|o| o.name == opt_name) else {
         return if speculative {
             Ok(None)
         } else {
@@ -327,71 +546,120 @@ fn consume_option(
         };
     };
     let is_repeat = matches!(option.kind, OptionKind::RepeatText);
-    if options.contains_key(word) && !is_repeat {
-        return if speculative { Ok(None) } else { Err(fail()) };
+    if options.contains_key(opt_name) && !is_repeat {
+        return if speculative {
+            Ok(None)
+        } else {
+            Err(fail_duplicate_option(route, opt_name))
+        };
     }
     match option.kind {
         OptionKind::Flag => {
-            options.insert(word.clone(), OptionValue::Flag);
+            if inline_val.is_some() {
+                return if speculative {
+                    Ok(None)
+                } else {
+                    Err(fail_flag_unexpected_value(route, opt_name))
+                };
+            }
+            options.insert(opt_name.to_string(), OptionValue::Flag);
             Ok(Some(index))
         }
         OptionKind::OptionalInteger { min, max } => {
+            if let Some(val) = inline_val {
+                if !is_valid_integer_in_range(val, min, max) {
+                    return if speculative {
+                        Ok(None)
+                    } else {
+                        Err(fail_option_value(route, option, Some(val)))
+                    };
+                }
+                options.insert(opt_name.to_string(), OptionValue::Text(val.to_string()));
+                return Ok(Some(index));
+            }
             let next = words.get(index + 1).map(String::as_str);
             if let Some(n_str) =
                 next.filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             {
-                if n_str.len() > 1 && n_str.starts_with('0') {
-                    return if speculative { Ok(None) } else { Err(fail()) };
+                if !is_valid_integer_in_range(n_str, min, max) {
+                    return if speculative {
+                        Ok(None)
+                    } else {
+                        Err(fail_option_value(route, option, Some(n_str)))
+                    };
                 }
-                let Ok(n) = n_str.parse::<i64>() else {
-                    return if speculative { Ok(None) } else { Err(fail()) };
-                };
-                if n < min || n > max {
-                    return if speculative { Ok(None) } else { Err(fail()) };
-                }
-                options.insert(word.clone(), OptionValue::Text(n_str.to_string()));
+                options.insert(opt_name.to_string(), OptionValue::Text(n_str.to_string()));
                 Ok(Some(index + 1))
             } else {
-                options.insert(word.clone(), OptionValue::Flag);
+                options.insert(opt_name.to_string(), OptionValue::Flag);
                 Ok(Some(index))
             }
         }
         OptionKind::OptionalText => {
+            if let Some(val) = inline_val {
+                if val.trim().is_empty() {
+                    return if speculative {
+                        Ok(None)
+                    } else {
+                        Err(fail_option_value(route, option, Some(val)))
+                    };
+                }
+                options.insert(opt_name.to_string(), OptionValue::Text(val.to_string()));
+                return Ok(Some(index));
+            }
             if let Some(next) = words.get(index + 1).filter(|s| !s.starts_with('-')) {
                 if next.trim().is_empty() {
-                    return if speculative { Ok(None) } else { Err(fail()) };
+                    return if speculative {
+                        Ok(None)
+                    } else {
+                        Err(fail_option_value(route, option, Some(next)))
+                    };
                 }
-                options.insert(word.clone(), OptionValue::Text(next.clone()));
+                options.insert(opt_name.to_string(), OptionValue::Text(next.clone()));
                 Ok(Some(index + 1))
             } else {
-                options.insert(word.clone(), OptionValue::Flag);
+                options.insert(opt_name.to_string(), OptionValue::Flag);
                 Ok(Some(index))
             }
         }
         OptionKind::RepeatText => {
-            let next_val = words.get(index + 1).map(String::as_str);
+            let (next_val, next_index) = match inline_val {
+                Some(v) => (Some(v), index),
+                None => (words.get(index + 1).map(String::as_str), index + 1),
+            };
             if !valid_option_value(option, next_val) {
-                return if speculative { Ok(None) } else { Err(fail()) };
+                return if speculative {
+                    Ok(None)
+                } else {
+                    Err(fail_option_value(route, option, next_val))
+                };
             }
             let val = next_val.unwrap_or("").to_string();
-            match options.get_mut(word) {
+            match options.get_mut(opt_name) {
                 Some(OptionValue::List(items)) => items.push(val),
                 _ => {
-                    options.insert(word.clone(), OptionValue::List(vec![val]));
+                    options.insert(opt_name.to_string(), OptionValue::List(vec![val]));
                 }
             }
-            Ok(Some(index + 1))
+            Ok(Some(next_index))
         }
         _ => {
-            let next_val = words.get(index + 1).map(String::as_str);
+            let (next_val, next_index) = match inline_val {
+                Some(v) => (Some(v), index),
+                None => (words.get(index + 1).map(String::as_str), index + 1),
+            };
             if !valid_option_value(option, next_val) {
-                return if speculative { Ok(None) } else { Err(fail()) };
+                return if speculative {
+                    Ok(None)
+                } else {
+                    Err(fail_option_value(route, option, next_val))
+                };
             }
             options.insert(
-                word.clone(),
+                opt_name.to_string(),
                 OptionValue::Text(next_val.unwrap_or("").to_string()),
             );
-            Ok(Some(index + 1))
+            Ok(Some(next_index))
         }
     }
 }
@@ -418,24 +686,73 @@ fn fail_removed_app_map() -> CommandInputError {
     )
 }
 
-/// True when the optional-integer option at `index` (such as `--serve`) is followed by digits that
-/// it refuses: a leading zero or a number outside its range, such as `--serve 070`.
-fn has_refused_optional_integer(route: &RouteSpec, words: &[String], index: usize) -> bool {
-    let Some(option) = route.options.iter().find(|o| o.name == words[index]) else {
-        return false;
-    };
+/// Returns the refused optional-integer error and step increment when the optional-integer option
+/// at `index` (such as `--serve`) receives an invalid inline value or digits outside its range
+/// (such as `--serve 070` or `--serve=070`).
+fn refused_optional_integer(
+    route: &RouteSpec,
+    words: &[String],
+    index: usize,
+) -> Option<(CommandInputError, usize)> {
+    let (opt_name, inline_val) = split_option_token(&words[index]);
+    let option = route.options.iter().find(|o| o.name == opt_name)?;
     let OptionKind::OptionalInteger { min, max } = option.kind else {
-        return false;
+        return None;
     };
+    if let Some(val) = inline_val {
+        return (!is_valid_integer_in_range(val, min, max))
+            .then(|| (fail_option_value(route, option, Some(val)), 1));
+    }
     words
         .get(index + 1)
         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        .is_some_and(|digits| {
-            (digits.len() > 1 && digits.starts_with('0'))
-                || !digits
-                    .parse::<i64>()
-                    .is_ok_and(|n| (min..=max).contains(&n))
+        .and_then(|digits| {
+            (!is_valid_integer_in_range(digits, min, max))
+                .then(|| (fail_option_value(route, option, Some(digits)), 2))
         })
+}
+
+fn tail_activates_call_mode(direct: &RouteSpec, tail: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < tail.len() {
+        let word = &tail[i];
+        if !word.starts_with('-') {
+            return false;
+        }
+        let (opt_name, inline_val) = split_option_token(word);
+        if opt_name == "--call" {
+            return true;
+        }
+        let Some(opt) = direct.options.iter().find(|o| o.name == opt_name) else {
+            return false;
+        };
+        if inline_val.is_some() {
+            i += 1;
+            continue;
+        }
+        i += match opt.kind {
+            OptionKind::Flag => 1,
+            OptionKind::OptionalInteger { .. } => {
+                if tail
+                    .get(i + 1)
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    2
+                } else {
+                    1
+                }
+            }
+            OptionKind::OptionalText => {
+                if tail.get(i + 1).is_some_and(|s| !s.starts_with('-')) {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => 2,
+        };
+    }
+    false
 }
 
 fn parse_direct_file(
@@ -468,6 +785,35 @@ fn parse_direct_file(
             show_all: false,
         });
     }
+    let call_mode = prefix_options.contains_key("--call") || tail_activates_call_mode(direct, tail);
+    if call_mode {
+        let mut merged = prefix_options;
+        let mut i = 0usize;
+        while i < tail.len() {
+            let word = &tail[i];
+            if !word.starts_with('-') {
+                return Err(CommandInputError::new(format!(
+                    "Unexpected argument \"{}\" for {}. Run {}.",
+                    sanitize_token(word),
+                    route_cmd_name(direct),
+                    route_help_cmd(direct)
+                )));
+            }
+            if let Some((err, _)) = refused_optional_integer(direct, tail, i) {
+                return Err(err);
+            }
+            i = consume_option(direct, &mut merged, tail, i, false)?.ok_or_else(fail)? + 1;
+        }
+        return Ok(ParsedPlan {
+            command_id: direct.id.to_string(),
+            local: direct.local.to_string(),
+            operands: vec![file.to_string()],
+            options: merged,
+            help_prefix: Vec::new(),
+            topic: None,
+            show_all: false,
+        });
+    }
     let trailing_set: HashSet<&str> = DIRECT_TRAILING_OPTIONS.iter().copied().collect();
     let mut trailing = BTreeMap::new();
     let mut all_trailing = true;
@@ -477,22 +823,23 @@ fn parse_direct_file(
     let mut i = 0usize;
     while i < tail.len() {
         let word = &tail[i];
-        if RETIRED_DIRECT_TRAILING_OPTIONS.contains(&word.as_str()) {
-            refused.get_or_insert_with(|| fail_unknown_option(direct, word));
-            i += 2;
+        let (opt_name, inline_val) = split_option_token(word);
+        if RETIRED_DIRECT_TRAILING_OPTIONS.contains(&opt_name) {
+            refused.get_or_insert_with(|| fail_unknown_option(direct, opt_name));
+            i += if inline_val.is_some() { 1 } else { 2 };
             continue;
         }
         if !word.starts_with('-')
-            || !trailing_set.contains(word.as_str())
-            || prefix_options.contains_key(word)
-            || trailing.contains_key(word)
+            || !trailing_set.contains(opt_name)
+            || prefix_options.contains_key(opt_name)
+            || trailing.contains_key(opt_name)
         {
             all_trailing = false;
             break;
         }
-        if has_refused_optional_integer(direct, tail, i) {
-            refused.get_or_insert_with(fail);
-            i += 2;
+        if let Some((err, step)) = refused_optional_integer(direct, tail, i) {
+            refused.get_or_insert(err);
+            i += step;
             continue;
         }
         match consume_option(direct, &mut trailing, tail, i, true) {
@@ -587,7 +934,13 @@ fn parse_direct_tail(
         }
     }
     if operands_before_sep > max_operands {
-        return Err(fail());
+        let extra = operands.get(max_operands).map(String::as_str).unwrap_or("");
+        return Err(CommandInputError::new(format!(
+            "Unexpected argument \"{}\" for {}. Run {}.",
+            sanitize_token(extra),
+            route_cmd_name(direct),
+            route_help_cmd(direct)
+        )));
     }
     if help_requested {
         let help_prefix = if direct.prefix.is_empty() {
@@ -675,7 +1028,8 @@ where
         let show_all = argv.get(1).map(String::as_str) == Some("--all");
         return Ok(help_plan_ext(&help_prefix, None, show_all));
     }
-    if !direct.options.iter().any(|o| o.name == argv[0]) {
+    let (first_opt_name, _) = split_option_token(&argv[0]);
+    if !direct.options.iter().any(|o| o.name == first_opt_name) {
         return Err(fail_unknown_option(direct, &argv[0]));
     }
     let mut prefix_options = BTreeMap::new();
@@ -794,8 +1148,11 @@ fn parse_route(
     }
     let minimum = route.operands.iter().filter(|op| !op.optional).count();
     let repeats = route.operands.last().is_some_and(|op| op.repeat);
-    if operands.len() < minimum || (!repeats && operands.len() > route.operands.len()) {
-        return Err(fail());
+    if operands.len() < minimum {
+        return Err(fail_missing_operands(route, operands.len()));
+    }
+    if !repeats && operands.len() > route.operands.len() {
+        return Err(fail_extra_operand(route, &operands[route.operands.len()]));
     }
     let issue_re = ISSUE_RE.get_or_init(|| {
         Regex::new(r"^(?:[1-9][0-9]*|[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+#[1-9][0-9]*|https://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*/?)$").expect("re")
@@ -808,7 +1165,7 @@ fn parse_route(
             OperandType::Choice(choices) => choices.contains(&word.as_str()),
         };
         if !valid {
-            return Err(fail());
+            return Err(fail_invalid_operand(route, spec, word));
         }
     }
     if help_requested {
@@ -860,7 +1217,9 @@ where
                 return if argv.len() == 2 {
                     Ok(help_plan(&[], Some(topic.clone())))
                 } else {
-                    Err(fail())
+                    Err(CommandInputError::new(format!(
+                        "pdd help {topic} takes no extra arguments. Run pdd --help."
+                    )))
                 };
             }
         }
@@ -872,7 +1231,9 @@ where
             return Ok(help_plan_ext(&[], None, true));
         }
         if tail.len() > 1 && tail[0] == "all" {
-            return Err(fail());
+            return Err(CommandInputError::new(
+                "pdd help all takes no extra arguments. Run pdd --help.",
+            ));
         }
         if tail.last().map(String::as_str) == Some("--all") {
             return help_for(&tail[..tail.len() - 1], true);
@@ -956,10 +1317,19 @@ where
             return parse_route(r, &argv[r.prefix.len()..], true, false);
         }
         let Some(route) = matched else {
-            if argv.len() == 1 && argv[0].as_str() == "jit" {
+            if argv.len() == 1 && matches!(argv[0].as_str(), "jit" | "vector") {
                 return Ok(help_plan(&[argv[0].clone()], None));
             }
-            return Err(fail());
+            if let Some(sub) = argv.get(1) {
+                return Err(fail_unknown_subcommand(&argv[0], sub));
+            }
+            let subs = subcommands_for(&argv[0]);
+            return Err(CommandInputError::new(format!(
+                "pdd {}: missing subcommand. Valid subcommands: {}. Run pdd {} --help.",
+                sanitize_token(&argv[0]),
+                subs.join(", "),
+                sanitize_token(&argv[0])
+            )));
         };
         return parse_route(route, &argv[route.prefix.len()..], false, false);
     }

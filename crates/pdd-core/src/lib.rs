@@ -5,6 +5,7 @@ pub mod graph;
 pub mod markdown;
 pub mod ownership;
 pub mod prompt_meta;
+pub mod runtime_scope;
 pub mod scenario;
 pub mod status;
 pub mod test_runner;

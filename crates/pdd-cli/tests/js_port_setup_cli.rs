@@ -286,17 +286,45 @@ fn version_flags_an_unscoped_npm_pdd_package_on_path() {
         let (code, out, err) = text(&pdd(&sb.project, &env, &["--version"]));
         assert_eq!(code, Some(0), "{err}");
         assert_eq!(out, format!("{VERSION}\n"));
+        assert_eq!(
+            err, "",
+            "piped/non-TTY --version must stay clean on stderr: {err}"
+        );
+        let version_diag = pdd_setup::install::path_diag::path_diagnostic(
+            None,
+            Some(Path::new(env!("CARGO_BIN_EXE_pdd"))),
+            &sb.project,
+            &env,
+            "version",
+        );
+        assert_eq!(
+            version_diag.len(),
+            1,
+            "expected concise 1-line hint in version mode: {version_diag:?}"
+        );
+        assert!(
+            version_diag[0].contains("pdd doctor"),
+            "expected pdd doctor hint: {version_diag:?}"
+        );
+        let setup_diag = pdd_setup::install::path_diag::path_diagnostic(
+            None,
+            Some(Path::new(env!("CARGO_BIN_EXE_pdd"))),
+            &sb.project,
+            &env,
+            "setup",
+        )
+        .join("\n");
         let found = if legacy {
             "Found unscoped npm package \"pdd\""
         } else {
             "Found the unrelated npm package \"pdd\""
         };
-        assert!(err.contains(found), "{err}");
+        assert!(setup_diag.contains(found), "{setup_diag}");
         assert!(
-            err.contains("npm uninstall -g pdd && npm install -g @promptdriven/pdd"),
-            "{err}"
+            setup_diag.contains("npm uninstall -g pdd && npm install -g @promptdriven/pdd"),
+            "{setup_diag}"
         );
-        assert!(!err.contains("--force"));
+        assert!(!setup_diag.contains("--force"));
     }
 }
 
@@ -718,9 +746,23 @@ fn read_only_commands_write_nothing_and_version_names_a_shadowing_pdd() {
     let (code, out, err) = text(&pdd(&sb.project, &env, &["--version"]));
     assert_eq!(code, Some(0));
     assert_eq!(out, format!("{VERSION}\n"));
+    assert_eq!(
+        err, "",
+        "piped/non-TTY --version must stay clean on stderr: {err}"
+    );
+    let diag = pdd_setup::install::path_diag::path_diagnostic(
+        None,
+        Some(Path::new(env!("CARGO_BIN_EXE_pdd"))),
+        &sb.project,
+        &env,
+        "version",
+    );
+    assert_eq!(diag.len(), 1, "expected 1-line version PATH hint: {diag:?}");
     assert!(
-        err.contains("PATH selects:") && err.contains("pdd, version 0.0.305"),
-        "{err}"
+        diag[0].contains("PATH selects:")
+            && diag[0].contains("pdd, version 0.0.305")
+            && diag[0].contains("pdd doctor"),
+        "{diag:?}"
     );
     assert_eq!(fs::read_dir(&sb.home).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&sb.project).unwrap().count(), 0);

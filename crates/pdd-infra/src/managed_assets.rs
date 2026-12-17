@@ -58,6 +58,21 @@ pub const EMBEDDED_RUNNERS: &[EmbeddedRunner] = &[
         executable: false,
     },
     EmbeddedRunner {
+        name: "headless-call.mjs",
+        contents: include_str!("../../../runtime-jit/headless-call.mjs"),
+        executable: false,
+    },
+    EmbeddedRunner {
+        name: "plain-ui-serve.mjs",
+        contents: include_str!("../../../runtime-jit/plain-ui-serve.mjs"),
+        executable: false,
+    },
+    EmbeddedRunner {
+        name: "runtime-scope.mjs",
+        contents: include_str!("../../../runtime-jit/runtime-scope.mjs"),
+        executable: false,
+    },
+    EmbeddedRunner {
         name: "child-env-pattern.txt",
         contents: include_str!("../../../runtime-jit/child-env-pattern.txt"),
         executable: false,

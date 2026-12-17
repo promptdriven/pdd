@@ -54,10 +54,10 @@ For example: Sam runs `pdd help check --lint`; rule 2 fires before rule 3, so it
 
 Special route rules:
 
-- Help topics: any extra token after `pdd help prompting` exits `2`, and bare `pdd prompting` refuses with `Unknown command "prompting". Run pdd --help to see the commands.` Known command or group help accepts `--all` in either order (for example `pdd test --help --all`, `pdd help test --all`, and `pdd . --help --all`).
-- Version and completion: `--version` and quiet `-V` reject any extra flag or operand (`Unsupported command or options in pdd. Run pdd --help for local authoring tools.`). Detailed `-VV` accepts only optional `--verbose` and `--json`. `completion` accepts only `bash` or `zsh`.
-- Tool passthrough: `codex`, `claude`, and `agy` keep their entire trailing argument list verbatim (including `--`, help or version flags, and empty strings), while `pdd help <tool>` still shows catalog help. `accounts codex` strips at most one leading `--`.
-- Direct Prompt Interpreter targets match in order: (1) a `*.prompt.md` file with a non-blank stem not starting with `-` (leading PDD options validated; after the file, one `--` passes remaining tokens verbatim, else valid trailing interactive options merge when zero extra positionals appear, else trailing tokens stay verbatim as operands); (2) whole-project `.` normalized to empty `operands` (`pdd . --help` returns focused direct-run help); (3) leading valid direct-run options (`--fresh`, `--cli`, `--shell`, `--page`, `--serve`, `--stop`, `--save-last`, `--live-local`) with an optional target operand; (4) an optional pure `resolveTarget(word)` callback returning `{ kind: "prompt" | "story", operand }`.
+- Help topics: any extra token after `pdd help prompting` exits `2`, and bare `pdd prompting` refuses with `Unknown command "prompting". Run pdd --help to see the commands.` Known command or group help accepts `--all` in either order (for example `pdd test --help --all`, `pdd help test --all`, and `pdd . --help --all`). Bare `pdd jit` and bare `pdd vector` return focused help for their namespace (`helpPrefix: ["jit"]` or `["vector"]`) with exit `0`.
+- Version and completion: `--version` and quiet `-V` reject any extra flag or operand with a single-line error pointing to `pdd --help`. Detailed `-VV` accepts only optional `--verbose` and `--json`. `completion` accepts only `bash` or `zsh`.
+- Tool passthrough: `codex`, `claude`, and `agy` keep their entire trailing argument list verbatim (including `--`, `--account=LABEL`, help or version flags, and empty strings), while `pdd help <tool>` still shows catalog help. `accounts codex` strips at most one leading `--`.
+- Direct Prompt Interpreter targets match in order: (1) a `*.prompt.md` file with a non-blank stem not starting with `-` (leading PDD options validated; after the file, one `--` passes remaining tokens verbatim, else valid trailing interactive options—and headless `--call` options when `--call` is present—merge when zero extra positionals appear, else trailing tokens stay verbatim as operands); (2) whole-project `.` normalized to empty `operands` (`pdd . --help` returns focused direct-run help); (3) leading valid direct-run options (`--fresh`, `--cli`, `--shell`, `--page`, `--serve`, `--call`, `--stop`, `--save-last`, `--live-local`) with an optional target operand; (4) an optional pure `resolveTarget(word)` callback returning `{ kind: "prompt" | "story", operand }`.
 - After a `*.prompt.md` file, a removed `--agent NAME` or `--app-map PATH`, or a `--serve` port with a leading zero or above `65535`, says no with exit `2` when every other trailing token is a valid interactive option. The same words before the file say no too, so a stale pdd option never reaches the program as a paid call. Any other word after the file, such as `add` or `--verbose`, keeps the whole tail verbatim as program operands. For example: `pdd run prompts/app.prompt.md --agent codex` and `pdd run prompts/app.prompt.md --serve 070` exit `2`, while `pdd run prompts/calc.prompt.md add --agent codex` passes `add`, `--agent`, and `codex` to the program.
 
 ## Validating options and building the plan
@@ -66,21 +66,34 @@ Special route rules:
 
 Parses `argv` against the catalog and returns a frozen `{ commandId, local, operands, options }` plan (plus `helpPrefix`, `topic`, `all`, and `showAll` on help plans), or fails with `command_input_error` (exit `2`).
 
-**Every option value is checked against its exact catalog type, and control characters in unknown commands are replaced with spaces before printing.**
+**Every option value is checked against its exact catalog type, `--option=value` splits before option lookup outside `--` passthrough, and control characters in unknown commands or values are replaced with spaces before printing.**
+
+Inline `--option=value` syntax is supported globally across all non-passthrough routes before option lookup (preserving `--` passthrough verbatim and keeping any `=` inside the value):
+
+- Value-taking options (`text`, `text-list`, `integer`, `optional-integer`, `optional-text`, `uuid`, `uuid-or-batch`, `value`) accept both `--opt value` and `--opt=value` (for example `--timeout=5`, `--max-warnings=0`, `--theme=dark`, `--base=main`, `--from=HEAD~1`, `--step=s1`, and `--call=render`).
+- Passing `=value` on a boolean flag (for example `--json=true`) fails with exit `2`, naming the flag and `pdd <cmd> --help`.
+- Passing an empty `--opt=` for a non-blank text, optional-text, integer, or choice option fails with exit `2`, naming the option and `pdd <cmd> --help`.
 
 Catalog option types:
 
 - `text`: non-blank, preserving exact bytes; collects into an array when `repeat: true`.
 - `text-list`: list of non-blank text values.
-- `integer`: whole number with no sign and no leading zero inside `min..max`; `optional-integer` accepts `min..max` with no leading zero (including `0`, such as `--serve 0`) or records a flag when omitted, and `optional-text` allows omission.
+- `integer`: whole number with no sign and no leading zero inside `min..max`; `optional-integer` accepts `min..max` with no leading zero (including `0`, such as `--serve 0` or `--serve=0`) or records a flag when omitted, and `optional-text` allows omission.
 - `uuid`: standard UUID; `uuid-or-batch` accepts a UUID or `YYYYMMDD-HHMMSS-xxxx`.
 - `value`: must match one of the option's exact `choices`.
 - `issue`: positive integer, `owner/repo#N`, or a GitHub issue URL.
 
 For example: Sam passes `--max-calls 010` where `max-calls` is an `integer` option; because `010` has a leading zero, `parseArgv` says no with `command_input_error` and exit `2`.
 
+Every refusal returns one clean, actionable line on `stderr` with exit `2` (never a generic fallback when the offending item is known):
+
+- Missing required operand (such as `pdd owner`, `pdd accounts show`, or `pdd completion`): names the missing operand, usage or valid choices, and `Run pdd <subcommand> --help.`
+- Invalid enum choice, out-of-range or non-integer number, leading-zero integer, or invalid UUID/batch (such as `pdd draw --theme sepia`, `pdd test --timeout abc`, or `pdd test --timeout 999`): names the offending option, the valid choices or bounds, and `Run pdd <subcommand> --help.`
+- Duplicate non-repeatable flag (such as `pdd lint --diff --diff`): names the duplicated option and `Run pdd <subcommand> --help.`
+- Unknown subcommand under a namespace or parent command (such as `pdd accounts bogus`, `pdd vector bogus`, or `pdd jit bogus`): names the unknown subcommand, lists valid subcommands, and `Run pdd <parent> --help.`
+- Unexpected extra operand or unknown option: names the offending token and `Run pdd <subcommand> --help.` (or `Run pdd --help.` for version flags).
+- `pdd test --bind-criteria` exits `2` before dispatch and explains `--bind-criteria was removed. Run pdd migrate instead.`
+
 It says no when:
 
-`pdd test --bind-criteria` exits `2` before dispatch and explains `--bind-criteria was removed. Run pdd migrate instead.`
-
-- `argv` contains a non-string entry, a NUL byte, a retired command, an unknown command, an unknown option, a duplicate non-repeating option, a bad typed value, or missing or extra operands → `command_input_error`
+- `argv` contains a non-string entry, a NUL byte, a retired command, an unknown command, an unknown option, an unexpected `=value` on a flag, a duplicate non-repeating option, a bad or missing typed value, an unknown subcommand, or missing or extra operands → `command_input_error`

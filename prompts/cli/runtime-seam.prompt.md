@@ -22,6 +22,8 @@ Hosted commands send repository prompts and scenarios over the network with the 
 | `plan_background_refresh` | `{ installed: text, now: int, marker?: text, disabled?: bool, header?: text, versions?: text[], writable?: bool }` | `{ probe: bool, marker: text or null, target: text or null, wait: bool, stderr: text }` | — | — |
 | `resolve_runtime_runner` | `{ env, package_root?, current_exe? }` | `{ runner_path: text, materialized: bool }` | `runner_missing` | `fs.stat`, `fs.write` |
 | `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.preflight_authored_suites`, `story-test-plan.plan`, `story-test-plan.summarize`, `agent-timing-sync.sync_agent_turns` |
+| `plan_headless_call` | `{ target: text, operation: text, input_json?: text, input_file?: text, stdin?: bool, prompt?: text, fresh?: bool, new_session?: bool, max_calls?: int, json?: bool, quiet?: bool }` | `{ ok: bool, input_source?: text, prompt?: text, fresh?: bool, new_session?: bool, json?: bool, quiet?: bool, error_code?: text, exit_code: int }` | — | — |
+| `classify_plain_ui_serve` | `{ has_app_map: bool, has_http_routes: bool, has_surfaces: bool, has_ui_render: bool, has_ui_controls: bool }` | `{ mode: "plain_ui" \| "delegate" }` | — | — |
 | `runtime_origin` | `{ env }` | `{ valid: bool, origin: text }` | `invalid_origin` | — |
 
 ## Shared state
@@ -43,6 +45,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 - [Test selection by PDD file names and affected dependency graph](test-selection.prompt.md)
 - [Test ergonomics decision core](test-ergonomics.prompt.md)
 - [Story test plan](story-test-plan.prompt.md)
+- [Runtime upload scope](runtime-upload-scope.prompt.md)
 - [Agent time upload](agent-timing-sync.prompt.md)
 - [RuntimeBinding](../../contracts/cli.md#runtimebinding)
 - [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
@@ -111,7 +114,7 @@ It checks three places in order:
 2. Next to `PDD_PACKAGE_ROOT` and parent folders of the running `pdd` executable.
 3. The embedded runner bundle saved atomically under `~/.pdd/runtime-client/runners/<sha256>/`, or under a private temporary folder outside the repository when `HOME` is read-only.
 
-Every file materialized with the embedded runner, including `hosted-context.mjs`, is a managed runner asset recognized by `pdd uninstall`.
+Every file materialized with the embedded runner, including `hosted-context.mjs`, `headless-call.mjs`, `plain-ui-serve.mjs`, and `runtime-scope.mjs`, is a managed runner asset recognized by `pdd uninstall`.
 
 For example: Dev sets `PDD_RUNTIME_RUNNER_PATH=/tmp/missing-runner.mjs`. The bridge stops right away with `runner_missing` instead of falling back to the embedded copy.
 
@@ -139,6 +142,8 @@ With `pdd test --affected --base REF`, the hosted check uses the same Git merge-
 
 The bridge attaches PDD's shared secret redactor, the shared Story test plan (keeping raw authored line counts for complexity checks and keeping unselected sibling tests out of upload archives), `--affected --files`, bounded fail-open stale-reservation auto-reconciliation, `--fresh`, `--reconcile`, `--reconcile-stale`, `--serve [PORT]`, uncited-clause reporting after check batches, and stable launcher paths for `.pdd/try/bin/<program>` shims. It never rewrites MCP JSON-RPC `stdout` or user program `stdout`.
 
+When root `pdd.json` configures `"runtime"` (`runtime.root` and/or `runtime.upload_allowlist`), every hosted command (`pdd test`, `pdd test --files`, `pdd test --affected --files`, `pdd lint --remote`, `pdd run`, `pdd mcp`, and the hosted half of `pdd test --target both`) enforces that upload scope fail-closed across bridge preflight, source discovery and capture, and HTTP upload egress. Any symlinked `pdd.json`, malformed `"runtime"` config, symlinked source file or ancestor directory, or path outside the allowlist (intersected with `pdd-workspace.json` when present) stops the hosted command with exit `4` before any bytes leave the machine, while `pdd-bindings.json` stays readable locally at the repository root. Local offline repo-root commands (`pdd lint`, `pdd lint --diff`, `pdd lint --ai`, `pdd prove`, `pdd status`, `pdd owner`, and `pdd test --target code`) remain unscoped at the repository root.
+
 Bare `pdd test` skips fixture subprojects. Explicit paths can still select them. On Unix, send check requests separately from standard input so `--live-local --allow-live-writes` can ask for confirmation at the terminal. Keep the Windows transport available. Redact secrets from human output even when collecting a Story summary.
 
 Every `pdd test --json` report omits `requested_model` at the top level and in every entry of `rows`. This covers named and legacy criteria, including `--read`, `--retry` and `--request`. A saved check read with `--request` also omits the field from the row sent to the human renderer. Include the value for internal telemetry only when `PDD_INTERNAL_TELEMETRY` is exactly `1`.
@@ -149,19 +154,24 @@ The hosted request includes the selected scenarios as in-memory `prompt-runtime.
 
 When `try_save_case` saves a check for an established Story, it writes grouped Short JSON using the criterion name the author selected. Read the current Story for each save, including promises with no check yet and edits made since MCP started. Ask for a name when it is missing or ambiguous. A draft can propose a new Story criterion with its checks for review. Saving a test does not silently choose a criterion, introduce copied criteria or hashes, or change an approved Story.
 
+- `pdd test --files` keeps `stderr` free of binding-resolution trace dumps (`Bindings: ...` and `considered: ...` lines) and verbose local-read/coverage trace lines (`Local read (...):`, `Runtime coverage:`, `Interpreter coverage:`, `Module binding coverage unavailable:`) unless `--verbose` is passed. `pdd test --explain-bindings` (without `--json`) collapses `(wrong-name)` candidates from `considered:` lists by default and prints a short omitted count pointing to `--verbose`; passing `--verbose` prints the full uncollapsed candidate list (stripping local-only `--verbose`/`--details` before forwarding `--explain-bindings` or `--files` to the runtime client).
 - A check `--fresh` goes to the runtime client as `--cache-clear`, which clears `.pdd/cache/test/` and asks for `fresh: true`.
+- Repeatable `--step STEP_ID` requires exactly one scenario or Story target (`words.len() == 1`), compiles only the selected scenario into the in-memory overlay (skipping whole-Story coverage refusals so unselected steps' criteria do not block diagnostic iteration), and forwards every requested non-blank step ID in order to `@promptdriven/runtime-client` as `--step` (array of strings) while preserving call limits (`--max-calls`, `--max-total-calls`) and disabling local pass-cache reads and writes (`cache: false`). It never rewrites a diagnostic subset result into a whole-Story pass, never uses the explicit-file partial-to-zero override, and never writes `.pdd/records/` verification evidence.
 - `--lf` with `--fresh` or `--cache-clear` exits `2` before Node starts, because clearing the cache would drop `--lf` without a word.
 - `--retry-unresolved` exits `2` before Node starts, because the runtime client would run every Story again.
-- `--serve PORT` accepts `0` to `65535` and forwards the port as text, so `"0"` asks for a free port. A bare `--serve` forwards `true`, and the runtime client then uses `8080`.
+- `--serve PORT` accepts `0` to `65535` and forwards the port as text, so `"0"` asks for a free port. A bare `--serve` forwards `true`, and the runtime client then uses `8080`. When the target is a plain-prose UI Story or `.prompt.md` with no named HTTP routes, no surface registry, and no Screen app map, the runner serves the UI locally on `http://127.0.0.1:<port>` using the open Try session's `render` and `handle_event` operations so Playwright and `pdd test --screen` can drive live DOM transitions without a bespoke HTTP bridge. The local UI server binds only to `127.0.0.1`, enforces `Host` and `Origin` checks (honoring `--allow-origins`, `--trust-proxy`, `--serve-token`, and `--serve-header`), serves the rendered HTML at `GET /`, serves the interactive event bridge at `GET /__pdd/ui/bridge.js`, handles interactive clicks, form submissions, links, and keys via serialized `POST /__pdd/ui/event`, exposes read-only `GET /__pdd/ui/state` and `POST /__pdd/ui/reset`, and keeps private hosted session URLs out of stdout, stderr, and HTTP responses.
+- `pdd run <STORY|PROMPT.md> --call <operation>` (and shorthand `pdd <STORY|PROMPT.md> --call <operation>`) reuses (or opens with `--new`) the target's session without opening a browser or printing private hosted session URLs, resolves the operation (using `--prompt REL_PATH` when multiple prompts in a Story share an operation name), calls `runDoorCall` with the parsed JSON input (default `{}`) and optional `fresh: true` (`--fresh`), and prints the result. In `--json` mode, stdout receives one JSON object (`{"ok": true, "result": ...}` on exit `0` or `{"ok": false, "error": ...}` on non-zero exit), and both stdout and stderr stay free of private session URLs and tokens. Program refusals exit `1`, invalid input/flags exit `2`, unknown outcomes exit `3`, preflight or target refusals exit `4`, and auth or runtime unavailability exits `5`.
 - The bridge leaves out `--no-open` only when the runtime client runs the prompt as a direct program: the first word is a `.prompt.md` file, and program arguments, `--show-data`, `-q`, or `--quiet` follow. The runtime client refuses `--no-open` there. A `--data FILE` run with no program arguments keeps the person's `--no-open`, because the runtime client may open it as a browser session. For example: `pdd run --data world.json prompts/app.prompt.md --no-open` keeps `--no-open`, while `pdd run --no-open prompts/calc.prompt.md add 1 2` leaves it out.
 
 When `~/.pdd/runtime` is read-only in a sandbox, the bridge falls back to a private temporary state folder outside the repository. When an explicit `PDD_STATE_DIR` is unwritable, it exits with code `2`.
 
 When `pdd run` opens a hosted session in the browser, it uses `open` on macOS, `cmd /c start` on Windows and `xdg-open` elsewhere. By default `pdd run` opens the hosted session link itself. It opens the website handoff link instead only when `PDD_WEB_ORIGIN` is set to `https://promptdriven.ai`, one of its sub-domains, or a loopback address; any other value is ignored and the session link opens directly. Only the default HTTPS port counts. The handoff link carries the session token, the GitHub `owner/name` and only the story name, never a local path. When the owner ends the session from the website, `pdd run` prints `This session was closed from the website.` and exits `0`; otherwise its exit code is unchanged. Each job submit carries the repository and the story title. The story file is `user_stories/<name>.md` for `tests/<name>.json`, `tests/runtime/<name>.json` and their `.recorded.json` forms, or the seed itself when it is already `user_stories/<scope>/<name>.md`. The title is sent only when that file is inside the repository and is one of the files the job uploads.
 
+For hosted `pdd test` and `pdd run` (including `pdd run --call` and shorthand `pdd <target>`), the bridge resolves privacy-respecting repository metadata in Rust and passes it to the runner for `X-PDD-Repo-Slug` and `X-PDD-Project-Id`. It normalizes HTTPS, HTTP, SSH, Git, `git+ssh`, `git+https`, and SCP-style `origin` remote URLs to `owner/repo` (or multi-segment subgroup paths on non-GitHub hosts, while keeping GitHub to two segments), stripping credentials, userinfo, ports, query strings, fragments, and a trailing `.git`. It strictly omits `X-PDD-Repo-Slug` when the remote is absent, local-only, `file://`, a filesystem path, or malformed, and never sends raw local paths or home directories. It computes `X-PDD-Project-Id` as a deterministic opaque `sha256:<hex>` digest of the normalized remote identity (or the canonical Git common directory / working directory when no safe remote exists, so linked worktrees share one opaque ID without transmitting paths). Passing `--no-repo-metadata`, setting `PDD_NO_REPO_METADATA` to `1`, `true`, `yes`, or `on` (any case), or setting `PDD_TELEMETRY` to `0`, `false`, `off`, or `no` (any case) opts out and suppresses both `X-PDD-Repo-Slug` and `X-PDD-Project-Id` (including the JS fallback and browser handoff `repo` fragment).
+
 When a hosted `pdd test` starts, the bridge starts the agent time upload, which reads its logs while the test runs. It gives the runner a marker file name in `PDD_HOSTED_CHECK_MARKER`. The runner creates that file only when the Prompt Interpreter accepts a check submit. After the test, the upload sends only when the marker exists and waits at most `1.5` seconds. It never changes the exit code and never prints anything.
 
-After an ordinary hosted `pdd test` batch passes, save eligible verification records with scope `prompt` for prompts with complete passing Story coverage. Reused passing results count when their inputs match. `--lf`, `--request`, `--live-local`, read-only routes, and plans leave records alone.
+After an ordinary hosted `pdd test` batch passes, save eligible verification records with scope `prompt` for prompts with complete passing Story coverage. Reused passing results count when their inputs match. `--step`, `--lf`, `--request`, `--live-local`, read-only routes, and plans leave records alone.
 
 Exit codes follow one fixed scale: `0` pass, `1` failed, `2` usage, `3` unresolved or not proved, `4` refusal, and `5` auth or runtime unavailable.
 
@@ -172,3 +182,34 @@ It says no when:
 - the Prompt Interpreter cannot be reached → `runtime_unavailable` (exit `5`)
 
 For example: Maya runs `pdd test --json` while signed out of `gh`. The bridge prints `Run gh auth login`, returns a valid `not_run` JSON envelope, and exits `5` instead of reporting an interface error.
+
+## Headless calls and plain-prose UI serving
+
+### `plan_headless_call`
+
+Validates the arguments for one headless `pdd run --call` invocation before starting Node or touching the network, and returns `{ ok, input_source?, prompt?, fresh?, new_session?, json?, quiet?, error_code?, exit_code }`.
+
+**Check target, operation, input source exclusivity, prompt path, and call budget before any file or network access.**
+
+It says no with `ok: false` and `exit_code: 2` in the first of these cases that is true:
+
+1. `target` or `operation` is blank after trimming → `error_code: "missing_target_or_operation"`
+2. more than one of `input_json`, `input_file`, or `stdin: true` is provided → `error_code: "conflicting_input_sources"`
+3. `prompt` is provided and is blank, absolute (starts with `/` or a Windows drive letter), contains `..` path segments, or contains control characters → `error_code: "invalid_prompt_path"`
+4. `max_calls` is provided and is outside `1..1000` → `error_code: "invalid_max_calls"`
+
+Otherwise it returns `ok: true`, `exit_code: 0`, `input_source` as `"inline"` (`input_json` set), `"file"` (`input_file` set), `"stdin"` (`stdin: true`), or `"default"` (none set, meaning `{}`), normalized `prompt` (stripping a leading `./` and converting `\` to `/`), and boolean flags `fresh`, `new_session`, `json`, and `quiet` (defaulting to `false`).
+
+For example: Maya passes both `input_json: "{}"` and `stdin: true`; `plan_headless_call` returns `{ ok: false, error_code: "conflicting_input_sources", exit_code: 2 }`.
+
+### `classify_plain_ui_serve`
+
+Decides whether `pdd <STORY|PROMPT.md> --serve` starts the local plain-prose UI virtual-webapp server (`mode: "plain_ui"`) or delegates unchanged to the runtime client (`mode: "delegate"`).
+
+**Plain-prose UI serving activates only when no Screen app map, named HTTP routes, or surface registry exists and the target exposes UI rendering or controls.**
+
+- Return `{ mode: "delegate" }` whenever `has_app_map`, `has_http_routes`, or `has_surfaces` is `true`.
+- Otherwise, return `{ mode: "plain_ui" }` when `has_ui_render` or `has_ui_controls` is `true`.
+- Otherwise, return `{ mode: "delegate" }` so non-UI targets keep their existing refusal message.
+
+For example: a plain-prose UI Story with `has_ui_render: true` and `has_app_map: false`, `has_http_routes: false`, `has_surfaces: false` returns `{ mode: "plain_ui" }`, while an API Story with `has_http_routes: true` returns `{ mode: "delegate" }`.

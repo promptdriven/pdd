@@ -7,10 +7,11 @@ use crate::catalog::{NAME_LINT, NAME_TEST};
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::discovery::{
-    discover_project, is_story_path, is_test_folder_json, prompt_markdown_targets, read_prompt,
-    DiscoveredProject, MatchedTest,
+    discover_project, discover_project_with_runtime_policy, is_story_path, is_test_folder_json,
+    prompt_markdown_targets, read_prompt, DiscoveredProject, MatchedTest,
 };
 use pdd_core::ownership::{find_owners, run_owner};
+use pdd_core::runtime_scope::{ensure_no_allowlisted_symlinks, load_runtime_upload_policy};
 use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
 use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
@@ -22,14 +23,17 @@ use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
 use pdd_runtime::{
-    is_valid_uuid, run_blind_build, run_check, run_check_ext, run_compiled_test_with_verbose,
-    run_request_mode, run_target_both, run_try_ext, BlindBuildOptions, CheckOptions,
-    CheckOptionsExt, LiveLocalOptions, ServeOptions, TargetBothOptions, TryOptions, TryOptionsExt,
-    LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
+    is_valid_uuid, plan_headless_call, run_blind_build, run_call, run_check, run_check_ext,
+    run_compiled_test_with_verbose, run_request_mode, run_target_both, run_try_ext,
+    BlindBuildOptions, CallRequest, CheckOptions, CheckOptionsExt, HeadlessCallPlanRequest,
+    LiveLocalOptions, ServeOptions, TargetBothOptions, TryOptions, TryOptionsExt,
+    LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED, STEP_MODE_UNSUPPORTED,
+    STEP_TARGET_REQUIRED,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 
 const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
@@ -61,6 +65,7 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--max-total-calls",
     "--no-restart-replacement",
     "--request",
+    "--step",
 ];
 
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
@@ -86,6 +91,7 @@ const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
     "--lf",
     "--cache-clear",
     "--request",
+    "--step",
 ];
 
 const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
@@ -190,6 +196,14 @@ fn opt_str<'a>(options: &'a BTreeMap<String, OptionValue>, key: &str) -> Option<
     options.get(key).and_then(OptionValue::as_str)
 }
 
+fn opt_list(options: &BTreeMap<String, OptionValue>, key: &str) -> Vec<String> {
+    match options.get(key) {
+        Some(OptionValue::List(items)) => items.clone(),
+        Some(OptionValue::Text(item)) => vec![item.clone()],
+        _ => Vec::new(),
+    }
+}
+
 fn opt_u64(options: &BTreeMap<String, OptionValue>, key: &str) -> Option<u64> {
     opt_str(options, key).and_then(|s| s.parse::<u64>().ok())
 }
@@ -244,6 +258,7 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         details: has_flag(&plan.options, "--details") || has_flag(&plan.options, "--verbose"),
         json: has_flag(&plan.options, "--json"),
         no_open: has_flag(&plan.options, "--no-open"),
+        no_repo_metadata: has_flag(&plan.options, "--no-repo-metadata"),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         max_total_calls: opt_u64(&plan.options, "--max-total-calls"),
         timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
@@ -251,6 +266,7 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
         fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_restart_replacement: has_flag(&plan.options, "--no-restart-replacement"),
+        steps: opt_list(&plan.options, "--step"),
         poll_ms: None,
     }
 }
@@ -278,6 +294,7 @@ pub fn build_try_options(plan: &ParsedPlan) -> TryOptions {
         maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
         fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_open: has_flag(&plan.options, "--no-open"),
+        no_repo_metadata: has_flag(&plan.options, "--no-repo-metadata"),
         direct: has_flag(&plan.options, "--direct"),
         no_wait: has_flag(&plan.options, "--no-wait"),
         data_file: opt_str(&plan.options, "--data").map(String::from),
@@ -564,6 +581,43 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 2;
     }
 
+    if plan.options.contains_key("--step") {
+        if [
+            "--lf",
+            "--fresh",
+            "--cache-clear",
+            "--affected",
+            "--base",
+            "--journeys",
+            "--read",
+            "--retry",
+            "--reconcile",
+            "--reconcile-stale",
+            "--files",
+            "--explain-bindings",
+        ]
+        .iter()
+        .any(|flag| plan.options.contains_key(*flag))
+        {
+            write_stderr_safe(STEP_MODE_UNSUPPORTED);
+            return 2;
+        }
+        // Only enforce single target after mode-specific guards (--target, --blind-build,
+        // --screen, --request, --live-local) are ruled out so mode-specific errors stay clear.
+        let is_other_mode = plan.options.contains_key("--target")
+            || plan.options.contains_key("--blind-build")
+            || plan.options.contains_key("--screen")
+            || plan.options.contains_key("--drawing")
+            || plan.options.contains_key("--look")
+            || plan.options.contains_key("--full-page")
+            || plan.options.contains_key("--request")
+            || plan.options.contains_key("--live-local");
+        if !is_other_mode && plan.operands.len() != 1 {
+            write_stderr_safe(STEP_TARGET_REQUIRED);
+            return 2;
+        }
+    }
+
     let explicit_base = opt_str(&plan.options, "--base");
     if explicit_base.is_some()
         && (!has_flag(&plan.options, "--affected")
@@ -821,13 +875,61 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
             collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default()
         };
-        let found = match discover_project(&real_root, true) {
+        let runtime_policy = match load_runtime_upload_policy(&real_root) {
+            Ok(p) => p,
+            Err(e) => {
+                if has_flag(&plan.options, "--json") {
+                    let payload = serde_json::json!({
+                        "repo": real_root.to_string_lossy(),
+                        "exit_code": e.exit_code(),
+                        "ok": false,
+                        "rows": [],
+                        "problems": [{
+                            "path": "pdd.json",
+                            "code": e.code(),
+                            "section": "runtime",
+                            "message": e.message(),
+                        }],
+                    });
+                    let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+                } else {
+                    write_stderr_safe(&format!("{}\n", e.message()));
+                }
+                return e.exit_code();
+            }
+        };
+        let found = match discover_project_with_runtime_policy(&real_root, true, &runtime_policy) {
             Ok(f) => f,
             Err(e) => {
                 write_stderr_safe(&format!("{}\n", e.message()));
                 return e.exit_code();
             }
         };
+        if let Err(e) = ensure_no_allowlisted_symlinks(
+            &real_root,
+            found.visible(),
+            &runtime_policy,
+            Some(found.workspace()),
+        ) {
+            if has_flag(&plan.options, "--json") {
+                let payload = serde_json::json!({
+                    "repo": real_root.to_string_lossy(),
+                    "exit_code": e.exit_code(),
+                    "ok": false,
+                    "rows": [],
+                    "problems": [{
+                        "path": "pdd.json",
+                        "code": e.code(),
+                        "section": "runtime",
+                        "message": e.message(),
+                    }],
+                });
+                let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+            } else {
+                write_stderr_safe(&format!("{}\n", e.message()));
+            }
+            return e.exit_code();
+        }
         let selected_paths =
             select_tests_affected_by_paths(&real_root, &found, found.tests(), &changed);
         let mut affected_stories: Vec<String> = Vec::new();
@@ -1097,7 +1199,48 @@ fn select_tests_affected_by_paths(
         .collect()
 }
 
+const CALL_ONLY_TRY_FLAGS: &[&str] = &["--input", "--input-file", "--stdin", "--prompt", "--json"];
+
+const CALL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
+    "--serve",
+    "--allow-origins",
+    "--trust-proxy",
+    "--serve-token",
+    "--serve-header",
+    "--stop",
+    "--save-last",
+    "--page",
+    "--cli",
+    "--shell",
+    "--live-local",
+    "--command-manifest",
+    "--allow-live-writes",
+    "--product",
+    "--parts",
+    "--journey",
+    "--tab",
+    "--maintenance-timeout",
+    "--fail-fast",
+    "--no-open",
+    "--direct",
+    "--no-wait",
+    "--data",
+    "--show-data",
+];
+
 pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    if plan.options.contains_key("--call") {
+        return dispatch_try_call(plan, opts);
+    }
+    for flag in CALL_ONLY_TRY_FLAGS {
+        if plan.options.contains_key(*flag) {
+            write_stderr_safe(&format!(
+                "{flag} on pdd run requires --call <operation>. Run pdd run --help.\n"
+            ));
+            return 2;
+        }
+    }
+
     let live_local = match validate_live_local_plan(plan, opts.cwd, false) {
         Ok(ll) => ll,
         Err(code) => return code,
@@ -1118,9 +1261,171 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     run_try_ext(opts.cwd, &plan.operands, &ext, opts.env)
 }
 
+fn emit_call_input_error(json: bool, code: &str, message: &str) -> i32 {
+    if json {
+        let envelope = serde_json::json!({
+            "ok": false,
+            "error": {
+                "code": code,
+                "message": message,
+            }
+        });
+        let _ = write_stdout_epipe_safe(&format!("{envelope}\n"));
+    } else {
+        write_stderr_safe(&format!("{message}\n"));
+    }
+    2
+}
+
+fn dispatch_try_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let json = has_flag(&plan.options, "--json");
+    let quiet = has_flag(&plan.options, "--quiet") || has_flag(&plan.options, "-q");
+    for flag in CALL_INCOMPATIBLE_TRY_FLAGS {
+        if plan.options.contains_key(*flag) {
+            return emit_call_input_error(
+                json,
+                "incompatible_options",
+                &format!("{flag} cannot be combined with --call. Run pdd run --help."),
+            );
+        }
+    }
+    if plan.operands.len() > 1 {
+        return emit_call_input_error(
+            json,
+            "unexpected_arguments",
+            "pdd run --call accepts one <STORY|PROMPT.md> target (pass arguments via --input, --input-file, or --stdin).",
+        );
+    }
+    let target = plan.operands.first().map(String::as_str).unwrap_or("");
+    let operation = opt_str(&plan.options, "--call").unwrap_or("");
+    let input_json = opt_str(&plan.options, "--input");
+    let input_file = opt_str(&plan.options, "--input-file");
+    let stdin_flag = has_flag(&plan.options, "--stdin");
+    let prompt_opt = opt_str(&plan.options, "--prompt");
+    let fresh = has_flag(&plan.options, "--fresh");
+    let new_session = has_flag(&plan.options, "--new");
+    let max_calls = opt_u64(&plan.options, "--max-calls");
+
+    let checked = plan_headless_call(&HeadlessCallPlanRequest {
+        target,
+        operation,
+        input_json,
+        input_file,
+        stdin: stdin_flag,
+        prompt: prompt_opt,
+        fresh,
+        new_session,
+        max_calls: max_calls.map(|n| n as i64),
+        json,
+        quiet,
+    });
+    if !checked.ok {
+        let code = checked.error_code.as_deref().unwrap_or("invalid_input");
+        let message = match code {
+            "missing_target_or_operation" => {
+                "pdd run --call requires <STORY|PROMPT.md> and --call <operation>. Run pdd run --help."
+            }
+            "conflicting_input_sources" => {
+                "Choose at most one of --input, --input-file, or --stdin."
+            }
+            "invalid_prompt_path" => {
+                "--prompt must be a clean repository-relative path without '..' segments."
+            }
+            "invalid_max_calls" => "--max-calls must be an integer from 1 to 1000.",
+            _ => "Invalid arguments for pdd run --call. Run pdd run --help.",
+        };
+        return emit_call_input_error(json, code, message);
+    }
+
+    let parsed_input: Value = match checked.input_source.as_deref() {
+        Some("inline") => match serde_json::from_str(input_json.unwrap_or("")) {
+            Ok(v) => v,
+            Err(err) => {
+                return emit_call_input_error(
+                    json,
+                    "invalid_json",
+                    &format!("--input is not valid JSON: {err}"),
+                );
+            }
+        },
+        Some("file") => {
+            let raw_path = input_file.unwrap_or("");
+            let path = Path::new(raw_path);
+            let full = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                opts.cwd.join(path)
+            };
+            let text = match fs::read_to_string(&full) {
+                Ok(t) => t,
+                Err(err) => {
+                    return emit_call_input_error(
+                        json,
+                        "input_file_unreadable",
+                        &format!("Could not read --input-file \"{raw_path}\": {err}"),
+                    );
+                }
+            };
+            match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(err) => {
+                    return emit_call_input_error(
+                        json,
+                        "invalid_json",
+                        &format!("--input-file \"{raw_path}\" is not valid JSON: {err}"),
+                    );
+                }
+            }
+        }
+        Some("stdin") => {
+            let mut text = String::new();
+            if let Err(err) = io::stdin().read_to_string(&mut text) {
+                return emit_call_input_error(
+                    json,
+                    "stdin_unreadable",
+                    &format!("Could not read JSON from stdin: {err}"),
+                );
+            }
+            if text.trim().is_empty() {
+                return emit_call_input_error(
+                    json,
+                    "invalid_json",
+                    "--stdin requires a JSON payload on standard input.",
+                );
+            }
+            match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(err) => {
+                    return emit_call_input_error(
+                        json,
+                        "invalid_json",
+                        &format!("Standard input is not valid JSON: {err}"),
+                    );
+                }
+            }
+        }
+        _ => serde_json::json!({}),
+    };
+
+    let req = CallRequest {
+        target: target.trim().to_string(),
+        operation: operation.trim().to_string(),
+        input: parsed_input,
+        prompt: checked.prompt,
+        fresh,
+        new_session,
+        max_calls,
+        json,
+        quiet,
+        no_repo_metadata: has_flag(&plan.options, "--no-repo-metadata"),
+    };
+    run_call(opts.cwd, &req, opts.env)
+}
+
 pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let check = has_flag(&plan.options, "--check");
     let json = has_flag(&plan.options, "--json");
+    let verbose = has_flag(&plan.options, "--verbose");
     let theme_str = opt_str(&plan.options, "--theme").unwrap_or("auto");
     let Some(theme) = Theme::parse(theme_str) else {
         write_stderr_safe(&format!(
@@ -1194,73 +1499,125 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return if report.ok { 0 } else { 1 };
     }
 
-    if !report.cards.is_empty() {
-        let mut out = format!(
-            "{:<28} {:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {:<22} {:>7} {:>7}  {}\n",
-            "prompt",
-            "rows",
-            "inputs",
-            "outputs",
-            "merged",
-            "on row",
-            "crossings",
-            "below P / C / S / ports",
-            "height",
-            "bytes",
-            "status"
-        );
-        for card in &report.cards {
-            let status_label = match card.status {
-                CardStatus::Written => "WRITTEN",
-                CardStatus::Unchanged => "OK",
-                CardStatus::Fresh => "OK",
-                CardStatus::Stale => "STALE",
-                CardStatus::Missing => "MISSING",
-                CardStatus::Orphan => "ORPHAN",
-                CardStatus::Failed => "FAILED",
-            };
-            let rows_col = format!("{} {}", card.entries, card.word);
-            let deps_col = format!(
-                "{} / {} / {} / {}",
-                card.deps[0], card.deps[1], card.deps[2], card.deps[3]
-            );
-            let id_col = if card.id.is_empty() {
-                let fallback = if !card.prompt_path.as_os_str().is_empty() {
-                    &card.prompt_path
-                } else {
-                    &card.svg_path
-                };
-                fallback
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+    let card_id = |card: &pdd_draw::CardReport| -> String {
+        if card.id.is_empty() {
+            let fallback = if !card.prompt_path.as_os_str().is_empty() {
+                &card.prompt_path
             } else {
-                card.id.clone()
+                &card.svg_path
             };
-            out.push_str(&format!(
-                "{id_col:<28} {rows_col:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {deps_col:<22} {:>5}px {:>7}  {status_label}\n",
-                card.inputs,
-                card.outputs,
-                card.merged,
-                card.inline,
-                card.crossings,
-                card.height,
-                card.bytes,
-            ));
-            for pr in card.problems.iter().take(8) {
-                out.push_str(&format!("     - {pr}\n"));
+            fallback
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            card.id.clone()
+        }
+    };
+    let status_label = |status: &CardStatus| -> &'static str {
+        match status {
+            CardStatus::Written => "WRITTEN",
+            CardStatus::Unchanged | CardStatus::Fresh => "OK",
+            CardStatus::Stale => "STALE",
+            CardStatus::Missing => "MISSING",
+            CardStatus::Orphan => "ORPHAN",
+            CardStatus::Failed => "FAILED",
+        }
+    };
+
+    if verbose {
+        if !report.cards.is_empty() {
+            let mut out = format!(
+                "{:<28} {:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {:<22} {:>7} {:>7}  {}\n",
+                "prompt",
+                "rows",
+                "inputs",
+                "outputs",
+                "merged",
+                "on row",
+                "crossings",
+                "below P / C / S / ports",
+                "height",
+                "bytes",
+                "status"
+            );
+            for card in &report.cards {
+                let rows_col = format!("{} {}", card.entries, card.word);
+                let deps_col = format!(
+                    "{} / {} / {} / {}",
+                    card.deps[0], card.deps[1], card.deps[2], card.deps[3]
+                );
+                let id_col = card_id(card);
+                out.push_str(&format!(
+                    "{id_col:<28} {rows_col:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {deps_col:<22} {:>5}px {:>7}  {}\n",
+                    card.inputs,
+                    card.outputs,
+                    card.merged,
+                    card.inline,
+                    card.crossings,
+                    card.height,
+                    card.bytes,
+                    status_label(&card.status),
+                ));
+                for pr in card.problems.iter().take(8) {
+                    out.push_str(&format!("     - {pr}\n"));
+                }
+            }
+            let _ = write_stdout_epipe_safe(&out);
+        }
+        for sk in &report.skipped {
+            let rel = sk.path.strip_prefix(opts.cwd).unwrap_or(&sk.path).display();
+            let _ = write_stdout_epipe_safe(&format!("skipped, no card: {rel} ({})\n", sk.reason));
+        }
+    } else {
+        let mut out = String::new();
+        for card in &report.cards {
+            let show = match card.status {
+                CardStatus::Fresh | CardStatus::Unchanged => false,
+                CardStatus::Written => !check,
+                CardStatus::Stale
+                | CardStatus::Missing
+                | CardStatus::Orphan
+                | CardStatus::Failed => true,
+            };
+            if show {
+                let id_col = card_id(card);
+                out.push_str(&format!("{id_col:<32} {}\n", status_label(&card.status)));
+                for pr in card.problems.iter().take(8) {
+                    out.push_str(&format!("  - {pr}\n"));
+                }
             }
         }
-        let _ = write_stdout_epipe_safe(&out);
-    }
-
-    for sk in &report.skipped {
-        let rel = sk.path.strip_prefix(opts.cwd).unwrap_or(&sk.path).display();
-        let _ = write_stdout_epipe_safe(&format!("skipped, no card: {rel} ({})\n", sk.reason));
+        if !out.is_empty() {
+            let _ = write_stdout_epipe_safe(&out);
+        }
     }
 
     if report.ok {
-        let _ = write_stdout_epipe_safe("all cards OK\n");
+        if verbose {
+            let _ = write_stdout_epipe_safe("all cards OK\n");
+        } else if check {
+            let skipped_note = if report.skipped.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} skipped)", report.skipped.len())
+            };
+            let card_word = if report.fresh == 1 { "card" } else { "cards" };
+            let _ = write_stdout_epipe_safe(&format!(
+                "Draw check OK: {} {card_word} valid and fresh{skipped_note}.\n",
+                report.fresh
+            ));
+        } else {
+            let skipped_note = if report.skipped.is_empty() {
+                String::new()
+            } else {
+                format!(", {} skipped", report.skipped.len())
+            };
+            let _ = write_stdout_epipe_safe(&format!(
+                "Draw OK: {} written, {} unchanged{skipped_note} (all cards OK)\n",
+                report.written, report.unchanged
+            ));
+        }
         0
     } else {
         if report.stale > 0 || report.missing > 0 {

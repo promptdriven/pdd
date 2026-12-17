@@ -656,7 +656,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         return run(&plan.operands, opts.cwd, opts.env, &mut stdout, &mut stderr);
     }
 
-    if plan.local == "version" {
+    if plan.local == "version" && opts.stderr_is_tty {
         for msg in path_diagnostic(
             opts.package_root,
             opts.current_bin,
@@ -737,11 +737,13 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     };
 
+    let call_mode = plan.local == "runtime-try" && plan.options.contains_key("--call");
     let quiet_direct = plan.local == "runtime-try"
-        && (plan
-            .options
-            .get("--quiet")
-            .is_some_and(OptionValue::is_flag)
+        && (call_mode
+            || plan
+                .options
+                .get("--quiet")
+                .is_some_and(OptionValue::is_flag)
             || plan.options.get("-q").is_some_and(OptionValue::is_flag));
     let quiet_accounts = plan.local == "accounts"
         && (plan

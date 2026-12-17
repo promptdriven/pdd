@@ -9,6 +9,7 @@ pub mod project;
 pub mod release;
 pub mod skills;
 pub mod uninstall;
+mod uninstall_format;
 
 use doctor::{
     has_gh_hosts_config, is_supported_node_version, probe_git_on_path, probe_node_version_on_path,
