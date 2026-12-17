@@ -117,7 +117,7 @@ sequenceDiagram
 - `pdd codex`, `pdd claude`, and `pdd agy` materialize credentials exclusively into PDD-managed isolated homes (or ephemeral `agy` session directories with localhost-only proxy) and rotate to the next ready seat on quota exhaustion.
 - PDD never spends a usage-reset credit automatically; spending a credit requires explicit `pdd accounts reset LABEL --yes`.
 
-### J4 — Skills-only `/autopilot` and `pdd metrics` throughput reporting (Built)
+### J4 — `/autopilot`, offline safety gates, and `pdd metrics` throughput reporting (Built)
 
 ```mermaid
 sequenceDiagram
@@ -140,7 +140,7 @@ sequenceDiagram
 
 - `/autopilot` (`$autopilot` in Codex) runs directly inside the coding agent with zero extra daemon: it defaults to headless native subagents and supports an optional isolated Herdr cockpit (`--session pdd-autopilot-<repo> --no-focus`) via `pdd install herdr`, paired with offline safety gates (`pdd autopilot check-policy|verify-receipt|ship-check`).
 - `/autopilot` reads `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/triage.md` exclusively from `origin/<base>`, fences one issue per isolated worktree, runs `pdd lint` and `pdd prove`, and merges only when both trusted repo config and personal profile permit `mode: auto` with a cross-family `SHIP` verdict on the exact head SHA.
-- `pdd autopilot` prints a lean offline guide pointing to `/autopilot`, `pdd install herdr`, and `pdd metrics`; `pdd metrics` (`crates/pdd-metrics`) aggregates local ledgers and GitHub PR/issue/revert history across daily or weekly windows.
+- `pdd autopilot` prints an offline guide and routes the three stateless safety gates (`check-policy`, `verify-receipt`, `ship-check`) alongside `pdd install herdr` and `pdd metrics`; `pdd metrics` (`crates/pdd-metrics`) aggregates local ledgers and GitHub PR/issue/revert history across daily or weekly windows.
 
 ## Design rules
 

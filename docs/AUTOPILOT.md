@@ -80,7 +80,7 @@ Autopilot launches ready work continuously in isolated Git worktrees without art
 | Mode | What happens to the pull request | How to turn it on |
 |---|---|---|
 | **`observe`** *(default)* | Autopilot opens a verified, reviewed PR and posts a `[SHIP]` inbox card. **You merge.** | Default on every repo. Start here. |
-| **`auto`** | Autopilot merges (or enqueues) only when `pdd autopilot ship-check --ci-green` exits `0` on `<head_sha>`. | Set `mode: auto` in BOTH trusted `WORKFLOW.md` on `origin/<base>` and `~/.config/pdd-autopilot/profile.md`, and configure a reviewer from a different model family than the builder. |
+| **`auto`** | Autopilot merges (or enqueues) only when BOTH trusted `origin/<base>:WORKFLOW.md` and your personal profile set `mode: auto`, the issue is not operator-marked, and `pdd autopilot ship-check --ci-green` exits `0` on `<head_sha>` (exit `0` is necessary, not sufficient alone). | Set `mode: auto` in BOTH trusted `WORKFLOW.md` on `origin/<base>` and `~/.config/pdd-autopilot/profile.md`, and configure a reviewer from a different model family than the builder. |
 
 **Guardrails that stay on even in `auto` mode:**
 

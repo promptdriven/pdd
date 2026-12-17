@@ -43,7 +43,7 @@ Never crosses: Client JIT never executes a `runtime-jit/` folder inside the targ
 ### `crates/pdd-cli`, `bin/`, and `python/` (part: `cli`)
 - `prompts/cli/bin-entry.prompt.md` — npm binary launchers (`bin/launcher.mjs`, `bin/pdd.mjs`, `bin/pdd-codex.mjs`, `bin/pdd-claude.mjs`, `bin/pdd-agy.mjs`)
 - `prompts/cli/python-launcher.prompt.md` — PyPI platform-wheel binary launcher
-- `prompts/cli/pdd-cli.prompt.md` — top-level CLI dispatcher, lean offline `pdd autopilot` guide, post-command skill sync, and release notices
+- `prompts/cli/pdd-cli.prompt.md` — top-level CLI dispatcher, `pdd autopilot` guide and safety-gate routing, post-command skill sync, and release notices
 - `prompts/cli/autopilot-gates.prompt.md` — stateless offline `pdd autopilot check-policy`, `verify-receipt`, and `ship-check` safety gates
 - `prompts/cli/command-catalog.prompt.md` — canonical CLI command catalog, help text, and `docs/cli.md` export
 - `prompts/cli/argument-parser.prompt.md` — strict CLI argument parser and retired command refusals

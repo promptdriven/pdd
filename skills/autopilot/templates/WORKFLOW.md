@@ -62,7 +62,7 @@ Trusted only from `origin/<base>` — never read from a PR or working tree. Chan
 2. Triage open issues read-only, flag semantic `[SMELL]` root-cause bursts without blocking healthy lanes, and launch ready units continuously in isolated worktrees.
 3. Each Owner challenges the UX/API against `decisions.md`, reproduces the bug live BEFORE coding, proves the fix AFTER on the real surface, and writes a `pdd.autopilot.receipt.v1` JSON receipt.
 4. A separate cross-family blind Reviewer audits `<head_sha>` against `REVIEW.md` and `pdd autopilot verify-receipt` + `pdd autopilot ship-check` enforce merge readiness.
-5. `observe`: `ship-check` refuses auto-merge and posts a `[SHIP]` Founder Inbox card. `auto`: Lead merges pinned to `<head_sha>` only when `ship-check --ci-green` exits `0`.
+5. `observe`: `ship-check` refuses auto-merge and posts a `[SHIP]` Founder Inbox card. `auto`: Lead merges pinned to `<head_sha>` only when BOTH trusted `origin/<base>:WORKFLOW.md` and the personal profile set `mode: auto`, the issue is not operator-marked, and `ship-check --ci-green` exits `0` (exit `0` is necessary, not sufficient alone).
 
 ## Starter `.pdd/autopilot/decisions.md` format
 
