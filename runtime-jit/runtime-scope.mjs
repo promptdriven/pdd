@@ -958,7 +958,32 @@ export function installRuntimeScopeOverlay(root, options = {}) {
   if (existing) {
     // Re-validate pdd.json and legacy pdd-source.json against disk using raw original I/O so live tampering fails closed.
     const livePolicy = loadRuntimeUploadPolicy(rootReal, existing.origIo);
-    loadRuntimeInclude(rootReal, livePolicy, existing.origIo);
+    const liveInclude = loadRuntimeInclude(rootReal, livePolicy, existing.origIo);
+    if (
+      livePolicy.configured !== existing.policy.configured
+      || livePolicy.root !== existing.policy.root
+      || JSON.stringify(livePolicy.upload_allowlist) !== JSON.stringify(existing.policy.upload_allowlist)
+      || JSON.stringify(liveInclude.include) !== JSON.stringify(existing.include)
+    ) {
+      throw new RuntimeScopeError(
+        'runtime-config-unsafe',
+        'pdd.json or pdd-source.json changed during hosted execution; retry the command.',
+      );
+    }
+    if (Array.isArray(liveInclude.include)) {
+      for (const incPath of liveInclude.include) {
+        if (livePolicy.configured) {
+          const decision = allowsUploadPath(livePolicy, incPath, existing.workspaceAllowedPaths);
+          if (!decision.allowed) {
+            throw new RuntimeScopeError(
+              'runtime-upload-outside-allowlist',
+              `${incPath}: included path is blocked by pdd.json runtime upload policy (${decision.reason}).`,
+            );
+          }
+        }
+        checkRegularNoSymlink(rootReal, incPath, existing.origIo);
+      }
+    }
     return {
       configured: existing.configured,
       policy: existing.policy,
@@ -990,14 +1015,16 @@ export function installRuntimeScopeOverlay(root, options = {}) {
     emitLegacySourceWarningOnce(rootReal, includeInfo.warning, options);
   }
 
-  if (policy.configured && Array.isArray(includeInfo.include)) {
+  if (Array.isArray(includeInfo.include)) {
     for (const incPath of includeInfo.include) {
-      const decision = allowsUploadPath(policy, incPath, workspaceAllowedPaths);
-      if (!decision.allowed) {
-        throw new RuntimeScopeError(
-          'runtime-upload-outside-allowlist',
-          `${incPath}: included path is blocked by pdd.json runtime upload policy (${decision.reason}).`,
-        );
+      if (policy.configured) {
+        const decision = allowsUploadPath(policy, incPath, workspaceAllowedPaths);
+        if (!decision.allowed) {
+          throw new RuntimeScopeError(
+            'runtime-upload-outside-allowlist',
+            `${incPath}: included path is blocked by pdd.json runtime upload policy (${decision.reason}).`,
+          );
+        }
       }
       checkRegularNoSymlink(rootReal, incPath, origIo);
     }

@@ -507,7 +507,28 @@ test('runtime.include replaces pdd-source.json via virtual overlay with backward
     err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-outside-allowlist' && err.exitCode === 4,
   );
 
-  // 6. Invalid runtime.include patterns fail closed
+  // 6. Unscoped (configured: false) runtime.include fails closed on symlinked file and symlinked ancestor
+  const outside = makeTmp(t);
+  writeRel(outside, 'secret.txt', 'SECRET=1\n');
+  symlinkSync(join(outside, 'secret.txt'), join(root, 'data/leak.txt'));
+  writeRel(root, 'pdd.json', JSON.stringify({ runtime: { include: ['data/leak.txt'] } }));
+  assert.throws(
+    () => installRuntimeScopeOverlay(root, { emitWarning: false }),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-symlink' && err.exitCode === 4,
+  );
+  assert.throws(
+    () => captureRepository(root),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-symlink' && err.exitCode === 4,
+  );
+
+  symlinkSync(outside, join(root, 'linked_dir'));
+  writeRel(root, 'pdd.json', JSON.stringify({ runtime: { include: ['linked_dir/secret.txt'] } }));
+  assert.throws(
+    () => installRuntimeScopeOverlay(root, { emitWarning: false }),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-symlink' && err.exitCode === 4,
+  );
+
+  // 7. Invalid runtime.include patterns fail closed
   for (const bad of [
     '{"runtime":{"include":["../secret.txt"]}}',
     '{"runtime":{"include":["docs/*.md"]}}',

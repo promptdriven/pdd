@@ -48,17 +48,15 @@ pub(crate) fn load_runtime_policy_for_cwd(
     let real_root = fs::canonicalize(&root).unwrap_or(root);
     let policy = load_runtime_upload_policy(&real_root)?;
     let include_res = load_runtime_include(&real_root, &policy)?;
-    if policy.is_configured() {
-        if let Some(ref include_paths) = include_res.include {
-            let workspace = load_workspace_policy(&real_root)
+    if let Some(ref include_paths) = include_res.include {
+        let workspace = if policy.is_configured() {
+            let ws = load_workspace_policy(&real_root)
                 .map_err(|err| RuntimeScopeError::new(err.code(), err.message()))?;
-            validate_runtime_include_paths(
-                &real_root,
-                &policy,
-                workspace.is_configured().then_some(&workspace),
-                include_paths,
-            )?;
-        }
+            ws.is_configured().then_some(ws)
+        } else {
+            None
+        };
+        validate_runtime_include_paths(&real_root, &policy, workspace.as_ref(), include_paths)?;
     }
     Ok((real_root, policy))
 }
