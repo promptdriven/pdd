@@ -554,25 +554,93 @@ mod tests {
         assert_eq!(plan_arch_graph_attachment("check", &[], false), None);
         assert_eq!(plan_arch_graph_attachment("jobs", &[], true), None);
 
-        // Production option predicates delegate to plan_arch_graph_attachment.
+        // Production option predicates delegate to plan_arch_graph_attachment for every skip flag.
         assert!(should_attach_check_arch_graph(&CheckOptions::default()));
-        assert!(!should_attach_check_arch_graph(&CheckOptions {
-            files: true,
-            ..CheckOptions::default()
-        }));
-        assert!(!should_attach_check_arch_graph(&CheckOptions {
-            lint_only: true,
-            ..CheckOptions::default()
-        }));
-        assert!(!should_attach_check_arch_graph(&CheckOptions {
-            reconcile_stale: true,
-            ..CheckOptions::default()
-        }));
+        for (label, opts) in [
+            (
+                "--read",
+                CheckOptions {
+                    read: Some(None),
+                    ..CheckOptions::default()
+                },
+            ),
+            (
+                "--retry",
+                CheckOptions {
+                    retry: Some("batch-1".to_string()),
+                    ..CheckOptions::default()
+                },
+            ),
+            (
+                "--reconcile",
+                CheckOptions {
+                    reconcile: Some("batch-1".to_string()),
+                    ..CheckOptions::default()
+                },
+            ),
+            (
+                "--reconcile-stale",
+                CheckOptions {
+                    reconcile_stale: true,
+                    ..CheckOptions::default()
+                },
+            ),
+            (
+                "--files",
+                CheckOptions {
+                    files: true,
+                    ..CheckOptions::default()
+                },
+            ),
+            (
+                "--explain-bindings",
+                CheckOptions {
+                    explain_bindings: true,
+                    ..CheckOptions::default()
+                },
+            ),
+            (
+                "--local",
+                CheckOptions {
+                    local_only: true,
+                    ..CheckOptions::default()
+                },
+            ),
+            (
+                "--lint",
+                CheckOptions {
+                    lint_only: true,
+                    ..CheckOptions::default()
+                },
+            ),
+        ] {
+            assert!(
+                !should_attach_check_arch_graph(&opts),
+                "expected check {label} to skip arch graph"
+            );
+        }
         assert!(should_attach_try_arch_graph(&TryOptions::default()));
-        assert!(!should_attach_try_arch_graph(&TryOptions {
-            save_last: true,
-            ..TryOptions::default()
-        }));
+        for (label, opts) in [
+            (
+                "--stop",
+                TryOptions {
+                    stop: true,
+                    ..TryOptions::default()
+                },
+            ),
+            (
+                "--save-last",
+                TryOptions {
+                    save_last: true,
+                    ..TryOptions::default()
+                },
+            ),
+        ] {
+            assert!(
+                !should_attach_try_arch_graph(&opts),
+                "expected try {label} to skip arch graph"
+            );
+        }
     }
 
     #[test]

@@ -1618,22 +1618,49 @@ test('runtime-runner forwards archGraphPath and root-contained archGraphFiles to
   assert.equal(calls[2].hasArchGraphFiles, false);
 });
 
+function readPackageVersion(pkgDir) {
+  try {
+    const pkg = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'));
+    return typeof pkg?.version === 'string' ? pkg.version : null;
+  } catch {
+    return null;
+  }
+}
+
 function resolveRuntimeClientArchGraphModule() {
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
-  const candidates = [
-    join(repoRoot, 'node_modules', '@promptdriven', 'runtime-client', 'src', 'runtime', 'arch-graph.mjs'),
-    ...(process.env.PDD_RUNTIME_CLIENT_DIR
-      ? [join(process.env.PDD_RUNTIME_CLIENT_DIR, 'src', 'runtime', 'arch-graph.mjs')]
-      : []),
-    ...(process.env.HOME
-      ? [join(process.env.HOME, '.pdd', 'runtime-client', 'current', 'node_modules', '@promptdriven', 'runtime-client', 'src', 'runtime', 'arch-graph.mjs')]
-      : []),
-  ];
-  const archGraphPath = candidates.find(candidate => existsSync(candidate));
-  if (!archGraphPath) return null;
+  const explicitDir = process.env.PDD_RUNTIME_CLIENT_DIR?.trim() || '';
+  const localDir = join(repoRoot, 'node_modules', '@promptdriven', 'runtime-client');
+  const localVersion = readPackageVersion(localDir);
+  const managedDir = process.env.HOME
+    ? join(process.env.HOME, '.pdd', 'runtime-client', 'current', 'node_modules', '@promptdriven', 'runtime-client')
+    : '';
+  const candidates = explicitDir
+    ? [explicitDir]
+    : [localDir, ...(managedDir ? [managedDir] : [])];
+  for (const dir of candidates) {
+    const archGraphPath = join(dir, 'src', 'runtime', 'arch-graph.mjs');
+    if (existsSync(archGraphPath)) {
+      return {
+        found: true,
+        archGraphPath,
+        checkCorePath: join(dirname(archGraphPath), 'runtime-check-core.mjs'),
+        version: readPackageVersion(dir),
+        localVersion,
+        explicitDir,
+      };
+    }
+  }
+  const detectedVersion = (explicitDir ? readPackageVersion(explicitDir) : null)
+    ?? localVersion
+    ?? (managedDir ? readPackageVersion(managedDir) : null);
   return {
-    archGraphPath,
-    checkCorePath: join(dirname(archGraphPath), 'runtime-check-core.mjs'),
+    found: false,
+    archGraphPath: null,
+    checkCorePath: null,
+    version: detectedVersion,
+    localVersion,
+    explicitDir,
   };
 }
 
@@ -1753,8 +1780,15 @@ test('createArchGraphHostFiles enforces containment, strict v1 schema, and captu
 
 test('real runtime-client loadArchGraph and requestedArchGraph accept root and subdirectory absolute paths', async t => {
   const resolved = resolveRuntimeClientArchGraphModule();
-  if (!resolved) {
-    t.skip('runtime-client < 2.5.0 does not ship arch-graph.mjs');
+  const requireArchGraph = Boolean(resolved.explicitDir)
+    || process.env.PDD_REQUIRE_ARCH_GRAPH_CLIENT === '1'
+    || (resolved.localVersion !== null && compareSemver(resolved.localVersion, '2.5.0') >= 0);
+  if (!resolved.found) {
+    assert.ok(
+      !requireArchGraph,
+      `Expected @promptdriven/runtime-client src/runtime/arch-graph.mjs (explicitDir=${resolved.explicitDir || 'none'}, localVersion=${resolved.localVersion ?? 'missing'}, PDD_REQUIRE_ARCH_GRAPH_CLIENT=${process.env.PDD_REQUIRE_ARCH_GRAPH_CLIENT ?? 'unset'}).`,
+    );
+    t.skip(`runtime-client ${resolved.version ?? 'uninstalled'} < 2.5.0 (package-lock.json pins 2.4.1; 2.5.0+ ships arch-graph.mjs)`);
     return;
   }
   const { loadArchGraph } = await import(pathToFileURL(resolved.archGraphPath).href);
