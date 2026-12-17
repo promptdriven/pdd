@@ -1605,8 +1605,13 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 report.fresh
             ));
         } else {
+            let skipped_note = if report.skipped.is_empty() {
+                String::new()
+            } else {
+                format!(", {} skipped", report.skipped.len())
+            };
             let _ = write_stdout_epipe_safe(&format!(
-                "Draw OK: {} written, {} unchanged (all cards OK)\n",
+                "Draw OK: {} written, {} unchanged{skipped_note} (all cards OK)\n",
                 report.written, report.unchanged
             ));
         }

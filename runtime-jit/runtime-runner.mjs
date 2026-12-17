@@ -1707,14 +1707,18 @@ export function formatExplainBindingLine(line, { verbose = false } = {}) {
 }
 
 export function wrapLineFilteredStream(stream, transformLine) {
+  const decoder = new StringDecoder('utf8');
   let pending = '';
   const emit = text => {
     if (text) stream.write(text);
   };
   return {
     isTTY: Boolean(stream?.isTTY),
-    write(chunk) {
-      pending += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+    write(chunk, encoding, cb) {
+      const done = typeof encoding === 'function' ? encoding : cb;
+      pending += typeof chunk === 'string'
+        ? chunk
+        : decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       let nl = pending.indexOf('\n');
       while (nl >= 0) {
         const line = pending.slice(0, nl);
@@ -1723,9 +1727,11 @@ export function wrapLineFilteredStream(stream, transformLine) {
         if (mapped !== null && mapped !== undefined) emit(`${mapped}\n`);
         nl = pending.indexOf('\n');
       }
+      if (typeof done === 'function') done();
       return true;
     },
     flush() {
+      pending += decoder.end();
       if (!pending) return;
       const line = pending;
       pending = '';
@@ -1863,8 +1869,12 @@ async function main() {
       };
     }
     const { '--base': affectedBase, '--no-open': _noOpen, ...options } = payload.options ?? {};
-    const explainVerbose = Boolean(options['--verbose'] || options['--details']);
-    if (options['--explain-bindings']) {
+    const localVerbose = Boolean(options['--verbose'] || options['--details']);
+    // `@promptdriven/runtime-client` already emits complete candidate lists for
+    // `--explain-bindings` (and complete JSON for `--json`), and rejects `--details`
+    // alongside `--explain-bindings` or `--files` with exit 2. Keep `--verbose` /
+    // `--details` strictly local to runner output filtering here.
+    if (options['--explain-bindings'] || options['--files']) {
       delete options['--verbose'];
       delete options['--details'];
     }
@@ -1876,12 +1886,12 @@ async function main() {
     }
     let filteredStderr = null;
     let filteredStdout = null;
-    if (options['--files'] && !options['--explain-bindings']) {
+    if (options['--files'] && !options['--explain-bindings'] && !localVerbose) {
       filteredStderr = wrapLineFilteredStream(ports.stderr, line =>
         (isFilesStderrNoiseLine(line) ? null : line));
       ports.stderr = filteredStderr;
     }
-    if (options['--explain-bindings'] && !options['--json'] && !explainVerbose) {
+    if (options['--explain-bindings'] && !options['--json'] && !localVerbose) {
       filteredStdout = wrapLineFilteredStream(ports.stdout, line =>
         formatExplainBindingLine(line, { verbose: false }));
       ports.stdout = filteredStdout;

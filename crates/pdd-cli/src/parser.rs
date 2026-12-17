@@ -487,6 +487,13 @@ fn help_for(words: &[String], show_all: bool) -> Result<ParsedPlan, CommandInput
     )))
 }
 
+fn is_valid_integer_in_range(val: &str, min: i64, max: i64) -> bool {
+    !val.is_empty()
+        && val.bytes().all(|byte| byte.is_ascii_digit())
+        && (val == "0" || !val.starts_with('0'))
+        && val.parse::<i64>().is_ok_and(|n| (min..=max).contains(&n))
+}
+
 fn valid_option_value(spec: &OptionSpec, value: Option<&str>) -> bool {
     static UUID_RE: OnceLock<Regex> = OnceLock::new();
     static BATCH_RE: OnceLock<Regex> = OnceLock::new();
@@ -495,11 +502,7 @@ fn valid_option_value(spec: &OptionSpec, value: Option<&str>) -> bool {
         return false;
     };
     match spec.kind {
-        OptionKind::Integer { min, max } => {
-            val.bytes().all(|byte| byte.is_ascii_digit())
-                && (val == "0" || !val.starts_with('0'))
-                && val.parse::<i64>().is_ok_and(|n| n >= min && n <= max)
-        }
+        OptionKind::Integer { min, max } => is_valid_integer_in_range(val, min, max),
         OptionKind::Uuid => UUID_RE
             .get_or_init(|| {
                 Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -564,11 +567,7 @@ fn consume_option(
         }
         OptionKind::OptionalInteger { min, max } => {
             if let Some(val) = inline_val {
-                let valid = !val.is_empty()
-                    && val.bytes().all(|b| b.is_ascii_digit())
-                    && (val == "0" || !val.starts_with('0'))
-                    && val.parse::<i64>().is_ok_and(|n| (min..=max).contains(&n));
-                if !valid {
+                if !is_valid_integer_in_range(val, min, max) {
                     return if speculative {
                         Ok(None)
                     } else {
@@ -582,9 +581,7 @@ fn consume_option(
             if let Some(n_str) =
                 next.filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             {
-                if (n_str.len() > 1 && n_str.starts_with('0'))
-                    || !n_str.parse::<i64>().is_ok_and(|n| (min..=max).contains(&n))
-                {
+                if !is_valid_integer_in_range(n_str, min, max) {
                     return if speculative {
                         Ok(None)
                     } else {
@@ -703,21 +700,15 @@ fn refused_optional_integer(
         return None;
     };
     if let Some(val) = inline_val {
-        let valid = !val.is_empty()
-            && val.bytes().all(|b| b.is_ascii_digit())
-            && (val == "0" || !val.starts_with('0'))
-            && val.parse::<i64>().is_ok_and(|n| (min..=max).contains(&n));
-        return (!valid).then(|| (fail_option_value(route, option, Some(val)), 1));
+        return (!is_valid_integer_in_range(val, min, max))
+            .then(|| (fail_option_value(route, option, Some(val)), 1));
     }
     words
         .get(index + 1)
         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|digits| {
-            let bad = (digits.len() > 1 && digits.starts_with('0'))
-                || !digits
-                    .parse::<i64>()
-                    .is_ok_and(|n| (min..=max).contains(&n));
-            bad.then(|| (fail_option_value(route, option, Some(digits)), 2))
+            (!is_valid_integer_in_range(digits, min, max))
+                .then(|| (fail_option_value(route, option, Some(digits)), 2))
         })
 }
 
@@ -1332,7 +1323,13 @@ where
             if let Some(sub) = argv.get(1) {
                 return Err(fail_unknown_subcommand(&argv[0], sub));
             }
-            return Err(fail());
+            let subs = subcommands_for(&argv[0]);
+            return Err(CommandInputError::new(format!(
+                "pdd {}: missing subcommand. Valid subcommands: {}. Run pdd {} --help.",
+                sanitize_token(&argv[0]),
+                subs.join(", "),
+                sanitize_token(&argv[0])
+            )));
         };
         return parse_route(route, &argv[route.prefix.len()..], false, false);
     }

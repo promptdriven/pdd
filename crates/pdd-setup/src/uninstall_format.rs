@@ -66,7 +66,6 @@ struct GroupSummary {
     files: usize,
     bytes: u64,
     runner_dirs: HashSet<OsString>,
-    entry_count: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -121,7 +120,6 @@ where
                         let (files, bytes) = path_file_stats(entry);
                         stats.files += files;
                         stats.bytes = stats.bytes.saturating_add(bytes);
-                        stats.entry_count += 1;
                         if first_c.as_os_str() == "runners" {
                             stats
                                 .runner_dirs
@@ -142,7 +140,6 @@ where
             let (files, bytes) = path_file_stats(entry);
             stats.files += files;
             stats.bytes = stats.bytes.saturating_add(bytes);
-            stats.entry_count += 1;
         } else {
             direct_items.push(entry);
         }

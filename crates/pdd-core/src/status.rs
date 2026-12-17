@@ -504,6 +504,9 @@ fn format_status_lines(view: &StatusView, check: bool) -> Vec<String> {
                 view.verify.matched.join(", ")
             ));
         }
+        for err in &view.verify.errors {
+            lines.push(format!("  verify config error: {err}"));
+        }
         return lines;
     }
 
