@@ -488,11 +488,16 @@ impl ClaudeCredentialBundle {
         obj.insert("enrollment_mode".to_string(), json!(self.enrollment_mode));
         obj.insert("inference_only".to_string(), json!(self.inference_only));
         obj.insert("scopes".to_string(), json!(self.scopes));
-        if let Some(ref rt) = self.refresh_token {
+        if let Some(rt) = self
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             obj.insert("refresh_token".to_string(), json!(rt));
-        }
-        if let Some(exp) = self.expires_at_ms {
-            obj.insert("expires_at".to_string(), json!(exp));
+            if let Some(exp) = self.expires_at_ms {
+                obj.insert("expires_at".to_string(), json!(exp));
+            }
         }
         if let Some(ref st) = self.subscription_type {
             obj.insert("subscription_type".to_string(), json!(st));
@@ -615,10 +620,15 @@ pub fn parse_claude_credential_bundle_text(
                             "invalid_local_login",
                         ));
                     }
+                    let stored_expires_at_ms = if refresh_token.is_some() {
+                        expires_at_ms
+                    } else {
+                        None
+                    };
                     return Ok(Some(ClaudeCredentialBundle {
                         oauth_token: tok.to_string(),
                         refresh_token,
-                        expires_at_ms,
+                        expires_at_ms: stored_expires_at_ms,
                         enrollment_mode: classified.mode.unwrap_or_else(|| mode.to_string()),
                         inference_only: classified.inference_only.unwrap_or(mode != "full_oauth"),
                         scopes: classified.scopes.unwrap_or_default(),
@@ -1176,5 +1186,62 @@ mod claude_fallback_tests {
         let err_dir =
             read_claude_credential_bundle_from_path(&claude_dir, Some(now_ms)).unwrap_err();
         assert_eq!(err_dir.code(), "expired_local_login");
+    }
+
+    #[test]
+    fn non_refreshable_claude_bundle_omits_expires_at_while_refreshable_keeps_it() {
+        let now_ms = 1_800_000_000_000i64;
+        let future_ms = now_ms + 3_600_000;
+
+        // (a) Non-refreshable (.credentials.json with accessToken + expiresAt, NO refreshToken)
+        let non_refreshable_raw = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-nonRefreshableToken0000000000000000",
+                "expiresAt": future_ms
+            }
+        })
+        .to_string();
+        let non_ref = parse_claude_credential_bundle_text(
+            &non_refreshable_raw,
+            ".credentials.json",
+            now_ms,
+            false,
+        )
+        .unwrap()
+        .expect("should parse non-refreshable bundle");
+        assert!(non_ref.refresh_token.is_none());
+        assert!(non_ref.expires_at_ms.is_none());
+        let non_ref_upload = non_ref.to_upload_json();
+        assert!(
+            non_ref_upload.get("expires_at").is_none(),
+            "non-refreshable bundle must omit expires_at: {non_ref_upload}"
+        );
+        assert!(non_ref_upload.get("refresh_token").is_none());
+
+        // (b) Refreshable (.credentials.json with accessToken + refreshToken + expiresAt)
+        let refreshable_raw = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-refreshableToken000000000000000000",
+                "refreshToken": "sk-ant-ort01-refreshToken00000000000000000000",
+                "expiresAt": future_ms,
+                "scopes": ["user:inference", "user:profile"]
+            }
+        })
+        .to_string();
+        let ref_bundle = parse_claude_credential_bundle_text(
+            &refreshable_raw,
+            ".credentials.json",
+            now_ms,
+            false,
+        )
+        .unwrap()
+        .expect("should parse refreshable bundle");
+        assert_eq!(ref_bundle.expires_at_ms, Some(future_ms));
+        let ref_upload = ref_bundle.to_upload_json();
+        assert_eq!(ref_upload["expires_at"], future_ms);
+        assert_eq!(
+            ref_upload["refresh_token"],
+            "sk-ant-ort01-refreshToken00000000000000000000"
+        );
     }
 }

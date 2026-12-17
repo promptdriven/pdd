@@ -199,6 +199,7 @@ Connection: close
             "allow_cooling",
             "allow_provider_fallback",
             "requested_pool",
+            "previous_lease_id",
         ];
         let request: Value = serde_json::from_slice(&body).unwrap();
         if let Some(obj) = request.as_object() {

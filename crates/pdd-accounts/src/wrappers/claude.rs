@@ -312,7 +312,12 @@ fn write_session_settings_file(
         if let Some(env_obj) = built.settings().get("env").and_then(Value::as_object) {
             for (k, v) in env_obj {
                 if let Some(val) = v.as_str() {
-                    bare_env.insert(k.clone(), val.to_string());
+                    // Vars neutralized to "" in the JSON settings overlay are already scrubbed from
+                    // child_env by build_pdd_claude_child_env; omit empty strings so process.env
+                    // never gets e.g. CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR="".
+                    if !val.is_empty() {
+                        bare_env.insert(k.clone(), val.to_string());
+                    }
                 }
             }
         }
@@ -1531,6 +1536,58 @@ mod tests {
             "{\"result\":\"ok\",\"pdd_effort\":{\"requested_effort\":\"low\"}}\n",
         ] {
             assert_eq!(rewrite(raw, "max", "flag"), raw.as_bytes(), "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn bare_settings_env_omits_empty_neutralization_entries() {
+        use super::write_session_settings_file;
+        use std::collections::BTreeMap;
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sessions_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let lease = json!({
+            "delivery_mode": "gateway_grant",
+            "claude_oauth_token": "pddg_bare_test_tok",
+            "gateway_api_base_url": "https://gw.example.invalid",
+        });
+        let env = BTreeMap::new();
+        let (_path, bare_env) = write_session_settings_file(
+            &sessions_dir,
+            std::process::id(),
+            &lease,
+            &env,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            bare_env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("pddg_bare_test_tok")
+        );
+        assert_eq!(
+            bare_env.get("CLAUDE_CODE_USE_MANTLE").map(String::as_str),
+            Some("0")
+        );
+        for empty_key in [
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_UNIX_SOCKET",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_HOST_CREDS_FILE",
+        ] {
+            assert!(
+                !bare_env.contains_key(empty_key),
+                "empty neutralization entry {empty_key} must be omitted from --bare child_env"
+            );
         }
     }
 }

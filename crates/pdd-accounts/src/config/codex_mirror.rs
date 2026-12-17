@@ -1087,15 +1087,35 @@ pub fn write_back_new_codex_runtime_entries(
         let src = ent.path();
         if ft.is_file() {
             let is_secret = name.eq_ignore_ascii_case(".credentials.json");
-            let ok = match fs::rename(&src, &target) {
-                Ok(()) => true,
+            let ok = match fs::hard_link(&src, &target) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&src);
+                    true
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
                 Err(_) => {
                     if let Ok(bytes) = fs::read(&src) {
-                        if write_atomic_private(&target, &bytes, 0o700, 0o600).is_ok() {
-                            let _ = fs::remove_file(&src);
-                            true
-                        } else {
-                            false
+                        let mut opts = fs::OpenOptions::new();
+                        opts.write(true).create_new(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            opts.mode(0o600);
+                        }
+                        match opts.open(&target) {
+                            Ok(mut file) => {
+                                use std::io::Write;
+                                if file.write_all(&bytes).is_ok() {
+                                    drop(file);
+                                    let _ = fs::remove_file(&src);
+                                    true
+                                } else {
+                                    drop(file);
+                                    let _ = fs::remove_file(&target);
+                                    false
+                                }
+                            }
+                            Err(_) => false,
                         }
                     } else {
                         false
@@ -1336,5 +1356,32 @@ mod windows_toml_normalization_tests {
         let escaped_non_ascii = "a = \"\"\"\\é\"\"\"\nb = \"\\é\"\n";
         let untouched = rewrite_toml_quoted_strings(escaped_non_ascii, &[]);
         assert_eq!(untouched, escaped_non_ascii);
+    }
+
+    #[test]
+    fn write_back_new_codex_runtime_entries_uses_atomic_non_clobbering_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user");
+        let rt = tmp.path().join("rt");
+        fs::create_dir_all(&user).unwrap();
+        fs::create_dir_all(&rt).unwrap();
+        fs::write(user.join("existing.jsonl"), b"original-user-data\n").unwrap();
+        fs::write(rt.join("existing.jsonl"), b"runtime-do-not-clobber\n").unwrap();
+        fs::write(rt.join("brand-new.jsonl"), b"new-history\n").unwrap();
+
+        let moved = write_back_new_codex_runtime_entries(&user, &rt);
+        assert_eq!(moved, 1);
+        assert_eq!(
+            fs::read_to_string(user.join("existing.jsonl")).unwrap(),
+            "original-user-data\n"
+        );
+        assert_eq!(
+            fs::read_to_string(user.join("brand-new.jsonl")).unwrap(),
+            "new-history\n"
+        );
+        assert!(
+            !rt.join("brand-new.jsonl").exists(),
+            "source file must be unlinked after atomic hard_link write-back"
+        );
     }
 }

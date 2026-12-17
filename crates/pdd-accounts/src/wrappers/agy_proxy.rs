@@ -34,21 +34,22 @@ use tokio::sync::{oneshot, Mutex as TokioMutex};
 use tokio_rustls::TlsAcceptor;
 use url::Url;
 
-const GATEWAY_HOSTS: [&str; 4] = [
+const GATEWAY_HOSTS: [&str; 3] = [
     "daily-cloudcode-pa.googleapis.com",
     "cloudcode-pa.googleapis.com",
     "aicode.googleapis.com",
-    "www.googleapis.com",
 ];
 const TELEMETRY_HOST: &str = "play.googleapis.com";
 const UPDATER: &str = "antigravity-cli-auto-updater-974169037036.us-central1.run.app";
-const TLS_HOSTS: [&str; 5] = [
+const TLS_HOSTS: [&str; 4] = [
     "daily-cloudcode-pa.googleapis.com",
     "cloudcode-pa.googleapis.com",
     "aicode.googleapis.com",
-    "www.googleapis.com",
     TELEMETRY_HOST,
 ];
+const USERINFO_OVERRIDE_PATH: &str = "/__pdd_agy_userinfo";
+const USERINFO_UPSTREAM_HOST: &str = "www.googleapis.com";
+const USERINFO_UPSTREAM_PATH: &str = "/oauth2/v2/userinfo";
 const BLOCKED_HOSTS: [&str; 1] = [UPDATER];
 const LOOPBACK_NO_PROXY_ENTRIES: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 pub(super) const PLACEHOLDER: &str = "pdd-agy-placeholder";
@@ -183,6 +184,7 @@ struct Router {
 
 pub(super) struct SessionProxy {
     url: String,
+    userinfo_url: String,
     ca_cert: PathBuf,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -215,6 +217,7 @@ impl SessionProxy {
             "AGY_CA_CERT".into(),
             self.ca_cert.to_string_lossy().into_owned(),
         );
+        env.insert("USER_INFO_OVERRIDE_URL".into(), self.userinfo_url.clone());
     }
 
     pub(super) fn start(
@@ -255,6 +258,7 @@ impl SessionProxy {
         let password = uuid::Uuid::new_v4().simple().to_string();
         let proxy_auth = format!("Basic {}", STANDARD.encode(format!("pdd-agy:{password}")));
         let url = format!("http://pdd-agy:{password}@{addr}");
+        let userinfo_url = format!("http://127.0.0.1:{}{USERINFO_OVERRIDE_PATH}", addr.port());
         let (shutdown, mut stop) = oneshot::channel();
         let router = Arc::new(Router {
             upstream,
@@ -307,6 +311,7 @@ impl SessionProxy {
             })?;
         Ok(Self {
             url,
+            userinfo_url,
             ca_cert,
             shutdown: Some(shutdown),
             thread: Some(thread),
@@ -330,6 +335,15 @@ async fn connect_via_http_proxy(
     target_host: &str,
     target_port: u16,
 ) -> io::Result<TcpStream> {
+    if proxy_url.scheme() != "http" {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "unsupported upstream proxy scheme `{}` for plaintext HTTP CONNECT",
+                proxy_url.scheme()
+            ),
+        ));
+    }
     let proxy_host = proxy_url
         .host_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing proxy host"))?;
@@ -394,8 +408,45 @@ impl Router {
         self: Arc<Self>,
         mut req: Request<Incoming>,
     ) -> Result<Response<ProxyBody>, Infallible> {
+        if req.method() != Method::CONNECT {
+            let response = self.handle_plain_http(req).await;
+            return Ok(response);
+        }
         let response = self.handle_connect(&mut req).await;
         Ok(response)
+    }
+
+    async fn handle_plain_http(self: Arc<Self>, req: Request<Incoming>) -> Response<ProxyBody> {
+        if req.uri().path() != USERINFO_OVERRIDE_PATH {
+            return respond(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        if req.method() != Method::GET {
+            return respond(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        let uri_host_ok = req
+            .uri()
+            .authority()
+            .is_none_or(|auth| is_loopback_host(auth.host()));
+        let hdr_host_ok = req.headers().get(HOST).is_none_or(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|v| v.parse::<Authority>().ok())
+                .is_some_and(|auth| is_loopback_host(auth.host()))
+        });
+        if !uri_host_ok || !hdr_host_ok {
+            return respond(StatusCode::BAD_REQUEST);
+        }
+        if !has_placeholder_bearer_auth(req.headers()) {
+            return respond(StatusCode::FORBIDDEN);
+        }
+        let suffix = match req.uri().query() {
+            Some(q) if !q.is_empty() => format!("{USERINFO_UPSTREAM_PATH}?{q}"),
+            _ => USERINFO_UPSTREAM_PATH.to_string(),
+        };
+        let (parts, body) = req.into_parts();
+        self.forward_to_gateway(USERINFO_UPSTREAM_HOST, &suffix, parts, body)
+            .await
     }
 
     async fn handle_connect(self: Arc<Self>, req: &mut Request<Incoming>) -> Response<ProxyBody> {
@@ -526,13 +577,26 @@ impl Router {
             return self.forward_direct_upstream(host, parts, body).await;
         }
 
+        let (parts, body) = req.into_parts();
+        let suffix = parts
+            .uri
+            .path_and_query()
+            .map_or("/".to_string(), |p| p.as_str().to_string());
+        self.forward_to_gateway(host, &suffix, parts, body).await
+    }
+
+    async fn forward_to_gateway(
+        &self,
+        host: &str,
+        suffix: &str,
+        parts: RequestParts,
+        body: Incoming,
+    ) -> Response<ProxyBody> {
         let current = self
             .lease_route
             .read()
             .unwrap_or_else(|err| err.into_inner())
             .clone();
-        let (parts, body) = req.into_parts();
-        let suffix = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let prefix = format!("{}/{host}", current.route.as_str().trim_end_matches('/'));
         let Ok(url) = Url::parse(&format!("{prefix}{suffix}")) else {
             return respond(StatusCode::BAD_REQUEST);
@@ -1062,5 +1126,29 @@ mod tests {
             sanitize_and_ensure_loopback_no_proxy(Some("localhost,oauth2.googleapis.com")),
             "127.0.0.1,::1,localhost,oauth2.googleapis.com"
         );
+        // www.googleapis.com is no longer MITM-intercepted (userinfo uses USER_INFO_OVERRIDE_URL).
+        assert!(!TLS_HOSTS.contains(&"www.googleapis.com"));
+        assert!(!GATEWAY_HOSTS.contains(&"www.googleapis.com"));
+        assert_eq!(
+            sanitize_and_ensure_loopback_no_proxy(Some("localhost,www.googleapis.com")),
+            "127.0.0.1,::1,localhost,www.googleapis.com"
+        );
+    }
+
+    #[test]
+    fn connect_via_http_proxy_rejects_https_scheme_without_dialing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let proxy_url = Url::parse("https://corp-proxy.example.invalid:8443").unwrap();
+        let err = rt
+            .block_on(connect_via_http_proxy(
+                &proxy_url,
+                "external.example.invalid",
+                443,
+            ))
+            .expect_err("https:// upstream proxy must fail closed for plaintext CONNECT");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 }

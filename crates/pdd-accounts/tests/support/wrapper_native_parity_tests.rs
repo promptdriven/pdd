@@ -283,6 +283,7 @@ fi
     printf 'ARGS=%s\n' "$*"
     printf 'CODEX_HOME=%s\n' "${CODEX_HOME:-}"
     printf 'REFRESH_URL=%s\n' "${CODEX_REFRESH_TOKEN_URL_OVERRIDE:-}"
+    printf 'CHILD_OPENAI_API_KEY=%s\n' "${OPENAI_API_KEY:-}"
     printf 'CLICOLOR_FORCE=%s\n' "${CLICOLOR_FORCE:-}"
     if [ -e "${CODEX_HOME:-}/state_5.sqlite" ] || [ -L "${CODEX_HOME:-}/state_5.sqlite" ]; then
         printf 'SQLITE_LINKED=yes\n'
@@ -335,6 +336,7 @@ exit 0
     //    CODEX_REFRESH_TOKEN_URL_OVERRIDE set, sqlite NOT symlinked, lock siblings mirrored, new user files written back!
     let mut pin_env = env.clone();
     pin_env.insert("CREATE_NEW_USER_FILES".into(), "1".into());
+    pin_env.insert("OPENAI_API_KEY".into(), "sk-user-subshell-keep".into());
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = run_pdd_codex_cli_with_tty(
@@ -349,7 +351,12 @@ exit 0
     let rep = fs::read_to_string(&report).unwrap();
     assert!(rep.contains("features.apps=true"), "{rep}");
     assert!(!rep.contains("features.shell_snapshot=false"), "{rep}");
-    assert!(!rep.contains("OPENAI_API_KEY"), "{rep}");
+    let args_line = rep.lines().find(|l| l.starts_with("ARGS=")).unwrap_or("");
+    assert!(!args_line.contains("OPENAI_API_KEY"), "{args_line}");
+    assert!(
+        rep.contains("CHILD_OPENAI_API_KEY=sk-user-subshell-keep\n"),
+        "{rep}"
+    );
     assert!(
         rep.contains(&format!(
             "REFRESH_URL={}/v1/codex-gateway/oauth/token\n",
@@ -468,6 +475,37 @@ exit 0
         rep.contains("exec --color always --json summarize"),
         "{rep}"
     );
+
+    // 5b. NO_COLOR=1 suppresses `--color always` on `exec`, and `-C e exec` injects after `exec` not `e`
+    let mut no_color_env = env.clone();
+    no_color_env.insert("NO_COLOR".into(), "1".into());
+    let mut out_nc = Vec::new();
+    let mut err_nc = Vec::new();
+    let code_nc = run_pdd_codex_cli_with_tty(
+        &["exec".into(), "plain".into()],
+        root,
+        &no_color_env,
+        &mut out_nc,
+        &mut err_nc,
+        true,
+    );
+    assert_eq!(code_nc, 0, "stderr={}", String::from_utf8_lossy(&err_nc));
+    let rep_nc = fs::read_to_string(&report).unwrap();
+    assert!(!rep_nc.contains("--color always"), "{rep_nc}");
+
+    let mut out_cd = Vec::new();
+    let mut err_cd = Vec::new();
+    let code_cd = run_pdd_codex_cli_with_tty(
+        &["-C".into(), "e".into(), "exec".into(), "hi".into()],
+        root,
+        &env,
+        &mut out_cd,
+        &mut err_cd,
+        true,
+    );
+    assert_eq!(code_cd, 0, "stderr={}", String::from_utf8_lossy(&err_cd));
+    let rep_cd = fs::read_to_string(&report).unwrap();
+    assert!(rep_cd.contains("-C e exec --color always hi"), "{rep_cd}");
 
     // 6. review with -C=dir -m=model routes through leased_exec failover and sets CLICOLOR_FORCE=1 on TTY
     fs::remove_file(&counter_file).unwrap();

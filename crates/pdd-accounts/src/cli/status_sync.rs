@@ -154,6 +154,7 @@ pub fn run_sync_command(input: &SyncCommandInput<'_>) -> (i32, String) {
             allow_cooling: false,
             allow_paid_credits: None,
             requested_pool: None,
+            previous_lease_id: None,
             timeout_ms: input.timeout_ms,
             max_retries: if input.quiet || input.print_codex_home {
                 Some(0)

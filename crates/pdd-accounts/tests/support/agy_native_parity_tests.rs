@@ -384,14 +384,16 @@ fn agy_native_parity_http2_alpn_prose_false_positive_and_upstream_corporate_prox
         String::from_utf8_lossy(&[out.stdout, out.stderr].concat())
     );
     wait_for(|| !corp_seen.lock().unwrap().is_empty());
+    let seen = corp_seen.lock().unwrap().clone();
     assert!(
-        corp_seen
-            .lock()
-            .unwrap()
-            .iter()
+        seen.iter()
             .any(|line| line.starts_with("CONNECT external.example.invalid:443 ")),
-        "SessionProxy should route non-loopback CONNECT through upstream HTTPS_PROXY, saw: {:?}",
-        *corp_seen.lock().unwrap()
+        "SessionProxy should route non-loopback CONNECT through upstream HTTPS_PROXY, saw: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|line| line.starts_with("CONNECT www.googleapis.com:443 ")),
+        "www.googleapis.com must blind-tunnel without TLS MITM through upstream proxy, saw: {seen:?}"
     );
 }
 
@@ -498,6 +500,28 @@ fn h2_and_corp_proxy_child() {
     let mut buf = [0u8; 7];
     r2.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"CORP_OK");
+
+    // 4. Verify CONNECT www.googleapis.com:443 blind-tunnels through upstream proxy (no MITM)!
+    let mut sock3 = TcpStream::connect((proxy.host_str().unwrap(), proxy.port().unwrap())).unwrap();
+    write!(
+        sock3,
+        "CONNECT www.googleapis.com:443 HTTP/1.1\r\nHost: www.googleapis.com:443\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+    )
+    .unwrap();
+    let mut r3 = BufReader::new(sock3);
+    let mut s3 = String::new();
+    r3.read_line(&mut s3).unwrap();
+    assert!(s3.contains("200"), "{s3}");
+    loop {
+        let mut h = String::new();
+        r3.read_line(&mut h).unwrap();
+        if h == "\r\n" || h.is_empty() {
+            break;
+        }
+    }
+    let mut buf3 = [0u8; 7];
+    r3.read_exact(&mut buf3).unwrap();
+    assert_eq!(&buf3, b"CORP_OK");
 }
 
 #[test]
@@ -545,6 +569,7 @@ fn agy_mid_session_reacquire_restarts_heartbeat_for_new_lease() {
     wait_for(|| cloud.captured.lock().unwrap().leases.len() >= 2);
     let leases = cloud.captured.lock().unwrap().leases.clone();
     assert_eq!(leases[1]["skip_account_ids"], json!(["acc_a"]));
+    assert_eq!(leases[1]["previous_lease_id"], json!(LEASE_A));
 
     // 2. Wait for the newly acquired LEASE_B to actively receive heartbeats (old group dir is gone)
     wait_for(|| {

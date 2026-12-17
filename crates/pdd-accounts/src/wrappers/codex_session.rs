@@ -1378,8 +1378,12 @@ pub fn build_clean_codex_child_env(
     grant_token: Option<&str>,
 ) -> BTreeMap<String, String> {
     let mut next = strip_pdd_env(base_env);
+    // Codex ChatGPT OAuth mode ignores ambient OPENAI_API_KEY (verified empirically on codex 0.178.0),
+    // so preserve user OPENAI_API_KEY for child tools while scrubbing all Codex/gateway override keys.
     for key in pdd_infra::redact::CODEX_CHILD_ENV_KEYS {
-        next.remove(*key);
+        if *key != "OPENAI_API_KEY" {
+            next.remove(*key);
+        }
     }
     next.insert(
         "CODEX_HOME".to_string(),
@@ -1833,5 +1837,41 @@ fn shared_codex_release_defers_writeback_until_last_live_holder_exits() {
     assert_eq!(
         fs::read_to_string(user_codex.join("agents/draft.toml")).unwrap(),
         "name = \"b\"\n"
+    );
+}
+
+#[test]
+fn build_clean_codex_child_env_preserves_openai_api_key_and_strips_other_codex_keys() {
+    let base = BTreeMap::from([
+        ("OPENAI_API_KEY".into(), "sk-user-tool-key".into()),
+        ("CODEX_API_KEY".into(), "strip-me".into()),
+        ("CODEX_ACCESS_TOKEN".into(), "strip-me".into()),
+        ("OPENAI_BASE_URL".into(), "https://override.invalid".into()),
+        ("PDD_CODEX_GATEWAY_GRANT".into(), "strip-me".into()),
+        ("CODEX_CONNECTORS_TOKEN".into(), "stale-connector".into()),
+        ("PDD_TOKEN".into(), "strip-pdd-token".into()),
+    ]);
+    let rt = Path::new("/tmp/codex-rt-test");
+    let cleaned = build_clean_codex_child_env(&base, rt, Some("pddg_lse_1_tok"));
+    assert_eq!(
+        cleaned.get("OPENAI_API_KEY").map(String::as_str),
+        Some("sk-user-tool-key"),
+        "ambient OPENAI_API_KEY must be preserved for child tools"
+    );
+    for stripped in [
+        "CODEX_API_KEY",
+        "CODEX_ACCESS_TOKEN",
+        "OPENAI_BASE_URL",
+        "PDD_CODEX_GATEWAY_GRANT",
+        "PDD_TOKEN",
+    ] {
+        assert!(
+            !cleaned.contains_key(stripped),
+            "{stripped} must be stripped"
+        );
+    }
+    assert_eq!(
+        cleaned.get("CODEX_CONNECTORS_TOKEN").map(String::as_str),
+        Some("pddg_lse_1_tok")
     );
 }

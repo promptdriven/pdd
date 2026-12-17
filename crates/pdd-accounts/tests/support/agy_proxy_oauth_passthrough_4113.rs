@@ -347,8 +347,9 @@ fn oauth2_and_www_passthrough_preserves_third_party_traffic_and_isolates_gateway
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // Verify gateway received ONLY Antigravity requests (cloudcode-pa, daily-cloudcode-pa,
-    // and www.googleapis.com with exact placeholder bearer auth).
+    // Verify gateway received ONLY Antigravity requests (USER_INFO_OVERRIDE_URL ->
+    // www.googleapis.com/oauth2/v2/userinfo, cloudcode-pa, daily-cloudcode-pa, aicode
+    // with exact placeholder bearer auth).
     let gw = cloud.state.lock().unwrap();
     assert_eq!(gw.leases, 1);
     assert_eq!(gw.releases, 1);
@@ -375,8 +376,9 @@ fn oauth2_and_www_passthrough_preserves_third_party_traffic_and_isolates_gateway
         assert!(!req.headers.contains_key("proxy-authorization"));
     }
 
-    // Verify direct upstream received all non-placeholder www.googleapis.com and cloudcode requests
-    // with caller credentials intact and ZERO gateway grant leakage (oauth2.googleapis.com is no longer MITM'd).
+    // Verify direct upstream received all non-placeholder cloudcode requests with caller
+    // credentials intact and ZERO gateway grant leakage (oauth2.googleapis.com and
+    // www.googleapis.com are no longer MITM-intercepted).
     let direct = upstream.requests.lock().unwrap();
     let direct_paths: Vec<(&str, &str)> = direct
         .iter()
@@ -384,15 +386,10 @@ fn oauth2_and_www_passthrough_preserves_third_party_traffic_and_isolates_gateway
         .collect();
     assert_eq!(
         direct_paths,
-        vec![
-            ("GET", "/www.googleapis.com/drive/v3/about?fields=user"),
-            ("GET", "/www.googleapis.com/discovery/v1/apis"),
-            ("GET", "/www.googleapis.com/status/401"),
-            (
-                "GET",
-                "/daily-cloudcode-pa.googleapis.com/v1internal:direct"
-            ),
-        ]
+        vec![(
+            "GET",
+            "/daily-cloudcode-pa.googleapis.com/v1internal:direct"
+        ),]
     );
     for req in direct.iter() {
         assert!(
@@ -410,11 +407,6 @@ fn oauth2_and_www_passthrough_preserves_third_party_traffic_and_isolates_gateway
     }
     assert_eq!(
         direct[0].headers.get("authorization").map(String::as_str),
-        Some("Bearer real-third-party-oauth-cred")
-    );
-    assert!(!direct[1].headers.contains_key("authorization"));
-    assert_eq!(
-        direct[3].headers.get("authorization").map(String::as_str),
         Some("Bearer third-party-gcp-token")
     );
 }
@@ -451,9 +443,22 @@ fn oauth2_and_www_passthrough_child() {
         "ephemeral CA must not mention oauth2.googleapis.com"
     );
 
-    // 9. www.googleapis.com WITH Antigravity placeholder bearer -> PDD Cloud gateway.
-    let agy_www: Value = client
-        .get("https://www.googleapis.com/oauth2/v2/userinfo")
+    // 2. USER_INFO_OVERRIDE_URL points to loopback HTTP /__pdd_agy_userinfo (no www.googleapis.com MITM).
+    let userinfo_url = std::env::var("USER_INFO_OVERRIDE_URL")
+        .expect("SessionProxy must set USER_INFO_OVERRIDE_URL");
+    assert!(
+        userinfo_url.starts_with("http://127.0.0.1:")
+            && userinfo_url.ends_with("/__pdd_agy_userinfo"),
+        "unexpected USER_INFO_OVERRIDE_URL: {userinfo_url}"
+    );
+    let direct_http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    // 3. GET USER_INFO_OVERRIDE_URL WITH Antigravity placeholder bearer -> PDD Cloud gateway userinfo.
+    let agy_www: Value = direct_http
+        .get(&userinfo_url)
         .header("authorization", format!("Bearer {PLACEHOLDER}"))
         .send()
         .unwrap()
@@ -461,9 +466,9 @@ fn oauth2_and_www_passthrough_child() {
         .unwrap();
     assert_eq!(agy_www["source"], "pdd-cloud-gateway");
 
-    // 10. www.googleapis.com WITH lowercase `bearer` + placeholder -> PDD Cloud gateway.
-    let agy_www_lower: Value = client
-        .get("https://www.googleapis.com/oauth2/v2/userinfo?alt=json")
+    // 4. GET USER_INFO_OVERRIDE_URL?alt=json WITH lowercase `bearer` + placeholder -> PDD Cloud gateway.
+    let agy_www_lower: Value = direct_http
+        .get(format!("{userinfo_url}?alt=json"))
         .header("authorization", format!("bearer {PLACEHOLDER}"))
         .send()
         .unwrap()
@@ -471,39 +476,26 @@ fn oauth2_and_www_passthrough_child() {
         .unwrap();
     assert_eq!(agy_www_lower["source"], "pdd-cloud-gateway");
 
-    // 11. www.googleapis.com WITH third-party bearer token -> direct upstream, NOT gateway.
-    let third_party_www: Value = client
-        .get("https://www.googleapis.com/drive/v3/about?fields=user")
-        .header("authorization", "Bearer real-third-party-oauth-cred")
+    // 5. Missing or wrong auth on USER_INFO_OVERRIDE_URL fails closed with 403; non-GET returns 405.
+    let unauth_userinfo = direct_http.get(&userinfo_url).send().unwrap();
+    assert_eq!(unauth_userinfo.status().as_u16(), 403);
+    let wrong_auth_userinfo = direct_http
+        .get(&userinfo_url)
+        .header("authorization", "Bearer wrong-token")
         .send()
-        .unwrap()
-        .json()
         .unwrap();
-    assert_eq!(third_party_www["source"], "direct-www-upstream");
-
-    // 12. www.googleapis.com WITHOUT Authorization header -> direct upstream, NOT gateway.
-    let unauth_www: Value = client
-        .get("https://www.googleapis.com/discovery/v1/apis")
+    assert_eq!(wrong_auth_userinfo.status().as_u16(), 403);
+    let post_userinfo = direct_http
+        .post(&userinfo_url)
+        .header("authorization", format!("Bearer {PLACEHOLDER}"))
         .send()
-        .unwrap()
-        .json()
         .unwrap();
-    assert_eq!(unauth_www["source"], "direct-www-upstream");
+    assert_eq!(post_userinfo.status().as_u16(), 405);
 
-    // 13. Direct upstream 401 on third-party www.googleapis.com must NOT invalidate shared lease.
+    // 6. Shared lease stays intact after rejected local userinfo probes.
     let shared_path = PathBuf::from(std::env::var_os("AGY_4113_STATE_DIR").unwrap())
         .join("agy-runtime/shared.json");
     assert!(shared_path.is_file());
-    let third_party_401 = client
-        .get("https://www.googleapis.com/status/401")
-        .header("authorization", "Bearer expired-third-party-cred")
-        .send()
-        .unwrap();
-    assert_eq!(third_party_401.status().as_u16(), 401);
-    assert!(
-        shared_path.is_file(),
-        "third-party direct upstream 401 must not invalidate Antigravity shared lease"
-    );
 
     // 14. cloudcode-pa.googleapis.com and daily-cloudcode-pa.googleapis.com still route via gateway.
     let cloudcode: Value = client

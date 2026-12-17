@@ -770,6 +770,11 @@ fn lease_reacquirer(
                 request.allow_cooling = false;
                 request.allow_paid_credits = allow_paid_credits;
                 request.requested_pool = requested_pool.clone();
+                request.previous_lease_id = old_member
+                    .as_ref()
+                    .map(|m| m.lease_id.clone())
+                    .or_else(|| old_lease.as_ref().map(|l| l.id.clone()))
+                    .filter(|s| !s.trim().is_empty());
                 request.update_state = false;
                 let reply = match lease_cloud_account(&request, &cwd, &env) {
                     Ok(reply) => reply,

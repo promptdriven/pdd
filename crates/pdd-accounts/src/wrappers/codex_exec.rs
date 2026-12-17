@@ -81,16 +81,65 @@ fn has_codex_json_flag(codex_args: &[String]) -> bool {
         .any(|a| a == "--json" || a == "--experimental-json")
 }
 
+const CODEX_GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "-C",
+    "--cd",
+    "-c",
+    "--config",
+    "-m",
+    "--model",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "-a",
+    "--ask-for-approval",
+    "-i",
+    "--image",
+    "--add-dir",
+    "--enable",
+    "--disable",
+    "--local-provider",
+    "--env",
+];
+
 fn inject_exec_color_always(forwarded: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(forwarded.len() + 2);
-    let mut injected = false;
-    for tok in forwarded {
+    let mut i = 0usize;
+    let mut found_subcommand = false;
+    while i < forwarded.len() {
+        let tok = &forwarded[i];
+        if found_subcommand {
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            out.extend_from_slice(&forwarded[i..]);
+            break;
+        }
+        if CODEX_GLOBAL_VALUE_FLAGS.contains(&tok.as_str()) {
+            out.push(tok.clone());
+            if let Some(val) = forwarded.get(i + 1) {
+                out.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if tok.starts_with('-') {
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
         out.push(tok.clone());
-        if !injected && matches!(tok.as_str(), "exec" | "e") {
+        found_subcommand = true;
+        if matches!(tok.as_str(), "exec" | "e") {
             out.push("--color".to_string());
             out.push("always".to_string());
-            injected = true;
         }
+        i += 1;
     }
     out
 }
@@ -401,8 +450,12 @@ pub(super) fn run_codex_exec_with_failover(
             cwd: Some(ctx.cwd),
             env: ctx.env,
         });
+        let no_color_set = ctx.env.get("NO_COLOR").is_some_and(|v| !v.is_empty());
         let mut forwarded = strip_codex_cli_env_exclude_args(ctx.codex_args);
-        if launch_policy.color_mode == "always" && matches!(ctx.subcommand, "exec" | "e") {
+        if launch_policy.color_mode == "always"
+            && !no_color_set
+            && matches!(ctx.subcommand, "exec" | "e")
+        {
             forwarded = inject_exec_color_always(&forwarded);
         }
         let mut full_args = cli_flags;
@@ -415,7 +468,7 @@ pub(super) fn run_codex_exec_with_failover(
         );
         if launch_policy.color_mode == "always"
             && ctx.subcommand == "review"
-            && !child_env.contains_key("NO_COLOR")
+            && !no_color_set
             && !child_env.contains_key("CLICOLOR_FORCE")
         {
             child_env.insert("CLICOLOR_FORCE".to_string(), "1".to_string());
@@ -693,6 +746,37 @@ fn release_session(
             cwd,
             env,
             Some(codex_bin),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inject_exec_color_always_skips_global_value_flags_and_double_dash() {
+        let args = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // `-C e` must NOT confuse the directory name `e` for the `e` subcommand!
+        assert_eq!(
+            inject_exec_color_always(&args(&["-C", "e", "exec", "hi"])),
+            args(&["-C", "e", "exec", "--color", "always", "hi"])
+        );
+        // `--model e` followed by `e` subcommand injects after subcommand `e`
+        assert_eq!(
+            inject_exec_color_always(&args(&["--model", "e", "e", "hi"])),
+            args(&["--model", "e", "e", "--color", "always", "hi"])
+        );
+        // `-c` value flag followed by `exec`
+        assert_eq!(
+            inject_exec_color_always(&args(&["-c", "foo=e", "exec", "hi"])),
+            args(&["-c", "foo=e", "exec", "--color", "always", "hi"])
+        );
+        // Never inject after `--`
+        assert_eq!(
+            inject_exec_color_always(&args(&["--", "exec", "hi"])),
+            args(&["--", "exec", "hi"])
         );
     }
 }
