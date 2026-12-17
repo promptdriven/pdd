@@ -296,6 +296,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
+name = "fnv"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
+
+[[package]]
 name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -409,6 +415,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -473,7 +498,9 @@ checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
 dependencies = [
  "atomic-waker",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",
@@ -821,7 +848,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "pdd-accounts"
-version = "0.1.65"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -851,40 +878,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "pdd-autopilot"
-version = "0.1.65"
-dependencies = [
- "chrono",
- "dirs",
- "hex",
- "libc",
- "pdd-accounts",
- "pdd-core",
- "pdd-infra",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "uuid",
-]
-
-[[package]]
 name = "pdd-cli"
-version = "0.1.65"
+version = "0.2.4"
 dependencies = [
  "dirs",
  "pdd-accounts",
- "pdd-autopilot",
  "pdd-core",
+ "pdd-draw",
  "pdd-infra",
  "pdd-lint",
  "pdd-metrics",
- "pdd-product",
  "pdd-prove",
  "pdd-runtime",
  "pdd-setup",
  "regex",
+ "roxmltree",
  "serde",
  "serde_json",
  "tempfile",
@@ -892,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "pdd-core"
-version = "0.1.65"
+version = "0.2.4"
 dependencies = [
  "dirs",
  "hex",
@@ -905,14 +913,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "pdd-infra"
-version = "0.1.65"
+name = "pdd-draw"
+version = "0.2.4"
 dependencies = [
- "chrono",
+ "pdd-infra",
+ "regex",
+ "roxmltree",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
+name = "pdd-infra"
+version = "0.2.4"
+dependencies = [
  "dirs",
  "hex",
  "libc",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -924,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "pdd-lint"
-version = "0.1.65"
+version = "0.2.4"
 dependencies = [
  "libc",
  "pdd-core",
@@ -939,59 +958,34 @@ dependencies = [
 
 [[package]]
 name = "pdd-metrics"
-version = "0.1.65"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "dirs",
- "hex",
  "pdd-infra",
  "regex",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
-]
-
-[[package]]
-name = "pdd-product"
-version = "0.1.65"
-dependencies = [
- "chrono",
- "hex",
- "libc",
- "pdd-core",
- "pdd-infra",
- "pdd-lint",
- "pdd-setup",
- "percent-encoding",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "url",
- "uuid",
 ]
 
 [[package]]
 name = "pdd-prove"
-version = "0.1.65"
+version = "0.2.4"
 dependencies = [
  "libc",
  "pdd-core",
  "pdd-infra",
  "pdd-lint",
  "regex",
- "roxmltree",
  "serde",
  "serde_json",
  "tempfile",
- "toml",
 ]
 
 [[package]]
 name = "pdd-runtime"
-version = "0.1.65"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "dirs",
@@ -999,7 +993,6 @@ dependencies = [
  "libc",
  "pdd-core",
  "pdd-infra",
- "pdd-lint",
  "percent-encoding",
  "regex",
  "reqwest",
@@ -1013,30 +1006,24 @@ dependencies = [
 
 [[package]]
 name = "pdd-setup"
-version = "0.1.65"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "dirs",
  "hex",
+ "pdd-accounts",
+ "pdd-core",
  "pdd-infra",
  "regex",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "pdd-validator"
-version = "0.1.65"
-dependencies = [
- "pdd-infra",
- "serde",
- "serde_json",
- "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1687,6 +1674,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

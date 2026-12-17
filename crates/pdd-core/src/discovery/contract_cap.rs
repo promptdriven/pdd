@@ -1,7 +1,7 @@
 // Prompt: prompts/cli/referenced-contract-cap.prompt.md
 
 use super::contract_sections::{format_bytes, MarkdownSections};
-use super::{PreflightProblem, PromptRead};
+use super::PreflightProblem;
 use crate::prompt_meta::interface_blocks;
 use crate::workspace::WorkspacePolicy;
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
@@ -31,7 +31,7 @@ static TRAILING_SPACES: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)[ \t]+(?:\r?
 static BLANK_LINES: LazyLock<Regex> = LazyLock::new(|| re(r"\n{3,}"));
 static EXECUTABLE: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?im)^##\s+(?:public\s+)?operations?\b|^###\s+`[a-z][a-z0-9_]*`\s*$|^-\s+\*\*(?:required\s+)?input\b|^own\s+\S+",
+        r"(?im)^##\s+(?:public\s+)?(?:operations?|interface|commands?|controls?|routes?|triggers?|port\s+bindings|external\s+ports|screen\s+state|shared\s+state)\b|^###\s+`[a-z][a-z0-9_-]*`\s*$|^-\s+\*\*(?:required\s+)?input\b|^own\s+\S+|<summary\b[^>]*>\s*Inputs,\s*outputs\s*&(?:amp;)?\s*dependencies\s*</summary\s*>|^\|\s*(?:Operation|Command|Control|Route|Trigger)\s*\|",
     )
 });
 
@@ -214,25 +214,16 @@ impl ContractCapCache {
         root: &Path,
         visible: &HashSet<String>,
         workspace: &WorkspacePolicy,
-        prompt: &PromptRead,
+        path: &str,
+        text: &str,
     ) -> Option<PreflightProblem> {
-        if prompt.is_frontmatter()
-            || prompt
-                .interface_obj()
-                .and_then(|iface| iface.get("kind"))
-                .and_then(Value::as_str)
-                == Some("native-only")
-        {
-            return None;
-        }
-        if let Some(problem) = self.problems.get(prompt.path()) {
+        if let Some(problem) = self.problems.get(path) {
             return problem.clone();
         }
-        let mut budget = Budget::new(prompt.path(), root, visible, workspace, self);
-        budget.check(prompt.text());
+        let mut budget = Budget::new(path, root, visible, workspace, self);
+        budget.check(text);
         let problem = budget.refusal();
-        self.problems
-            .insert(prompt.path().to_owned(), problem.clone());
+        self.problems.insert(path.to_owned(), problem.clone());
         problem
     }
 

@@ -7,9 +7,10 @@ use pdd_setup::skills::{setup_skills, SetupSkillsOptions};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -60,6 +61,7 @@ fn sandbox() -> Sandbox {
     .find(|p| Path::new(p).is_file())
     .expect("git");
     symlink(git, tools.join("git")).unwrap();
+    make_exec(&tools.join("node"), "#!/bin/sh\necho v22.16.0\n");
     Sandbox {
         _tmp: tmp,
         root,
@@ -77,6 +79,7 @@ impl Sandbox {
             ("PATH", s(&self.tools)),
             ("PDD_NO_UPDATE_CHECK", "1".to_string()),
             ("PDD_PATH_DIAG_DONE", "1".to_string()),
+            ("PDD_RUNTIME_CLIENT_NO_INSTALL", "1".to_string()),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
@@ -283,17 +286,45 @@ fn version_flags_an_unscoped_npm_pdd_package_on_path() {
         let (code, out, err) = text(&pdd(&sb.project, &env, &["--version"]));
         assert_eq!(code, Some(0), "{err}");
         assert_eq!(out, format!("{VERSION}\n"));
+        assert_eq!(
+            err, "",
+            "piped/non-TTY --version must stay clean on stderr: {err}"
+        );
+        let version_diag = pdd_setup::install::path_diag::path_diagnostic(
+            None,
+            Some(Path::new(env!("CARGO_BIN_EXE_pdd"))),
+            &sb.project,
+            &env,
+            "version",
+        );
+        assert_eq!(
+            version_diag.len(),
+            1,
+            "expected concise 1-line hint in version mode: {version_diag:?}"
+        );
+        assert!(
+            version_diag[0].contains("pdd doctor"),
+            "expected pdd doctor hint: {version_diag:?}"
+        );
+        let setup_diag = pdd_setup::install::path_diag::path_diagnostic(
+            None,
+            Some(Path::new(env!("CARGO_BIN_EXE_pdd"))),
+            &sb.project,
+            &env,
+            "setup",
+        )
+        .join("\n");
         let found = if legacy {
             "Found unscoped npm package \"pdd\""
         } else {
             "Found the unrelated npm package \"pdd\""
         };
-        assert!(err.contains(found), "{err}");
+        assert!(setup_diag.contains(found), "{setup_diag}");
         assert!(
-            err.contains("npm uninstall -g pdd && npm install -g @promptdriven/pdd"),
-            "{err}"
+            setup_diag.contains("npm uninstall -g pdd && npm install -g @promptdriven/pdd"),
+            "{setup_diag}"
         );
-        assert!(!err.contains("--force"));
+        assert!(!setup_diag.contains("--force"));
     }
 }
 
@@ -305,18 +336,24 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
     let env = sb.env(&[]);
     let (code, out, err) = text(&pdd(&sb.project, &env, &["setup"]));
     assert_eq!(code, Some(0), "{err}");
-    for root in ["~/.agents/skills", "~/.claude/skills"] {
-        assert!(
-            out.contains(&format!("Installed 1 PDD skill to {root}: pdd\n")),
-            "{out}"
-        );
-    }
+    assert!(
+        out.contains("Installed 2 PDD skills to ~/.agents/skills: pdd, autopilot\n"),
+        "{out}"
+    );
+    assert!(
+        !sb.home.join(".claude/skills").exists() && !sb.home.join(".claude.json").exists(),
+        "must never create ghost ~/.claude/skills or ~/.claude.json when Claude Code is not installed"
+    );
     assert!(
         out.contains("not installed") && out.contains("gh auth login"),
         "{out}"
     );
     assert!(
-        out.contains("Done!") && out.contains("$pdd (Codex)"),
+        out.contains("Step 6/6 — Next")
+            && out.contains("Sign in to GitHub: gh auth login")
+            && out.trim_end().ends_with(" left.")
+            && !out.contains("needed for live previews")
+            && !out.contains("Done!"),
         "{out}"
     );
     assert!(
@@ -333,12 +370,10 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
 
     let (code, out, _) = text(&pdd(&sb.project, &env, &["setup"]));
     assert_eq!(code, Some(0));
-    for root in ["~/.agents/skills", "~/.claude/skills"] {
-        assert!(
-            out.contains(&format!("PDD skills found in {root}\n")),
-            "{out}"
-        );
-    }
+    assert!(
+        out.contains("PDD skills found in ~/.agents/skills\n"),
+        "{out}"
+    );
     assert!(
         !out.contains("Installed") && !out.contains("Updated"),
         "{out}"
@@ -349,7 +384,8 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
     make_exec(&sb.tools.join("gh"), "#!/bin/sh\nexit 1\n");
     let (_, out, _) = text(&pdd(&sb.project, &env, &["setup"]));
     assert!(
-        out.contains("not signed in") && !out.contains("not installed"),
+        out.contains("GitHub CLI (gh) is not signed in")
+            && !out.contains("GitHub CLI (gh) is not installed"),
         "{out}"
     );
     let (_, out, _) = text(&pdd(
@@ -380,7 +416,7 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
     assert_eq!(code, Some(0), "{err}");
     assert!(
         out.contains(&format!(
-            "Installed 1 PDD skill to {}: pdd\n",
+            "Installed 2 PDD skills to {}: pdd, autopilot\n",
             config.join("skills").display()
         )),
         "{out}"
@@ -391,9 +427,10 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
         .collect();
     assert_eq!(in_home, [".agents"]);
 
-    // One broken agent folder fails setup, and the other agent still installs.
+    // One broken agent folder fails setup, and the other detected agent still installs.
     let sb3 = sandbox();
     write(&sb3.home.join(".agents"), "not a folder\n");
+    write(&sb3.home.join(".claude.json"), "{}\n");
     let (code, _, err) = text(&pdd(&sb3.project, &sb3.env(&[]), &["setup"]));
     assert_eq!(code, Some(1));
     assert!(
@@ -402,6 +439,38 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
         "{err}"
     );
     assert!(sb3.home.join(".claude/skills/pdd/SKILL.md").is_file());
+}
+
+#[test]
+fn setup_agent_option_rejects_unknown_agents_before_any_step() {
+    let sb = sandbox();
+    let env = sb.env(&[]);
+    for args in [
+        &["setup", "--agent", "vim"][..],
+        &["setup", "--yes", "--agent", "codex,vim"],
+    ] {
+        let (code, out, err) = text(&pdd(&sb.project, &env, args));
+        assert_eq!(code, Some(2), "{args:?}: {out}{err}");
+        assert!(out.is_empty(), "{args:?}: {out}");
+        assert!(
+            err.contains("unknown agent `vim`") && err.contains("codex, claude, or agy"),
+            "{err}"
+        );
+    }
+    assert!(!sb.home.join(".agents").exists());
+
+    // Known agents pass; without npm, setup lists the install instead of guessing.
+    let (code, out, err) = text(&pdd(
+        &sb.project,
+        &sb.env(&[("PDD_SETUP_NO_INSTALL", "1")]),
+        &["setup", "--yes", "--agent", "codex", "--agent", "claude"],
+    ));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains(". Install Codex (needs npm): pdd setup --yes --agent codex\n")
+            && out.contains(". Install Claude Code (needs npm): pdd setup --yes --agent claude\n"),
+        "{out}"
+    );
 }
 
 // test/setup-defaults.test.mjs and test/setup.test.mjs SETUP3/SETUP5.
@@ -447,6 +516,7 @@ fn setup_options_and_mcp_config_problems_set_the_exit_code() {
         pdd(&sb.project, &env, &["setup", "--yes"]).status.code(),
         Some(0)
     );
+    assert!(sb.home.join(".gemini/skills/pdd/SKILL.md").is_file());
     assert!(sb.home.join(".gemini/config/skills/pdd/SKILL.md").is_file());
     assert!(sb.home.join(".gemini/config/mcp_config.json").is_file());
     let custom = sb.root.join("my-skills");
@@ -676,11 +746,476 @@ fn read_only_commands_write_nothing_and_version_names_a_shadowing_pdd() {
     let (code, out, err) = text(&pdd(&sb.project, &env, &["--version"]));
     assert_eq!(code, Some(0));
     assert_eq!(out, format!("{VERSION}\n"));
+    assert_eq!(
+        err, "",
+        "piped/non-TTY --version must stay clean on stderr: {err}"
+    );
+    let diag = pdd_setup::install::path_diag::path_diagnostic(
+        None,
+        Some(Path::new(env!("CARGO_BIN_EXE_pdd"))),
+        &sb.project,
+        &env,
+        "version",
+    );
+    assert_eq!(diag.len(), 1, "expected 1-line version PATH hint: {diag:?}");
     assert!(
-        err.contains("PATH selects:") && err.contains("pdd, version 0.0.305"),
-        "{err}"
+        diag[0].contains("PATH selects:")
+            && diag[0].contains("pdd, version 0.0.305")
+            && diag[0].contains("pdd doctor"),
+        "{diag:?}"
     );
     assert_eq!(fs::read_dir(&sb.home).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&sb.project).unwrap().count(), 0);
     assert!(!config.exists());
+}
+
+fn setup_with_terminal(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    reply: &str,
+    changed_file: &str,
+    args: &[&str],
+) -> Output {
+    // Resolve the test driver using the test runner's PATH; the CLI itself sees
+    // only the sandbox PATH and home, just like the other subprocess tests.
+    let driver_path = std::env::var_os("PATH").unwrap();
+    let python = std::env::split_paths(&driver_path)
+        .map(|dir| dir.join("python3"))
+        .find(|path| path.is_file())
+        .expect("python3 is required for the setup PTY tests");
+    Command::new(python)
+        .args([
+            "-c",
+            include_str!("parity/setup_pty.py"),
+            env!("CARGO_BIN_EXE_pdd"),
+            reply,
+            changed_file,
+        ])
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .output()
+        .expect("python3 is required for the setup PTY tests")
+}
+
+#[test]
+fn setup_terminal_consent_covers_only_the_previewed_worktree_changes() {
+    for (reply, flags, should_write) in [
+        ("", &[][..], true),
+        ("y", &[][..], true),
+        ("  YeS  ", &["--yes"][..], true),
+        ("n", &["--yes"][..], false),
+        ("EOF", &["--yes"][..], false),
+        ("later", &[][..], false),
+    ] {
+        let sb = sandbox();
+        git_init(&sb.project, &sb);
+        let nested = sb.project.join("docs");
+        fs::create_dir(&nested).unwrap();
+        let agents = sb.project.join("AGENTS.md");
+        let claude = sb.project.join("CLAUDE.md");
+        write(&claude, "# Claude\r\n");
+        let args = [&["setup"][..], flags].concat();
+        let (code, out, err) = text(&setup_with_terminal(
+            &nested,
+            &sb.env(&[]),
+            reply,
+            "",
+            &args,
+        ));
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(
+            out.contains(&format!("Repository setup in {}:", s(&sb.project))),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "  Create AGENTS.md\r\n  Update CLAUDE.md\r\nApply repository setup? [Y/n]"
+            ),
+            "{out}"
+        );
+        if should_write {
+            let instructions = read(&agents);
+            for text in [
+                "Prompt Space",
+                "Story cases",
+                "pdd draw",
+                "pdd lint",
+                "pdd test",
+                "pdd <PROMPT.md|STORY>",
+                "write zero implementation code until the user asks to move to Code Space",
+                "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker.",
+                "unless the person explicitly opts out",
+                "If the Interpreter is unavailable, help the person check",
+                "pdd request-access --status",
+                "Code Space",
+                "repo checks",
+                "$pdd",
+                "/pdd",
+            ] {
+                assert!(instructions.contains(text), "{instructions}");
+            }
+            assert_eq!(instructions.lines().count(), 6);
+            assert!(read(&claude).contains("\r\n"));
+            let (code, second, err) = text(&setup_with_terminal(
+                &nested,
+                &sb.env(&[]),
+                "EOF",
+                "",
+                &["setup", "--yes"],
+            ));
+            assert_eq!(code, Some(0), "{second}{err}");
+            assert!(!second.contains("Apply repository setup?"), "{second}");
+        } else {
+            assert!(!agents.exists(), "reply {reply:?} did not consent");
+            assert_eq!(read(&claude), "# Claude\r\n");
+        }
+        assert!(!nested.join("AGENTS.md").exists());
+    }
+}
+
+#[test]
+fn setup_skips_repository_offer_with_guards_even_when_yes_is_set() {
+    for (terminal, git, ci, flag) in [
+        (false, true, "", ""),
+        (true, true, "true", ""),
+        (true, true, "1", ""),
+        (true, true, "false", ""),
+        (true, true, "", "--update"),
+        (true, true, "", "--skip-repo"),
+        (true, false, "", ""),
+        (false, false, "", "--skip-repo"),
+    ] {
+        let sb = sandbox();
+        if git {
+            git_init(&sb.project, &sb);
+        }
+        let agents = sb.project.join("AGENTS.md");
+        write(&agents, "# Keep these instructions\r\n");
+        let entries = || {
+            let mut names: Vec<_> = fs::read_dir(&sb.project)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = entries();
+        let env = sb.env(&[("CI", ci)]);
+        let mut args = vec!["setup", "--yes"];
+        if !flag.is_empty() {
+            args.push(flag);
+        }
+        let output = if terminal {
+            setup_with_terminal(&sb.project, &env, "", "", &args)
+        } else {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_pdd"))
+                .args(&args)
+                .current_dir(&sb.project)
+                .env_clear()
+                .envs(&env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let (code, out, err) = text(&output);
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert_eq!(entries(), before);
+        assert_eq!(read(&agents), "# Keep these instructions\r\n", "{out}");
+        assert!(!out.contains("Apply repository setup?"), "{out}");
+        assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
+    }
+}
+
+#[test]
+fn setup_refuses_invalid_or_changed_preview_and_keeps_machine_setup() {
+    let sb = sandbox();
+    git_init(&sb.project, &sb);
+    let env = sb.env(&[]);
+    let agents = sb.project.join("AGENTS.md");
+    let claude = sb.project.join("CLAUDE.md");
+    write(&agents, "# Agents\n");
+    write(&claude, "<!-- pdd:end -->\n");
+    let args = ["setup", "--yes"];
+    let (code, out, err) = text(&setup_with_terminal(&sb.project, &env, "", "", &args));
+    let transcript = format!("{out}{err}");
+    assert_eq!(code, Some(1), "{transcript}");
+    assert!(
+        !transcript.contains("Apply repository setup?"),
+        "{transcript}"
+    );
+    assert!(transcript.contains("CLAUDE.md"), "{transcript}");
+    assert!(transcript.contains("Rerun: pdd init"), "{transcript}");
+    assert_eq!(read(&agents), "# Agents\n");
+    assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
+
+    fs::remove_file(&claude).unwrap();
+    let (code, out, err) = text(&setup_with_terminal(
+        &sb.project,
+        &env,
+        "",
+        &s(&agents),
+        &args,
+    ));
+    let transcript = format!("{out}{err}");
+    assert_eq!(code, Some(1), "{transcript}");
+    assert!(
+        transcript.contains("changed after the preview"),
+        "{transcript}"
+    );
+    assert_eq!(read(&agents), "Edited during preview\n");
+    assert!(!claude.exists());
+}
+
+#[test]
+fn setup_six_step_wizard_request_access_and_uninstall_e2e() {
+    let sb = sandbox();
+    fs::create_dir_all(sb.home.join(".codex")).unwrap();
+    write(&sb.home.join(".codex/config.toml"), "model = \"o3\"\n");
+    write(&sb.home.join(".local/state/pdd/lease.json"), "{}\n");
+    write(
+        &sb.home.join(
+            ".pdd/runtime-client/current/node_modules/@promptdriven/runtime-client/package.json",
+        ),
+        "{\"name\":\"@promptdriven/runtime-client\",\"version\":\"2.4.0\"}\n",
+    );
+    write(&sb.home.join(".claude/history.jsonl"), "{\"keep\":true}\n");
+
+    let env = sb.env(&[("PDD_RUNTIME_CLIENT_NO_INSTALL", "1")]);
+
+    // 1. 6-step setup wizard runs cleanly, reports Setup incomplete when gh/agents are missing,
+    //    omits the old CLI command dump, and never creates ghost ~/.claude.json or ~/.claude/skills.
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["setup", "--yes"]));
+    assert_eq!(code, Some(0), "{err}");
+    for needle in [
+        "Step 1/6 — Prerequisites",
+        "Step 2/6 — Prompt Interpreter access",
+        "Step 3/6 — Coding agents",
+        "Step 4/6 — PDD Cloud accounts",
+        "PDD Cloud accounts: available once Prompt Interpreter access is active",
+        "Step 5/6 — Skills, MCP & Prompt Space default",
+        "Step 6/6 — Next",
+        "Steps left, in order:",
+        "Sign in to GitHub: gh auth login",
+        "Request Prompt Interpreter access\n       Show the person the Terms of Service at https://promptdriven.ai/terms-of-service and ask them to agree.\n       Only after they say yes, run: pdd request-access --accept-terms --use-case personal\n",
+        "`pdd doctor` checks local setup anytime.",
+    ] {
+        assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
+    }
+    for forbidden in [
+        "needed for live previews",
+        "Two ways to work with PDD",
+        "pdd draw",
+        "pdd lint",
+        "pdd test",
+        "Done!",
+    ] {
+        assert!(
+            !out.contains(forbidden),
+            "unexpected {forbidden:?} in:\n{out}"
+        );
+    }
+    assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
+    assert!(sb.home.join(".agents/skills/autopilot/SKILL.md").is_file());
+    assert!(!sb.home.join(".claude/skills").exists());
+    assert!(!sb.home.join(".claude.json").exists());
+    assert!(read(&sb.home.join(".codex/config.toml")).contains("[mcp_servers.pdd]"));
+
+    // Seed a legacy auto-switch shell block after setup so we can prove non-allowlisted commands
+    // (`request-access`, `uninstall --dry-run`) NEVER silently rewrite `~/.zshrc`.
+    let zshrc_with_legacy = "export PATH=\"$HOME/bin:$PATH\"\n\n# >>> pdd accounts auto >>>\ncodex() { pdd-codex \"$@\"; }\n# <<< pdd accounts auto <<<\n";
+    write(&sb.home.join(".zshrc"), zshrc_with_legacy);
+
+    // 2. request-access rejects conflicting or non-interactive missing-consent args cleanly (exit 2)
+    //    WITHOUT silently mutating ~/.zshrc.
+    let (code, _, err) = text(&pdd(&sb.project, &env, &["request-access"]));
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(read(&sb.home.join(".zshrc")), zshrc_with_legacy);
+    let (code, _, err) = text(&pdd(
+        &sb.project,
+        &env,
+        &["request-access", "--status", "--wait"],
+    ));
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(read(&sb.home.join(".zshrc")), zshrc_with_legacy);
+
+    // 3. uninstall --dry-run previews without modifying anything (including ~/.zshrc!).
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["uninstall", "--dry-run"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Dry run: no files were changed"), "{out}");
+    assert!(out.contains("Legacy shell block:"), "{out}");
+    assert_eq!(read(&sb.home.join(".zshrc")), zshrc_with_legacy);
+    assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
+    assert!(sb.home.join(".local/state/pdd/lease.json").is_file());
+
+    // 4. uninstall without --yes fails safely in non-interactive mode (exit 2) without changing files.
+    let (code, _, err) = text(&pdd(&sb.project, &env, &["uninstall"]));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
+
+    // 5. uninstall --yes cleanly removes skills, MCP entry, runtime-client cache, state dir, and shell block.
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["uninstall", "--yes"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Removed:"), "{out}");
+    assert!(out.contains("npm uninstall -g @promptdriven/pdd"), "{out}");
+    assert!(!sb.home.join(".agents/skills/pdd").exists());
+    assert!(!sb.home.join(".claude/skills/pdd").exists());
+    assert!(!sb.home.join(".pdd/runtime-client").exists());
+    assert!(!sb.home.join(".local/state/pdd").exists());
+    assert!(!read(&sb.home.join(".codex/config.toml")).contains("[mcp_servers.pdd]"));
+    assert!(read(&sb.home.join(".codex/config.toml")).contains("model = \"o3\""));
+    assert!(!read(&sb.home.join(".zshrc")).contains("pdd accounts auto"));
+    assert!(read(&sb.home.join(".zshrc")).contains("export PATH"));
+    assert_eq!(
+        read(&sb.home.join(".claude/history.jsonl")),
+        "{\"keep\":true}\n"
+    );
+
+    // 6. Second uninstall run on an already-clean machine exits 0 cleanly even WITHOUT --yes!
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["uninstall"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Nothing left to remove"), "{out}");
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["uninstall", "--yes"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Nothing left to remove"), "{out}");
+}
+
+#[test]
+fn p0_3_derive_package_root_resolves_platform_package_and_handoff_runs_on_common_commands() {
+    // 1. Both hoisted and nested @promptdriven/pdd-<platform>/bin/pdd resolve to @promptdriven/pdd
+    //    even when PDD_PACKAGE_ROOT is absent (un-updated 0.1.68 MCP configs).
+    for hoisted in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let main_pkg = root.join("lib/node_modules/@promptdriven/pdd");
+        let plat_pkg = if hoisted {
+            root.join("lib/node_modules/@promptdriven/pdd-linux-arm64")
+        } else {
+            main_pkg.join("node_modules/@promptdriven/pdd-linux-arm64")
+        };
+        write(
+            &main_pkg.join("package.json"),
+            r#"{"name":"@promptdriven/pdd","version":"0.2.0"}"#,
+        );
+        write(
+            &plat_pkg.join("package.json"),
+            r#"{"name":"@promptdriven/pdd-linux-arm64","version":"0.2.0"}"#,
+        );
+        let plat_bin = plat_pkg.join("bin/pdd");
+        make_exec(&plat_bin, "#!/bin/sh\nexit 0\n");
+
+        let empty_env = BTreeMap::new();
+        let derived = pdd_cli::derive_package_root(&empty_env, Some(&plat_bin));
+        assert_eq!(
+            derived.as_deref(),
+            Some(main_pkg.as_path()),
+            "hoisted={hoisted}"
+        );
+    }
+
+    // 2. When a legacy 0.1.68 -> current handoff fingerprint exists (pdd-autopilot stamped
+    //    with current VERSION and autopilot missing), `pdd doctor` stays strictly read-only,
+    //    while common commands like `pdd autopilot` immediately complete the handoff.
+    let sb = sandbox();
+    let agents_skills = sb.home.join(".agents/skills");
+    write(
+        &agents_skills.join("pdd-autopilot/SKILL.md"),
+        &format!("---\nname: pdd-autopilot\nmetadata:\n  pdd-skills: {VERSION}\n---\nLegacy.\n"),
+    );
+    write(
+        &agents_skills.join("pdd-autopilot/.pdd-skill.json"),
+        &json!({"package": "pdd", "version": VERSION, "digest": "legacy"}).to_string(),
+    );
+    let env = sb.env(&[]);
+
+    // `pdd doctor` must stay strictly read-only and NOT mutate skills on disk.
+    let _doc = pdd(&sb.project, &env, &["doctor", "--json"]);
+    assert!(
+        agents_skills.join("pdd-autopilot").is_dir(),
+        "doctor must stay strictly read-only"
+    );
+    assert!(
+        !agents_skills.join("autopilot").exists(),
+        "doctor must not create autopilot skill"
+    );
+
+    // Running a common post-update command (`pdd autopilot`) completes the handoff cleanly.
+    let (code, _, err) = text(&pdd(&sb.project, &env, &["autopilot", "--json"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        agents_skills.join("autopilot/SKILL.md").is_file(),
+        "handoff must install /autopilot"
+    );
+    assert!(
+        !agents_skills.join("pdd-autopilot").exists(),
+        "handoff must remove retired pdd-autopilot"
+    );
+}
+
+#[test]
+fn doctor_counts_providers_from_local_accounts_state() {
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(
+        state.join("accounts-state.json"),
+        json!({
+            "version": 1,
+            "enrolled": true,
+            "providers": ["codex", "codex", "unsupported"],
+            "active": {
+                "codex": {"account_id": "fixture-codex"},
+                "claude": {"account_id": "fixture-claude"},
+                "agy": {"account_id": ""}
+            },
+            "cooling": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let env = [
+        ("HOME".into(), s(home.path())),
+        ("PDD_STATE_DIR".into(), s(&state)),
+        ("PATH".into(), s(home.path())),
+        ("PDD_NO_UPDATE_CHECK".into(), "1".into()),
+    ]
+    .into();
+    let output = pdd(home.path(), &env, &["doctor", "--json"]);
+    let report: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(report["checks"]["cloud_access"]["enrolled_accounts"], 2);
+}
+
+#[test]
+fn uninstall_recognizes_the_embedded_runner_bundle() {
+    let home = tempfile::tempdir().unwrap();
+    let env = [("HOME".into(), home.path().display().to_string())].into();
+    let runner = pdd_runtime::runners::materialize_embedded_runner(&env, "hosted-context.mjs")
+        .expect("materialize the actual runner bundle");
+    let bundle = runner.parent().unwrap();
+    let foreign = bundle.join("notes.txt");
+    fs::write(&foreign, "keep").unwrap();
+    let managed = fs::read_dir(bundle)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path != &foreign)
+        .collect::<Vec<_>>();
+    assert!(managed.contains(&runner));
+
+    let output = pdd(home.path(), &env, &["uninstall", "--yes"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(&foreign).unwrap(), "keep");
+    for path in managed {
+        assert!(!path.exists(), "retained managed runner {}", path.display());
+    }
 }

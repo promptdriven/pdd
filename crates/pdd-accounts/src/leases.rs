@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Layer 4: Cloud account leasing, pool login selection, and exhaustion/rotation reporting
 //! matching `src/accounts/cloud-leases.mjs`.
 
@@ -23,6 +25,98 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreferredUnavailableFallback {
+    pub label: String,
+    pub reason: Option<String>,
+}
+
+/// Returns true when a Cloud Accounts lease reply explicitly grants a
+/// paid extra-credits lease (`funding.tier == "paid_credits"` or
+/// `billing_mode == "paid_credits"`).
+pub fn is_paid_credits_lease_reply(reply: &Value) -> bool {
+    let billing_mode = reply
+        .get("billing_mode")
+        .or_else(|| reply.pointer("/lease/billing_mode"))
+        .and_then(Value::as_str);
+    if billing_mode == Some("paid_credits") {
+        return true;
+    }
+    let funding_tier = reply
+        .pointer("/funding/tier")
+        .or_else(|| reply.pointer("/lease/funding/tier"))
+        .and_then(Value::as_str);
+    funding_tier == Some("paid_credits")
+}
+
+/// Extract server-reported `preferred_unavailable_fallback` metadata from a
+/// lease reply when a preferred account could not be leased and Cloud
+/// auto-rotated to another seat.
+pub fn extract_preferred_unavailable_fallback(
+    reply: &Value,
+) -> Option<PreferredUnavailableFallback> {
+    let fb = reply
+        .get("preferred_unavailable_fallback")
+        .or_else(|| reply.pointer("/lease/preferred_unavailable_fallback"))
+        .and_then(Value::as_object)?;
+    let label = fb
+        .get("label")
+        .or_else(|| fb.get("account_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let reason = fb
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Some(PreferredUnavailableFallback { label, reason })
+}
+
+/// Format a sanitized single-line stderr notice for `preferred_unavailable_fallback`.
+pub fn format_preferred_unavailable_fallback_notice(
+    fallback: &PreferredUnavailableFallback,
+    actual_label: Option<&str>,
+) -> String {
+    let pref = crate::core::types::sanitize_status_text(Some(&fallback.label));
+    let pref = if pref.is_empty() { "?" } else { pref.as_str() };
+    let reason_raw = fallback
+        .reason
+        .as_deref()
+        .map(|r| crate::core::types::sanitize_status_text(Some(r)))
+        .filter(|s| !s.is_empty());
+    let reason_text = match reason_raw.as_deref() {
+        Some("cooling") => "cooling".to_string(),
+        Some("reauth_required") => "requiring sign-in".to_string(),
+        Some(other) => other.replace('_', " "),
+        None => "unavailable".to_string(),
+    };
+    let actual = crate::core::types::sanitize_status_text(actual_label);
+    let msg = if actual.is_empty() {
+        format!("Account \"{pref}\" is {reason_text}; auto-rotated to a ready seat.")
+    } else {
+        format!("Account \"{pref}\" is {reason_text}; auto-rotated to \"{actual}\".")
+    };
+    pdd_infra::redact::redact_secrets(&msg, &[])
+}
+
+/// Format a sanitized single-line stderr notice when a session launches on
+/// extra credits (`paid_credits`).
+pub fn format_paid_credits_launch_notice(actual_label: Option<&str>) -> String {
+    let actual = crate::core::types::sanitize_status_text(actual_label);
+    let label = if actual.is_empty() {
+        "your account"
+    } else {
+        actual.as_str()
+    };
+    let msg = format!(
+        "Using extra credits on \"{label}\" (will switch back to free quota automatically when available)."
+    );
+    pdd_infra::redact::redact_secrets(&msg, &[])
+}
+
 pub struct LeaseRequest<'a> {
     pub provider: &'a str,
     pub current_account_id: Option<Option<&'a str>>,
@@ -32,6 +126,9 @@ pub struct LeaseRequest<'a> {
     pub update_state: bool,
     pub auto_rotate: Option<bool>,
     pub allow_cooling: bool,
+    pub allow_paid_credits: Option<bool>,
+    pub requested_pool: Option<String>,
+    pub previous_lease_id: Option<String>,
     pub timeout_ms: i64,
     pub max_retries: Option<usize>,
     pub now_ms: Option<i64>,
@@ -48,9 +145,22 @@ impl<'a> LeaseRequest<'a> {
             update_state: true,
             auto_rotate: None,
             allow_cooling: false,
+            allow_paid_credits: None,
+            requested_pool: None,
+            previous_lease_id: None,
             timeout_ms: 15_000,
             max_retries: None,
             now_ms: None,
+        }
+    }
+    pub(crate) fn pinned(provider: &'a str, label: &'a str) -> Self {
+        Self {
+            current_account_id: Some(None),
+            preferred_label: Some(label),
+            auto_rotate: Some(false),
+            allow_cooling: true,
+            update_state: false,
+            ..Self::for_provider(provider)
         }
     }
 }
@@ -127,6 +237,8 @@ pub fn lease_cloud_account(
     let mut reply;
 
     let mut attempt = 0usize;
+    let mut omit_requested_pool = false;
+    let mut omit_previous_lease_id = false;
     loop {
         let remaining_ms = deadline_ms - now_epoch_ms();
         if remaining_ms <= 0 {
@@ -157,6 +269,41 @@ pub fn lease_cloud_account(
                 obj.insert("allow_cooling".to_string(), Value::Bool(true));
             }
         }
+        if let Some(allow_paid) = req.allow_paid_credits {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("allow_paid_credits".to_string(), Value::Bool(allow_paid));
+            }
+        }
+        if !omit_requested_pool {
+            if let Some(pool) = req
+                .requested_pool
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert(
+                        "requested_pool".to_string(),
+                        Value::String(pool.to_string()),
+                    );
+                }
+            }
+        }
+        if !omit_previous_lease_id {
+            if let Some(prev_id) = req
+                .previous_lease_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert(
+                        "previous_lease_id".to_string(),
+                        Value::String(prev_id.to_string()),
+                    );
+                }
+            }
+        }
 
         match cloud_accounts_request(
             "POST",
@@ -174,6 +321,34 @@ pub fn lease_cloud_account(
                 reply = val;
             }
             Err(err) => {
+                let rejected_extra = err.status() == 422
+                    && (deadline_ms - now_epoch_ms()) > 0
+                    && (err.message().contains("Extra inputs are not permitted")
+                        || err.message().contains("requested_pool")
+                        || err.message().contains("previous_lease_id"));
+                if rejected_extra {
+                    let mut retried = false;
+                    if !omit_previous_lease_id
+                        && req.previous_lease_id.is_some()
+                        && (err.message().contains("previous_lease_id")
+                            || err.message().contains("Extra inputs are not permitted"))
+                    {
+                        omit_previous_lease_id = true;
+                        retried = true;
+                    }
+                    if !omit_requested_pool
+                        && req.requested_pool.is_some()
+                        && (err.message().contains("requested_pool")
+                            || (!retried
+                                && err.message().contains("Extra inputs are not permitted")))
+                    {
+                        omit_requested_pool = true;
+                        retried = true;
+                    }
+                    if retried {
+                        continue;
+                    }
+                }
                 if attempt < max_reauth_skips
                     && is_reauth_required_error(&err)
                     && (deadline_ms - now_epoch_ms()) > 0
@@ -440,6 +615,9 @@ pub fn select_cloud_pool_login(opts: &SelectCloudPoolOptions<'_>) -> CloudPoolSe
                 update_state: true,
                 auto_rotate: None,
                 allow_cooling: false,
+                allow_paid_credits: if opts.allow_credits { Some(true) } else { None },
+                requested_pool: None,
+                previous_lease_id: None,
                 timeout_ms: opts.timeout_ms,
                 max_retries: None,
                 now_ms: opts.now_ms,
@@ -524,9 +702,13 @@ pub fn select_cloud_pool_login(opts: &SelectCloudPoolOptions<'_>) -> CloudPoolSe
                 continue;
             }
 
+            let is_paid_credits = is_paid_credits_lease_reply(&reply);
+
             let five_h = acc.get("five_hour_used_percent").and_then(Value::as_f64);
             let seven_d = acc.get("weekly_used_percent").and_then(Value::as_f64);
-            if five_h.is_some_and(|v| v >= 100.0) || seven_d.is_some_and(|v| v >= 100.0) {
+            if !is_paid_credits
+                && (five_h.is_some_and(|v| v >= 100.0) || seven_d.is_some_and(|v| v >= 100.0))
+            {
                 let rep = json!({
                     "five_hour_used_percent": five_h,
                     "five_hour_reset_at": acc.get("five_hour_reset_at"),
@@ -539,7 +721,8 @@ pub fn select_cloud_pool_login(opts: &SelectCloudPoolOptions<'_>) -> CloudPoolSe
                 continue;
             }
 
-            if provider == "codex"
+            if !is_paid_credits
+                && provider == "codex"
                 && opts.probe_codex_limits
                 && lease.get("delivery_mode").and_then(Value::as_str) != Some("gateway_grant")
             {
@@ -719,4 +902,119 @@ pub fn exhaust_cloud_pool_login(opts: &ExhaustCloudPoolOptions<'_>) -> CloudPool
         timeout_ms: 15_000,
         now_ms: Some(now),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    #[test]
+    fn lease_cloud_account_retries_without_previous_lease_id_on_legacy_422() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen);
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 2048];
+                let mut content_len = 0usize;
+                let mut header_end = None;
+                loop {
+                    let n = sock.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if raw.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap();
+                let body: Value =
+                    serde_json::from_slice(&raw[he..he + content_len]).unwrap_or(Value::Null);
+                let has_prev = body.get("previous_lease_id").is_some();
+                seen_bg.lock().unwrap().push(body);
+                if has_prev {
+                    let resp = json!({
+                        "detail": [{
+                            "type": "extra_forbidden",
+                            "loc": ["body", "previous_lease_id"],
+                            "msg": "Extra inputs are not permitted"
+                        }]
+                    })
+                    .to_string();
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    );
+                } else {
+                    let resp = json!({
+                        "state": "leased",
+                        "account": {"account_id": "acc_b", "provider": "agy", "label": "b"},
+                        "lease": {
+                            "lease_id": "lse_new_2",
+                            "delivery_mode": "gateway_grant",
+                            "gateway_bearer_token": "pddg_tok_2",
+                            "agy_gateway_url": "http://127.0.0.1/v1/agy-gateway/lse_new_2",
+                            "expires_at": "2099-01-01T00:00:00Z"
+                        }
+                    })
+                    .to_string();
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    );
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let env = BTreeMap::from([
+            ("HOME".into(), tmp.path().display().to_string()),
+            ("PDD_STATE_DIR".into(), tmp.path().display().to_string()),
+            ("PDD_ACCOUNTS_URL".into(), origin),
+            ("PDD_TOKEN".into(), "fixture-tok".into()),
+        ]);
+        let mut req = LeaseRequest::for_provider("agy");
+        req.requested_pool = Some("gemini".into());
+        req.previous_lease_id = Some("lse_old_1".into());
+        req.update_state = false;
+        req.max_retries = Some(0);
+
+        let reply = lease_cloud_account(&req, tmp.path(), &env).unwrap();
+        server.join().unwrap();
+        assert_eq!(reply["state"], "leased");
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["previous_lease_id"], "lse_old_1");
+        assert_eq!(calls[0]["requested_pool"], "gemini");
+        assert!(calls[1].get("previous_lease_id").is_none());
+        assert_eq!(calls[1]["requested_pool"], "gemini");
+    }
 }

@@ -24,6 +24,16 @@ export function toPep440Version(version) {
   return `${base}${l.startsWith('a') ? 'a' : l.startsWith('b') ? 'b' : 'rc'}${num}`;
 }
 
+/** Select npm dist-tag matching .github/workflows/release.yml. */
+export function npmDistTagForVersion(version) {
+  const raw = String(version).trim().toLowerCase();
+  if (!raw.includes('-')) return 'latest';
+  if (/-rc(?:\.|\d|$)/.test(raw)) return 'next';
+  if (/-beta(?:\.|\d|$)/.test(raw)) return 'beta';
+  if (/-alpha(?:\.|\d|$)/.test(raw)) return 'alpha';
+  return 'alpha';
+}
+
 export function readPyprojectField(pyprojectText, fieldName) {
   const lines = String(pyprojectText).split(/\r?\n/);
   const pattern = new RegExp(`^${fieldName}\\s*=\\s*"([^"]+)"\\s*(?:#.*)?$`);
@@ -127,6 +137,30 @@ export function readSkillFrontmatterVersion(skillText) {
   return match ? match[1] : null;
 }
 
+/** Bundled skills whose `pdd-skills:` frontmatter follows package.json. */
+export const BUNDLED_SKILL_NAMES = ['pdd', 'autopilot'];
+const RUST_SKILLS_DIR = join('crates', 'pdd-setup', 'assets', 'skills');
+
+/** Existing SKILL.md paths (relative to root) under `skills/` or the Rust setup assets. */
+export function bundledSkillPaths(root, { source = true, rust = true } = {}) {
+  return BUNDLED_SKILL_NAMES.flatMap(name => [
+    ...(source ? [join('skills', name, 'SKILL.md')] : []),
+    ...(rust ? [join(RUST_SKILLS_DIR, name, 'SKILL.md')] : []),
+  ]).filter(rel => existsSync(join(root, rel)));
+}
+
+function setSkillVersions(root, version, which) {
+  const updated = [];
+  for (const rel of bundledSkillPaths(root, which)) {
+    const rawSkill = readFileSync(join(root, rel), 'utf8');
+    if (/^(\s*pdd-skills:\s*).+$/m.test(rawSkill)) {
+      writeFileSync(join(root, rel), rawSkill.replace(/^(\s*pdd-skills:\s*).+$/m, `$1${version}`));
+      updated.push(rel);
+    }
+  }
+  return updated;
+}
+
 function syncRustWorkspaceFiles({ root, version }) {
   const updated = [];
   const cargoPath = join(root, 'Cargo.toml');
@@ -193,14 +227,7 @@ function syncRustWorkspaceFiles({ root, version }) {
     }
   }
 
-  const rustSkillPath = join(root, 'crates', 'pdd-setup', 'assets', 'skills', 'pdd', 'SKILL.md');
-  if (existsSync(rustSkillPath)) {
-    const rawSkill = readFileSync(rustSkillPath, 'utf8');
-    if (/^(\s*pdd-skills:\s*).+$/m.test(rawSkill)) {
-      writeFileSync(rustSkillPath, rawSkill.replace(/^(\s*pdd-skills:\s*).+$/m, `$1${version}`));
-      updated.push('crates/pdd-setup/assets/skills/pdd/SKILL.md');
-    }
-  }
+  updated.push(...setSkillVersions(root, version, { source: false, rust: true }));
 
   return updated;
 }
@@ -210,7 +237,7 @@ export function checkVersionParity({ root = DEFAULT_ROOT, tag = null } = {}) {
   const pyprojectPath = join(root, 'python', 'pyproject.toml');
   const pyInitPath = join(root, 'python', 'pdd_cli', '__init__.py');
   const cargoPath = join(root, 'Cargo.toml');
-  const rustSkillPath = join(root, 'crates', 'pdd-setup', 'assets', 'skills', 'pdd', 'SKILL.md');
+  const rustSkillPath = join(root, RUST_SKILLS_DIR, 'pdd', 'SKILL.md');
 
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
   const npmVersion = pkg.version;
@@ -233,8 +260,13 @@ export function checkVersionParity({ root = DEFAULT_ROOT, tag = null } = {}) {
   if (existsSync(cargoPath) && cargoVersion !== npmVersion) {
     problems.push(`Cargo.toml [workspace.package] version (${cargoVersion ?? 'missing'}) != package.json version (${npmVersion}).`);
   }
-  if (existsSync(rustSkillPath) && rustSkillVersion !== npmVersion) {
-    problems.push(`crates/pdd-setup/assets/skills/pdd/SKILL.md pdd-skills (${rustSkillVersion ?? 'missing'}) != package.json version (${npmVersion}).`);
+  const skillVersions = {};
+  for (const rel of bundledSkillPaths(root)) {
+    const skillVersion = readSkillFrontmatterVersion(readFileSync(join(root, rel), 'utf8'));
+    skillVersions[rel] = skillVersion;
+    if (skillVersion !== npmVersion) {
+      problems.push(`${rel} pdd-skills (${skillVersion ?? 'missing'}) != package.json version (${npmVersion}).`);
+    }
   }
   if (tag !== null && tag !== undefined && String(tag).trim() !== '') {
     const tagVersion = normalizeReleaseTag(tag);
@@ -253,6 +285,7 @@ export function checkVersionParity({ root = DEFAULT_ROOT, tag = null } = {}) {
     pyInitVersion,
     cargoVersion,
     rustSkillVersion,
+    skillVersions,
     tagVersion: tag ? normalizeReleaseTag(tag) : null,
     problems,
   };
@@ -299,6 +332,7 @@ export function syncPypiVersion({ root = DEFAULT_ROOT } = {}) {
   writeFileSync(pyInitPath, updatedInit);
 
   syncRustWorkspaceFiles({ root, version });
+  setSkillVersions(root, version, { source: true, rust: false });
 
   return pyVersion;
 }
@@ -333,17 +367,8 @@ export function setReleaseVersion({ root = DEFAULT_ROOT, version } = {}) {
 
   const pyVersion = syncPypiVersion({ root });
   updatedFiles.push('python/pyproject.toml', 'python/pdd_cli/__init__.py');
-  for (const rel of ['Cargo.toml', 'Cargo.lock', 'crates/pdd-setup/assets/skills/pdd/SKILL.md']) {
+  for (const rel of ['Cargo.toml', 'Cargo.lock', ...bundledSkillPaths(root, { source: false, rust: true }), ...bundledSkillPaths(root, { source: true, rust: false })]) {
     if (existsSync(join(root, rel))) updatedFiles.push(rel);
-  }
-
-  const skillPath = join(root, 'skills', 'pdd', 'SKILL.md');
-  if (existsSync(skillPath)) {
-    const rawSkill = readFileSync(skillPath, 'utf8');
-    if (/^(\s*pdd-skills:\s*).+$/m.test(rawSkill)) {
-      writeFileSync(skillPath, rawSkill.replace(/^(\s*pdd-skills:\s*).+$/m, `$1${next}`));
-      updatedFiles.push('skills/pdd/SKILL.md');
-    }
   }
 
   return { version: next, pyVersion, updatedFiles };

@@ -3,6 +3,25 @@
 //! `test/pdd-agy.test.mjs`, and the `accounts codex` part of `test/cli-surface-e2e.test.mjs`).
 //! Every test uses a loopback fake PDD Cloud and fake tool scripts; never the real cloud.
 
+#[path = "parity/accounts/account_replacement.rs"]
+mod account_replacement;
+
+#[path = "parity/accounts/accounts_reauth.rs"]
+mod accounts_reauth;
+
+#[cfg(unix)]
+#[path = "parity/accounts/wrapper_flag_ordering_hint.rs"]
+mod wrapper_flag_ordering_hint;
+
+#[path = "parity/accounts/accounts_verify.rs"]
+mod accounts_verify;
+
+#[path = "parity/codex_import_scrub.rs"]
+mod codex_import_scrub;
+
+#[path = "parity/mock_lint.rs"]
+mod mock_lint;
+
 use pdd_accounts::core::pty::PtyHandle;
 use pdd_cli::parse_argv;
 use regex::Regex;
@@ -30,7 +49,7 @@ struct Req {
     body: Value,
 }
 
-type Handler = dyn Fn(&Req, &str) -> (u16, Value) + Send + Sync;
+type Handler = dyn Fn(&Req, &str) -> (u16, Value, String) + Send + Sync;
 
 /// Loopback fake PDD Cloud. Each connection is handled on its own thread.
 struct FakeCloud {
@@ -40,6 +59,15 @@ struct FakeCloud {
 
 impl FakeCloud {
     fn start(handler: impl Fn(&Req, &str) -> (u16, Value) + Send + Sync + 'static) -> Self {
+        Self::start_with_headers(move |req, origin| {
+            let (status, body) = handler(req, origin);
+            (status, body, String::new())
+        })
+    }
+
+    fn start_with_headers(
+        handler: impl Fn(&Req, &str) -> (u16, Value, String) + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -86,11 +114,11 @@ fn serve(mut stream: TcpStream, reqs: &Mutex<Vec<Req>>, handler: &Handler, origi
     let body = serde_json::from_slice(&buf).unwrap_or(Value::Null);
     let req = Req { method, path, body };
     reqs.lock().unwrap().push(req.clone());
-    let (status, payload) = handler(&req, origin);
+    let (status, payload, headers) = handler(&req, origin);
     let text = payload.to_string();
     let _ = write!(
         stream,
-        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{text}",
         text.len()
     );
     let _ = stream.flush();
@@ -253,6 +281,10 @@ impl TableFixture {
                 (501, json!({}))
             }
         });
+        Self::with_cloud(cloud)
+    }
+
+    fn with_cloud(cloud: FakeCloud) -> Self {
         let root = tempdir().unwrap();
         let state = root.path().join("state");
         fs::create_dir_all(&state).unwrap();
@@ -313,10 +345,36 @@ fn iso_re() -> Regex {
     Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}").unwrap()
 }
 
+/// The `--json` payload without the clock-dependent check-age fields, which must all be present.
+fn without_check_ages(mut payload: Value) -> Value {
+    for account in payload["accounts"].as_array_mut().unwrap() {
+        let obj = account.as_object_mut().unwrap();
+        for key in [
+            "quota_checked_at",
+            "quota_age_seconds",
+            "signin_verified_at",
+            "signin_age_seconds",
+            "stale",
+        ] {
+            assert!(obj.remove(key).is_some(), "{key}");
+        }
+    }
+    payload
+}
+
+/// A table row without its trailing `CHECKED` cell.
+fn before_checked(line: &str) -> &str {
+    line.rsplit_once("  quota ")
+        .map_or(line, |(head, _)| head)
+        .trim_end()
+}
+
+/// The row for `label`, without its trailing `CHECKED` cell.
 fn row<'a>(lines: &[&'a str], label: &str) -> &'a str {
     lines
         .iter()
         .find(|l| l.trim_start().starts_with(label))
+        .map(|l| before_checked(l))
         .unwrap_or_else(|| panic!("no row for {label}"))
 }
 
@@ -369,41 +427,37 @@ fn accounts_table_groups_sorts_masks_stale_values_and_uses_local_time() {
     let dash = lines.iter().position(|l| *l == "-").unwrap();
     assert_match(lines[dash + 1], r"^  malformed-seat\s+you\s+");
 
-    // Shared seat: owner, quota left and the reset time in local time.
+    // Shared seat: owner, quota left, reset time in local time, then RC EXPIRES, CREDITS and INTERPRETER.
+    assert!(
+        lines[0].contains("RC EXPIRES  CREDITS  INTERPRETER"),
+        "{}",
+        lines[0]
+    );
     assert_match(
         row(&lines, "fast-cx"),
-        r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—$",
+        r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—\s+—\s+off$",
     );
-    // A seat that needs sign-in hides stale quota and points at a numbered fix.
+    // A seat that needs sign-in hides stale quota and shows plain "sign in" with no footnote number.
     assert_match(
         row(&lines, "sign-in-cx"),
-        r"you\s+—\s+—\s+—\s+\S+\s+\S+\s+\(1\)\s+—\s+—$",
+        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—\s+—\s+off$",
     );
-    assert_match(
-        &output,
-        r"(?m)^\(1\) .*\bpdd accounts add --provider codex --label sign-in-cx --replace$",
+    assert!(!Regex::new(r"(?m)^\(\d+\) ").unwrap().is_match(&output));
+    assert!(!Regex::new(r"(?m)^(?:Codex|Claude|Antigravity): ")
+        .unwrap()
+        .is_match(&output));
+    let hint = lines
+        .iter()
+        .find(|l| l.starts_with("Re-sign in your "))
+        .expect("owned re-sign-in hint");
+    assert_eq!(
+        *hint,
+        "Re-sign in your seats (codex: sign-in-cx; agy: legacy+label, missing-label): pdd accounts add --provider <provider> --label <label> --replace"
     );
-    assert_match(
-        &output,
-        r"(?m)^\(2\) .*teammate.*native pdd.*\bpdd accounts add --provider agy --label agy-sign-in --replace$",
-    );
+    assert!(!hint.contains("agy-sign-in"));
     assert!(!Regex::new(r"--label (?:legacy[-+]label|missing-label)")
         .unwrap()
         .is_match(&output));
-    let numbered = Regex::new(r"^\([34]\) ").unwrap();
-    assert_eq!(lines.iter().filter(|l| numbered.is_match(l)).count(), 2);
-
-    // Codex summary: counts, then the next cooling seat to come back and when.
-    let summary = lines.iter().find(|l| l.starts_with("Codex:")).unwrap();
-    let (counts, next) = summary.split_once('.').unwrap();
-    let nums: Vec<u32> = Regex::new(r"\b\d+\b")
-        .unwrap()
-        .find_iter(counts)
-        .map(|m| m.as_str().parse().unwrap())
-        .collect();
-    assert_eq!(nums, [3, 3, 1, 1]);
-    assert_match(next, r"\bcool-soon\b");
-    assert_match(next, r"Wed 12/09 12:00");
 
     assert_match(&output, r"\* default-cx\s+you\s+20%\s+19%");
     assert_match(row(&lines, "claude-cx"), r"ready$");
@@ -442,6 +496,142 @@ fn you_order(output: &str) -> Vec<String> {
 }
 
 #[test]
+fn accounts_list_shows_antigravity_model_group_quotas() {
+    let record = seat(
+        "seat-a",
+        json!({
+            "provider": "agy",
+            "five_hour_used_percent": 72.85, "weekly_used_percent": 36.43,
+            "five_hour_reset_at": "2026-12-08T05:49:56Z",
+            "weekly_reset_at": "2026-12-15T00:49:56Z",
+            "last_refresh_at": "2026-12-08T01:00:00Z",
+            "access_token_expires_at": "2099-01-01T02:00:00Z",
+            "quota_as_of": "2026-12-08T03:00:00Z",
+            "agy_quota_groups": [
+                { "name": "Gemini Models", "buckets": [
+                    { "window": "weekly", "reset_time": "2026-12-15T00:50:47Z", "remaining_percent": 92.38916 },
+                    { "window": "5h", "reset_time": "2026-12-08T05:50:47Z", "remaining_percent": 69.859576 }
+                ] },
+                { "name": "Claude and GPT models", "buckets": [
+                    { "window": "weekly", "reset_time": "2026-12-15T00:49:56Z", "remaining_percent": 63.57311 },
+                    { "window": "5h", "reset_time": "2026-12-08T05:49:56Z", "remaining_percent": 27.146223 }
+                ] }
+            ]
+        }),
+    );
+    let fx = TableFixture::new(vec![record.clone()]);
+    let compact = fx.invoke(&["accounts", "list"], &[]);
+    assert!(!compact.contains("INTERPRETER"), "{compact}");
+    let lines: Vec<_> = compact.lines().collect();
+    let gemini = row(&lines, "Gemini");
+    let claude = row(&lines, "Claude/GPT");
+    assert_match(gemini, r"^ {4}Gemini\s+70%\s+92%\s+Mon 12/14 16:50$");
+    assert_match(claude, r"^ {4}Claude/GPT\s+27%\s+64%\s+Mon 12/14 16:49$");
+    let main = row(&lines, "seat-a");
+    assert_match(main, r"^  seat-a\s+you\s+ready$");
+    let index = lines
+        .iter()
+        .position(|line| line.starts_with(main))
+        .unwrap();
+    assert_eq!(&lines[index + 1..index + 3], &[gemini, claude]);
+    let columns: Vec<_> = lines[0].match_indices("WEEK").map(|(i, _)| i).collect();
+    for line in [gemini, claude] {
+        assert_eq!(line.find('%'), lines[0].find("5H").map(|i| i + 1));
+        assert_eq!(line.rfind('%'), Some(columns[0] + 3));
+        assert_eq!(line.find("Mon"), Some(columns[1]));
+    }
+    assert!(lines[..index + 3]
+        .iter()
+        .all(|line| line.chars().count() <= 100));
+    assert!(!lines.iter().any(|line| line.starts_with("Antigravity:")));
+
+    let colored = run_on_pty(&["accounts", "list"], &fx.cwd, &fx.env);
+    for (value, color) in [("70%", 32), ("92%", 32), ("27%", 33), ("64%", 32)] {
+        assert!(colored.contains(&format!("\x1b[{color}m{value}\x1b[0m")));
+    }
+    assert_eq!(ansi_re().replace_all(&colored, ""), compact);
+
+    let json_text = fx.invoke(&["accounts", "list", "--json"], &[]);
+    let payload: Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(
+        payload["accounts"][0]["quota_checked_at"],
+        "2026-12-08T03:00:00.000Z"
+    );
+    let payload = without_check_ages(payload);
+    let mut expected = record;
+    expected["interpreter_enabled"] = json!(false);
+    expected["access_token_expires_at"] = json!("[redacted]");
+    expected["five_hour_left_percent"] = json!(27);
+    expected["weekly_left_percent"] = json!(64);
+    assert_eq!(payload["accounts"], json!([expected]));
+    fx.assert_only_refresh_gets(3);
+}
+
+#[test]
+fn accounts_list_falls_back_and_masks_antigravity_group_quotas() {
+    let fallback = json!({
+        "provider": "agy", "five_hour_used_percent": 72.85, "weekly_used_percent": 36.43,
+        "weekly_reset_at": "2026-12-15T00:49:56Z", "five_hour_reset_at": "2026-12-08T05:49:56Z"
+    });
+    let mut records = vec![seat("seat-a", fallback.clone())];
+    for (label, groups) in [
+        ("seat-b", Value::Null),
+        ("seat-c", json!([])),
+        ("seat-d", json!({ "name": "Gemini Models" })),
+        (
+            "seat-e",
+            json!([false, { "name": 42 }, { "name": " \n\t\x1b[31m" }]),
+        ),
+    ] {
+        let mut fields = fallback.clone();
+        fields["agy_quota_groups"] = groups;
+        records.push(seat(label, fields));
+    }
+    let mut masked = fallback.clone();
+    masked["state"] = json!("reauth_required");
+    masked["agy_quota_groups"] = json!([{ "name": "Gemini Models", "buckets": [
+        { "window": "5h", "remaining_percent": 99, "reset_time": "2026-12-08T07:00:00Z" }
+    ] }]);
+    records.push(seat("seat-f", masked));
+    let fx = TableFixture::new(records);
+    let table = fx.invoke(&["accounts", "list"], &[]);
+    let lines: Vec<_> = table.lines().collect();
+    for label in ["seat-a", "seat-b", "seat-c", "seat-d", "seat-e"] {
+        assert_match(
+            row(&lines, label),
+            r"you\s+27%\s+64%\s+Mon 12/14 16:49\s+ready$",
+        );
+    }
+    assert_match(row(&lines, "seat-f"), r"you\s+—\s+—\s+—\s+sign in$");
+    assert!(!lines.iter().any(|line| line.starts_with("    ")));
+    assert!(!lines.iter().any(|line| line.starts_with("Antigravity:")));
+    assert!(lines.contains(
+        &"Re-sign in your seat (seat-f): pdd accounts add --provider agy --label seat-f --replace"
+    ));
+    fx.assert_only_refresh_gets(1);
+}
+
+#[test]
+fn accounts_list_sanitizes_future_group_names_before_coloring() {
+    let fx = TableFixture::new(vec![seat(
+        "seat-a",
+        json!({ "provider": "agy", "agy_quota_groups": [
+            { "name": "\x1b[31mPreview\x1b[0m\r\n\tModels Authorization: Bearer ghp_SYNTHETIC_FIXTURE",
+              "buckets": [{ "window": "5_HOUR", "remaining_percent": 12 }] }
+        ] }),
+    )]);
+    let colored = run_on_pty(&["accounts", "list"], &fx.cwd, &fx.env);
+    let lines: Vec<_> = colored.lines().collect();
+    let group = row(&lines, "Preview Models Authorization=[redacted]");
+    assert_match(
+        group,
+        r"^ {4}Preview Models Authorization=\[redacted\]\s+\x1b\[31m12%\x1b\[0m\s+—\s+—$",
+    );
+    assert!(!colored.contains("SYNTHETIC_FIXTURE"));
+    fx.assert_only_refresh_gets(1);
+}
+
+#[test]
 fn accounts_table_distinguishes_unknown_and_observed_quota() {
     let observed = "2026-12-08T20:12:34Z";
     let fx = TableFixture::new(vec![
@@ -476,10 +666,10 @@ fn accounts_table_distinguishes_unknown_and_observed_quota() {
     assert_eq!(
         you_order(&compact)[..5],
         [
-            "untimed",
             "reset-only",
-            "refreshed",
             "other-window",
+            "untimed",
+            "refreshed",
             "observed"
         ]
     );
@@ -495,43 +685,38 @@ fn accounts_table_distinguishes_unknown_and_observed_quota() {
     }
     assert!(!iso_re().is_match(&compact));
 
-    let wide = fx.invoke(&["accounts", "--wide"], &[]);
-    assert!(wide.contains("QUOTA AS OF"));
-    let w = you_rows(&wide);
-    assert_eq!(w["observed"].last().unwrap(), "2026-12-08T20:12:34.000Z");
-    assert_eq!(
-        w["refreshed"][w["refreshed"].len() - 3],
-        "2017-01-01T00:00:00.000Z"
-    );
-    for label in ["untimed", "refreshed", "other-window", "masked"] {
-        assert_eq!(w[label].last().unwrap(), "—", "{label}");
-    }
-
     let json: Value = serde_json::from_str(&fx.invoke(&["accounts", "--json"], &[])).unwrap();
     assert_eq!(json["accounts"][0]["weekly_left_percent"], 100);
     assert_eq!(json["accounts"][2]["quota_as_of"], observed);
-    fx.assert_only_refresh_gets(3);
+    fx.assert_only_refresh_gets(2);
 }
 
 #[test]
-fn accounts_wide_timing_json_contract_and_terminal_color() {
+fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
     let records = default_seats();
     let fx = TableFixture::new(records.clone());
-    let wide = fx.invoke(&["accounts", "list", "--wide"], &[]);
-    let wide_lines: Vec<&str> = wide.lines().collect();
-    assert_match(
-        row(&wide_lines, "fast-cx"),
-        r"2026-12-10T20:19:00.*2026-12-09T16:15:48.*2026-12-08T20:12:34.*2026-12-15T20:11:22",
-    );
-    assert!(!Regex::new(r"2001-01-0[12]T12:34:56")
-        .unwrap()
-        .is_match(&wide));
+
+    for args in [
+        &["accounts", "--wide"][..],
+        &["accounts", "list", "--wide"][..],
+    ] {
+        let out = run(args, &fx.cwd, &fx.env);
+        assert_eq!(out.code, 2, "expected exit 2 when --wide is passed");
+        assert!(
+            out.stderr.contains("--wide"),
+            "expected --wide in error stderr"
+        );
+    }
 
     let json_text = fx.invoke(&["accounts", "--json"], &[]);
     let payload: Value = serde_json::from_str(&json_text).unwrap();
     let mut keys: Vec<&String> = payload.as_object().unwrap().keys().collect();
     keys.sort();
-    assert_eq!(keys, ["accounts", "active", "pending_invites"]);
+    assert_eq!(
+        keys,
+        ["accounts", "active", "list_source", "pending_invites"]
+    );
+    assert_eq!(payload["list_source"], "live");
     let left: [(Option<i64>, Option<i64>); 15] = [
         (None, None),
         (None, None),
@@ -554,6 +739,7 @@ fn accounts_wide_timing_json_contract_and_terminal_color() {
         .zip(left)
         .map(|(record, (five, week))| {
             let mut r = record.clone();
+            r["interpreter_enabled"] = json!(false);
             // The native CLI never prints the token expiry; it stays a redacted marker.
             if r.get("access_token_expires_at").is_some() {
                 r["access_token_expires_at"] = json!("[redacted]");
@@ -563,11 +749,19 @@ fn accounts_wide_timing_json_contract_and_terminal_color() {
             r
         })
         .collect();
+    // The check-age fields depend on the clock: check them, then compare the rest.
+    let sign_in = &payload["accounts"][2];
+    assert_eq!(sign_in["signin_verified_at"], "2001-01-01T12:34:56.000Z");
+    assert_eq!(sign_in["stale"], true);
+    assert_eq!(payload["accounts"][0]["quota_checked_at"], Value::Null);
+    assert_eq!(payload["accounts"][0]["stale"], false);
+    let payload = without_check_ages(payload);
     assert_eq!(payload["accounts"], Value::Array(expected));
     assert_eq!(payload["pending_invites"], pending_invites());
     assert_eq!(payload["active"]["codex"]["account_id"], "default-cx");
-    assert_eq!(json_text, fx.invoke(&["accounts", "list", "--json"], &[]));
-    assert_eq!(json_text, fx.invoke(&["accounts", "--wide", "--json"], &[]));
+    let again: Value =
+        serde_json::from_str(&fx.invoke(&["accounts", "list", "--json"], &[])).unwrap();
+    assert_eq!(payload, without_check_ages(again));
 
     let colored = run_on_pty(&["accounts"], &fx.cwd, &fx.env);
     for (value, color) in [
@@ -589,7 +783,7 @@ fn accounts_wide_timing_json_contract_and_terminal_color() {
     let plain = run_on_pty(&["accounts"], &fx.cwd, &no_color_env);
     assert!(!ansi_re().is_match(&plain));
     assert_eq!(ansi_re().replace_all(&colored, ""), plain);
-    fx.assert_only_refresh_gets(6);
+    fx.assert_only_refresh_gets(4);
 }
 
 // ---------------------------------------------------------------------------
@@ -795,6 +989,82 @@ fn cloud_tool_subcommands_pass_every_token_and_pin_leases() {
 }
 
 #[test]
+fn pdd_claude_subcommand_emits_effort_provenance_and_respects_preserve_json() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let fake_claude = root.path().join("fake-claude");
+    write_exec(
+        &fake_claude,
+        r#"#!/bin/sh
+test "$1" = --settings && test -f "$2" || exit 20
+shift 2
+test "$*" = '--effort max --output-format json -p hi' || exit 21
+printf '{"result":"ok"}\n'
+"#,
+    );
+    let cloud = lease_cloud();
+    let env = env_map(&[
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("HOME", home.display().to_string()),
+        (
+            "PDD_STATE_DIR",
+            root.path().join("state").display().to_string(),
+        ),
+        ("PDD_CLAUDE_BIN", fake_claude.display().to_string()),
+        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+        ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+        ("PDD_TOKEN", "synthetic-fixture-auth".to_string()),
+    ]);
+
+    let args = [
+        "claude",
+        "--effort",
+        "max",
+        "--output-format",
+        "json",
+        "-p",
+        "hi",
+    ];
+    // Default --output-format json preserves stock stdout byte-for-byte without mutating JSON.
+    let default_out = run(&args, root.path(), &env);
+    assert_eq!(default_out.code, 0, "stderr: {}", default_out.stderr);
+    assert!(
+        default_out.stderr.is_empty(),
+        "stderr: {}",
+        default_out.stderr
+    );
+    assert_eq!(default_out.stdout, "{\"result\":\"ok\"}\n");
+
+    // Explicit opt-in PDD_CLAUDE_INJECT_EFFORT_JSON=1 injects pdd_effort on -p --output-format json.
+    let mut opt_in_env = env.clone();
+    opt_in_env.insert("PDD_CLAUDE_INJECT_EFFORT_JSON".into(), "1".into());
+    let out = run(&args, root.path(), &opt_in_env);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(out.stderr.is_empty(), "stderr: {}", out.stderr);
+    let parsed: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(parsed["result"], json!("ok"));
+    assert_eq!(
+        parsed["pdd_effort"],
+        json!({ "requested_effort": "max", "source": "flag" })
+    );
+
+    let mut preserve_env = opt_in_env;
+    preserve_env.insert("PDD_CLAUDE_PRESERVE_JSON".into(), "1".into());
+    let preserved = run(&args, root.path(), &preserve_env);
+    assert_eq!(preserved.code, 0, "stderr: {}", preserved.stderr);
+    assert!(preserved.stderr.is_empty(), "stderr: {}", preserved.stderr);
+    assert_eq!(preserved.stdout, "{\"result\":\"ok\"}\n");
+
+    let releases = cloud
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/release"))
+        .count();
+    assert_eq!(releases, 3);
+}
+
+#[test]
 fn tool_routes_keep_every_token_while_accounts_codex_keeps_its_protocol() {
     let samples = [
         "--",
@@ -946,4 +1216,762 @@ fn automatic_lint_provider_skips_an_enrolled_agy() {
         let pack: Value = serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(pack["provider"], want, "tools on PATH: {tools:?}");
     }
+}
+
+#[test]
+fn accounts_use_agy_emits_shell_quoted_command_and_help_surfaces_agy_selection() {
+    // 1. `pdd accounts --help` and `pdd accounts use --help` surface `pdd agy --account LABEL [AGY_ARGS...]`.
+    let help_root = tempdir().unwrap();
+    let help_env = env_map(&[
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("HOME", help_root.path().display().to_string()),
+        (
+            "PDD_STATE_DIR",
+            help_root.path().join("state").display().to_string(),
+        ),
+        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+    ]);
+    let accounts_help = run(&["accounts", "--help"], help_root.path(), &help_env);
+    assert_eq!(accounts_help.code, 0, "{}", accounts_help.stderr);
+    assert!(
+        accounts_help
+            .stdout
+            .contains("pdd agy --account LABEL [AGY_ARGS...]"),
+        "accounts --help missing agy selection:\n{}",
+        accounts_help.stdout
+    );
+    assert!(
+        accounts_help.stdout.contains("--conversation"),
+        "accounts --help missing --conversation hint:\n{}",
+        accounts_help.stdout
+    );
+    for line in accounts_help.stdout.lines() {
+        assert!(
+            line.chars().count() <= 80,
+            "accounts --help line exceeds 80 cols: {line:?}"
+        );
+    }
+
+    let use_help = run(&["accounts", "use", "--help"], help_root.path(), &help_env);
+    assert_eq!(use_help.code, 0, "{}", use_help.stderr);
+    let unwrapped_use_help = use_help
+        .stdout
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        unwrapped_use_help.contains("pdd agy --account LABEL [AGY_ARGS...]"),
+        "accounts use --help missing agy selection:\n{}",
+        use_help.stdout
+    );
+    assert!(
+        unwrapped_use_help.contains("--conversation"),
+        "accounts use --help missing --conversation hint:\n{}",
+        use_help.stdout
+    );
+
+    // 2. `pdd agy --pdd-help` uses `pdd agy` as primary form, notes `pdd-agy` alias, and documents `--account` ordering.
+    let agy_help = run(&["agy", "--pdd-help"], help_root.path(), &help_env);
+    assert_eq!(agy_help.code, 0, "{}", agy_help.stderr);
+    assert!(
+        agy_help.stdout.starts_with("pdd agy —"),
+        "{}",
+        agy_help.stdout
+    );
+    assert!(agy_help.stdout.contains("  pdd agy [AGY_ARGS...]"));
+    assert!(agy_help
+        .stdout
+        .contains("  pdd agy --account <label> [AGY_ARGS...]"));
+    assert!(agy_help.stdout.contains("  pdd agy --pdd-help"));
+    assert!(agy_help.stdout.contains("--conversation"));
+    assert!(agy_help.stdout.contains("pdd-agy"));
+
+    // 3. `pdd accounts use <agy-label> [--provider agy]` persists `active.agy` in
+    //    `accounts-state.json`, exits 0 with zero lease POSTs, shows `*` in `pdd accounts list`,
+    //    and refuses paused seats.
+    let fx = TableFixture::new(vec![
+        seat("test-agy2", json!({ "provider": "agy" })),
+        seat(r"legacy\seat's 1", json!({ "provider": "agy" })),
+        seat(
+            "paused-agy",
+            json!({ "provider": "agy", "state": "paused" }),
+        ),
+    ]);
+    let accounts_cloud = FakeCloud::start(|req, _| {
+        if req.method == "GET"
+            && (req.path == "/v1/accounts" || req.path == "/v1/accounts?refresh=true")
+        {
+            (
+                200,
+                json!({
+                    "accounts": [
+                        { "account_id": "agy-1", "label": "test-agy2", "provider": "agy", "state": "ready", "is_owner": true },
+                        { "account_id": "agy-2", "label": r"legacy\seat's 1", "provider": "agy", "state": "ready", "is_owner": true },
+                        { "account_id": "agy-3", "label": "paused-agy", "provider": "agy", "state": "paused", "is_owner": true }
+                    ],
+                    "pending_invites": []
+                }),
+            )
+        } else {
+            (500, json!({ "error": "unexpected_request" }))
+        }
+    });
+    let mut use_env = fx.env.clone();
+    use_env.insert("PDD_CLOUD_URL".into(), accounts_cloud.origin.clone());
+    let state_file = PathBuf::from(&use_env["PDD_STATE_DIR"]).join("accounts-state.json");
+
+    let out = run(
+        &["accounts", "use", "test-agy2", "--provider", "agy"],
+        &fx.cwd,
+        &use_env,
+    );
+    assert_eq!(out.code, 0);
+    assert!(out
+        .stdout
+        .contains("Default agy account set to \"test-agy2\""));
+    assert!(out.stdout.contains("pdd agy --account test-agy2"));
+    let saved_state: Value =
+        serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(saved_state["active"]["agy"]["account_id"], "agy-1");
+    assert_eq!(saved_state["active"]["agy"]["label"], "test-agy2");
+    assert_eq!(saved_state["active"]["agy"]["auto_rotate"], true);
+
+    // Passing `--pin` explicitly sets `auto_rotate: false` and `pinned_while_cooling: true`.
+    let pin_out = run(
+        &["accounts", "use", "test-agy2", "--provider", "agy", "--pin"],
+        &fx.cwd,
+        &use_env,
+    );
+    assert_eq!(pin_out.code, 0);
+    assert!(pin_out.stdout.contains("(pinned)"));
+    let pinned_state: Value =
+        serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(pinned_state["active"]["agy"]["auto_rotate"], false);
+    assert_eq!(pinned_state["active"]["agy"]["pinned_while_cooling"], true);
+
+    // `pdd accounts list` marks the pinned default agy seat with `*`.
+    let listed = run(&["accounts", "list"], &fx.cwd, &use_env);
+    assert_eq!(listed.code, 0);
+    assert!(listed.stdout.lines().any(|l| l.starts_with("* test-agy2")));
+
+    let legacy_out = run(&["accounts", "use", r"legacy\seat's 1"], &fx.cwd, &use_env);
+    assert_eq!(legacy_out.code, 0);
+    assert!(legacy_out
+        .stdout
+        .contains(r"pdd agy --account 'legacy'\\'seat'\''s 1'"));
+
+    let paused_out = run(
+        &["accounts", "use", "paused-agy", "--provider", "agy"],
+        &fx.cwd,
+        &use_env,
+    );
+    assert_eq!(paused_out.code, 1);
+    assert!(paused_out.stderr.contains("paused"));
+
+    let reqs = accounts_cloud.requests();
+    assert!(reqs
+        .iter()
+        .all(|r| r.method == "GET" && r.path.starts_with("/v1/accounts")));
+
+    // 4. Native subprocess argv test: `--account` before `--conversation=ID` pins the lease and
+    //    passes `--conversation=ID` to child `agy`; putting `--conversation=ID` first forwards `--account`.
+    let tool_fx = ToolFixture::new();
+    let pinned_resume = tool_fx.run(
+        &["agy", "--account", "test-agy2", "--conversation=conv-123"],
+        1,
+    );
+    assert_eq!(pinned_resume.code, 37, "{}", pinned_resume.stderr);
+    assert_eq!(
+        printed_args(&pinned_resume.stdout),
+        ["--conversation=conv-123"]
+    );
+    let leases = tool_fx.leases();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0]["provider"], "agy");
+    assert_eq!(leases[0]["preferred_label"], "test-agy2");
+    assert_eq!(leases[0]["auto_rotate"], false);
+
+    let misplaced = tool_fx.run(
+        &["agy", "--conversation=conv-123", "--account", "test-agy2"],
+        3,
+    );
+    assert_eq!(misplaced.code, 37, "{}", misplaced.stderr);
+    assert_eq!(
+        printed_args(&misplaced.stdout),
+        ["--conversation=conv-123", "--account", "test-agy2"]
+    );
+    let leases = tool_fx.leases();
+    assert_eq!(leases.len(), 2);
+    assert_eq!(leases[1]["provider"], "agy");
+    assert_eq!(leases[1]["preferred_label"], Value::Null);
+    assert_eq!(leases[1]["auto_rotate"], true);
+    tool_fx.wait_for_releases(2);
+    assert_eq!(tool_fx.releases(), 2);
+}
+
+#[test]
+fn accounts_cli_reports_label_collisions_on_stderr() {
+    let home = tempdir().unwrap();
+    for (args, reverse, owned_label, shared_provider) in [
+        (
+            &["accounts", "leave", "example-seat", "--provider", "codex"][..],
+            false,
+            "example-seat",
+            "codex",
+        ),
+        (
+            &["accounts", "remove", "example-seat", "--provider", "codex"][..],
+            true,
+            "example-seat",
+            "codex",
+        ),
+        (
+            &["accounts", "show", "EXAMPLE-SEAT"][..],
+            false,
+            "Example-Seat",
+            "codex",
+        ),
+        (
+            &["accounts", "leave", "example-seat"][..],
+            false,
+            "example-seat",
+            "claude",
+        ),
+    ] {
+        let mut accounts = [
+            seat(
+                owned_label,
+                json!({"account_id": "acc_owned", "is_owner": true}),
+            ),
+            seat(
+                "example-seat",
+                json!({"account_id": "acc_shared", "provider": shared_provider, "is_owner": false, "owner_login": "owner-b"}),
+            ),
+        ];
+        if reverse {
+            accounts.reverse();
+        }
+        let cloud = FakeCloud::start(move |req, _| {
+            if req.method == "GET" && req.path == "/v1/accounts" {
+                (200, json!({"accounts": accounts}))
+            } else {
+                (200, json!({"account": accounts[0]}))
+            }
+        });
+        let env = env_map(&[
+            ("HOME", home.path().display().to_string()),
+            ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+            ("PDD_TOKEN", "fixture-bearer".into()),
+            ("PDD_NO_UPDATE_CHECK", "1".into()),
+        ]);
+        let out = run(args, home.path(), &env);
+        assert_eq!(out.code, 2, "pdd {args:?}: {} {}", out.stdout, out.stderr);
+        assert!(out.stdout.is_empty(), "{}", out.stdout);
+        if shared_provider == "codex" {
+            assert!(out.stderr.contains("you (acc_owned)"), "{}", out.stderr);
+            assert!(
+                out.stderr.contains("owner-b (acc_shared)"),
+                "{}",
+                out.stderr
+            );
+            assert!(
+                out.stderr
+                    .ends_with(". Re-run with the intended account_id.\n"),
+                "{}",
+                out.stderr
+            );
+        } else {
+            assert_eq!(out.stderr, "Account label \"example-seat\" exists for multiple providers (codex, claude). Pass --provider codex or --provider claude.\n");
+        }
+        let requests = cloud.requests();
+        let routes: Vec<_> = requests
+            .iter()
+            .map(|req| (req.method.as_str(), req.path.as_str()))
+            .collect();
+        assert_eq!(routes, [("GET", "/v1/accounts")]);
+    }
+}
+
+#[test]
+fn accounts_show_and_list_keep_owner_email_visible_when_sign_in_is_required() {
+    let active = seat(
+        "custom-active",
+        json!({"account_id": "active-id", "is_owner": null, "shared": true, "provider_email": "alice@example.com"}),
+    );
+    let reauth = seat(
+        "custom-sign-in",
+        json!({"state": "reauth_required", "provider_email": "work@example.org", "weekly_used_percent": 3}),
+    );
+    let older = seat("older", json!({"shared": true, "provider_email": null}));
+    let borrowed = seat(
+        "borrowed",
+        json!({"is_owner": false, "owner_login": "teammate", "provider_email": null}),
+    );
+    let cloud = FakeCloud::start(move |req, _| {
+        if req.method != "GET" {
+            return (405, json!({}));
+        }
+        match req.path.as_str() {
+            "/v1/accounts" | "/v1/accounts?refresh=true" => (
+                200,
+                json!({"accounts": [active, reauth, older, borrowed, seat("custom-active", json!({"provider": "claude", "account_id": "claude-active"})), seat("vanished", json!({}))]}),
+            ),
+            "/v1/accounts/active-id" => (200, json!({"account": active})),
+            "/v1/accounts/custom-sign-in" => (200, json!({"account": reauth})),
+            "/v1/accounts/older" | "/v1/accounts/borrowed" => {
+                let mut detail = if req.path.ends_with("/older") {
+                    older.clone()
+                } else {
+                    borrowed.clone()
+                };
+                detail.as_object_mut().unwrap().remove("is_owner");
+                (200, json!({"account": detail}))
+            }
+            _ => (
+                404,
+                json!({"detail": {"message": "Account not found", "code": "not_found"}}),
+            ),
+        }
+    });
+    let home = tempdir().unwrap();
+    let env = env_map(&[
+        ("HOME", home.path().display().to_string()),
+        (
+            "PDD_STATE_DIR",
+            home.path().join("state").display().to_string(),
+        ),
+        ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+        ("PDD_TOKEN", "fixture-bearer".to_string()),
+        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+    ]);
+    let invoke = |args: &[&str]| {
+        let out = run(args, home.path(), &env);
+        assert_eq!(out.code, 0);
+        out.stdout
+    };
+    let compact = invoke(&["accounts"]);
+    let lines: Vec<_> = compact.lines().collect();
+    assert!(!lines[0].contains("EMAIL"));
+    assert!(!row(&lines, "custom-sign-in").contains("97%"));
+    assert!(!row(&lines, "borrowed").contains('@'));
+    assert!(compact.lines().any(|line| {
+        line.starts_with("Re-sign in your seat (custom-sign-in):")
+            && line.contains("--label custom-sign-in --replace")
+            && line.contains("(sign-in email: work@example.org)")
+    }));
+    let rejected_wide = run(&["accounts", "list", "--wide"], home.path(), &env);
+    assert_eq!(rejected_wide.code, 2);
+    let shown = invoke(&["accounts", "show", "custom-active", "--provider", "codex"]);
+    assert!(shown.contains("Owner:         you"));
+    assert!(shown.contains("Sign-in email: alice@example.com"));
+    let shown = invoke(&["accounts", "show", "custom-sign-in"]);
+    assert!(shown.contains("Status:        reauth_required"));
+    assert!(shown.contains("Sign-in email: work@example.org"));
+    let shown = invoke(&["accounts", "show", "older"]);
+    assert!(shown.contains("Sign-in email: unavailable"));
+    assert!(shown.contains("next successful sign-in"));
+    let shown = invoke(&["accounts", "show", "borrowed"]);
+    assert!(shown.contains("Sign-in email: owner only"));
+    assert!(!shown.contains('@'));
+
+    for sub in ["list", "status"] {
+        let payload: Value = serde_json::from_str(&invoke(&["accounts", sub, "--json"])).unwrap();
+        let accounts = payload["accounts"].as_array().unwrap();
+        for (account, expected) in accounts.iter().take(4).zip([
+            json!("alice@example.com"),
+            json!("work@example.org"),
+            Value::Null,
+            Value::Null,
+        ]) {
+            assert_eq!(account.get("provider_email"), Some(&expected));
+        }
+    }
+    let payload: Value =
+        serde_json::from_str(&invoke(&["accounts", "show", "custom-sign-in", "--json"])).unwrap();
+    assert_eq!(payload["account"]["provider_email"], "work@example.org");
+
+    let ambiguous = run(&["accounts", "show", "custom-active"], home.path(), &env);
+    assert_eq!(ambiguous.code, 2);
+    assert!(ambiguous.stderr.contains("--provider codex"));
+    let missing = run(&["accounts", "show", "vanished"], home.path(), &env);
+    assert_eq!(missing.code, 1);
+    assert!(missing.stderr.contains("Account not found"));
+    assert!(cloud
+        .requests()
+        .iter()
+        .any(|r| r.path == "/v1/accounts/vanished"));
+}
+
+#[test]
+fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
+    let enabled = Mutex::new(false);
+    let cloud = FakeCloud::start(move |request, _| {
+        let mut enabled = enabled.lock().unwrap();
+        let account = || {
+            seat(
+                "work-codex",
+                json!({
+                    "account_id": "id/42", "runtime_shared": false, "interpreter_enabled": *enabled
+                }),
+            )
+        };
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/v1/accounts" | "/v1/accounts?refresh=true") => (
+                200,
+                json!({
+                    "accounts": [
+                        account(),
+                        seat("work-codex", json!({"provider": "claude"})),
+                        seat("other-codex", json!({})),
+                        seat("borrowed", json!({"is_owner": false, "owner_login": "alice"})),
+                        seat("missing", json!({})),
+                        seat("unsupported", json!({}))
+                    ]
+                }),
+            ),
+            ("GET", "/v1/accounts/id%2F42") => (200, json!({"account": account()})),
+            ("POST", "/v1/accounts/id%2F42/interpreter") => {
+                *enabled = request.body["enabled"].as_bool().unwrap();
+                (
+                    200,
+                    json!({"account": seat("work-codex", json!({
+                        "account_id": "id/42", "runtime_shared": false, "interpreter_enabled": *enabled
+                    }))}),
+                )
+            }
+            ("POST", "/v1/accounts/borrowed/interpreter") => (
+                403,
+                json!({
+                    "detail": {"code": "access_denied", "message": "server-only detail"}
+                }),
+            ),
+            ("POST", "/v1/accounts/missing/interpreter") => (404, json!({"code": "not_found"})),
+            ("POST", "/v1/accounts/unsupported/interpreter") => (400, json!({})),
+            _ => (500, json!({"code": "unexpected_request"})),
+        }
+    });
+    let root = tempdir().unwrap();
+    let env = env_map(&[
+        ("HOME", root.path().display().to_string()),
+        (
+            "PDD_STATE_DIR",
+            root.path().join("state").display().to_string(),
+        ),
+        ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+        ("GH_TOKEN", "fixture-accounts-token".to_string()),
+        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+    ]);
+    let run = |args: &[&str]| run(args, root.path(), &env);
+    for args in [
+        &["accounts", "interpreter"][..],
+        &["accounts", "interpreter", "on"],
+        &["accounts", "interpreter", "status", "work-codex"],
+        &["accounts", "interpreter", "on", " "],
+        &[
+            "accounts",
+            "interpreter",
+            "on",
+            "work-codex",
+            "--provider",
+            "claude",
+        ],
+        &[
+            "accounts",
+            "interpreter",
+            "on",
+            "work-codex",
+            "--provider",
+            "agy",
+        ],
+        &[
+            "accounts",
+            "interpreter",
+            "on",
+            "work-codex",
+            "--provider",
+            "unknown",
+        ],
+    ] {
+        let output = run(args);
+        assert_eq!(output.code, 2, "{args:?}: {}", output.stderr);
+    }
+    assert!(cloud.requests().is_empty());
+
+    let on = run(&[
+        "accounts",
+        "interpreter",
+        "on",
+        "work-codex",
+        "--provider",
+        "codex",
+    ]);
+    assert_eq!(on.code, 0, "{}", on.stderr);
+    assert!(
+        on.stdout.contains(
+            "Prompt Interpreter for \"work-codex\" is ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off work-codex"
+        ),
+        "{}",
+        on.stdout
+    );
+    assert!(!on.stdout.contains("pdd test --account"));
+    let shown_on = run(&["accounts", "show", "work-codex", "--provider", "codex"]);
+    assert_eq!(shown_on.code, 0, "{}", shown_on.stderr);
+    assert!(
+        shown_on.stdout.contains("Interpreter:   on"),
+        "{}",
+        shown_on.stdout
+    );
+    let shown_on_json = run(&[
+        "accounts",
+        "show",
+        "work-codex",
+        "--provider",
+        "codex",
+        "--json",
+    ]);
+    assert_eq!(shown_on_json.code, 0, "{}", shown_on_json.stderr);
+    let shown_payload: Value = serde_json::from_str(&shown_on_json.stdout).unwrap();
+    assert_eq!(shown_payload["account"]["interpreter_enabled"], true);
+    let listing = run(&["accounts"]);
+    assert_eq!(listing.code, 0, "{}", listing.stderr);
+    let list_header = listing.stdout.lines().next().unwrap();
+    assert!(
+        list_header.contains("RC EXPIRES  CREDITS  INTERPRETER"),
+        "{list_header}"
+    );
+    assert!(
+        listing
+            .stdout
+            .lines()
+            .any(|l| l.contains("work-codex") && before_checked(l).ends_with("  on")),
+        "{}",
+        listing.stdout
+    );
+    assert!(
+        listing
+            .stdout
+            .lines()
+            .any(|l| l.contains("other-codex") && before_checked(l).ends_with("  off")),
+        "{}",
+        listing.stdout
+    );
+    // Non-Codex (CLAUDE) row does not get an INTERPRETER value.
+    let claude_section = listing
+        .stdout
+        .split("\nCLAUDE\n")
+        .nth(1)
+        .expect("CLAUDE section");
+    let claude_row = claude_section.lines().next().expect("CLAUDE row");
+    assert!(
+        before_checked(claude_row).ends_with("ready"),
+        "{claude_row}"
+    );
+    assert!(!listing.stdout.contains("Prompt Interpreter on:"));
+    assert!(!listing.stdout.contains("Prompt Interpreter:"));
+    assert!(!listing.stdout.contains("Private Prompt Interpreter"));
+    let listed = run(&["accounts", "list", "--json"]);
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let listed: Value = serde_json::from_str(&listed.stdout).unwrap();
+    assert_eq!(listed["accounts"][0]["interpreter_enabled"], true);
+    assert_eq!(listed["accounts"][0]["runtime_shared"], false);
+    assert_eq!(listed["accounts"][2]["interpreter_enabled"], false);
+
+    let off = run(&["accounts", "interpreter", "off", "work-codex", "--json"]);
+    assert_eq!(off.code, 0, "{}", off.stderr);
+    let reply: Value = serde_json::from_str(&off.stdout).unwrap();
+    assert_eq!(reply["account"]["interpreter_enabled"], false);
+    assert_eq!(reply["account"]["runtime_shared"], false);
+    let shown_off = run(&["accounts", "show", "work-codex", "--provider", "codex"]);
+    assert_eq!(shown_off.code, 0, "{}", shown_off.stderr);
+    assert!(
+        shown_off.stdout.contains("Interpreter:   off"),
+        "{}",
+        shown_off.stdout
+    );
+    let listed = run(&["accounts", "list", "--json"]);
+    let listed: Value = serde_json::from_str(&listed.stdout).unwrap();
+    assert_eq!(listed["accounts"][0]["interpreter_enabled"], false);
+    let listed = run(&["accounts", "list"]);
+    assert!(
+        listed
+            .stdout
+            .lines()
+            .any(|l| l.contains("work-codex") && before_checked(l).ends_with("  off")),
+        "{}",
+        listed.stdout
+    );
+    assert!(!listed.stdout.contains("Prompt Interpreter on:"));
+    assert!(!listed.stdout.contains("Prompt Interpreter:"));
+    assert!(!listed.stdout.contains("Private Prompt Interpreter"));
+
+    for (label, message) in [
+        (
+            "borrowed",
+            "Only the account owner or an authorized org admin",
+        ),
+        ("missing", "Check the label"),
+        ("unsupported", "requires a Codex account"),
+    ] {
+        let output = run(&["accounts", "interpreter", "on", label]);
+        assert_eq!(output.code, 1, "{}", output.stderr);
+        assert!(output.stderr.contains(message), "{}", output.stderr);
+        assert!(!output.stderr.contains("server-only detail"));
+    }
+
+    let requests = cloud.requests();
+    let expected = [
+        ("GET", "/v1/accounts", Value::Null),
+        (
+            "POST",
+            "/v1/accounts/id%2F42/interpreter",
+            json!({"enabled": true}),
+        ),
+        ("GET", "/v1/accounts", Value::Null),
+        ("GET", "/v1/accounts/id%2F42", Value::Null),
+        ("GET", "/v1/accounts", Value::Null),
+        ("GET", "/v1/accounts/id%2F42", Value::Null),
+        ("GET", "/v1/accounts?refresh=true", Value::Null),
+        ("GET", "/v1/accounts?refresh=true", Value::Null),
+        ("GET", "/v1/accounts", Value::Null),
+        (
+            "POST",
+            "/v1/accounts/id%2F42/interpreter",
+            json!({"enabled": false}),
+        ),
+        ("GET", "/v1/accounts", Value::Null),
+        ("GET", "/v1/accounts/id%2F42", Value::Null),
+        ("GET", "/v1/accounts?refresh=true", Value::Null),
+        ("GET", "/v1/accounts?refresh=true", Value::Null),
+        ("GET", "/v1/accounts", Value::Null),
+        (
+            "POST",
+            "/v1/accounts/borrowed/interpreter",
+            json!({"enabled": true}),
+        ),
+        ("GET", "/v1/accounts", Value::Null),
+        (
+            "POST",
+            "/v1/accounts/missing/interpreter",
+            json!({"enabled": true}),
+        ),
+        ("GET", "/v1/accounts", Value::Null),
+        (
+            "POST",
+            "/v1/accounts/unsupported/interpreter",
+            json!({"enabled": true}),
+        ),
+    ];
+    assert_eq!(requests.len(), expected.len());
+    for (req, (method, path, body)) in requests.iter().zip(expected) {
+        assert_eq!(
+            (req.method.as_str(), req.path.as_str(), &req.body),
+            (method, path, &body)
+        );
+    }
+
+    // The removed --account split on test / lint / direct prompt execution fails cleanly with exit 2.
+    for removed in [
+        &["test", "--account", "work-codex"][..],
+        &["lint", "--remote", "--account", "work-codex"],
+        &["--account", "work-codex", "."],
+    ] {
+        let out = run(removed);
+        assert_eq!(out.code, 2, "{removed:?}: {}", out.stderr);
+    }
+}
+
+#[test]
+fn accounts_policy_why_and_use_pin_help_and_dispatch() {
+    let fx = TableFixture::new(vec![]);
+    let help = run(&["accounts", "--help"], &fx.cwd, &fx.env);
+    assert_eq!(help.code, 0);
+    assert!(
+        help.stdout.contains("pdd accounts policy"),
+        "{}",
+        help.stdout
+    );
+    assert!(help.stdout.contains("pdd accounts why"), "{}", help.stdout);
+    assert!(help.stdout.contains("--pin"), "{}", help.stdout);
+
+    let policy_help = run(&["accounts", "policy", "--help"], &fx.cwd, &fx.env);
+    assert_eq!(policy_help.code, 0);
+    assert!(policy_help.stdout.contains("--extra-credits"));
+    assert!(policy_help.stdout.contains("--reset-credits"));
+
+    let why_help = run(&["accounts", "why", "--help"], &fx.cwd, &fx.env);
+    assert_eq!(why_help.code, 0);
+    assert!(why_help.stdout.contains("pdd accounts why"));
+
+    let cloud = FakeCloud::start(|req, _| {
+        if req.method == "GET" && req.path.starts_with("/v1/accounts") {
+            (
+                200,
+                json!({
+                    "accounts": [{
+                        "account_id": "cx-1",
+                        "label": "cx-1",
+                        "provider": "codex",
+                        "state": "ready",
+                        "is_owner": true,
+                        "five_hour_used_percent": 15,
+                        "weekly_used_percent": 30,
+                        "funding_mode": "paid_eligible",
+                        "reset_credits_mode": "auto",
+                        "rotation_advisory": {
+                            "badge": "READY",
+                            "drain_first": false,
+                            "safe_to_reset": false
+                        }
+                    }]
+                }),
+            )
+        } else if req.method == "PATCH" && req.path == "/v1/accounts/cx-1/policy" {
+            (
+                200,
+                json!({
+                    "account_id": "cx-1",
+                    "policy": req.body.clone()
+                }),
+            )
+        } else {
+            (404, json!({ "error": "not_found" }))
+        }
+    });
+    let mut env = fx.env.clone();
+    env.insert("PDD_CLOUD_URL".into(), cloud.origin.clone());
+
+    let why_out = run(&["accounts", "why", "--provider", "codex"], &fx.cwd, &env);
+    assert_eq!(why_out.code, 0, "stderr={}", why_out.stderr);
+    assert!(
+        why_out.stdout.contains("Codex rotation order:"),
+        "{}",
+        why_out.stdout
+    );
+    assert!(why_out.stdout.contains("cx-1"), "{}", why_out.stdout);
+
+    let pol_out = run(
+        &[
+            "accounts",
+            "policy",
+            "cx-1",
+            "--extra-credits",
+            "on",
+            "--reset-credits",
+            "expiring",
+            "--daily-cap",
+            "20",
+            "--json",
+        ],
+        &fx.cwd,
+        &env,
+    );
+    assert_eq!(pol_out.code, 0, "stderr={}", pol_out.stderr);
+    let parsed: Value = serde_json::from_str(&pol_out.stdout).expect("json");
+    // The mock echoes the request body: credit fields are nested, the mode is top level.
+    assert_eq!(parsed["policy"]["paid_credits_policy"]["enabled"], true);
+    assert_eq!(parsed["policy"]["reset_credits_mode"], "expiring_only");
+    assert_eq!(
+        parsed["policy"]["paid_credits_policy"]["max_daily_spend_delta"],
+        20
+    );
 }

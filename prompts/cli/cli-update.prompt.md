@@ -1,36 +1,148 @@
-# Global PDD CLI updater
+# Global PDD CLI updater and companion tool installer
 
-Own `src/setup/cli-update.mjs`. The Rust npm/Volta updater in `crates/pdd-setup/src/install/update.rs` follows the same contract. Export `detectGlobalInstallPrefix(packageRoot, ports)`, `classifyInstallKind(packageRoot, ports)`, `hasLegacyUnscopedPdd(prefixOrInstall, ports)`, `resolveReleaseUpdateTarget(options)`, `resolveMainCommitTarget(options)`, and `runCliUpdate(options, ports)`.
+Updates user-owned global `pdd` installations and installs optional companion tools such as `herdr`.
 
-## Domain decisions
+Running an updater against a Git checkout, a root-owned prefix, or the wrong package manager can break a developer's environment or strip away native binaries. Channel-aware guards, optional native-binary preservation, safe repeat companion checks, and post-update verification keep global installs safe and reversible.
 
-- **Zero Autopilot dependency:** lives in Layer-1 `setup` (`src/setup/cli-update.mjs`), importing only `src/setup/*`, `src/shared/*`, `src/release-notice.mjs`, and Node stdlib.
-- **Install safety guards & Volta support (via `src/shared/install-kind.mjs`):**
-  - Never mutate a Git checkout (`packageRoot/.git` present), PyPI `pdd-cli` wheel (`site-packages/(pdd|pdd_cli|pdd-cli)` or `dist-packages/...` → advise the install-kind hint: `uv tool upgrade pdd-cli`, `pipx upgrade pdd-cli` or `pip install -U pdd-cli`; never run uv, pipx or pip; the wheel's launcher runs its bundled native binary with `PDD_LAUNCHER=pypi-native` and `PDD_PACKAGE_ROOT` set to the `pdd_cli` package folder, and such a run is classified by that folder like an `npm-native` launcher run, never as a standalone native binary that replaces itself), `pnpm` global store (`/.pnpm/` or `/pnpm/global/` → advise `pnpm add -g @promptdriven/pdd@latest`), ephemeral `npx` cache (`/_npx/` → advise `npm install -g @promptdriven/pdd && pdd setup`), local project `node_modules/` (parent directory holds `package.json` → advise `npm install @promptdriven/pdd@latest`; never check `prefix/.git` because Apple Silicon Homebrew `/opt/homebrew/.git` is a valid global npm prefix!), or foreign/root-owned prefix.
-  - Accept both user-owned `npm-global` and user-owned Volta (`<voltaHome>/tools/image/packages/(@promptdriven/pdd|pdd)(?:/...)?`) installations.
-  - Return a clear 4-part remediation message (shortening checkout paths under `$HOME` with `shortenHomePath`) on refusal and exit `1` without invoking `npm`.
-- **Volta-safe update and legacy unscoped migration:**
-  - For Volta installations, invoke `<voltaHome>/bin/npm` (or `<voltaHome>/bin/npm.cmd` on Windows) **without `--prefix`** and with `_VOLTA_TOOL_RECURSION`, `VOLTA_UNSAFE_GLOBAL`, and `npm_config_prefix` stripped from child env (and `VOLTA_HOME` set to `<voltaHome>`) so Volta updates `tools/user/{packages,bins}/*.json` and `<voltaHome>/bin/` shims atomically.
-  - When a Volta install is legacy unscoped `pdd` (`packages/pdd`), trigger migration even at the same version: first uninstall `pdd` via Volta `npm uninstall -g --ignore-scripts --no-audit --no-fund pdd` (no `--prefix`), then install `@promptdriven/pdd` (no `--prefix`), and re-resolve `targetPkgRoot` under `<voltaHome>/tools/image/packages/@promptdriven/pdd`.
-  - All manual recovery commands for Volta omit `--prefix` (never print `--prefix <volta-image-dir>`).
-- **Release updates use npm packages:**
-  - Check the newest GitHub release with `pickLatestRelease`. When it is newer than the installed version or a Volta migration or native package repair is needed, read the npm registry's `latest` version with `npm view @promptdriven/pdd@latest version --json --prefer-online` through the configured npm/Volta executable. npm 10 and 11 print a JSON string and npm 12 prints a one-element JSON array of that string; accept both and validate the string with `parseReleaseVersion` before building an install spec. Any other shape (`[]`, more than one element, a non-string) is unreadable.
-  - If npm serves an older version than the new GitHub release, say that the new version is still publishing and to try again in a few minutes. Install the available registry version if it is newer than the current version, or migrate a legacy Volta package when that registry version is at least current. Otherwise keep the installed version and sync its skills. When npm has no latest version (a successful blank reply, `E404`, or `ETARGET`), keep the current installation and show the publishing message. When the lookup fails in any other way or its reply is unreadable, do not stop with a "try again" message: write one line naming the problem and continue as if npm serves the GitHub release version (or the installed version when that is newer), so `npm install` of that version (or the native repair when it equals the installed version) runs and npm reports any real error with the retry command. A legacy Volta migration is the exception: it exits 1 before its uninstall, because an uninstall followed by a failed install would leave no pdd. Release updates never install GitHub source after an npm error. Keep the standalone native updater's verified prebuilt release asset path.
-  - On a supported OS and CPU, check the native executable in the current npm/Volta installation, in its nested or hoisted platform package. The platform package manifest must have the same version as the installed CLI package, including after a reinstall or update. Only a platform package counts. Require an executable with a valid native header (or an executable script, as the launcher supports). A launcher override does not establish whether the installation itself has the binary. If it is missing and npm serves exactly the installed version, reinstall that version without `--force`. Every npm/Volta install passes `--include=optional`, so an `omit=optional` npm config cannot drop the platform package. After any install, verify that the native executable is present; if it is still missing, exit 1 with the exact install command plus `--include=optional`. If npm still has no matching or newer release, keep the installation and report the publishing delay. Never reinstall the same version on an unsupported platform.
-  - `--main` is gone: `main` has no prebuilt native package, so a source install cannot run. `pdd update --main` installs nothing, writes one line to stderr naming the build command `cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts`, and exits 2.
-  - Build every npm lookup/install/uninstall invocation and printed recovery command through `npmCommandForInstall` and `formatNpmInstallCommand`. The command helper adds `--allow-git=root` only for source installs.
-- **Clean `EEXIST` remediation (no legacy backup/rollback):**
-  - When `npm install` fails with `EEXIST`, print a clear 4-part remediation naming the conflicting `bin/pdd` path, the `npm uninstall -g pdd` fix, and the retry command without running destructive backup/rollback logic.
-- **Two-step post-update delegation, skill & MCP refresh, and honest reporting (`#3645`):**
-  - Clear stale `release-check.json` under `resolvePddStateBase(env)` (and `ports.stateHome` when injected).
-  - Resolve `targetPkgRoot` via `resolveInstalledRoot` after an installation and use the classified current package root when keeping the installation and delegate post-update skill and stale-MCP sync to the **newly installed binary** by spawning `[nodeBin, resolveInstalledBinEntry(targetPkgRoot, fs), 'setup', '--update']` (with scrubbed Volta env when Volta, clean `env`, `PDD_NO_UPDATE_CHECK: '1'`, and bounded 60-second timeout) — both after a CLI update and when the CLI is already up to date — so post-update skill layouts never clash with pre-update in-RAM `PDD_SKILL_NAMES`.
-  - If delegated setup exits 2 and names the unknown `--update` flag, retry once with `setup --upgrade` for a target from PDD 0.1.60 or earlier. Treat other failures as delegated setup failures.
-  - Keep a safe fallback to `skills-install.mjs` (passing `env` to `syncOwnedUserSkills`) only when a unit test explicitly injects `ports.skillsInstall`, when `resolveInstalledBinEntry` returns `null`, or when spawning an older target binary rejects both setup flags with exit `2`, using consistent `npx skills add promptdriven/pdd [-g] -a codex -a claude-code -y` recovery advice.
-  - Forward non-empty sync lines cleanly, report failures to `stderr` with exit `1`, and never print `"PDD skills are current."` when skills were updated, skipped, failed, or retired skills remain.
-- **Proactive dual-install and login-shell check:**
-  - After update and post-update sync, invoke `formatHostInstallWarnings` (from [PATH & host install diagnostics](path-diagnostic.prompt.md), or optional injected `ports.hostInstallWarnings`) fail-open and write any competing-install or login-shell split warnings (with exact cleanup commands) to `stderr` without altering the update exit code.
+**In short**
+- Starts in the background after eligible interactive commands, or on demand with `pdd update` or `pdd install herdr`.
+- Automatic checks run at most once every `24` hours per supported installation. Standalone upgrades require a verified SHA-256 digest and an atomic swap.
+- A failed automatic update leaves the installed CLI usable and preserves the command's output and exit code. Manual updates and tool installs report their own errors.
+
+![Inputs, outputs and dependencies of cli/cli-update](../../.pdd/cards/cli/cli-update.prompt.svg)
+
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `plan_auto_update` | `{ eligible_command: bool, interactive: bool, stdin_tty: bool, stdout_tty: bool, stderr_tty: bool, env, install_kind: text, writable: bool, elapsed_seconds?: int, busy?: bool }` | `{ start: bool, wait: bool }` | — | — |
+| `apply_auto_update` | `{ install_kind: text, current_version: text, candidate?, command_result: {stdout: text, stderr: text, exit_code: int} }` | `{ installed_version: text, command_result }` | — | `install.activate` |
+| `run_cli_update` | `{ cwd, env, package_root?, dry_run: bool }` | `{ exit_code: int }` | `unowned_prefix`, `git_checkout_refused`, `npm_failed`, `native_binary_missing` | `install-kind.classify_install_kind`, `install-kind.npm_command_for_install`, `release-notice.pick_latest_release`, `path-diagnostic.format_host_install_warnings`, `skills-install.sync_owned_user_skills`, `process.spawn`, `http.get` |
+| `run_install_tool` | `{ tool?: text, dry_run: bool, json: bool, cwd, env }` | `{ exit_code: int, ok: bool, tool?, installed: bool, version?, path?, platform, command?, executed: bool, error? }` | `unsupported_tool`, `install_failed` | `process.spawn` |
+
+## External ports
+
+- `process.spawn`
+- `http.get`
+- `install.activate`
 
 ## Dependencies
 
-- Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before changing this prompt.
-- Uses [install kind](install-kind.prompt.md), [skills install](skills-install.prompt.md) (fallback only), [PATH & host install diagnostics](path-diagnostic.prompt.md), [cached release notice](release-notice.prompt.md), and Layer-0 `src/shared/{state-dir,package-root}.mjs`.
+- [Global installation kind and Volta detection](install-kind.prompt.md)
+- [PATH, multi-manager, and cross-shell install diagnostics](path-diagnostic.prompt.md)
+- [Cached CLI release notice](release-notice.prompt.md)
+- [Global PDD skill installation and automatic sync](skills-install.prompt.md)
+- [InstallState](../../contracts/setup.md#installstate)
+- [PathDiagnostic](../../contracts/cli.md#pathdiagnostic)
+
+</details>
+
+## An update while Tessa works
+
+Tessa runs `pdd test` in a terminal using her user-owned standalone `0.2.3` binary. The test command returns its normal result and a background check finds the stable `0.2.4` release. PDD verifies the downloaded executable's SHA-256 digest and replaces the installed binary atomically. Tessa's next invocation uses `0.2.4`.
+
+### `plan_auto_update`
+
+**An eligible terminal command can start a quiet background update without waiting for any network, download, or install work.**
+
+```mermaid
+flowchart TD
+  A["CLI command finishes"] --> B{"Automatic check allowed?"}
+  B -- No --> C["Keep command result"]
+  B -- Yes --> D["Check in background"]
+  D --> E{"Newer verified release?"}
+  E -- No --> F["Keep installed CLI"]
+  E -- Yes --> G{"Safe activation succeeds?"}
+  G -- No --> F
+  G -- Yes --> H["Use new CLI next time"]
+```
+
+Use the automatic update in place of the warn-only release notice for eligible invocations of supported installs. Eligibility starts with the interactive CLI routes that previously offered a post-command release notice, including `pdd test`. Help, version probes, offline commands, explicit installation or maintenance commands such as `pdd update`, MCP, and machine-readable modes such as `--json` cannot start an automatic update. Those invocations retain their existing behavior.
+
+The invocation must be interactive and all three streams must be terminals. Skip before any automatic-update I/O when `PDD_NO_AUTO_UPDATE=1`, `PDD_NO_UPDATE_CHECK=1`, or `PDD_PATH_PROBE=1`, or when `CI`, `CONTINUOUS_INTEGRATION`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `TF_BUILD`, `PDD_AGENT_SESSION`, or `PDD_AUTOPILOT_CONTEXT` is set, even to an empty value. The automatic opt-out leaves explicit `pdd update` available.
+
+Classify the active executable with the existing install-kind safety rules. The normalized supported kinds are `npm`, `volta`, `uv`, `pipx`, and `standalone`. Use `uv` or `pipx` for a managed PyPI wheel and `pip` for a plain PyPI wheel. Unknown, ambiguous, ephemeral, project-local, and foreign or root-owned installs never reach the update source. A writable, user-owned install is required. Restricted installations can still use the existing manual notice where allowed by its own guards.
+
+Return `start: true` only when eligible, supported, writable, idle, and due. A missing `elapsed_seconds` means no previous attempt. An elapsed time of `0` through `86399` seconds suppresses a retry, and `86400` seconds makes the installation due. Treat a future timestamp as due. Return `start: false` otherwise and `wait: false` in all cases. Record attempts even when the source is offline. Only one automatic or manual upgrade may change the same installation at a time. If PDD cannot safely record the attempt or claim the installation, it skips the update.
+
+### `apply_auto_update`
+
+**The background updater activates only a strictly newer stable release for the same installation and preserves the command's stdout, stderr, and exit code exactly.**
+
+Candidate discovery and staging run with bounded timeouts in the background. The checkable operation receives those external results as `candidate`, with `null` or omission for an unavailable candidate. A candidate carries `version` and `source`. Accept a stable SemVer only. A draft, prerelease, equal version, or older version never changes the install. The channel determines which source, preparation, and activation are allowed:
+
+| Install kind | Source | Activation |
+|---|---|---|
+| `npm` or `volta` | `npm` | Use the detected npm or Volta manager and prefix rules. Require the selected GitHub release to be published at the same version on npm. Keep the platform-native optional package with `--include=optional`. |
+| `uv` | `pypi` | Use `uv tool upgrade pdd-cli` for the existing managed tool. |
+| `pipx` | `pypi` | Use `pipx upgrade pdd-cli` for the existing managed tool. |
+| `standalone` | `github` | Download the direct `pdd` executable for the current OS and architecture from the official `promptdriven/pdd` GitHub Releases download hosts. |
+
+Package-managed candidates require `integrity_verified: true` from the package manager after staged package verification. The selected version must be the version staged and verified. The manager must preserve the old working installation on failure and keep ownership of the launcher and package. Skip if the channel cannot provide that guarantee. Automatic updates skip migrations that require uninstalling the working package first.
+
+Standalone candidates require `executable: true` and a matching `expected_sha256` and `downloaded_sha256`. The expected digest must come from the trusted release metadata for that exact platform asset. Compare the two 64-digit hexadecimal SHA-256 values without regard to letter case. Reject missing or malformed digests, archives, wrappers, wrong-platform assets, and downloads or redirects outside trusted release hosts. Check the staged bytes and their executable format before changing the installed path. Atomically replace the executable on the same filesystem so any invocation sees a complete old or new binary. Preserve executable permissions and leave the installed path intact if an atomic replacement is unavailable.
+
+Call `install.activate` with `{ install_kind, version }` only for a verified candidate. It reports `{ ok: true }` after activation succeeds or `{ ok: false }` on failure. Recheck ownership and installed version before activation so concurrent or manual updates cannot redirect the swap or cause a downgrade. On success return the candidate as `installed_version`. An offline source, a checksum mismatch, an install or permission error, or any other failure leaves `installed_version` at `current_version`, discards staged files, and adds no automatic-update output. The original command remains in the current process and returns its original `command_result` even if the update fails.
+
+## One upgrade with Tessa
+
+Tessa runs `pdd update` on her user-owned global npm installation. PDD classifies her install, checks GitHub releases, and confirms the npm `latest` version matches via `npm view @promptdriven/pdd@latest version --json --prefer-online`. It installs the new release with `--include=optional` so her platform-native binary stays intact, and verifies the native binary matches the new version. Next it clears `release-check.json`, refreshes `@promptdriven/runtime-client@latest` into `~/.pdd/runtime-client/current`, and runs `setup --update` using the newly installed `pdd` executable. It prints any competing-install warnings to `stderr` and exits `0`.
+
+## Safety guards and package-manager channels
+
+**The updater never mutates Git checkouts, foreign or root-owned prefixes, or unsupported package-manager stores, and never suggests `sudo pdd update`.**
+
+Read how each install kind is handled:
+
+| Install kind | Action |
+|---|---|
+| Git checkout | Refused with `git_checkout_refused` and exit `1` |
+| Foreign or root-owned prefix, `pnpm` global store, `npx` cache, local `node_modules/`, or plain `pip` wheel | Refused with exit `1` and four-part remediation (`pip install -U pdd-cli` for plain `pip`; user-prefix migration defaults to `~/.npm-global`, or `~/.local/npm-global` if already at `~/.npm-global`) |
+| User-owned `uv tool` or `pipx` wheel | Runs `uv tool upgrade pdd-cli` or `pipx upgrade pdd-cli` (or prints the exact command on `--dry-run`); never overwrites a wheel binary with a standalone release asset |
+| User-owned npm or Volta | Checks GitHub via `pick_latest_release`, confirms npm `latest` via `npm view @promptdriven/pdd@latest version --json --prefer-online` (accepting a JSON string or 1-element array), and installs with `--include=optional` |
+| Standalone native binary | Updates the user-owned standalone binary from a verified direct `pdd` release asset for this platform |
+
+A release can list `pdd-codex`, `pdd-claude`, and `pdd-agy` assets before the main binary. Skip all wrapper assets when choosing the standalone `pdd` binary. Automatic replacement requires a direct binary for the current OS and architecture, with a download URL at a trusted release host. The downloaded file must have a recognized executable format and match the release SHA-256 digest. If verification fails or the release has only an archive for this platform, show manual download instructions and leave the installed executable in place.
+
+If npm still lags behind a brand-new GitHub release, the updater reports that the release is still publishing rather than falling back to a Git source install. Volta installs omit `--prefix`, scrub Volta environment variables, and migrate legacy unscoped Volta `pdd` by uninstalling `pdd` before installing `@promptdriven/pdd`. On `EEXIST`, the updater prints four-part remediation naming the conflicting `bin/pdd` path and `npm uninstall -g pdd`. Passing `--main` exits `2` with the one-line `cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts` hint.
+
+For example: Tessa runs `pdd update` while her global npm prefix is `/usr/local` owned by root; PDD refuses with `unowned_prefix`, exits `1`, and shows migration steps to `~/.npm-global` without ever suggesting `sudo pdd update`.
+
+## Running the update and post-update sync
+
+### `run_cli_update`
+
+Classifies the install, checks the latest release, performs the channel-appropriate upgrade (or prints the plan when `dry_run` is `true`), refreshes `@promptdriven/runtime-client`, syncs skills and stale MCP entries, and warns about competing installs.
+
+**Post-update skill and stale-MCP sync always delegates to the newly installed executable so newly bundled skills apply immediately.**
+
+After a successful update (or up-to-date check), it clears cached `release-check.json` and refreshes `@promptdriven/runtime-client@latest` into `~/.pdd/runtime-client/current` (failing open when offline). It then invokes the newly installed executable with `setup --update` (`PDD_NO_UPDATE_CHECK=1`, 60-second timeout); if an older binary exits `2` on unknown `--update`, it retries once with `setup --upgrade` and falls back to local skill sync if needed. Finally it runs `format_host_install_warnings` fail-open to `stderr`. Exit codes are `0` on a clean update or up-to-date sync, `1` on install refusal or failed upgrade or sync, and `2` on unsupported flags such as `--main`.
+
+For example: npm finishes upgrading `@promptdriven/pdd`, but the optional native binary package is absent afterward; the version verification fails with `native_binary_missing` and exits `1`.
+
+It says no when:
+
+- the install prefix is owned by root or another user, or sits in an unsupported store (`pnpm`, `npx`, local `node_modules/`, plain `pip`) → `unowned_prefix`
+- `pdd` is running from a Git checkout → `git_checkout_refused`
+- npm, Volta, `uv tool`, or `pipx` upgrade returns a failure or hits `EEXIST` → `npm_failed`
+- the platform-native binary is missing or does not match the installed CLI version after upgrade → `native_binary_missing`
+
+## Optional companion tool installer
+
+### `run_install_tool`
+
+Installs an optional companion tool (`herdr` for Herdr Mission-Control) using its official platform installer, or reports what would run under `--dry-run`.
+
+**When `herdr` is already on `PATH` (or `~/.local/bin/herdr` on Unix), doing it twice changes nothing and never re-runs the installer.**
+
+The tool name is normalized case-insensitively and accepts `herdr` only. On Linux and macOS the installer runs `curl -fsSL https://herdr.dev/install.sh | sh`; on Windows it runs `powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"`. When `herdr` is already present, PDD reads `herdr --version` best-effort, prints its path and version, hints `herdr update`, and exits `0`. Under `--dry-run`, PDD makes no shell or network calls and prints the detected install state and platform command with exit `0`. Under `--json`, stdout carries only the structured JSON payload (`ok`, `tool`, `installed`, `version`, `path`, `platform`, `command`, `executed`, and `error` on failure) and never installer subprocess output.
+
+For example: Tessa runs `pdd install herdr --dry-run --json` on Linux before installing Herdr; PDD returns `installed: false`, `executed: false`, the `curl -fsSL https://herdr.dev/install.sh | sh` command, and exit `0`.
+
+It says no when:
+
+- the tool name is missing or not `herdr` → `unsupported_tool` (exit `2`, listing supported tools)
+- the official installer exits non-zero, times out after 180 seconds, or `herdr` is still missing afterward → `install_failed` (exit `1` with manual retry command)

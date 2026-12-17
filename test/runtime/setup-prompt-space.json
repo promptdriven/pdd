@@ -1,0 +1,185 @@
+{
+  "entry_path": "prompts/cli/doctor.prompt.md",
+  "initial_world": {
+    "files": {
+      "/home/sam/.codex": {"kind": "directory", "entries": ["AGENTS.md", "config.toml"]},
+      "/home/sam/.codex/AGENTS.md": {"kind": "symlink", "target": "/home/sam/dotfiles/AGENTS.md"},
+      "/home/sam/.codex/config.toml": {"kind": "file", "owned_by_user": true, "mode": 384, "content": "# Codex configuration\n"},
+      "/home/sam/dotfiles/AGENTS.md": {"kind": "file", "owned_by_user": true, "content": "# Sam's dotfiles\n"},
+      "/home/kai/.codex": {"kind": "directory", "entries": ["config.toml"]},
+      "/home/kai/.codex/config.toml": {"kind": "file", "owned_by_user": true, "mode": 384, "content": "# Codex configuration\n"},
+      "/home/lee/.codex/AGENTS.md": {"kind": "symlink", "target": "/home/lee/missing/AGENTS.md"},
+      "/opt/pdd/bin/pdd.mjs": {"kind": "file", "executable": true, "mode": 493},
+      "/opt/pdd/package.json": {"kind": "file", "content": "{\"name\":\"@promptdriven/pdd\",\"version\":\"0.2.1\"}"},
+      "/opt/pdd/skills": {"kind": "directory", "entries": ["pdd", "autopilot"]},
+      "/opt/pdd/skills/pdd": {"kind": "directory", "entries": ["SKILL.md"]},
+      "/opt/pdd/skills/pdd/SKILL.md": {"kind": "file", "content": "---\nname: pdd\nmetadata:\n  pdd-skills: 0.2.1\n---\n# Fixture skill\n"},
+      "/opt/pdd/skills/autopilot": {"kind": "directory", "entries": ["SKILL.md"]},
+      "/opt/pdd/skills/autopilot/SKILL.md": {"kind": "file", "content": "---\nname: autopilot\nmetadata:\n  pdd-skills: 0.2.1\n---\n# Fixture skill\n"},
+      "/usr/bin/codex": {"kind": "file", "executable": true, "mode": 493},
+      "/usr/bin/node": {"kind": "file", "executable": true, "mode": 493},
+      "/usr/bin/git": {"kind": "file", "executable": true, "mode": 493},
+      "/usr/bin/gh": {"kind": "file", "executable": true, "mode": 493}
+    },
+    "counter": 0,
+    "probes": {"count": 0},
+    "access_checks": [],
+    "git_checks": []
+  },
+  "simulation": {
+    "access.get": {
+      "action": "fixture.lookup",
+      "world_pointer": "/counter",
+      "cases": [
+        {"args": {"timeout_seconds": 20}, "call_index": 1, "result": {"status": "offline"}},
+        {"args": {"timeout_seconds": 20}, "call_index": 2, "result": {"status": "offline"}},
+        {"args": {"timeout_seconds": 20}, "call_index": 3, "result": {"status": "offline"}},
+        {"args": {"timeout_seconds": 20}, "call_index": 4, "result": {"status": "offline"}},
+        {"args": {"timeout_seconds": 20}, "call_index": 5, "result": {"status": "approved"}},
+        {"args": {"timeout_seconds": 20}, "call_index": 6, "result": {"status": "rejected"}}
+      ]
+    },
+    "cloud_access.check": {"action": "port.write", "world_pointer": "/access_checks", "result_template": {"status": "offline", "stdout": "  • Couldn't check your access (no connection).\n"}},
+    "fs.read": "kv.get(/files, key=/path)",
+    "fs.write": "kv.put(/files, key=/path, value=/file)",
+    "process.spawn": {
+      "action": "fixture.lookup",
+      "world_pointer": "/probes/count",
+      "cases": [
+        {"args": {"command": "git", "args": ["--version"]}, "result": {"exit_code": 0, "stdout": "git version 2.43.0\n"}},
+        {"args": {"command": "node", "args": ["--version"]}, "result": {"exit_code": 0, "stdout": "v22.23.5\n"}},
+        {"args": {"command": "gh", "args": ["--version"]}, "result": {"exit_code": 0, "stdout": "gh version 2.80.0\n"}},
+        {"args": {"command": "codex", "args": ["--version"]}, "result": {"exit_code": 0, "stdout": "codex 0.100.0\n"}}
+      ]
+    },
+    "git.root": {"action": "port.write", "world_pointer": "/git_checks", "result_template": {"root": "/repo"}}
+  },
+  "steps": [
+    {
+      "id": "offline-setup",
+      "entry_path": "prompts/cli/doctor.prompt.md",
+      "op": "run_setup",
+      "input": {"cwd": "/home/sam", "env": {"HOME": "/home/sam", "GH_TOKEN": "synthetic-fixture-token", "PDD_SETUP_NO_INSTALL": "1", "PATH": "/usr/bin"}, "yes": true, "update": false, "interactive": false, "stdin": "", "agents": ["codex"], "prompt_space": false, "package_root": "/opt/pdd", "skip_repo": true},
+      "checks": {
+        "1": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "contains", "Updated Prompt Space instructions in ~/.codex/AGENTS.md."],
+          ["world", "/files/~1home~1sam~1dotfiles~1AGENTS.md/content", "contains", "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker."]
+        ],
+        "3": [
+          ["result", "/stdout", "contains", "Couldn't check your access (no connection)."],
+          ["result", "/stdout", "contains", "Check approval: pdd request-access --status"],
+          ["result", "/stdout", "not_contains", "Prompt Interpreter access: not approved."]
+        ],
+        "6": [
+          ["result", "/stdout", "not_contains", ": pdd setup --prompt-space"]
+        ]
+      }
+    },
+    {
+      "id": "interactive-offline-setup",
+      "entry_path": "prompts/cli/doctor.prompt.md",
+      "op": "run_setup",
+      "input": {"cwd": "/home/kai", "env": {"HOME": "/home/kai", "GH_TOKEN": "synthetic-fixture-token", "PDD_SETUP_NO_INSTALL": "1", "PATH": "/usr/bin"}, "yes": false, "update": false, "interactive": true, "stdin": "n\n\n", "agents": ["codex"], "prompt_space": false, "package_root": "/opt/pdd", "skip_repo": true},
+      "checks": {
+        "1": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "contains", "Start in Prompt Space by default in Codex? [Y/n]"],
+          ["result", "/stdout", "contains", "Updated Prompt Space instructions in ~/.codex/AGENTS.md."],
+          ["world", "/files/~1home~1kai~1.codex~1AGENTS.md/content", "contains", "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker."]
+        ]
+      }
+    },
+    {
+      "id": "three-failed-checks",
+      "entry_path": "prompts/cli/doctor.prompt.md",
+      "op": "check_setup_access",
+      "input": {"env": {}},
+      "checks": {
+        "3": [
+          ["result", "/status", "=", "offline"],
+          ["result", "/stdout", "contains", "Couldn't check your access (no connection)."],
+          ["calls", "access.get", "=", 3]
+        ]
+      }
+    },
+    {
+      "id": "approval-after-retry",
+      "entry_path": "prompts/cli/doctor.prompt.md",
+      "op": "check_setup_access",
+      "input": {"env": {}},
+      "checks": {
+        "3": [
+          ["result", "/status", "=", "approved"],
+          ["calls", "access.get", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "rejected-check",
+      "entry_path": "prompts/cli/doctor.prompt.md",
+      "op": "check_setup_access",
+      "input": {"env": {}},
+      "checks": {
+        "3": [
+          ["result", "/status", "=", "rejected"],
+          ["result", "/stdout", "contains", "Prompt Interpreter access: not approved."],
+          ["result", "/stdout", "not_contains", "Couldn't check your access (no connection)."],
+          ["calls", "access.get", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "write-through-link",
+      "entry_path": "prompts/cli/project-setup.prompt.md",
+      "op": "apply_global_prompt_space_default",
+      "input": {"home": "/home/sam", "env": {}, "detected_agents": ["codex", "claude"]},
+      "checks": {
+        "2": [
+          ["world", "/files/~1home~1sam~1dotfiles~1AGENTS.md/content", "contains", "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed."],
+          ["result", "/errors", "=", []]
+        ],
+        "4": [
+          ["world", "/files/~1home~1sam~1.codex~1AGENTS.md", "=", {"kind": "symlink", "target": "/home/sam/dotfiles/AGENTS.md"}],
+          ["world", "/files/~1home~1sam~1dotfiles~1AGENTS.md/content", "contains", "# Sam's dotfiles\n"]
+        ]
+      }
+    },
+    {
+      "id": "init-shares-notes",
+      "entry_path": "prompts/cli/project-setup.prompt.md",
+      "op": "init_project_with_env",
+      "input": {"cwd": "/repo", "env": {}},
+      "checks": {
+        "2": [
+          ["result", "/changed", "=", true],
+          ["world", "/files/~1repo~1AGENTS.md/content", "contains", "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed."]
+        ]
+      }
+    },
+    {
+      "id": "continue-after-dangling-link",
+      "entry_path": "prompts/cli/project-setup.prompt.md",
+      "op": "apply_global_prompt_space_default",
+      "input": {"home": "/home/lee", "env": {}, "detected_agents": ["codex", "claude"]},
+      "checks": {
+        "5": [
+          ["result", "/updated_files", "=", ["/home/lee/.claude/CLAUDE.md"]],
+          ["result", "/errors", "=", [{"path": "/home/lee/.codex/AGENTS.md", "reason": "dangling symbolic link", "fix": "Repair the symbolic link to point to a regular file you own."}]]
+        ]
+      }
+    },
+    {
+      "id": "doctor-next",
+      "entry_path": "prompts/cli/doctor.prompt.md",
+      "op": "run_doctor",
+      "input": {"cwd": "/home/sam", "home": "/home/sam", "env": {"HOME": "/home/sam"}, "json": false},
+      "checks": {
+        "6": [
+          ["result", "/exit_code", "one_of", [0, 1]],
+          ["result", "/output", "not_contains", ": pdd setup --prompt-space"]
+        ]
+      }
+    }
+  ]
+}

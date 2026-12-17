@@ -1,0 +1,154 @@
+{
+  "entry_path": "prompts/cli/pdd-cli.prompt.md",
+  "initial_world": { "unused": [] },
+  "simulation": {
+    "package.readVersion": "port.write(/unused)",
+    "skills.findSkills": "port.write(/unused)",
+    "diagnostics.pathDiagnostic": "port.write(/unused)",
+    "setup.setupSkills": "port.write(/unused)",
+    "setup.setupProject": "port.write(/unused)",
+    "setup.setupAgentMcp": "port.write(/unused)",
+    "dispatch.prove": "port.write(/unused)",
+    "dispatch.startRun": "port.write(/unused)",
+    "dispatch.requestUptake": "port.write(/unused)",
+    "agents.checkWorkflowAgents": "port.write(/unused)",
+    "origin.resolve": "port.write(/unused)",
+    "credentials.readToken": "port.write(/unused)",
+    "metadata.get": "port.write(/unused)"
+  },
+  "steps": [
+    {
+      "id": "reject-flag-inline-value",
+      "op": "runPdd",
+      "input": { "argv": ["lint", "--json=true"] },
+      "checks": {
+        "inline-option-values": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--json"],
+          ["result", "/stderr", "contains", "pdd lint --help"]
+        ]
+      }
+    },
+    {
+      "id": "reject-empty-inline-value",
+      "op": "runPdd",
+      "input": { "argv": ["prove", "--base="] },
+      "checks": {
+        "inline-option-values": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--base"],
+          ["result", "/stderr", "contains", "pdd prove --help"]
+        ]
+      }
+    },
+    {
+      "id": "reject-bad-enum-value",
+      "op": "runPdd",
+      "input": { "argv": ["draw", "--theme", "sepia"] },
+      "checks": {
+        "actionable-value-and-dup-errors": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--theme"],
+          ["result", "/stderr", "contains", "auto, light, dark"],
+          ["result", "/stderr", "contains", "pdd draw --help"]
+        ]
+      }
+    },
+    {
+      "id": "reject-out-of-range-timeout",
+      "op": "runPdd",
+      "input": { "argv": ["test", "--timeout", "999"] },
+      "checks": {
+        "actionable-value-and-dup-errors": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--timeout"],
+          ["result", "/stderr", "contains", "1..120"],
+          ["result", "/stderr", "contains", "pdd test --help"]
+        ]
+      }
+    },
+    {
+      "id": "reject-duplicate-flag",
+      "op": "runPdd",
+      "input": { "argv": ["lint", "--diff", "--diff"] },
+      "checks": {
+        "actionable-value-and-dup-errors": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--diff"],
+          ["result", "/stderr", "contains", "pdd lint --help"]
+        ]
+      }
+    },
+    {
+      "id": "reject-missing-operand",
+      "op": "runPdd",
+      "input": { "argv": ["owner"] },
+      "checks": {
+        "missing-operand-and-subcommand-errors": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "pdd owner"],
+          ["result", "/stderr", "contains", "pdd owner --help"]
+        ]
+      }
+    },
+    {
+      "id": "reject-unknown-subcommand",
+      "op": "runPdd",
+      "input": { "argv": ["accounts", "bogus"] },
+      "checks": {
+        "missing-operand-and-subcommand-errors": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "bogus"],
+          ["result", "/stderr", "contains", "pdd accounts --help"]
+        ]
+      }
+    },
+    {
+      "id": "bare-vector-prints-help",
+      "op": "runPdd",
+      "input": { "argv": ["vector"] },
+      "checks": {
+        "bare-vector-help": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "Usage: pdd vector"],
+          ["result", "/stdout", "contains", "export"]
+        ]
+      }
+    },
+    {
+      "id": "focused-metrics-help",
+      "op": "runPdd",
+      "input": { "argv": ["metrics", "--help"] },
+      "checks": {
+        "focused-help-coverage": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "Usage: pdd metrics"],
+          ["result", "/stdout", "contains", "Options:"],
+          ["result", "/stdout", "contains", "--day-start"]
+        ]
+      }
+    },
+    {
+      "id": "focused-test-help-example",
+      "op": "runPdd",
+      "input": { "argv": ["test", "--help"] },
+      "checks": {
+        "focused-help-coverage": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "Examples:"],
+          ["result", "/stdout", "contains", "pdd test place-order --fresh"]
+        ]
+      }
+    }
+  ]
+}

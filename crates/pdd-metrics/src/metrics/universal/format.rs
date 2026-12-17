@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/metrics-model.prompt.md
+
 //! Clean, aligned terminal and Markdown table formatters (zero targets).
 
 use super::model::{MetricsCountSummary, UniversalMetricsReport};

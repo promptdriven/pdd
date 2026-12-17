@@ -96,6 +96,18 @@ test('validateBinaryHeader accepts valid target headers and rejects wrong archit
   assert.throws(() => validateBinaryHeader(junk, linuxX64), /Expected ELF executable/);
 });
 
+test('root package.json and package-lock.json bundle @promptdriven/runtime-client and runtime-jit/', () => {
+  const rootPkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  const lock = JSON.parse(readFileSync(join(ROOT, 'package-lock.json'), 'utf8'));
+  const depSpec = rootPkg.dependencies?.['@promptdriven/runtime-client'];
+  assert.match(String(depSpec), /^\^?2\.(?:[2-9]|[1-9]\d)\.\d+/, 'package.json must depend on @promptdriven/runtime-client >= 2.2.0');
+  assert.ok(Array.isArray(rootPkg.files) && rootPkg.files.includes('runtime-jit/'), 'package.json files must include runtime-jit/');
+  assert.equal(lock.packages?.['']?.dependencies?.['@promptdriven/runtime-client'], depSpec);
+  const lockedRc = lock.packages?.['node_modules/@promptdriven/runtime-client'];
+  assert.ok(lockedRc, 'package-lock.json must lock node_modules/@promptdriven/runtime-client');
+  assert.match(String(lockedRc.version), /^2\.(?:[2-9]|[1-9]\d)\.\d+/);
+});
+
 test('stageNativePackages packs all 5 platform tarballs with 0755 bits, stages GitHub Release assets, and stamps root tarball', t => {
   const sandbox = mkdtempSync(join(tmpdir(), 'pdd-stage-native-'));
   t.after(() => rmSync(sandbox, { recursive: true, force: true }));
@@ -115,6 +127,7 @@ test('stageNativePackages packs all 5 platform tarballs with 0755 bits, stages G
     repository: { type: 'git', url: 'git+https://github.com/promptdriven/pdd.git' },
     bin: { pdd: 'bin/pdd.mjs' },
     files: ['bin/', 'LICENSE'],
+    dependencies: { '@promptdriven/runtime-client': '^2.2.0' },
     publishConfig: { access: 'public' },
   };
   writeFileSync(join(repoDir, 'package.json'), `${JSON.stringify(rootPkg, null, 2)}\n`);
@@ -156,11 +169,12 @@ test('stageNativePackages packs all 5 platform tarballs with 0755 bits, stages G
   const untouchedRoot = JSON.parse(readFileSync(join(repoDir, 'package.json'), 'utf8'));
   assert.equal(untouchedRoot.optionalDependencies, undefined);
 
-  // Verify stamped root tarball carries all 5 exact optionalDependencies.
+  // Verify stamped root tarball carries all 5 exact optionalDependencies and preserves runtime-client dependency.
   const stampedManifest = JSON.parse(
     execFileSync('tar', ['-xOf', rootTarball, 'package/package.json'], { encoding: 'utf8' }),
   );
   assert.deepEqual(stampedManifest.optionalDependencies, buildOptionalDependenciesMap(version));
+  assert.equal(stampedManifest.dependencies?.['@promptdriven/runtime-client'], '^2.2.0');
 
   // Verify Unix platform tarballs preserve executable mode 0755 on bin/pdd.
   for (const key of ['darwin-arm64', 'linux-x64']) {

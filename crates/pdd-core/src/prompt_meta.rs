@@ -1,8 +1,12 @@
+// Prompt: prompts/cli/repo-hygiene-lint.prompt.md
+
 use pdd_infra::glob_regex::sha256_hex;
-use pdd_infra::path::{is_canonical_repo_path, join_posix, posix_dirname};
+use pdd_infra::path::{
+    decode_uri_component_lossy, is_canonical_repo_path, join_posix, posix_dirname,
+};
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,9 +108,11 @@ pub struct RelativeMarkdownLink {
     raw_target: String,
     target: String,
     canonical: bool,
+    image: bool,
     line: usize,
     in_dependencies: bool,
     in_caller_navigation: bool,
+    anchors: Vec<String>,
 }
 
 impl RelativeMarkdownLink {
@@ -122,6 +128,10 @@ impl RelativeMarkdownLink {
         self.canonical
     }
 
+    pub fn is_image(&self) -> bool {
+        self.image
+    }
+
     pub fn line(&self) -> usize {
         self.line
     }
@@ -133,6 +143,16 @@ impl RelativeMarkdownLink {
     pub fn in_caller_navigation(&self) -> bool {
         self.in_caller_navigation
     }
+
+    /// The link's first `#anchor` text without the `#`, or `None` when the link has none.
+    pub fn anchor(&self) -> Option<&str> {
+        self.anchors.first().map(String::as_str)
+    }
+
+    /// Every distinct non-empty `#anchor` written for this target on this line, in order.
+    pub fn anchors(&self) -> &[String] {
+        &self.anchors
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +161,7 @@ pub struct DependencyLink {
     target: String,
     canonical: bool,
     line: usize,
+    anchors: Vec<String>,
 }
 
 impl DependencyLink {
@@ -158,6 +179,11 @@ impl DependencyLink {
 
     pub fn line(&self) -> usize {
         self.line
+    }
+
+    /// Every distinct non-empty `#anchor` written for this target on this line, in order.
+    pub fn anchors(&self) -> &[String] {
+        &self.anchors
     }
 }
 
@@ -947,27 +973,6 @@ fn normalize_ref_label(text: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn decode_uri_component_lossy(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((hi << 4) | lo) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
-}
-
 pub fn strip_inline_code_spans_preserving_lines(prose_lines: &[NumberedLine]) -> Vec<NumberedLine> {
     static HEADING_RE: OnceLock<Regex> = OnceLock::new();
     let heading_re =
@@ -1053,13 +1058,13 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
         .get_or_init(|| Regex::new(r"(?i)^(?:caller|consumer)\s+navigation\b").expect("re"));
     let ref_def_re = REF_DEF_RE.get_or_init(|| {
         Regex::new(
-            r#"^ {0,3}\[([^\]]+)\]:\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*$"#,
+            r#"^ {0,3}\[([^\]]+)\]:\s*(?:<([^>#\r\n]+)(#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*$"#,
         )
         .expect("re")
     });
     let inline_re = INLINE_RE.get_or_init(|| {
         Regex::new(
-            r#"!?\[[^\[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)"#,
+            r#"!?\[[^\[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+)(#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)"#,
         )
         .expect("re")
     });
@@ -1072,54 +1077,90 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
     let scan = scan_markdown_lines_and_fences(&cleaned);
     let masked = strip_inline_code_spans_preserving_lines(scan.prose_lines());
 
-    let mut ref_map: HashMap<String, String> = HashMap::new();
+    // Each reference definition keeps its target and its `#anchor` text (with the `#`, or "").
+    let mut ref_map: HashMap<String, (String, String)> = HashMap::new();
     for item in &masked {
         if let Some(cap) = ref_def_re.captures(&item.text) {
             let target = cap
                 .get(2)
-                .or_else(|| cap.get(3))
+                .or_else(|| cap.get(4))
                 .map(|m| m.as_str())
                 .unwrap_or("");
-            ref_map.insert(normalize_ref_label(&cap[1]), target.trim().to_string());
+            let hash = cap
+                .get(3)
+                .or_else(|| cap.get(5))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            ref_map.insert(
+                normalize_ref_label(&cap[1]),
+                (target.trim().to_string(), hash.to_string()),
+            );
         }
     }
 
     let mut in_deps = false;
     let mut in_caller_nav = false;
-    let mut seen: HashSet<(String, usize, bool)> = HashSet::new();
-    let mut links = Vec::new();
+    let mut seen: HashMap<(String, usize, bool), usize> = HashMap::new();
+    let mut links: Vec<RelativeMarkdownLink> = Vec::new();
     let base_dir = posix_dirname(prompt_path);
 
-    let mut push_target = |raw_target: &str, line_no: usize, in_d: bool, in_cn: bool| {
-        let trimmed = raw_target
-            .trim()
-            .split('?')
-            .next()
-            .unwrap_or("")
-            .split('#')
-            .next()
-            .unwrap_or("");
-        if trimmed.is_empty() || non_rel_re.is_match(trimmed) {
-            return;
-        }
-        let decoded = decode_uri_component_lossy(trimmed);
-        let resolved = join_posix(base_dir, &decoded);
-        if resolved == prompt_path {
-            return;
-        }
-        if seen.insert((resolved.clone(), line_no, in_d)) {
-            links.push(RelativeMarkdownLink {
-                raw_target: trimmed.to_string(),
-                canonical: is_canonical_repo_path(&resolved),
-                target: resolved,
-                line: line_no,
-                in_dependencies: in_d,
-                in_caller_navigation: in_cn,
-            });
-        }
-    };
+    let mut push_target =
+        |raw_target: &str, hash: &str, line_no: usize, in_d: bool, in_cn: bool, image: bool| {
+            let trimmed = raw_target
+                .trim()
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .split('#')
+                .next()
+                .unwrap_or("");
+            if trimmed.is_empty() || non_rel_re.is_match(trimmed) {
+                return;
+            }
+            let decoded = decode_uri_component_lossy(trimmed);
+            let resolved = join_posix(base_dir, &decoded);
+            if resolved == prompt_path {
+                return;
+            }
+            let anchor = hash
+                .strip_prefix('#')
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(str::to_string);
+            let index = *seen
+                .entry((resolved.clone(), line_no, in_d))
+                .or_insert_with(|| {
+                    links.push(RelativeMarkdownLink {
+                        anchors: Vec::new(),
+                        raw_target: trimmed.to_string(),
+                        canonical: is_canonical_repo_path(&resolved),
+                        image,
+                        target: resolved,
+                        line: line_no,
+                        in_dependencies: in_d,
+                        in_caller_navigation: in_cn,
+                    });
+                    links.len() - 1
+                });
+            links[index].image &= image;
+            if let Some(anchor) = anchor {
+                let anchors = &mut links[index].anchors;
+                if !anchors.contains(&anchor) {
+                    anchors.push(anchor);
+                }
+            }
+        };
+
+    static DETAILS_CLOSE_RE: OnceLock<Regex> = OnceLock::new();
+    let details_close_re =
+        DETAILS_CLOSE_RE.get_or_init(|| Regex::new(r"(?i)^ {0,3}</details\s*>$").expect("re"));
 
     for item in &masked {
+        if details_close_re.is_match(item.text.trim_end()) {
+            in_deps = false;
+            in_caller_nav = false;
+            continue;
+        }
         if let Some(cap) = h2_re.captures(&item.text) {
             let title = cap[1].trim();
             in_deps = deps_re.is_match(title);
@@ -1132,17 +1173,36 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
         for cap in inline_re.captures_iter(&item.text) {
             let target = cap
                 .get(1)
-                .or_else(|| cap.get(2))
+                .or_else(|| cap.get(3))
                 .map(|m| m.as_str())
                 .unwrap_or("");
-            push_target(target, item.line_no, in_deps, in_caller_nav);
+            let hash = cap
+                .get(2)
+                .or_else(|| cap.get(4))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            push_target(
+                target,
+                hash,
+                item.line_no,
+                in_deps,
+                in_caller_nav,
+                cap[0].starts_with('!'),
+            );
         }
         for cap in ref_use_re.captures_iter(&item.text) {
             let raw_lbl = if !cap[2].is_empty() { &cap[2] } else { &cap[1] };
             let label = normalize_ref_label(raw_lbl);
             if !label.is_empty() {
-                if let Some(target) = ref_map.get(&label) {
-                    push_target(target, item.line_no, in_deps, in_caller_nav);
+                if let Some((target, hash)) = ref_map.get(&label) {
+                    push_target(
+                        target,
+                        hash,
+                        item.line_no,
+                        in_deps,
+                        in_caller_nav,
+                        cap[0].starts_with('!'),
+                    );
                 }
             }
         }
@@ -1159,6 +1219,7 @@ pub fn extract_dependency_links(text: &str, prompt_path: &str) -> Vec<Dependency
             target: l.target,
             canonical: l.canonical,
             line: l.line,
+            anchors: l.anchors,
         })
         .collect()
 }

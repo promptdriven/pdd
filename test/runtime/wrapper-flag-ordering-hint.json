@@ -1,0 +1,188 @@
+{
+  "entry_path": "prompts/cli/pdd-codex.prompt.md",
+  "steps": [
+    {
+      "id": "codex-misplaced-account-flag",
+      "op": "resolve_wrapper_flag_hint",
+      "input": {
+        "tool": "codex",
+        "argv": ["--dangerously-bypass-approvals-and-sandbox", "--account", "team-a"],
+        "exit_code": 2,
+        "subcommand_mode": true
+      },
+      "checks": {
+        "codex-account-hint": [
+          ["result", "/hint", "=", "Hint: put --account <label> right after pdd codex, before codex flags."],
+          ["result", "/hint", "not_contains", "team-a"]
+        ]
+      }
+    },
+    {
+      "id": "codex-misplaced-account-equals",
+      "op": "resolve_wrapper_flag_hint",
+      "input": {
+        "tool": "codex",
+        "argv": ["--full-auto", "--account=secret-label"],
+        "exit_code": 2,
+        "subcommand_mode": true
+      },
+      "checks": {
+        "codex-account-hint": [
+          ["result", "/hint", "=", "Hint: put --account <label> right after pdd codex, before codex flags."],
+          ["result", "/hint", "not_contains", "secret-label"]
+        ]
+      }
+    },
+    {
+      "id": "claude-misplaced-no-credits",
+      "op": "resolve_wrapper_flag_hint",
+      "input": {
+        "tool": "claude",
+        "argv": ["--print", "--no-credits", "hi"],
+        "exit_code": 1,
+        "subcommand_mode": true
+      },
+      "checks": {
+        "claude-credit-hint": [
+          ["result", "/hint", "=", "Hint: put --no-credits right after pdd claude, before claude flags."]
+        ]
+      }
+    },
+    {
+      "id": "claude-misplaced-allow-credits",
+      "op": "resolve_wrapper_flag_hint",
+      "input": {
+        "tool": "claude",
+        "argv": ["--model", "opus", "--allow-credits"],
+        "exit_code": 1,
+        "subcommand_mode": true
+      },
+      "checks": {
+        "claude-credit-hint": [
+          ["result", "/hint", "=", "Hint: put --allow-credits right after pdd claude, before claude flags."]
+        ]
+      }
+    },
+    {
+      "id": "agy-misplaced-pdd-help",
+      "op": "resolve_wrapper_flag_hint",
+      "input": {
+        "tool": "agy",
+        "argv": ["--conversation", "c-42", "--pdd-help"],
+        "exit_code": 1,
+        "subcommand_mode": true
+      },
+      "checks": {
+        "agy-flag-hint": [
+          ["result", "/hint", "=", "Hint: put --pdd-help right after pdd agy, before agy flags."]
+        ]
+      }
+    },
+    {
+      "id": "agy-misplaced-account",
+      "op": "resolve_wrapper_flag_hint",
+      "input": {
+        "tool": "agy",
+        "argv": ["--conversation", "c-42", "--account", "team-a"],
+        "exit_code": 1,
+        "subcommand_mode": true
+      },
+      "checks": {
+        "agy-flag-hint": [
+          ["result", "/hint", "=", "Hint: put --account <label> right after pdd agy, before agy flags."],
+          ["result", "/hint", "not_contains", "team-a"]
+        ]
+      }
+    },
+    {
+      "id": "no-hint-on-zero-exit",
+      "op": "resolve_wrapper_flag_hint",
+      "input": {
+        "tool": "codex",
+        "argv": ["--full-auto", "--account", "team-a"],
+        "exit_code": 0,
+        "subcommand_mode": true
+      },
+      "checks": {
+        "successful-exit": [
+          ["result", "/hint", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "no-hint-after-leading-separator",
+      "op": "resolve_wrapper_flag_hint",
+      "input": {
+        "tool": "codex",
+        "argv": ["--", "--account", "team-a"],
+        "exit_code": 2,
+        "subcommand_mode": true
+      },
+      "checks": {
+        "after-separator": [
+          ["result", "/hint", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "no-hint-after-mid-separator",
+      "op": "resolve_wrapper_flag_hint",
+      "input": {
+        "tool": "codex",
+        "argv": ["--full-auto", "--", "--no-credits"],
+        "exit_code": 2,
+        "subcommand_mode": true
+      },
+      "checks": {
+        "after-separator": [
+          ["result", "/hint", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "no-hint-after-standalone-separator",
+      "op": "resolve_wrapper_flag_hint",
+      "input": {
+        "tool": "codex",
+        "argv": ["--no-credits", "--", "--account", "team-a"],
+        "exit_code": 2,
+        "subcommand_mode": false
+      },
+      "checks": {
+        "after-separator": [
+          ["result", "/hint", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "no-hint-for-leading-wrapper-flag",
+      "op": "resolve_wrapper_flag_hint",
+      "input": {
+        "tool": "codex",
+        "argv": ["--account", "team-a", "--full-auto"],
+        "exit_code": 2,
+        "subcommand_mode": true
+      },
+      "checks": {
+        "leading-or-lookalike": [
+          ["result", "/hint", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "no-hint-for-lookalike-flag",
+      "op": "resolve_wrapper_flag_hint",
+      "input": {
+        "tool": "claude",
+        "argv": ["--print", "--account-id", "123"],
+        "exit_code": 1,
+        "subcommand_mode": true
+      },
+      "checks": {
+        "leading-or-lookalike": [
+          ["result", "/hint", "=", null]
+        ]
+      }
+    }
+  ]
+}

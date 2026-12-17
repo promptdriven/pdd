@@ -1,0 +1,602 @@
+{
+  "entry_path": "prompts/cli/wrapper-native-parity.prompt.md",
+  "steps": [
+    {
+      "id": "standard-oauth-and-scrub-all-11",
+      "op": "resolve_claude_launch_policy",
+      "input": {
+        "argv": [
+          "--model",
+          "sonnet",
+          "--effort",
+          "high"
+        ],
+        "env_keys": [
+          "PATH",
+          "HOME",
+          "CLAUDE_CODE_USE_MANTLE",
+          "CLAUDE_CODE_USE_GATEWAY",
+          "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+          "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+          "ANTHROPIC_UNIX_SOCKET",
+          "ANTHROPIC_CUSTOM_HEADERS",
+          "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+          "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+          "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+          "CLAUDE_CODE_HOST_CREDS_FILE",
+          "CLAUDE_CODE_API_BASE_URL",
+          "EDITOR"
+        ],
+        "is_owner": true,
+        "auto_rotate": false,
+        "lease_id": "lse_cl_1",
+        "pddg_grant": "pddg_fixture_grant_1",
+        "gateway_origin": "https://claude-gateway.promptdriven.ai/",
+        "rate_limit_tier": "default_claude_max_20x",
+        "has_bare_flag": false,
+        "has_print_flag": false,
+        "output_format": null,
+        "inject_effort_opt_in": false,
+        "is_window_1_with_replaced_cache": false
+      },
+      "checks": {
+        "standard-oauth-and-guards": [
+          [
+            "result",
+            "/route",
+            "=",
+            "leased"
+          ],
+          [
+            "result",
+            "/auth_env_mode",
+            "=",
+            "oauth_token"
+          ],
+          [
+            "result",
+            "/gateway_env/ANTHROPIC_BASE_URL",
+            "=",
+            "https://claude-gateway.promptdriven.ai"
+          ],
+          [
+            "result",
+            "/gateway_env/CLAUDE_CODE_API_BASE_URL",
+            "=",
+            "https://claude-gateway.promptdriven.ai"
+          ],
+          [
+            "result",
+            "/gateway_env/CLAUDE_CODE_GB_BASE_URL",
+            "=",
+            "https://claude-gateway.promptdriven.ai"
+          ],
+          [
+            "result",
+            "/gateway_env/CLAUDE_CODE_ENDPOINT_SERVES_WEB_SEARCH",
+            "=",
+            "1"
+          ],
+          [
+            "result",
+            "/gateway_env/CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+            "=",
+            "1"
+          ],
+          [
+            "result",
+            "/gateway_env/CLAUDE_CODE_RATE_LIMIT_TIER",
+            "=",
+            "default_claude_max_20x"
+          ],
+          [
+            "result",
+            "/gateway_env/DISABLE_LOGIN_COMMAND",
+            "=",
+            "1"
+          ],
+          [
+            "result",
+            "/gateway_env/DISABLE_LOGOUT_COMMAND",
+            "=",
+            "1"
+          ],
+          [
+            "result",
+            "/gateway_env/CLAUDE_CODE_OAUTH_TOKEN",
+            "=",
+            "pddg_fixture_grant_1"
+          ],
+          [
+            "result",
+            "/gateway_env/ANTHROPIC_API_KEY",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stripped_env_vars",
+            "count",
+            11
+          ],
+          [
+            "result",
+            "/stripped_env_vars",
+            "=",
+            [
+              "CLAUDE_CODE_USE_MANTLE",
+              "CLAUDE_CODE_USE_GATEWAY",
+              "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+              "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+              "ANTHROPIC_UNIX_SOCKET",
+              "ANTHROPIC_CUSTOM_HEADERS",
+              "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+              "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+              "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+              "CLAUDE_CODE_HOST_CREDS_FILE",
+              "CLAUDE_CODE_API_BASE_URL"
+            ]
+          ],
+          [
+            "result",
+            "/mutate_json_stdout",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/keep_heartbeat_alive",
+            "=",
+            true
+          ]
+        ]
+      }
+    },
+    {
+      "id": "bare-api-key-and-window1-heartbeat",
+      "op": "resolve_claude_launch_policy",
+      "input": {
+        "argv": [
+          "--bare",
+          "-p",
+          "ping",
+          "--output-format",
+          "json"
+        ],
+        "env_keys": [
+          "PATH",
+          "CLAUDE_CODE_USE_MANTLE",
+          "CLAUDE_CODE_HOST_CREDS_FILE"
+        ],
+        "is_owner": false,
+        "auto_rotate": true,
+        "lease_id": "lse_cl_2",
+        "pddg_grant": "pddg_fixture_grant_2",
+        "gateway_origin": "https://claude-gateway.promptdriven.ai",
+        "rate_limit_tier": null,
+        "has_bare_flag": true,
+        "has_print_flag": true,
+        "output_format": "json",
+        "inject_effort_opt_in": false,
+        "is_window_1_with_replaced_cache": true
+      },
+      "checks": {
+        "bare-api-key-and-json-preservation": [
+          [
+            "result",
+            "/route",
+            "=",
+            "leased"
+          ],
+          [
+            "result",
+            "/auth_env_mode",
+            "=",
+            "api_key"
+          ],
+          [
+            "result",
+            "/gateway_env/ANTHROPIC_API_KEY",
+            "=",
+            "pddg_fixture_grant_2"
+          ],
+          [
+            "result",
+            "/gateway_env/CLAUDE_CODE_OAUTH_TOKEN",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/gateway_env/DISABLE_LOGOUT_COMMAND",
+            "=",
+            "1"
+          ],
+          [
+            "result",
+            "/stripped_env_vars",
+            "=",
+            [
+              "CLAUDE_CODE_USE_MANTLE",
+              "CLAUDE_CODE_HOST_CREDS_FILE"
+            ]
+          ],
+          [
+            "result",
+            "/mutate_json_stdout",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/keep_heartbeat_alive",
+            "=",
+            true
+          ]
+        ]
+      }
+    },
+    {
+      "id": "opt-in-json-effort-mutation",
+      "op": "resolve_claude_launch_policy",
+      "input": {
+        "argv": [
+          "-p",
+          "ping",
+          "--output-format",
+          "json",
+          "--effort",
+          "high"
+        ],
+        "env_keys": [
+          "PATH"
+        ],
+        "is_owner": true,
+        "auto_rotate": true,
+        "lease_id": "lse_cl_3",
+        "pddg_grant": "pddg_fixture_grant_3",
+        "gateway_origin": "https://claude-gateway.promptdriven.ai",
+        "rate_limit_tier": null,
+        "has_bare_flag": false,
+        "has_print_flag": true,
+        "output_format": "json",
+        "inject_effort_opt_in": true,
+        "is_window_1_with_replaced_cache": false
+      },
+      "checks": {
+        "opt-in-effort-json-mutation": [
+          [
+            "result",
+            "/route",
+            "=",
+            "leased"
+          ],
+          [
+            "result",
+            "/mutate_json_stdout",
+            "=",
+            true
+          ]
+        ]
+      }
+    },
+    {
+      "id": "route-auth-status",
+      "op": "resolve_claude_launch_policy",
+      "input": {
+        "argv": [
+          "auth",
+          "status"
+        ],
+        "env_keys": [],
+        "is_owner": true,
+        "auto_rotate": true,
+        "lease_id": "",
+        "pddg_grant": "",
+        "gateway_origin": "https://claude-gateway.promptdriven.ai",
+        "has_bare_flag": false,
+        "has_print_flag": false,
+        "inject_effort_opt_in": false,
+        "is_window_1_with_replaced_cache": false
+      },
+      "checks": {
+        "v2-subcommand-routing": [
+          [
+            "result",
+            "/route",
+            "=",
+            "auth_status_pdd"
+          ],
+          [
+            "result",
+            "/auth_env_mode",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/keep_heartbeat_alive",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "route-accept-program-offline",
+      "op": "resolve_claude_launch_policy",
+      "input": {
+        "argv": [
+          "accept-program"
+        ],
+        "env_keys": [],
+        "is_owner": true,
+        "auto_rotate": true,
+        "lease_id": "",
+        "pddg_grant": "",
+        "gateway_origin": "https://claude-gateway.promptdriven.ai",
+        "has_bare_flag": false,
+        "has_print_flag": false,
+        "inject_effort_opt_in": false,
+        "is_window_1_with_replaced_cache": false
+      },
+      "checks": {
+        "v2-subcommand-routing": [
+          [
+            "result",
+            "/route",
+            "=",
+            "offline_passthrough"
+          ],
+          [
+            "result",
+            "/auth_env_mode",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "route-rc-and-account-switch-leased",
+      "op": "resolve_claude_launch_policy",
+      "input": {
+        "argv": [
+          "--allow-account-switch",
+          "--cloud",
+          "--rc"
+        ],
+        "env_keys": [],
+        "is_owner": true,
+        "auto_rotate": false,
+        "lease_id": "lse_cl_4",
+        "pddg_grant": "pddg_fixture_grant_4",
+        "gateway_origin": "https://claude-gateway.promptdriven.ai",
+        "has_bare_flag": false,
+        "has_print_flag": false,
+        "inject_effort_opt_in": false,
+        "is_window_1_with_replaced_cache": false
+      },
+      "checks": {
+        "v2-subcommand-routing": [
+          [
+            "result",
+            "/route",
+            "=",
+            "leased"
+          ],
+          [
+            "result",
+            "/auth_env_mode",
+            "=",
+            "oauth_token"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "route-bg-refused",
+      "op": "resolve_claude_launch_policy",
+      "input": {
+        "argv": [
+          "--bg",
+          "run tests"
+        ],
+        "env_keys": [],
+        "is_owner": true,
+        "auto_rotate": true,
+        "lease_id": "",
+        "pddg_grant": "",
+        "gateway_origin": "https://claude-gateway.promptdriven.ai",
+        "has_bare_flag": false,
+        "has_print_flag": false,
+        "inject_effort_opt_in": false,
+        "is_window_1_with_replaced_cache": false
+      },
+      "checks": {
+        "v2-subcommand-routing": [
+          [
+            "result",
+            "/route",
+            "=",
+            "refuse_detached"
+          ],
+          [
+            "result",
+            "/auth_env_mode",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "enroll-full-oauth-ok",
+      "op": "classify_claude_enrollment",
+      "input": {
+        "mode": "full_oauth",
+        "access_token": "fixture-claude-access-token",
+        "has_refresh_token": true,
+        "scopes": [
+          "user:inference",
+          "user:profile",
+          "user:mcp_servers",
+          "user:sessions:claude_code"
+        ],
+        "subscription_type": "max",
+        "rate_limit_tier": "default_claude_max_20x"
+      },
+      "checks": {
+        "full-oauth-and-setup-token-enrollment": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/mode",
+            "=",
+            "full_oauth"
+          ],
+          [
+            "result",
+            "/inference_only",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/has_refresh_token",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/scopes",
+            "count",
+            4
+          ],
+          [
+            "result",
+            "/subscription_type",
+            "=",
+            "max"
+          ],
+          [
+            "result",
+            "/rate_limit_tier",
+            "=",
+            "default_claude_max_20x"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "enroll-legacy-setup-token-ok",
+      "op": "classify_claude_enrollment",
+      "input": {
+        "mode": "setup_token",
+        "access_token": "fixture-claude-setup-token",
+        "has_refresh_token": false,
+        "scopes": [],
+        "subscription_type": null,
+        "rate_limit_tier": null
+      },
+      "checks": {
+        "full-oauth-and-setup-token-enrollment": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/mode",
+            "=",
+            "setup_token"
+          ],
+          [
+            "result",
+            "/inference_only",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/has_refresh_token",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/scopes",
+            "=",
+            [
+              "user:inference"
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "id": "enroll-blank-access-token-rejected",
+      "op": "classify_claude_enrollment",
+      "input": {
+        "mode": "full_oauth",
+        "access_token": "   ",
+        "has_refresh_token": true,
+        "scopes": [
+          "user:inference"
+        ]
+      },
+      "checks": {
+        "full-oauth-and-setup-token-enrollment": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error",
+            "=",
+            "missing_access_token"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "enroll-full-oauth-missing-refresh-rejected",
+      "op": "classify_claude_enrollment",
+      "input": {
+        "mode": "full_oauth",
+        "access_token": "fixture-claude-access-token",
+        "has_refresh_token": false,
+        "scopes": [
+          "user:inference",
+          "user:profile"
+        ]
+      },
+      "checks": {
+        "full-oauth-and-setup-token-enrollment": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error",
+            "=",
+            "missing_refresh_token"
+          ]
+        ]
+      }
+    }
+  ]
+}

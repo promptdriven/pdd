@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-claude.prompt.md
+
 //! Claude CLI flag tables, `--settings` extraction/merging, `--` arg splicing,
 //! and invocation classification matching `src/accounts/claude-args.mjs` and `src/pdd-claude.mjs`.
 
@@ -66,6 +68,7 @@ pub const CLAUDE_OPTIONAL_VALUE_FLAGS: &[&str] = &[
     "--from-pr",
     "--prompt-suggestions",
     "-r",
+    "--rc",
     "--remote-control",
     "--resume",
     "--teleport",
@@ -74,6 +77,7 @@ pub const CLAUDE_OPTIONAL_VALUE_FLAGS: &[&str] = &[
 ];
 
 pub const CLAUDE_BOOL_FLAGS: &[&str] = &[
+    "--allow-account-switch",
     "--allow-dangerously-skip-permissions",
     "--ax-screen-reader",
     "--bare",
@@ -108,7 +112,16 @@ pub const CLAUDE_BOOL_FLAGS: &[&str] = &[
 pub const CLAUDE_SESSION_ONLY_FLAGS: &[&str] = &[
     "--agent",
     "--agents",
+    "--allow-account-switch",
     "--allow-dangerously-skip-permissions",
+    "--autocompact",
+    "--cloud",
+    "--desktop",
+    "--effort",
+    "--model",
+    "--rc",
+    "--remote-control",
+    "--teleport",
     "--allowedTools",
     "--allowed-tools",
     "--append-system-prompt",
@@ -173,6 +186,7 @@ const PASS_THROUGH_SUBCOMMANDS: &[&str] = &[
     "rm",
     "respawn",
     "gateway",
+    "accept-program",
 ];
 
 fn is_known_claude_or_wrapper_option(token: &str) -> bool {
@@ -182,6 +196,8 @@ fn is_known_claude_or_wrapper_option(token: &str) -> bool {
     if token == "--"
         || token == "--account"
         || token.starts_with("--account=")
+        || token == "--allow-credits"
+        || token == "--no-credits"
         || token == "--pdd-help"
     {
         return true;
@@ -200,13 +216,19 @@ fn is_known_claude_or_wrapper_option(token: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedClaudeArgs {
     preferred_account: Option<String>,
+    allow_paid_credits: Option<bool>,
     show_pdd_help: bool,
     claude_args: Vec<String>,
+    misplaced_wrapper_flag: Option<&'static str>,
 }
 
 impl ParsedClaudeArgs {
     pub fn preferred_account(&self) -> Option<&str> {
         self.preferred_account.as_deref()
+    }
+
+    pub fn allow_paid_credits(&self) -> Option<bool> {
+        self.allow_paid_credits
     }
 
     pub fn show_pdd_help(&self) -> bool {
@@ -215,6 +237,10 @@ impl ParsedClaudeArgs {
 
     pub fn claude_args(&self) -> &[String] {
         &self.claude_args
+    }
+
+    pub fn misplaced_wrapper_flag(&self) -> Option<&'static str> {
+        self.misplaced_wrapper_flag
     }
 }
 
@@ -236,11 +262,15 @@ pub(super) fn parse_claude_args(
         2,
         invocation,
     )?;
+    let allow_paid_credits = parsed.allow_paid_credits();
+    let misplaced_wrapper_flag = parsed.misplaced_wrapper_flag();
     let (preferred_account, show_pdd_help, claude_args) = parsed.into_parts();
     Ok(ParsedClaudeArgs {
         preferred_account,
+        allow_paid_credits,
         show_pdd_help,
         claude_args,
+        misplaced_wrapper_flag,
     })
 }
 
@@ -251,6 +281,10 @@ pub struct ClaudeInvocation {
     subcommand_arg: Option<String>,
     has_bare_flag: bool,
     has_background_flag: bool,
+    has_print_flag: bool,
+    output_format: Option<String>,
+    effort: Option<String>,
+    pub(super) resume_id: Option<String>,
 }
 
 impl ClaudeInvocation {
@@ -273,23 +307,32 @@ impl ClaudeInvocation {
     pub fn has_background_flag(&self) -> bool {
         self.has_background_flag
     }
-}
 
-fn is_reserved_subcommand(name: Option<&str>) -> bool {
-    let Some(s) = name else {
-        return false;
-    };
-    matches!(s, "logout" | "login" | "setup-token" | "auth")
-        || PASS_THROUGH_SUBCOMMANDS.contains(&s)
+    pub fn has_print_flag(&self) -> bool {
+        self.has_print_flag
+    }
+
+    pub(super) fn output_format(&self) -> Option<&str> {
+        self.output_format.as_deref()
+    }
+
+    pub(super) fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
+    }
 }
 
 pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
     let mut subcommand: Option<String> = None;
     let mut subcommand_arg: Option<String> = None;
     let mut has_help_or_version = false;
-    let mut has_bare_flag = false;
-    let mut has_background_flag = false;
-    let mut has_session_only_flag = false;
+    let mut saw_bare_flag = false;
+    let mut saw_background_flag = false;
+    let mut has_print_flag = false;
+    let mut has_session_only_before_subcmd = false;
+    let mut has_any_session_only = false;
+    let mut output_format = None;
+    let mut effort = None;
+    let mut resume_id = None;
 
     let mut i = 0usize;
     while i < claude_args.len() {
@@ -303,37 +346,50 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             continue;
         }
         if token == "--bare" {
+            has_any_session_only = true;
             if subcommand.is_none() {
-                has_session_only_flag = true;
+                has_session_only_before_subcmd = true;
             }
-            if !is_reserved_subcommand(subcommand.as_deref()) {
-                has_bare_flag = true;
-            }
+            saw_bare_flag = true;
             i += 1;
             continue;
         }
         if token == "--bg" || token == "--background" {
+            has_any_session_only = true;
             if subcommand.is_none() {
-                has_session_only_flag = true;
+                has_session_only_before_subcmd = true;
             }
-            if !is_reserved_subcommand(subcommand.as_deref()) {
-                has_background_flag = true;
+            saw_background_flag = true;
+            i += 1;
+            continue;
+        }
+        if let Some((flag_name, value)) = token.split_once('=').filter(|_| token.starts_with("--"))
+        {
+            if CLAUDE_SESSION_ONLY_FLAGS.contains(&flag_name) {
+                has_any_session_only = true;
+                if subcommand.is_none() {
+                    has_session_only_before_subcmd = true;
+                }
+            }
+            match flag_name {
+                "--output-format" => output_format = Some(value.to_string()),
+                "--effort" => effort = Some(value.to_string()),
+                "--resume" => resume_id = Some(value.to_string()),
+                _ => {}
             }
             i += 1;
             continue;
         }
-        if token.starts_with("--") && token.contains('=') {
-            let flag_name = token.split('=').next().unwrap_or(token);
-            if subcommand.is_none() && CLAUDE_SESSION_ONLY_FLAGS.contains(&flag_name) {
-                has_session_only_flag = true;
+        if CLAUDE_SESSION_ONLY_FLAGS.contains(&token.as_str()) {
+            has_any_session_only = true;
+            if subcommand.is_none() {
+                has_session_only_before_subcmd = true;
             }
-            i += 1;
-            continue;
-        }
-        if subcommand.is_none() && CLAUDE_SESSION_ONLY_FLAGS.contains(&token.as_str()) {
-            has_session_only_flag = true;
         }
         if CLAUDE_VARIADIC_VALUE_FLAGS.contains(&token.as_str()) {
+            if claude_args.get(i + 1).is_some_and(|next| next == "--") {
+                break;
+            }
             if i + 1 < claude_args.len() {
                 i += 1;
                 while i + 1 < claude_args.len()
@@ -347,14 +403,35 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             continue;
         }
         if CLAUDE_VALUE_FLAGS.contains(&token.as_str()) {
+            let value = claude_args.get(i + 1);
+            if value.is_some_and(|next| next == "--") {
+                break;
+            }
+            match token.as_str() {
+                "--output-format" => output_format = value.cloned(),
+                "--effort" => effort = value.cloned(),
+                _ => {}
+            }
             i += 2;
             continue;
         }
         if CLAUDE_OPTIONAL_VALUE_FLAGS.contains(&token.as_str()) {
             if let Some(next) = claude_args.get(i + 1) {
                 if next != "--" && !next.starts_with('-') {
+                    if token == "--resume" {
+                        resume_id = Some(next.clone());
+                    }
                     i += 1;
                 }
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(token.as_str(), "-p" | "--print") {
+            has_print_flag = true;
+            has_any_session_only = true;
+            if subcommand.is_none() {
+                has_session_only_before_subcmd = true;
             }
             i += 1;
             continue;
@@ -373,15 +450,24 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
 
     let mode = if has_help_or_version {
         "pass_through"
-    } else if !has_session_only_flag && subcommand.as_deref() == Some("logout") {
+    } else if !has_session_only_before_subcmd
+        && (subcommand.as_deref() == Some("logout")
+            || (subcommand.as_deref() == Some("auth")
+                && subcommand_arg.as_deref() == Some("logout")))
+    {
         "logout"
-    } else if !has_session_only_flag
+    } else if !has_session_only_before_subcmd
+        && subcommand.as_deref() == Some("auth")
+        && subcommand_arg.as_deref() == Some("status")
+    {
+        "auth_status_pdd"
+    } else if !has_session_only_before_subcmd
         && (matches!(subcommand.as_deref(), Some("login" | "setup-token"))
             || (subcommand.as_deref() == Some("auth")
-                && matches!(subcommand_arg.as_deref(), Some("login" | "logout"))))
+                && subcommand_arg.as_deref() == Some("login")))
     {
         "login_hint"
-    } else if !has_session_only_flag
+    } else if !has_any_session_only
         && (subcommand.as_deref() == Some("auth")
             || subcommand
                 .as_deref()
@@ -392,12 +478,19 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
         "leased"
     };
 
+    let has_bare_flag = saw_bare_flag && mode == "leased";
+    let has_background_flag = saw_background_flag && mode == "leased";
+
     ClaudeInvocation {
         mode,
         subcommand,
         subcommand_arg,
         has_bare_flag,
         has_background_flag,
+        has_print_flag,
+        output_format,
+        effort,
+        resume_id,
     }
 }
 
@@ -572,4 +665,101 @@ pub fn inject_claude_settings_arg(stripped_args: &[String], settings_path: &Path
     out.push(settings_path.to_string_lossy().into_owned());
     out.extend_from_slice(stripped_args);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inspect_claude_invocation;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn inspect_tracks_last_effort_and_output_format_before_double_dash() {
+        let inv = inspect_claude_invocation(&args(&[
+            "-p",
+            "hi",
+            "--output-format",
+            "text",
+            "--effort=low",
+            "--output-format=json",
+            "--effort",
+            "max",
+            "--",
+            "--effort",
+            "ignored",
+            "--output-format",
+            "stream-json",
+        ]));
+        assert_eq!(inv.mode(), "leased");
+        assert_eq!(inv.output_format(), Some("json"));
+        assert_eq!(inv.effort(), Some("max"));
+    }
+
+    #[test]
+    fn inspect_ignores_effort_inside_value_and_variadic_flags_and_respects_override() {
+        let inv = inspect_claude_invocation(&args(&[
+            "--output-format=json",
+            "--system-prompt",
+            "--effort=max",
+            "--add-dir",
+            "dir1",
+            "dir2",
+        ]));
+        assert_eq!(inv.output_format(), Some("json"));
+        assert_eq!(inv.effort(), None);
+
+        let inv_after_variadic = inspect_claude_invocation(&args(&[
+            "--add-dir",
+            "dir1",
+            "dir2",
+            "--effort",
+            "high",
+            "--output-format",
+            "json",
+            "--output-format",
+            "stream-json",
+        ]));
+        assert_eq!(inv_after_variadic.effort(), Some("high"));
+        assert_eq!(inv_after_variadic.output_format(), Some("stream-json"));
+
+        let inv_double_dash_after_flag = inspect_claude_invocation(&args(&[
+            "--output-format",
+            "json",
+            "--effort",
+            "--",
+            "--effort",
+            "max",
+        ]));
+        assert_eq!(inv_double_dash_after_flag.output_format(), Some("json"));
+        assert_eq!(inv_double_dash_after_flag.effort(), None);
+    }
+
+    #[test]
+    fn post_subcommand_session_flags_route_to_leased_matching_policy() {
+        let args = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // Post-subcommand session flags override offline passthrough subcommands (P1-6)
+        let update_model = inspect_claude_invocation(&args(&["update", "--model", "sonnet"]));
+        assert_eq!(update_model.mode(), "leased");
+
+        let mcp_print = inspect_claude_invocation(&args(&["mcp", "-p", "explain mcp"]));
+        assert_eq!(mcp_print.mode(), "leased");
+        assert!(mcp_print.has_print_flag());
+
+        let update_bare = inspect_claude_invocation(&args(&["update", "--bare"]));
+        assert_eq!(update_bare.mode(), "leased");
+        assert!(update_bare.has_bare_flag());
+
+        // Pure passthrough subcommands without session-only flags stay pass_through
+        assert_eq!(
+            inspect_claude_invocation(&args(&["update"])).mode(),
+            "pass_through"
+        );
+        assert_eq!(
+            inspect_claude_invocation(&args(&["mcp", "list"])).mode(),
+            "pass_through"
+        );
+    }
 }

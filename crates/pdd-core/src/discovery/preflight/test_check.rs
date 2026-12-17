@@ -1,9 +1,13 @@
+// Prompt: prompts/cli/test-selection.prompt.md
+
 use crate::discovery::markdown_refs::story_complexity_warning_line;
 use crate::discovery::preflight::schema::{show_str, show_value};
-use crate::discovery::preflight::{prompt_refusal, prompt_schema_refusals, PreflightCache};
+use crate::discovery::preflight::{prompt_refusal, prompt_tree_problems, PreflightCache};
 use crate::discovery::{read_text_file, PreflightProblem};
-use crate::scenario::checks::{extract_story_criteria, numbered_story_criteria};
+use crate::scenario::checks::positional_index;
+use crate::scenario::exact_json::ExactJson;
 use crate::scenario::V1_SCENARIO_SCHEMA;
+use crate::scenario::{criterion_name, extract_story_criteria, numbered_story_criteria};
 use crate::workspace::WorkspacePolicy;
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -25,7 +29,6 @@ const TOP_KEYS: &[&str] = &[
     "context_byte_budget",
     "criteria_scope",
     "prompt_mappings",
-    "app_maps",
 ];
 
 const REQUIRED_KEYS: &[&str] = &["schema_version", "criteria", "initial_world", "steps"];
@@ -50,6 +53,15 @@ const EXACT_BASE_OPS: &[&str] = &[
     "one_of",
     "count",
     "integer_relation",
+];
+
+const HTML_LAYOUT_OPS: &[&str] = &[
+    "no_overlap",
+    "max_header_viewport_ratio",
+    "no_horizontal_overflow",
+    "no_mid_word_wrap",
+    "svg_geometry",
+    "dom_transition",
 ];
 
 const CALLS_OPS: &[&str] = &["count", "equals", "not_equals", "one_of"];
@@ -100,9 +112,25 @@ fn is_valid_json_pointer(path: &str) -> bool {
     true
 }
 
-fn exact_check(check: &Map<String, Value>) -> bool {
+fn is_html_layout_check(check: &Map<String, Value>) -> bool {
+    check.get("target").and_then(Value::as_str) == Some("result")
+        && check
+            .get("html")
+            .and_then(Value::as_object)
+            .and_then(|h| h.get("kind"))
+            .and_then(Value::as_str)
+            == Some("layout")
+}
+
+fn is_check_op_for(check: &Map<String, Value>, op: &str) -> bool {
+    is_check_op(op) || (is_html_layout_check(check) && HTML_LAYOUT_OPS.contains(&op))
+}
+
+pub(crate) fn exact_check(check: &Map<String, Value>) -> bool {
     let op = check.get("op").and_then(Value::as_str).unwrap_or("");
-    is_exact_op(op) || (check.contains_key("html") && op == "exists")
+    is_exact_op(op)
+        || (check.contains_key("html") && op == "exists")
+        || (is_html_layout_check(check) && HTML_LAYOUT_OPS.contains(&op))
 }
 
 fn ordinary_inexact_check(check: &Map<String, Value>) -> bool {
@@ -137,13 +165,8 @@ pub fn criterion_plan_valid(doc: &Map<String, Value>, story: &[String]) -> bool 
     let Some(steps) = doc.get("steps").and_then(Value::as_array) else {
         return false;
     };
-    if criteria.is_empty() || doc.contains_key("criteria_scope") {
+    if criteria.is_empty() {
         return false;
-    }
-    if let Some(ex) = doc.get("check_exemptions") {
-        if !ex.as_array().is_some_and(Vec::is_empty) {
-            return false;
-        }
     }
     let mut declared = HashSet::new();
     let mut remaining: Vec<&str> = story.iter().map(String::as_str).collect();
@@ -210,73 +233,173 @@ pub fn criterion_plan_valid(doc: &Map<String, Value>, story: &[String]) -> bool 
     true
 }
 
-pub fn partial_test_refusal(doc: &Map<String, Value>, test_path: &str) -> Option<PreflightProblem> {
-    if doc.contains_key("criteria_scope") {
-        return Some(PreflightProblem::new(
-            test_path,
-            "pdd-partial-test",
-            "criteria_scope",
-            "In the beta a test checks the whole story. Remove criteria_scope and check_exemptions.",
-        ));
-    }
-    if let Some(ex) = doc.get("check_exemptions") {
-        if !ex.as_array().is_some_and(Vec::is_empty) {
-            return Some(PreflightProblem::new(
-                test_path,
-                "pdd-partial-test",
-                "check_exemptions",
-                "In the beta a test checks the whole story. Remove criteria_scope and check_exemptions.",
-            ));
-        }
-    }
-    None
+pub fn has_authored_coverage(doc: &Value) -> bool {
+    doc.get("criteria_scope").is_some()
+        || doc
+            .get("check_exemptions")
+            .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
 }
 
-fn app_maps_refusal(doc: &Map<String, Value>, test_path: &str) -> Option<PreflightProblem> {
-    let val = doc.get("app_maps")?;
-    let Some(arr) = val.as_array() else {
-        return Some(PreflightProblem::new(
-            test_path,
-            "invalid-app-maps",
-            "app_maps",
-            "app_maps must be a list of repository-relative paths.",
-        ));
+fn coverage_references<'a>(
+    doc: &'a Map<String, Value>,
+    key: &str,
+    ids: &HashSet<&str>,
+    test_path: &str,
+    story_path: &str,
+) -> Result<Vec<&'a str>, PreflightProblem> {
+    let Some(value) = doc.get(key) else {
+        return Ok(Vec::new());
     };
+    let is_scope = key == "criteria_scope";
+    let code = if is_scope {
+        "invalid-criteria-scope"
+    } else {
+        "invalid-check-exemptions"
+    };
+    let shape = if is_scope {
+        "criteria_scope must be a nonempty array of criterion ID strings."
+    } else {
+        "check_exemptions must be an array of objects with a criterion_id and a nonblank reason."
+    };
+    let items = value
+        .as_array()
+        .filter(|items| !is_scope || !items.is_empty())
+        .ok_or_else(|| PreflightProblem::new(test_path, code, key, shape))?;
     let mut seen = HashSet::new();
-    for (index, item) in arr.iter().enumerate() {
-        let section = format!("app_maps[{index}]");
-        let Some(p) = item.as_str() else {
-            return Some(PreflightProblem::new(
-                test_path,
-                "invalid-app-maps",
-                section,
-                "Each app map must be a safe repository-relative path.",
-            ));
+    let mut references = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let section = format!("{key}[{index}]");
+        let reference = if is_scope {
+            item.as_str()
+        } else {
+            item.as_object()
+                .filter(|exemption| {
+                    exemption.len() == 2
+                        && exemption
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .is_some_and(|reason| !reason.trim().is_empty())
+                })
+                .and_then(|exemption| exemption.get("criterion_id"))
+                .and_then(Value::as_str)
         };
-        let bad = p.is_empty()
-            || p.contains('\\')
-            || p.chars().any(char::is_control)
-            || (p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':')
-            || p.split('/')
-                .any(|part| part.is_empty() || part == "." || part == "..");
-        if bad {
-            return Some(PreflightProblem::new(
+        let id = reference
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| PreflightProblem::new(test_path, code, &section, shape))?;
+        if !ids.contains(id) {
+            return Err(PreflightProblem::new(
                 test_path,
-                "invalid-app-maps",
+                "unknown-criterion",
                 section,
-                "Each app map must be a safe repository-relative path.",
+                format!(
+                    "{key} names {}, which is not a criterion ID of {story_path}.",
+                    show_str(id)
+                ),
             ));
         }
-        if !seen.insert(p) {
-            return Some(PreflightProblem::new(
+        if !seen.insert(id) {
+            return Err(PreflightProblem::new(
                 test_path,
-                "invalid-app-maps",
+                code,
                 section,
-                format!("{p} is listed twice."),
+                format!("{key} names criterion {} more than once.", show_str(id)),
             ));
         }
+        references.push(id);
     }
-    None
+    Ok(references)
+}
+
+fn exact_problem(path: &str, name: &str) -> PreflightProblem {
+    PreflightProblem::new(path, "criterion-needs-exact-check", "criteria",
+        format!("The checks for {name} do not establish valid criterion coverage."))
+        .with_hint(format!("Use an exact check: {}. An HTML selector existence or layout check also counts. Pair ordinary exists or contains checks with an exact check.",
+            EXACT_BASE_OPS.iter().chain(RULE_OPS).copied().collect::<Vec<_>>().join(", ")))
+}
+
+#[derive(Debug, Clone)]
+pub struct StoryCoverage {
+    covered: Vec<bool>,
+    exact: Vec<bool>,
+    supplemental: Vec<bool>,
+    names: Vec<String>,
+    pub authored: bool,
+}
+
+impl StoryCoverage {
+    pub fn include(&mut self, other: &Self) {
+        for (covered, sibling) in self.covered.iter_mut().zip(&other.covered) {
+            *covered |= sibling;
+        }
+        for (covered, sibling) in self.exact.iter_mut().zip(&other.exact) {
+            *covered |= sibling;
+        }
+        for (weak, sibling) in self.supplemental.iter_mut().zip(&other.supplemental) {
+            *weak |= sibling;
+        }
+        self.authored |= other.authored;
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.names
+            .iter()
+            .map(String::as_str)
+            .zip(self.covered.iter().copied())
+    }
+
+    pub fn supplemental_problem(&self, story_path: &str) -> Option<PreflightProblem> {
+        self.names()
+            .zip(&self.supplemental)
+            .find_map(|((name, covered), weak)| {
+                (!covered && *weak).then(|| exact_problem(story_path, name))
+            })
+    }
+
+    pub fn unchecked(&self, story_path: &str) -> Option<PreflightProblem> {
+        self.unchecked_with(story_path, self.covered.iter().copied())
+    }
+
+    pub fn missing_exact(&self, story_path: &str) -> Option<PreflightProblem> {
+        self.unchecked_with(story_path, self.exact.iter().copied())
+    }
+
+    pub(crate) fn lost_exemption_coverage(&self, story_path: &str) -> Option<PreflightProblem> {
+        let preserved = self
+            .covered
+            .iter()
+            .zip(&self.exact)
+            .map(|(&covered, &exact)| !covered || exact);
+        self.unchecked_with(story_path, preserved)
+    }
+
+    fn unchecked_with(
+        &self,
+        story_path: &str,
+        coverage: impl Iterator<Item = bool>,
+    ) -> Option<PreflightProblem> {
+        let missing: Vec<_> = self
+            .names
+            .iter()
+            .map(String::as_str)
+            .zip(coverage)
+            .filter_map(|(name, covered)| (!covered).then_some(name))
+            .collect();
+        if missing.is_empty() {
+            return None;
+        }
+        Some(
+            PreflightProblem::new(
+                story_path,
+                "unchecked-criteria",
+                "criteria",
+                format!(
+                    "Story {story_path} has uncovered criteria: {}.",
+                    missing.join(", ")
+                ),
+            )
+            .with_hint("Add exact checks for the uncovered criteria in the Story's test suite."),
+        )
+    }
 }
 
 pub fn document_refusal(
@@ -336,7 +459,7 @@ pub fn document_refusal(
             format!("schema_version must be \"{V1_SCENARIO_SCHEMA}\"."),
         ));
     }
-    app_maps_refusal(doc, test_path)
+    None
 }
 
 fn step_problem(step_val: &Value) -> Option<String> {
@@ -460,7 +583,7 @@ fn resolve_criteria_for_preflight(
         if numbered.is_empty() {
             return Err(PreflightProblem::new(
                 test_path,
-                "story-criteria-missing",
+                "story-missing-criteria",
                 "story_path",
                 format!("{story_path} has no numbered \"## Acceptance criteria\" list."),
             ));
@@ -552,7 +675,7 @@ fn resolve_criteria_for_preflight(
         if numbered.is_empty() {
             return Err(PreflightProblem::new(
                 test_path,
-                "story-criteria-missing",
+                "story-missing-criteria",
                 "story_path",
                 format!("{story_path} has no numbered \"## Acceptance criteria\" list."),
             ));
@@ -611,9 +734,6 @@ pub fn detect_story_criterion_mismatch(
             return None;
         }
     }
-    if partial_test_refusal(doc, test_path).is_some() {
-        return None;
-    }
     let resolved = resolve_criteria_for_preflight(doc, story_source, test_path).ok()?;
     let story = extract_story_criteria(Some(story_source));
     if story.is_empty() {
@@ -641,6 +761,7 @@ pub fn detect_story_criterion_mismatch(
 pub struct TestPreflightOutcome {
     pub refusals: Vec<PreflightProblem>,
     pub warnings: Vec<String>,
+    pub coverage: Option<StoryCoverage>,
 }
 
 /// Full Node-equivalent `preflight` for one test using shared caches so `pdd files` stays fast.
@@ -724,6 +845,7 @@ pub fn preflight_test_doc(
         }
     }
 
+    let mut coverage = None;
     let mut refusals = if let Some(err_prob) = source_error {
         vec![err_prob]
     } else {
@@ -741,13 +863,14 @@ pub fn preflight_test_doc(
             local_lint,
             cache,
             file_cache,
+            &mut coverage,
         )
     };
 
     // 2. Native-only prompt freshness check across ALL visited prompts (runtime-preflight.mjs:2495-2497)
     for p in &visited_prompts {
         if let Some(pr) = cache.get_prompt_ok(p) {
-            if pr.native_only() {
+            if !local_lint && pr.native_only() {
                 if let Some(prob) = prompt_refusal(&pr, "interface") {
                     refusals.push(prob.with_path(test_path));
                 }
@@ -755,27 +878,20 @@ pub fn preflight_test_doc(
         }
     }
 
-    // 3. Warnings from visited prompts & scenario complexity
-    for p in &visited_prompts {
-        if let Some(pr) = cache.get_prompt_ok(p) {
-            if let Some(line) = cache.prose_warning_for_prompt(pr.path(), pr.text()) {
-                if !warnings.contains(&line) {
-                    warnings.push(line);
-                }
-            }
-        }
-    }
-    if let Some(doc) = doc_opt {
-        if let Some(line) =
+    if !local_lint {
+        warnings.extend(doc_opt.and_then(|doc| {
             story_complexity_warning_line(test_path, test_story_path, doc, raw_line_count)
-        {
-            if !warnings.contains(&line) {
-                warnings.push(line);
-            }
-        }
+        }));
     }
 
-    TestPreflightOutcome { refusals, warnings }
+    if !refusals.is_empty() {
+        coverage = None;
+    }
+    TestPreflightOutcome {
+        refusals,
+        warnings,
+        coverage,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -793,6 +909,7 @@ fn check_test_inner(
     local_lint: bool,
     cache: &mut PreflightCache,
     file_cache: &mut HashMap<String, Option<Arc<str>>>,
+    coverage: &mut Option<StoryCoverage>,
 ) -> Vec<PreflightProblem> {
     if let Some(err) = test_error {
         if let Some(sr) = short_refusal {
@@ -853,9 +970,6 @@ fn check_test_inner(
             format!("{story_path} is not a Git-visible file."),
         )];
     }
-    if let Some(partial) = partial_test_refusal(doc, test_path) {
-        return vec![partial];
-    }
 
     let story_source: Arc<str> = if let Some(cached) = file_cache.get(story_path) {
         match cached {
@@ -863,7 +977,7 @@ fn check_test_inner(
             None => {
                 return vec![PreflightProblem::new(
                     test_path,
-                    "source-unavailable",
+                    "story-missing",
                     "source",
                     format!("{story_path}: file not found."),
                 )];
@@ -880,7 +994,7 @@ fn check_test_inner(
                 file_cache.insert(story_path.to_string(), None);
                 return vec![PreflightProblem::new(
                     test_path,
-                    "source-unavailable",
+                    "story-missing",
                     "source",
                     err,
                 )];
@@ -897,7 +1011,7 @@ fn check_test_inner(
     if story.is_empty() {
         return vec![PreflightProblem::new(
             test_path,
-            "story-criteria-missing",
+            "story-missing-criteria",
             "story_path",
             format!("{story_path} has no numbered \"## Acceptance criteria\" list."),
         )];
@@ -941,15 +1055,41 @@ fn check_test_inner(
         .iter()
         .filter_map(|c| c.get("id").and_then(Value::as_str))
         .collect();
+    if ids.len() != criteria_arr.len() {
+        return vec![PreflightProblem::new(
+            test_path,
+            "duplicate-criterion",
+            "criteria",
+            "Each criterion must have a unique ID.",
+        )];
+    }
+    let scope =
+        match coverage_references(&resolved_doc, "criteria_scope", &ids, test_path, story_path) {
+            Ok(scope) => scope,
+            Err(problem) => return vec![problem],
+        };
+    let exemptions = match coverage_references(
+        &resolved_doc,
+        "check_exemptions",
+        &ids,
+        test_path,
+        story_path,
+    ) {
+        Ok(exemptions) => exemptions,
+        Err(problem) => return vec![problem],
+    };
     let native = executable_paths
         .iter()
         .any(|p| cache.get_prompt_ok(p).is_some_and(|pr| pr.native_only()));
     let mut exact: HashSet<&str> = HashSet::new();
-    let mut checked_schema_entries: HashSet<(&str, bool)> = HashSet::new();
-    let has_doc_sim = resolved_doc
+    let mut supplemental = HashSet::new();
+    let mut checked_schema_entries: HashSet<&str> = HashSet::new();
+    let doc_sim: HashSet<&str> = resolved_doc
         .get("simulation")
         .and_then(Value::as_object)
-        .is_some_and(|o| !o.is_empty());
+        .into_iter()
+        .flat_map(|obj| obj.keys().map(String::as_str))
+        .collect();
 
     for (index, step_val) in steps.iter().enumerate() {
         let section = format!("steps[{index}]");
@@ -961,6 +1101,19 @@ fn check_test_inner(
             ];
         }
         let step = step_val.as_object().expect("checked object");
+        if step
+            .get("input")
+            .and_then(Value::as_object)
+            .is_some_and(|o| o.contains_key("$step_result"))
+        {
+            return vec![PreflightProblem::new(
+                test_path,
+                "scalar-input",
+                format!("{section}.input"),
+                "Step \"input\" cannot be a bare \"$step\" / \"$step_result\" reference; pass an object whose field values reference \"$step\".",
+            )
+            .with_step(step_num)];
+        }
         if let Some(model_val) = step.get("model") {
             if model_val.as_str().is_none_or(|m| m.trim().is_empty()) {
                 return vec![PreflightProblem::new(
@@ -996,37 +1149,35 @@ fn check_test_inner(
             }
         };
         let lazy_missing = allow_missing_interfaces && prompt.error() == Some("interface-missing");
-        if !lazy_missing {
+        if (!local_lint && !lazy_missing) || prompt.error() == Some("entry-missing") {
             if let Some(broken) = prompt_refusal(&prompt, &section) {
                 return vec![broken.with_path(test_path).with_step(step_num)];
             }
         }
 
-        let has_step_override = step
-            .get("simulation_overrides")
-            .and_then(Value::as_object)
-            .is_some_and(|o| !o.is_empty());
-        let skip_schema =
-            !has_step_override && !checked_schema_entries.insert((entry_path, has_doc_sim));
+        let overrides = step.get("simulation_overrides").and_then(Value::as_array);
+        let has_step_override = overrides.is_some_and(|rows| !rows.is_empty());
+        let skip_schema = !has_step_override && !checked_schema_entries.insert(entry_path);
+        let binding_keys: HashSet<&str> = doc_sim
+            .iter()
+            .copied()
+            .chain(
+                overrides
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| row.get("operation").and_then(Value::as_str)),
+            )
+            .collect();
         if !skip_schema {
             let mut sim_ports = HashSet::new();
-            for bag in [
-                resolved_doc.get("simulation"),
-                step.get("simulation_overrides"),
-            ] {
-                if let Some(obj) = bag.and_then(Value::as_object) {
-                    for key in obj.keys() {
-                        sim_ports.insert(key.clone());
-                        if let Some(dot) = key.find('.') {
-                            if dot > 0 {
-                                sim_ports.insert(key[..dot].to_string());
-                            }
-                        }
-                    }
+            for key in &binding_keys {
+                sim_ports.insert((*key).to_string());
+                if let Some((module, _)) = key.split_once('.') {
+                    sim_ports.insert(module.to_string());
                 }
             }
             let sim_ports_ref = (!sim_ports.is_empty()).then_some(&sim_ports);
-            match prompt_schema_refusals(
+            match prompt_tree_problems(
                 root,
                 visible_set,
                 workspace,
@@ -1034,14 +1185,11 @@ fn check_test_inner(
                 cache,
                 allow_missing_interfaces,
                 sim_ports_ref,
+                local_lint,
             ) {
                 Ok(issues) => {
-                    let filtered: Vec<PreflightProblem> = issues
-                        .into_iter()
-                        .filter(|p| !local_lint || !p.code().starts_with("graph-schema-"))
-                        .collect();
-                    if !filtered.is_empty() {
-                        return filtered;
+                    if !issues.is_empty() {
+                        return issues;
                     }
                 }
                 Err(prob) => {
@@ -1055,7 +1203,22 @@ fn check_test_inner(
             }
         }
 
-        let entry = if lazy_missing {
+        if local_lint && !native {
+            if let Some(problem) = super::ports::missing_simulation_binding(
+                root,
+                visible_set,
+                workspace,
+                cache,
+                &prompt,
+                operation,
+                step,
+                &binding_keys,
+            ) {
+                return vec![problem.with_path(test_path).with_step(step_num)];
+            }
+        }
+
+        let entry = if local_lint || lazy_missing {
             None
         } else {
             prompt
@@ -1068,7 +1231,7 @@ fn check_test_inner(
                     })
                 })
         };
-        if !lazy_missing && entry.is_none() && !native {
+        if !local_lint && !lazy_missing && entry.is_none() && !native {
             return vec![PreflightProblem::new(
                 test_path,
                 "entry-operation-missing",
@@ -1079,27 +1242,6 @@ fn check_test_inner(
         }
         let expected_error = step.get("expected_error");
         let error_step = expected_error.is_some();
-        if !lazy_missing && !native && error_step {
-            let exp_val = expected_error.expect("present");
-            let in_errors = entry
-                .and_then(|e| e.get("errors"))
-                .and_then(Value::as_array)
-                .is_some_and(|errs| errs.contains(exp_val));
-            if !in_errors {
-                let exp_disp = exp_val
-                    .as_str()
-                    .map(String::from)
-                    .unwrap_or_else(|| exp_val.to_string());
-                return vec![PreflightProblem::new(
-                    test_path,
-                    "pdd-unknown-error",
-                    format!("{section}.expected_error"),
-                    format!("\"{exp_disp}\" is not in the errors of {operation} in {entry_path}."),
-                )
-                .with_step(step_num)];
-            }
-        }
-
         let Some(checks) = step.get("checks").and_then(Value::as_array) else {
             return vec![PreflightProblem::new(
                 test_path,
@@ -1134,7 +1276,7 @@ fn check_test_inner(
                 let shown: Vec<String> = extra_keys.iter().map(|k| show_str(k)).collect();
                 let (code, msg) = if is_pred {
                     (
-                        "invalid-predicate",
+                        "invalid-check",
                         format!(
                             "The check predicate has unsupported keys: {}.",
                             shown.join(", ")
@@ -1162,10 +1304,25 @@ fn check_test_inner(
                         .with_step(step_num),
                 ];
             }
+            if let Some(html) = check.get("html").filter(|_| !is_html_layout_check(check)) {
+                let validation = html
+                    .get("selector")
+                    .ok_or_else(|| "An HTML check needs a selector.".to_string())
+                    .and_then(crate::scenario::validate_html_selector);
+                if let Err(message) = validation {
+                    return vec![PreflightProblem::new(
+                        test_path,
+                        "invalid-check",
+                        check_section,
+                        message,
+                    )
+                    .with_step(step_num)];
+                }
+            }
             let target = target.expect("checked");
             let op_val = check.get("op").expect("checked");
             let op_str = op_val.as_str();
-            if op_str.is_none_or(|o| !is_check_op(o)) {
+            if op_str.is_none_or(|o| !is_check_op_for(check, o)) {
                 let mut supported: Vec<&str> = EXACT_BASE_OPS
                     .iter()
                     .chain(RULE_OPS.iter())
@@ -1219,7 +1376,7 @@ fn check_test_inner(
                 if op == "contains" {
                     return vec![PreflightProblem::new(
                         test_path,
-                        "invalid-contains",
+                        "unsupported-check",
                         check_section,
                         format!("Check op \"contains\" applies only to \"result\", \"world\", and \"input\" targets, not \"{target}\"."),
                     )
@@ -1231,7 +1388,7 @@ fn check_test_inner(
                 if target == "calls" && op == "exists" {
                     return vec![PreflightProblem::new(
                         test_path,
-                        "invalid-call-check",
+                        "unsupported-check",
                         check_section,
                         "Target \"calls\" does not support op \"exists\"; it supports count, equals, not_equals, and one_of.",
                     )
@@ -1300,20 +1457,38 @@ fn check_test_inner(
                         .get("criterion_id")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    if !exact.contains(cid) && !ordinary_inexact_check(chk) {
-                        return vec![PreflightProblem::new(
-                            test_path,
-                            "criterion-needs-exact-check",
-                            "criteria",
-                            format!("The checks for {cid} do not establish valid criterion coverage."),
-                        )
-                        .with_hint("Fix the check operation, target and JSON pointer before checking this test.")];
+                    if !exact.contains(cid) && !(local_lint && exemptions.contains(&cid)) {
+                        if local_lint {
+                            supplemental.insert(cid);
+                        } else if !ordinary_inexact_check(chk) {
+                            return vec![exact_problem(test_path, cid)];
+                        }
                     }
                 }
             }
         }
     }
+    if let Some(id) = scope.iter().find(|id| !exact.contains(*id)) {
+        let text = criteria_arr
+            .iter()
+            .find(|c| c["id"].as_str() == Some(id))
+            .and_then(|c| c["text"].as_str())
+            .unwrap_or(id);
+        return vec![PreflightProblem::new(
+            test_path,
+            "unchecked-criteria",
+            "criteria_scope",
+            format!(
+                "Scoped criterion {} ({text}) needs an exact check in this test.",
+                show_str(id)
+            ),
+        )];
+    }
+    // A companion still needs one exact check of its own to enter the union.
     if exact.is_empty() {
+        if let Some(id) = supplemental.iter().min() {
+            return vec![exact_problem(test_path, id)];
+        }
         return vec![PreflightProblem::new(
             test_path,
             "unchecked-criteria",
@@ -1323,5 +1498,36 @@ fn check_test_inner(
         .with_hint("Add an exact result, world or call-count check for an observable criterion.")];
     }
 
+    let mut assigned = vec![false; story.len()];
+    let mut covered = vec![false; story.len()];
+    let mut exact_coverage = vec![false; story.len()];
+    let mut weak = vec![false; story.len()];
+    for criterion in criteria_arr {
+        let id = criterion["id"].as_str().expect("resolved criterion ID");
+        let text = criterion["text"].as_str().expect("resolved criterion text");
+        let matches = |index: usize| !assigned[index] && story[index] == text;
+        let index = positional_index(&ExactJson::Str(id.to_string()))
+            .checked_sub(1)
+            .filter(|&index| index < story.len() && matches(index))
+            .or_else(|| (0..story.len()).find(|&index| matches(index)))
+            .expect("resolved criteria match the Story");
+        assigned[index] = true;
+        weak[index] = supplemental.contains(id);
+        exact_coverage[index] = exact.contains(id);
+        covered[index] = exact_coverage[index] || exemptions.contains(&id);
+    }
+    *coverage = Some(StoryCoverage {
+        names: story
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                criterion_name(text).map_or_else(|| format!("AC{}", index + 1), str::to_string)
+            })
+            .collect(),
+        covered,
+        exact: exact_coverage,
+        supplemental: weak,
+        authored: !scope.is_empty() || !exemptions.is_empty(),
+    });
     Vec::new()
 }

@@ -1,0 +1,342 @@
+{
+  "entry_path": "prompts/cli/story-test-plan.prompt.md",
+  "steps": [
+    {
+      "id": "all-companions",
+      "op": "plan",
+      "input": {
+        "snapshot": {
+          "stories": {
+            "user_stories/echo.md": "# Echo a label\n\nAs a caller, I want to receive my label.\n\n## Acceptance criteria\n\n1. **return-red** Return red.\n2. **return-blue** Return blue.\n"
+          },
+          "scenarios": {
+            "tests/echo.json": {
+              "entry_path": "prompts/echo.prompt.md",
+              "steps": [
+                {
+                  "id": "red",
+                  "op": "echo",
+                  "input": {
+                    "label": "red"
+                  },
+                  "checks": {
+                    "return-red": [
+                      [
+                        "result",
+                        "/label",
+                        "=",
+                        "red"
+                      ]
+                    ]
+                  }
+                }
+              ]
+            },
+            "tests/echo.blue.json": {
+              "entry_path": "prompts/echo.prompt.md",
+              "steps": [
+                {
+                  "id": "blue",
+                  "op": "echo",
+                  "input": {
+                    "label": "blue"
+                  },
+                  "checks": {
+                    "return-blue": [
+                      [
+                        "result",
+                        "/label",
+                        "=",
+                        "blue"
+                      ]
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          "prompts": {
+            "prompts/echo.prompt.md": "# Echo\n\n### `echo`\n\nReturn the input label.\n"
+          }
+        },
+        "selection": [
+          "tests/echo.json"
+        ],
+        "options": {}
+      },
+      "checks": {
+        "split-coverage": [
+          [
+            "result",
+            "/selected_files",
+            "=",
+            [
+              "tests/echo.json"
+            ]
+          ],
+          [
+            "result",
+            "/stories/0/members",
+            "=",
+            [
+              "tests/echo.blue.json",
+              "tests/echo.json"
+            ]
+          ],
+          [
+            "result",
+            "/stories/0/covered",
+            "=",
+            [
+              "return-red",
+              "return-blue"
+            ]
+          ],
+          [
+            "result",
+            "/findings",
+            "=",
+            []
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reorder-promises",
+      "op": "plan",
+      "input": {
+        "snapshot": {
+          "stories": {
+            "user_stories/echo.md": "# Echo a label\n\nAs a caller, I want to receive my label.\n\n## Acceptance criteria\n\n1. **return-blue** Return blue.\n2. **return-red** Return red.\n"
+          },
+          "scenarios": {
+            "tests/echo.json": {
+              "entry_path": "prompts/echo.prompt.md",
+              "steps": [
+                {
+                  "id": "red",
+                  "op": "echo",
+                  "input": {
+                    "label": "red"
+                  },
+                  "checks": {
+                    "return-red": [
+                      [
+                        "result",
+                        "/label",
+                        "=",
+                        "red"
+                      ]
+                    ]
+                  }
+                }
+              ]
+            },
+            "tests/echo.blue.json": {
+              "entry_path": "prompts/echo.prompt.md",
+              "steps": [
+                {
+                  "id": "blue",
+                  "op": "echo",
+                  "input": {
+                    "label": "blue"
+                  },
+                  "checks": {
+                    "return-blue": [
+                      [
+                        "result",
+                        "/label",
+                        "=",
+                        "blue"
+                      ]
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          "prompts": {
+            "prompts/echo.prompt.md": "# Echo\n\n### `echo`\n\nReturn the input label.\n"
+          }
+        },
+        "selection": [
+          "tests/echo.json"
+        ],
+        "options": {}
+      },
+      "checks": {
+        "keep-names": [
+          [
+            "result",
+            "/stories/0/covered",
+            "=",
+            [
+              "return-blue",
+              "return-red"
+            ]
+          ],
+          [
+            "result",
+            "/stories/0/uncovered",
+            "=",
+            []
+          ],
+          [
+            "result",
+            "/findings",
+            "=",
+            []
+          ]
+        ]
+      }
+    },
+    {
+      "id": "missing-companion",
+      "op": "plan",
+      "input": {
+        "snapshot": {
+          "stories": {
+            "user_stories/echo.md": "# Echo a label\n\nAs a caller, I want to receive my label.\n\n## Acceptance criteria\n\n1. **return-red** Return red.\n2. **return-blue** Return blue.\n"
+          },
+          "scenarios": {
+            "tests/echo.json": {
+              "entry_path": "prompts/echo.prompt.md",
+              "steps": [
+                {
+                  "id": "red",
+                  "op": "echo",
+                  "input": {
+                    "label": "red"
+                  },
+                  "checks": {
+                    "return-red": [
+                      [
+                        "result",
+                        "/label",
+                        "=",
+                        "red"
+                      ]
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          "prompts": {
+            "prompts/echo.prompt.md": "# Echo\n\n### `echo`\n\nReturn the input label.\n"
+          }
+        },
+        "selection": [
+          "tests/echo.json"
+        ],
+        "options": {}
+      },
+      "checks": {
+        "missing-companion": [
+          [
+            "result",
+            "/stories/0/uncovered",
+            "=",
+            [
+              "return-blue"
+            ]
+          ],
+          [
+            "result",
+            "/findings/0/code",
+            "=",
+            "unchecked-criteria"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "legacy-numbered",
+      "op": "plan",
+      "input": {
+        "snapshot": {
+          "stories": {
+            "user_stories/echo.md": "# Echo a label\n\nAs a caller, I want to receive my label.\n\n## Acceptance criteria\n\n1. Return red.\n2. Return blue.\n"
+          },
+          "scenarios": {
+            "tests/echo.json": {
+              "entry_path": "prompts/echo.prompt.md",
+              "steps": [
+                {
+                  "id": "red",
+                  "op": "echo",
+                  "input": {
+                    "label": "red"
+                  },
+                  "checks": {
+                    "1": [
+                      [
+                        "result",
+                        "/label",
+                        "=",
+                        "red"
+                      ]
+                    ]
+                  }
+                }
+              ]
+            },
+            "tests/echo.blue.json": {
+              "entry_path": "prompts/echo.prompt.md",
+              "steps": [
+                {
+                  "id": "blue",
+                  "op": "echo",
+                  "input": {
+                    "label": "blue"
+                  },
+                  "checks": {
+                    "2": [
+                      [
+                        "result",
+                        "/label",
+                        "=",
+                        "blue"
+                      ]
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          "prompts": {
+            "prompts/echo.prompt.md": "# Echo\n\n### `echo`\n\nReturn the input label.\n"
+          }
+        },
+        "selection": [
+          "tests/echo.json"
+        ],
+        "options": {}
+      },
+      "checks": {
+        "legacy-warning": [
+          [
+            "result",
+            "/stories/0/uncovered",
+            "=",
+            []
+          ],
+          [
+            "result",
+            "/findings",
+            "=",
+            []
+          ],
+          [
+            "result",
+            "/warnings",
+            "=",
+            [
+              "Run pdd migrate to switch to named criteria"
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

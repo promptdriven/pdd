@@ -6,6 +6,12 @@
 //! Every hosted call goes to a loopback fake runtime (`PDD_RUNTIME_URL`).
 #![allow(dead_code, unused_imports)]
 
+#[path = "parity/mock_lint.rs"]
+mod mock_lint;
+
+#[path = "parity/verification_records.rs"]
+mod verification_records;
+
 use pdd_cli::parse_argv;
 use pdd_cli::parser::ResolvedDirectTarget;
 use serde_json::{json, Value};
@@ -139,12 +145,9 @@ where
                     .to_string();
                 let (status, reply) = match (method.as_str(), path.as_str()) {
                     ("GET", "/v1/capacity") => ("200 OK", json!({"ok": true, "features": []})),
-                    ("POST", "/v1/lint") => (
-                        "200 OK",
-                        json!({"id": rid, "requestId": rid, "command": "lint", "state": "passed",
-                            "result": {"problems_complete": true, "capabilities_complete": true},
-                            "usage": {"calls": 0, "accounting_complete": true}}),
-                    ),
+                    ("POST", "/v1/lint") => {
+                        ("200 OK", mock_lint::passing_lint_job_from_body(&rid, &body))
+                    }
                     ("POST", "/v1/check") => {
                         let (state, checks) = check(&doc);
                         let failed: Vec<Value> = checks
@@ -159,7 +162,8 @@ where
                         (
                             "200 OK",
                             json!({"id": rid, "requestId": rid, "command": "check", "state": state,
-                                "result": {"passed": state == "passed", "checks": checks, "failed_checks": failed},
+                                "result": {"passed": state == "passed", "checks": checks, "failed_checks": failed,
+                                    "report": checks.is_object().then_some(checks)},
                                 "usage": {"calls": 1, "accounting_complete": true}}),
                         )
                     }
@@ -229,7 +233,7 @@ fn pdd(cwd: &Path, sb: &Sandbox, origin: &str, args: &[&str]) -> (i32, String, S
         .env("XDG_CONFIG_HOME", sb.home.join("config"))
         .env("PDD_STATE_DIR", &sb.state)
         .env("PDD_RUNTIME_URL", origin)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PATH", path)
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
@@ -324,12 +328,18 @@ fn test_json_and_read_keep_prompt_tests_lines_and_criterion_coverage() {
             "{total_line}"
         );
         assert!(!out.contains("Runtime check"), "{out}");
+        let ac1_id = pdd_core::scenario::criterion_content_id(
+            "Adding 2 and 3 prints 5.",
+            "user_stories/calc.md",
+        );
+        let ac2_id =
+            pdd_core::scenario::criterion_content_id("It exits 0.", "user_stories/calc.md");
         let coverage = row["criterion_coverage"].clone();
         assert_eq!(
             coverage,
             json!([
-                {"criterion_id": "AC1", "check_count": 1, "exit_code_only": false},
-                {"criterion_id": "AC2", "check_count": 2, "exit_code_only": true}
+                {"criterion_id": ac1_id, "check_count": 1, "exit_code_only": false},
+                {"criterion_id": ac2_id, "check_count": 1, "exit_code_only": true}
             ]),
             "{out}"
         );
@@ -347,7 +357,10 @@ fn test_json_and_read_keep_prompt_tests_lines_and_criterion_coverage() {
         assert_eq!(parse_json(&out)["rows"][0]["criterion_coverage"], coverage);
         let (code, text, _) = pdd(repo.path(), &sb, &origin, &["test", "--read", &batch]);
         assert_eq!(code, exit);
-        assert!(text.contains("Prompt tests: "), "{text}");
+        assert!(
+            text.contains("Prompt tests (calc): ") || text.contains("Prompt tests: "),
+            "{text}"
+        );
         assert!(!text.contains("Runtime check"), "{text}");
         assert_eq!(
             check_posts(&seen).len(),
@@ -372,6 +385,64 @@ fn affected_project(root: &Path) {
     let doc = fs::read_to_string(root.join("tests/A.json")).unwrap();
     write_file(root, "tests/A.recorded.json", &doc);
     commit_all(root);
+}
+
+#[test]
+fn affected_base_matches_online_and_offline_selection_on_diverged_branches() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    affected_project(root);
+    git(root, &["checkout", "-b", "release"]);
+    let base_path = root.join("prompts/C.prompt.md");
+    let base_prompt = fs::read_to_string(&base_path).unwrap();
+    fs::write(&base_path, format!("{base_prompt}\nBase branch change.\n")).unwrap();
+    commit_all(root);
+    git(root, &["checkout", "-"]);
+    let pr_path = root.join("prompts/A.prompt.md");
+    let pr_prompt = fs::read_to_string(&pr_path).unwrap();
+    fs::write(&pr_path, format!("{pr_prompt}\nTopic branch change.\n")).unwrap();
+    commit_all(root);
+
+    let sb = sandbox();
+    let (origin, seen) = fake_runtime(|_| ("passed".to_string(), runtime_checks(true)));
+    let expected = ["tests/A.json", "tests/A.recorded.json"];
+    let (code, out, err) = pdd(
+        root,
+        &sb,
+        &origin,
+        &[
+            "test",
+            "--affected",
+            "--base",
+            "release",
+            "--files",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(parse_json(&out)["affected_tests"], json!(expected));
+    assert!(check_posts(&seen).is_empty());
+
+    for args in [
+        vec!["test", "--base", "release"],
+        vec!["test", "--affected", "--base"],
+        vec!["test", "--affected", "--base", "missing-ref"],
+        vec!["test", "--affected", "--base", "missing-ref", "--files"],
+    ] {
+        let (code, out, err) = pdd(root, &sb, &origin, &args);
+        assert_eq!(code, 2, "{args:?}\n{out}\n{err}");
+        assert!(out.is_empty(), "{out}");
+    }
+    assert!(check_posts(&seen).is_empty());
+
+    let (code, out, err) = pdd(
+        root,
+        &sb,
+        &origin,
+        &["test", "--affected", "--base", "release", "--json"],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(scenarios(&check_posts(&seen)), expected);
 }
 
 /// JS: affected-story-selection.vectors (dispatch membership), affected-checks.formal.
@@ -674,22 +745,23 @@ fn target_code_expected_error_launch_failure_and_untested_story() {
     );
 }
 
-/// JS: compiled-story-tests. Two runs in a repo without a root `.gitignore` both stay clean;
-/// a `.pdd/.gitignore` symlink is refused (exit 1) and its target is never written.
+/// A passing run leaves committable records. Repeating it after committing the record stays
+/// clean. A `.pdd/.gitignore` symlink is refused and its target is never written.
 #[test]
 fn target_code_reports_clean_and_refuses_gitignore_symlink() {
     let sb = sandbox();
     let root = tempdir().unwrap();
     code_project(root.path(), Some("python3 app.py"), |_| {});
-    for _ in 0..2 {
-        let (code, data, err) = code_run(root.path(), &sb, &["demo"]);
-        assert_eq!(code, 0, "{err}");
-        assert_eq!(data["dirty"], false);
-    }
-    assert_eq!(
-        fs::read_to_string(root.path().join(".pdd/.gitignore")).unwrap(),
-        "*\n"
-    );
+    let (code, data, err) = code_run(root.path(), &sb, &["demo"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(data["dirty"], false);
+    let record_path = root.path().join(".pdd/records/prompts/app.json");
+    let first = fs::read(&record_path).unwrap();
+    commit_all(root.path());
+    let (code, data, err) = code_run(root.path(), &sb, &["demo"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(data["dirty"], false);
+    assert_eq!(fs::read(&record_path).unwrap(), first);
     let (code, text, _) = pdd(
         root.path(),
         &sb,
@@ -734,12 +806,35 @@ fn target_both_keeps_interpreter_exit_when_no_rows_come_back() {
         &["test", "--target", "both", "demo"],
     );
     assert!(!matches!(code, 0 | 1), "{code}: {out}\n{err}");
-    // Note: an unreachable runtime also leaks the interpreter JSON onto stdout first
-    // (Rust gap, check/outcome.rs emit_unreachable_runtime_outcome ignores suppress_stdout).
     assert!(out.lines().any(|l| l.starts_with("Target both: ")), "{out}");
     assert!(
-        out.contains(&format!("did not report results (exit {code})")),
+        out.contains("interpreter not run") && out.contains("ECONNREFUSED"),
         "{out}"
+    );
+    // And when the interpreter fails before emitting any rows (no gh auth), `--target both`
+    // still preserves the interpreter exit code and prints the no-results notice.
+    let no_auth_out = Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .args(["test", "--target", "both", "demo"])
+        .current_dir(root.path())
+        .env("HOME", &sb.home)
+        .env("PDD_STATE_DIR", &sb.state)
+        .env("PDD_RUNTIME_URL", CLOSED)
+        .envs(mock_lint::HOSTED_TEST_ENV)
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("PDD_RUNTIME_TOKEN")
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    let no_auth_code = no_auth_out.status.code().unwrap_or(1);
+    let no_auth_stdout = String::from_utf8_lossy(&no_auth_out.stdout);
+    assert!(
+        !matches!(no_auth_code, 0 | 1),
+        "{no_auth_code}: {no_auth_stdout}"
+    );
+    assert!(
+        no_auth_stdout.contains(&format!("did not report results (exit {no_auth_code})")),
+        "{no_auth_stdout}"
     );
 }
 
@@ -896,16 +991,16 @@ fn target_code_never_passes_unsupported_steps() {
             false,
         ),
         (
-            "criteria scope",
+            "unknown scoped criterion",
             keep,
-            |d| d["criteria_scope"] = json!(["AC1"]),
-            false,
+            |d| d["criteria_scope"] = json!(["AC2"]),
+            true,
         ),
         (
-            "check exemptions",
+            "exemption without a reason",
             keep,
             |d| d["check_exemptions"] = json!([{"criterion_id": "AC1"}]),
-            false,
+            true,
         ),
         (
             "simulation override",
@@ -943,6 +1038,7 @@ fn target_code_never_passes_unsupported_steps() {
         |_| {},
         |d| {
             d["steps"][0]["simulation_overrides"] = json!({});
+            d["criteria_scope"] = json!(["AC1"]);
         },
     );
     let (code, out, err) = pdd(
@@ -1190,7 +1286,7 @@ impl BbProject {
             .env("TMPDIR", &self.tmpdir)
             .env("PDD_STATE_DIR", self.home.join("state"))
             .env("PDD_RUNTIME_URL", runtime)
-            .env("PDD_NO_UPDATE_CHECK", "1")
+            .envs(mock_lint::HOSTED_TEST_ENV)
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .output()
@@ -1588,15 +1684,16 @@ struct PdOut {
 }
 
 fn pd_run(cwd: &Path, args: &[&str], home: &Path, state: &Path, gh: &Path, origin: &str) -> PdOut {
+    let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
     let o = Command::new(env!("CARGO_BIN_EXE_pdd"))
         .args(args)
         .current_dir(cwd)
         .env("HOME", home)
         .env("PDD_STATE_DIR", state)
         .env("PDD_RUNTIME_URL", origin)
-        .env("PDD_NO_UPDATE_CHECK", "1")
+        .envs(mock_lint::HOSTED_TEST_ENV)
         .env("PDD_NO_OPEN", "1")
-        .env("PATH", format!("{}:/usr/bin:/bin", gh.display()))
+        .env("PATH", format!("{}:{sys_path}", gh.display()))
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
         .stdin(Stdio::null())
@@ -1719,10 +1816,7 @@ fn pd_check_server(legacy: bool, fail_calc2: Arc<AtomicBool>) -> PdServer {
         if r.path == "/v1/lint" {
             return (
                 200,
-                json!({"id": rid, "requestId": rid, "command": "lint", "state": "passed",
-                "result": {"problems_complete": true, "capabilities_complete": true},
-                "usage": {"calls": 0, "accounting_complete": true}})
-                .to_string(),
+                mock_lint::passing_lint_job_from_body(&rid, r.body.as_bytes()).to_string(),
             );
         }
         if r.path != "/v1/check" {
@@ -1742,4 +1836,69 @@ fn pd_check_server(legacy: bool, fail_calc2: Arc<AtomicBool>) -> PdServer {
             "result": {"passed": !failed, "checks": [pass, second], "report": {"samples": [{"sample": 1, "steps": steps}]}},
             "usage": {"calls": 1, "accounting_complete": true}}).to_string())
     })
+}
+
+#[test]
+fn target_code_grades_authored_companion_checks_and_requires_suite_coverage() {
+    let sb = sandbox();
+    let root = tempdir().unwrap();
+    iface_project(root.path(), |_| {}, |_| {});
+    let original = root.path().join("tests/demo.json");
+    let mut first: Value = serde_json::from_slice(&fs::read(&original).unwrap()).unwrap();
+    fs::remove_file(original).unwrap();
+    write_file(
+        root.path(),
+        "user_stories/checkout.md",
+        "# Checkout\n\n## Acceptance criteria\n\n1. Prints the receipt.\n2. Exits successfully.\n",
+    );
+    fs::remove_file(root.path().join("user_stories/demo.md")).unwrap();
+    first["story_path"] = json!("user_stories/checkout.md");
+    first["criteria"] = json!([
+        {"id": "receipt", "text": "Prints the receipt."},
+        {"id": "status", "text": "Exits successfully."}
+    ]);
+    first["criteria_scope"] = json!(["receipt"]);
+    first["steps"][0]["checks"] = json!([
+        {"criterion_id": "receipt", "target": "result", "path": "/stdout", "op": "equals", "value": "hello\n"}
+    ]);
+    let mut second = first.clone();
+    second["criteria_scope"] = json!(["status"]);
+    second["steps"][0]["checks"] = json!([
+        {"criterion_id": "status", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
+    ]);
+    let first_path = "tests/checkout.part1.json";
+    let second_path = "tests/checkout.part2.json";
+    write_file(root.path(), first_path, &first.to_string());
+    write_file(root.path(), second_path, &second.to_string());
+
+    for target in ["checkout", first_path] {
+        let (code, out, err) = pdd(
+            root.path(),
+            &sb,
+            CLOSED,
+            &["test", "--target", "code", target, "--json"],
+        );
+        assert_eq!(code, 0, "{target}: {out}\n{err}");
+    }
+
+    second["steps"][0]["checks"][0]["value"] = json!(1);
+    write_file(root.path(), second_path, &second.to_string());
+    let (code, out, err) = pdd(
+        root.path(),
+        &sb,
+        CLOSED,
+        &["test", "--target", "code", "checkout"],
+    );
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("expected 1, actual 0"), "{out}");
+
+    fs::remove_file(root.path().join(second_path)).unwrap();
+    let (code, out, err) = pdd(
+        root.path(),
+        &sb,
+        CLOSED,
+        &["test", "--target", "code", "checkout"],
+    );
+    assert_eq!(code, 5, "{out}\n{err}");
+    assert!(out.contains("uncovered criteria: AC2"), "{out}");
 }

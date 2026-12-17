@@ -1,6 +1,6 @@
 //! Ports of JS lint tests (test/core/lint/*, test/svg-layout, test/screen-label-ownership.*,
 //! test/story-quality-lint, test/ai-lint-engine) that exercise the pdd-lint public API.
-//! CLI-level behavior lives in crates/pdd-cli/tests/js_port_lint_cli.rs.
+//! CLI-level behavior lives in crates/pdd-cli/tests/js_port_lint_cli/.
 
 use pdd_lint::ai_lint::{load_base_trusted_review_scope, verify_candidate_findings};
 use pdd_lint::rules::config::{load_project_lint_config, load_project_lint_config_from_value};
@@ -13,9 +13,10 @@ use pdd_lint::rules::prompt_rules::{
 };
 use pdd_lint::rules::{lint_repo_project, ProjectLintRequest};
 use pdd_lint::story::{is_lintable_story_path, lint_story};
-use pdd_lint::ui::screen_compare::{evaluate_screen_comparison, ScreenPart, ScreenViewport};
-use pdd_lint::ui::screen_design::BoundingBox;
-use pdd_lint::ui::{lint_svg_layouts, SvgLayoutRequest};
+use pdd_lint::ui::screen_compare::{
+    evaluate_screen_comparison, BoundingBox, ScreenPart, ScreenViewport,
+};
+use pdd_lint::ui::{collect_svg_layout_findings, SvgLayoutRequest};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -70,7 +71,6 @@ fn project(
         workspace_policy: None,
         trust_base_ref,
         enforce_base_trust: enforce,
-        require_full_story_criteria: false,
     })
 }
 
@@ -203,7 +203,7 @@ fn diff_spotlight_quiet_on_harness_edits_hard_fails_markers_and_rejects_bad_base
     let failed = run_diff_spotlight(repo, Some("main"), None);
     assert!(!failed.ok());
     let codes: Vec<&str> = failed.errors().iter().map(|e| e.code()).collect();
-    assert!(codes.contains(&"diff-conflict-marker"), "{codes:?}");
+    assert!(codes.contains(&"conflict-marker"), "{codes:?}");
     assert!(codes.contains(&"diff-focus-only"), "{codes:?}");
     for e in failed.errors() {
         assert!(
@@ -238,7 +238,7 @@ fn svg_setup(prose: &str, svg: Option<&str>) -> tempfile::TempDir {
 
 fn svg_warnings(root: &Path, files: &[&str]) -> Vec<String> {
     let files: Vec<String> = files.iter().map(|s| s.to_string()).collect();
-    lint_svg_layouts(
+    collect_svg_layout_findings(
         &SvgLayoutRequest {
             root,
             files: &files,
@@ -248,6 +248,9 @@ fn svg_warnings(root: &Path, files: &[&str]) -> Vec<String> {
         None,
         None,
     )
+    .into_iter()
+    .map(|f| f.detail().to_string())
+    .collect()
 }
 
 const GAME: &[&str] = &["game.prompt.md", "game.ui.svg"];
@@ -297,22 +300,26 @@ fn svg_layout_links_viewbox_unsafe_content_comments_and_css() {
     .unwrap();
     assert!(svg_warnings(d.path(), GAME)[0].contains("escapes repository"));
 
-    // Inert DOCTYPE + PNG data URI pass; simple CSS selectors and shortcut reference links pass.
-    // (JS also accepted combinators like `g .card > rect`; Rust warns: recorded as a gap.)
-    let inkscape = "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 420 220\"><image href=\"data:image/png;base64,iVBORw0KGgo=\" width=\"16\" height=\"16\"/><rect width=\"420\" height=\"220\"/></svg>";
-    let d = svg_setup("![drawing](game.ui.svg)", Some(inkscape));
+    // DOCTYPE is refused per hosted allowlist; PNG data URI, CSS combinators, and shortcut ref links pass.
+    let doctype_svg = "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 420 220\"><rect width=\"420\" height=\"220\"/></svg>";
+    let d = svg_setup("![drawing](game.ui.svg)", Some(doctype_svg));
     let w = svg_warnings(d.path(), GAME);
-    assert!(w.is_empty(), "{w:?}");
+    assert!(w.iter().any(|x| x.contains("DOCTYPE")), "{w:?}");
+
+    let png_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 420 220\"><image href=\"data:image/png;base64,iVBORw0KGgo=\" width=\"16\" height=\"16\"/><rect width=\"420\" height=\"220\"/></svg>";
+    let d = svg_setup("![drawing](game.ui.svg)", Some(png_svg));
+    assert!(svg_warnings(d.path(), GAME).is_empty());
+
     let d = svg_setup(
         "![view]\n[view]: game.ui.svg\nVisible",
-        Some("<svg viewBox=\"0 0 200 100\"><style>.hidden { display:none } rect { fill: #fff }</style><text class=\"hidden\">SECRET</text><text>Visible</text></svg>"),
+        Some("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\"><style>g .card > rect { fill: #fff } .hidden { display:none }</style><text class=\"hidden\">SECRET</text><text>Visible</text></svg>"),
     );
     let w = svg_warnings(d.path(), GAME);
     assert!(w.is_empty(), "{w:?}");
 
     // Local fragment paint passes with CSS quotes; external resources warn.
     for resource in ["url(#paint)", "url('#paint')", "url(&quot;#paint&quot;)"] {
-        let src = format!("<svg viewBox=\"0 0 200 100\"><defs><linearGradient id=\"paint\"><stop stop-color=\"red\"/></linearGradient></defs><rect fill=\"{resource}\"/></svg>");
+        let src = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\"><defs><linearGradient id=\"paint\"><stop stop-color=\"red\"/></linearGradient></defs><rect fill=\"{resource}\"/></svg>");
         let d = svg_setup("![drawing](game.ui.svg)", Some(&src));
         assert!(svg_warnings(d.path(), GAME).is_empty(), "{resource}");
         fs::write(
@@ -340,13 +347,15 @@ fn svg_layout_links_viewbox_unsafe_content_comments_and_css() {
 
     // Comments: valid ones ignored, malformed ones warn in drawing.
     let prose = "![drawing](game.ui.svg)\nVisible\n<!-- Missing -->";
-    let d = svg_setup(prose, Some("<svg viewBox=\"0 0 100 50\"><!-- <script>unsafe only as active markup</script> --><text>Visible</text></svg>"));
+    let d = svg_setup(prose, Some("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 50\"><!-- <script>unsafe only as active markup</script> --><text>Visible</text></svg>"));
     let w = svg_warnings(d.path(), GAME);
     assert!(w.is_empty(), "{w:?}");
     for comment in ["<!-- unterminated", "<!-- bad -- content -->"] {
         let d = svg_setup(
             prose,
-            Some(&format!("<svg>{comment}<text>Visible</text></svg>")),
+            Some(&format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\">{comment}<text>Visible</text></svg>"
+            )),
         );
         let w = svg_warnings(d.path(), GAME);
         assert_eq!(w.len(), 1, "{comment}: {w:?}");
@@ -354,7 +363,7 @@ fn svg_layout_links_viewbox_unsafe_content_comments_and_css() {
     }
     let d = svg_setup(
         prose,
-        Some("<svg><!-- harmless --><script>alert(1)</script></svg>"),
+        Some("<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- harmless --><script>alert(1)</script></svg>"),
     );
     assert!(svg_warnings(d.path(), GAME)[0].contains("unsafe"));
 
@@ -596,7 +605,7 @@ fn project_lint_config_loads_rules_disable_notes_and_refuses_invalid() {
     let c = load_project_lint_config_from_value(&bad);
     assert!(c.is_configured());
     assert_eq!(c.config_errors().len(), 1, "{bad}");
-    assert_eq!(c.config_errors()[0].code(), "lint-config-invalid");
+    assert_eq!(c.config_errors()[0].code(), "pdd-config-invalid");
 
     let bad_json = tempdir().unwrap();
     fs::write(bad_json.path().join("pdd.json"), "{ \"lint\": ").unwrap();
@@ -729,26 +738,17 @@ fn markdown_integrity_and_exact_case_relative_links() {
     );
     let table = "# Truncated table\n\n| Operation | Input | Output |\n| --- | --- | --- |\n| create | `{ id }` | `{ ok: true }` |\n| delete | `{ id }` | O";
     let t = collect_markdown_integrity_findings(table, "prompts/cut-table.prompt.md");
-    assert_eq!(t.len(), 1);
-    assert_eq!(
-        (t[0].code(), t[0].default_severity(), t[0].line()),
-        ("truncated-markdown-table", "warn", 6)
-    );
-    assert!(collect_markdown_integrity_findings(
-        &format!("{table}\n\n## Dependencies\nNone.\n"),
-        "p.prompt.md"
-    )
-    .is_empty());
+    assert!(t.is_empty());
     let valid = "# Valid table\n\n| Operation | Pattern | Result |\n| --- | --- | --- |\n| match | `a \\| b` | `true` |\n\n```markdown\n| Ignored | Inside |\n| --- | --- |\n| cut\n```\n\n## Dependencies\nNone.";
     assert!(collect_markdown_integrity_findings(valid, "p.prompt.md").is_empty());
 
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let main = "# Main\n\nSee [valid guide](../docs/Guide.md#intro) and [wrong case](../docs/guide.md) and [missing](../docs/ghost.md).\nInline code `[ignored](../docs/no-such-inline.md)` and:\nUse `foo [also ignored](../docs/no-such-multiline.md)\nbar` safely.\n<!-- [comment ignored](../docs/no-such-comment.md) -->\n```markdown\n[fenced ignored](../docs/no-such-fence.md)\n```\n\n## Dependencies\n- [helper exact](Helper.prompt.md)\n- [helper wrong case](helper.prompt.md)\n";
+    let main = "# Main\n\nSee [valid guide](../contracts/Guide.md#intro) and [wrong case](../contracts/guide.md) and [missing](../contracts/ghost.md).\nInline code `[ignored](../docs/no-such-inline.md)` and:\nUse `foo [also ignored](../docs/no-such-multiline.md)\nbar` safely.\n<!-- [comment ignored](../docs/no-such-comment.md) -->\n```markdown\n[fenced ignored](../docs/no-such-fence.md)\n```\n\n## Dependencies\n- [helper exact](Helper.prompt.md)\n- [helper wrong case](helper.prompt.md)\n";
     init_repo(
         root,
         &[
-            ("docs/Guide.md", "# Guide\n"),
+            ("contracts/Guide.md", "# Guide\n"),
             (
                 "prompts/Helper.prompt.md",
                 "# Helper\n\n## Dependencies\nNone.\n",
@@ -757,7 +757,7 @@ fn markdown_integrity_and_exact_case_relative_links() {
         ],
     );
     let visible: Vec<String> = [
-        "docs/Guide.md",
+        "contracts/Guide.md",
         "prompts/Helper.prompt.md",
         "prompts/main.prompt.md",
     ]
@@ -797,10 +797,14 @@ fn markdown_integrity_and_exact_case_relative_links() {
         "{:?}",
         rels.iter().map(|f| f.detail()).collect::<Vec<_>>()
     );
-    assert!(rels.iter().any(|f| f.detail().contains("docs/guide.md")
-        && f.detail()
-            .contains("actual path on disk is \"docs/Guide.md\"")));
-    assert!(rels.iter().any(|f| f.detail().contains("docs/ghost.md")));
+    assert!(rels
+        .iter()
+        .any(|f| f.detail().contains("contracts/guide.md")
+            && f.detail()
+                .contains("actual path on disk is \"contracts/Guide.md\"")));
+    assert!(rels
+        .iter()
+        .any(|f| f.detail().contains("contracts/ghost.md")));
     assert!(!findings.iter().any(|f| f.detail().contains("no-such-")));
 }
 
@@ -897,4 +901,268 @@ fn ai_lint_cache_precedence_review_scope_and_candidate_verification() {
     );
     assert_eq!(kept.verified.len(), 1);
     assert_eq!(kept.verified[0].id, "C2");
+}
+
+#[test]
+fn local_lint_combines_validated_checks_and_exemptions_by_story_criterion() {
+    use pdd_core::scenario::criterion_content_id;
+    use pdd_lint::runner::{run_local_lint, LocalLintRequest};
+
+    let root = tempdir().unwrap();
+    init_repo(root.path(), &[
+        ("user_stories/checkout.md", "# Checkout\n\nAs a shopper, I want an order receipt.\n\n## Acceptance criteria\n\n1. Prints the receipt.\n2. Returns the total.\n3. Sends the receipt.\n"),
+        ("prompts/checkout.prompt.md", "# Checkout\n\nProduce an order receipt.\n"),
+    ]);
+    let total_id = criterion_content_id("Returns the total.", "user_stories/checkout.md");
+    let send_id = criterion_content_id("Sends the receipt.", "user_stories/checkout.md");
+    let first = json!({
+        "entry_path": "prompts/checkout.prompt.md",
+        "criteria_scope": ["AC1"],
+        "steps": [{"id": "receipt", "op": "run", "input": {},
+                   "checks": {"1": [["result", "/receipt", "=", "Order accepted"]]}}]
+    });
+    let mut second = json!({
+        "schema_version": "prompt-runtime.program-scenario.v1",
+        "story_path": "user_stories/checkout.md",
+        "criteria": [{"id": total_id, "text": "Returns the total."}, {"id": send_id, "text": "Sends the receipt."}],
+        "criteria_scope": [total_id],
+        "check_exemptions": [{"criterion_id": send_id, "reason": "Verified against the receipt service."}],
+        "initial_world": {},
+        "steps": [{"step_id": "total", "entry_path": "prompts/checkout.prompt.md", "operation": "run", "input": {},
+                   "checks": [{"criterion_id": total_id, "target": "result", "path": "/total", "op": "equals", "value": 12}]}]
+    });
+    write(root.path(), "tests/checkout.part1.json", &first.to_string());
+    let request = LocalLintRequest::new(root.path(), &[]);
+    write(
+        root.path(),
+        "tests/checkout.part2.json",
+        &second.to_string(),
+    );
+    assert_eq!(run_local_lint(&request), 0);
+
+    for exemption in [
+        json!([{"criterion_id": send_id, "reason": " "}]),
+        json!([{"criterion_id": "unknown", "reason": "Verified manually."}]),
+        json!([]),
+    ] {
+        second["check_exemptions"] = exemption;
+        write(
+            root.path(),
+            "tests/checkout.part2.json",
+            &second.to_string(),
+        );
+        assert_eq!(run_local_lint(&request), 1, "{second}");
+    }
+}
+
+fn lint_json(root: &Path, paths: &[String], expected_exit: i32) -> Value {
+    let mut request = pdd_lint::runner::LocalLintRequest::new(root, paths);
+    request.json = true;
+    let mut out = String::new();
+    let mut err = String::new();
+    let exit = pdd_lint::runner::run_local_lint_buffered(&request, &mut out, &mut err);
+    assert_eq!(exit, expected_exit, "{out} {err}");
+    let receipt: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(receipt["exit_code"], expected_exit);
+    receipt
+}
+
+#[test]
+fn lint_ignore_paths_and_deny_policy_grid() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    const CURRENT: &str = "src/billing.py";
+    const LEGACY: &str = "legacy/src/old.py";
+    let header = "# Prompt: prompts/billing.prompt.md\n# Prompt: prompts/totals.prompt.md\n";
+    init_repo(
+        root,
+        &[
+            ("prompts/billing.prompt.md", "# Billing\n"),
+            ("prompts/totals.prompt.md", "# Totals\n"),
+            (CURRENT, header),
+            (LEGACY, header),
+        ],
+    );
+    for ignore in [false, true] {
+        for deny in [false, true] {
+            let mut lint = json!({"future_option": true});
+            if ignore {
+                lint["ignore_paths"] = json!(["legacy/**/ol?.py"]);
+            }
+            if deny {
+                lint["deny"] = json!(["duplicate-owner"]);
+            }
+            write(root, "pdd.json", &json!({"lint": lint}).to_string());
+
+            let receipt = lint_json(root, &[], i32::from(deny));
+            let findings = receipt["findings"].as_array().unwrap();
+            let mut paths: Vec<_> = findings
+                .iter()
+                .map(|f| {
+                    assert_eq!(f["code"], "duplicate-owner", "{lint}: {f}");
+                    assert_eq!(f["severity"], if deny { "error" } else { "warn" });
+                    f["path"].as_str().unwrap()
+                })
+                .collect();
+            paths.sort_unstable();
+            let expected = if ignore {
+                vec![CURRENT]
+            } else {
+                vec![LEGACY, CURRENT]
+            };
+            assert_eq!(paths, expected, "{lint}");
+            assert_eq!(
+                receipt["problems"].as_array().unwrap().len(),
+                if deny { expected.len() } else { 0 }
+            );
+            assert_eq!(
+                receipt["warnings"].as_array().unwrap().len(),
+                if deny { 0 } else { expected.len() }
+            );
+        }
+    }
+
+    for rule in [
+        json!({"rules": {"duplicate-owner": "off"}}),
+        json!({"disable": ["duplicate-owner"]}),
+    ] {
+        let mut lint = rule;
+        lint["deny"] = json!(["duplicate-owner"]);
+        write(root, "pdd.json", &json!({"lint": lint}).to_string());
+        assert_eq!(lint_json(root, &[], 0)["findings"], json!([]));
+    }
+
+    write(
+        root,
+        "pdd.json",
+        &json!({"lint": {
+            "ignore_paths": ["legacy/**"],
+            "deny": ["duplicate-owner"]
+        }})
+        .to_string(),
+    );
+    assert_eq!(
+        lint_json(root, &[LEGACY.to_string()], 0)["findings"],
+        json!([])
+    );
+}
+
+#[test]
+fn lint_path_policy_rejects_malformed_arrays_and_keeps_config_diagnostics() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_repo(root, &[("pdd.json", "{}")]);
+    for (key, value) in [
+        ("ignore_paths", json!("**")),
+        ("ignore_paths", json!(["**", null])),
+        ("ignore_paths", json!(["../tests/**"])),
+        ("deny", json!(null)),
+        ("deny", json!(["duplicate-owner", 1])),
+        ("deny", json!(["invalid rule id"])),
+    ] {
+        let mut lint = json!({"ignore_paths": ["pdd.json"], "future_option": true});
+        lint[key] = value;
+        write(root, "pdd.json", &json!({"lint": lint}).to_string());
+        let receipt = lint_json(root, &[], 1);
+        let findings = receipt["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{receipt}");
+        assert_eq!(findings[0]["path"], "pdd.json");
+        assert_eq!(findings[0]["code"], "pdd-config-invalid");
+        assert!(findings[0]["message"].as_str().unwrap().contains(key));
+    }
+    write(root, "pdd.json", r#"{"lint":{"ignore_paths":["**"]"#);
+    let receipt = lint_json(root, &[], 1);
+    assert!(
+        receipt["findings"].as_array().unwrap().iter().any(|f| {
+            f["path"] == "pdd.json" && f["code"] == "invalid-json" && f["severity"] == "error"
+        }),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn proof_lint_retains_base_ignores_and_denials_and_accepts_stronger_denials() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let header = "# Prompt: prompts/billing.prompt.md\n# Prompt: prompts/totals.prompt.md\n";
+    init_repo(
+        root,
+        &[
+            (
+                "pdd.json",
+                r#"{"lint":{"ignore_paths":["legacy/**"],"deny":["duplicate-owner"]}}"#,
+            ),
+            ("prompts/billing.prompt.md", "# Billing\n"),
+            ("prompts/totals.prompt.md", "# Totals\n"),
+            (
+                "prompts/app.prompt.md",
+                "# App\n\n## Dependencies\n- [Native](native.prompt.md)\n",
+            ),
+            (
+                "prompts/native.prompt.md",
+                "---\nkind: native-only\nreason: Writes files\n---\n# Native\n",
+            ),
+            ("legacy/old.py", header),
+            ("src/billing.py", header),
+        ],
+    );
+    git(root, &["checkout", "-q", "-b", "topic"]);
+    write(
+        root,
+        "pdd.json",
+        r#"{"lint":{"ignore_paths":["src/**"],"deny":["inverted-native-only-dependency"]}}"#,
+    );
+
+    let trusted = project(root, Some("main"), true);
+    assert_eq!(
+        trusted.untrusted_config_overrides(),
+        ["lint.ignore_paths:src/**"]
+    );
+    assert!(!trusted
+        .findings()
+        .iter()
+        .any(|f| f.code() == "lint-config-untrusted"));
+    let ownership: Vec<_> = trusted
+        .findings()
+        .iter()
+        .filter(|f| f.code() == "duplicate-owner")
+        .map(|f| (f.path(), f.severity()))
+        .collect();
+    assert_eq!(ownership, [("src/billing.py", "error")]);
+    assert!(trusted.findings().iter().any(|f| {
+        f.path() == "prompts/app.prompt.md"
+            && f.code() == "inverted-native-only-dependency"
+            && f.severity() == "error"
+    }));
+}
+
+#[test]
+fn lint_uses_the_verification_recipe_parser_for_both_keys() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_repo(root, &[("pdd.json", "{}")]);
+    for key in ["paths", "checks"] {
+        write(
+            root,
+            "pdd.json",
+            &json!({"verify": {key: [{"id": "smoke", "when": "src/**"}]}}).to_string(),
+        );
+        let receipt = lint_json(root, &[], 1);
+        let findings = receipt["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|finding| {
+                finding["code"] == "pdd-config-invalid"
+                    && finding["path"] == "pdd.json"
+                    && finding["message"].as_str().unwrap().contains("run")
+            }),
+            "{receipt}"
+        );
+        write(
+            root,
+            "pdd.json",
+            &json!({"verify": {key: [{"id": "smoke", "when": "src/**", "run": "true"}]}})
+                .to_string(),
+        );
+        assert_eq!(lint_json(root, &[], 0)["findings"], json!([]));
+    }
 }

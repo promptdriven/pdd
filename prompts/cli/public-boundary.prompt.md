@@ -1,35 +1,54 @@
-# Local PDD command boundary
+# CLI route records and help rendering
 
-PDD supplies a single `/pdd` skill (`$pdd` in Codex, `/pdd` in Claude Code) and local CLI commands for your coding-agent workflow. Keep `pdd` as the command name. Provide local discovery and offline verification without private dependencies.
+Exposes route and option records and formats the built-in help for the terminal.
 
-The local command surface includes help (root help, known local command help, and the `help prompting` topic), `--version` (also `-V`), `-VV`, `completion bash|zsh`, `setup`, `init`, `status`, `lint`, `prove`, `files`, `owner`, `contracts`, `jobs`, `mcp`, `update` (hidden alias `upgrade`), `accounts`, `codex`, `claude`, `agy`, `product`, `graph`, and `autopilot`. There is no `session` command and no `pdd workflow` command: people open Codex, Claude Code, Gemini CLI, or Antigravity as usual and invoke `/pdd` (or `$pdd`), use `pdd prove` for base-vs-head proof, or run `pdd autopilot` for headless background issue runs. Unknown, excluded, or removed commands (including with help flags) refuse clearly with exit 2 before effects.
+Argument parsing, completion, and documentation can share route metadata. Terminal help can show the forms relevant to the person’s command.
 
-Keep one catalog authoritative for help, parser, and completion. Parse before local reads. Success returns 0; unsupported syntax 2; local filesystem or check failure 1. Do not echo untrusted input. Local discovery reads do not create project files; [project setup](project-setup.prompt.md) (`pdd init`) writes its 4-line instruction block on request. On explicit setup consent (`--yes` or interactive y/N), [agent MCP setup](agent-mcp-setup.prompt.md) registers only the previewed PDD Prompt Interpreter MCP server entry in detected user configs. Package metadata/lock depends only on the bundled `@promptdriven/runtime-client` package, retains bin `pdd`, includes complete docs/skills/example assets, and avoids lifecycle scripts.
+**In short**
+- Starts when a caller reads the public routes or asks for root, focused, or prompting help.
+- Generated form lines use an 80-column budget, with a 76-column description budget before indentation.
+- An unmatched focused prefix yields the help heading. Prompting help gives setup guidance when the install path is empty.
+
+![Inputs, outputs and dependencies of cli/public-boundary](../../.pdd/cards/cli/public-boundary.prompt.svg)
+
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `public_command_routes` | — | Public route records in catalog order | — | — |
+| `render_topic` | Topic and package root | Prompting help text | — | — |
+| `render_help` | Command prefix and package root | Help text | — | — |
+| `render_help_with_options` | Command prefix, package root, and show-all flag | Help text | — | — |
 
 ## Dependencies
 
-- Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before authoring prompts or Stories.
-- [Stateless proof](prove.prompt.md) owns `pdd prove` execution (offline merge-base verification and isolated base-vs-head bug-contrast proofs with zero interpreter calls).
-- [AI prompt and Story lint](ai-lint.prompt.md) owns recommended advisory `pdd lint --ai` read-only checks.
+- [Route and help data](command-catalog.prompt.md)
 
-## Caller and installer navigation
+</details>
 
-pdd pastes no guide or skill text: help names the paths of the installed PDD skill (`skills/pdd/SKILL.md`) and Prompting guide (`skills/pdd/references/prompting.md`) and gives a short summary ([Learn PDD](command-catalog.prompt.md#learn-pdd)), and the agent loads the skill and references on demand.
+## From the catalog to terminal help
 
-The package ships one visible skill `skills/pdd/` and retires split skills (`pdd-autopilot`, `pdd-check`, `pdd-merge`, `pdd-setup`, `pdd-prompting`, `pdd-small-change`, `pdd-bug`, `pdd-feature`, `pdd-product`, `pdd-graph`). `pdd setup` installs missing skills through [skills install](skills-install.prompt.md) (respecting Claude Code plugin installs while still cleaning marked retired split skills, or targeting optional `--skills-dir`). Normal CLI commands refresh existing `.pdd-skill.json`-marked user skill folders once per CLI version without touching unmarked folders or symlinks, and `pdd update` ([CLI update](cli-update.prompt.md)) updates a user-owned global npm or Volta `@promptdriven/pdd` installation and refreshes `.pdd-skill.json`-marked user skills. pdd writes skills only to user skill folders (`~/.agents/skills/`, existing marker-owned `~/.codex/skills/` or `$CODEX_HOME/skills/`, `~/.claude/skills/` or `$CLAUDE_CONFIG_DIR/skills/`, `~/.gemini/config/skills/`, or explicit `--skills-dir`), never to the person's repo.
+Maya opens `pdd help` and finds the quick start and command groups. She asks for focused help on `test`. The renderer gives her the focused template. With `--all`, she can also see compatibility forms. **Help renders from the built-in catalog and templates without reading the filesystem.**
 
-## PDD interpreter
+### `public_command_routes`
 
-The PDD interpreter is the hosted service that checks and runs prompts. Every line that pdd writes itself for a person calls it "the PDD interpreter", or "the interpreter" after the first mention. Forbidden: "PDD runtime" or "the runtime" for this service in user-facing lines.
+**The public route records carry the metadata that parsing, completion and help consume.** Each route provides its prefix, aliases by visibility, implied words, passthrough behavior, topics, operands, options, and published and hidden forms. Operands carry optional and repeatable flags. Options describe flags, text, repeatable or optional text, enumerated choices, bounded integers, optional bounded integers, UUIDs, and UUID-or-batch values. Text may supply completion choices without restricting input. Enumerated values also supply their choices to completion. Hidden options retain their parsing shape.
 
-Machine-read words keep "runtime": schema ids `prompt-runtime.*`, `DEFAULT_RUNTIME_URL`, `PDD_RUNTIME_URL`, `~/.pdd/runtime`, `runtime-capture-v1`, local dispositions `runtime-check` and `runtime-try`, `Runtime interface` block labels, and verbatim server messages. The summary line is `Prompt tests (<story>): …` ([Prompt tests words](prompt-tests-words.prompt.md)).
+The command constants expose `test`, `lint` and `run`. Bundled workflow names appear in the order `feature`, `bug`, `small-change`, `product`.
 
-Hosted interpreter operations (`pdd test`, `pdd lint --remote`, direct `pdd <PROMPT.md|STORY|.>`, and Try tools in `pdd mcp`) call the PDD interpreter with the user's `gh` token via the [Runtime seam](runtime-seam.prompt.md). The token stays in memory and never appears in files, logs, argv, URLs, or errors. `pdd -VV` ([detailed version](interpreter-version.prompt.md)) is a bounded metadata-only GET with zero AI calls. `pdd accounts` ([Cloud accounts CLI](accounts-cli.prompt.md) and [Cloud accounts and login pool](login-pool.prompt.md)) communicates only with PDD Cloud Accounts endpoints. No other command calls a hosted service.
+### `render_topic`
 
-## Command words
+**Topic help shows the prompting guide for any topic input.** Trim trailing slash and backslash characters from the package root. When a root remains, include `Skill: <root>/skills/pdd/SKILL.md` and `Prompting guide: <root>/skills/pdd/references/prompting.md`. Otherwise print ``Run `pdd setup` to install the /pdd skill and prompting guide.``
 
-Every line that pdd writes itself for a person names commands with the [Names](command-catalog.prompt.md#names) words (`pdd test`, `pdd lint`) and direct prompt/Story execution (`pdd <PROMPT.md|STORY|.>`). A wrapper error of `pdd <PROMPT.md|STORY|.> --cli` or `--serve` starts with `pdd:`. Forbidden in user-facing source lines: `pdd check`, `pdd try`, `pdd try:`, `pdd sim`, or `pdd simulate`. Only the [removal lines](argument-parser.prompt.md#removed-names) name removed commands.
+### `render_help`
 
-Machine-read words keep `check` and `try` where servers, saved files, and scripts depend on them: wire commands `check` and `try`, `/v1/try/…` paths, `.pdd/try`, `PDD Try launcher v1`, `x-pdd-try-*` headers, `tries/` records, and local dispositions `runtime-check` and `runtime-try`.
+**Ordinary help uses the default visibility.** Its text matches the result of requesting help with the show-all flag set to `false`.
 
-The package may include a licensed, attributed vendored public TOML parser under `src/vendor/` for safe config validation. It requires no npm install or registry access at runtime.
+### `render_help_with_options`
+
+**Root help shows the quick start, command groups and focused-help pointers.** Show-all root help adds the advanced group and any compatibility forms. Focused help prefers a built-in template when show-all is off. Otherwise it matches the prefix against the words following `pdd` in each form, keeping their catalog order and including hidden forms when show-all is on. The lone prefixes `.` and `run` show the run and shorthand forms. When rendering catalog forms for the lone `accounts` prefix, insert the Antigravity account selector after the account-use form, or at the end if that form is absent.
+
+Forms indent by `2` spaces and continuations by `6`. Bracketed groups stay together where possible and long choice lists can break at their separators. Descriptions indent by `4` spaces, keep blank lines, and preserve whole lines beginning with `pdd ` or `<`. A single long word or indivisible group can exceed the width budget.

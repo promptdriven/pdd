@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/login-pool.prompt.md
+
 //! Canonical #3531 Codex gateway URL/WebSocket builder, CLI `-c` flag synthesis,
 //! managed Codex home symlink mirroring, daemon stop, restore, and local auth materialization.
 
@@ -34,7 +36,6 @@ pub const REQUIRED_CODEX_SUBSHELL_EXCLUDES: &[&str] = &[
     "PDD_TOKEN",
     "PDD_ACCOUNTS_TOKEN",
     "PDD_CODEX_GATEWAY_GRANT",
-    "OPENAI_API_KEY",
     "CODEX_API_KEY",
     "CODEX_ACCESS_TOKEN",
     "CODEX_CONNECTORS_TOKEN",
@@ -316,7 +317,7 @@ pub fn build_codex_gateway_provider_block(
 pub fn build_codex_gateway_feature_patch(
     prev_features: Option<&Map<String, Value>>,
     native_backend_api: bool,
-    include_shell_snapshot: bool,
+    _include_shell_snapshot: bool,
 ) -> Map<String, Value> {
     let mut next = prev_features.cloned().unwrap_or_default();
     if native_backend_api {
@@ -325,9 +326,7 @@ pub fn build_codex_gateway_feature_patch(
     } else {
         next.insert("responses_websockets".to_string(), Value::Bool(false));
     }
-    if include_shell_snapshot {
-        next.insert("shell_snapshot".to_string(), Value::Bool(false));
-    }
+    next.insert("apps".to_string(), Value::Bool(false));
     next
 }
 
@@ -732,6 +731,7 @@ pub struct CodexGatewayCliArgsInput<'a> {
     pub empty_subshell_codex_home: Option<&'a Path>,
     pub user_config_text: Option<&'a str>,
     pub native_backend_api: bool,
+    pub features_apps: bool,
     pub codex_args: &'a [String],
     pub cwd: Option<&'a Path>,
     pub env: &'a BTreeMap<String, String>,
@@ -815,7 +815,11 @@ pub fn build_codex_gateway_cli_args(input: &CodexGatewayCliArgsInput<'_>) -> Vec
     args.push("-c".to_string());
     args.push("features.daemon_auto_start=false".to_string());
     args.push("-c".to_string());
-    args.push("features.shell_snapshot=false".to_string());
+    args.push(if input.features_apps {
+        "features.apps=true".to_string()
+    } else {
+        "features.apps=false".to_string()
+    });
     if !input.native_backend_api {
         args.push("-c".to_string());
         args.push("features.responses_websockets=false".to_string());
@@ -898,7 +902,7 @@ pub fn build_gateway_auth_json(
         "tokens": {
             "id_token": build_synthetic_gateway_id_token(plan_type),
             "access_token": grant_token,
-            "refresh_token": "",
+            "refresh_token": grant_token,
             "account_id": "acct_pdd_gateway",
         },
         "last_refresh": iso_from_epoch_ms(now_ms.unwrap_or_else(now_epoch_ms)),
@@ -1617,5 +1621,81 @@ fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
         } else {
             std::os::windows::fs::symlink_file(src, dst)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feature_patch_keeps_shell_snapshot_and_disables_shared_apps() {
+        let mut prev = Map::new();
+        prev.insert("apps".to_string(), Value::Bool(true));
+        prev.insert("custom_flag".to_string(), Value::Bool(true));
+
+        let native = build_codex_gateway_feature_patch(Some(&prev), true, true);
+        assert_eq!(native.get("daemon_auto_start"), Some(&Value::Bool(false)));
+        assert_eq!(native.get("shell_snapshot"), None);
+        assert_eq!(native.get("apps"), Some(&Value::Bool(false)));
+        assert_eq!(native.get("custom_flag"), Some(&Value::Bool(true)));
+        assert_eq!(native.get("responses_websockets"), None);
+
+        let legacy = build_codex_gateway_feature_patch(Some(&prev), false, false);
+        assert_eq!(
+            legacy.get("responses_websockets"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(legacy.get("apps"), Some(&Value::Bool(false)));
+        assert_eq!(legacy.get("custom_flag"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn gateway_cli_args_toggle_apps_keep_shell_snapshot_and_preserve_openai_api_key() {
+        let env = BTreeMap::new();
+        for (native_backend_api, features_apps) in [(true, true), (true, false), (false, false)] {
+            let args = build_codex_gateway_cli_args(&CodexGatewayCliArgsInput {
+                backend_api_url: "https://accounts.example.invalid/v1/codex-gateway/backend-api",
+                user_codex_home: None,
+                runtime_codex_home: None,
+                empty_subshell_codex_home: None,
+                user_config_text: None,
+                native_backend_api,
+                features_apps,
+                codex_args: &[],
+                cwd: None,
+                env: &env,
+            });
+            let pairs: Vec<(&str, &str)> = args
+                .windows(2)
+                .filter(|w| w[0] == "-c")
+                .map(|w| (w[0].as_str(), w[1].as_str()))
+                .collect();
+            assert!(pairs.contains(&("-c", "features.daemon_auto_start=false")));
+            assert!(!pairs.contains(&("-c", "features.shell_snapshot=false")));
+            let expected_apps = if features_apps {
+                "features.apps=true"
+            } else {
+                "features.apps=false"
+            };
+            assert!(pairs.contains(&("-c", expected_apps)));
+            let joined = args.join(" ");
+            assert!(!joined.contains("OPENAI_API_KEY"));
+        }
+    }
+
+    #[test]
+    fn gateway_auth_json_populates_synthetic_grant_as_refresh_token() {
+        let grant = "pddg_lse_refresh_test_token";
+        let auth = build_gateway_auth_json(grant, Some("pro"), Some(1_750_000_000_000));
+        assert_eq!(
+            auth.pointer("/tokens/access_token").and_then(Value::as_str),
+            Some(grant)
+        );
+        assert_eq!(
+            auth.pointer("/tokens/refresh_token")
+                .and_then(Value::as_str),
+            Some(grant)
+        );
     }
 }

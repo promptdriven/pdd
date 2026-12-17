@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1026" height="579" viewBox="0 0 1026 579" role="img"><title>Inputs, outputs and dependencies of cli/hosted-embed</title><style>.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="1025" height="578" rx="12" class="f14 s1a"/>
+<rect x="355.32" y="23" width="308" height="539" rx="10" class="f10" opacity="0.07"/>
+<rect x="354.32" y="20" width="310" height="539" rx="10" class="f1g s1b"/>
+<path d="M354.32 56V30A10 10 0 0 1 364.32 20H654.32A10 10 0 0 1 664.32 30V56Z" class="f10"/>
+<line x1="354.32" y1="117" x2="664.32" y2="117" class="s1a"/>
+<line x1="354.32" y1="178" x2="664.32" y2="178" class="s1a"/>
+<line x1="354.32" y1="239" x2="664.32" y2="239" class="s1a"/>
+<line x1="354.32" y1="300" x2="664.32" y2="300" class="s1a"/>
+<line x1="354.32" y1="391" x2="664.32" y2="391" class="s1a"/>
+<line x1="354.32" y1="452" x2="664.32" y2="452" class="s1a"/>
+<line x1="354.32" y1="498" x2="664.32" y2="498" class="s1a"/>
+<rect x="51.44" y="66" width="264.88" height="41" rx="6" class="f1e s1b"/>
+<rect x="51.44" y="127" width="264.88" height="41" rx="6" class="f1e s1b"/>
+<rect x="51.44" y="188" width="264.88" height="41" rx="6" class="f1e s1b"/>
+<rect x="51.44" y="249" width="264.88" height="41" rx="6" class="f1e s1b"/>
+<rect x="51.44" y="332.5" width="264.88" height="26" rx="6" class="f1e s1b"/>
+<rect x="51.44" y="401" width="264.88" height="41" rx="6" class="f1e s1b"/>
+<rect x="51.44" y="462" width="264.88" height="26" rx="6" class="f1e s1b"/>
+<rect x="51.44" y="508" width="264.88" height="41" rx="6" class="f1e s1b"/>
+<rect x="702.32" y="73.5" width="272.24" height="26" rx="6" class="f1g s1b"/>
+<rect x="702.32" y="127" width="272.24" height="41" rx="6" class="f1g s1b"/>
+<rect x="702.32" y="195.5" width="272.24" height="26" rx="6" class="f1g s1b"/>
+<rect x="702.32" y="249" width="272.24" height="41" rx="6" class="f1g s1b"/>
+<rect x="702.32" y="310" width="272.24" height="71" rx="7" class="f1g"/>
+<path d="M702.32 334V317A7 7 0 0 1 709.32 310H967.56A7 7 0 0 1 974.56 317V334Z" class="f1m"/>
+<line x1="702.32" y1="334" x2="974.56" y2="334" class="s1b"/>
+<rect x="702.32" y="334" width="272.24" height="22" class="f1g"/>
+<path d="M702.32 356H974.56V374A7 7 0 0 1 967.56 381H709.32A7 7 0 0 1 702.32 374Z" class="f1l"/>
+<rect x="702.32" y="310" width="272.24" height="71" rx="7" fill="none" class="s1b"/>
+<rect x="702.32" y="408.5" width="272.24" height="26" rx="6" class="f1g s1b"/>
+<rect x="702.32" y="462" width="272.24" height="26" rx="6" class="f1g s1b"/>
+<rect x="702.32" y="515.5" width="272.24" height="26" rx="6" class="f1g s1b"/>
+<g fill="none" stroke-width="1.5">
+<path d="M316.32 86.5H346.32M316.32 147.5H346.32M316.32 208.5H346.32M316.32 269.5H346.32M316.32 345.5H346.32M316.32 421.5H346.32M316.32 475H346.32M316.32 528.5H346.32M664.32 86.5H694.32M664.32 147.5H694.32M664.32 208.5H694.32M664.32 269.5H694.32M664.32 345.5H694.32M664.32 421.5H694.32M664.32 475H694.32M664.32 528.5H694.32" class="s1d"/>
+</g>
+<path d="M353.32 147.5l-8 -5v10zM353.32 208.5l-8 -5v10zM353.32 269.5l-8 -5v10zM353.32 345.5l-8 -5v10zM353.32 421.5l-8 -5v10zM353.32 475l-8 -5v10zM353.32 528.5l-8 -5v10zM353.32 86.5l-8 -5v10zM701.32 147.5l-8 -5v10zM701.32 208.5l-8 -5v10zM701.32 269.5l-8 -5v10zM701.32 345.5l-8 -5v10zM701.32 421.5l-8 -5v10zM701.32 475l-8 -5v10zM701.32 528.5l-8 -5v10zM701.32 86.5l-8 -5v10z" class="f1d"/>
+<circle cx="316.32" cy="86.5" r="3" class="f1d"/>
+<circle cx="316.32" cy="147.5" r="3" class="f1d"/>
+<circle cx="316.32" cy="208.5" r="3" class="f1d"/>
+<circle cx="316.32" cy="269.5" r="3" class="f1d"/>
+<circle cx="316.32" cy="345.5" r="3" class="f1d"/>
+<circle cx="316.32" cy="421.5" r="3" class="f1d"/>
+<circle cx="316.32" cy="475" r="3" class="f1d"/>
+<circle cx="316.32" cy="528.5" r="3" class="f1d"/>
+<circle cx="664.32" cy="86.5" r="3" class="f1d"/>
+<circle cx="664.32" cy="147.5" r="3" class="f1d"/>
+<circle cx="664.32" cy="208.5" r="3" class="f1d"/>
+<circle cx="664.32" cy="269.5" r="3" class="f1d"/>
+<circle cx="664.32" cy="345.5" r="3" class="f1d"/>
+<circle cx="664.32" cy="421.5" r="3" class="f1d"/>
+<circle cx="664.32" cy="475" r="3" class="f1d"/>
+<circle cx="664.32" cy="528.5" r="3" class="f1d"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11.5" text-anchor="end" class="f12"><text x="648.32" y="43">8 functions</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="368.32" y="91">1</text><text x="368.32" y="144">2</text><text x="368.32" y="213">3</text><text x="368.32" y="266">4</text><text x="368.32" y="350">5</text><text x="368.32" y="418">6</text><text x="368.32" y="479.5">7</text><text x="368.32" y="533">8</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="51.44" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="702.32" y="43">OUTPUTS</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="964.56" y="325.5">2 req</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="370.32" y="43">cli/hosted-embed</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="390.32" y="91">slugFromRemote, detectRepoSlug</text><text x="390.32" y="144">allowedWebOrigin, storyLabel,</text><text x="390.32" y="160">buildHostedEmbedOpenUrl</text><text x="390.32" y="213">billingOpenUrl</text><text x="390.32" y="266">watchTryClosedFromWebsite,</text><text x="390.32" y="282">finishTryExit</text><text x="390.32" y="350">openerCommand</text><text x="390.32" y="418">storyPathForScenario,</text><text x="390.32" y="434">storyTitleForScenario</text><text x="390.32" y="479.5">tarPaths</text><text x="390.32" y="533">withJobContextHeaders</text></g>
+<g font-size="11.5" class="f13"><text x="62.44" y="83">GitHub origin URL or</text><text x="62.44" y="98">working directory</text><text x="62.44" y="144">Origin, label or link with direct</text><text x="62.44" y="159">flag, environment and labels</text><text x="62.44" y="205">URL, terminal flags, command</text><text x="62.44" y="220">options and environment</text><text x="62.44" y="266">Fetch and optional timeout, or</text><text x="62.44" y="281">exit code and closure verdict</text><text x="62.44" y="349.5">URL and platform</text><text x="62.44" y="418">Scenario or seed, and repository</text><text x="62.44" y="433">root for title lookup</text><text x="62.44" y="479">Archive bytes</text><text x="62.44" y="525">Fetch with optional working</text><text x="62.44" y="540">directory and environment</text><text x="713.32" y="90.5">Repository slug or empty text</text><text x="713.32" y="144">Validated origin,</text><text x="713.32" y="159">label or browser URL</text><text x="713.32" y="212.5">Validated billing URL or no URL</text><text x="713.32" y="266">Wrapped fetch and lookup,</text><text x="713.32" y="281">or code and message</text><text x="713.32" y="425.5">Story path or title, or empty text</text><text x="713.32" y="479">Regular-file path set</text><text x="713.32" y="532.5">Wrapped fetch</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="713.32" y="349">cmd</text><text x="713.32" y="371">args</text></g>
+</g>
+</svg>

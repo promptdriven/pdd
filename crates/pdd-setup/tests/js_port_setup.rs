@@ -574,18 +574,18 @@ fn bin_entries_stay_inside_the_package_and_hostile_specs_are_quoted() {
         real_package_root: None,
         hint: None,
     };
-    let git = npm_command_for_install(
+    let reg = npm_command_for_install(
         &volta,
         "install",
-        "github:promptdriven/pdd#v1",
+        "@promptdriven/pdd@latest",
         &BTreeMap::new(),
     );
-    assert_eq!(git.command, "/v/bin/npm");
-    assert!(git.args.iter().any(|a| a == "--allow-git=root"));
-    assert!(!git
+    assert_eq!(reg.command, "/v/bin/npm");
+    assert!(reg.args.iter().any(|a| a == "--ignore-scripts"));
+    assert!(!reg
         .args
         .iter()
-        .any(|a| a == "--prefix" || a == "--allow-git=all"));
+        .any(|a| a == "--prefix" || a.starts_with("--allow-git")));
     for hostile in [
         "github:promptdriven/pdd#v1 --evil",
         "--registry=github:promptdriven/pdd#v1",
@@ -743,6 +743,7 @@ fn counts(results: &[pdd_setup::skills::AgentSkillSetupResult]) -> Vec<(String, 
 #[test]
 fn setup_skills_updates_only_older_or_changed_copies_that_carry_the_marker() {
     let (_tmp, home) = temp_root();
+    write(&home.join(".claude.json"), "{}\n");
     let env = BTreeMap::new();
     let cwd = home.join("none");
     let opts = skills_opts(&cwd, &home, None, None, &env);
@@ -876,13 +877,13 @@ fn setup_skills_removes_only_pdd_owned_retired_copies() {
     let claude = home.join(".claude/skills");
     let old = r#"{"package":"pdd","version":"0.1.28","digest":"old"}"#;
     let gone = [
-        retired(&agents, "pdd-autopilot", Some(old)),
         retired(&agents, "pdd-check", Some("not json")),
         retired(
             &agents,
             "pdd-feature",
             Some(r#"{"package":"pdd","version":"0.1.40"}"#),
         ),
+        retired(&agents, "pdd-graph", Some(old)),
         retired(
             &claude,
             "pdd-setup",
@@ -890,8 +891,8 @@ fn setup_skills_removes_only_pdd_owned_retired_copies() {
         ),
     ];
     let unmarked = retired(&agents, "pdd-merge", None);
-    let linked = retired(&home, "linked-autopilot", Some(old));
-    symlink(&linked, claude.join("pdd-autopilot")).unwrap();
+    let linked = retired(&home, "linked-graph", Some(old));
+    symlink(&linked, claude.join("pdd-graph")).unwrap();
     let project_copy = retired(&project.join(".claude/skills"), "pdd-check", Some(old));
 
     let results = setup_skills(&opts).unwrap();
@@ -900,12 +901,17 @@ fn setup_skills_removes_only_pdd_owned_retired_copies() {
     assert!(gone.iter().all(|g| !g.exists()));
     assert!(unmarked.join("SKILL.md").is_file());
     assert_eq!(
-        read(&claude.join("pdd-autopilot/steps/handoff.md")),
+        read(&claude.join("pdd-graph/steps/handoff.md")),
         "Merge it.\n"
     );
     assert!(linked.join(".pdd-skill.json").is_file());
     assert!(project_copy.join(".pdd-skill.json").is_file());
-    assert!(agents.join("pdd/SKILL.md").is_file() && claude.join("pdd/SKILL.md").is_file());
+    for skill in ["pdd", "autopilot"] {
+        assert!(agents.join(skill).join("SKILL.md").is_file(), "{skill}");
+        assert!(claude.join(skill).join("SKILL.md").is_file(), "{skill}");
+    }
+    assert!(!agents.join("pdd-autopilot").exists());
+    assert!(!claude.join("pdd-autopilot").exists());
 
     // Discovery reports the project copy as a stranded retired skill.
     let rows = find_skills(None, &project, &home, None, None).unwrap();
@@ -956,7 +962,7 @@ fn setup_skills_follows_claude_config_dir_and_updates_marked_codex_folders_only(
     let marked_retired = [
         retired(
             &codex_skills,
-            "pdd-autopilot",
+            "pdd-graph",
             Some(r#"{"package":"pdd","version":"0.1.12"}"#),
         ),
         retired(

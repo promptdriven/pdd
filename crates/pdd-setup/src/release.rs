@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/release-notice.prompt.md
+
 use chrono::DateTime;
 use pdd_infra::fs_safe::{read_json_object_quiet, resolve_pdd_state_base, write_atomic_private};
 use pdd_infra::subprocess::run_direct_command;
@@ -369,10 +371,9 @@ pub fn get_version_metadata_with_deadline(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = (|| {
-            let client = reqwest::blocking::Client::builder()
+            let client = pdd_infra::http::no_redirect_client_builder()
                 .connect_timeout(total_deadline)
                 .timeout(total_deadline)
-                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .ok()?;
             let mut resp = client

@@ -4,6 +4,7 @@
 
 use pdd_accounts::cli::auto_switch::{AUTO_BEGIN, AUTO_END};
 use pdd_accounts::cli::import_auth::extract_claude_token;
+use pdd_accounts::cli::share::resolve_account;
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
 use pdd_accounts::cloud::state::{
     managed_codex_auth_path, managed_codex_config_path, read_cloud_accounts_state,
@@ -23,6 +24,13 @@ use std::sync::{
 };
 use std::thread;
 use std::time::Duration;
+
+/// A table row without its trailing `CHECKED` cell.
+fn before_checked(line: &str) -> &str {
+    line.rsplit_once("  quota ")
+        .map_or(line, |(head, _)| head)
+        .trim_end()
+}
 use tempfile::tempdir;
 
 #[derive(Debug, Clone)]
@@ -41,6 +49,7 @@ struct MockCloudState {
     fail_lease_body: Option<Value>,
     all_cooling_wake_at: Option<String>,
     audit_log: Vec<Value>,
+    allow_reenrollment: bool,
 }
 
 impl MockCloudState {
@@ -54,6 +63,7 @@ impl MockCloudState {
             fail_lease_body: None,
             all_cooling_wake_at: None,
             audit_log: Vec::new(),
+            allow_reenrollment: false,
         }
     }
 }
@@ -200,12 +210,26 @@ fn route_mock_cloud(
             let label = b.get("label").and_then(Value::as_str).unwrap_or("acc");
             let provider = b.get("provider").and_then(Value::as_str).unwrap_or("codex");
             let plan = b.get("plan").and_then(Value::as_str).unwrap_or("pro");
-            if st.accounts.iter().any(|a| {
+            let interpreter_enabled = b
+                .get("interpreter_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(existing) = st.accounts.iter_mut().find(|a| {
                 a.get("provider").and_then(Value::as_str) == Some(provider)
                     && a.get("label")
                         .and_then(Value::as_str)
                         .is_some_and(|l| l.eq_ignore_ascii_case(label))
             }) {
+                if st.allow_reenrollment {
+                    existing["provider_email"] = b["bundle"]["provider_email"].clone();
+                    if existing["state"] != "cooling" {
+                        existing["state"] = json!("ready");
+                    }
+                    if let Some(enabled) = b.get("interpreter_enabled").and_then(Value::as_bool) {
+                        existing["interpreter_enabled"] = json!(enabled);
+                    }
+                    return (201, json!({"account": existing, "already_enrolled": true}));
+                }
                 return (
                     409,
                     json!({ "detail": { "code": "duplicate_label", "message": format!("Label \"{label}\" already exists.") } }),
@@ -221,6 +245,7 @@ fn route_mock_cloud(
                 "state": "ready",
                 "is_owner": true,
                 "owner_login": "alice",
+                "interpreter_enabled": interpreter_enabled,
                 "five_hour_used_percent": 12,
                 "weekly_used_percent": 20,
                 "five_hour_reset_at": "2030-01-01T05:00:00.000Z",
@@ -229,6 +254,19 @@ fn route_mock_cloud(
             });
             st.accounts.push(acc.clone());
             (201, json!({ "account": acc }))
+        }
+        ("POST", path) if st.allow_reenrollment && path.ends_with("/credentials") => {
+            let id = path
+                .strip_prefix("/v1/accounts/")
+                .and_then(|path| path.strip_suffix("/credentials"));
+            if let Some(existing) = st.accounts.iter().find(|account| {
+                account["account_id"]
+                    .as_str()
+                    .is_some_and(|account_id| Some(account_id) == id)
+            }) {
+                return (200, json!({"account": existing, "replaced": true}));
+            }
+            (404, json!({"detail": {"code": "account_not_found"}}))
         }
         ("POST", "/v1/accounts/lease") => {
             if let Some(code) = st.fail_lease_status {
@@ -412,6 +450,17 @@ fn route_mock_cloud(
         ("GET", p) if p.starts_with("/v1/accounts/") && p.ends_with("/log") => {
             (200, json!({ "entries": st.audit_log }))
         }
+        ("GET", p) if p.starts_with("/v1/accounts/") => {
+            let id = p.trim_start_matches("/v1/accounts/");
+            match st
+                .accounts
+                .iter()
+                .find(|account| account["account_id"] == id)
+            {
+                Some(account) => (200, json!({"account": account})),
+                None => (404, json!({"detail": "Account not found"})),
+            }
+        }
         _ => (
             404,
             json!({ "detail": format!("unhandled {method} {path}") }),
@@ -477,6 +526,205 @@ fn run_cmd(
         stdin_text,
     });
     (res.exit_code(), res.message().to_string())
+}
+
+fn example_seats() -> Vec<Value> {
+    vec![
+        json!({"account_id": "acc_owned", "label": "example-seat", "provider": "codex", "is_owner": true}),
+        json!({"account_id": "acc_shared", "label": "example-seat", "provider": "codex", "is_owner": false, "owner_login": "  owner-b  "}),
+    ]
+}
+
+fn account_lookup_env(server: &MockCloudServer, home: &Path) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("HOME".into(), home.display().to_string()),
+        ("PDD_ACCOUNTS_URL".into(), server.origin.clone()),
+        ("PDD_TOKEN".into(), "fixture-bearer".into()),
+    ])
+}
+
+fn assert_account_requests(server: &MockCloudServer, expected: &[(&str, &str)]) {
+    let state = server.state.lock().unwrap();
+    let actual: Vec<_> = state
+        .requests
+        .iter()
+        .map(|req| (req.method.as_str(), req.path.as_str()))
+        .collect();
+    assert_eq!(actual, expected, "unexpected account request sequence");
+}
+
+#[test]
+fn ambiguous_seat_label_blocks_leave_in_both_orders() {
+    assert_ambiguous_mutation_blocked("accounts.leave");
+}
+
+#[test]
+fn ambiguous_seat_label_blocks_remove_in_both_orders() {
+    assert_ambiguous_mutation_blocked("accounts.remove");
+}
+
+fn assert_ambiguous_mutation_blocked(command: &str) {
+    let home = tempdir().unwrap();
+    for reverse in [false, true] {
+        let server = MockCloudServer::start();
+        let mut accounts = example_seats();
+        if reverse {
+            accounts.reverse();
+        }
+        server.state.lock().unwrap().accounts = accounts;
+        let env = account_lookup_env(&server, home.path());
+        let (code, message) = run_cmd(
+            command,
+            &["example-seat"],
+            vec![("--provider", AccountsOptionValue::Text("codex".into()))],
+            home.path(),
+            &env,
+            None,
+        );
+
+        assert_account_requests(&server, &[("GET", "/v1/accounts")]);
+        assert_eq!(code, 2, "{command} with reverse={reverse}: {message}");
+        assert!(
+            message.starts_with(
+                "Account label \"example-seat\" matches multiple seats for provider \"codex\": "
+            ),
+            "{message}"
+        );
+        assert!(message.contains("you (acc_owned)"), "{message}");
+        assert!(message.contains("owner-b (acc_shared)"), "{message}");
+        assert!(
+            message.ends_with(". Re-run with the intended account_id."),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn seat_lookup_accepts_ids_and_a_unique_label_beside_a_revoked_seat() {
+    let home = tempdir().unwrap();
+    for (command, target, method, path, message) in [
+        (
+            "accounts.leave",
+            "acc_shared",
+            "POST",
+            "/v1/accounts/acc_shared/leave",
+            "Left shared account \"example-seat\".",
+        ),
+        (
+            "accounts.remove",
+            "acc_owned",
+            "DELETE",
+            "/v1/accounts/acc_owned",
+            "Removed account \"example-seat\".",
+        ),
+        (
+            "accounts.leave",
+            "SOLO-SEAT",
+            "POST",
+            "/v1/accounts/acc_shared/leave",
+            "Left shared account \"solo-seat\".",
+        ),
+    ] {
+        let server = MockCloudServer::start();
+        let mut accounts = example_seats();
+        if target == "SOLO-SEAT" {
+            accounts[0]["label"] = json!("solo-seat");
+            accounts[0]["revoked"] = json!(true);
+            accounts[1]["label"] = json!("solo-seat");
+        }
+        server.state.lock().unwrap().accounts = accounts;
+        let env = account_lookup_env(&server, home.path());
+        assert_eq!(
+            run_cmd(
+                command,
+                &[target],
+                vec![("--provider", AccountsOptionValue::Text("codex".into()))],
+                home.path(),
+                &env,
+                None
+            ),
+            (0, message.to_string())
+        );
+        assert_account_requests(&server, &[("GET", "/v1/accounts"), (method, path)]);
+    }
+}
+
+#[test]
+fn seat_lookup_distinguishes_provider_and_case_insensitive_collisions() {
+    let home = tempdir().unwrap();
+    let server = MockCloudServer::start();
+    let env = account_lookup_env(&server, home.path());
+    let mut accounts = example_seats();
+    accounts[1]["provider"] = json!("claude");
+    server.state.lock().unwrap().accounts = accounts;
+    let err = resolve_account(Some("example-seat"), home.path(), &env, None)
+        .err()
+        .expect("cross-provider label should be ambiguous");
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(err.code(), "ambiguous_provider");
+    assert_eq!(err.message(), "Account label \"example-seat\" exists for multiple providers (codex, claude). Pass --provider codex or --provider claude.");
+
+    let mut accounts = example_seats();
+    accounts[0]["label"] = json!("Example-Seat");
+    accounts[1].as_object_mut().unwrap().remove("owner_login");
+    server.state.lock().unwrap().accounts = accounts;
+    let err = resolve_account(Some("EXAMPLE-SEAT"), home.path(), &env, None)
+        .err()
+        .expect("case-insensitive label should be ambiguous");
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(err.code(), "ambiguous_account");
+    assert_eq!(err.message(), "Account label \"EXAMPLE-SEAT\" matches multiple seats for provider \"codex\": you (acc_owned), unknown owner (acc_shared). Re-run with the intended account_id.");
+    assert_account_requests(&server, &[("GET", "/v1/accounts"), ("GET", "/v1/accounts")]);
+}
+
+#[test]
+fn seat_lookup_preserves_id_provider_and_exact_label_precedence() {
+    let home = tempdir().unwrap();
+    for (target, provider, seat, field, value) in [
+        ("acc_shared", None, 0, "label", "acc_shared"),
+        ("example-seat", Some("claude"), 1, "provider", "claude"),
+        ("example-seat", None, 0, "label", "Example-Seat"),
+    ] {
+        let server = MockCloudServer::start();
+        let env = account_lookup_env(&server, home.path());
+        let mut accounts = example_seats();
+        accounts[seat][field] = json!(value);
+        server.state.lock().unwrap().accounts = accounts;
+
+        let resolved = resolve_account(Some(target), home.path(), &env, provider).unwrap();
+        assert_eq!(
+            resolved.account()["account_id"],
+            "acc_shared",
+            "{field}={value}"
+        );
+        assert_account_requests(&server, &[("GET", "/v1/accounts")]);
+    }
+}
+
+#[test]
+fn seat_lookup_displays_ambiguous_values_on_one_line() {
+    let home = tempdir().unwrap();
+    let server = MockCloudServer::start();
+    let env = account_lookup_env(&server, home.path());
+    let mut accounts = example_seats();
+    accounts[0]["provider"] = json!("codex\npool");
+    accounts[1]["provider"] = json!("codex\npool");
+    accounts[1]["owner_login"] = json!("\x1b[31mowner-b\r\nteam\x1b[0m");
+    accounts[1]["account_id"] = json!("acc\nshared");
+    server.state.lock().unwrap().accounts = accounts;
+
+    let err = resolve_account(
+        Some("example\nseat"),
+        home.path(),
+        &env,
+        Some("codex\npool"),
+    )
+    .err()
+    .expect("both raw provider values should match and the label should match after sanitizing");
+    assert_eq!(err.code(), "ambiguous_account");
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(err.message(), "Account label \"example seat\" matches multiple seats for provider \"codex pool\": you (acc_owned), owner-b team (acc shared). Re-run with the intended account_id.");
+    assert_account_requests(&server, &[("GET", "/v1/accounts")]);
 }
 
 #[test]
@@ -860,7 +1108,7 @@ fn accounts_cli_full_lifecycle_import_list_status_use_next_sync_share_accept_pau
 }
 
 #[test]
-fn auto_switch_preserves_stow_symlinks_permissions_and_self_heals_stale_blocks() {
+fn auto_switch_preserves_stow_symlinks_permissions_and_cleans_legacy_blocks() {
     let server = MockCloudServer::start();
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -872,7 +1120,11 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_self_heals_stale_blocks()
 
     // Create Stow-style symlink ~/.zshrc -> dotfiles/zshrc with custom mode 0600
     let target_zshrc = dotfiles.join("zshrc");
-    fs::write(&target_zshrc, "export USER_ZSH=1\n").unwrap();
+    fs::write(
+        &target_zshrc,
+        "export USER_ZSH=1\nalias claude='echo my-claude'\n",
+    )
+    .unwrap();
     fs::set_permissions(&target_zshrc, fs::Permissions::from_mode(0o600)).unwrap();
     symlink(&target_zshrc, home.join(".zshrc")).unwrap();
 
@@ -889,35 +1141,64 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_self_heals_stale_blocks()
     assert_eq!(c0, 0);
     assert!(m0.contains("off (default)"));
 
+    // `pdd accounts auto on` is removed and makes zero profile mutations.
     let (c1, m1) = run_cmd("accounts.auto", &["on"], vec![], tmp.path(), &env, None);
-    assert_eq!(c1, 0, "{m1}");
+    assert_eq!(c1, 2);
+    assert!(m1.contains("pdd-codex") && m1.contains("pdd-claude"));
+    assert!(fs::symlink_metadata(home.join(".zshrc"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let zsh_after_on = fs::read_to_string(&target_zshrc).unwrap();
+    assert_eq!(
+        zsh_after_on,
+        "export USER_ZSH=1\nalias claude='echo my-claude'\n"
+    );
+    assert!(!home.join(".bashrc").exists());
+    assert!(!home.join(".config/fish/config.fish").exists());
+
+    // Pre-existing legacy marked blocks are removed automatically on `accounts.list`,
+    // preserving Stow symlinks, custom permissions, and unrelated user lines.
+    fs::write(
+        &target_zshrc,
+        format!(
+            "export USER_ZSH=1\nalias claude='echo my-claude'\n\n{AUTO_BEGIN}\nunalias codex claude\n{AUTO_END}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        home.join(".bashrc"),
+        format!("export KEEP=1\n{AUTO_BEGIN}\n# stale old block\n{AUTO_END}\nexport AFTER=2\n"),
+    )
+    .unwrap();
+    let (cl, _) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
+    assert_eq!(cl, 0);
     assert!(fs::symlink_metadata(home.join(".zshrc"))
         .unwrap()
         .file_type()
         .is_symlink());
     let mode = fs::metadata(&target_zshrc).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "custom permissions must be preserved");
-    let zsh_txt = fs::read_to_string(&target_zshrc).unwrap();
-    assert!(zsh_txt.contains("export USER_ZSH=1"));
-    assert!(zsh_txt.contains(AUTO_BEGIN) && zsh_txt.contains(AUTO_END));
-    assert!(home.join(".bashrc").is_file());
-    assert!(home.join(".config/fish/config.fish").is_file());
+    let cleaned_zsh = fs::read_to_string(&target_zshrc).unwrap();
+    assert_eq!(
+        cleaned_zsh,
+        "export USER_ZSH=1\nalias claude='echo my-claude'\n\n"
+    );
+    let cleaned_bash = fs::read_to_string(home.join(".bashrc")).unwrap();
+    assert_eq!(cleaned_bash, "export KEEP=1\nexport AFTER=2\n");
 
-    // Simulate an outdated auto-switch block -> `accounts.list` self-heals it automatically!
+    // Pre-seed again to verify explicit `accounts.auto status` + `accounts.auto off`.
     fs::write(
-        home.join(".bashrc"),
-        format!("export KEEP=1\n{AUTO_BEGIN}\n# stale old block\n{AUTO_END}\n"),
+        &target_zshrc,
+        format!("export USER_ZSH=1\n\n{AUTO_BEGIN}\ncodex() {{ :; }}\n{AUTO_END}\n"),
     )
     .unwrap();
-    let (cl, _) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
-    assert_eq!(cl, 0);
-    let healed = fs::read_to_string(home.join(".bashrc")).unwrap();
-    assert!(healed.contains("export KEEP=1"));
-    assert!(healed.contains("PDD_CODEX_AUTO_FAIL_OPEN=1"));
-    assert!(!healed.contains("# stale old block"));
+    let (cs, ms) = run_cmd("accounts.auto", &["status"], vec![], tmp.path(), &env, None);
+    assert_eq!(cs, 0);
+    assert!(ms.contains("Terminal auto-switch: on ("));
 
-    let (c2, m2) = run_cmd("accounts.auto", &["off"], vec![], tmp.path(), &env, None);
-    assert_eq!(c2, 0, "{m2}");
+    let (c2, _m2) = run_cmd("accounts.auto", &["off"], vec![], tmp.path(), &env, None);
+    assert_eq!(c2, 0);
     let after_off = fs::read_to_string(&target_zshrc).unwrap();
     assert!(after_off.contains("export USER_ZSH=1"));
     assert!(!after_off.contains(AUTO_BEGIN));
@@ -925,6 +1206,8 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_self_heals_stale_blocks()
         .unwrap()
         .file_type()
         .is_symlink());
+    let mode_after_off = fs::metadata(&target_zshrc).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode_after_off, 0o600);
 }
 
 #[test]
@@ -999,3 +1282,470 @@ fn accounts_list_active_json_uses_current_quota_observation() {
         account["quota_unknown_reasons"]
     );
 }
+
+#[test]
+fn accounts_use_and_next_for_agy_emit_quoted_pdd_agy_command_without_leasing_or_mutating_state() {
+    let server = MockCloudServer::start();
+    server.state.lock().unwrap().accounts.extend([
+        json!({
+            "account_id": "acc_agy_simple",
+            "label": "test-agy2",
+            "provider": "agy",
+            "state": "ready",
+            "is_owner": true,
+        }),
+        json!({
+            "account_id": "acc_agy_legacy",
+            "label": r"legacy\seat's 1",
+            "provider": "agy",
+            "state": "ready",
+            "is_owner": true,
+        }),
+    ]);
+
+    let temp = tempdir().unwrap();
+    let state_path = temp.path().join("accounts-state.json");
+    let initial_state = json!({
+        "version": 1,
+        "enrolled": true,
+        "providers": ["codex", "agy"],
+        "active": {
+            "codex": {
+                "account_id": "acc_codex_1",
+                "label": "codex-main",
+                "provider": "codex"
+            }
+        }
+    })
+    .to_string();
+    fs::write(&state_path, &initial_state).unwrap();
+
+    let env = BTreeMap::from([
+        ("HOME".to_string(), temp.path().display().to_string()),
+        (
+            "PDD_STATE_DIR".to_string(),
+            temp.path().display().to_string(),
+        ),
+        ("PDD_ACCOUNTS_URL".to_string(), server.origin.clone()),
+        (
+            "PDD_TOKEN".to_string(),
+            "synthetic-test-credential".to_string(),
+        ),
+    ]);
+
+    // Case-insensitive lookup persists the default `active.agy` seat with zero lease POSTs.
+    let (exit_simple, msg_simple) = run_cmd(
+        "accounts.use",
+        &["TEST-AGY2"],
+        vec![("--provider", AccountsOptionValue::Text("agy".to_string()))],
+        temp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(exit_simple, 0);
+    assert!(msg_simple.contains("Default agy account set to \"test-agy2\""));
+    assert!(msg_simple.contains("pdd agy --account test-agy2"));
+    assert!(!msg_simple.contains("pdd-agy"));
+    let state_after_simple: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        state_after_simple["active"]["agy"]["account_id"],
+        "acc_agy_simple"
+    );
+    assert_eq!(state_after_simple["active"]["agy"]["label"], "test-agy2");
+    assert_eq!(
+        state_after_simple["active"]["codex"]["account_id"],
+        "acc_codex_1"
+    );
+
+    // Legacy label containing backslash, apostrophe, and spaces is shell-quoted safely.
+    let (exit_legacy, msg_legacy) = run_cmd(
+        "accounts.use",
+        &[r"legacy\seat's 1"],
+        vec![],
+        temp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(exit_legacy, 0);
+    assert!(msg_legacy.contains(r"pdd agy --account 'legacy'\\'seat'\''s 1'"));
+    let state_after_legacy: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        state_after_legacy["active"]["agy"]["account_id"],
+        "acc_agy_legacy"
+    );
+
+    // `accounts next --provider agy` still points to `pdd agy --account LABEL` with ordering hint.
+    let (exit_next, msg_next) = run_cmd(
+        "accounts.next",
+        &[],
+        vec![("--provider", AccountsOptionValue::Text("agy".to_string()))],
+        temp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(exit_next, 2);
+    assert!(msg_next.starts_with("Select an agy account with: pdd agy --account LABEL\n"));
+    assert!(msg_next.contains("--conversation=ID"));
+    assert!(!msg_next.contains("pdd-agy"));
+
+    // Zero lease POSTs were sent — only read-only GET /v1/accounts lookups.
+    let reqs = server.state.lock().unwrap().requests.clone();
+    assert_eq!(reqs.len(), 2);
+    for req in &reqs {
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/v1/accounts");
+    }
+}
+
+#[test]
+fn codex_and_claude_add_replace_clear_the_mark_and_keep_the_cooling_pin() {
+    let cloud = MockCloudServer::start();
+    {
+        let mut mock = cloud.state.lock().unwrap();
+        mock.allow_reenrollment = true;
+        mock.fail_lease_status = Some(403);
+        for provider in ["codex", "claude"] {
+            mock.accounts.push(json!({
+                "account_id": provider, "provider": provider, "label": "demo",
+                "is_owner": true, "state": "cooling",
+                "last_refresh_at": "2026-12-12T10:00:00Z"
+            }));
+        }
+    }
+    let root = tempdir().unwrap();
+    let fake_codex = root.path().join("codex");
+    fs::write(
+        &fake_codex,
+        r#"#!/bin/sh
+[ "$1" = login ] || exit 0
+cp "$FIXTURE_AUTH" "$CODEX_HOME/auth.json"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let auth = root.path().join("fixture-auth.json");
+    write_fake_codex_auth(&auth, "", "fixture-subject", "fixture-refresh");
+    let env = BTreeMap::from([
+        ("HOME".into(), root.path().display().to_string()),
+        ("PDD_STATE_DIR".into(), root.path().display().to_string()),
+        ("PDD_ACCOUNTS_URL".into(), cloud.origin.clone()),
+        ("PDD_TOKEN".into(), "fixture-cloud-bearer".into()),
+        ("PDD_CODEX_BIN".into(), fake_codex.display().to_string()),
+        ("FIXTURE_AUTH".into(), auth.display().to_string()),
+        ("PATH".into(), "/usr/bin:/bin".into()),
+    ]);
+    let state = root.path().join("accounts-state.json");
+    let mark = json!({ "marked_at": "2026-12-12T11:30:00Z" });
+    fs::write(
+        &state,
+        json!({
+            "enrolled": true, "providers": ["codex", "claude"],
+            "active": {
+                "codex": { "account_id": "codex", "state": "reauth_required",
+                    "auto_rotate": false, "pinned_while_cooling": true },
+                "claude": { "account_id": "claude", "state": "reauth_required",
+                    "auto_rotate": false, "pinned_while_cooling": true }
+            },
+            "reauth": { "codex": mark, "claude": mark, "other": mark }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for (provider, stdin) in [
+        ("codex", None),
+        (
+            "claude",
+            Some("sk-ant-oat01-syntheticFixtureTokenForReenrollment00000"),
+        ),
+    ] {
+        let (code, message) = run_cmd(
+            "accounts.add",
+            &[],
+            vec![
+                ("--provider", AccountsOptionValue::Text(provider.into())),
+                ("--label", AccountsOptionValue::Text("demo".into())),
+                ("--replace", AccountsOptionValue::Flag(true)),
+            ],
+            root.path(),
+            &env,
+            stdin,
+        );
+        assert_eq!(code, 0, "{provider} add failed");
+        assert!(message.contains("refreshed credentials"));
+        let saved: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        assert!(saved["reauth"].get(provider).is_none());
+        assert_eq!(saved["reauth"]["other"], mark);
+        assert_eq!(saved["active"][provider]["state"], "cooling");
+        assert_eq!(saved["active"][provider]["auto_rotate"], false);
+        assert_eq!(saved["active"][provider]["pinned_while_cooling"], true);
+    }
+}
+
+#[test]
+fn codex_reenrollment_caches_and_displays_email_while_redacting_tokens() {
+    use pdd_infra::redact::redact_secrets;
+
+    let cloud = MockCloudServer::start();
+    {
+        let mut mock = cloud.state.lock().unwrap();
+        mock.allow_reenrollment = true;
+        mock.accounts.push(json!({
+            "account_id": "seat-legacy", "provider": "codex", "label": "custom-label",
+            "is_owner": true, "state": "reauth_required", "provider_email": null,
+            "five_hour_used_percent": 27, "weekly_used_percent": 38,
+        }));
+        mock.all_cooling_wake_at = Some("2030-01-01T12:00:00.000Z".into());
+    }
+    let root = tempdir().unwrap();
+    let env = BTreeMap::from([
+        ("HOME".into(), root.path().display().to_string()),
+        ("PDD_STATE_DIR".into(), root.path().display().to_string()),
+        ("PDD_ACCOUNTS_URL".into(), cloud.origin.clone()),
+        ("PDD_TOKEN".into(), "fixture-cloud-bearer".into()),
+    ]);
+    fs::write(
+        root.path().join("accounts-state.json"),
+        json!({"enrolled": true, "providers": ["codex"], "active": {
+            "codex": {"account_id": "seat-legacy", "provider": "codex", "is_owner": true, "state": "reauth_required"}
+        }}).to_string(),
+    ).unwrap();
+    let show = || {
+        run_cmd(
+            "accounts.show",
+            &["custom-label"],
+            vec![],
+            root.path(),
+            &env,
+            None,
+        )
+    };
+    let (code, output) = show();
+    assert_eq!(code, 0);
+    assert!(output.contains("Sign-in email: unavailable"));
+
+    let header = base64url_encode(br#"{"alg":"none"}"#);
+    let profile = base64url_encode(
+        br#"{"https://api.openai.com/profile":{"email":"  Alice@Example.COM  "}}"#,
+    );
+    let access = format!("{header}.{profile}.fixture");
+    let id = format!("{header}.e30.fixture");
+    let refresh = "fixture-refresh-opaque";
+    let auth_path = root.path().join("auth.json");
+    fs::write(&auth_path, json!({"tokens": {
+        "id_token": id, "access_token": access, "refresh_token": refresh, "account_id": "fixture-subject"
+    }}).to_string()).unwrap();
+    let (code, _) = run_cmd(
+        "accounts.import",
+        &[],
+        vec![
+            ("--label", AccountsOptionValue::Text("custom-label".into())),
+            (
+                "--from",
+                AccountsOptionValue::Text(auth_path.display().to_string()),
+            ),
+        ],
+        root.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code, 0);
+
+    let state_path = root.path().join("accounts-state.json");
+    let cached = fs::read_to_string(&state_path).unwrap();
+    let state: Value = serde_json::from_str(&cached).unwrap();
+    assert_eq!(
+        state["active"]["codex"]["provider_email"],
+        "alice@example.com"
+    );
+    assert!(!cached.contains("access_token\""));
+    assert!(!cached.contains("refresh_token\""));
+    assert!(!cached.contains("id_token\""));
+    for token in [&access[..], &id[..], refresh] {
+        assert!(!cached.contains(token));
+        assert!(redact_secrets(token, &[]) == "[redacted]");
+    }
+    assert!(redact_secrets("alice@example.com", &[]) == "alice@example.com");
+
+    let (code, output) = show();
+    assert_eq!(code, 0);
+    assert!(output.contains("Sign-in email: alice@example.com"));
+
+    // A live null, such as a change from owner to borrower, replaces the cached email.
+    {
+        let mut mock = cloud.state.lock().unwrap();
+        mock.accounts[0]["is_owner"] = json!(false);
+        mock.accounts[0]["provider_email"] = Value::Null;
+    }
+    let (code, output) = run_cmd(
+        "accounts.status",
+        &[],
+        vec![("--json", AccountsOptionValue::Flag(true))],
+        root.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code, 0);
+    let status: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        status["active"]["codex"].get("provider_email"),
+        Some(&Value::Null)
+    );
+    assert!(!output.contains("alice@example.com"));
+}
+
+#[test]
+fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
+    let server = MockCloudServer::start();
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let env = BTreeMap::from([
+        ("HOME".into(), home.display().to_string()),
+        ("PDD_STATE_DIR".into(), state.display().to_string()),
+        ("PDD_ACCOUNTS_URL".into(), server.origin.clone()),
+        ("PDD_TOKEN".into(), "fixture-cloud-token".into()),
+        ("PDD_CODEX_BIN".into(), "/nonexistent/codex".into()),
+    ]);
+
+    // Non-Codex --no-interpreter fails fast with exit 2 and zero HTTP requests.
+    for cmd in ["accounts.add", "accounts.import"] {
+        let (code, msg) = run_cmd(
+            cmd,
+            &[],
+            vec![
+                ("--provider", AccountsOptionValue::Text("claude".into())),
+                ("--no-interpreter", AccountsOptionValue::Flag(true)),
+            ],
+            tmp.path(),
+            &env,
+            None,
+        );
+        assert_eq!(code, 2);
+        assert!(msg.contains("--no-interpreter is only supported for Codex accounts."));
+    }
+    assert!(server.state.lock().unwrap().requests.is_empty());
+
+    // Default Codex import sends interpreter_enabled: true and prints the ON notice.
+    let auth1 = tmp.path().join("auth1.json");
+    write_fake_codex_auth(&auth1, "demo@example.com", "acct_demo1", "rt_demo1");
+    let (code1, msg1) = run_cmd(
+        "accounts.import",
+        &[],
+        vec![
+            ("--provider", AccountsOptionValue::Text("codex".into())),
+            ("--label", AccountsOptionValue::Text("demo".into())),
+            (
+                "--from",
+                AccountsOptionValue::Text(auth1.display().to_string()),
+            ),
+        ],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code1, 0);
+    assert!(msg1.contains(
+        "Prompt Interpreter: ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off demo"
+    ));
+
+    // When Codex accounts are listed, INTERPRETER column shows on/off with no footer line.
+    let (list_code1, list_msg1) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
+    assert_eq!(list_code1, 0);
+    assert!(list_msg1
+        .lines()
+        .next()
+        .is_some_and(|h| h.contains("RC EXPIRES") && h.contains("INTERPRETER")));
+    assert!(list_msg1
+        .lines()
+        .any(|l| l.contains("demo") && before_checked(l).ends_with("  on")));
+    assert!(!list_msg1.contains("Prompt Interpreter on:"));
+    assert!(!list_msg1.contains("Prompt Interpreter:"));
+    assert!(!list_msg1.contains("Private Prompt Interpreter"));
+
+    // Codex import with --no-interpreter sends interpreter_enabled: false and prints OFF notice.
+    let auth2 = tmp.path().join("auth2.json");
+    write_fake_codex_auth(&auth2, "demo2@example.com", "acct_demo2", "rt_demo2");
+    let (code2, msg2) = run_cmd(
+        "accounts.import",
+        &[],
+        vec![
+            ("--provider", AccountsOptionValue::Text("codex".into())),
+            ("--label", AccountsOptionValue::Text("demo2".into())),
+            (
+                "--from",
+                AccountsOptionValue::Text(auth2.display().to_string()),
+            ),
+            ("--no-interpreter", AccountsOptionValue::Flag(true)),
+        ],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code2, 0);
+    assert!(msg2
+        .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo2"));
+
+    // With mixed ON/OFF Codex accounts, each row shows its INTERPRETER state (on / off).
+    let (list_code2, list_msg2) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
+    assert_eq!(list_code2, 0);
+    assert!(list_msg2.lines().any(|l| l.contains("demo")
+        && !l.contains("demo2")
+        && before_checked(l).ends_with("  on")));
+    assert!(list_msg2
+        .lines()
+        .any(|l| l.contains("demo2") && before_checked(l).ends_with("  off")));
+    assert!(!list_msg2.contains("Prompt Interpreter on:"));
+    assert!(!list_msg2.contains("Prompt Interpreter:"));
+    assert!(!list_msg2.contains("Private Prompt Interpreter"));
+
+    // Confirm exact enrollment request payloads sent to POST /v1/accounts.
+    {
+        let state = server.state.lock().unwrap();
+        let enroll_posts: Vec<&Value> = state
+            .requests
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == "/v1/accounts")
+            .filter_map(|r| r.body.as_ref())
+            .collect();
+        assert_eq!(enroll_posts.len(), 2);
+        assert_eq!(enroll_posts[0]["label"], "demo");
+        assert_eq!(enroll_posts[0]["interpreter_enabled"], true);
+        assert_eq!(enroll_posts[1]["label"], "demo2");
+        assert_eq!(enroll_posts[1]["interpreter_enabled"], false);
+    }
+
+    // Codex re-enrollment (already_enrolled: true) also prints the effective Prompt Interpreter state.
+    server.state.lock().unwrap().allow_reenrollment = true;
+    let auth_re = tmp.path().join("auth-re.json");
+    write_fake_codex_auth(&auth_re, "demo@example.com", "acct_demo1", "rt_demo1_fresh");
+    let (code_re, msg_re) = run_cmd(
+        "accounts.import",
+        &[],
+        vec![
+            ("--provider", AccountsOptionValue::Text("codex".into())),
+            ("--label", AccountsOptionValue::Text("demo".into())),
+            (
+                "--from",
+                AccountsOptionValue::Text(auth_re.display().to_string()),
+            ),
+            ("--no-interpreter", AccountsOptionValue::Flag(true)),
+        ],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_re, 0);
+    assert!(msg_re.contains("Already enrolled as demo"));
+    assert!(msg_re
+        .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo"));
+}
+
+#[cfg(unix)]
+#[path = "support/auto_switch_4092.rs"]
+mod auto_switch_4092;

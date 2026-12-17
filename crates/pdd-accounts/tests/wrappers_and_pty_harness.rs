@@ -213,8 +213,8 @@ fn handle_wrapper_http(
                             "lease_id": lid,
                             "delivery_mode": "gateway_grant",
                             "codex_gateway_token": format!("pddg_{lid}_{acc_label}_cx"),
-                            "codex_gateway_url": format!("{origin}/v1/accounts/codex-gateway/{lid}"),
-                            "codex_backend_api_url": format!("{origin}/v1/accounts/codex-gateway/backend-api"),
+                            "codex_gateway_url": format!("{origin}/v1/codex-gateway/{lid}"),
+                            "codex_backend_api_url": format!("{origin}/v1/codex-gateway/backend-api"),
                             "expires_at": "2030-01-01T23:59:59.000Z",
                             "auto_rotate": auto_rotate.unwrap_or(true),
                             "plan_type": "pro",
@@ -894,6 +894,9 @@ exit 0
 if [ "$1" = "app-server" ] && [ "$2" = "daemon" ] && [ "$3" = "stop" ]; then
   exit 0
 fi
+if [ -n "${{CODEX_CONNECTORS_TOKEN+x}}" ] || [ -n "${{PDD_CODEX_GATEWAY_GRANT+x}}" ]; then
+  exit 97
+fi
 SESS_DIR="$CODEX_HOME/sessions"
 mkdir -p "$SESS_DIR"
 ROLLOUT="$SESS_DIR/rollout-2026-{sid}.jsonl"
@@ -910,6 +913,9 @@ exit 1
         ),
     );
     let mut rot_env = env.clone();
+    for variable in ["CODEX_CONNECTORS_TOKEN", "PDD_CODEX_GATEWAY_GRANT"] {
+        rot_env.insert(variable.into(), "synthetic-ambient".into());
+    }
     rot_env.insert(
         "PDD_CODEX_BIN".to_string(),
         rotating_codex.to_string_lossy().into_owned(),
@@ -941,7 +947,7 @@ exit 1
 }
 
 #[test]
-fn bash_auto_switch_wrapper_routes_through_pdd_codex_and_blocks_managed_logout() {
+fn bash_profile_cleanup_restores_stock_commands_and_user_aliases() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
     let state = tmp.path().join("state");
@@ -950,11 +956,11 @@ fn bash_auto_switch_wrapper_routes_through_pdd_codex_and_blocks_managed_logout()
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&fake_bin).unwrap();
 
-    // Stub pdd-codex, codex, pdd-claude, claude in fake_bin to observe wrapper routing
+    // Stub pdd-codex, codex, pdd-claude, claude in fake_bin
     write_script(
         &fake_bin,
         "pdd-codex",
-        "#!/bin/sh\necho \"ROUTED:pdd-codex:FO=${PDD_CODEX_AUTO_FAIL_OPEN:-0}:$*\"\n",
+        "#!/bin/sh\necho \"ROUTED:pdd-codex:$*\"\n",
     );
     write_script(
         &fake_bin,
@@ -964,7 +970,7 @@ fn bash_auto_switch_wrapper_routes_through_pdd_codex_and_blocks_managed_logout()
     write_script(
         &fake_bin,
         "pdd-claude",
-        "#!/bin/sh\necho \"ROUTED:pdd-claude:FO=${PDD_CLAUDE_AUTO_FAIL_OPEN:-0}:$*\"\n",
+        "#!/bin/sh\necho \"ROUTED:pdd-claude:$*\"\n",
     );
     write_script(
         &fake_bin,
@@ -978,70 +984,188 @@ fn bash_auto_switch_wrapper_routes_through_pdd_codex_and_blocks_managed_logout()
         "PDD_STATE_DIR".to_string(),
         state.to_string_lossy().into_owned(),
     );
-    let (code, _) = run_auto_command(Some("on"), &env);
-    assert_eq!(code, 0);
+
+    // 1. `auto on` is removed and points to pdd-codex / pdd-claude without writing profiles.
+    let (code_on, msg_on) = run_auto_command(Some("on"), &env);
+    assert_eq!(code_on, 2);
+    assert!(msg_on.contains("pdd-codex") && msg_on.contains("pdd-claude"));
+    let bashrc = home.join(".bashrc");
+    assert!(!bashrc.exists());
+
+    // 2. Seed a profile with a personal user alias + legacy takeover block, then clean with `auto off`.
+    fs::write(
+        &bashrc,
+        "alias claude='echo USER_ALIAS_CLAUDE'\n\n# >>> pdd accounts auto >>>\nunalias codex claude 2>/dev/null || true\ncodex() { pdd-codex \"$@\"; }\nclaude() { pdd-claude \"$@\"; }\n# <<< pdd accounts auto <<<\n",
+    )
+    .unwrap();
+    let (code_off, _) = run_auto_command(Some("off"), &env);
+    assert_eq!(code_off, 0);
 
     let path_env = format!(
         "{}:{}",
         fake_bin.display(),
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
     );
-    let bashrc = home.join(".bashrc");
 
-    // 1. Plain `codex hi` routes through `pdd-codex` with PDD_CODEX_AUTO_FAIL_OPEN=1
-    let out1 = Command::new("bash")
-        .args(["-c", &format!("source '{}' && codex hi", bashrc.display())])
-        .env("HOME", &home)
-        .env("PDD_STATE_DIR", &state)
-        .env("PATH", &path_env)
-        .env_remove("CODEX_HOME")
-        .output()
-        .unwrap();
-    assert_eq!(out1.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8_lossy(&out1.stdout).trim(),
-        "ROUTED:pdd-codex:FO=1:hi"
-    );
-
-    // 2. `CODEX_HOME=<managed> codex logout` is REFUSED so Cloud token cannot be revoked!
-    let managed_home = state.join("codex-home");
-    fs::create_dir_all(&managed_home).unwrap();
-    let out2 = Command::new("bash")
-        .args([
-            "-c",
-            &format!("source '{}' && codex logout", bashrc.display()),
-        ])
-        .env("HOME", &home)
-        .env("PDD_STATE_DIR", &state)
-        .env("CODEX_HOME", &managed_home)
-        .env("PATH", &path_env)
-        .output()
-        .unwrap();
-    assert_eq!(out2.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out2.stderr).contains("refusing to run 'codex logout'"));
-
-    // 3. `claude --version` bypasses pdd-claude directly to stock claude; `claude -p hi` routes to pdd-claude!
-    let out3 = Command::new("bash")
+    // 3. After cleanup, sourcing .bashrc preserves user alias for claude, stock codex binary,
+    //    and direct pdd-codex / pdd-claude invocation.
+    let out = Command::new("bash")
         .args([
             "-c",
             &format!(
-                "source '{}' && claude --version && claude -p hi",
+                "shopt -s expand_aliases\nsource '{}'\nclaude\ncodex hi\npdd-codex hi\npdd-claude hi\n",
                 bashrc.display()
             ),
         ])
         .env("HOME", &home)
         .env("PDD_STATE_DIR", &state)
         .env("PATH", &path_env)
-        .env_remove("CLAUDE_CONFIG_DIR")
         .output()
         .unwrap();
-    assert_eq!(out3.status.code(), Some(0));
-    let lines3: Vec<&str> = std::str::from_utf8(&out3.stdout).unwrap().lines().collect();
+    assert_eq!(out.status.code(), Some(0));
+    let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
     assert_eq!(
-        lines3,
+        lines,
         vec![
-            "ROUTED:stock-claude:--version",
-            "ROUTED:pdd-claude:FO=1:-p hi"
+            "USER_ALIAS_CLAUDE",
+            "ROUTED:stock-codex:hi",
+            "ROUTED:pdd-codex:hi",
+            "ROUTED:pdd-claude:hi",
         ]
     );
 }
+
+#[path = "support/claude_effort.rs"]
+mod claude_effort;
+
+#[test]
+fn herdr_hook_child() {
+    let Ok(path) = std::env::var("FIXTURE_SETTINGS") else {
+        return;
+    };
+    let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let hooks = settings["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[0]["hooks"][0]["command"], "existing");
+    let mut hook = Command::new("sh")
+        .arg("-c")
+        .arg(hooks[1]["hooks"][0]["command"].as_str().unwrap())
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"session_id":"changed-42","ignored":"private"}"#)
+        .unwrap();
+    assert!(hook.wait().unwrap().success());
+}
+
+#[test]
+fn herdr_private_hooks_and_explicit_resume_reach_the_pane() {
+    use std::os::unix::net::UnixListener;
+    for (agent, bin, flag) in [
+        ("codex", env!("CARGO_BIN_EXE_pdd-codex"), "resume"),
+        ("claude", env!("CARGO_BIN_EXE_pdd-claude"), "--resume"),
+    ] {
+        let server = MockWrapperServer::start(vec![
+            json!({"account_id":"fixture","label":"fixture","provider":agent,"state":"ready"}),
+        ]);
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let personal = home.join(format!(".{agent}"));
+        fs::create_dir_all(&personal).unwrap();
+        let original =
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"existing"}]}]}}"#;
+        let config = personal.join(if agent == "claude" {
+            "settings.json"
+        } else {
+            "hooks.json"
+        });
+        fs::write(&config, original).unwrap();
+        let fixture = write_script(
+            dir.path(),
+            "provider",
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = "--version" ]; then echo "codex-cli 0.99.0"; exit; fi
+if [ "$1" = "app-server" ]; then exit; fi
+test -z "${PDD_TOKEN:-}"
+if [ -z "${HERDR_SOCKET_PATH:-}" ]; then
+  test -z "${HERDR_PDD_WRAPPER:-}"
+  if [ -n "${CODEX_HOME:-}" ]; then
+    test -L "$CODEX_HOME/hooks.json"
+  else
+    while [ "$1" != "--settings" ]; do shift; done
+    ! grep -q 'pdd-herdr-session-start' "$2" || exit 1
+  fi
+  exit 17
+fi
+case "$HERDR_PDD_WRAPPER" in
+  codex) test -s "$CODEX_HOME/auth.json"; export FIXTURE_SETTINGS="$CODEX_HOME/hooks.json" ;;
+  claude) while [ "$1" != "--settings" ]; do shift; done; export FIXTURE_SETTINGS="$2" ;;
+esac
+"$FIXTURE_TEST" --exact herdr_hook_child
+"#,
+        );
+        let socket = dir.path().join("herdr.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(dir.path())
+            .env_clear()
+            .envs(base_wrapper_env(
+                &home,
+                &dir.path().join("state"),
+                &server.origin,
+            ))
+            .env(format!("PDD_{}_BIN", agent.to_uppercase()), fixture)
+            .env(
+                format!("PDD_{}_RUNTIME_ROOT", agent.to_uppercase()),
+                dir.path().join("runtime"),
+            )
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "pane-1")
+            .env("HERDR_SOCKET_PATH", &socket)
+            .env("FIXTURE_TEST", std::env::current_exe().unwrap())
+            .args([flag, &format!("{agent}-42")]);
+        if agent == "claude" {
+            cmd.args(["--settings", original]);
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {} {}",
+            agent,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut ids = Vec::new();
+        let start = Instant::now();
+        while ids.len() < 2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let _ = writeln!(stream, "{{\"result\":{{}}}}");
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let args = &msg["params"]["resume_argv"];
+                assert_eq!(*args, json!(["pdd", agent, flag, args[3]]));
+                ids.push(args[3].as_str().unwrap().to_owned());
+            } else {
+                assert!(start.elapsed() < Duration::from_secs(4), "{agent}: {ids:?}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(ids.contains(&format!("{agent}-42")) && ids.contains(&"changed-42".to_string()));
+        let outside = cmd.env_remove("HERDR_SOCKET_PATH").output().unwrap();
+        assert_eq!(outside.status.code(), Some(17));
+        assert!(listener.accept().is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    }
+}
+
+#[path = "support/wrapper_native_parity_tests.rs"]
+mod wrapper_native_parity_tests;

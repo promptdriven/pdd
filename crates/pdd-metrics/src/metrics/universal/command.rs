@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/metrics-command.prompt.md
+
 //! CLI parsing, `machine.json` + `WORKFLOW.md` config loading, GitHub GraphQL/REST
 //! fetching, local ledger loading, and `run_universal_metrics` entry point.
 
@@ -13,10 +15,9 @@ use super::window::{
     validate_universal_timezone, MetricsInputError, TimeWindowRequest,
 };
 use crate::core::tz::{now_utc_ms, parse_timestamp_ms};
-use crate::metrics::model::validate_repo_name;
 use pdd_infra::fs_safe::{resolve_pdd_state_base, short_hash};
 use pdd_infra::git::git_exec;
-use pdd_infra::github::{github_origin_repository, github_reply};
+use pdd_infra::github::{github_origin_repository, github_reply, validate_repo_name};
 use pdd_infra::subprocess::run_direct_command;
 use regex::Regex;
 use serde_json::{json, Value};

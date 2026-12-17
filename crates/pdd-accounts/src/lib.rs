@@ -7,3 +7,4 @@ pub mod config;
 pub mod core;
 pub mod leases;
 pub mod wrappers;
+pub use config::wrapper_native_parity;

@@ -1,0 +1,90 @@
+{
+  "entry_path": "prompts/cli/lint-exit-status.prompt.md",
+  "steps": [
+    {
+      "id": "allow-warnings-by-default",
+      "op": "lint_exit_status",
+      "input": {
+        "errors": 0,
+        "warnings": 2
+      },
+      "checks": {
+        "allow-warnings-by-default": [
+          ["result","/exit_code","=",0]
+        ]
+      }
+    },
+    {
+      "id": "fail-on-warnings",
+      "op": "lint_exit_status",
+      "input": {
+        "errors": 0,
+        "warnings": 2,
+        "fail_on_warning": true
+      },
+      "checks": {
+        "fail-on-warnings": [
+          ["result","/exit_code","=",1]
+        ]
+      }
+    },
+    {
+      "id": "allow-warnings-at-limit",
+      "op": "lint_exit_status",
+      "input": {
+        "errors": 0,
+        "warnings": 2,
+        "max_warnings": 2
+      },
+      "checks": {
+        "allow-warnings-at-limit": [
+          ["result","/exit_code","=",0]
+        ]
+      }
+    },
+    {
+      "id": "fail-above-warning-limit",
+      "op": "lint_exit_status",
+      "input": {
+        "errors": 0,
+        "warnings": 2,
+        "max_warnings": 1
+      },
+      "checks": {
+        "reject-warnings-over-limit": [
+          ["result","/exit_code","=",1]
+        ]
+      }
+    },
+    {
+      "id": "allow-advisory-reminder",
+      "op": "lint_exit_status",
+      "input": {
+        "errors": 0,
+        "warnings": 0,
+        "advisory_warnings": 1,
+        "fail_on_warning": true
+      },
+      "checks": {
+        "allow-advisory-reminder": [
+          ["result","/exit_code","=",0]
+        ]
+      }
+    },
+    {
+      "id": "apply-stricter-warning-limit",
+      "op": "lint_exit_status",
+      "input": {
+        "errors": 0,
+        "warnings": 2,
+        "max_warnings": 2,
+        "fail_on_warning": true
+      },
+      "checks": {
+        "apply-stricter-warning-limit": [
+          ["result","/exit_code","=",1]
+        ]
+      }
+    }
+  ]
+}

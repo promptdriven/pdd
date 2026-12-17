@@ -343,6 +343,19 @@ fn safe_accounts_reset_guards_automated_runs_confirmation_dry_run_and_state_sync
 
     let env = base_env(&home, &url);
 
+    let state_base = std::path::Path::new(&env["PDD_STATE_DIR"]);
+    let caches = [
+        pdd_accounts::wrappers::session::shared_codex_runtime_dir_path(&env, None, None)
+            .join("lease.json"),
+        pdd_accounts::wrappers::claude::shared_claude_runtime_dir(&env, None).join("v2/lease.json"),
+        state_base.join("agy-runtime/shared.json"),
+    ];
+    let lease_contents = r#"{"lease_id":"fixture-existing"}"#;
+    for path in &caches {
+        pdd_infra::fs_safe::create_private_dir_atomic(path.parent().unwrap(), true).unwrap();
+        fs::write(path, lease_contents).unwrap();
+    }
+
     // 1. Non-codex account rejected with exit 2
     let res = run_accounts_cli(&AccountsCliInput {
         command_id: "accounts.reset",
@@ -357,25 +370,39 @@ fn safe_accounts_reset_guards_automated_runs_confirmation_dry_run_and_state_sync
     assert_eq!(res.exit_code(), 2);
     assert!(res.message().contains("only supported for Codex"));
 
-    // 2. Automated run blocked by default (NEVER calls /reset endpoint!)
-    let mut auto_env = env.clone();
-    auto_env.insert("PDD_AUTOPILOT_RUN".to_string(), "1".to_string());
+    // 2. Automated run and AI agent sessions blocked by default (NEVER call /reset endpoint!)
     let mut yes_opts = BTreeMap::new();
     yes_opts.insert("--yes".to_string(), AccountsOptionValue::Flag(true));
-    let blocked = run_accounts_cli(&AccountsCliInput {
-        command_id: "accounts.reset",
-        operands: &["work-codex".to_string()],
-        options: &yes_opts,
-        cwd: &cwd,
-        env: &auto_env,
-        stdin_is_tty: false,
-        stdout_is_tty: false,
-        stdin_text: None,
-    });
-    assert_eq!(blocked.exit_code(), 1);
-    assert!(blocked
-        .message()
-        .contains("blocked by local Autopilot policy"));
+    for (var, val) in [
+        ("PDD_AUTOPILOT_RUN", "1"),
+        ("CLAUDECODE", "1"),
+        ("CODEX_CI", "1"),
+        ("CODEX_THREAD_ID", "thread-abc"),
+        ("CODEX_MANAGED_BY_NPM", "1"),
+        ("PDD_AGENT_SESSION", "1"),
+    ] {
+        let mut agent_env = env.clone();
+        agent_env.insert(var.to_string(), val.to_string());
+        let blocked = run_accounts_cli(&AccountsCliInput {
+            command_id: "accounts.reset",
+            operands: &["work-codex".to_string()],
+            options: &yes_opts,
+            cwd: &cwd,
+            env: &agent_env,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stdin_text: None,
+        });
+        assert_eq!(blocked.exit_code(), 1, "env {var} should block reset");
+        assert!(
+            blocked
+                .message()
+                .contains("blocked by local Autopilot policy"),
+            "env {var} should report blocked local Autopilot policy"
+        );
+    }
+    let mut auto_env = env.clone();
+    auto_env.insert("PDD_AUTOPILOT_RUN".to_string(), "1".to_string());
     assert!(
         !recorded
             .lock()
@@ -430,6 +457,8 @@ fn safe_accounts_reset_guards_automated_runs_confirmation_dry_run_and_state_sync
     assert_eq!(cancelled.exit_code(), 0);
     assert!(cancelled.message().contains("Cancelled usage limit reset"));
 
+    assert!(caches.iter().all(|path| path.exists()));
+
     // 6. Real reset (mocked) with --yes succeeds and reports remaining credit
     let real_reset = run_accounts_cli(&AccountsCliInput {
         command_id: "accounts.reset",
@@ -446,6 +475,16 @@ fn safe_accounts_reset_guards_automated_runs_confirmation_dry_run_and_state_sync
         .message()
         .contains("Reset usage limits for \"work-codex\""));
     assert!(real_reset.message().contains("1 reset credit remaining"));
+
+    let [codex_cache, claude_cache, agy_cache] = caches;
+    assert!(!codex_cache.exists(), "retained Codex cache");
+    for (provider, path) in [("Claude", claude_cache), ("Antigravity", agy_cache)] {
+        assert_eq!(
+            fs::read_to_string(&path).unwrap_or_else(|err| panic!("lost {provider} lease: {err}")),
+            lease_contents,
+            "changed {provider} lease"
+        );
+    }
 
     // 7. pool.json accepts reset: "never" | "manual" | "allow" and rejects invalid values
     let pool_dir = home.join(".pdd");
@@ -466,4 +505,107 @@ fn safe_accounts_reset_guards_automated_runs_confirmation_dry_run_and_state_sync
     .unwrap();
     let bad = load_login_pool(&cwd, &env, None, None).unwrap_err();
     assert!(bad.contains("\"never\", \"manual\", or \"allow\""));
+}
+
+#[path = "support/account_rotation_3998.rs"]
+mod account_rotation_3998;
+
+#[path = "support/extra_credits_policy_why.rs"]
+mod extra_credits_policy_why;
+
+#[test]
+fn explicit_and_saved_cooling_pins_reach_cloud_for_every_provider() {
+    use pdd_accounts::core::types::CLOUD_PROVIDERS;
+    use std::process::Command;
+
+    let (url, requests) = spawn_mock_cloud_server(|method, path, _| match (method, path) {
+        ("GET", "/v1/accounts") => (200, json!({"accounts": []})),
+        ("POST", "/v1/accounts/lease") => (200, json!({"state": "all_cooling"})),
+        _ => (404, json!({})),
+    });
+    for &provider in CLOUD_PROVIDERS {
+        let binary = match provider {
+            "codex" => env!("CARGO_BIN_EXE_pdd-codex"),
+            "claude" => env!("CARGO_BIN_EXE_pdd-claude"),
+            "agy" => env!("CARGO_BIN_EXE_pdd-agy"),
+            _ => panic!("unhandled provider {provider}"),
+        };
+        let home = tempdir().unwrap();
+        let env = base_env(home.path(), &url);
+        let state = std::path::Path::new(&env["PDD_STATE_DIR"]);
+        fs::create_dir(state).unwrap();
+        let fake_agent = home.path().join("fixture-agent");
+        fs::write(&fake_agent, "#!/bin/sh\nexit 99\n").unwrap();
+        fs::set_permissions(&fake_agent, fs::Permissions::from_mode(0o700)).unwrap();
+
+        for (args, label, marker, expected) in [
+            (
+                &["--account", "fixture-explicit"][..],
+                json!("fixture-saved"),
+                json!(true),
+                Some("fixture-explicit"),
+            ),
+            (
+                &[][..],
+                json!("fixture-saved"),
+                json!(true),
+                Some("fixture-saved"),
+            ),
+            (&[][..], Value::Null, json!(true), None),
+            (&[][..], json!("   "), json!(true), None),
+            (&[][..], json!("fixture-saved"), json!("true"), None),
+        ] {
+            fs::write(
+                state.join("accounts-state.json"),
+                json!({
+                    "version": 1, "enrolled": true, "providers": [provider],
+                    "active": { (provider): {
+                        "account_id": "fixture-saved-id", "label": label,
+                        "state": "cooling", "auto_rotate": false, "pinned_while_cooling": marker
+                    } }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            requests.lock().unwrap().clear();
+            let output = Command::new(binary)
+                .args(args)
+                .current_dir(home.path())
+                .env_clear()
+                .envs(&env)
+                .env(
+                    format!("PDD_{}_BIN", provider.to_ascii_uppercase()),
+                    &fake_agent,
+                )
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert_ne!(output.status.code(), Some(99));
+            let recorded = requests.lock().unwrap();
+            let leases: Vec<_> = recorded
+                .iter()
+                .filter(|request| request.method == "POST" && request.path == "/v1/accounts/lease")
+                .map(|request| &request.body)
+                .collect();
+            assert_eq!(
+                leases.len(),
+                1,
+                "{provider}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(leases[0]["provider"], provider);
+            assert_eq!(
+                leases[0]["preferred_label"].as_str(),
+                expected,
+                "{provider}"
+            );
+            if expected.is_some() {
+                assert!(leases[0]["current_account_id"].is_null(), "{provider}");
+                assert_eq!(leases[0]["allow_cooling"], true, "{provider}");
+                assert_eq!(leases[0]["auto_rotate"], false, "{provider}");
+            } else {
+                assert!(leases[0].get("allow_cooling").is_none(), "{provider}");
+            }
+        }
+    }
 }

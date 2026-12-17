@@ -1,19 +1,20 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
 use crate::cloud::client::remember_agy_bundle_secrets;
+use crate::cloud::state::resolve_home_dir_opt;
 use crate::core::types::CloudAccountsError;
 use crate::wrappers::agy_profile::{isolated_agy_env, TOKEN_PATH};
 use crate::wrappers::session::{assert_safe_runtime_dir, spawn_session_binary, WrapperSignalGuard};
+use crate::wrappers::session::{default_is_pid_alive, signal_to_exit_code};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, open_options_nofollow, resolve_absolute, resolve_pdd_state_base,
 };
-use pdd_infra::subprocess::default_is_pid_alive;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use uuid::Uuid;
 
 pub fn validate_agy_bundle(bundle: &Value) -> Result<(), CloudAccountsError> {
@@ -91,16 +92,12 @@ pub(super) fn import_agy_bundle(
             source
         }
     } else {
-        let home = env
-            .get("HOME")
-            .map(PathBuf::from)
-            .or_else(dirs::home_dir)
-            .ok_or_else(|| {
-                CloudAccountsError::new(
-                    "Cannot locate your Antigravity home.",
-                    "missing_local_login",
-                )
-            })?;
+        let home = resolve_home_dir_opt(env).ok_or_else(|| {
+            CloudAccountsError::new(
+                "Cannot locate your Antigravity home.",
+                "missing_local_login",
+            )
+        })?;
         home.join(TOKEN_PATH)
     };
     match read_token(&source) {
@@ -227,7 +224,7 @@ fn sign_in(
     let signals = WrapperSignalGuard::install();
     let result = spawn_session_binary(command, &["acp".into(), "--login".into()], cwd, &child_env);
     if let Some(signal) = signals.received_signal_name() {
-        return Ok(Err(pdd_infra::subprocess::signal_to_exit_code(signal)));
+        return Ok(Err(signal_to_exit_code(signal)));
     }
     if result.exit_code() != 0 {
         return Ok(Err(result.exit_code()));

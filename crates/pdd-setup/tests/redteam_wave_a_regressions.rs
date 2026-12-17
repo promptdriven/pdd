@@ -352,20 +352,36 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
+            agents: &[],
+            prompt_space: false,
         },
         Cursor::new(Vec::<u8>::new()),
         &mut setup_out,
         &mut setup_err,
     );
+    // Without git/Node on PATH, setup still installs skills cleanly (exit 0) and prints Needs action (never Ready!).
     assert_eq!(
         setup_rc,
         0,
-        "setup stderr={}",
+        "setup stdout={} stderr={}",
+        String::from_utf8_lossy(&setup_out),
         String::from_utf8_lossy(&setup_err)
     );
+    let setup_stdout = String::from_utf8_lossy(&setup_out);
+    assert!(
+        !setup_stdout.contains("Step 6/6 — Ready!"),
+        "{setup_stdout}"
+    );
+    assert!(
+        setup_stdout.contains("Step 6/6 — Next") && setup_stdout.contains("Setup incomplete: "),
+        "{setup_stdout}"
+    );
+    assert!(home.join(".agents/skills/pdd/SKILL.md").is_file());
+    assert!(!home.join(".claude/skills").exists());
+    assert!(!home.join(".claude.json").exists());
 
     // 1. No `node` on PATH: node_version MUST be None (JSON null), never fabricated "22.16.0",
-    //    and doctor exits 0 with 0 actionable issues!
+    //    and doctor reports a clear node-missing warning (exit 1, not silent pass).
     let report_no_node = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: Some(&pdd_bin),
@@ -381,32 +397,34 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         uid_override: None,
         spawn_override: None,
     });
-    assert_eq!(report_no_node.exit_code, 0, "{report_no_node:?}");
-    assert!(report_no_node.ok);
-    assert_eq!(report_no_node.summary.issues, 0);
+    assert_eq!(report_no_node.exit_code, 1, "{report_no_node:?}");
+    assert!(!report_no_node.ok);
+    assert_eq!(report_no_node.summary.issues, 1);
     assert_eq!(report_no_node.checks.runtime.install_kind, "native-binary");
+    assert_eq!(report_no_node.checks.runtime.status, "warn");
     assert_eq!(report_no_node.checks.runtime.node_version, None);
+    assert!(report_no_node
+        .findings
+        .iter()
+        .any(|f| f.code == "node-missing"));
     let json_val = serde_json::to_value(&report_no_node).unwrap();
     assert!(json_val["checks"]["runtime"]["node_version"].is_null());
     let text_no_node = format_doctor_report(&report_no_node, Some(&home.to_string_lossy()));
     assert!(
-        text_no_node.contains("native binary"),
-        "expected 'native binary' in output: {text_no_node}"
+        text_no_node.contains("native binary") && text_no_node.contains("22.16.0"),
+        "expected 'native binary' and 22.16.0 guidance in output: {text_no_node}"
     );
     assert!(
         !text_no_node.contains("Node v22.16.0"),
         "must not fabricate Node v22.16.0: {text_no_node}"
     );
 
-    // 2. Real `node` on PATH (mock script printing v23.4.5): probes actual version!
+    // 2. Real `node` on PATH (mock script printing v23.4.5): probes actual version and passes!
+    //    Keep PATH isolated to `bin_dir` so a global `/usr/bin/pdd` on the host does not leak in.
     let fake_node = bin_dir.join("node");
     fs::write(&fake_node, "#!/bin/sh\necho v23.4.5\n").unwrap();
     fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut env_with_node = env_no_node.clone();
-    env_with_node.insert(
-        "PATH".to_string(),
-        format!("{}:/usr/bin:/bin", bin_dir.display()),
-    );
+    let env_with_node = env_no_node.clone();
     let report_with_node = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: Some(&pdd_bin),
@@ -431,7 +449,7 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
     let text_with_node = format_doctor_report(&report_with_node, Some(&home.to_string_lossy()));
     assert!(text_with_node.contains("Node v23.4.5"));
 
-    // 3. Old `node` v18.19.0 on PATH does NOT break a healthy native Rust binary install!
+    // 3. Old `node` v18.19.0 on PATH reports clearly as node-too-old (not silent pass).
     fs::write(&fake_node, "#!/bin/sh\necho v18.19.0\n").unwrap();
     let report_old_node = collect_doctor_report(&DoctorOptions {
         package_root: None,
@@ -448,15 +466,19 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         uid_override: None,
         spawn_override: None,
     });
-    assert_eq!(report_old_node.exit_code, 0);
-    assert_eq!(report_old_node.summary.issues, 0);
+    assert_eq!(report_old_node.exit_code, 1);
+    assert_eq!(report_old_node.summary.issues, 1);
     assert_eq!(
         report_old_node.checks.runtime.node_version.as_deref(),
         Some("18.19.0")
     );
-    assert_eq!(report_old_node.checks.runtime.status, "ok");
+    assert_eq!(report_old_node.checks.runtime.status, "warn");
+    assert!(report_old_node
+        .findings
+        .iter()
+        .any(|f| f.code == "node-too-old"));
 
-    // 4. An explicit old node_version is reported, never an error: pdd needs no Node version.
+    // 4. An explicit old node_version is reported clearly as node-too-old.
     let report_explicit_old = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: Some(&pdd_bin),
@@ -472,17 +494,17 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         uid_override: None,
         spawn_override: None,
     });
-    assert_eq!(report_explicit_old.exit_code, 0);
-    assert_eq!(report_explicit_old.checks.runtime.status, "ok");
-    assert!(!report_explicit_old
+    assert_eq!(report_explicit_old.exit_code, 1);
+    assert_eq!(report_explicit_old.checks.runtime.status, "warn");
+    assert!(report_explicit_old
         .findings
         .iter()
-        .any(|f| f.check == "runtime"));
+        .any(|f| f.check == "runtime" && f.code == "node-too-old"));
 }
 
-// An npm install starts pdd with the Node it already runs. Doctor must not ask for Node 22.16.
+// Hosted pdd commands delegate through @promptdriven/runtime-client, requiring Node >= 22.16.0.
 #[test]
-fn doctor_on_npm_install_accepts_any_node_version() {
+fn doctor_on_npm_install_enforces_node_22_16_floor() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
     let cwd = tmp.path().join("work");
@@ -496,7 +518,7 @@ fn doctor_on_npm_install_accepts_any_node_version() {
     fs::create_dir_all(&bin_dir).unwrap();
     fs::write(
         pkg_root.join("package.json"),
-        r#"{"name":"@promptdriven/pdd","version":"0.1.64","bin":{"pdd":"bin/pdd.mjs"}}"#,
+        r#"{"name":"@promptdriven/pdd","version":"0.1.68","bin":{"pdd":"bin/pdd.mjs"}}"#,
     )
     .unwrap();
     fs::write(pkg_root.join("bin/pdd.mjs"), "#!/usr/bin/env node\n").unwrap();
@@ -512,7 +534,14 @@ fn doctor_on_npm_install_accepts_any_node_version() {
     env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
     env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
 
-    for node in [Some("v18.19.0"), Some("20.11.1"), Some("v24.1.0"), None] {
+    for (node, want_status) in [
+        (Some("v18.19.0"), "warn"),
+        (Some("20.11.1"), "warn"),
+        (Some("v22.15.9"), "warn"),
+        (Some("v22.16.0"), "ok"),
+        (Some("v24.1.0"), "ok"),
+        (None, "warn"),
+    ] {
         let report = collect_doctor_report(&DoctorOptions {
             package_root: Some(&pkg_root),
             current_bin: Some(&current_bin),
@@ -530,9 +559,8 @@ fn doctor_on_npm_install_accepts_any_node_version() {
         });
         let runtime = &report.checks.runtime;
         assert_ne!(runtime.install_kind, "native-binary", "{node:?}");
-        assert_eq!(runtime.status, "ok", "{node:?}: {:?}", report.findings);
-        assert!(
-            !report.findings.iter().any(|f| f.check == "runtime"),
+        assert_eq!(
+            runtime.status, want_status,
             "{node:?}: {:?}",
             report.findings
         );
@@ -771,96 +799,49 @@ fn npm_native_launcher_skips_git_checkout_update_while_standalone_stays_native_b
 }
 
 #[test]
-fn pypi_native_launcher_update_names_the_python_tool_and_never_self_replaces() {
+fn plain_pip_update_refuses_and_never_self_replaces() {
     let tmp = tempdir().unwrap();
-    let home = tmp.path().join("home");
-    fs::create_dir_all(&home).unwrap();
-    let fetch_same = |_url: &str| {
-        Ok(json!({
-            "tag_name": format!("v{BUNDLED_VERSION}"),
-            "assets": []
-        }))
-    };
-    let pip = tmp.path().join("venv");
-    let uv = tmp.path().join("uv-tools/pdd-cli");
-    fs::create_dir_all(&uv).unwrap();
-    fs::write(uv.join("uv-receipt.toml"), "[tool]\n").unwrap();
-    let pipx = tmp.path().join(".local/pipx/venvs/pdd-cli");
-    for (venv, hint) in [
-        (&pip, "pip install -U pdd-cli"),
-        (&uv, "uv tool upgrade pdd-cli"),
-        (&pipx, "pipx upgrade pdd-cli"),
+    let venv = tmp.path().join("venv");
+    let pkg = venv.join("lib/python3.12/site-packages/pdd_cli");
+    let native_bin = pkg.join("_bin/pdd");
+    write_fake_native_binary(&native_bin, b"\x7fELF");
+    let bytes = fs::read(&native_bin).unwrap();
+    let link = venv.join("bin/pdd");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&native_bin, &link).unwrap();
+
+    for (launcher, root, bin) in [
+        (Some("pypi-native"), pkg.as_path(), native_bin.as_path()),
+        (None, pkg.as_path(), native_bin.as_path()),
+        (None, tmp.path(), link.as_path()),
     ] {
-        let pkg = venv.join("lib/python3.12/site-packages/pdd_cli");
-        let native_bin = pkg.join("_bin/pdd");
-        write_fake_native_binary(&native_bin, b"\x7fELF");
-        fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let update = |launcher: Option<&str>| {
-            let mut env = BTreeMap::new();
-            env.insert(
-                "PDD_PACKAGE_ROOT".to_string(),
-                pkg.to_string_lossy().into_owned(),
-            );
-            if let Some(value) = launcher {
-                env.insert("PDD_LAUNCHER".to_string(), value.to_string());
-            }
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let res = run_cli_update(
-                &CliUpdateOptions {
-                    env: &env,
-                    package_root: &pkg,
-                    current_bin: Some(&native_bin),
-                    home: Some(&home),
-                    cwd: tmp.path(),
-                    state_home: Some(&tmp.path().join("state")),
-                    uid_override: None,
-                    fetch_override: Some(&fetch_same),
-                    spawn_override: None,
-                    skip_host_warnings: true,
-                    skip_delegated_setup: true,
-                },
-                &mut out,
-                &mut err,
-            );
-            (res.exit_code, String::from_utf8_lossy(&err).into_owned())
-        };
-
-        let (code, err) = update(Some("pypi-native"));
-        assert_eq!(code, 1, "stderr={err}");
-        assert!(err.contains("a Python (PyPI) installation"), "{err}");
-        assert!(err.contains(&format!("Run `{hint}`")), "{err}");
-
-        // Run directly without the launcher, the wheel binary is still a PyPI install.
-        let (code, err) = update(None);
-        assert_eq!(code, 1, "stderr={err}");
-        assert!(err.contains(&format!("Run `{hint}`")), "{err}");
-
-        // The same through a symlink outside the wheel (for example ~/.local/bin/pdd).
-        let link = venv.join("link-bin/pdd");
-        fs::create_dir_all(link.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&native_bin, &link).unwrap();
-        let env = BTreeMap::new();
+        let mut env = BTreeMap::new();
+        if let Some(value) = launcher {
+            env.insert("PDD_LAUNCHER".to_string(), value.to_string());
+        }
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let res = run_cli_update(
+        let result = run_cli_update(
             &CliUpdateOptions {
                 env: &env,
-                package_root: tmp.path(),
-                current_bin: Some(&link),
-                home: Some(&home),
+                package_root: root,
+                current_bin: Some(bin),
+                home: Some(tmp.path()),
                 cwd: tmp.path(),
-                state_home: Some(&tmp.path().join("state")),
+                state_home: None,
                 uid_override: None,
-                fetch_override: Some(&fetch_same),
-                spawn_override: None,
+                fetch_override: Some(&|_| panic!("unexpected GitHub lookup")),
+                spawn_override: Some(&|_, _, _, _, _| panic!("unexpected child process")),
                 skip_host_warnings: true,
-                skip_delegated_setup: true,
+                skip_delegated_setup: false,
             },
             &mut out,
             &mut err,
         );
-        let err = String::from_utf8_lossy(&err);
-        assert_eq!(res.exit_code, 1, "symlink: {err}");
-        assert!(err.contains(&format!("Run `{hint}`")), "symlink: {err}");
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(result.exit_code, 1, "{err}");
+        assert!(err.contains("a Python (PyPI) installation"), "{err}");
+        assert!(err.contains("Run `pip install -U pdd-cli`"), "{err}");
+        assert_eq!(fs::read(&native_bin).unwrap(), bytes);
     }
 }
 
@@ -1153,9 +1134,9 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
     }
 }
 
-// A PyPI wheel runs the native binary with no Node at all. Doctor must not ask for Node.
+// A PyPI wheel runs the native binary, and doctor reports missing/old Node >= 22.16.0 clearly.
 #[test]
-fn doctor_on_pypi_native_install_never_requires_node() {
+fn doctor_on_pypi_native_install_reports_missing_or_old_node() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
     let cwd = tmp.path().join("work");
@@ -1176,7 +1157,7 @@ fn doctor_on_pypi_native_install_never_requires_node() {
         pkg.to_string_lossy().into_owned(),
     );
     env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
-    for node in [None, Some("v18.19.0")] {
+    for (node, expected_code) in [(None, "node-missing"), (Some("v18.19.0"), "node-too-old")] {
         let report = collect_doctor_report(&DoctorOptions {
             package_root: Some(&pkg),
             current_bin: Some(&native),
@@ -1193,12 +1174,12 @@ fn doctor_on_pypi_native_install_never_requires_node() {
             spawn_override: None,
         });
         assert_eq!(report.checks.runtime.install_kind, "pypi", "{report:?}");
+        assert_ne!(report.checks.runtime.status, "ok", "{report:?}");
         let text = format_doctor_report(&report, Some(&home.to_string_lossy()));
         assert!(text.contains("native binary"), "{text}");
-        assert!(!text.contains("Node not found"), "{text}");
+        assert!(text.contains("22.16.0"), "{text}");
         assert!(
-            !report.findings.iter().any(|f| f.message.contains("Node")
-                || f.remediation.as_deref().is_some_and(|r| r.contains("Node"))),
+            report.findings.iter().any(|f| f.code == expected_code),
             "{node:?}: {:?}",
             report.findings
         );

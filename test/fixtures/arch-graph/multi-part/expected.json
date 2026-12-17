@@ -1,0 +1,166 @@
+{
+  "schema_version": "pdd.arch-graph.v1",
+  "parts": [
+    {
+      "id": "core",
+      "folder": "prompts/core",
+      "what": "The cart and its prices.",
+      "line": 8
+    },
+    {
+      "id": "home",
+      "folder": "prompts/home",
+      "what": "The home screen.",
+      "line": 9
+    }
+  ],
+  "architecture_docs": [
+    "product/architecture.md"
+  ],
+  "nodes": [
+    {
+      "id": "contracts/cart.md",
+      "kind": "contract",
+      "title": "Cart contract"
+    },
+    {
+      "id": "contracts/world.md",
+      "kind": "contract",
+      "title": "Shared world"
+    },
+    {
+      "id": "core/src/main/kotlin/Cart.kt",
+      "kind": "code",
+      "part": "core",
+      "build_module": "core"
+    },
+    {
+      "id": "home-ui/src/main/kotlin/CartView.kt",
+      "kind": "code",
+      "part": "core",
+      "build_module": "home-ui"
+    },
+    {
+      "id": "home-ui/src/main/kotlin/Home.kt",
+      "kind": "code",
+      "part": "home",
+      "build_module": "home-ui"
+    },
+    {
+      "id": "prompts/core/cart.prompt.md",
+      "kind": "prompt",
+      "title": "Cart",
+      "native_only": false,
+      "part": "core"
+    },
+    {
+      "id": "prompts/home/home.prompt.md",
+      "kind": "prompt",
+      "title": "Home",
+      "native_only": false,
+      "part": "home"
+    },
+    {
+      "id": "shared/Money.kt",
+      "kind": "code"
+    }
+  ],
+  "edges": [
+    {
+      "from": "prompts/core/cart.prompt.md",
+      "to": "contracts/cart.md",
+      "kind": "uses_contract",
+      "source_line": 7,
+      "anchor": "totals"
+    },
+    {
+      "from": "prompts/core/cart.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "world_writer",
+      "source_line": 5,
+      "anchor": "cart"
+    },
+    {
+      "from": "prompts/core/cart.prompt.md",
+      "to": "core/src/main/kotlin/Cart.kt",
+      "kind": "owns_code",
+      "via": [
+        "header"
+      ]
+    },
+    {
+      "from": "prompts/core/cart.prompt.md",
+      "to": "home-ui/src/main/kotlin/CartView.kt",
+      "kind": "owns_code",
+      "via": [
+        "header"
+      ]
+    },
+    {
+      "from": "prompts/core/cart.prompt.md",
+      "to": "shared/Money.kt",
+      "kind": "owns_code",
+      "via": [
+        "header"
+      ]
+    },
+    {
+      "from": "prompts/home/home.prompt.md",
+      "to": "contracts/cart.md",
+      "kind": "uses_contract",
+      "source_line": 7,
+      "anchor": "totals"
+    },
+    {
+      "from": "prompts/home/home.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "world_writer",
+      "source_line": 6,
+      "anchor": "prefs"
+    },
+    {
+      "from": "prompts/home/home.prompt.md",
+      "to": "home-ui/src/main/kotlin/Home.kt",
+      "kind": "owns_code",
+      "via": [
+        "header"
+      ]
+    },
+    {
+      "from": "prompts/home/home.prompt.md",
+      "to": "shared/Money.kt",
+      "kind": "owns_code",
+      "via": [
+        "header"
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "from": [
+        "home"
+      ],
+      "to": [
+        "core"
+      ],
+      "what_crosses": "cart_view, add_item",
+      "contract": "contracts/cart.md",
+      "source": "product/plan.md",
+      "line": 6
+    }
+  ],
+  "world_writers": [
+    {
+      "key": "cart",
+      "writer": "core",
+      "source": "contracts/world.md",
+      "line": 5
+    },
+    {
+      "key": "prefs",
+      "writer": "home",
+      "source": "contracts/world.md",
+      "line": 6
+    }
+  ]
+}

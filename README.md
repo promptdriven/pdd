@@ -47,7 +47,7 @@
   </picture>
 </p>
 
-- **Runs inside your coding agent:** Keep working in Claude Code or Codex — no new harness or CLI workflow to memorize.
+- **Runs inside your coding agent:** Keep working in Claude Code, Codex, or Antigravity.
 - **Test behavior before writing code:** Click through the live preview and adjust your prompts until it feels right.
 - **Ship verified code:** Once your prompts feel right, your agent builds the code, verifies it against your prompts, and can open a PR when you're ready.
 
@@ -56,15 +56,15 @@
 
 ## Quick start
 
-1. **Paste this into Claude Code or Codex:**
+1. **Paste this into Claude Code, Codex, or Antigravity**
 
    ```text
    Install and set up pdd-cli
    ```
 
-   <sub>Or run in your terminal: <code>npm install -g @promptdriven/pdd &amp;&amp; pdd setup</code> · Python/PyPI: <code>uv tool install pdd-cli &amp;&amp; pdd setup</code> (or <code>pip install pdd-cli &amp;&amp; pdd setup</code>). The npm install needs Node.js 16 or newer.</sub>
+   <sub>Or run in your terminal: <code>npm install -g @promptdriven/pdd &amp;&amp; pdd setup</code> · Python/PyPI: <code>uv tool install pdd-cli &amp;&amp; pdd setup</code> (or <code>pip install pdd-cli &amp;&amp; pdd setup</code>). The npm install needs Node.js 22.16 or newer.</sub>
 
-2. **Sign in for live previews (optional):** Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account as `gh auth login`. Approved accounts connect within 1 minute. Local PDD needs no account.
+2. **Sign in for PDD Cloud.** Run `gh auth login`, then run `pdd request-access` to apply for Prompt Interpreter access. Check your approval with `pdd request-access --status` or sign in with the same GitHub account at [promptdriven.ai/login](https://promptdriven.ai/login). Offline checks such as `pdd lint` and `pdd draw --check` need no account.
 
 3. **Open a new chat in any repo and run:**
 
@@ -73,6 +73,16 @@
    ```
 
    <sub>In Codex, type <code>$pdd</code> instead of <code>/pdd</code>.</sub>
+
+### Set up with an AI agent
+
+After it installs PDD, your agent runs one command:
+
+```sh
+pdd setup --yes --agent codex,claude
+```
+
+Setup installs everything that needs no person: git, Node.js 22, the GitHub CLI, Codex, Claude Code, the `/pdd` skills, and the MCP tools. It also writes the Prompt Space notes for detected agents even while access is unavailable. Then your agent works through GitHub sign-in, Prompt Interpreter access, and PDD Cloud accounts with you, one step at a time. It shows you each code and link, asks you to agree to the Terms of Service before it requests access, and `pdd doctor` checks local setup.
 
 <a id="autopilot-on-your-own-repository"></a>
 <a id="when-something-goes-wrong"></a>

@@ -19,13 +19,24 @@ use tempfile::tempdir;
 
 const GRANT: &str = "pddg_fake_lease_grant";
 const LEASE: &str = "lse_abcdef1234";
+const LEASE_A: &str = "lse_a";
+const LEASE_B: &str = "lse_b";
 const TOKEN_PATH: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
 
 #[derive(Default)]
 struct Captured {
     leases: Vec<Value>,
     requests: Vec<CapturedRequest>,
-    releases: usize,
+    releases: Vec<String>,
+    pool: Option<Vec<Value>>,
+    gateway_status: Option<u16>,
+    gateway_lease_invalid: bool,
+    gateway_stream_body: Option<String>,
+    heartbeat_account_id: Option<String>,
+    heartbeat_status: Option<u16>,
+    heartbeats: Vec<String>,
+    list_status: Option<u16>,
+    accepts: usize,
     enrollments: Vec<Value>,
 }
 
@@ -116,12 +127,53 @@ fn handle_http(
     ];
     reader.read_exact(&mut body).unwrap();
     if path.contains("/v1/agy-gateway/") {
-        captured.lock().unwrap().requests.push(CapturedRequest {
-            path,
-            headers,
-            body: String::from_utf8(body).unwrap(),
-            authorization_count,
-        });
+        let (status, lease_invalid, stream_body) = {
+            let mut cloud = captured.lock().unwrap();
+            cloud.requests.push(CapturedRequest {
+                path,
+                headers,
+                body: String::from_utf8(body).unwrap(),
+                authorization_count,
+            });
+            (
+                cloud.gateway_status,
+                cloud.gateway_lease_invalid,
+                cloud.gateway_stream_body.clone(),
+            )
+        };
+        if let Some(status) = status {
+            if lease_invalid {
+                let body = json!({"error":"synthetic gateway rejection"}).to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} Rejected
+Content-Type: application/json
+X-PDD-Lease-Invalid: 1
+Content-Length: {}
+Connection: close
+
+{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes());
+            } else {
+                respond_status(
+                    socket,
+                    status,
+                    json!({"error":"synthetic gateway rejection"}),
+                );
+            }
+            return;
+        }
+        if let Some(payload) = stream_body {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = socket.write_all(response.as_bytes());
+            return;
+        }
         if let Some(ack) = ack {
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\nfirst\n\n\r\n").unwrap();
             socket.flush().unwrap();
@@ -136,47 +188,162 @@ fn handle_http(
         }
         respond_json(socket, json!({}));
     } else if path == "/v1/accounts/lease" {
-        captured
-            .lock()
-            .unwrap()
-            .leases
-            .push(serde_json::from_slice(&body).unwrap());
+        const ALLOWED_LEASE_FIELDS: &[&str] = &[
+            "provider",
+            "current_account_id",
+            "preferred_label",
+            "skip_account_ids",
+            "machine_label",
+            "holder_id",
+            "auto_rotate",
+            "allow_cooling",
+            "allow_provider_fallback",
+            "requested_pool",
+            "previous_lease_id",
+        ];
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        if let Some(obj) = request.as_object() {
+            let extra: Vec<&str> = obj
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !ALLOWED_LEASE_FIELDS.contains(k))
+                .collect();
+            if !extra.is_empty() {
+                respond_status(
+                    socket,
+                    422,
+                    json!({
+                        "detail": [{
+                            "type": "extra_forbidden",
+                            "loc": ["body", extra[0]],
+                            "msg": "Extra inputs are not permitted"
+                        }]
+                    }),
+                );
+                return;
+            }
+        }
+        let account = {
+            let mut cloud = captured.lock().unwrap();
+            let skip_ids: Vec<&str> = request["skip_account_ids"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let current_id = request["current_account_id"].as_str();
+            let account = match &cloud.pool {
+                Some(pool) => if let Some(label) = request["preferred_label"].as_str() {
+                    pool.iter().rev().find(|account| account["label"] == label)
+                } else {
+                    let eligible = |account: &&Value| {
+                        account["state"] == "ready"
+                            && account["limit_reached"] != true
+                            && !account["account_id"]
+                                .as_str()
+                                .is_some_and(|id| skip_ids.contains(&id))
+                    };
+                    current_id
+                        .and_then(|cid| {
+                            pool.iter().find(|account| {
+                                account["account_id"].as_str() == Some(cid) && eligible(account)
+                            })
+                        })
+                        .or_else(|| pool.iter().rev().find(eligible))
+                }
+                .cloned(),
+                None => Some(json!({"account_id":"test-agy", "provider":"agy", "label":"pool"})),
+            };
+            cloud.leases.push(request);
+            account
+        };
+        let Some(account) = account else {
+            respond_json(socket, json!({"state":"all_cooling"}));
+            return;
+        };
+        let id = match account["account_id"].as_str() {
+            Some("acc_a") => LEASE_A,
+            Some("acc_b") => LEASE_B,
+            _ => LEASE,
+        };
         respond_json(
             socket,
             json!({
                 "state": "leased",
-                "account": {"provider":"agy", "label":"pool"},
-                "lease": {"lease_id":LEASE, "gateway_bearer_token":GRANT, "delivery_mode":"gateway_grant",
-                    "agy_gateway_url":format!("{origin}/v1/agy-gateway/{LEASE}"), "expires_at":"2099-01-01T00:00:00Z"},
+                "account": account,
+                "lease": {"lease_id":id, "gateway_bearer_token":GRANT, "delivery_mode":"gateway_grant",
+                    "agy_gateway_url":format!("{origin}/v1/agy-gateway/{id}"), "expires_at":"2099-01-01T00:00:00Z"},
             }),
         );
-    } else if path.ends_with("/release") {
-        captured.lock().unwrap().releases += 1;
+    } else if let Some(id) = lease_operation(&path, "/release") {
+        captured.lock().unwrap().releases.push(id.to_owned());
         respond_json(socket, json!({"revoked":true}));
+    } else if let Some(id) = lease_operation(&path, "/heartbeat") {
+        let mut cloud = captured.lock().unwrap();
+        cloud.heartbeats.push(id.to_owned());
+        if let Some(status) = cloud.heartbeat_status {
+            respond_status(
+                socket,
+                status,
+                json!({"error":"synthetic heartbeat rejection"}),
+            );
+        } else {
+            let mut beat =
+                json!({"lease_id":id,"expires_at":"2098-01-01T00:00:00Z","group_verified":false});
+            if let Some(account_id) = &cloud.heartbeat_account_id {
+                beat["account_id"] = json!(account_id);
+            }
+            respond_json(socket, beat);
+        }
+    } else if path == "/v1/accounts/invites/inv_pool_b/accept" {
+        let mut cloud = captured.lock().unwrap();
+        cloud.accepts += 1;
+        let mut account = pool_account("acc_b", "pool-b");
+        account["last_refresh_at"] = json!("2026-12-12T11:45:00Z");
+        cloud.pool.as_mut().unwrap().push(account.clone());
+        respond_json(socket, json!({"account":account}));
     } else if path == "/v1/accounts" && !body.is_empty() {
-        captured
-            .lock()
-            .unwrap()
-            .enrollments
-            .push(serde_json::from_slice(&body).unwrap());
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let replace = request["label"] == "test-agy";
+        captured.lock().unwrap().enrollments.push(request);
         respond_json(
             socket,
-            json!({"account":{"account_id":"test-agy","provider":"agy","label":"fake@example.invalid"}}),
+            json!({"already_enrolled": replace, "account":{
+                "account_id":"test-agy","provider":"agy","label":"fake@example.invalid",
+                "state": if replace { "cooling" } else { "ready" }
+            }}),
         );
     } else {
-        respond_json(
-            socket,
-            json!({"accounts":[{"account_id":"test-agy","provider":"agy","label":"fake@example.invalid","is_owner":true,"state":"ready"}]}),
-        );
+        let cloud = captured.lock().unwrap();
+        if let Some(status) = cloud.list_status {
+            respond_status(socket, status, json!({"error":"synthetic list rejection"}));
+        } else {
+            let default_accounts = [
+                json!({"account_id":"test-agy","provider":"agy","label":"fake@example.invalid","is_owner":true,"state":"ready"}),
+            ];
+            let accounts = cloud.pool.as_deref().unwrap_or(&default_accounts);
+            respond_json(socket, json!({"accounts": accounts}));
+        }
     }
 }
 
-fn respond_json(mut socket: TcpStream, value: Value) {
-    let data = value.to_string();
-    let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", data.len(), data);
+fn lease_operation<'a>(path: &'a str, operation: &str) -> Option<&'a str> {
+    path.strip_prefix("/v1/accounts/leases/")?
+        .strip_suffix(operation)
 }
 
-fn wait_for(predicate: impl Fn() -> bool) {
+fn pool_account(id: &str, label: &str) -> Value {
+    json!({"account_id":id,"provider":"agy","label":label,"state":"ready"})
+}
+
+fn respond_json(socket: TcpStream, value: Value) {
+    respond_status(socket, 200, value);
+}
+
+fn respond_status(mut socket: TcpStream, status: u16, value: Value) {
+    let data = value.to_string();
+    let _ = write!(socket, "HTTP/1.1 {status} fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", data.len(), data);
+}
+
+fn wait_for(mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !predicate() {
         assert!(Instant::now() < deadline, "timed out waiting for fake agy");
@@ -286,7 +453,7 @@ exec "$AGY_TEST_EXE" --exact proxy_child --nocapture"#,
     assert_eq!(calls.leases[0]["provider"], "agy");
     assert_eq!(calls.leases[0]["preferred_label"], "pool");
     assert_eq!(calls.leases[0]["auto_rotate"], false);
-    assert_eq!(calls.releases, 1);
+    assert_eq!(calls.releases, [LEASE]);
     let [request] = calls.requests.as_slice() else {
         panic!("expected only the Google chat call")
     };
@@ -394,6 +561,53 @@ test "$(git config --get core.editor)" = xdg-editor"#,
 }
 
 #[test]
+fn default_xdg_data_survives_session_cleanup() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let personal = Path::new(&env["HOME"]).canonicalize().unwrap();
+    let git_xdg = personal.join(".config/git");
+    fs::create_dir_all(&git_xdg).unwrap();
+    fs::write(git_xdg.join("config"), "[core]\neditor = xdg-editor\n").unwrap();
+    fs::write(
+        personal.join(".gitconfig"),
+        "[core]\neditor = home-editor\n",
+    )
+    .unwrap();
+
+    let fixture = fake_script(
+        tmp.path(),
+        r#"test "$HOME" != "$AGY_TEST_HOME"
+test -z "${GIT_CONFIG_GLOBAL+x}"
+test "$(git config --get-all core.editor)" = "$(printf 'xdg-editor\nhome-editor')"
+test "$(git config --get core.editor)" = home-editor
+test ! -L "$HOME/.gemini"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+mkdir -p "$data/fixture"
+printf '#!/bin/sh\nprintf persistent' > "$data/fixture/interpreter"
+chmod +x "$data/fixture/interpreter"
+ln -s "$data/fixture/interpreter" "$AGY_TEST_LINK""#,
+    );
+    let executable = tmp.path().join("interpreter");
+    let output = run_wrapper(&env, &fixture)
+        .current_dir(tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("AGY_TEST_HOME", &personal)
+        .env("AGY_TEST_LINK", &executable)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(session_paths(&env).is_empty());
+    assert_eq!(
+        fs::read_link(&executable).unwrap(),
+        personal.join(".local/share/fixture/interpreter")
+    );
+    let output = Command::new(executable).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"persistent");
+}
+
+#[test]
 fn shares_summary_database_and_publishes_recency_while_the_child_is_running() {
     let tmp = tempdir().unwrap();
     let cloud = FakeCloud::start(None);
@@ -445,7 +659,8 @@ grep -q '"unrelated":"external"' "$AGY_TEST_CLI/cache/last_conversations.json"
 printf new > "$cli/history.jsonl"
 printf secret > "$cli/antigravity-oauth-token.synthetic.tmp"
 mkdir "$cli/new-mixed" "$cli/new-data"
-printf private > "$cli/new-mixed/plugin-secrets.json"
+printf private > "$cli/new-mixed/antigravity-oauth-token"
+printf '{"k":"v"}' > "$cli/plugin-secrets.json"
 printf data > "$cli/new-data/fixture""#,
     );
     let output = run_wrapper(&env, &fixture)
@@ -460,6 +675,18 @@ printf data > "$cli/new-data/fixture""#,
     assert_eq!(fs::read(cli.join("history.jsonl")).unwrap(), b"new");
     assert_eq!(fs::read(cli.join("new-data/fixture")).unwrap(), b"data");
     assert!(!cli.join("new-mixed").exists());
+    assert_eq!(
+        fs::read(cli.join("plugin-secrets.json")).unwrap(),
+        b"{\"k\":\"v\"}"
+    );
+    assert_eq!(
+        fs::metadata(cli.join("plugin-secrets.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
     assert!(!cli.join("antigravity-oauth-token.synthetic.tmp").exists());
     assert!(session_paths(&env).is_empty());
 }
@@ -496,7 +723,7 @@ fn large_conversation_directories_are_shared_without_copying() {
         r#"cli="$HOME/.gemini/antigravity-cli/conversations"
 desktop="$HOME/.gemini/antigravity/conversations"
 test -L "$cli"
-test -z "${XDG_CONFIG_HOME+x}"
+test "$XDG_CONFIG_HOME" = "$AGY_TEST_HOME/.config"
 test ! -e "$HOME/.gemini/antigravity-cli/cascade"
 test -L "$desktop"
 test -L "$HOME/.gemini/antigravity/brain"
@@ -509,7 +736,7 @@ printf skill > "$HOME/.gemini/antigravity-cli/skills/new.md"
 printf brain > "$HOME/.gemini/antigravity-cli/brain/new.md""#,
     );
     let mut command = run_wrapper(&env, &fixture);
-    command.env("AGY_TEST_HOME", home);
+    command.env("AGY_TEST_HOME", home.canonicalize().unwrap());
     // The child can write small state files, but staging the sparse database must fail.
     unsafe {
         command.pre_exec(|| {
@@ -588,7 +815,10 @@ fn proxy_child() {
         fs::read_to_string(&onboarding).unwrap(),
         r#"{"onboardingComplete":false,"consumerOnboardingComplete":true}"#
     );
-    assert!(!onboarding.with_file_name("acp-auth-state.json").exists());
+    assert_eq!(
+        fs::read_to_string(onboarding.with_file_name("acp-auth-state.json")).unwrap(),
+        "personal sign-in cache"
+    );
     let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
     assert_eq!(
         fs::read_to_string(config.join("git/config")).unwrap(),
@@ -616,13 +846,20 @@ fn proxy_child() {
         .exists());
     for key in [
         "PDD_TOKEN",
-        "GITHUB_TOKEN",
         "AGY_ADC_AUTH",
         "GEMINI_API_KEY",
         "AGY_LLM_GATEWAY_API_KEY",
     ] {
         assert!(std::env::var_os(key).is_none(), "{key}");
     }
+    assert_eq!(
+        std::env::var("GITHUB_TOKEN").unwrap(),
+        "personal-github-token"
+    );
+    assert_eq!(
+        std::env::var("AGY_CLI_DISABLE_AUTO_UPDATE").unwrap(),
+        "true"
+    );
 
     assert_eq!(
         std::env::var("HTTP_PROXY").unwrap(),
@@ -659,7 +896,7 @@ fn proxy_child() {
     assert!(raw("daily-cloudcode-pa.googleapis.com:443", false)
         .0
         .contains("407"));
-    assert!(raw("play.googleapis.com:443", true).0.contains("403"));
+    assert!(raw("play.googleapis.com:8443", true).0.contains("403"));
     assert!(raw(
         "antigravity-cli-auto-updater-974169037036.us-central1.run.app:443",
         true
@@ -697,12 +934,6 @@ fn proxy_child() {
             "/%2e%2e/%2e%2e/accounts",
             "400",
         ),
-        (
-            "oauth2.googleapis.com",
-            "oauth2.googleapis.com",
-            "/revoke",
-            "403",
-        ),
     ] {
         let (status, tunnel) = raw(&format!("{connect_host}:443"), true);
         assert!(status.contains("200"));
@@ -732,22 +963,16 @@ fn proxy_child() {
     assert_eq!(&reply, b"echo");
     echo_thread.join().unwrap();
 
-    let client = reqwest::blocking::Client::builder()
-        .proxy(reqwest::Proxy::https(proxy).unwrap())
-        .add_root_certificate(reqwest::Certificate::from_pem(&fs::read(ca).unwrap()).unwrap())
-        .timeout(Duration::from_secs(8))
-        .build()
-        .unwrap();
-    let refresh: Value = client
-        .post("https://oauth2.googleapis.com/token")
+    let client = proxy_client();
+    let telemetry = client
+        .post("https://play.googleapis.com/log")
+        .body("synthetic telemetry")
         .send()
-        .unwrap()
-        .json()
         .unwrap();
-    assert_eq!(refresh["access_token"], "pdd-agy-placeholder");
+    assert_eq!(telemetry.status().as_u16(), 204);
     let mut stream = client
         .post("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse")
-        .bearer_auth("unsent-placeholder")
+        .bearer_auth("pdd-agy-placeholder")
         .body("synthetic prompt")
         .send()
         .unwrap();
@@ -780,14 +1005,60 @@ fn proxy_child() {
     .unwrap();
 }
 
+fn proxy_client() -> reqwest::blocking::Client {
+    let proxy = std::env::var("HTTPS_PROXY").unwrap();
+    let ca = fs::read(std::env::var_os("AGY_CA_CERT").unwrap()).unwrap();
+    reqwest::blocking::Client::builder()
+        .proxy(reqwest::Proxy::https(proxy).unwrap())
+        .add_root_certificate(reqwest::Certificate::from_pem(&ca).unwrap())
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn gateway_rejection_child() {
+    let Ok(expected) = std::env::var("AGY_TEST_GATEWAY_STATUS") else {
+        return;
+    };
+    let response = proxy_client()
+        .get("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+        .bearer_auth("pdd-agy-placeholder")
+        .send()
+        .unwrap();
+    assert_eq!(response.status().as_u16().to_string(), expected);
+    if expected == "200" {
+        assert!(response
+            .text()
+            .unwrap()
+            .contains("Your AI credits balance is too low to continue"));
+    } else {
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!({"error":"synthetic gateway rejection"})
+        );
+    }
+}
+
 fn session_paths(env: &BTreeMap<String, String>) -> Vec<PathBuf> {
-    fs::read_dir(Path::new(&env["PDD_STATE_DIR"]).join("agy-runtime"))
+    let state = Path::new(&env["PDD_STATE_DIR"]);
+    let mut out: Vec<PathBuf> = fs::read_dir(state.join("agy-rt"))
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("session-"))
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("s-"))
         .map(|entry| entry.path())
-        .collect()
+        .collect();
+    out.extend(
+        fs::read_dir(state.join("agy-runtime"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("session-"))
+            .map(|entry| entry.path()),
+    );
+    out
 }
 
 fn signal(child: &mut Child, signal: i32) {
@@ -814,11 +1085,11 @@ fn shared_sessions_release_after_last_signal_and_clean_up_wrapper_crash() {
     assert_eq!(cloud.captured.lock().unwrap().leases.len(), 1);
     signal(&mut first, libc::SIGINT);
     assert_eq!(first.wait().unwrap().code(), Some(130));
-    assert_eq!(cloud.captured.lock().unwrap().releases, 0);
+    assert_eq!(cloud.captured.lock().unwrap().releases.len(), 0);
     assert_eq!(session_paths(&env).len(), 1);
     signal(&mut second, libc::SIGTERM);
     assert_eq!(second.wait().unwrap().code(), Some(143));
-    assert_eq!(cloud.captured.lock().unwrap().releases, 1);
+    assert_eq!(cloud.captured.lock().unwrap().releases, [LEASE]);
     assert!(session_paths(&env).is_empty());
 
     let ready3 = tmp.path().join("three");
@@ -826,7 +1097,364 @@ fn shared_sessions_release_after_last_signal_and_clean_up_wrapper_crash() {
     wait_for(|| ready3.exists());
     third.kill().unwrap();
     third.wait().unwrap();
-    wait_for(|| session_paths(&env).is_empty() && cloud.captured.lock().unwrap().releases == 2);
+    wait_for(|| {
+        session_paths(&env).is_empty() && cloud.captured.lock().unwrap().releases.len() == 2
+    });
+}
+
+struct RunningAgy {
+    child: Option<Child>,
+    lease_path: PathBuf,
+}
+
+impl RunningAgy {
+    fn start(
+        dir: &Path,
+        env: &BTreeMap<String, String>,
+        name: &str,
+        preferred: Option<&str>,
+        gateway_status: Option<u16>,
+    ) -> Self {
+        let ready = dir.join(name);
+        let fixture_dir = dir.join(format!("{name}-fixture"));
+        fs::create_dir(&fixture_dir).unwrap();
+        let fixture = fake_script(
+            &fixture_dir,
+            r#"if [ -n "${AGY_TEST_GATEWAY_STATUS:-}" ]; then
+    "$AGY_TEST_EXE" --exact gateway_rejection_child --nocapture
+fi
+printf '%s' "$HOME" > "$1.tmp"
+mv "$1.tmp" "$1"
+exec sleep 30"#,
+        );
+        let mut command = run_wrapper(env, &fixture);
+        command.env("AGY_TEST_EXE", std::env::current_exe().unwrap());
+        if let Some(label) = preferred {
+            command.args(["--account", label]);
+        }
+        if let Some(status) = gateway_status {
+            command.env("AGY_TEST_GATEWAY_STATUS", status.to_string());
+        }
+        let mut session = Self {
+            child: Some(command.arg(&ready).spawn().unwrap()),
+            lease_path: PathBuf::new(),
+        };
+        wait_for(|| {
+            let child = session.child.as_mut().unwrap();
+            if child.try_wait().unwrap().is_some() {
+                panic!(
+                    "pdd-agy exited before readiness: {:?}",
+                    session.child.take().unwrap().wait_with_output().unwrap()
+                );
+            }
+            ready.exists()
+        });
+        let home = PathBuf::from(fs::read_to_string(ready).unwrap());
+        let session_path = home.parent().unwrap();
+        let group = read_record(&session_path.join("membership.json"))["group"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        session.lease_path = Path::new(&env["PDD_STATE_DIR"])
+            .join("agy-runtime")
+            .join(format!("lease-{group}"))
+            .join("lease.json");
+        session
+    }
+
+    fn lease(&self) -> Value {
+        read_record(&self.lease_path)
+    }
+
+    fn stop(mut self) {
+        let mut child = self.child.take().unwrap();
+        signal(&mut child, libc::SIGTERM);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(143), "{output:?}");
+    }
+}
+
+impl Drop for RunningAgy {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn read_record(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn shared_path(env: &BTreeMap<String, String>) -> PathBuf {
+    Path::new(&env["PDD_STATE_DIR"]).join("agy-runtime/shared.json")
+}
+
+fn assert_split_and_released(cloud: &FakeCloud, first: RunningAgy, second: RunningAgy) {
+    assert_eq!(first.lease()["lease_id"], LEASE_A);
+    assert_eq!(first.lease()["account_id"], "acc_a");
+    assert_eq!(second.lease()["lease_id"], LEASE_B);
+    assert_eq!(second.lease()["account_id"], "acc_b");
+    let shared = second
+        .lease_path
+        .parent()
+        .unwrap()
+        .with_file_name("shared.json");
+    let pointer = read_record(&shared);
+    assert_eq!(cloud.captured.lock().unwrap().leases.len(), 2);
+    assert!(cloud.captured.lock().unwrap().releases.is_empty());
+    first.stop();
+    assert_eq!(cloud.captured.lock().unwrap().releases, [LEASE_A]);
+    assert_eq!(second.lease()["lease_id"], LEASE_B);
+    assert_eq!(read_record(&shared), pointer);
+    second.stop();
+    assert_eq!(cloud.captured.lock().unwrap().releases, [LEASE_A, LEASE_B]);
+    assert!(!shared.exists());
+}
+
+#[test]
+fn shared_launch_leaves_a_cooling_seat_even_when_its_heartbeat_succeeds() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let mut seat_a = pool_account("acc_a", "pool-a");
+    cloud.captured.lock().unwrap().pool = Some(vec![seat_a.clone()]);
+    let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+    seat_a["state"] = json!("cooling");
+    {
+        let mut state = cloud.captured.lock().unwrap();
+        state.pool = Some(vec![seat_a, pool_account("acc_b", "pool-b")]);
+        state.heartbeat_account_id = Some("acc_a".into());
+    }
+    let second = RunningAgy::start(tmp.path(), &env, "second", None, None);
+    assert_eq!(cloud.captured.lock().unwrap().heartbeats, [LEASE_A]);
+    assert_eq!(first.lease()["invalidated"], true);
+    assert_split_and_released(&cloud, first, second);
+}
+
+#[test]
+fn shared_launch_fails_open_for_a_transient_list_error_only_with_a_good_heartbeat() {
+    for (heartbeat_status, list_status, reuse) in [
+        (None, 503, true),
+        (Some(503), 503, false),
+        (None, 401, false),
+        (None, 403, false),
+        (None, 404, false),
+    ] {
+        let tmp = tempdir().unwrap();
+        let cloud = FakeCloud::start(None);
+        let env = cloud.env(tmp.path());
+        cloud.captured.lock().unwrap().pool = Some(vec![pool_account("acc_a", "pool-a")]);
+        let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+        {
+            let mut state = cloud.captured.lock().unwrap();
+            state.heartbeat_status = heartbeat_status;
+            state.list_status = Some(list_status);
+            state
+                .pool
+                .as_mut()
+                .unwrap()
+                .push(pool_account("acc_b", "pool-b"));
+        }
+        let second = RunningAgy::start(tmp.path(), &env, "second", None, None);
+        if reuse {
+            assert_eq!(first.lease_path, second.lease_path);
+            assert_eq!(cloud.captured.lock().unwrap().leases.len(), 1);
+            first.stop();
+            second.stop();
+            assert_eq!(cloud.captured.lock().unwrap().releases, [LEASE_A]);
+        } else {
+            assert_eq!(first.lease()["invalidated"], true);
+            assert_split_and_released(&cloud, first, second);
+        }
+    }
+}
+
+#[test]
+fn terminal_heartbeat_errors_override_a_healthy_account_list() {
+    for status in [401, 403, 404, 409, 429] {
+        let tmp = tempdir().unwrap();
+        let cloud = FakeCloud::start(None);
+        let env = cloud.env(tmp.path());
+        cloud.captured.lock().unwrap().pool = Some(vec![pool_account("acc_a", "pool-a")]);
+        let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+        {
+            let mut state = cloud.captured.lock().unwrap();
+            state.heartbeat_status = Some(status);
+            state
+                .pool
+                .as_mut()
+                .unwrap()
+                .push(pool_account("acc_b", "pool-b"));
+        }
+        let second = RunningAgy::start(tmp.path(), &env, "second", None, None);
+        assert_eq!(
+            first.lease()["invalidated"],
+            true,
+            "heartbeat HTTP {status}"
+        );
+        assert_split_and_released(&cloud, first, second);
+    }
+}
+
+#[test]
+fn gateway_rejection_invalidates_unpinned_group_before_forwarding_response() {
+    for (status, lease_invalid_header, expect_invalidated) in
+        [(429, false, true), (401, false, true), (403, false, false)]
+    {
+        let tmp = tempdir().unwrap();
+        let cloud = FakeCloud::start(None);
+        let env = cloud.env(tmp.path());
+        {
+            let mut state = cloud.captured.lock().unwrap();
+            state.pool = Some(vec![pool_account("acc_a", "pool-a")]);
+            state.gateway_status = Some(status);
+            state.gateway_lease_invalid = lease_invalid_header;
+        }
+        let first = RunningAgy::start(tmp.path(), &env, "first", None, Some(status));
+        if expect_invalidated {
+            assert!(
+                !shared_path(&env).exists(),
+                "gateway HTTP {status} (lease_invalid={lease_invalid_header})"
+            );
+            assert_eq!(first.lease()["invalidated"], true);
+            cloud
+                .captured
+                .lock()
+                .unwrap()
+                .pool
+                .as_mut()
+                .unwrap()
+                .push(pool_account("acc_b", "pool-b"));
+            let second = RunningAgy::start(tmp.path(), &env, "second", None, None);
+            assert_split_and_released(&cloud, first, second);
+        } else {
+            assert!(
+                shared_path(&env).is_file(),
+                "gateway HTTP {status} without X-PDD-Lease-Invalid: 1 must keep shared.json intact"
+            );
+            assert_eq!(first.lease()["invalidated"], false);
+            first.stop();
+        }
+    }
+
+    // 403 WITH X-PDD-Lease-Invalid: 1 invalidates the old lease AND re-acquires a fresh
+    // shared lease mid-session in SessionProxy when another seat is available!
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    {
+        let mut state = cloud.captured.lock().unwrap();
+        state.pool = Some(vec![
+            pool_account("acc_b", "pool-b"),
+            pool_account("acc_a", "pool-a"),
+        ]);
+        state.gateway_status = Some(403);
+        state.gateway_lease_invalid = true;
+    }
+    let first = RunningAgy::start(tmp.path(), &env, "first", None, Some(403));
+    wait_for(|| cloud.captured.lock().unwrap().leases.len() >= 2);
+    assert!(
+        shared_path(&env).is_file(),
+        "mid-session re-acquire should publish the new shared lease"
+    );
+    let new_group = read_record(&shared_path(&env))["group"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let new_lease = read_record(
+        &Path::new(&env["PDD_STATE_DIR"])
+            .join("agy-runtime")
+            .join(format!("lease-{new_group}"))
+            .join("lease.json"),
+    );
+    assert_eq!(new_lease["lease_id"], LEASE_B);
+    assert_eq!(new_lease["account_id"], "acc_b");
+    first.stop();
+}
+
+#[test]
+fn accepting_an_agy_invite_releases_only_the_local_shared_pointer() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    cloud.captured.lock().unwrap().pool = Some(vec![pool_account("acc_a", "pool-a")]);
+    let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+    assert!(shared_path(&env).is_file());
+    let state_path = Path::new(&env["PDD_STATE_DIR"]).join("accounts-state.json");
+    fs::write(
+        &state_path,
+        json!({
+            "enrolled": true, "providers": ["agy"],
+            "reauth": { "acc_b": { "marked_at": "2026-12-12T11:30:00Z" } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let outcome = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.accept",
+        operands: &["inv_pool_b".into()],
+        options: &BTreeMap::new(),
+        cwd: tmp.path(),
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(outcome.exit_code(), 0);
+    assert!(read_record(&state_path)["reauth"].get("acc_b").is_none());
+    assert_eq!(cloud.captured.lock().unwrap().accepts, 1);
+    assert!(!shared_path(&env).exists());
+    assert_eq!(first.lease()["invalidated"], false);
+    assert_eq!(session_paths(&env).len(), 1);
+    let second = RunningAgy::start(tmp.path(), &env, "second", None, None);
+    assert_split_and_released(&cloud, first, second);
+}
+
+#[test]
+fn pinned_gateway_rejection_preserves_unrelated_shared_group() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    {
+        let mut state = cloud.captured.lock().unwrap();
+        state.pool = Some(vec![
+            pool_account("acc_a", "pool-a"),
+            pool_account("acc_b", "pool-b"),
+        ]);
+        state.gateway_status = Some(429);
+    }
+    let shared = RunningAgy::start(tmp.path(), &env, "shared", None, None);
+    let pointer = read_record(&shared_path(&env));
+    let pinned = RunningAgy::start(tmp.path(), &env, "pinned", Some("pool-a"), Some(429));
+    assert_eq!(read_record(&shared_path(&env)), pointer);
+    assert_eq!(pinned.lease()["invalidated"], false);
+    assert_split_and_released(&cloud, pinned, shared);
+}
+
+#[test]
+fn join_uses_the_rebound_account_id_and_persists_the_heartbeat() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    cloud.captured.lock().unwrap().pool = Some(vec![pool_account("acc_a", "pool-a")]);
+    let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+    {
+        let mut state = cloud.captured.lock().unwrap();
+        state.pool = Some(vec![pool_account("acc_b", "pool-b")]);
+        state.heartbeat_account_id = Some("acc_b".into());
+    }
+    let second = RunningAgy::start(tmp.path(), &env, "second", None, None);
+    assert_eq!(first.lease_path, second.lease_path);
+    assert_eq!(second.lease()["lease_id"], LEASE_A);
+    assert_eq!(second.lease()["account_id"], "acc_b");
+    assert_eq!(second.lease()["expires_at"], "2098-01-01T00:00:00Z");
+    assert_eq!(cloud.captured.lock().unwrap().leases.len(), 1);
+    first.stop();
+    assert!(cloud.captured.lock().unwrap().releases.is_empty());
+    second.stop();
+    assert_eq!(cloud.captured.lock().unwrap().releases, [LEASE_A]);
 }
 
 #[test]
@@ -877,11 +1505,35 @@ echo "$HOME" > "$AGY_TEST_LOGIN_HOME""#
     fs::write(abandoned.join(TOKEN_PATH), &plaintext).unwrap();
     fs::create_dir(&live).unwrap();
     fs::set_permissions(&enrollment, fs::Permissions::from_mode(0o700)).unwrap();
-    let options = BTreeMap::from([(
-        "--provider".to_string(),
-        AccountsOptionValue::Text("agy".into()),
-    )]);
+    let options = BTreeMap::from([
+        ("--provider".into(), AccountsOptionValue::Text("agy".into())),
+        (
+            "--label".into(),
+            AccountsOptionValue::Text("test-agy".into()),
+        ),
+        ("--replace".into(), AccountsOptionValue::Flag(true)),
+    ]);
+    let state_path = Path::new(&env["PDD_STATE_DIR"]).join("accounts-state.json");
+    let mut enrollment_states = BTreeMap::new();
     for subcommand in ["accounts.import", "accounts.add", "accounts.status"] {
+        if subcommand != "accounts.status" {
+            fs::write(
+                &state_path,
+                json!({
+                    "enrolled": true, "providers": ["agy"],
+                    "active": { "agy": {
+                        "account_id": "test-agy", "state": "reauth_required",
+                        "auto_rotate": false, "pinned_while_cooling": true
+                    }},
+                    "reauth": {
+                        "test-agy": { "marked_at": "2026-12-12T11:30:00Z" },
+                        "other-seat": { "marked_at": "2026-12-12T11:30:00Z" }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
         let outcome = run_accounts_cli(&AccountsCliInput {
             command_id: subcommand,
             operands: &[],
@@ -896,6 +1548,20 @@ echo "$HOME" > "$AGY_TEST_LOGIN_HOME""#
         assert!(outcome.message().contains("fake@example.invalid"));
         assert!(!outcome.message().contains("fake-actual-refresh"));
         assert_eq!(abandoned.exists(), subcommand == "accounts.import");
+        if subcommand != "accounts.status" {
+            assert!(outcome.message().contains("refreshed credentials"));
+            enrollment_states.insert(subcommand, read_record(&state_path));
+        }
+    }
+    for subcommand in ["accounts.add", "accounts.import"] {
+        let saved = &enrollment_states[subcommand];
+        assert!(
+            saved["reauth"].get("test-agy").is_none(),
+            "{subcommand} kept the mark"
+        );
+        assert!(saved["reauth"].get("other-seat").is_some());
+        assert_eq!(saved["active"]["agy"]["state"], "cooling");
+        assert_eq!(saved["active"]["agy"]["pinned_while_cooling"], true);
     }
     assert!(!abandoned.exists());
     assert!(live.is_dir());
@@ -978,5 +1644,315 @@ fn parent_cleans_up_if_the_cleanup_process_dies_first() {
     signal(&mut wrapper, libc::SIGTERM);
     assert_eq!(wrapper.wait().unwrap().code(), Some(143));
     assert!(session_paths(&env).is_empty());
-    assert_eq!(cloud.captured.lock().unwrap().releases, 1);
+    assert_eq!(cloud.captured.lock().unwrap().releases, [LEASE]);
 }
+
+fn grouped_pool_account(
+    id: &str,
+    label: &str,
+    gem: (f64, f64, &str),
+    claude: (f64, f64, &str),
+) -> Value {
+    json!({
+        "account_id": id,
+        "provider": "agy",
+        "label": label,
+        "state": "ready",
+        "is_owner": true,
+        "agy_quota_groups": [
+            {
+                "name": "Gemini Models",
+                "buckets": [
+                    { "window": "5h", "remaining_percent": gem.0 },
+                    { "window": "weekly", "remaining_percent": gem.1, "reset_time": gem.2 }
+                ]
+            },
+            {
+                "name": "Claude and GPT models",
+                "buckets": [
+                    { "window": "5h", "remaining_percent": claude.0 },
+                    { "window": "weekly", "remaining_percent": claude.1, "reset_time": claude.2 }
+                ]
+            }
+        ]
+    })
+}
+
+#[test]
+fn model_group_selection_prefers_gemini_first_saves_gemini_for_claude_and_warns_on_fallback() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let fixture = fake_script(tmp.path(), "exit 0");
+
+    // Scenario 1: seat-a (27% Gemini / 63% Claude) vs seat-b (0% Gemini / 45% Claude).
+    cloud.captured.lock().unwrap().pool = Some(vec![
+        grouped_pool_account(
+            "acc_a",
+            "seat-a",
+            (80.0, 27.0, "2026-12-15T18:00:00Z"),
+            (90.0, 63.0, "2026-12-15T18:00:00Z"),
+        ),
+        grouped_pool_account(
+            "acc_b",
+            "seat-b",
+            (0.0, 0.0, "2026-12-12T18:00:00Z"),
+            (100.0, 45.0, "2026-12-12T18:00:00Z"),
+        ),
+    ]);
+    let plain = run_wrapper(&env, &fixture).output().unwrap();
+    assert_eq!(plain.status.code(), Some(0));
+    let claude = run_wrapper(&env, &fixture)
+        .args(["--model", "claude-opus-5-5-high"])
+        .output()
+        .unwrap();
+    assert_eq!(claude.status.code(), Some(0));
+    {
+        let leases = &cloud.captured.lock().unwrap().leases;
+        assert_eq!(leases.len(), 2);
+        assert_eq!(leases[0]["current_account_id"], "acc_a");
+        assert!(leases[0].get("model_group").is_none());
+        assert_eq!(leases[0]["skip_account_ids"], json!(["acc_b"]));
+        assert_eq!(leases[1]["current_account_id"], "acc_b");
+        assert!(leases[1].get("model_group").is_none());
+        assert_eq!(leases[1]["skip_account_ids"], json!(["acc_a"]));
+    }
+
+    // Scenario 2: seat-a (34% Gemini / 0% Claude) vs seat-b (0% Gemini / 45% Claude).
+    cloud.captured.lock().unwrap().pool = Some(vec![
+        grouped_pool_account(
+            "acc_a",
+            "seat-a",
+            (80.0, 34.0, "2026-12-15T18:00:00Z"),
+            (0.0, 0.0, "2026-12-15T18:00:00Z"),
+        ),
+        grouped_pool_account(
+            "acc_b",
+            "seat-b",
+            (0.0, 0.0, "2026-12-12T18:00:00Z"),
+            (100.0, 45.0, "2026-12-12T18:00:00Z"),
+        ),
+    ]);
+    let plain2 = run_wrapper(&env, &fixture).output().unwrap();
+    assert_eq!(plain2.status.code(), Some(0));
+    let claude2 = run_wrapper(&env, &fixture)
+        .args(["--model", "claude-sonnet"])
+        .output()
+        .unwrap();
+    assert_eq!(claude2.status.code(), Some(0));
+    {
+        let leases = &cloud.captured.lock().unwrap().leases;
+        assert_eq!(leases.len(), 4);
+        assert_eq!(leases[2]["current_account_id"], "acc_a");
+        assert!(leases[2].get("model_group").is_none());
+        assert_eq!(leases[3]["current_account_id"], "acc_b");
+        assert!(leases[3].get("model_group").is_none());
+    }
+
+    // Scenario 3: Both seats at 0% Gemini, seat-b has 45% Claude -> fallback + stderr heads-up.
+    cloud.captured.lock().unwrap().pool = Some(vec![
+        grouped_pool_account(
+            "acc_a",
+            "seat-a",
+            (0.0, 0.0, "2026-12-15T18:00:00Z"),
+            (0.0, 0.0, "2026-12-15T18:00:00Z"),
+        ),
+        grouped_pool_account(
+            "acc_b",
+            "seat-b",
+            (0.0, 0.0, "2026-12-12T18:00:00Z"),
+            (100.0, 45.0, "2026-12-12T18:00:00Z"),
+        ),
+    ]);
+    let fallback = run_wrapper(&env, &fixture).output().unwrap();
+    assert_eq!(fallback.status.code(), Some(0));
+    let fb_err = String::from_utf8_lossy(&fallback.stderr);
+    assert!(fb_err
+        .contains("All Antigravity seats are at 0% Gemini. Using seat-b (Claude/GPT 45% left)."));
+
+    // Explicit --account seat-b honors the seat and warns when its target bucket is at 0%.
+    let pinned_zero = run_wrapper(&env, &fixture)
+        .args(["--account", "seat-b"])
+        .output()
+        .unwrap();
+    assert_eq!(pinned_zero.status.code(), Some(0));
+    let pin_err = String::from_utf8_lossy(&pinned_zero.stderr);
+    assert!(pin_err.contains("Warning: Antigravity seat \"seat-b\" is at 0% Gemini quota."));
+}
+
+#[test]
+fn labelless_legacy_lease_forces_refresh_and_http_200_low_credit_invalidates_shared() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    cloud.captured.lock().unwrap().pool = Some(vec![grouped_pool_account(
+        "acc_b",
+        "seat-b",
+        (90.0, 64.0, "2026-12-14T00:00:00Z"),
+        (90.0, 70.0, "2026-12-14T00:00:00Z"),
+    )]);
+
+    // Seed a labelless legacy shared lease (empty account_id/label) with a live PID.
+    let agy_root = Path::new(&env["PDD_STATE_DIR"]).join("agy-runtime");
+    let legacy_group = "11111111-1111-4111-8111-111111111111";
+    let legacy_dir = agy_root.join(format!("lease-{legacy_group}"));
+    fs::create_dir_all(legacy_dir.join("pids")).unwrap();
+    fs::set_permissions(&agy_root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&legacy_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        legacy_dir.join("lease.json"),
+        json!({
+            "lease_id": LEASE_A,
+            "route": format!("{}/v1/agy-gateway/{LEASE_A}", cloud.origin),
+            "grant": GRANT,
+            "email": "",
+            "account_id": "",
+            "label": "",
+            "invalidated": false,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "last_heartbeat_at": "2026-12-09T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        legacy_dir.join("pids").join(std::process::id().to_string()),
+        json!({ "pid": std::process::id() }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agy_root.join("shared.json"),
+        json!({ "group": legacy_group }).to_string(),
+    )
+    .unwrap();
+
+    // Launch must NOT reuse the labelless lease; it must invalidate it and lease acc_b fresh.
+    let fresh = RunningAgy::start(tmp.path(), &env, "fresh", None, None);
+    assert_eq!(
+        read_record(&legacy_dir.join("lease.json"))["invalidated"],
+        true
+    );
+    assert_eq!(fresh.lease()["account_id"], "acc_b");
+    assert_eq!(cloud.captured.lock().unwrap().leases.len(), 1);
+    fresh.stop();
+
+    // HTTP 200 stream carrying low-credit error must invalidate shared.json and lease.json.
+    cloud.captured.lock().unwrap().gateway_stream_body = Some(
+        "data: {\"error\":\"Your AI credits balance is too low to continue\"}\n\n".to_string(),
+    );
+    let stream_session = RunningAgy::start(tmp.path(), &env, "stream", None, Some(200));
+    wait_for(|| {
+        !shared_path(&env).exists() && stream_session.lease()["invalidated"] == json!(true)
+    });
+    stream_session.stop();
+}
+
+#[path = "support/agy_real_home_and_gc.rs"]
+mod agy_real_home_and_gc;
+
+#[path = "support/agy_proxy_oauth_passthrough_4113.rs"]
+mod agy_proxy_oauth_passthrough_4113;
+
+#[test]
+fn herdr_only_reports_changes_for_this_workspace_from_the_isolated_home() {
+    use std::os::unix::net::UnixListener;
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let home = Path::new(&env["HOME"]);
+    let cache = home.join(".gemini/antigravity-cli/cache");
+    fs::create_dir_all(&cache).unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let workspace = cwd.to_str().unwrap();
+    fs::write(
+        cache.join("last_conversations.json"),
+        json!({workspace:"old"}).to_string(),
+    )
+    .unwrap();
+    let socket = tmp.path().join("pane.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fixture = fake_script(
+        tmp.path(),
+        r#"
+test "$HOME" != "$PERSONAL_HOME"
+test "$HERDR_PANE_ID" = pane-3
+test -S "$HERDR_SOCKET_PATH"
+test ! -e "$HOME/.gemini/config/hooks"
+index="$HOME/.gemini/antigravity-cli/cache/last_conversations.json"
+printf '{"%s":"old","elsewhere":"ignored"}' "$PWD" > "$index"
+sleep 0.3
+printf '{"%s":"agy-42","elsewhere":"ignored"}' "$PWD" > "$index"
+sleep 0.3
+"#,
+    );
+    let output = run_wrapper(&env, &fixture)
+        .current_dir(&cwd)
+        .env("PERSONAL_HOME", home)
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "pane-3")
+        .env("HERDR_SOCKET_PATH", &socket)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (stream, _) = listener.accept().unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    let message: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        message["params"]["resume_argv"],
+        json!(["pdd", "agy", "--conversation", "agy-42"])
+    );
+    assert!(listener.accept().is_err());
+    assert!(!home.join(".gemini/config/hooks").exists());
+}
+
+#[test]
+fn herdr_explicit_agy_conversation_preserves_existing_hooks_and_exit_code() {
+    use std::os::unix::net::UnixListener;
+    let dir = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(dir.path());
+    let hooks = Path::new(&env["HOME"]).join(".gemini/config/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    fs::write(hooks.join("fixture"), "untouched").unwrap();
+    let socket = dir.path().join("pane.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fixture = fake_script(
+        dir.path(),
+        r#"
+test "$(cat "$HOME/.gemini/config/hooks/fixture")" = untouched
+test "$1" = "--conversation=explicit-42"
+sleep 0.2
+exit 19
+"#,
+    );
+    let output = run_wrapper(&env, &fixture)
+        .arg("--conversation=explicit-42")
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "pane-3")
+        .env("HERDR_SOCKET_PATH", &socket)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(19));
+    let (stream, _) = listener.accept().unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    let message: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        message["params"]["resume_argv"],
+        json!(["pdd", "agy", "--conversation", "explicit-42"])
+    );
+    assert_eq!(
+        fs::read_to_string(hooks.join("fixture")).unwrap(),
+        "untouched"
+    );
+}
+
+#[path = "support/agy_native_parity_tests.rs"]
+mod agy_native_parity_tests;

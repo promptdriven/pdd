@@ -1,0 +1,272 @@
+{
+  "entry_path": "prompts/cli/cli-update.prompt.md",
+  "initial_world": {
+    "activations": []
+  },
+  "simulation": {
+    "install.activate": {
+      "action": "port.write",
+      "world_pointer": "/activations",
+      "result_template": {
+        "ok": true
+      }
+    }
+  },
+  "steps": [
+    {
+      "id": "npm",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"npm","current_version":"0.2.3",
+        "candidate": {"version":"0.2.4","source":"npm","integrity_verified":true},
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "stay-in-channel": [
+          ["result","/installed_version","=","0.2.4"],
+          ["calls","install.activate","=",1],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    },
+    {
+      "id": "volta",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"volta","current_version":"0.2.3",
+        "candidate": {"version":"0.2.4","source":"npm","integrity_verified":true},
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "stay-in-channel": [
+          ["result","/installed_version","=","0.2.4"],
+          ["calls","install.activate","=",1],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    },
+    {
+      "id": "uv",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"uv","current_version":"0.2.3",
+        "candidate": {"version":"0.2.4","source":"pypi","integrity_verified":true},
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "stay-in-channel": [
+          ["result","/installed_version","=","0.2.4"],
+          ["calls","install.activate","=",1],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    },
+    {
+      "id": "pipx",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"pipx","current_version":"0.2.3",
+        "candidate": {"version":"0.2.4","source":"pypi","integrity_verified":true},
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "stay-in-channel": [
+          ["result","/installed_version","=","0.2.4"],
+          ["calls","install.activate","=",1],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    },
+    {
+      "id": "cross-channel",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"pipx","current_version":"0.2.3",
+        "candidate": {"version":"0.2.4","source":"github","executable":true,"expected_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","downloaded_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "stay-in-channel": [
+          ["result","/installed_version","=","0.2.3"],
+          ["calls","install.activate","=",0],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    },
+    {
+      "id": "unverified-npm",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"npm","current_version":"0.2.3",
+        "candidate": {"version":"0.2.4","source":"npm","integrity_verified":false},
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "stay-in-channel": [
+          ["result","/installed_version","=","0.2.3"],
+          ["calls","install.activate","=",0],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    },
+    {
+      "id": "verified-binary",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"standalone","current_version":"0.2.3",
+        "candidate": {"version":"0.2.4","source":"github","executable":true,"expected_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","downloaded_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "verified-standalone": [
+          ["result","/installed_version","=","0.2.4"],
+          ["calls","install.activate","=",1],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    },
+    {
+      "id": "checksum-mismatch",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"standalone","current_version":"0.2.3",
+        "candidate": {"version":"0.2.4","source":"github","executable":true,"expected_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","downloaded_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "verified-standalone": [
+          ["result","/installed_version","=","0.2.3"],
+          ["calls","install.activate","=",0],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    },
+    {
+      "id": "missing-checksum",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"standalone","current_version":"0.2.3",
+        "candidate": {"version":"0.2.4","source":"github","executable":true,"downloaded_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "verified-standalone": [
+          ["result","/installed_version","=","0.2.3"],
+          ["calls","install.activate","=",0],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    },
+    {
+      "id": "invalid-executable",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"standalone","current_version":"0.2.3",
+        "candidate": {"version":"0.2.4","source":"github","executable":false,"expected_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","downloaded_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "verified-standalone": [
+          ["result","/installed_version","=","0.2.3"],
+          ["calls","install.activate","=",0],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    },
+    {
+      "id": "offline",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"standalone","current_version":"0.2.3",
+        "candidate": null,
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "keep-working": [
+          ["result","/installed_version","=","0.2.3"],
+          ["calls","install.activate","=",0],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    },
+    {
+      "id": "permission-error",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"standalone","current_version":"0.2.3",
+        "candidate": {"version":"0.2.4","source":"github","executable":true,"expected_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","downloaded_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "command_result": {"stdout":"1 failed\n","stderr":"Assertion failed\n","exit_code":1}
+      },
+      "simulation_overrides": [
+        {
+          "operation": "install.activate",
+          "criterion_id": "keep-working",
+          "failure_quote": "installation fails for lack of permission",
+          "reason": "The destination becomes unwritable after the executable has been verified.",
+          "binding": {
+            "action": "port.write",
+            "world_pointer": "/activations",
+            "result_template": {
+              "ok": false
+            }
+          }
+        }
+      ],
+      "checks": {
+        "keep-working": [
+          ["result","/installed_version","=","0.2.3"],
+          ["calls","install.activate","=",1],
+          ["result","/command_result","=",{"stdout":"1 failed\n","stderr":"Assertion failed\n","exit_code":1}]
+        ]
+      }
+    },
+    {
+      "id": "older-release",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"standalone","current_version":"0.2.3",
+        "candidate": {"version":"0.2.2","source":"github","executable":true,"expected_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","downloaded_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "newer-stable-only": [
+          ["result","/installed_version","=","0.2.3"],
+          ["calls","install.activate","=",0],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    },
+    {
+      "id": "same-release",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"standalone","current_version":"0.2.3",
+        "candidate": {"version":"0.2.3","source":"github","executable":true,"expected_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","downloaded_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "newer-stable-only": [
+          ["result","/installed_version","=","0.2.3"],
+          ["calls","install.activate","=",0],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    },
+    {
+      "id": "prerelease",
+      "op": "apply_auto_update",
+      "input": {
+        "install_kind":"standalone","current_version":"0.2.3",
+        "candidate": {"version":"0.2.5-rc.1","source":"github","executable":true,"expected_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","downloaded_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "command_result": {"stdout":"2 passed\n","stderr":"","exit_code":0}
+      },
+      "checks": {
+        "newer-stable-only": [
+          ["result","/installed_version","=","0.2.3"],
+          ["calls","install.activate","=",0],
+          ["result","/command_result","=",{"stdout":"2 passed\n","stderr":"","exit_code":0}]
+        ]
+      }
+    }
+  ]
+}

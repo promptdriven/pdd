@@ -3,6 +3,7 @@
 use super::session::strip_pdd_env;
 use pdd_infra::fs_safe::{create_private_dir_atomic, open_options_nofollow, write_atomic_private};
 use pdd_infra::redact::redact_secrets;
+use pdd_infra::subprocess::lookup_env_ci;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, FileType, Metadata, OpenOptions};
@@ -15,6 +16,12 @@ const ONBOARDING_PATH: &str = ".gemini/antigravity-cli/cache/onboarding.json";
 
 const RESUME_PATH: &str = ".gemini/antigravity-cli/cache/last_conversations.json";
 const SUMMARY_DB: &str = ".gemini/antigravity-cli/conversation_summaries.db";
+const XDG_HOME_DIRS: [(&str, &str); 4] = [
+    ("XDG_CONFIG_HOME", ".config"),
+    ("XDG_CACHE_HOME", ".cache"),
+    ("XDG_DATA_HOME", ".local/share"),
+    ("XDG_STATE_HOME", ".local/state"),
+];
 const PROFILE_BRANCHES: &[&str] = &[
     "",
     ".gemini",
@@ -32,11 +39,22 @@ const DATA_DIRS: &[&str] = &[
     ".gemini/antigravity-cli/brain",
     ".gemini/antigravity-cli/skills",
     ".gemini/antigravity-cli/presence",
+    ".gemini/antigravity-cli/knowledge",
+    ".gemini/antigravity-cli/crashes",
+    ".gemini/antigravity-cli/log",
+    ".gemini/antigravity-cli/mcp",
+    ".gemini/antigravity-cli/annotations",
+    ".gemini/antigravity-cli/implicit",
+    ".gemini/antigravity-cli/scratch",
+    ".gemini/antigravity-browser-profile",
     ".gemini/antigravity/conversations",
     ".gemini/antigravity/conversations_precompact",
     ".gemini/antigravity/brain",
     ".gemini/antigravity/skills",
     ".gemini/config/skills",
+    ".gemini/config/plugins",
+    ".gemini/config/projects",
+    ".gemini/config/sidecars",
     ".gemini/skills",
 ];
 
@@ -58,9 +76,6 @@ pub(crate) fn isolated_agy_env(
                     | "GOOGLE_API_KEY"
                     | "GOOGLE_GEMINI_BASE_URL"
                     | "GOOGLE_VERTEX_BASE_URL"
-                    | "GOOGLE_APPLICATION_CREDENTIALS"
-                    | "GH_TOKEN"
-                    | "GITHUB_TOKEN"
                     | "JETSKI_OAUTH_TOKEN"
                     | "AICODE_ENDPOINT_URL"
                     | "ANTIGRAVITY_APP_DATA_DIR"
@@ -69,22 +84,17 @@ pub(crate) fn isolated_agy_env(
                     | "ANTIGRAVITY_CREDENTIAL_SCOPE"
                     | "GEMINI_HOME"
                     | "JETSKI_APP_DATA_DIR"
-                    | "CLOUDSDK_CONFIG"
             )
     });
     child.insert("HOME".into(), home.to_string_lossy().into_owned());
     child.insert("USERPROFILE".into(), home.to_string_lossy().into_owned());
     if isolate_xdg {
-        for (key, folder) in [
-            ("XDG_CONFIG_HOME", ".config"),
-            ("XDG_CACHE_HOME", ".cache"),
-            ("XDG_DATA_HOME", ".local/share"),
-            ("XDG_STATE_HOME", ".local/state"),
-        ] {
+        for (key, folder) in XDG_HOME_DIRS {
             child.insert(key.into(), home.join(folder).to_string_lossy().into_owned());
         }
     }
     child.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "true".into());
+    child.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
     child
 }
 
@@ -198,12 +208,7 @@ fn private_agy_path(relative: &Path) -> bool {
         let name = component.to_string_lossy().to_ascii_lowercase();
         matches!(
             name.as_str(),
-            "antigravity-oauth-token"
-                | "acp-auth-state.json"
-                | "plugin-secrets.json"
-                | "daemon"
-                | "updater"
-                | "persistent_terminals"
+            "antigravity-oauth-token" | "daemon" | "updater" | "persistent_terminals"
         ) || [
             ".pid",
             ".sock",
@@ -282,12 +287,56 @@ fn read_resume_index(home: &Path) -> io::Result<Option<ResumeIndex>> {
     }
 }
 
+fn is_secret_persisted_agy_file(relative: &Path) -> bool {
+    relative.starts_with(".gemini")
+        && relative.file_name().is_some_and(|name| {
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "plugin-secrets.json" | "acp-auth-state.json"
+            )
+        })
+}
+
+fn is_transient_entry(relative: &Path) -> bool {
+    relative.iter().any(|component| {
+        let name = component.to_string_lossy().to_ascii_lowercase();
+        name == ".ds_store"
+            || name.starts_with(".pdd-agy-")
+            || [
+                ".pid",
+                ".sock",
+                ".lock",
+                ".db-wal",
+                ".db-shm",
+                ".db-journal",
+                ".tmp",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    })
+}
+
+fn tighten_secret_file_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 fn can_publish_directory(source_home: &Path, relative: &Path) -> io::Result<bool> {
     for entry in fs::read_dir(source_home.join(relative))? {
         let entry = entry?;
         let path = relative.join(entry.file_name());
         let kind = entry.file_type()?;
         if private_agy_path(&path)
+            || is_transient_entry(&path)
             || !(kind.is_file() || kind.is_dir())
             || (kind.is_dir() && !can_publish_directory(source_home, &path)?)
         {
@@ -295,6 +344,38 @@ fn can_publish_directory(source_home: &Path, relative: &Path) -> io::Result<bool
         }
     }
     Ok(true)
+}
+
+fn copy_dir_recursive(source: &Path, destination: &Path) -> io::Result<()> {
+    create_private_dir_atomic(destination, true)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let dst = destination.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst)?;
+        } else if kind.is_file() {
+            let mut in_opts = OpenOptions::new();
+            open_options_nofollow(in_opts.read(true));
+            let mut input = in_opts.open(entry.path())?;
+            let mut out_opts = OpenOptions::new();
+            open_options_nofollow(out_opts.write(true).create_new(true));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                out_opts.mode(0o600);
+            }
+            let mut output = out_opts.open(&dst)?;
+            io::copy(&mut input, &mut output)?;
+            output.set_permissions(input.metadata()?.permissions())?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot copy non-regular entry across devices",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn log_conflict(relative: &Path) {
@@ -353,6 +434,19 @@ fn publish(source: &Path, target: &Path, before: Option<&Metadata>) -> io::Resul
                 install_replacement(&temporary, target, before)
             })();
             let _ = fs::remove_file(temporary);
+            result
+        }
+        Err(error)
+            if error.kind() == io::ErrorKind::CrossesDevices
+                && before.is_none()
+                && source.is_dir() =>
+        {
+            let temporary = target.with_file_name(format!(".pdd-agy-dir-{}.tmp", Uuid::new_v4()));
+            let result = (|| {
+                copy_dir_recursive(source, &temporary)?;
+                install_replacement(&temporary, target, None)
+            })();
+            let _ = fs::remove_dir_all(&temporary);
             result
         }
         result => result,
@@ -437,11 +531,25 @@ impl Profile {
                 }
             }
         }
-        #[cfg(unix)]
-        if regular_file(&personal, Path::new(SUMMARY_DB)).is_ok()
-            && matches!(metadata(&personal, Path::new(".gemini/antigravity-cli")), Ok(Some(meta)) if meta.is_dir())
-        {
-            link_entry(&personal.join(SUMMARY_DB), &isolated.join(SUMMARY_DB))?;
+        match regular_file(&personal, Path::new(SUMMARY_DB)) {
+            Ok(Some(meta)) if matches!(metadata(&personal, Path::new(".gemini/antigravity-cli")), Ok(Some(dir)) if dir.is_dir()) =>
+            {
+                #[cfg(unix)]
+                {
+                    let _ = meta;
+                    link_entry(&personal.join(SUMMARY_DB), &isolated.join(SUMMARY_DB))?;
+                }
+                #[cfg(not(unix))]
+                {
+                    let bytes = read_file(&personal.join(SUMMARY_DB))?;
+                    write_atomic_private(&isolated.join(SUMMARY_DB), &bytes, 0o700, 0o600)
+                        .map_err(io::Error::other)?;
+                    initial.insert(PathBuf::from(SUMMARY_DB), meta);
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+            Err(error) => return Err(error),
         }
         let mut onboarding = None;
         for path in [ONBOARDING_PATH, RESUME_PATH] {
@@ -499,17 +607,39 @@ impl Profile {
     }
 
     pub(super) fn child_env(&self, env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        self.child_env_for_platform(env, cfg!(windows))
+    }
+
+    fn child_env_for_platform(
+        &self,
+        env: &BTreeMap<String, String>,
+        is_windows: bool,
+    ) -> BTreeMap<String, String> {
         let mut child = isolated_agy_env(env, &self.isolated, false);
+        for (key, folder) in XDG_HOME_DIRS {
+            let value = if is_windows {
+                lookup_env_ci(&child, key)
+            } else {
+                child.get(key).map(String::as_str)
+            };
+            let value = value.filter(|value| !value.trim().is_empty()).map_or_else(
+                || self.personal.join(folder).to_string_lossy().into_owned(),
+                str::to_owned,
+            );
+            if is_windows {
+                // Windows treats alternate spellings as the same variable.
+                child.retain(|name, _| !name.eq_ignore_ascii_case(key));
+            }
+            child.insert(key.into(), value);
+        }
         let git_home = self.personal.join(".gitconfig");
-        let config = env
-            .get("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
-            .map(Path::new);
-        let git_xdg = match config {
-            Some(path) if path.is_absolute() => path.join("git/config"),
-            Some(_) => return child,
-            None => self.personal.join(".config/git/config"),
-        };
+        let config = Path::new(&child["XDG_CONFIG_HOME"]);
+        if !config.is_absolute()
+            || (is_windows && lookup_env_ci(&child, "GIT_CONFIG_GLOBAL").is_some())
+        {
+            return child;
+        }
+        let git_xdg = config.join("git/config");
         // Keep Git's two-file precedence. A single config can use its original path,
         // which also resolves relative includes that leave the linked HOME.
         let single_config = match (git_home.is_file(), git_xdg.is_file()) {
@@ -541,15 +671,20 @@ impl Profile {
                     self.write_onboarding()?;
                     continue;
                 }
-                if !(kind.is_file() || kind.is_dir()) || !linkable(&self.personal, &relative, kind)
+                if relative == Path::new(SUMMARY_DB) {
+                    if kind.is_file() {
+                        self.write_summary_db(&entry.path())?;
+                    }
+                    continue;
+                }
+                if !(kind.is_file() || kind.is_dir())
+                    || !linkable(&self.personal, &relative, kind)
+                    || is_transient_entry(&relative)
                 {
                     continue;
                 }
 
                 let before = self.initial.get(&relative);
-                if before.is_none() && branch.as_os_str().is_empty() {
-                    continue;
-                }
                 let target = self.personal.join(&relative);
                 match metadata(&self.personal, &relative) {
                     Ok(Some(current))
@@ -557,7 +692,11 @@ impl Profile {
                             && current.is_file()
                             && before.is_some_and(|before| same_file(before, &current)) =>
                     {
-                        fs::set_permissions(entry.path(), current.permissions())?;
+                        if is_secret_persisted_agy_file(&relative) {
+                            tighten_secret_file_permissions(&entry.path())?;
+                        } else {
+                            fs::set_permissions(entry.path(), current.permissions())?;
+                        }
                         if !publish(&entry.path(), &target, before)? {
                             log_conflict(&relative);
                         }
@@ -569,6 +708,9 @@ impl Profile {
                                 redact_secrets(&relative.to_string_lossy(), &[])
                             );
                             continue;
+                        }
+                        if kind.is_file() && is_secret_persisted_agy_file(&relative) {
+                            tighten_secret_file_permissions(&entry.path())?;
                         }
                         match publish(&entry.path(), &target, None) {
                             Err(error)
@@ -586,6 +728,27 @@ impl Profile {
                     Ok(_) | Err(_) => log_conflict(&relative),
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn write_summary_db(&self, source: &Path) -> io::Result<()> {
+        let relative = Path::new(SUMMARY_DB);
+        let before = self.initial.get(relative);
+        let target = self.personal.join(relative);
+        match regular_file(&self.personal, relative) {
+            Ok(Some(current)) if before.is_some_and(|before| same_file(before, &current)) => {
+                fs::set_permissions(source, current.permissions())?;
+                if !publish(source, &target, before)? {
+                    log_conflict(relative);
+                }
+            }
+            Ok(None) if before.is_none() => {
+                if !publish(source, &target, None)? {
+                    log_conflict(relative);
+                }
+            }
+            Ok(_) | Err(_) => log_conflict(relative),
         }
         Ok(())
     }
@@ -621,5 +784,169 @@ impl Profile {
             write_atomic_private(&target, &staged, 0o700, 0o600).map_err(io::Error::other)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_and_blank_xdg_values_default_to_canonical_personal_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let personal = temp.path().join("personal");
+        fs::create_dir(&personal).unwrap();
+        let profile = Profile::stage(&personal.join("."), &temp.path().join("session")).unwrap();
+        let personal = personal.canonicalize().unwrap();
+
+        for value in [None, Some(""), Some(" \t")] {
+            let mut env = BTreeMap::new();
+            if let Some(value) = value {
+                for key in [
+                    "XDG_DATA_HOME",
+                    "XDG_CONFIG_HOME",
+                    "XDG_CACHE_HOME",
+                    "XDG_STATE_HOME",
+                ] {
+                    env.insert(key.into(), value.into());
+                }
+            }
+            let child = profile.child_env(&env);
+            for (key, path) in [
+                ("XDG_DATA_HOME", ".local/share"),
+                ("XDG_CONFIG_HOME", ".config"),
+                ("XDG_CACHE_HOME", ".cache"),
+                ("XDG_STATE_HOME", ".local/state"),
+            ] {
+                assert_eq!(Path::new(&child[key]), personal.join(path), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_xdg_values_are_preserved_verbatim() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile =
+            Profile::stage(&temp.path().join("personal"), &temp.path().join("session")).unwrap();
+        let env = BTreeMap::from([
+            ("XDG_DATA_HOME".into(), "data".into()),
+            ("XDG_CONFIG_HOME".into(), "relative-config".into()),
+            ("XDG_CACHE_HOME".into(), " cache ".into()),
+            ("XDG_STATE_HOME".into(), "state".into()),
+        ]);
+        let child = profile.child_env(&env);
+        for (key, value) in env {
+            assert_eq!(child[&key], value, "{key}");
+        }
+    }
+
+    #[test]
+    fn windows_preserves_mixed_case_xdg_overrides_and_both_git_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let personal = temp.path().join("personal");
+        fs::create_dir(&personal).unwrap();
+        fs::write(personal.join(".gitconfig"), "").unwrap();
+        let custom = temp.path().join("custom");
+        fs::create_dir_all(custom.join("git")).unwrap();
+        fs::write(custom.join("git/config"), "").unwrap();
+        let profile = Profile::stage(&personal, &temp.path().join("session")).unwrap();
+        let mut env = BTreeMap::from([
+            ("Xdg_Config_Home".into(), custom.to_str().unwrap().into()),
+            ("xdg_data_home".into(), "explicit-data".into()),
+            ("Xdg_Cache_Home".into(), "explicit-cache".into()),
+            ("xdg_STATE_home".into(), "explicit-state".into()),
+        ]);
+
+        let child = profile.child_env_for_platform(&env, true);
+        assert_eq!(Path::new(&child["XDG_CONFIG_HOME"]), custom);
+        assert_eq!(child["XDG_DATA_HOME"], "explicit-data");
+        assert_eq!(child["XDG_CACHE_HOME"], "explicit-cache");
+        assert_eq!(child["XDG_STATE_HOME"], "explicit-state");
+        assert!(!child.contains_key("GIT_CONFIG_GLOBAL"));
+        for key in env.keys() {
+            assert!(!child.contains_key(key), "{key}");
+        }
+
+        env.remove("Xdg_Config_Home");
+        env.insert("Git_Config_Global".into(), "explicit-git-config".into());
+        let child = profile.child_env_for_platform(&env, true);
+        assert_eq!(child["Git_Config_Global"], "explicit-git-config");
+        assert!(!child.contains_key("GIT_CONFIG_GLOBAL"));
+    }
+
+    #[test]
+    fn windows_replaces_blank_mixed_case_xdg_values_and_uses_default_git_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let personal = temp.path().join("personal");
+        let git_dir = personal.join(".config/git");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::write(git_dir.join("config"), "").unwrap();
+        let profile = Profile::stage(&personal, &temp.path().join("session")).unwrap();
+        let env = BTreeMap::from([
+            ("Xdg_Config_Home".into(), " \t".into()),
+            ("xdg_data_home".into(), "".into()),
+            ("Xdg_Cache_Home".into(), " ".into()),
+            ("xdg_STATE_home".into(), "\t".into()),
+        ]);
+
+        let child = profile.child_env_for_platform(&env, true);
+        let personal = personal.canonicalize().unwrap();
+        assert_eq!(
+            Path::new(&child["XDG_CONFIG_HOME"]),
+            personal.join(".config")
+        );
+        assert_eq!(
+            Path::new(&child["XDG_DATA_HOME"]),
+            personal.join(".local/share")
+        );
+        assert_eq!(Path::new(&child["XDG_CACHE_HOME"]), personal.join(".cache"));
+        assert_eq!(
+            Path::new(&child["XDG_STATE_HOME"]),
+            personal.join(".local/state")
+        );
+        assert_eq!(
+            Path::new(&child["GIT_CONFIG_GLOBAL"]),
+            personal.join(".config/git/config")
+        );
+        for key in env.keys() {
+            assert!(!child.contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn child_keeps_session_gemini_and_git_global_lookup() {
+        let temp = tempfile::tempdir().unwrap();
+        let personal = temp.path().join("personal");
+        let isolated = temp.path().join("session");
+        fs::create_dir_all(personal.join(".config/git")).unwrap();
+        fs::create_dir_all(personal.join(TOKEN_PATH).parent().unwrap()).unwrap();
+        fs::write(personal.join(TOKEN_PATH), "personal").unwrap();
+        let profile = Profile::stage(&personal, &isolated).unwrap();
+        let git_xdg = personal.canonicalize().unwrap().join(".config/git/config");
+        let git_home = personal.canonicalize().unwrap().join(".gitconfig");
+        let mut env = BTreeMap::from([("XDG_CONFIG_HOME".into(), " \t".into())]);
+
+        assert!(!profile.child_env(&env).contains_key("GIT_CONFIG_GLOBAL"));
+        fs::write(&git_xdg, "").unwrap();
+        let child = profile.child_env(&env);
+        assert_eq!(Path::new(&child["HOME"]), isolated);
+        assert_eq!(Path::new(&child["USERPROFILE"]), isolated);
+        let gemini = Path::new(&child["HOME"]).join(".gemini");
+        assert!(fs::symlink_metadata(gemini).unwrap().is_dir());
+        assert!(!isolated.join(TOKEN_PATH).exists());
+        assert_eq!(Path::new(&child["GIT_CONFIG_GLOBAL"]), git_xdg);
+
+        fs::write(&git_home, "").unwrap();
+        assert!(!profile.child_env(&env).contains_key("GIT_CONFIG_GLOBAL"));
+        fs::remove_file(&git_xdg).unwrap();
+        assert_eq!(
+            Path::new(&profile.child_env(&env)["GIT_CONFIG_GLOBAL"]),
+            git_home
+        );
+        env.insert("GIT_CONFIG_GLOBAL".into(), "explicit-git-config".into());
+        assert_eq!(
+            profile.child_env(&env)["GIT_CONFIG_GLOBAL"],
+            "explicit-git-config"
+        );
     }
 }

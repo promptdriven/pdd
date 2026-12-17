@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/code-transports.prompt.md
+
 //! Pure-Rust port of `src/core/code-transports.mjs` (`#3650`, `#3651`, `#3777`):
 //! Executes CLI (`shell: false`), stateful HTTP (managed child server or pre-running URL),
 //! and stdio MCP (`initialize` with `clientInfo.version = 0.1.57` + `tools/call`) code targets

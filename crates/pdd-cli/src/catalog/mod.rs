@@ -1,5 +1,8 @@
+// Prompt: prompts/cli/public-boundary.prompt.md
+
 //! Public CLI command catalog, help text, retired command guidance, and help renderer.
 
+mod accounts_help;
 mod help_data;
 mod routes;
 
@@ -23,7 +26,7 @@ pub enum OptionKind {
     OptionalText,
     Value(&'static [&'static str]),
     Integer { min: i64, max: i64 },
-    OptionalInteger { min: i64, max: i64, default: i64 },
+    OptionalInteger { min: i64, max: i64 },
     Uuid,
     UuidOrBatch,
 }
@@ -145,10 +148,10 @@ impl OptionSpec {
         }
     }
 
-    pub const fn optional_integer(name: &'static str, min: i64, max: i64, default: i64) -> Self {
+    pub const fn optional_integer(name: &'static str, min: i64, max: i64) -> Self {
         Self {
             name,
-            kind: OptionKind::OptionalInteger { min, max, default },
+            kind: OptionKind::OptionalInteger { min, max },
             hidden: false,
             completion_choices: None,
         }
@@ -176,6 +179,7 @@ impl OptionSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperandType {
     Text,
+    TextWithChoices(&'static [&'static str]),
     Issue,
     Choice(&'static [&'static str]),
 }
@@ -409,20 +413,20 @@ pub(crate) fn render_help_with_docs_and_options(
                 return template.to_string();
             }
         }
-        let rows: Vec<&HelpForm> = if prefix.len() == 1 && prefix[0] == "." {
-            routes
-                .iter()
-                .find(|r| r.id == "try")
-                .map(|r| {
-                    let mut v: Vec<&HelpForm> = r.forms.iter().collect();
+        let rows: Vec<&HelpForm> = if prefix.len() == 1 && (prefix[0] == "." || prefix[0] == "run")
+        {
+            let mut v: Vec<&HelpForm> = Vec::new();
+            for id in ["run", "try"] {
+                if let Some(r) = routes.iter().find(|r| r.id == id) {
+                    v.extend(r.forms.iter());
                     if show_all {
                         v.extend(r.hidden_forms.iter());
                     }
-                    v
-                })
-                .unwrap_or_default()
+                }
+            }
+            v
         } else {
-            routes
+            let mut matched: Vec<&HelpForm> = routes
                 .iter()
                 .flat_map(|r| {
                     let hidden_slice: &[HelpForm] = if show_all { r.hidden_forms } else { &[] };
@@ -440,7 +444,21 @@ pub(crate) fn render_help_with_docs_and_options(
                         .enumerate()
                         .all(|(i, w)| tokens.get(i).copied() == Some(w.as_str()))
                 })
-                .collect()
+                .collect();
+            if prefix.len() == 1 && prefix[0] == "accounts" {
+                if let Some(agy_select) = routes
+                    .iter()
+                    .find(|r| r.id == "agy")
+                    .and_then(|r| r.forms.iter().find(|f| f.form.contains("--account")))
+                {
+                    let insert_at = matched
+                        .iter()
+                        .position(|f| f.form.starts_with("pdd accounts use "))
+                        .map_or(matched.len(), |idx| idx + 1);
+                    matched.insert(insert_at, agy_select);
+                }
+            }
+            matched
         };
         let mut out = vec![HELP_HEADING.to_string(), String::new()];
         for (idx, row) in rows.iter().enumerate() {

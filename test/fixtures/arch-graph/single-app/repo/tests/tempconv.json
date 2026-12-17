@@ -1,0 +1,11 @@
+{
+  "entry_path": "prompts/tempconv.prompt.md",
+  "steps": [
+    {
+      "id": "boil",
+      "op": "convert",
+      "input": { "argv": ["100", "C", "F"] },
+      "checks": { "1": [["result", "/stdout", "=", "212.0 F\n"]] }
+    }
+  ]
+}

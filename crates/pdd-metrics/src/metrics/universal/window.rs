@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/metrics-model.prompt.md
+
 //! Timezone validation, custom day-start rollover, and daily/weekly window resolution.
 
 use crate::core::tz::{

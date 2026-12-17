@@ -1,5 +1,10 @@
+// Prompt: prompts/cli/ai-lint.prompt.md
+
 //! Adaptive AI lint dispatch, provider selection, and host plumbing.
 
+use super::readonly_agent::{
+    build_readonly_agent_args, extract_json_object, scrub_readonly_env, READONLY_PROVIDERS,
+};
 use super::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::discovery::discover_project;
@@ -11,17 +16,16 @@ use pdd_infra::subprocess::run_command_with_stdin;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_lint::ai_lint::{
     apply_verifier_decisions, build_adaptive_lint_prompt, build_ai_lint_target,
-    build_verifier_prompt, collect_linked_manifest, compute_ai_lint_cache_key, load_checklist_docs,
-    pass1_json_schema, rank_and_cap_findings, read_ai_lint_cache, resolve_ai_lint_cache_dir,
-    run_adaptive_ai_lint, select_review_checklists, should_run_second_eyes_verifier,
+    build_verifier_prompt, collect_linked_manifest, compute_ai_lint_cache_key,
+    find_architecture_docs, is_ai_lint_primary_path, load_checklist_docs, pass1_json_schema,
+    rank_and_cap_findings, read_ai_lint_cache, resolve_ai_lint_cache_dir, run_adaptive_ai_lint,
+    select_diff_targets, select_review_checklists, should_run_second_eyes_verifier,
     verifier_json_schema, verify_candidate_findings, write_ai_lint_cache, AdaptiveAiLintRequest,
     AdaptiveAiLintResult, AiLintModelRunner, VerifierDecision, AI_LINT_CACHE_SCHEMA, AI_LINT_MODES,
     MAX_AI_LINT_FINDINGS,
 };
-use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
-use pdd_runtime::ai_lint::{
-    build_readonly_agent_args, extract_json_object, prepare_readonly_sandbox, scrub_readonly_env,
-};
+use pdd_lint::rules::diff_spotlight::run_diff_spotlight_with_options;
+use pdd_lint::runner::{run_local_lint_buffered_with_warning_limit, LocalLintRequest};
 use pdd_setup::mcp::{load_agent_definitions, AgentDefinition};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -32,6 +36,8 @@ use std::path::{Path, PathBuf};
 const MAX_PLUMBING_BYTES: usize = 4 * 1024 * 1024;
 
 struct CliAiLintRunner<'a> {
+    /// The reviewer reads the real repository with read-only tools.
+    repo_root: &'a Path,
     label: &'a str,
     kind: &'static str,
     command: &'a str,
@@ -43,18 +49,15 @@ struct CliAiLintRunner<'a> {
 }
 
 impl CliAiLintRunner<'_> {
-    fn invoke_json(&self, prompt: &str) -> Result<Value, String> {
+    /// `key` is the field the answer must hold; provider envelopes such as Claude's
+    /// `{"result": "..."}` are unwrapped until it appears.
+    fn invoke_json(&self, prompt: &str, key: &str) -> Result<Value, String> {
+        // The temporary folder holds only the provider's output file.
         let scratch =
             tempfile::tempdir().map_err(|e| format!("Failed to create AI lint temp dir: {e}"))?;
-        let (work_dir, output_file, policy_file) =
-            prepare_readonly_sandbox(scratch.path(), self.kind)?;
-        let (default_bin, args) = build_readonly_agent_args(
-            self.kind,
-            self.model,
-            true,
-            output_file.as_deref(),
-            policy_file.as_deref(),
-        )?;
+        let output_file = (self.kind == "codex").then(|| scratch.path().join("last-message.json"));
+        let (default_bin, args) =
+            build_readonly_agent_args(self.kind, self.model, false, output_file.as_deref(), None)?;
         let bin = if self.command.trim().is_empty() {
             default_bin.as_str()
         } else {
@@ -64,12 +67,22 @@ impl CliAiLintRunner<'_> {
         for (k, v) in self.extra_env {
             clean_env.insert(k.clone(), v.clone());
         }
+        let event;
+        let input = if self.kind == "agy" {
+            event = format!(
+                "{}\n",
+                serde_json::json!({"event":"user","message":{"content":prompt}})
+            );
+            event.as_str()
+        } else {
+            prompt
+        };
         let res = run_command_with_stdin(
             bin,
             &args,
-            &work_dir,
+            self.repo_root,
             &clean_env,
-            Some(prompt.as_bytes()),
+            Some(input.as_bytes()),
             self.timeout_ms,
         );
         if !res.ok() {
@@ -90,7 +103,25 @@ impl CliAiLintRunner<'_> {
             .and_then(|p| fs::read_to_string(p).ok())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| res.stdout().to_string());
-        let map = extract_json_object(&raw_text, |_| true)
+        let raw_text = if self.kind == "agy" {
+            // Custom launchers may already have extracted the final review.
+            if let Ok(Value::Object(review)) = serde_json::from_str(&raw_text) {
+                if !review.contains_key("event") && review.contains_key(key) {
+                    return Ok(Value::Object(review));
+                }
+            }
+            raw_text
+                .lines()
+                .rev()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|event| event["event"] == "result")
+                .filter(|event| event["result"]["status"] == "SUCCESS")
+                .and_then(|event| event["result"]["response"].as_str().map(str::to_owned))
+                .ok_or_else(|| "Antigravity returned no successful result.".to_owned())?
+        } else {
+            raw_text
+        };
+        let map = extract_json_object(&raw_text, |obj| obj.contains_key(key))
             .ok_or_else(|| "AI lint provider returned non-JSON output.".to_string())?;
         Ok(Value::Object(map))
     }
@@ -98,11 +129,11 @@ impl CliAiLintRunner<'_> {
 
 impl AiLintModelRunner for CliAiLintRunner<'_> {
     fn run_pass1(&mut self, prompt: &str, _schema: &Value) -> Result<Value, String> {
-        self.invoke_json(prompt)
+        self.invoke_json(prompt, "findings")
     }
 
     fn run_verifier(&mut self, prompt: &str, _schema: &Value) -> Result<Value, String> {
-        self.invoke_json(prompt)
+        self.invoke_json(prompt, "decisions")
     }
 }
 
@@ -225,13 +256,12 @@ fn resolve_ai_provider(
     let chosen_raw = provider_raw.trim();
     let chosen_lower = chosen_raw.to_ascii_lowercase();
 
-    // 1. Personal built-in CLIs: codex | claude | gemini
-    if let Some(kind) = match chosen_lower.as_str() {
-        "codex" => Some("codex"),
-        "claude" => Some("claude"),
-        "gemini" => Some("gemini"),
-        _ => None,
-    } {
+    // 1. Personal built-in CLIs
+    if let Some(kind) = READONLY_PROVIDERS
+        .iter()
+        .copied()
+        .find(|kind| *kind == chosen_lower)
+    {
         let mut extra_env = BTreeMap::new();
         extra_env.insert("PDD_CLOUD_STEP_ISOLATED".to_string(), "1".to_string());
         if !has_bin(kind) {
@@ -326,20 +356,17 @@ fn resolve_ai_provider(
             provider_mode: None,
             extra_env: BTreeMap::new(),
             unavailable_reason: Some(
-                "No supported AI CLI provider (codex, claude, gemini) found on PATH; offline checks passed (advisory exit 0)."
-                    .to_string(),
+                "No supported AI CLI provider (codex, claude, gemini) found on PATH; offline checks passed (advisory exit 0).".to_string()
             ),
         });
     }
 
     // 4. Custom entry from ~/.config/pdd/agents.json
     if let Some(custom) = lookup_custom_ai_agent(chosen_raw, env) {
-        let supported_kind = match custom.kind.as_str() {
-            "codex" => Some("codex"),
-            "claude" => Some("claude"),
-            "gemini" => Some("gemini"),
-            _ => None,
-        };
+        let supported_kind = READONLY_PROVIDERS
+            .iter()
+            .copied()
+            .find(|kind| *kind == custom.kind);
         let Some(kind) = supported_kind else {
             return Ok(ResolvedAiProvider {
                 available: false,
@@ -349,8 +376,8 @@ fn resolve_ai_provider(
                 provider_mode: Some("personal"),
                 extra_env: BTreeMap::new(),
                 unavailable_reason: Some(format!(
-                    "Configured agent \"{}\" uses kind \"{}\", which is not supported for read-only AI lint (supported: codex, claude, gemini).",
-                    custom.name, custom.kind
+                    "Configured agent \"{}\" uses kind \"{}\", which is not supported for read-only AI lint (supported: {}).",
+                    custom.name, custom.kind, READONLY_PROVIDERS.join(", ")
                 )),
             });
         };
@@ -384,7 +411,8 @@ fn resolve_ai_provider(
     }
 
     Err(format!(
-        "Unsupported --provider value \"{provider_raw}\". Choose one of: auto, codex, claude, gemini, pdd-codex, pdd-claude, or an entry from ~/.config/pdd/agents.json."
+        "Unsupported --provider value \"{provider_raw}\". Choose one of: auto, {}, pdd-codex, pdd-claude, or an entry from ~/.config/pdd/agents.json.",
+        READONLY_PROVIDERS.join(", ")
     ))
 }
 
@@ -554,7 +582,11 @@ fn emit_adaptive_ai_lint_output(
     0
 }
 
-pub(super) fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+pub(super) fn dispatch_adaptive_ai_lint(
+    plan: &ParsedPlan,
+    opts: &RunCliOptions<'_>,
+    max_warnings: Option<usize>,
+) -> i32 {
     let has_flag = |key| plan.options.get(key).is_some_and(OptionValue::is_flag);
     let opt_str = |key| plan.options.get(key).and_then(OptionValue::as_str);
     let raw_mode = env_nonempty(opts.env, "PDD_AI_LINT_MODE").unwrap_or("adaptive");
@@ -602,26 +634,40 @@ pub(super) fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<
     let no_cache = env_nonempty(opts.env, "PDD_AI_LINT_NO_CACHE")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
-    // Always run offline Tier-0 structural lint first (errors exit 1; invalid args exit 2).
-    let diff_opt: Option<Option<&str>> = plan.options.get("--diff").map(|v| match v {
+    // Run offline structural lint before any AI review.
+    let raw_diff_opt: Option<Option<&str>> = plan.options.get("--diff").map(|v| match v {
         OptionValue::Text(s) => Some(s.as_str()),
         _ => None,
     });
     let base_ref = opt_str("--base");
+    if let (Some(b), Some(d)) = (
+        base_ref.map(str::trim).filter(|s| !s.is_empty()),
+        raw_diff_opt
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        if b != d {
+            write_stderr_safe(
+                "Pass one base ref: use either --diff BASE or --base BASE, not two different refs.\n",
+            );
+            return 2;
+        }
+    }
+    let diff_opt: Option<Option<&str>> =
+        raw_diff_opt.or_else(|| plan.options.contains_key("--base").then_some(None));
     let mut off_out = String::new();
     let mut off_err = String::new();
-    let offline_rc = run_local_lint_buffered(
+    let offline_rc = run_local_lint_buffered_with_warning_limit(
         &LocalLintRequest {
             cwd: opts.cwd,
             words: &plan.operands,
             json: as_json,
             diff: diff_opt,
             base_ref,
-            run_commands: false,
-            trust_working_tree: false,
             include_svg: true,
-            include_upstream: false,
         },
+        max_warnings,
         &mut off_out,
         &mut off_err,
     );
@@ -640,28 +686,44 @@ pub(super) fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<
     let allowed_files = discover_project(&real_root, false)
         .map(|proj| proj.visible().to_vec())
         .unwrap_or_default();
-    let candidate_paths: Vec<String> = if !plan.operands.is_empty() {
+    let arch_docs = find_architecture_docs(&real_root, &allowed_files);
+    let mut changed_support_files: Vec<String> = Vec::new();
+    let candidate_paths: Vec<(String, bool)> = if !plan.operands.is_empty() {
         plan.operands
             .iter()
             .map(|op| {
-                pdd_core::ownership::normalize_candidate_rel(&real_root, &real_cwd.join(op))
-                    .unwrap_or_else(|| op.trim_start_matches("./").to_string())
+                let rel =
+                    pdd_core::ownership::normalize_candidate_rel(&real_root, &real_cwd.join(op))
+                        .unwrap_or_else(|| op.trim_start_matches("./").to_string());
+                (rel, false)
             })
             .collect()
+    } else if let Some(diff) = diff_opt {
+        // `--diff` reviews only the changed primary files; the rest route checklists.
+        let base = diff
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(base_ref.map(str::trim).filter(|s| !s.is_empty()));
+        let spot = run_diff_spotlight_with_options(&real_root, base, None, false);
+        let changed: Vec<(String, bool)> = spot
+            .changed_entries()
+            .iter()
+            .filter(|e| !e.new_path().is_empty())
+            .map(|e| (e.new_path().to_string(), e.status().starts_with('A')))
+            .collect();
+        let (selected, support) = select_diff_targets(&allowed_files, &changed, &arch_docs);
+        changed_support_files = support;
+        selected
     } else {
         allowed_files
             .iter()
-            .filter(|rel| {
-                rel.ends_with(".prompt.md")
-                    || rel.starts_with("user_stories/")
-                    || rel.ends_with("app-map.json")
-            })
-            .cloned()
+            .filter(|rel| is_ai_lint_primary_path(rel, &arch_docs))
+            .map(|rel| (rel.clone(), false))
             .collect()
     };
     let targets: Vec<_> = candidate_paths
         .iter()
-        .filter_map(|rel| build_ai_lint_target(&real_root, rel, false))
+        .filter_map(|(rel, is_new)| build_ai_lint_target(&real_root, rel, *is_new))
         .collect();
     let mut all_secret_env = opts.env.clone();
     for (k, v) in &prov_res.extra_env {
@@ -674,7 +736,13 @@ pub(super) fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<
         resolve_ai_lint_cache_dir(opts.env)
     };
     let (manifest, graph_facts) = collect_linked_manifest(&real_root, &allowed_files, &targets);
-    let selected = select_review_checklists(resolved_mode, &targets, &manifest, &graph_facts, &[]);
+    let selected = select_review_checklists(
+        resolved_mode,
+        &targets,
+        &manifest,
+        &graph_facts,
+        &changed_support_files,
+    );
     let checklist_docs = load_checklist_docs(selected.checklists(), opts.package_root);
     let cache_key = compute_ai_lint_cache_key(
         &real_root,
@@ -1042,6 +1110,7 @@ pub(super) fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(10);
     let mut runner = CliAiLintRunner {
+        repo_root: &real_root,
         label: &prov_res.label,
         kind,
         command,
@@ -1057,7 +1126,7 @@ pub(super) fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<
             package_root: opts.package_root,
             allowed_files: &allowed_files,
             targets: &targets,
-            changed_support_files: &[],
+            changed_support_files: &changed_support_files,
             mode: resolved_mode,
             provider: &prov_res.label,
             model,

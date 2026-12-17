@@ -1,3 +1,5 @@
+# Prompt: prompts/cli/python-launcher.prompt.md
+
 """Run the native pdd binary that ships inside this platform wheel."""
 
 from __future__ import annotations

@@ -3,20 +3,18 @@ resolver = "2"
 members = [
     "crates/pdd-infra",
     "crates/pdd-core",
+    "crates/pdd-draw",
     "crates/pdd-lint",
     "crates/pdd-setup",
-    "crates/pdd-product",
     "crates/pdd-prove",
     "crates/pdd-runtime",
     "crates/pdd-accounts",
-    "crates/pdd-validator",
     "crates/pdd-metrics",
-    "crates/pdd-autopilot",
     "crates/pdd-cli",
 ]
 
 [workspace.package]
-version = "0.1.65"
+version = "0.2.4"
 edition = "2021"
 license = "MIT"
 
@@ -45,8 +43,8 @@ base64 = "0.22"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }
 http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
