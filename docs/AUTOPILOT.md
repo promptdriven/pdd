@@ -36,7 +36,7 @@ Install the optional Herdr cockpit in one command:
 pdd install herdr
 ```
 
-In Herdr cockpit mode, Autopilot creates isolated worktrees with `herdr --session pdd-autopilot-<repo> worktree create --no-focus`, dispatches prompts with `herdr agent prompt`, inspects or waits with `herdr agent list` / `herdr agent get` / `herdr agent wait`, and verifies completion from the worker's structured JSON exit receipt on disk rather than TUI idle heuristics.
+In Herdr cockpit mode, Autopilot creates isolated worktrees with `herdr --session pdd-autopilot-<repo> worktree create --no-focus`, dispatches prompts with `herdr --session pdd-autopilot-<repo> agent prompt`, inspects or waits with `herdr --session pdd-autopilot-<repo> agent list` / `agent get` / `agent wait`, and verifies completion from the worker's structured JSON exit receipt on disk rather than TUI idle heuristics.
 
 ## Product Brain & 5-Minute Founder Inbox
 

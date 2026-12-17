@@ -649,7 +649,7 @@ mod autopilot_gates_tests {
             .iter()
             .any(|e| e["code"] == "head_sha_diff_mismatch"));
 
-        // P1 regression: --base HEAD (same base & diff) in ship-check must fail closed.
+        // P1 regression: --base HEAD and --base HEAD~1 (non-remote base) in ship-check must fail closed.
         let (same_code, same_out, _) = run_pdd(
             auto_repo.path(),
             auto_home.path(),
@@ -671,6 +671,36 @@ mod autopilot_gates_tests {
             .unwrap()
             .iter()
             .any(|e| e["code"] == "same_base_and_diff"));
+        assert!(samej["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "untrusted_base_ref"));
+
+        let (parent_code, parent_out, _) = run_pdd(
+            auto_repo.path(),
+            auto_home.path(),
+            &[
+                "autopilot",
+                "ship-check",
+                "--receipt",
+                auto_receipt.to_str().unwrap(),
+                "--base",
+                "HEAD~1",
+                "--ci-green",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            parent_code, 1,
+            "--base HEAD~1 must fail closed: {parent_out}"
+        );
+        let parentj: Value = serde_json::from_str(&parent_out).unwrap();
+        assert!(parentj["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "untrusted_base_ref"));
     }
 
     #[test]

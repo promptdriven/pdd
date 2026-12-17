@@ -350,10 +350,39 @@ pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
         }
     }
 
+    let mut effective_protected = Vec::new();
     let mut matchers = Vec::new();
     for pat in &protected_paths {
-        match compile_glob_matcher(pat) {
-            Some(m) => matchers.push(m),
+        let trimmed = pat.trim();
+        if trimmed.starts_with('!') || trimmed.chars().any(|c| matches!(c, '{' | '}' | '[' | ']')) {
+            violations.push(GateViolation::new(
+                "invalid_protected_paths",
+                format!(
+                    "Unsupported glob syntax in protected_paths entry \"{pat}\"; use literal paths, *, ?, or **."
+                ),
+                Some("WORKFLOW.md"),
+            ));
+            continue;
+        }
+        let normalized = if trimmed.ends_with('/') {
+            let dir = trimmed.trim_end_matches('/');
+            if dir.is_empty() {
+                violations.push(GateViolation::new(
+                    "invalid_protected_paths",
+                    format!("Invalid protected_paths glob \"{pat}\" in WORKFLOW.md."),
+                    Some("WORKFLOW.md"),
+                ));
+                continue;
+            }
+            format!("{dir}/**")
+        } else {
+            trimmed.to_string()
+        };
+        match compile_glob_matcher(&normalized) {
+            Some(m) => {
+                effective_protected.push(normalized);
+                matchers.push(m);
+            }
             None => violations.push(GateViolation::new(
                 "invalid_protected_paths",
                 format!("Invalid protected_paths glob \"{pat}\" in WORKFLOW.md."),
@@ -380,7 +409,7 @@ pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
         mode,
         base_ref: input.base_ref.to_string(),
         diff_ref: input.diff_ref.to_string(),
-        protected_paths,
+        protected_paths: effective_protected,
         violations,
     }
 }
@@ -1104,14 +1133,27 @@ fn write_json(payload: &Value) {
 }
 
 fn write_violations_text(header: &str, violations: &[GateViolation]) {
-    let mut out = format!("{header}\n");
+    let mut out = format!("{}\n", sanitize_card_field(header, 240));
     for v in violations {
+        let msg = sanitize_card_field(&v.message, 320);
         match v.path.as_deref() {
-            Some(p) => out.push_str(&format!("  - [{}] ({p}) {}\n", v.code, v.message)),
-            None => out.push_str(&format!("  - [{}] {}\n", v.code, v.message)),
+            Some(p) => out.push_str(&format!(
+                "  - [{}] ({}) {msg}\n",
+                v.code,
+                sanitize_card_field(p, 200)
+            )),
+            None => out.push_str(&format!("  - [{}] {msg}\n", v.code)),
         }
     }
     let _ = write_stdout_epipe_safe(&out);
+}
+
+fn is_remote_tracking_ref(cwd: &Path, git_ref: &str) -> bool {
+    let Some(root) = git_root(cwd) else {
+        return false;
+    };
+    let out = git_exec(&root, &["rev-parse", "--symbolic-full-name", git_ref]);
+    out.ok() && out.stdout_utf8().trim().starts_with("refs/remotes/")
 }
 
 pub(crate) fn run_check_policy(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
@@ -1223,17 +1265,25 @@ pub(crate) fn run_ship_check(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     let head_sha_override = plan.options.get("--head-sha").and_then(OptionValue::as_str);
 
     let (mut policy, base_sha, diff_sha) = evaluate_policy_from_git(opts.cwd, base_ref, diff_ref);
-    if base_ref.trim().eq_ignore_ascii_case("HEAD")
-        || matches!(
-            (base_sha.as_deref(), diff_sha.as_deref()),
-            (Some(b), Some(d)) if b.eq_ignore_ascii_case(d)
-        )
-    {
+    if base_sha.is_some() && !is_remote_tracking_ref(opts.cwd, base_ref) {
+        policy.ok = false;
+        policy.violations.push(GateViolation::new(
+            "untrusted_base_ref",
+            format!(
+                "Base ref \"{base_ref}\" must resolve to a remote-tracking ref (refs/remotes/...), such as origin/main."
+            ),
+            None,
+        ));
+    }
+    if matches!(
+        (base_sha.as_deref(), diff_sha.as_deref()),
+        (Some(b), Some(d)) if b.eq_ignore_ascii_case(d)
+    ) {
         policy.ok = false;
         policy.violations.push(GateViolation::new(
             "same_base_and_diff",
             format!(
-                "Base ref \"{base_ref}\" resolves to the same commit as diff ref \"{diff_ref}\" (or is HEAD); pass a distinct trusted --base ref."
+                "Base ref \"{base_ref}\" resolves to the same commit as diff ref \"{diff_ref}\"; pass a distinct trusted --base ref."
             ),
             None,
         ));
@@ -1524,5 +1574,40 @@ mod tests {
         let card = obs.inbox_card.as_deref().unwrap();
         assert!(card.lines().count() <= 10, "card={card}");
         assert!(!card.contains("\n- Mode: auto"), "card={card}");
+
+        // Trailing `/` directory glob protects nested files; unsupported glob syntax fails closed.
+        let trailing_dir = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some("---\nmode: auto\nprotected_paths:\n  - .github/\n---\n"),
+            triage_md: None,
+            decisions_md: None,
+            changed_files: &[".github/workflows/ci.yml".to_string()],
+        });
+        assert!(!trailing_dir.ok);
+        assert!(trailing_dir
+            .violations
+            .iter()
+            .any(|v| v.code == "protected_path_modified"));
+
+        let bad_glob = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some(
+                "---\nmode: auto\nprotected_paths:\n  - \"{a,b}.rs\"\n  - \"!ok.rs\"\n---\n",
+            ),
+            triage_md: None,
+            decisions_md: None,
+            changed_files: &[],
+        });
+        assert!(!bad_glob.ok);
+        assert_eq!(
+            bad_glob
+                .violations
+                .iter()
+                .filter(|v| v.code == "invalid_protected_paths")
+                .count(),
+            2
+        );
     }
 }

@@ -6,8 +6,8 @@ Honor-system workflow rules fail silently when a pull request edits its own poli
 
 **In short**
 - Starts when a person or `/autopilot` runs `pdd autopilot check-policy`, `pdd autopilot verify-receipt`, or `pdd autopilot ship-check`.
-- Limits: policy files are read strictly from the base ref, commit SHAs are `7` to `40` hex characters, receipts use schema `pdd.autopilot.receipt.v1` with `mocked_only: false`, and Founder Inbox `[SHIP]` cards stay within `10` lines with sanitized single-line fields.
-- When it says no: returns `ok: false` with exact violation codes (`invalid_workflow_frontmatter`, `invalid_mode`, `invalid_protected_paths`, `retired_triage_label`, `empty_decisions_file`, `protected_path_modified`, `invalid_schema`, `missing_head_sha`, `invalid_head_sha`, `stale_head_sha`, `invalid_repro_before`, `mocked_only_proof`, `invalid_live_after`, `review_not_ship`, `blocking_findings`, `stale_review_sha`, `missing_review_session`, `self_review_forbidden`, `missing_model_family`, `same_family_review`, `ci_not_green`, `head_sha_diff_mismatch`, `same_base_and_diff`, `observe_mode_inbox_only`, or `gate_failed`) and never approves a merge.
+- Limits: policy files are read strictly from the base ref, commit SHAs are `7` to `40` hex characters (full `40`-character commit SHA when resolved by Git in CLI runs), receipts use schema `pdd.autopilot.receipt.v1` with `mocked_only: false`, and Founder Inbox `[SHIP]` cards stay within `10` lines with sanitized single-line fields.
+- When it says no: returns `ok: false` with exact violation codes (`invalid_workflow_frontmatter`, `invalid_mode`, `invalid_protected_paths`, `retired_triage_label`, `empty_decisions_file`, `protected_path_modified`, `invalid_schema`, `missing_head_sha`, `invalid_head_sha`, `stale_head_sha`, `invalid_repro_before`, `mocked_only_proof`, `invalid_live_after`, `review_not_ship`, `blocking_findings`, `stale_review_sha`, `missing_review_session`, `self_review_forbidden`, `missing_model_family`, `same_family_review`, `ci_not_green`, `head_sha_diff_mismatch`, `same_base_and_diff`, `untrusted_base_ref`, `observe_mode_inbox_only`, or `gate_failed`) and never approves a merge.
 
 <!-- Run pdd draw to insert the prompt card image here. -->
 
@@ -39,7 +39,7 @@ All policy texts (`workflow_md`, `triage_md`, and `decisions_md`) come exclusive
 - When `workflow_md` is missing (`null` or omitted), `mode` defaults to `"observe"` and the effective `protected_paths` list starts with `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, and `.github/workflows/**`.
 - When `workflow_md` is present, it must begin with YAML frontmatter delimited by `---` on the first line and a closing `---` (or `...`) line. Missing or unclosed frontmatter adds violation `invalid_workflow_frontmatter`.
 - `mode` in frontmatter defaults to `"observe"` when omitted. Only `"observe"` and `"auto"` are valid; any other value adds violation `invalid_mode`.
-- `protected_paths` in frontmatter, when present, accepts an inline YAML list or a block YAML list (both indented and column-0 `- item` entries). Empty items, non-list values, or invalid globs add violation `invalid_protected_paths`.
+- `protected_paths` in frontmatter, when present, accepts an inline YAML list or a block YAML list (both indented and column-0 `- item` entries). Entries ending in `/` (such as `.github/`) normalize to `<dir>/**` so all files under that directory are protected. Empty items, non-list values, invalid globs, or unsupported glob syntax (`{`, `}`, `[`, `]`, or leading `!`) add violation `invalid_protected_paths`.
 - Even when `workflow_md` defines custom `protected_paths` or an empty list, `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/**` are always merged into `protected_paths` so a branch can never self-modify Autopilot policy without human merge.
 - When `triage_md` is present and contains the retired label token `needs-beef` (case-insensitive whole word, not inside a longer identifier), `check_policy` adds violation `retired_triage_label` with `path: ".pdd/autopilot/triage.md"`.
 - When `decisions_md` is present and blank after trimming whitespace, `check_policy` adds violation `empty_decisions_file` with `path: ".pdd/autopilot/decisions.md"`.
@@ -92,7 +92,9 @@ flowchart TD
   D -- Yes --> E["Approve merge"]
 ```
 
-In CLI invocations, `ship-check` also fails closed before approving merge if `--base` resolves to the same commit as `--diff-ref` or is literally `HEAD` (`same_base_and_diff`), or if an explicit `--head-sha` differs from the resolved `--diff-ref` commit (`head_sha_diff_mismatch`).
+In CLI invocations, `pdd autopilot verify-receipt` and `pdd autopilot ship-check` resolve `HEAD` or `--diff-ref` to its full `40`-character Git commit SHA, so CLI receipts and explicit `--head-sha` values must carry the exact full `40`-character commit SHA. Pure operation calls accept any exact `7` to `40` hex SHA pair.
+
+In CLI invocations, `ship-check` also fails closed before approving merge if `--base` does not resolve to a remote-tracking ref (`refs/remotes/...`, failing with `untrusted_base_ref`), if `--base` resolves to the same commit as `--diff-ref` (`same_base_and_diff`), or if an explicit `--head-sha` differs from the resolved `40`-character `--diff-ref` commit (`head_sha_diff_mismatch`).
 
 It evaluates the inputs in this order:
 
