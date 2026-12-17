@@ -494,8 +494,16 @@ fn git_exec_preserves_attr_source_global_option_before_diff() {
     std::fs::write(root.join("app.rs"), "fn main() { println!(\"v2\"); }\n").unwrap();
 
     let attr_arg = format!("--attr-source={base_sha}");
-    let out = git_exec(root, &[&attr_arg, "diff", "--numstat", &base_sha, "--", "app.rs"]);
-    if !out.ok() && out.stderr_utf8().to_ascii_lowercase().contains("unknown option") {
+    let out = git_exec(
+        root,
+        &[&attr_arg, "diff", "--numstat", &base_sha, "--", "app.rs"],
+    );
+    if !out.ok()
+        && out
+            .stderr_utf8()
+            .to_ascii_lowercase()
+            .contains("unknown option")
+    {
         // Git < 2.40 does not support --attr-source.
         return;
     }

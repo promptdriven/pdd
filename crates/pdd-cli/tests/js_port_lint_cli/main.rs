@@ -1890,10 +1890,7 @@ fn cli_lint_diff_ignores_legacy_prompt_and_uses_worktree_lint_settings() {
 fn cli_lint_diff_guards_gitattributes_tamper_and_binary_entries() {
     let s = Sandbox::new();
     s.init("main");
-    s.write(
-        "prompts/hello.prompt.md",
-        "# Hello\n\nGreets a caller.\n",
-    );
+    s.write("prompts/hello.prompt.md", "# Hello\n\nGreets a caller.\n");
     s.write(
         "src/app.rs",
         "// Prompt: prompts/hello.prompt.md\n\npub fn greet() -> &'static str { \"hi\" }\n",
@@ -1948,7 +1945,10 @@ fn cli_lint_diff_guards_gitattributes_tamper_and_binary_entries() {
     // --fail-on-warning exits 1 and marks ok=false in JSON.
     let strict = s.run(&["lint", "--diff", "HEAD~1", "--fail-on-warning"]);
     assert_eq!(strict.code, 1, "{strict:?}");
-    assert!(strict.stdout.contains("diff-gitattributes-tamper"), "{strict:?}");
+    assert!(
+        strict.stdout.contains("diff-gitattributes-tamper"),
+        "{strict:?}"
+    );
     assert!(strict.stdout.contains("diff-binary-entry"), "{strict:?}");
     assert!(strict.stdout.contains("Lint FAILED:"), "{strict:?}");
 

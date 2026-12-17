@@ -261,9 +261,7 @@ pub fn check_diff_tamper(
             path: path.clone(),
             line: 1,
             code: DIFF_BINARY_ENTRY_CODE.to_string(),
-            formatted: format!(
-                "Warning: diff gate: {path}:1 [{DIFF_BINARY_ENTRY_CODE}] {detail}"
-            ),
+            formatted: format!("Warning: diff gate: {path}:1 [{DIFF_BINARY_ENTRY_CODE}] {detail}"),
         });
     }
 
