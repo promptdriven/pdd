@@ -1049,7 +1049,8 @@ pub fn lint_repo_project_with_svg(
     let mut seen = HashSet::new();
     for item in raw_findings {
         let non_suppress = is_non_suppressible_config_code(&item.code)
-            || (item.code == "invalid-json" && item.file_path == "pdd.json");
+            || (item.code == "invalid-json"
+                && (item.file_path == "pdd.json" || item.file_path == "pdd-source.json"));
         if !non_suppress
             && (lint_policy.disabled.contains(&item.code) || lint_policy.ignores(&item.file_path))
         {

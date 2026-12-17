@@ -1,13 +1,13 @@
 # Runtime upload scope
 
-Parses `pdd.json` hosted upload rules (`runtime.root` and `runtime.upload_allowlist`) and decides fail-closed whether a repository path may be packaged or uploaded to the hosted Prompt Interpreter.
+Parses `pdd.json` hosted runtime settings (`runtime.root`, `runtime.upload_allowlist`, and `runtime.include`), resolves legacy `pdd-source.json` fallback with deprecation warnings, and decides fail-closed whether a repository path may be packaged or uploaded to the hosted Prompt Interpreter.
 
-Private repositories keep application code, deployment configs, and internal docs alongside PDD specs. Without a declarative fail-closed upload boundary in `pdd.json`, teams must ban unscoped repo-root commands and maintain brittle shadow-copy scripts that break local guardrails and binding coverage.
+Private repositories keep application code, deployment configs, and internal docs alongside PDD specs, and some repositories also need extra Git-visible files included in hosted uploads. Keeping upload boundaries and extra source includes together under `pdd.json` `runtime` removes root `pdd-source.json` sprawl while keeping `pdd.json` optional for standard repositories and keeping legacy `pdd-bindings.json` separate as a migration-only input for `pdd migrate`.
 
 **In short**
-- Starts when a hosted command (`pdd test`, `pdd lint --remote`, `pdd run`, `pdd mcp`, or `pdd test --jit`) or `pdd lint` reads `pdd.json`.
-- Limits: at most `12` wildcards per allowlist glob, at most `256` characters per pattern, and zero symlinks, secret paths, `.git/`, or `.pdd/` entries ever admitted.
-- When it says no: malformed `runtime` config refuses with `runtime-config-invalid`, symlinked or unreadable `pdd.json` refuses with `runtime-config-unsafe`, symlinks refuse with `runtime-upload-symlink`, and paths outside the allowlist refuse with `runtime-upload-outside-allowlist` (all exit `4`).
+- Starts when a hosted command (`pdd test`, `pdd lint --remote`, `pdd run`, `pdd mcp`, or `pdd test --jit`) or `pdd lint` reads `pdd.json` or legacy `pdd-source.json`.
+- Limits: at most `12` wildcards per allowlist glob, at most `256` characters per pattern or include path, and zero symlinks, secret paths, `.git/`, or `.pdd/` entries ever admitted.
+- When it says no: malformed `runtime` or `pdd-source.json` config refuses with `runtime-config-invalid`, symlinked or unreadable `pdd.json` or `pdd-source.json` refuses with `runtime-config-unsafe`, symlinks refuse with `runtime-upload-symlink`, and paths outside the allowlist refuse with `runtime-upload-outside-allowlist` (all exit `4`).
 
 <!-- Run pdd draw to insert the prompt card image here. -->
 
@@ -20,7 +20,8 @@ Private repositories keep application code, deployment configs, and internal doc
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `parse_runtime_upload_policy` | `{ config_json: text }` | `{ configured: bool, root: text or null, upload_allowlist: text[] or null }` | `runtime-config-invalid` | — |
+| `parse_runtime_upload_policy` | `{ config_json: text }` | `{ configured: bool, root: text or null, upload_allowlist: text[] or null, include: text[] or null }` | `runtime-config-invalid` | — |
+| `resolve_runtime_include` | `{ policy, legacy_source_json?: text or null }` | `{ include: text[] or null, source: "pdd.json" \| "pdd-source.json" \| "none", warning: text or null }` | `runtime-config-invalid` | — |
 | `allows_upload_path` | `{ policy, path: text, workspace_allowed_paths?: text[] }` | `{ allowed: bool, reason?: text }` | — | — |
 | `validate_upload_entries` | `{ policy, entries: { path: text, is_symlink: bool, has_symlink_ancestor: bool }[], workspace_allowed_paths?: text[] }` | `{ ok: bool, allowed_paths: text[], rejected: { path: text, code: text }[] }` | `runtime-upload-symlink`, `runtime-upload-outside-allowlist` | — |
 
@@ -32,13 +33,13 @@ Private repositories keep application code, deployment configs, and internal doc
 
 ## Scoping hosted uploads from the repository root
 
-Nora keeps `src/billing.py`, `prompts/modules/billing.prompt.md`, and a hosted `runtime/` folder in one private repository. She adds `"runtime": {"root": "runtime", "upload_allowlist": ["runtime/prompts/**", "runtime/user_stories/**", "runtime/tests/**", "runtime/contracts/**"]}` to root `pdd.json`. When Nora runs `pdd lint`, `pdd status`, `pdd owner`, `pdd prove`, or `pdd test --target code` at the repository root, every local file remains visible. When she runs `pdd test --files`, `pdd test`, `pdd lint --remote`, `pdd run`, or `pdd mcp`, only non-symlink files inside `runtime/` matching `upload_allowlist` can be packaged or uploaded, while `pdd-bindings.json` stays readable locally at the repository root. **Any symlink or path outside the configured `runtime` boundary stops the hosted run with exit `4` before any bytes leave the machine.**
+Nora keeps `src/billing.py`, `prompts/modules/billing.prompt.md`, and a hosted `runtime/` folder in one private repository. She adds `"runtime": {"root": "runtime", "upload_allowlist": ["runtime/prompts/**", "runtime/user_stories/**", "runtime/tests/**", "runtime/contracts/**", "runtime/data/**"], "include": ["runtime/data/menu.json"]}` to root `pdd.json`. When Nora runs `pdd lint`, `pdd status`, `pdd owner`, `pdd prove`, or `pdd test --target code` at the repository root, every local file remains visible. When she runs `pdd test --files`, `pdd test`, `pdd lint --remote`, `pdd run`, or `pdd mcp`, only non-symlink files inside `runtime/` matching `upload_allowlist` can be packaged or uploaded, `runtime/data/menu.json` is included automatically via the virtual overlay without any root `pdd-source.json`, and `pdd-bindings.json` stays separate as a legacy migration file at the repository root. **Any symlink or path outside the configured `runtime` boundary stops the hosted run with exit `4` before any bytes leave the machine.**
 
 ## Parsing `pdd.json` runtime scoping
 
 ### `parse_runtime_upload_policy`
 
-Reads the `"runtime"` section of `pdd.json` and returns the normalized policy `{ configured, root, upload_allowlist }`.
+Reads the `"runtime"` section of `pdd.json` and returns the normalized policy `{ configured, root, upload_allowlist, include }`.
 
 **Any unknown key, traversal segment, or malformed pattern inside `"runtime"` fails closed rather than falling back to unscoped uploads.**
 
@@ -48,24 +49,49 @@ flowchart TD
   B -- No --> N1["Refuse invalid config"]
   B -- Yes --> C{"Has non-null runtime?"}
   C -- No --> D["Return unconfigured policy"]
-  C -- Yes --> E{"Keys and patterns valid?"}
+  C -- Yes --> E{"Keys and entries valid?"}
   E -- No --> N1
   E -- Yes --> F["Return normalized policy"]
 ```
 
-When `pdd.json` omits `"runtime"` or sets `"runtime": null`, return `{ configured: false, root: null, upload_allowlist: null }`. When `pdd.json` on disk is a symlink, non-regular file, oversized (over `10 MiB`), or unreadable, the host fails closed with `runtime-config-unsafe` (exit `4`).
+When `pdd.json` is absent, omits `"runtime"`, or sets `"runtime": null`, return `{ configured: false, root: null, upload_allowlist: null, include: null }`. When `pdd.json` on disk is a symlink, non-regular file, oversized (over `10 MiB`), or unreadable, the host fails closed with `runtime-config-unsafe` (exit `4`).
+
+`configured` is `true` when `"root"` and/or `"upload_allowlist"` is set, and `false` when only `"include"` is set. That keeps standard repositories that only declare `runtime.include` unscoped while still injecting their extra files.
 
 It says no with `runtime-config-invalid` in any of these cases:
 
 - `config_json` is not valid JSON or its root is not a JSON object
 - `"runtime"` is not a JSON object
-- `"runtime"` contains any key other than `"root"` and `"upload_allowlist"` (for example `"allowlist"` or `"uploadAllowlist"`)
-- both `"root"` and `"upload_allowlist"` are omitted or `null`
+- `"runtime"` contains any key other than `"root"`, `"upload_allowlist"`, and `"include"` (for example `"allowlist"` or `"uploadAllowlist"`)
+- `"root"`, `"upload_allowlist"`, and `"include"` are all omitted or `null`
 - `"root"` is not a non-empty safe repository-relative directory path (rejects whitespace padding, empty string, `"."`, `"./"`, leading `/` or `~`, Windows drive prefix like `C:`, `\`, control bytes, glob characters `*`, `?`, `[`, `]`, `{`, `}`, `:`, `$`, `%`, empty `//` segments, `.` or `..` segments, or `.git`/`.pdd` segments); valid values normalize to a single trailing `/` (for example `"runtime"` becomes `"runtime/"`)
 - `"upload_allowlist"` is not a JSON array of strings (an empty array `[]` is valid and denies every path)
 - any entry in `"upload_allowlist"` is empty, has leading or trailing whitespace, exceeds `256` characters, starts with `/` or `~`, has a Windows drive prefix, contains `\`, control bytes, `[`, `]`, `{`, `}`, `:`, `$`, or `%`, has a trailing `/` together with `*` or `?`, has an empty, `.`, `..`, `.git`, or `.pdd` segment, or uses more than `12` wildcards (`*`, `**`, `?`)
+- `"include"` is not a JSON array of strings (an empty array `[]` is valid and explicitly includes zero extra files)
+- any entry in `"include"` is empty, has leading or trailing whitespace, exceeds `256` characters, starts with `/` or `~`, has a Windows drive prefix, ends with `/`, contains `\`, control bytes, `*`, `?`, `[`, `]`, `{`, `}`, `:`, `$`, or `%`, has an empty, `.`, `..`, `.git`, or `.pdd` segment, is a protected upload path (secret path, `pdd-workspace.json`, `*.prompt.svg`, or `*.arch.svg`), or is `pdd-source.json`
 
-For example: `{"runtime":{"root":"runtime","upload_allowlist":["runtime/prompts/**"]}}` returns `{ configured: true, root: "runtime/", upload_allowlist: ["runtime/prompts/**"] }`, while `{"runtime":{"allowlist":["runtime/**"]}}` says no with `runtime-config-invalid`.
+Valid `upload_allowlist` and `include` arrays are deduplicated while keeping first-seen order.
+
+For example: `{"runtime":{"root":"runtime","upload_allowlist":["runtime/prompts/**"]}}` returns `{ configured: true, root: "runtime/", upload_allowlist: ["runtime/prompts/**"], include: null }`, `{"runtime":{"include":["docs/shared-policy.md","data/menu.json"]}}` returns `{ configured: false, root: null, upload_allowlist: null, include: ["docs/shared-policy.md", "data/menu.json"] }`, and `{"runtime":{"allowlist":["runtime/**"]}}` says no with `runtime-config-invalid`.
+
+## Resolving extra included files and legacy `pdd-source.json`
+
+### `resolve_runtime_include`
+
+Resolves the active list of extra included files from `policy.include` (`pdd.json`) and optional `legacy_source_json` (`pdd-source.json`), returning `{ include, source, warning }`.
+
+**`pdd.json` `runtime.include` takes precedence over `pdd-source.json`, while existing `pdd-source.json` files remain readable with a soft deprecation warning.**
+
+Check these cases in order:
+
+1. When `policy.include` is not `null` and `legacy_source_json` is omitted or `null` → return `{ include: policy.include, source: "pdd.json", warning: null }`.
+2. When `policy.include` is not `null` and `legacy_source_json` is present → ignore `legacy_source_json` and return `{ include: policy.include, source: "pdd.json", warning: "pdd-source.json is deprecated and ignored because pdd.json defines \"runtime.include\"; remove pdd-source.json." }`.
+3. When `policy.include` is `null` and `legacy_source_json` is omitted or `null` → return `{ include: null, source: "none", warning: null }` (`pdd.json` stays optional with zero warnings).
+4. When `policy.include` is `null` and `legacy_source_json` is present → parse `legacy_source_json` as a JSON object containing only `"include"` (a JSON array of exact repository-relative file paths; a single leading `./` is stripped for backward compatibility, while empty strings, leading `/` or `~`, Windows drive prefixes, trailing `/`, `\`, control bytes, empty/`//`/`.`/`..`/`.git`/`.pdd` segments, secret paths, `pdd-workspace.json`, `pdd-source.json`, `*.prompt.svg`, and `*.arch.svg` are refused with `runtime-config-invalid`), deduplicate in first-seen order, and return `{ include, source: "pdd-source.json", warning: "pdd-source.json is deprecated; move \"include\" into \"runtime.include\" in pdd.json and remove pdd-source.json." }`.
+
+When reading `pdd-source.json` from disk, a symlink, non-regular file, oversized file (over `10 MiB`), or unreadable file fails closed with `runtime-config-unsafe` (exit `4`). When `policy.configured` is `true`, every path in the resolved `include` list must also satisfy `allows_upload_path` (including any `pdd-workspace.json` intersection) and pass the no-symlink check; otherwise the hosted run fails closed with exit `4` (`runtime-upload-outside-allowlist` or `runtime-upload-symlink`) so `include` can never widen `runtime.root`, `runtime.upload_allowlist`, or `pdd-workspace.json`.
+
+For example: a repository with only `pdd-source.json` containing `{"include":["docs/shared-policy.md"]}` resolves `{ include: ["docs/shared-policy.md"], source: "pdd-source.json", warning: "pdd-source.json is deprecated; move \"include\" into \"runtime.include\" in pdd.json and remove pdd-source.json." }`, while a repository with neither file resolves `{ include: null, source: "none", warning: null }`.
 
 ## Deciding whether a path may be uploaded
 
