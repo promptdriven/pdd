@@ -923,6 +923,10 @@ fn cli_ux_polish_parser_errors_inline_values_and_focused_help() {
             &["--json", "does not take a value", "pdd lint --help"],
         ),
         (&["prove", "--base="], &["--base", "pdd prove --help"]),
+        (
+            &["lint", "--secret-flag=TOPSECRETVALUE"],
+            &["--secret-flag", "pdd lint --help"],
+        ),
     ];
     for (words, needles) in err_cases {
         let out = pdd(&sb, words);
@@ -930,6 +934,11 @@ fn cli_ux_polish_parser_errors_inline_values_and_focused_help() {
         assert_eq!(out.stdout, "", "{words:?}");
         assert_eq!(out.stderr.lines().count(), 1, "{words:?}: {}", out.stderr);
         assert_ne!(out.stderr.trim(), generic, "{words:?}");
+        assert!(
+            !out.stderr.contains("TOPSECRETVALUE"),
+            "unknown option error must not echo inline value: {}",
+            out.stderr
+        );
         for needle in *needles {
             assert!(
                 out.stderr.contains(needle),

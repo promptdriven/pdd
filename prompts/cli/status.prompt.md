@@ -78,7 +78,7 @@ Human output follows three clean views:
 - Overview mode prints `Repo init: ready (<file>)` or `Repo init: optional (run pdd init to add the 4-line PDD block)`, hides the `Verify paths` line when neither `verify.paths`, `verify.test`, nor config errors exist, and prints at most `20` discovery warnings followed by a `+M more` hint pointing to `--json` and `pdd lint`.
 - Files mode (`--files`) prints `Prompts`, `Stories`, `Tests`, and non-empty `Orphans`. Without `--all`, any section with more than `20` entries groups alphabetically by parent folder with counts and suggests `--files --all` or `--json`.
 - The overview prints each staleness warning with its prompt path and action. These warnings preserve exit code `0` on a successful status inspection.
-- Changed mode (`--changed`) prints only the changed-code ownership map, drift reminders, and any matched `Touched verify paths` without prepending the full repository summary or discovery warnings (while `--json` keeps the full `pdd.status.v1` payload).
+- Changed mode (`--changed`) prints only the changed-code ownership map, drift reminders, any matched `Touched verify paths`, and any `verify config error` lines, omitting the full repository overview, discovery warnings, and overview staleness lines (while `--json` keeps the full `pdd.status.v1` payload).
 
 Exit codes: `0` on clean success, `1` when `--check` detects drift or a structural error occurs, and `2` on `git_required` (writing `pdd status needs a Git repository.\nFix: run it inside your project, or run \`git init\`.` to `stderr`), `invalid_flags`, or an escaping path.
 

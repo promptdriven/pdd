@@ -28,7 +28,7 @@ pub(super) fn focused_accounts_subcommand_help(key: &str) -> Option<&'static str
             "  --json        Print structured JSON output.\n",
             "\n",
             "Examples:\n",
-            "  pdd accounts show cx4\n",
+            "  pdd accounts show work-codex\n",
             "  pdd accounts show work --provider claude --json",
         )),
         "accounts import" => Some(concat!(
@@ -77,8 +77,8 @@ pub(super) fn focused_accounts_subcommand_help(key: &str) -> Option<&'static str
             "  --json           Print structured JSON output.\n",
             "\n",
             "Examples:\n",
-            "  pdd accounts reset cx4 --dry-run\n",
-            "  pdd accounts reset cx4 --yes",
+            "  pdd accounts reset work-codex --dry-run\n",
+            "  pdd accounts reset work-codex --yes",
         )),
         "accounts codex" => Some(concat!(
             "Usage: pdd accounts codex [ARGS...]\n",
@@ -116,7 +116,7 @@ pub(super) fn focused_accounts_subcommand_help(key: &str) -> Option<&'static str
             "  --provider P  Provider: codex or claude.\n",
             "\n",
             "Examples:\n",
-            "  pdd accounts pause cx4\n",
+            "  pdd accounts pause work-codex\n",
             "  pdd accounts pause work --provider claude",
         )),
         "accounts unpause" => Some(concat!(
@@ -128,7 +128,7 @@ pub(super) fn focused_accounts_subcommand_help(key: &str) -> Option<&'static str
             "  --provider P  Provider: codex or claude.\n",
             "\n",
             "Examples:\n",
-            "  pdd accounts unpause cx4\n",
+            "  pdd accounts unpause work-codex\n",
             "  pdd accounts unpause work --provider claude",
         )),
         "accounts accept" => Some(concat!(
@@ -153,7 +153,7 @@ pub(super) fn focused_accounts_subcommand_help(key: &str) -> Option<&'static str
             "  --provider P    Filter by provider: codex, claude, or agy.\n",
             "\n",
             "Examples:\n",
-            "  pdd accounts unshare cx4 --with alice\n",
+            "  pdd accounts unshare work-codex --with alice\n",
             "  pdd accounts unshare --all --provider agy --with acme/platform",
         )),
         "accounts leave" => Some(concat!(
@@ -165,7 +165,7 @@ pub(super) fn focused_accounts_subcommand_help(key: &str) -> Option<&'static str
             "  --provider P  Disambiguate provider: codex, claude, or agy.\n",
             "\n",
             "Examples:\n",
-            "  pdd accounts leave team-cx4\n",
+            "  pdd accounts leave team-codex\n",
             "  pdd accounts leave shared-agy --provider agy",
         )),
         "accounts remove" => Some(concat!(
@@ -190,8 +190,8 @@ pub(super) fn focused_accounts_subcommand_help(key: &str) -> Option<&'static str
             "  --json        Print structured JSON output.\n",
             "\n",
             "Examples:\n",
-            "  pdd accounts log cx4\n",
-            "  pdd accounts log cx4 --json",
+            "  pdd accounts log work-codex\n",
+            "  pdd accounts log work-codex --json",
         )),
         _ => None,
     }

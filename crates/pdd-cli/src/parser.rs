@@ -150,17 +150,16 @@ fn fail_unknown_option(route: &RouteSpec, word: &str) -> CommandInputError {
             "--bind-criteria was removed. Run pdd migrate instead.".to_string(),
         );
     }
+    let clean = sanitize_token(opt_name);
     if route.prefix.is_empty() {
         return CommandInputError::new(format!(
-            "Unsupported command or options in pdd: unknown option \"{}\". Run pdd --help.",
-            sanitize_token(word)
+            "Unsupported command or options in pdd: unknown option \"{clean}\". Run pdd --help."
         ));
     }
     let cmd = route_cmd_name(route);
     let help = route_help_cmd(route);
     CommandInputError::new(format!(
-        "Unsupported command or options in pdd: unknown option \"{}\" for {cmd}. Run {help}.",
-        sanitize_token(word)
+        "Unsupported command or options in pdd: unknown option \"{clean}\" for {cmd}. Run {help}."
     ))
 }
 
