@@ -157,4 +157,30 @@ Sam calls `broker_exec` on `client.sock` with token `{secret}`.
     let prompt_no_diff = pack_no_diff["prompt"].as_str().expect("prompt string");
     assert!(!prompt_no_diff.contains("=== BASE -> HEAD PROMPT/CONTRACT SECURITY DELTA ==="));
     assert_ne!(pack["cache_key"], pack_no_diff["cache_key"]);
+
+    // `--base HEAD~1` with an explicit operand path must resolve the same base and cache key.
+    let explicit_base = Command::new(pdd_bin())
+        .args([
+            "lint",
+            "--ai",
+            "--base",
+            "HEAD~1",
+            "--ai-emit-pack",
+            "prompts/ipc-daemon.prompt.md",
+        ])
+        .current_dir(root)
+        .env("HOME", home.path())
+        .env("OPENAI_API_KEY", secret)
+        .output()
+        .expect("run pdd --base HEAD~1 explicit");
+    assert!(
+        explicit_base.status.success(),
+        "pdd --base HEAD~1 failed: stderr={}",
+        String::from_utf8_lossy(&explicit_base.stderr)
+    );
+    let pack_explicit: Value = serde_json::from_slice(&explicit_base.stdout).expect("json pack");
+    let prompt_explicit = pack_explicit["prompt"].as_str().expect("prompt string");
+    assert!(prompt_explicit.contains("=== BASE -> HEAD PROMPT/CONTRACT SECURITY DELTA ==="));
+    assert!(prompt_explicit.contains("unauthorized_listener"));
+    assert_eq!(pack["cache_key"], pack_explicit["cache_key"]);
 }

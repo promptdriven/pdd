@@ -688,16 +688,17 @@ pub(super) fn dispatch_adaptive_ai_lint(
         .unwrap_or_default();
     let arch_docs = find_architecture_docs(&real_root, &allowed_files);
     let mut changed_support_files: Vec<String> = Vec::new();
-    let mut resolved_diff_base_sha: Option<String> = None;
+    let diff_spotlight = diff_opt.map(|diff| {
+        let base = diff
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(base_ref.map(str::trim).filter(|s| !s.is_empty()));
+        run_diff_spotlight_with_options(&real_root, base, None, false)
+    });
+    let resolved_diff_base_sha: Option<String> = diff_spotlight
+        .as_ref()
+        .and_then(|spot| spot.base_sha().map(String::from));
     let candidate_paths: Vec<(String, bool)> = if !plan.operands.is_empty() {
-        if let Some(diff) = diff_opt {
-            let base = diff
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or(base_ref.map(str::trim).filter(|s| !s.is_empty()));
-            let spot = run_diff_spotlight_with_options(&real_root, base, None, false);
-            resolved_diff_base_sha = spot.base_sha().map(String::from);
-        }
         plan.operands
             .iter()
             .map(|op| {
@@ -707,14 +708,8 @@ pub(super) fn dispatch_adaptive_ai_lint(
                 (rel, false)
             })
             .collect()
-    } else if let Some(diff) = diff_opt {
+    } else if let Some(spot) = diff_spotlight.as_ref() {
         // `--diff` reviews only the changed primary files; the rest route checklists.
-        let base = diff
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(base_ref.map(str::trim).filter(|s| !s.is_empty()));
-        let spot = run_diff_spotlight_with_options(&real_root, base, None, false);
-        resolved_diff_base_sha = spot.base_sha().map(String::from);
         let changed: Vec<(String, bool)> = spot
             .changed_entries()
             .iter()
