@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findNative, problemMessage, reinstallCommand } from '../bin/launcher.mjs';
 
 const bin = fileURLToPath(new URL('../bin/', import.meta.url));
-const root = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '');
+const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const COMMANDS = ['pdd', 'pdd-codex', 'pdd-claude', 'pdd-agy'];
+const win32 = process.platform === 'win32';
+const nativeStub = fileURLToPath(new URL('./fixtures/npm-launcher-native-stub.mjs', import.meta.url));
+// The Windows native fixture is node, which handles --version before any preload.
+const versionArg = win32 ? 'version' : '--version';
 
 function tempDir(t, prefix) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -24,7 +28,26 @@ function writeExec(file, body) {
 }
 
 // A fake native program: prints its name, arguments and the launcher variables, then exits.
+// Windows only starts executable images, so there it is a hardlink of the node
+// executable and a preloaded stub module prints the same lines (see launch).
+function nativeStubFile(dir, name) {
+  const base = join(dir, '.native-stub.exe');
+  if (!existsSync(base)) copyFileSync(process.execPath, base);
+  const file = join(dir, `${name}.exe`);
+  try {
+    linkSync(base, file);
+  } catch {
+    copyFileSync(base, file);
+  }
+}
+
 function fakeNative(dir, name, exitCode = 0) {
+  mkdirSync(dir, { recursive: true });
+  if (win32) {
+    nativeStubFile(dir, name);
+    writeFileSync(join(dir, `${name}.exit`), String(exitCode));
+    return;
+  }
   writeExec(join(dir, name), `#!/bin/sh
 echo "${name} $*"
 echo "launcher=$PDD_LAUNCHER root=$PDD_PACKAGE_ROOT agy_pid=$PDD_AGY_LAUNCHER_PID node=$PDD_NODE_EXEC_PATH"
@@ -36,8 +59,11 @@ function launch(file, args, env, platform) {
   const preload = platform
     ? ['--import', `data:text/javascript,${encodeURIComponent(`Object.defineProperties(process, { platform: { value: "${platform[0]}" }, arch: { value: "${platform[1]}" } });`)}`]
     : [];
+  const nodeOptions = win32
+    ? { NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import ${pathToFileURL(nativeStub).href}`].filter(Boolean).join(' ') }
+    : {};
   return spawnSync(process.execPath, [...preload, join(bin, file), ...args], {
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env },
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...nodeOptions, ...env },
     encoding: 'utf8',
   });
 }
@@ -52,8 +78,9 @@ test('each command runs its native program with the same arguments and returns i
     assert.equal(result.stderr, '');
     const [argsLine, envLine] = result.stdout.split('\n');
     assert.equal(argsLine, `${command} status --json a b`);
-    assert.match(envLine, new RegExp(`launcher=npm-native root=${root} `));
-    assert.match(envLine, new RegExp(`node=${process.execPath}$`));
+    assert.ok(envLine.startsWith('launcher=npm-native '), envLine);
+    assert.ok(envLine.includes(`root=${root} `), envLine);
+    assert.ok(envLine.endsWith(`node=${process.execPath}`), envLine);
     assert.match(envLine, command === 'pdd-agy' ? /agy_pid=\d+ / : /agy_pid= /);
   }
 });
@@ -76,12 +103,16 @@ test('pdd agy passes the launcher process id; other pdd commands do not', t => {
 test('PDD_NATIVE_BIN selects the pdd program and inherited launcher variables are replaced', t => {
   const dir = tempDir(t, 'pdd-launch-bin-');
   fakeNative(dir, 'custom-pdd', 5);
-  const result = launch('pdd.mjs', ['--version'], {
-    PDD_NATIVE_BIN: join(dir, 'custom-pdd'), PDD_LAUNCHER: 'pypi-native', PDD_PACKAGE_ROOT: '/other/install',
+  const result = launch('pdd.mjs', [versionArg], {
+    PDD_NATIVE_BIN: join(dir, win32 ? 'custom-pdd.exe' : 'custom-pdd'), PDD_LAUNCHER: 'pypi-native', PDD_PACKAGE_ROOT: '/other/install',
     PDD_NODE_EXEC_PATH: '/other/node',
   });
   assert.equal(result.status, 5);
-  assert.match(result.stdout, new RegExp(`^custom-pdd --version\\nlauncher=npm-native root=${root} .*node=${process.execPath}$`, 'm'));
+  const [argsLine, envLine] = result.stdout.split('\n');
+  assert.equal(argsLine, `custom-pdd ${versionArg}`);
+  assert.ok(envLine.startsWith('launcher=npm-native '), envLine);
+  assert.ok(envLine.includes(`root=${root} `), envLine);
+  assert.ok(envLine.endsWith(`node=${process.execPath}`), envLine);
 });
 
 test('the platform package is found nested, hoisted next to the package, and through pnpm links', t => {
@@ -132,9 +163,10 @@ test('an unsupported platform says so, shows the cargo build, and still honors P
   }
   const dir = tempDir(t, 'pdd-launch-cargo-');
   fakeNative(dir, 'pdd');
-  const built = launch('pdd.mjs', ['--version'], { PDD_NATIVE_BIN_DIR: dir }, ['freebsd', 'x64']);
+  // The override also chooses the native file name, so keep it runnable on this host.
+  const built = launch('pdd.mjs', [versionArg], { PDD_NATIVE_BIN_DIR: dir }, win32 ? ['win32', 'arm64'] : ['freebsd', 'x64']);
   assert.equal(built.status, 0, built.stderr);
-  assert.match(built.stdout, /^pdd --version/);
+  assert.match(built.stdout, new RegExp(`^pdd ${versionArg}`));
 });
 
 test('a program that cannot start is reported with its path and exit 1', t => {
@@ -176,12 +208,18 @@ i=0; while [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
   });
 }
 
-test('SIGTERM and non-terminal SIGINT reach the native program and its exit code comes back', async t => {
+test('SIGTERM and non-terminal SIGINT reach the native program and its exit code comes back', {
+  // Windows has no POSIX signal delivery; Node documents SIGTERM as unsupported there.
+  skip: win32 && 'POSIX signal delivery is unavailable on Windows',
+}, async t => {
   assert.deepEqual(await startWithSignal(t, 'SIGTERM'), { code: 7, out: 'ready\ngot-TERM\n' });
   assert.deepEqual(await startWithSignal(t, 'SIGINT'), { code: 9, out: 'ready\ngot-INT\n' });
 });
 
-test('a native program ended by a signal gives exit 128 + signal number', t => {
+test('a native program ended by a signal gives exit 128 + signal number', {
+  // Windows reports a child exit code, never a signal, so there is no 128 + signal mapping.
+  skip: win32 && 'Windows reports exit codes instead of signals',
+}, t => {
   const dir = tempDir(t, 'pdd-launch-killed-');
   writeExec(join(dir, 'pdd'), '#!/bin/sh\nkill -TERM $$\nsleep 5\n');
   assert.equal(launch('pdd.mjs', [], { PDD_NATIVE_BIN_DIR: dir }).status, 143);
