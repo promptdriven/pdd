@@ -156,7 +156,10 @@ Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your cod
 <!-- BEGIN GENERATED: cli-commands:autopilot -->
 | Command | What it does |
 |---|---|
-| `pdd autopilot [--json]` | Show how to run the /autopilot skill ($autopilot in Codex) in your coding agent, with pdd setup, optional Herdr Mission-Control (pdd install herdr), and pdd metrics pointers. |
+| `pdd autopilot [--json]` | Show how to run the /autopilot skill ($autopilot in Codex) in your coding agent, with offline safety gates, pdd setup, optional Herdr cockpit (pdd install herdr), and pdd metrics pointers. |
+| `pdd autopilot check-policy [--base REF] [--diff-ref REF] [--json]` | Read WORKFLOW.md, .pdd/autopilot/triage.md, and .pdd/autopilot/decisions.md strictly from --base (default origin/main), validate schema hygiene, and fail closed if git diff --name-only <base>...<diff-ref> modifies any protected path. |
+| `pdd autopilot verify-receipt --receipt PATH [--head-sha SHA] [--json]` | Verify a pdd.autopilot.receipt.v1 JSON proof receipt against --head-sha (default git rev-parse HEAD): repro-before, real-surface live-after commands, and a cross-family independent blind SHIP verdict with 0 P0 and 0 P1 findings. |
+| `pdd autopilot ship-check --receipt PATH [--base REF] [--diff-ref REF] [--head-sha SHA] [--ci-green] [--json]` | Run check-policy, verify-receipt, CI status, and base-branch mode together: refuses auto-merge with observe_mode_inbox_only and prints a [SHIP] Founder Inbox card in mode: observe, and exits 0 in mode: auto only when policy, exact-SHA receipt, and --ci-green all pass. |
 | `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--days N\|--weeks N\|--window DUR\|today\|yesterday] [--by day\|week] [--since ISO] [--until ISO] [--scope autopilot\|all] [--details] [--markdown\|--json] [--offline]` | Measure issue pool, taken rate, PRs, merge conversion, in-review backlog, regressions, and run outcomes across daily or weekly windows for any timezone and day boundary. |
 <!-- END GENERATED: cli-commands:autopilot -->
 

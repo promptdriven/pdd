@@ -6,6 +6,7 @@
 mod ai_lint;
 mod authoring;
 mod autopilot;
+pub(crate) mod autopilot_gates;
 mod ecosystem;
 mod jit;
 pub mod readonly_agent;

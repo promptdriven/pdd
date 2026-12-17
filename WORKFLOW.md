@@ -78,7 +78,7 @@ Autopilot reads this file only from `origin/main`. Invoke `/autopilot` (`$autopi
 
 ## How to verify a change here
 
-- Product rules: `AGENTS.md` and `CONTRIBUTING.md`. Change the owning prompt before the code.
+- Product rules: `AGENTS.md`, `CONTRIBUTING.md`, and `.pdd/autopilot/decisions.md`. Change the owning prompt before the code.
 - Find the owning prompt in this order:
   1. `pdd owner <path>`.
   2. A `// Prompt:` header at the top of the file.
@@ -88,11 +88,12 @@ Autopilot reads this file only from `origin/main`. Invoke `/autopilot` (`$autopi
 - Focused checks on the laptop: `cargo test --locked -p <crate>` and `npm run test:tooling`.
 - Full suite: `npm test`. It is offline and needs no account or model call.
 - Docs: `cargo test -p pdd-cli --test docs`.
-- Live surface: run the built `pdd` binary as a subprocess with the command from the issue.
+- Live surface: reproduce BEFORE -> prove AFTER on the real built `pdd` binary.
+- Safety gates: `pdd autopilot check-policy`, `pdd autopilot verify-receipt --receipt <path>`, and `pdd autopilot ship-check --receipt <path>`.
 
 ## Review
 
-The blind review contract is `REVIEW.md` at the base commit. Its output extends the default shape in the `review-swarm` playbook. The review swarm runs at most `max_repair_rounds + 1` rounds (3 here). Repository triage rules are `.pdd/autopilot/triage.md`.
+The blind review contract is `REVIEW.md` at the base commit. Its output extends the default shape in the `review-and-retro` playbook. The review swarm runs at most `max_repair_rounds + 1` rounds (3 here). Repository triage and product taste rules are `.pdd/autopilot/triage.md` and `.pdd/autopilot/decisions.md`.
 
 ## Public hygiene
 

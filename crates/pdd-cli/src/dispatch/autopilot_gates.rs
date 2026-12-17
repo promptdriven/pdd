@@ -1,0 +1,1385 @@
+// Prompt: prompts/cli/autopilot-gates.prompt.md
+
+//! Stateless offline Autopilot safety gates:
+//! - `pdd autopilot check-policy`
+//! - `pdd autopilot verify-receipt`
+//! - `pdd autopilot ship-check`
+
+use crate::dispatch::RunCliOptions;
+use crate::parser::{OptionValue, ParsedPlan};
+use pdd_infra::git::{git_exec, git_root, git_show, resolve_commit, split_null_tokens};
+use pdd_infra::glob_regex::compile_glob_matcher;
+use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+const MAX_RECEIPT_BYTES: u64 = 1024 * 1024;
+const DEFAULT_BASE_REF: &str = "origin/main";
+const DEFAULT_DIFF_REF: &str = "HEAD";
+const RECEIPT_SCHEMA: &str = "pdd.autopilot.receipt.v1";
+
+const DEFAULT_PROTECTED_PATHS: &[&str] = &[
+    "WORKFLOW.md",
+    "REVIEW.md",
+    ".pdd/autopilot/**",
+    ".github/workflows/**",
+];
+const MANDATORY_PROTECTED_PATHS: &[&str] = &["WORKFLOW.md", "REVIEW.md", ".pdd/autopilot/**"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GateViolation {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl GateViolation {
+    fn new(code: &str, message: impl Into<String>, path: Option<&str>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            path: path.map(String::from),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PolicyInput<'a> {
+    pub base_ref: &'a str,
+    pub diff_ref: &'a str,
+    pub workflow_md: Option<&'a str>,
+    pub triage_md: Option<&'a str>,
+    pub decisions_md: Option<&'a str>,
+    pub changed_files: &'a [String],
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PolicyResult {
+    pub ok: bool,
+    pub mode: String,
+    pub base_ref: String,
+    pub diff_ref: String,
+    pub protected_paths: Vec<String>,
+    pub violations: Vec<GateViolation>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReceiptSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builder_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewed_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReceiptResult {
+    pub ok: bool,
+    pub head_sha: String,
+    pub violations: Vec<GateViolation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<ReceiptSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShipCheckResult {
+    pub ok: bool,
+    pub decision: String,
+    pub code: String,
+    pub mode: String,
+    pub violations: Vec<GateViolation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inbox_card: Option<String>,
+}
+
+fn strip_inline_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single && !in_double && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
+                return raw[..i].trim_end();
+            }
+            _ => {}
+        }
+    }
+    raw.trim_end()
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = strip_inline_comment(raw).trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+struct ParsedWorkflow {
+    mode: String,
+    protected_paths: Vec<String>,
+    violations: Vec<GateViolation>,
+}
+
+fn extract_frontmatter(raw: &str) -> Option<Vec<&str>> {
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut lines = clean.lines();
+    let first = lines.next()?.trim_end_matches('\r').trim();
+    if first != "---" {
+        return None;
+    }
+    let mut body = Vec::new();
+    for line in lines {
+        let trimmed = line.trim_end_matches('\r').trim();
+        if trimmed == "---" || trimmed == "..." {
+            return Some(body);
+        }
+        body.push(line.trim_end_matches('\r'));
+    }
+    None
+}
+
+fn parse_inline_yaml_list(val: &str) -> Result<Vec<String>, ()> {
+    let inner = val
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or(())?
+        .trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in inner.split(',') {
+        let item = unquote_yaml_scalar(part);
+        if item.is_empty() {
+            return Err(());
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn parse_workflow_frontmatter(raw: &str) -> ParsedWorkflow {
+    let mut violations = Vec::new();
+    let Some(lines) = extract_frontmatter(raw) else {
+        violations.push(GateViolation::new(
+            "invalid_workflow_frontmatter",
+            "WORKFLOW.md on base ref must begin with closed YAML frontmatter (`---` ... `---`).",
+            Some("WORKFLOW.md"),
+        ));
+        return ParsedWorkflow {
+            mode: "observe".to_string(),
+            protected_paths: DEFAULT_PROTECTED_PATHS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            violations,
+        };
+    };
+
+    let mut mode = "observe".to_string();
+    let mut custom_protected: Option<Vec<String>> = None;
+    let mut in_protected_list = false;
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_top_level = !line.starts_with(' ') && !line.starts_with('\t');
+        if is_top_level {
+            in_protected_list = false;
+            if let Some(rest) = line.strip_prefix("mode:") {
+                let val = unquote_yaml_scalar(rest);
+                if val == "observe" || val == "auto" {
+                    mode = val;
+                } else {
+                    violations.push(GateViolation::new(
+                        "invalid_mode",
+                        format!(
+                            "WORKFLOW.md mode \"{val}\" is invalid; expected \"observe\" or \"auto\"."
+                        ),
+                        Some("WORKFLOW.md"),
+                    ));
+                }
+            } else if let Some(rest) = line.strip_prefix("protected_paths:") {
+                let cleaned = strip_inline_comment(rest).trim();
+                if cleaned.is_empty() {
+                    custom_protected = Some(Vec::new());
+                    in_protected_list = true;
+                } else if cleaned.starts_with('[') {
+                    match parse_inline_yaml_list(cleaned) {
+                        Ok(items) => custom_protected = Some(items),
+                        Err(()) => violations.push(GateViolation::new(
+                            "invalid_protected_paths",
+                            "WORKFLOW.md protected_paths inline list is malformed.",
+                            Some("WORKFLOW.md"),
+                        )),
+                    }
+                } else {
+                    violations.push(GateViolation::new(
+                        "invalid_protected_paths",
+                        "WORKFLOW.md protected_paths must be a YAML list of glob strings.",
+                        Some("WORKFLOW.md"),
+                    ));
+                }
+            }
+        } else if in_protected_list {
+            if let Some(item_raw) = trimmed.strip_prefix('-') {
+                let item = unquote_yaml_scalar(item_raw);
+                if item.is_empty() {
+                    violations.push(GateViolation::new(
+                        "invalid_protected_paths",
+                        "WORKFLOW.md protected_paths contains an empty entry.",
+                        Some("WORKFLOW.md"),
+                    ));
+                } else if let Some(list) = custom_protected.as_mut() {
+                    list.push(item);
+                }
+            } else {
+                violations.push(GateViolation::new(
+                    "invalid_protected_paths",
+                    format!("Malformed protected_paths list item in WORKFLOW.md: \"{trimmed}\"."),
+                    Some("WORKFLOW.md"),
+                ));
+            }
+        }
+    }
+
+    let mut effective = Vec::new();
+    let mut seen = BTreeSet::new();
+    let source_paths: Vec<String> = match custom_protected {
+        Some(items) => items,
+        None => DEFAULT_PROTECTED_PATHS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    };
+    for p in source_paths
+        .into_iter()
+        .chain(MANDATORY_PROTECTED_PATHS.iter().map(|s| (*s).to_string()))
+    {
+        if seen.insert(p.clone()) {
+            effective.push(p);
+        }
+    }
+
+    ParsedWorkflow {
+        mode,
+        protected_paths: effective,
+        violations,
+    }
+}
+
+fn contains_whole_token_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.to_ascii_lowercase();
+    let n = needle.to_ascii_lowercase();
+    let hb = h.as_bytes();
+    let mut start = 0usize;
+    while let Some(pos) = h[start..].find(&n) {
+        let abs = start + pos;
+        let end = abs + n.len();
+        let before_ok = abs == 0 || !is_token_char(hb[abs - 1]);
+        let after_ok = end == hb.len() || !is_token_char(hb[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
+    let mut violations = Vec::new();
+    let (mode, protected_paths) = match input.workflow_md {
+        Some(raw) => {
+            let parsed = parse_workflow_frontmatter(raw);
+            violations.extend(parsed.violations);
+            (parsed.mode, parsed.protected_paths)
+        }
+        None => (
+            "observe".to_string(),
+            DEFAULT_PROTECTED_PATHS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        ),
+    };
+
+    if let Some(triage) = input.triage_md {
+        if contains_whole_token_ci(triage, "needs-beef") {
+            violations.push(GateViolation::new(
+                "retired_triage_label",
+                "Base .pdd/autopilot/triage.md references retired label `needs-beef`.",
+                Some(".pdd/autopilot/triage.md"),
+            ));
+        }
+    }
+
+    if let Some(decisions) = input.decisions_md {
+        if decisions.trim().is_empty() {
+            violations.push(GateViolation::new(
+                "empty_decisions_file",
+                "Base .pdd/autopilot/decisions.md exists but is empty.",
+                Some(".pdd/autopilot/decisions.md"),
+            ));
+        }
+    }
+
+    let mut matchers = Vec::new();
+    for pat in &protected_paths {
+        match compile_glob_matcher(pat) {
+            Some(m) => matchers.push(m),
+            None => violations.push(GateViolation::new(
+                "invalid_protected_paths",
+                format!("Invalid protected_paths glob \"{pat}\" in WORKFLOW.md."),
+                Some("WORKFLOW.md"),
+            )),
+        }
+    }
+
+    for file in input.changed_files {
+        if let Some(m) = matchers.iter().find(|m| m.matches(file)) {
+            violations.push(GateViolation::new(
+                "protected_path_modified",
+                format!(
+                    "Changed file \"{file}\" matches base protected path \"{}\".",
+                    m.raw()
+                ),
+                Some(file.as_str()),
+            ));
+        }
+    }
+
+    PolicyResult {
+        ok: violations.is_empty(),
+        mode,
+        base_ref: input.base_ref.to_string(),
+        diff_ref: input.diff_ref.to_string(),
+        protected_paths,
+        violations,
+    }
+}
+
+fn non_empty_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn verify_receipt(receipt: &Value, expected_head_sha: &str) -> ReceiptResult {
+    let expected = expected_head_sha.trim();
+    let mut violations = Vec::new();
+    if expected.is_empty() {
+        violations.push(GateViolation::new(
+            "missing_head_sha",
+            "Expected head SHA is empty.",
+            None,
+        ));
+    }
+
+    let Some(root) = receipt.as_object() else {
+        violations.push(GateViolation::new(
+            "invalid_schema",
+            "Receipt must be a JSON object.",
+            None,
+        ));
+        return ReceiptResult {
+            ok: false,
+            head_sha: expected.to_string(),
+            violations,
+            summary: None,
+        };
+    };
+
+    if non_empty_str(root, "schema") != Some(RECEIPT_SCHEMA) {
+        violations.push(GateViolation::new(
+            "invalid_schema",
+            format!("Receipt schema must be \"{RECEIPT_SCHEMA}\"."),
+            None,
+        ));
+    }
+
+    match non_empty_str(root, "head_sha") {
+        None => violations.push(GateViolation::new(
+            "missing_head_sha",
+            "Receipt is missing non-empty `head_sha`.",
+            None,
+        )),
+        Some(actual) if !expected.is_empty() && !actual.eq_ignore_ascii_case(expected) => {
+            violations.push(GateViolation::new(
+                "stale_head_sha",
+                format!("Receipt head_sha \"{actual}\" does not match expected \"{expected}\"."),
+                None,
+            ));
+        }
+        Some(_) => {}
+    }
+
+    verify_repro_before(root.get("repro_before"), &mut violations);
+    verify_live_after(root.get("live_after"), &mut violations);
+    let review_summary = verify_blind_review(root.get("blind_review"), expected, &mut violations);
+
+    let summary = ReceiptSummary {
+        issue: non_empty_str(root, "issue").map(String::from),
+        pr: non_empty_str(root, "pr").map(String::from),
+        title: non_empty_str(root, "title").map(String::from),
+        builder_family: review_summary.0,
+        reviewer_family: review_summary.1,
+        reviewed_sha: review_summary.2,
+    };
+
+    ReceiptResult {
+        ok: violations.is_empty(),
+        head_sha: expected.to_string(),
+        violations,
+        summary: Some(summary),
+    }
+}
+
+fn verify_repro_before(val: Option<&Value>, violations: &mut Vec<GateViolation>) {
+    let Some(obj) = val.and_then(Value::as_object) else {
+        violations.push(GateViolation::new(
+            "invalid_repro_before",
+            "Receipt is missing `repro_before` object.",
+            None,
+        ));
+        return;
+    };
+    match non_empty_str(obj, "status") {
+        Some("reproduced") => {
+            if non_empty_str(obj, "command").is_none()
+                || non_empty_str(obj, "observed_failure").is_none()
+            {
+                violations.push(GateViolation::new(
+                    "invalid_repro_before",
+                    "`repro_before` with status \"reproduced\" requires non-empty `command` and `observed_failure`.",
+                    None,
+                ));
+            }
+        }
+        Some("new_feature") | Some("credential_escalation") => {
+            if non_empty_str(obj, "reason").is_none() {
+                violations.push(GateViolation::new(
+                    "invalid_repro_before",
+                    "`repro_before` with status \"new_feature\" or \"credential_escalation\" requires non-empty `reason`.",
+                    None,
+                ));
+            }
+        }
+        _ => violations.push(GateViolation::new(
+            "invalid_repro_before",
+            "`repro_before.status` must be \"reproduced\", \"new_feature\", or \"credential_escalation\".",
+            None,
+        )),
+    }
+}
+
+fn verify_live_after(val: Option<&Value>, violations: &mut Vec<GateViolation>) {
+    let Some(obj) = val.and_then(Value::as_object) else {
+        violations.push(GateViolation::new(
+            "invalid_live_after",
+            "Receipt is missing `live_after` object.",
+            None,
+        ));
+        return;
+    };
+    if obj.get("mocked_only").and_then(Value::as_bool) == Some(true) {
+        violations.push(GateViolation::new(
+            "mocked_only_proof",
+            "`live_after.mocked_only` is true; real-surface verification is required.",
+            None,
+        ));
+    }
+    let Some(commands) = obj.get("commands").and_then(Value::as_array) else {
+        violations.push(GateViolation::new(
+            "invalid_live_after",
+            "`live_after.commands` must be a non-empty array of verified commands.",
+            None,
+        ));
+        return;
+    };
+    if commands.is_empty() {
+        violations.push(GateViolation::new(
+            "invalid_live_after",
+            "`live_after.commands` must include at least one passing live command.",
+            None,
+        ));
+        return;
+    }
+    for (idx, item) in commands.iter().enumerate() {
+        let Some(cmd_obj) = item.as_object() else {
+            violations.push(GateViolation::new(
+                "invalid_live_after",
+                format!("`live_after.commands[{idx}]` must be an object."),
+                None,
+            ));
+            continue;
+        };
+        let exit_ok = cmd_obj.get("exit_code").and_then(Value::as_i64) == Some(0);
+        if non_empty_str(cmd_obj, "command").is_none()
+            || !exit_ok
+            || non_empty_str(cmd_obj, "observed_output").is_none()
+        {
+            violations.push(GateViolation::new(
+                "invalid_live_after",
+                format!(
+                    "`live_after.commands[{idx}]` requires non-empty `command`, `exit_code: 0`, and non-empty `observed_output`."
+                ),
+                None,
+            ));
+        }
+    }
+}
+
+fn verify_blind_review(
+    val: Option<&Value>,
+    expected_head_sha: &str,
+    violations: &mut Vec<GateViolation>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(obj) = val.and_then(Value::as_object) else {
+        violations.push(GateViolation::new(
+            "review_not_ship",
+            "Receipt is missing `blind_review` object.",
+            None,
+        ));
+        return (None, None, None);
+    };
+
+    if non_empty_str(obj, "verdict") != Some("SHIP") {
+        violations.push(GateViolation::new(
+            "review_not_ship",
+            "`blind_review.verdict` must be \"SHIP\".",
+            None,
+        ));
+    }
+
+    let p0 = obj.get("p0").and_then(Value::as_i64);
+    let p1 = obj.get("p1").and_then(Value::as_i64);
+    if p0 != Some(0) || p1 != Some(0) {
+        violations.push(GateViolation::new(
+            "blocking_findings",
+            format!(
+                "`blind_review` must report p0 == 0 and p1 == 0 (got p0={:?}, p1={:?}).",
+                p0, p1
+            ),
+            None,
+        ));
+    }
+
+    let reviewed_sha = non_empty_str(obj, "reviewed_sha").map(String::from);
+    match reviewed_sha.as_deref() {
+        None => violations.push(GateViolation::new(
+            "stale_review_sha",
+            "`blind_review.reviewed_sha` is missing or empty.",
+            None,
+        )),
+        Some(sha)
+            if !expected_head_sha.is_empty() && !sha.eq_ignore_ascii_case(expected_head_sha) =>
+        {
+            violations.push(GateViolation::new(
+                "stale_review_sha",
+                format!(
+                    "`blind_review.reviewed_sha` \"{sha}\" does not match expected \"{expected_head_sha}\"."
+                ),
+                None,
+            ));
+        }
+        Some(_) => {}
+    }
+
+    let builder_session = non_empty_str(obj, "builder_session");
+    let reviewer_session = non_empty_str(obj, "reviewer_session");
+    match (builder_session, reviewer_session) {
+        (Some(b), Some(r)) if b.eq_ignore_ascii_case(r) => violations.push(GateViolation::new(
+            "self_review_forbidden",
+            "Builder and reviewer sessions match; builder cannot self-approve.",
+            None,
+        )),
+        (Some(_), Some(_)) => {}
+        _ => violations.push(GateViolation::new(
+            "missing_review_session",
+            "`blind_review` requires non-empty `builder_session` and `reviewer_session`.",
+            None,
+        )),
+    }
+
+    let builder_family = non_empty_str(obj, "builder_family").map(String::from);
+    let reviewer_family = non_empty_str(obj, "reviewer_family").map(String::from);
+    match (builder_family.as_deref(), reviewer_family.as_deref()) {
+        (Some(b), Some(r)) if b.eq_ignore_ascii_case(r) => violations.push(GateViolation::new(
+            "same_family_review",
+            format!(
+                "Builder family \"{b}\" and reviewer family \"{r}\" match; cross-family blind review is required."
+            ),
+            None,
+        )),
+        (Some(_), Some(_)) => {}
+        _ => violations.push(GateViolation::new(
+            "missing_model_family",
+            "`blind_review` requires non-empty `builder_family` and `reviewer_family`.",
+            None,
+        )),
+    }
+
+    (builder_family, reviewer_family, reviewed_sha)
+}
+
+fn format_ship_inbox_card(receipt: &ReceiptResult, ci_green: bool) -> String {
+    let summary = receipt.summary.as_ref();
+    let mut header_parts = Vec::new();
+    if let Some(issue) = summary.and_then(|s| s.issue.as_deref()) {
+        header_parts.push(issue.to_string());
+    }
+    if let Some(pr) = summary.and_then(|s| s.pr.as_deref()) {
+        header_parts.push(format!("PR {pr}"));
+    }
+    if let Some(title) = summary.and_then(|s| s.title.as_deref()) {
+        header_parts.push(title.to_string());
+    }
+    let subject = if header_parts.is_empty() {
+        format!("commit {}", receipt.head_sha)
+    } else {
+        header_parts.join(" — ")
+    };
+    let families = match (
+        summary.and_then(|s| s.builder_family.as_deref()),
+        summary.and_then(|s| s.reviewer_family.as_deref()),
+    ) {
+        (Some(b), Some(r)) => format!("{b} -> {r}"),
+        _ => "cross-family".to_string(),
+    };
+    let ci_label = if ci_green { "green" } else { "pending" };
+    format!(
+        "[SHIP] {subject}\n\
+         - Head SHA: {}\n\
+         - Mode: observe (human merge required)\n\
+         - Policy: clean | Live proof: verified | Blind review: SHIP (0 P0, 0 P1; {families})\n\
+         - CI: {ci_label}\n\
+         - Action: merge when ready (`gh pr merge`)",
+        receipt.head_sha
+    )
+}
+
+pub fn ship_check(
+    policy: &PolicyResult,
+    receipt: &ReceiptResult,
+    ci_green: bool,
+) -> ShipCheckResult {
+    let mut violations = Vec::new();
+    violations.extend(policy.violations.iter().cloned());
+    violations.extend(receipt.violations.iter().cloned());
+
+    if !policy.ok || !receipt.ok {
+        return ShipCheckResult {
+            ok: false,
+            decision: "blocked".to_string(),
+            code: "gate_failed".to_string(),
+            mode: policy.mode.clone(),
+            violations,
+            inbox_card: None,
+        };
+    }
+
+    if policy.mode == "observe" {
+        return ShipCheckResult {
+            ok: false,
+            decision: "inbox_only".to_string(),
+            code: "observe_mode_inbox_only".to_string(),
+            mode: policy.mode.clone(),
+            violations,
+            inbox_card: Some(format_ship_inbox_card(receipt, ci_green)),
+        };
+    }
+
+    if !ci_green {
+        violations.push(GateViolation::new(
+            "ci_not_green",
+            "Required CI checks are not green (`--ci-green` was not set).",
+            None,
+        ));
+        return ShipCheckResult {
+            ok: false,
+            decision: "blocked".to_string(),
+            code: "gate_failed".to_string(),
+            mode: policy.mode.clone(),
+            violations,
+            inbox_card: None,
+        };
+    }
+
+    ShipCheckResult {
+        ok: true,
+        decision: "ship".to_string(),
+        code: "ship_approved".to_string(),
+        mode: policy.mode.clone(),
+        violations,
+        inbox_card: None,
+    }
+}
+
+fn git_show_optional(
+    root: &Path,
+    commit_sha: &str,
+    rel_path: &str,
+) -> Result<Option<String>, String> {
+    let spec = format!("{commit_sha}:{rel_path}");
+    let exists = git_exec(root, &["cat-file", "-e", &spec]);
+    if !exists.ok() {
+        return Ok(None);
+    }
+    git_show(root, &spec).map(Some)
+}
+
+fn evaluate_policy_from_git(
+    cwd: &Path,
+    base_ref: &str,
+    diff_ref: &str,
+) -> (PolicyResult, Option<String>, Option<String>) {
+    let Some(root) = git_root(cwd) else {
+        return (
+            PolicyResult {
+                ok: false,
+                mode: "observe".to_string(),
+                base_ref: base_ref.to_string(),
+                diff_ref: diff_ref.to_string(),
+                protected_paths: Vec::new(),
+                violations: vec![GateViolation::new(
+                    "not_git_repo",
+                    "pdd autopilot check-policy must run inside a Git repository.",
+                    None,
+                )],
+            },
+            None,
+            None,
+        );
+    };
+
+    let Some(base_sha) = resolve_commit(&root, base_ref) else {
+        return (
+            PolicyResult {
+                ok: false,
+                mode: "observe".to_string(),
+                base_ref: base_ref.to_string(),
+                diff_ref: diff_ref.to_string(),
+                protected_paths: Vec::new(),
+                violations: vec![GateViolation::new(
+                    "invalid_base_ref",
+                    format!("Cannot resolve base ref \"{base_ref}\". Pass --base <ref>."),
+                    None,
+                )],
+            },
+            None,
+            None,
+        );
+    };
+
+    let Some(diff_sha) = resolve_commit(&root, diff_ref) else {
+        return (
+            PolicyResult {
+                ok: false,
+                mode: "observe".to_string(),
+                base_ref: base_ref.to_string(),
+                diff_ref: diff_ref.to_string(),
+                protected_paths: Vec::new(),
+                violations: vec![GateViolation::new(
+                    "invalid_diff_ref",
+                    format!("Cannot resolve diff ref \"{diff_ref}\". Pass --diff-ref <ref>."),
+                    None,
+                )],
+            },
+            Some(base_sha),
+            None,
+        );
+    };
+
+    let workflow_md = match git_show_optional(&root, &base_sha, "WORKFLOW.md") {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                PolicyResult {
+                    ok: false,
+                    mode: "observe".to_string(),
+                    base_ref: base_ref.to_string(),
+                    diff_ref: diff_ref.to_string(),
+                    protected_paths: Vec::new(),
+                    violations: vec![GateViolation::new(
+                        "git_read_failed",
+                        format!("Failed reading {base_ref}:WORKFLOW.md: {e}"),
+                        Some("WORKFLOW.md"),
+                    )],
+                },
+                Some(base_sha),
+                Some(diff_sha),
+            );
+        }
+    };
+    let triage_md = match git_show_optional(&root, &base_sha, ".pdd/autopilot/triage.md") {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                PolicyResult {
+                    ok: false,
+                    mode: "observe".to_string(),
+                    base_ref: base_ref.to_string(),
+                    diff_ref: diff_ref.to_string(),
+                    protected_paths: Vec::new(),
+                    violations: vec![GateViolation::new(
+                        "git_read_failed",
+                        format!("Failed reading {base_ref}:.pdd/autopilot/triage.md: {e}"),
+                        Some(".pdd/autopilot/triage.md"),
+                    )],
+                },
+                Some(base_sha),
+                Some(diff_sha),
+            );
+        }
+    };
+    let decisions_md = match git_show_optional(&root, &base_sha, ".pdd/autopilot/decisions.md") {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                PolicyResult {
+                    ok: false,
+                    mode: "observe".to_string(),
+                    base_ref: base_ref.to_string(),
+                    diff_ref: diff_ref.to_string(),
+                    protected_paths: Vec::new(),
+                    violations: vec![GateViolation::new(
+                        "git_read_failed",
+                        format!("Failed reading {base_ref}:.pdd/autopilot/decisions.md: {e}"),
+                        Some(".pdd/autopilot/decisions.md"),
+                    )],
+                },
+                Some(base_sha),
+                Some(diff_sha),
+            );
+        }
+    };
+
+    let range = format!("{base_sha}...{diff_sha}");
+    let diff_out = git_exec(
+        &root,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &range,
+        ],
+    );
+    if !diff_out.ok() {
+        return (
+            PolicyResult {
+                ok: false,
+                mode: "observe".to_string(),
+                base_ref: base_ref.to_string(),
+                diff_ref: diff_ref.to_string(),
+                protected_paths: Vec::new(),
+                violations: vec![GateViolation::new(
+                    "git_diff_failed",
+                    format!(
+                        "Failed running git diff {base_ref}...{diff_ref}: {}",
+                        diff_out.stderr_utf8().trim()
+                    ),
+                    None,
+                )],
+            },
+            Some(base_sha),
+            Some(diff_sha),
+        );
+    }
+
+    let changed_files: Vec<String> = split_null_tokens(&diff_out.stdout_utf8())
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let result = check_policy(&PolicyInput {
+        base_ref,
+        diff_ref,
+        workflow_md: workflow_md.as_deref(),
+        triage_md: triage_md.as_deref(),
+        decisions_md: decisions_md.as_deref(),
+        changed_files: &changed_files,
+    });
+    (result, Some(base_sha), Some(diff_sha))
+}
+
+fn load_and_verify_receipt(
+    cwd: &Path,
+    receipt_path_raw: &str,
+    head_sha_opt: Option<&str>,
+) -> ReceiptResult {
+    let expected_sha = match head_sha_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => match git_root(cwd).and_then(|r| resolve_commit(&r, "HEAD")) {
+            Some(s) => s,
+            None => {
+                return ReceiptResult {
+                    ok: false,
+                    head_sha: String::new(),
+                    violations: vec![GateViolation::new(
+                        "missing_head_sha",
+                        "Cannot resolve HEAD commit SHA; pass --head-sha <sha>.",
+                        None,
+                    )],
+                    summary: None,
+                };
+            }
+        },
+    };
+
+    let path = {
+        let p = Path::new(receipt_path_raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        }
+    };
+    let meta = match fs::metadata(&path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => {
+            return ReceiptResult {
+                ok: false,
+                head_sha: expected_sha,
+                violations: vec![GateViolation::new(
+                    "receipt_unreadable",
+                    format!("Receipt path \"{receipt_path_raw}\" is not a regular file."),
+                    Some(receipt_path_raw),
+                )],
+                summary: None,
+            };
+        }
+        Err(e) => {
+            return ReceiptResult {
+                ok: false,
+                head_sha: expected_sha,
+                violations: vec![GateViolation::new(
+                    "receipt_unreadable",
+                    format!("Cannot read receipt \"{receipt_path_raw}\": {e}"),
+                    Some(receipt_path_raw),
+                )],
+                summary: None,
+            };
+        }
+    };
+    if meta.len() > MAX_RECEIPT_BYTES {
+        return ReceiptResult {
+            ok: false,
+            head_sha: expected_sha,
+            violations: vec![GateViolation::new(
+                "receipt_unreadable",
+                format!("Receipt \"{receipt_path_raw}\" exceeds 1 MiB limit."),
+                Some(receipt_path_raw),
+            )],
+            summary: None,
+        };
+    }
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            return ReceiptResult {
+                ok: false,
+                head_sha: expected_sha,
+                violations: vec![GateViolation::new(
+                    "receipt_unreadable",
+                    format!("Cannot read receipt \"{receipt_path_raw}\": {e}"),
+                    Some(receipt_path_raw),
+                )],
+                summary: None,
+            };
+        }
+    };
+    let parsed: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return ReceiptResult {
+                ok: false,
+                head_sha: expected_sha,
+                violations: vec![GateViolation::new(
+                    "invalid_receipt_json",
+                    format!("Receipt \"{receipt_path_raw}\" is not valid JSON: {e}"),
+                    Some(receipt_path_raw),
+                )],
+                summary: None,
+            };
+        }
+    };
+    verify_receipt(&parsed, &expected_sha)
+}
+
+fn write_json(payload: &Value) {
+    let text = serde_json::to_string_pretty(payload).unwrap_or_else(|_| "{}".to_string());
+    let _ = write_stdout_epipe_safe(&format!("{text}\n"));
+}
+
+fn write_violations_text(header: &str, violations: &[GateViolation]) {
+    let mut out = format!("{header}\n");
+    for v in violations {
+        match v.path.as_deref() {
+            Some(p) => out.push_str(&format!("  - [{}] ({p}) {}\n", v.code, v.message)),
+            None => out.push_str(&format!("  - [{}] {}\n", v.code, v.message)),
+        }
+    }
+    let _ = write_stdout_epipe_safe(&out);
+}
+
+pub(crate) fn run_check_policy(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let as_json = plan.options.get("--json").is_some_and(OptionValue::is_flag);
+    let base_ref = plan
+        .options
+        .get("--base")
+        .and_then(OptionValue::as_str)
+        .unwrap_or(DEFAULT_BASE_REF);
+    let diff_ref = plan
+        .options
+        .get("--diff-ref")
+        .and_then(OptionValue::as_str)
+        .unwrap_or(DEFAULT_DIFF_REF);
+
+    let (result, base_sha, diff_sha) = evaluate_policy_from_git(opts.cwd, base_ref, diff_ref);
+    if as_json {
+        write_json(&json!({
+            "schema_version": "pdd.autopilot-policy.v1",
+            "ok": result.ok,
+            "mode": result.mode,
+            "base_ref": result.base_ref,
+            "diff_ref": result.diff_ref,
+            "base_sha": base_sha,
+            "diff_sha": diff_sha,
+            "protected_paths": result.protected_paths,
+            "violations": result.violations,
+        }));
+    } else if result.ok {
+        let _ = write_stdout_epipe_safe(&format!(
+            "Policy check PASS (mode: {}, base: {}, diff: {}).\n",
+            result.mode, result.base_ref, result.diff_ref
+        ));
+    } else {
+        write_violations_text(
+            &format!(
+                "Policy check FAIL (mode: {}, base: {}, diff: {}):",
+                result.mode, result.base_ref, result.diff_ref
+            ),
+            &result.violations,
+        );
+    }
+    if result.ok {
+        0
+    } else {
+        1
+    }
+}
+
+pub(crate) fn run_verify_receipt(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let as_json = plan.options.get("--json").is_some_and(OptionValue::is_flag);
+    let Some(receipt_path) = plan.options.get("--receipt").and_then(OptionValue::as_str) else {
+        write_stderr_safe(
+            "Missing required option --receipt <path> for pdd autopilot verify-receipt. Run pdd autopilot verify-receipt --help.\n",
+        );
+        return 2;
+    };
+    let head_sha_opt = plan.options.get("--head-sha").and_then(OptionValue::as_str);
+
+    let result = load_and_verify_receipt(opts.cwd, receipt_path, head_sha_opt);
+    if as_json {
+        write_json(&json!({
+            "schema_version": "pdd.autopilot-receipt-check.v1",
+            "ok": result.ok,
+            "head_sha": result.head_sha,
+            "summary": result.summary,
+            "violations": result.violations,
+        }));
+    } else if result.ok {
+        let _ = write_stdout_epipe_safe(&format!(
+            "Receipt verified for commit {}.\n",
+            result.head_sha
+        ));
+    } else {
+        write_violations_text(
+            &format!("Receipt verification FAIL (head_sha: {}):", result.head_sha),
+            &result.violations,
+        );
+    }
+    if result.ok {
+        0
+    } else {
+        1
+    }
+}
+
+pub(crate) fn run_ship_check(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let as_json = plan.options.get("--json").is_some_and(OptionValue::is_flag);
+    let Some(receipt_path) = plan.options.get("--receipt").and_then(OptionValue::as_str) else {
+        write_stderr_safe(
+            "Missing required option --receipt <path> for pdd autopilot ship-check. Run pdd autopilot ship-check --help.\n",
+        );
+        return 2;
+    };
+    let base_ref = plan
+        .options
+        .get("--base")
+        .and_then(OptionValue::as_str)
+        .unwrap_or(DEFAULT_BASE_REF);
+    let diff_ref = plan
+        .options
+        .get("--diff-ref")
+        .and_then(OptionValue::as_str)
+        .unwrap_or(DEFAULT_DIFF_REF);
+    let ci_green = plan
+        .options
+        .get("--ci-green")
+        .is_some_and(OptionValue::is_flag);
+    let head_sha_override = plan.options.get("--head-sha").and_then(OptionValue::as_str);
+
+    let (policy, base_sha, diff_sha) = evaluate_policy_from_git(opts.cwd, base_ref, diff_ref);
+    let effective_head_sha = head_sha_override.or(diff_sha.as_deref());
+    let receipt = load_and_verify_receipt(opts.cwd, receipt_path, effective_head_sha);
+    let result = ship_check(&policy, &receipt, ci_green);
+
+    if as_json {
+        write_json(&json!({
+            "schema_version": "pdd.autopilot-ship-check.v1",
+            "ok": result.ok,
+            "decision": result.decision,
+            "code": result.code,
+            "mode": result.mode,
+            "base_ref": policy.base_ref,
+            "diff_ref": policy.diff_ref,
+            "base_sha": base_sha,
+            "head_sha": receipt.head_sha,
+            "ci_green": ci_green,
+            "violations": result.violations,
+            "inbox_card": result.inbox_card,
+        }));
+    } else if result.ok {
+        let _ = write_stdout_epipe_safe(&format!(
+            "SHIP APPROVED ({}) for {} in mode: {}.\n",
+            result.code, receipt.head_sha, result.mode
+        ));
+    } else if result.code == "observe_mode_inbox_only" {
+        let card = result.inbox_card.as_deref().unwrap_or("");
+        let _ = write_stdout_epipe_safe(&format!(
+            "Auto-merge refused ({}). Hand off via Founder Inbox:\n\n{card}\n",
+            result.code
+        ));
+    } else {
+        write_violations_text(
+            &format!("SHIP BLOCKED ({}, mode: {}):", result.code, result.mode),
+            &result.violations,
+        );
+    }
+
+    if result.ok {
+        0
+    } else {
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_receipt(sha: &str) -> Value {
+        json!({
+            "schema": "pdd.autopilot.receipt.v1",
+            "head_sha": sha,
+            "issue": "#4209",
+            "pr": "#4210",
+            "title": "Autopilot safety gates",
+            "repro_before": {
+                "status": "reproduced",
+                "command": "pdd autopilot check-policy",
+                "observed_failure": "retired_triage_label"
+            },
+            "live_after": {
+                "mocked_only": false,
+                "commands": [
+                    {
+                        "surface": "cli",
+                        "command": "pdd autopilot check-policy --json",
+                        "exit_code": 0,
+                        "observed_output": "{\"ok\":true}"
+                    }
+                ]
+            },
+            "blind_review": {
+                "verdict": "SHIP",
+                "p0": 0,
+                "p1": 0,
+                "reviewed_sha": sha,
+                "builder_family": "google",
+                "reviewer_family": "anthropic",
+                "builder_session": "worker-1",
+                "reviewer_session": "reviewer-1"
+            }
+        })
+    }
+
+    #[test]
+    fn check_policy_passes_clean_and_catches_drift_and_protected_edits() {
+        let clean = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some("---\nmode: observe\nprotected_paths:\n  - .github/**\n---\n# W\n"),
+            triage_md: Some("# Triage\nClassify into ready or needs-person.\n"),
+            decisions_md: Some("# Decisions\n1. Fold flags.\n"),
+            changed_files: &["src/lib.rs".to_string()],
+        });
+        assert!(clean.ok);
+        assert_eq!(clean.mode, "observe");
+        assert!(clean.protected_paths.contains(&"WORKFLOW.md".to_string()));
+        assert!(clean
+            .protected_paths
+            .contains(&".pdd/autopilot/**".to_string()));
+
+        let bad = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some("---\nmode: auto\nprotected_paths: []\n---\n"),
+            triage_md: Some("## Belongs here (`ready` or `needs-beef`)\n"),
+            decisions_md: Some("   \n"),
+            changed_files: &[
+                "WORKFLOW.md".to_string(),
+                ".pdd/autopilot/triage.md".to_string(),
+            ],
+        });
+        assert!(!bad.ok);
+        let codes: Vec<&str> = bad.violations.iter().map(|v| v.code.as_str()).collect();
+        assert!(codes.contains(&"retired_triage_label"));
+        assert!(codes.contains(&"empty_decisions_file"));
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "protected_path_modified")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn check_policy_fails_closed_on_malformed_frontmatter_or_mode() {
+        let bad_mode = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some("---\nmode: yolo\n---\n"),
+            triage_md: None,
+            decisions_md: None,
+            changed_files: &[],
+        });
+        assert!(!bad_mode.ok);
+        assert_eq!(bad_mode.violations[0].code, "invalid_mode");
+
+        let unclosed = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some("---\nmode: auto\n"),
+            triage_md: None,
+            decisions_md: None,
+            changed_files: &[],
+        });
+        assert!(!unclosed.ok);
+        assert_eq!(unclosed.violations[0].code, "invalid_workflow_frontmatter");
+    }
+
+    #[test]
+    fn verify_receipt_enforces_exact_sha_live_proof_and_independent_review() {
+        let ok = verify_receipt(&valid_receipt("abc1234"), "abc1234");
+        assert!(ok.ok, "{:?}", ok.violations);
+
+        let stale = verify_receipt(&valid_receipt("old9999"), "abc1234");
+        assert!(!stale.ok);
+        assert!(stale.violations.iter().any(|v| v.code == "stale_head_sha"));
+        assert!(stale
+            .violations
+            .iter()
+            .any(|v| v.code == "stale_review_sha"));
+
+        let mut self_rev = valid_receipt("abc1234");
+        self_rev["blind_review"]["reviewer_session"] = json!("worker-1");
+        self_rev["blind_review"]["reviewer_family"] = json!("google");
+        self_rev["blind_review"]["p1"] = json!(1);
+        let bad = verify_receipt(&self_rev, "abc1234");
+        assert!(!bad.ok);
+        let codes: Vec<&str> = bad.violations.iter().map(|v| v.code.as_str()).collect();
+        assert!(codes.contains(&"self_review_forbidden"));
+        assert!(codes.contains(&"same_family_review"));
+        assert!(codes.contains(&"blocking_findings"));
+
+        let mut mocked = valid_receipt("abc1234");
+        mocked["live_after"]["mocked_only"] = json!(true);
+        let mocked_res = verify_receipt(&mocked, "abc1234");
+        assert!(!mocked_res.ok);
+        assert!(mocked_res
+            .violations
+            .iter()
+            .any(|v| v.code == "mocked_only_proof"));
+    }
+
+    #[test]
+    fn ship_check_refuses_observe_and_requires_ci_in_auto() {
+        let observe_policy = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some("---\nmode: observe\n---\n"),
+            triage_md: None,
+            decisions_md: None,
+            changed_files: &["src/app.rs".to_string()],
+        });
+        let receipt = verify_receipt(&valid_receipt("abc1234"), "abc1234");
+
+        let obs = ship_check(&observe_policy, &receipt, true);
+        assert!(!obs.ok);
+        assert_eq!(obs.decision, "inbox_only");
+        assert_eq!(obs.code, "observe_mode_inbox_only");
+        let card = obs.inbox_card.as_deref().unwrap();
+        assert!(card.starts_with("[SHIP]"));
+        assert!(card.lines().count() <= 10);
+        assert!(card.contains("abc1234"));
+
+        let auto_policy = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some("---\nmode: auto\n---\n"),
+            triage_md: None,
+            decisions_md: None,
+            changed_files: &["src/app.rs".to_string()],
+        });
+        let no_ci = ship_check(&auto_policy, &receipt, false);
+        assert!(!no_ci.ok);
+        assert_eq!(no_ci.code, "gate_failed");
+        assert_eq!(no_ci.violations[0].code, "ci_not_green");
+
+        let approved = ship_check(&auto_policy, &receipt, true);
+        assert!(approved.ok);
+        assert_eq!(approved.decision, "ship");
+        assert_eq!(approved.code, "ship_approved");
+    }
+}

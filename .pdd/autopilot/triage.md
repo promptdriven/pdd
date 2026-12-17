@@ -1,8 +1,8 @@
 # Triage rules for promptdriven/pdd
 
-Autopilot loads this file from `origin/main` and applies it on top of the general classifier. Each rule covers a class of issues, never one issue number.
+Autopilot loads this file from `origin/main` and applies it on top of the general classifier alongside `.pdd/autopilot/decisions.md`. Each rule covers a class of issues, never one issue number.
 
-## Belongs here (`ready` or `needs-beef`)
+## Belongs here (`ready`)
 
 - The `pdd` command line, its help text, and its exit codes (`crates/pdd-cli`, `crates/pdd-core`).
 - `pdd lint`, `pdd prove`, `pdd metrics`, `pdd setup`, `pdd doctor`, `pdd autopilot` (`crates/**`).
@@ -13,7 +13,7 @@ Autopilot loads this file from `origin/main` and applies it on top of the genera
 ## Somewhere else (`cross-repo`)
 
 - How the hosted PDD interpreter runs a prompt, scores a test, or answers a request, when the local client already sends a correct request. Say "hosted runtime" and do not name a private repository.
-- An issue that spans the local client and the hosted runtime is `ready` or `needs-beef` when a PR here fixes the main failure or unblocks users. It is `cross-repo` only when the hosted runtime must change first.
+- An issue that spans the local client and the hosted runtime is `ready` when a PR here fixes the main failure or unblocks users. It is `cross-repo` only when the hosted runtime must change first.
 - Bugs in a third-party agent CLI (Codex, Claude Code, Antigravity, Gemini) or in GitHub itself, when `pdd` passes correct arguments.
 
 ## No pull request can do it (`out-of-scope`)
@@ -24,7 +24,7 @@ Autopilot loads this file from `origin/main` and applies it on top of the genera
 
 ## A person decides (`needs-person`)
 
-- Removing or renaming a public command, flag, exit code, file format, or `WORKFLOW.md` key, or changing its meaning. **Exception:** when a repository owner or maintainer (`authorAssociation` `OWNER`, `MEMBER`, or `COLLABORATOR`) specifies the new contract in the issue body or a comment, the decision is made: classify `ready` or `needs-beef`.
+- Removing or renaming a public command, flag, exit code, file format, or `WORKFLOW.md` key, or changing its meaning. **Exception:** when a repository owner or maintainer (`authorAssociation` `OWNER`, `MEMBER`, or `COLLABORATOR`) specifies the new contract in the issue body or a comment, the decision is made: classify `ready`.
 - Changing what `pdd setup` writes outside the user's skill folders, or any new network call.
 - Release, version, or public release-note decisions.
 
@@ -41,3 +41,4 @@ Autopilot loads this file from `origin/main` and applies it on top of the genera
 | 2026-12-07 | Local client + hosted runtime issues stay here unless the hosted runtime must change first | Live triage trial on 15 open issues |
 | 2026-12-07 | A maintainer-specified contract change is not `needs-person` | Live triage trial on 15 open issues |
 | 2026-12-07 | Search `prompts/` by name before treating a `crates/` file as unowned | Live triage trial on 15 open issues |
+| 2026-12-17 | Use canonical `ready`, `needs-person`, `duplicate`, `cross-repo`, and `out-of-scope` verdicts only | Policy gate schema alignment |

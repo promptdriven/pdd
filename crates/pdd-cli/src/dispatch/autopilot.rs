@@ -2,6 +2,7 @@
 
 //! Dispatch handlers for `pdd autopilot` (skill-first guide) and `pdd metrics ...`.
 
+use crate::dispatch::autopilot_gates::{run_check_policy, run_ship_check, run_verify_receipt};
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
@@ -41,6 +42,13 @@ pub(crate) fn dispatch_metrics(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
 }
 
 pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    match plan.command_id.as_str() {
+        "autopilot.check-policy" => return run_check_policy(plan, opts),
+        "autopilot.verify-receipt" => return run_verify_receipt(plan, opts),
+        "autopilot.ship-check" => return run_ship_check(plan, opts),
+        _ => {}
+    }
+
     let as_json = plan.options.get("--json").is_some_and(OptionValue::is_flag);
     let herdr_detected = find_herdr_binary(opts.env).is_some();
 
@@ -58,7 +66,10 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
             "commands": {
                 "setup": "pdd setup",
                 "install_herdr": "pdd install herdr",
-                "metrics": "pdd metrics --window 24h"
+                "metrics": "pdd metrics --window 24h",
+                "check_policy": "pdd autopilot check-policy [--base REF] [--diff-ref REF] [--json]",
+                "verify_receipt": "pdd autopilot verify-receipt --receipt PATH [--head-sha SHA] [--json]",
+                "ship_check": "pdd autopilot ship-check --receipt PATH [--base REF] [--diff-ref REF] [--head-sha SHA] [--ci-green] [--json]"
             },
             "docs": "docs/AUTOPILOT.md"
         });
@@ -68,7 +79,7 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
     }
 
     let herdr_status = if herdr_detected {
-        "detected (Mission-Control auto-enabled)"
+        "detected (optional isolated cockpit: --session pdd-autopilot-<repo>)"
     } else {
         "not installed (optional upgrade: pdd install herdr)"
     };
@@ -80,12 +91,17 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
          \x20 • Codex:                             $autopilot\n\
          \n\
          Runners:\n\
-         \x20 • Default: native subagents (zero extra setup)\n\
-         \x20 • Herdr Mission-Control: {herdr_status}\n\
+         \x20 • Default: native subagents (headless structured flow, zero setup)\n\
+         \x20 • Herdr cockpit: {herdr_status}\n\
+         \n\
+         Offline safety gates:\n\
+         \x20 • Base policy & protected paths:  pdd autopilot check-policy\n\
+         \x20 • Exact-SHA proof & review:       pdd autopilot verify-receipt --receipt PATH\n\
+         \x20 • Fail-closed ship decision:      pdd autopilot ship-check --receipt PATH\n\
          \n\
          Setup & live scorecard:\n\
          \x20 • Install or refresh skills:  pdd setup\n\
-         \x20 • Optional Mission-Control:   pdd install herdr\n\
+         \x20 • Optional Herdr cockpit:     pdd install herdr\n\
          \x20 • Live PR metrics scorecard:  pdd metrics --window 24h\n"
     );
     let _ = write_stdout_epipe_safe(&guide);
