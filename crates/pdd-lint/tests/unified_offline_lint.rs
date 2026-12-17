@@ -148,13 +148,14 @@ fn plan_missing_prompt_warns_without_unlisted_nag_or_prose_boundary_scraping() {
 }
 
 mod native_artifact_paths {
-    //! Native-only stale artifact-path lint (#3906).
+    //! Native-only stale artifact-path lint (#3906, #4208).
     //!
-    //! Positive and negative controls for the `native-only-stale-path` rule: only
-    //! explicit, concrete, repository-relative artifact references in
-    //! `kind: native-only` prompts are reported, and existing paths, Markdown
-    //! links, prose, fenced examples, directories, globs, URLs, traversal,
-    //! placeholders and planned/illustrative references stay quiet.
+    //! Positive and negative controls for `native-only-stale-path`: checks ONLY
+    //! explicit repository-artifact declarations in `kind: native-only` prompts
+    //! (`owns:` frontmatter, `Own \`path\`` lines, and non-dependency relative
+    //! Markdown links to repo files). Loose backticked strings in prose or
+    //! tables (generated outputs, browser URLs, API paths, etc.) are never
+    //! scraped or flagged.
 
     use pdd_lint::rules::scope::{resolve_lint_scope, LintScopeRequest};
     use pdd_lint::rules::{lint_repo_project, ProjectLintRequest, ProjectLintResult};
@@ -187,6 +188,12 @@ mod native_artifact_paths {
             if !self.files.iter().any(|file| file == path) {
                 self.files.push(path.to_string());
             }
+        }
+
+        fn write_untracked(&self, path: &str, body: impl AsRef<[u8]>) {
+            let full_path = self.root.path().join(path);
+            fs::create_dir_all(full_path.parent().unwrap()).unwrap();
+            fs::write(full_path, body).unwrap();
         }
 
         fn prompt(&mut self, name: &str, body: impl AsRef<[u8]>) {
@@ -230,7 +237,101 @@ mod native_artifact_paths {
     }
 
     #[test]
-    fn native_only_prompt_reports_deleted_and_renamed_artifacts_only() {
+    fn issue_4208_generated_site_table_has_zero_warnings_and_explicit_refs_are_strict() {
+        let mut repo = Fixture::new();
+        repo.write("docs/source.md", "# Source\n");
+        // Untracked build artifact exists on disk only, never in Git-visible files.
+        repo.write_untracked("site/dist/docs/page.html", "<html>page</html>\n");
+
+        let clean_body = "\
+---
+kind: native-only
+reason: Builds and serves the static documentation site.
+owns:
+  - docs/source.md
+---
+# Docs publisher
+
+Own `docs/source.md`.
+
+Links to [source](../../docs/source.md), [external](https://docs.example.test/docs/page.html),
+[site root](/docs/page.html), and [section](#routes).
+
+## Routes
+
+| Source | Generated file | Browser URL |
+| --- | --- | --- |
+| `docs/source.md` | `site/dist/docs/page.html` | `./docs/page.html` |
+
+Random prose mentioning `src/nonexistent.mjs`, `api/v1/items.json`, and `s3/bucket/out.html` stays quiet.
+";
+        repo.prompt("site-clean", clean_body);
+        let clean = repo.lint(&["prompts/modules/site-clean.prompt.md"]);
+        assert!(
+            rule_findings(&clean).is_empty(),
+            "expected 0 native-only-stale-path findings: {:?}",
+            clean.findings()
+        );
+        assert!(clean.ok(), "{:?}", clean.errors());
+
+        // Missing or wrong-case explicit declarations (`owns:`, `Own`, Markdown link) must warn with exact case.
+        let bad_body = "\
+---
+kind: native-only
+reason: Builds and serves the static documentation site.
+owns:
+  - docs/Source.md
+  - docs/missing-owned.md
+---
+# Docs publisher
+
+Own `docs/Source.md` and `docs/missing-own.md`.
+
+See [wrong case](../../docs/Source.md) and [missing](../../docs/missing-link.md).
+";
+        repo.prompt("site-bad", bad_body);
+        let bad = repo.lint(&["prompts/modules/site-bad.prompt.md"]);
+        let stale: Vec<_> = bad.findings().iter().filter(|f| f.code() == RULE).collect();
+        assert_eq!(stale.len(), 6, "{stale:#?}");
+
+        let case_findings: Vec<_> = stale
+            .iter()
+            .filter(|f| {
+                f.message().contains("docs/source.md") && f.message().contains("letter case")
+            })
+            .collect();
+        assert_eq!(
+            case_findings.len(),
+            3,
+            "expected 3 wrong-case findings (owns:, Own, link): {stale:#?}"
+        );
+        assert_eq!(
+            case_findings[0].line(),
+            line_of(bad_body, "- docs/Source.md")
+        );
+        assert_eq!(
+            case_findings[1].line(),
+            line_of(bad_body, "Own `docs/Source.md`")
+        );
+        assert_eq!(
+            case_findings[2].line(),
+            line_of(bad_body, "../../docs/Source.md")
+        );
+
+        assert!(stale
+            .iter()
+            .any(|f| f.message().contains("docs/missing-owned.md")));
+        assert!(stale
+            .iter()
+            .any(|f| f.message().contains("docs/missing-own.md")));
+        assert!(stale
+            .iter()
+            .any(|f| f.message().contains("docs/missing-link.md")));
+        assert!(bad.ok(), "{:?}", bad.errors());
+    }
+
+    #[test]
+    fn native_only_prompt_checks_only_owns_own_lines_and_markdown_links() {
         let mut repo = Fixture::new();
         repo.write(
             "src/native-host.mjs",
@@ -239,33 +340,20 @@ mod native_artifact_paths {
         repo.write("src/helper.mjs", "export {};\n");
         let body = format!(
             "{NATIVE_FRONTMATTER}# Native host\n\n\
-Own `src/native-host.mjs`.\n\n\
-## Boundary and runtime contract\n\n\
-- Existing artifact: `src/native-host.mjs`.\n\
-- Missing artifact: `src/gone.mjs`.\n\
-- Moved artifact: `src/old-name.mjs`.\n\
-- Historical: `src/removed-file.mjs` was deleted.\n\
-- Renamed from `src/renamed-file.mjs`.\n\
-- Planned file: `src/planned.mjs` will be created after approval.\n\
-- Example path: for example `src/example.mjs`.\n\
-- May add `src/maybe.mjs` later.\n\
-- Like `src/like.mjs`.\n\
-- Directories: `src/` and `src/sub`.\n\
-- Glob: `src/*.mjs`.\n\
-- URL: `https://example.test/src/remote.mjs`.\n\
-- Traversal: `../outside.mjs` and `src/../../outside.mjs`.\n\
-- Placeholder: `tests/<S>.json`.\n\
-- Prose without backticks: src/plain.mjs.\n\
+Own `src/native-host.mjs` and `src/gone.mjs`.\n\n\
+## Runtime notes\n\n\
+- Plain backticked prose is never scraped: `src/old-name.mjs`, `test/native-host.test.mjs`, `./docs/page.html`.\n\
 - Valid link: [helper](../../src/helper.mjs).\n\
-- Module-relative: `./runtime-seam.mjs`.\n\n\
-## Real-host verification cases\n\n\
-- `test/native-host.test.mjs` covers the host.\n\n\
-```text\n\
-src/fenced.mjs\n\
+- Broken link: [missing](../../src/broken-link.mjs).\n\
+- External URL link: [docs](https://example.test/src/remote.mjs).\n\
+- Root-relative URL link: [page](/docs/page.html).\n\
+- Fragment link: [top](#native-host).\n\n\
+```markdown\n\
+Own `src/fenced-own.mjs`.\n\
+[fenced](../../src/fenced-link.mjs)\n\
 ```\n"
         );
         repo.prompt("native", &body);
-        repo.write("test/other.test.mjs", "// sentinel\n");
 
         let result = repo.lint(&["prompts/modules/native.prompt.md"]);
 
@@ -279,12 +367,7 @@ src/fenced.mjs\n\
                 ),
                 (
                     "prompts/modules/native.prompt.md",
-                    line_of(&body, "src/old-name.mjs"),
-                    "warn"
-                ),
-                (
-                    "prompts/modules/native.prompt.md",
-                    line_of(&body, "test/native-host.test.mjs"),
+                    line_of(&body, "src/broken-link.mjs"),
                     "warn"
                 ),
             ]
@@ -293,10 +376,34 @@ src/fenced.mjs\n\
     }
 
     #[test]
+    fn markdown_links_honor_allowed_external_link_prefixes() {
+        let mut repo = Fixture::new();
+        let body = format!(
+            "{NATIVE_FRONTMATTER}# Cross-root adapter\n\n\
+See [shared doc](../../external-root/docs/spec.md) and [missing local](../../src/missing.rs).\n"
+        );
+        repo.prompt("cross-root", &body);
+        repo.config(json!({
+            "allowed_external_link_prefixes": ["../../external-root/"]
+        }));
+
+        let result = repo.lint(&["prompts/modules/cross-root.prompt.md"]);
+        assert_eq!(
+            rule_findings(&result),
+            [(
+                "prompts/modules/cross-root.prompt.md",
+                line_of(&body, "src/missing.rs"),
+                "warn"
+            )]
+        );
+        assert!(result.ok(), "{:?}", result.errors());
+    }
+
+    #[test]
     fn non_native_only_prompts_and_runtime_interface_native_prompts() {
         let mut repo = Fixture::new();
         repo.write("src/module.mjs", "export {};\n");
-        repo.prompt("checkable", "# Checkable\n\nUses `src/missing.mjs`.\n");
+        repo.prompt("checkable", "# Checkable\n\nOwn `src/missing.mjs`.\n");
         let interface_body = "# Interface native\n\n## Boundary and runtime contract\n\n- Own `src/interface-missing.mjs`.\n\n<details><summary>Runtime interface</summary>\n\n```json\n{\"kind\":\"native-only\",\"status\":\"draft\",\"reason\":\"Binds real sockets.\"}\n```\n</details>\n";
         repo.prompt("interface-native", interface_body);
 
@@ -319,10 +426,17 @@ src/fenced.mjs\n\
     fn rule_honors_ignore_paths_disable_severity_and_deny() {
         let mut repo = Fixture::new();
         repo.write("src/native-host.mjs", "export {};\n");
-        let body = format!(
-        "{NATIVE_FRONTMATTER}# Native host\n\nOwn `src/native-host.mjs`.\n\n- Missing: `src/gone.mjs`.\n"
-    );
-        repo.prompt("native", &body);
+        let body = "\
+---
+kind: native-only
+reason: Real host filesystem and subprocess effects.
+owns:
+  - src/native-host.mjs
+  - src/gone.mjs
+---
+# Native host
+";
+        repo.prompt("native", body);
         let target = "prompts/modules/native.prompt.md";
 
         assert_eq!(rule_findings(&repo.lint(&[target])).len(), 1);
@@ -349,7 +463,7 @@ src/fenced.mjs\n\
         let promoted = repo.lint(&[target]);
         assert_eq!(
             rule_findings(&promoted),
-            [(target, line_of(&body, "src/gone.mjs"), "error")]
+            [(target, line_of(body, "src/gone.mjs"), "error")]
         );
         assert!(!promoted.ok(), "an error finding fails lint");
 
@@ -365,7 +479,7 @@ src/fenced.mjs\n\
         repo.write("src/Case.mjs", "export {};\n");
         repo.prompt(
             "native",
-            format!("{NATIVE_FRONTMATTER}# Native host\n\n- Module: `src/case.mjs`.\n"),
+            format!("{NATIVE_FRONTMATTER}# Native host\n\nOwn `src/case.mjs`.\n"),
         );
 
         let result = repo.lint(&["prompts/modules/native.prompt.md"]);
@@ -402,10 +516,19 @@ src/fenced.mjs\n\
     }
 
     #[test]
-    fn scoped_lint_uses_the_full_repository_index_for_leading_directories() {
+    fn scoped_lint_uses_the_full_repository_index_for_declared_artifacts() {
         let mut repo = Fixture::new();
-        let body = format!("{NATIVE_FRONTMATTER}# Native host\n\n- Helper: `other/missing.mjs`.\n");
-        repo.prompt("native", &body);
+        let body = "\
+---
+kind: native-only
+reason: Real host filesystem and subprocess effects.
+owns:
+  - other/present.mjs
+  - other/missing.mjs
+---
+# Native host
+";
+        repo.prompt("native", body);
         repo.write("other/present.mjs", "export {};\n");
         let full_files = repo.files.clone();
         let words = vec!["prompts/modules/native.prompt.md".to_string()];
@@ -438,7 +561,7 @@ src/fenced.mjs\n\
             rule_findings(&result),
             [(
                 "prompts/modules/native.prompt.md",
-                line_of(&body, "other/missing.mjs"),
+                line_of(body, "other/missing.mjs"),
                 "warn"
             )]
         );

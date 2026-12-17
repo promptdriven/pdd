@@ -195,7 +195,11 @@ where
     )
 }
 
-fn matches_external_link_prefix(raw_target: &str, target_clean: &str, prefixes: &[String]) -> bool {
+pub(crate) fn matches_external_link_prefix(
+    raw_target: &str,
+    target_clean: &str,
+    prefixes: &[String],
+) -> bool {
     if prefixes.is_empty() {
         return false;
     }
