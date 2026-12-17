@@ -1525,6 +1525,7 @@ test('binding trace filtering keeps --files stderr clean and collapses wrong-nam
   const missingLine = 's1: prompts/app.prompt.md: http.request: missing; considered: simulation clock.now (wrong-name), simulation fs.read (wrong-name); repair: Fix the fixture name to http.request.';
   const localReadLine = 'Local read (discovery, not uploaded): user_stories/demo.md';
   const coverageLine = 'Runtime coverage: 10 of 12 prompts checkable, 2 native-only';
+  const interpCoverageLine = 'Interpreter coverage: 1 of 1 prompts checkable, 0 native-only';
   const bindingCovLine = 'Module binding coverage unavailable: no pdd-bindings.json.';
   const realWarning = 'Warning: skipped nested fixture project test/fixtures/demo.';
 
@@ -1534,6 +1535,7 @@ test('binding trace filtering keeps --files stderr clean and collapses wrong-nam
   assert.equal(isBindingTraceLine(realWarning), false);
   assert.equal(isFilesStderrNoiseLine(localReadLine), true);
   assert.equal(isFilesStderrNoiseLine(coverageLine), true);
+  assert.equal(isFilesStderrNoiseLine(interpCoverageLine), true);
   assert.equal(isFilesStderrNoiseLine(bindingCovLine), true);
   assert.equal(isFilesStderrNoiseLine(realWarning), false);
 
@@ -1542,7 +1544,7 @@ test('binding trace filtering keeps --files stderr clean and collapses wrong-nam
     { isTTY: false, write: chunk => stderrChunks.push(chunk) },
     line => (isFilesStderrNoiseLine(line) ? null : line),
   );
-  filteredErr.write(`${realWarning}\n${header}\n${boundLine}\n${missingLine}\n${localReadLine}\n${coverageLine}\n${bindingCovLine}\n`);
+  filteredErr.write(`${realWarning}\n${header}\n${boundLine}\n${missingLine}\n${localReadLine}\n${coverageLine}\n${interpCoverageLine}\n${bindingCovLine}\n`);
   filteredErr.flush();
   assert.equal(stderrChunks.join(''), `${realWarning}\n`);
 

@@ -1676,7 +1676,7 @@ async function runRequestLookup({ mod, located, payload, env }) {
 
 const BINDING_HEADER_RE = /^Bindings: .+; boundary: /;
 const BINDING_ENTRY_RE = /^[^:\n]+: [^:\n]+: [^:\n]+: (?:bound|missing|ambiguous|unresolved|skipped|unmatched)(?:;|$)/;
-const FILES_NOISE_RE = /^(?:Local read \([^)\n]+\): |Runtime coverage: |Module binding coverage unavailable: )/;
+const FILES_NOISE_RE = /^(?:Local read \([^)\n]+\): |(?:Runtime|Interpreter) coverage: |Module binding coverage unavailable: )/;
 
 export function isBindingTraceLine(line) {
   return BINDING_HEADER_RE.test(line)
