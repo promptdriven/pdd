@@ -1097,12 +1097,17 @@ fn select_tests_affected_by_paths(
     if changed.is_empty() {
         return Vec::new();
     }
-    if changed.iter().any(|p| {
-        matches!(
-            p.as_str(),
-            "app-map.json" | "app/app-map.json" | "pdd-workspace.json" | "pdd-source.json"
-        )
-    }) {
+    let pdd_json_runtime_changed = changed.iter().any(|p| p == "pdd.json")
+        && pdd_core::runtime_scope::load_runtime_upload_policy(root)
+            .is_ok_and(|p| p.is_configured() || p.include().is_some());
+    if pdd_json_runtime_changed
+        || changed.iter().any(|p| {
+            matches!(
+                p.as_str(),
+                "app-map.json" | "app/app-map.json" | "pdd-workspace.json" | "pdd-source.json"
+            )
+        })
+    {
         return candidates.iter().map(|t| t.path().to_string()).collect();
     }
 
