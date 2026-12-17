@@ -15,7 +15,7 @@ Customize defaults in `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTOPILOT_P
 
 ## 2. Continuous rolling flow
 
-- Launch `ready` units continuously in isolated worktrees without artificial `max_issues` stops. Check host headroom before spawning (`>= 10 GB` / `15%` free disk, `20%` free RAM, load `<=` CPU cores); run worktree cleanup if disk is tight.
+- Launch `ready` units continuously in isolated worktrees without artificial `max_issues` stops (`max_concurrent: auto` scales up to host headroom; an explicit integer `1..16` in `WORKFLOW.md` caps active workers). Check host headroom before spawning (`>= 10 GB` / `15%` free disk, `20%` free RAM, load `<=` CPU cores); run worktree cleanup if disk is tight.
 - Serialize heavy builds/suites with 1–2 lock dirs under `$state_root/heavy-slot-<i/>`.
 - Let `pdd accounts` handle provider quota and rotation silently (no custom quota math) while keeping `builder_family != reviewer_family`. If no different-family reviewer is available, stop at `merge-ready` (`same-family`, never auto-merge).
 - If two PRs touch the same file, rebase before the first push or merge `origin/<base>` after a PR is open (never force-push an open PR) and re-run live proof + blind review on the new `<head_sha>`.

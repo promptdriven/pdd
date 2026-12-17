@@ -6,7 +6,7 @@ base: main
 label: pdd:autopilot
 require_label: false
 exclude_labels: []
-max_concurrent: auto     # up to 16, bounded by non-overlapping file lanes and host headroom
+max_concurrent: auto     # auto: continuous rolling flow bounded by host headroom (no artificial batch cap); or explicit 1-16
 max_triage_per_tick: 10
 max_turns: 40
 timeout_minutes: 30

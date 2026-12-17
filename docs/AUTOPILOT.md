@@ -96,7 +96,7 @@ Autopilot works without any config file. To customize settings for a repository,
 |---|---|---|
 | `mode` | `observe` (human merges) or `auto` | `observe` |
 | `code_space` | How far PDD repos go past prompts in one PR: `on_demand`, `auto`, or `always` | `on_demand` |
-| `max_concurrent` | Continuous rolling flow bounded by host RAM/CPU/disk headroom | `auto` |
+| `max_concurrent` | `auto` (continuous rolling flow bounded by host RAM/CPU/disk headroom, with no artificial batch cap) or an explicit integer `1–16` | `auto` |
 | `base` | Target branch for pull requests | `main` |
 | `label` | Priority GitHub label | `pdd:autopilot` |
 | `max_repair_rounds` | Repair rounds between reviews (2 = at most 3 review rounds) | `2` |

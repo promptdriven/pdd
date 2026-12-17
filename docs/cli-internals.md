@@ -171,7 +171,7 @@ The bundled `/autopilot` skill (`skills/autopilot/`) ships three playbooks (`tri
 | `allow_same_family_in_observe` | Allow a separate clean-context read-only review from the same provider family in `observe` mode (never permitted in `auto` mode) | `false` |
 | `base` | Trusted base branch name (`origin/<base>`) | `main` |
 | `label` | Priority label for issue selection | `pdd:autopilot` |
-| `max_concurrent` | Parallel worker cap: `auto` (up to 16, bounded by disjoint file lanes and host RAM/CPU/disk headroom) or integer `1–16` | `auto` |
+| `max_concurrent` | `auto` (continuous rolling flow bounded by host RAM/CPU/disk headroom, with no artificial batch cap) or an explicit integer `1–16` | `auto` |
 | `max_repair_rounds` | Maximum repair rounds between review passes (`2` = at most 3 review rounds) | `2` |
 | `trusted_users` | Extra explicitly trusted GitHub logins (empty trusts repo owner and write collaborators) | `[]` |
 | `protected_paths` | File globs that always hold for human merge (`WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**`, plus custom globs) | immutable policy list |

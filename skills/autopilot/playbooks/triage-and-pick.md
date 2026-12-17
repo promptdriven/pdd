@@ -17,7 +17,8 @@ Classify open issues read-only against the repository Product Brain, flag semant
 5. **Pre-code product check:** Before marking an issue `ready`, check live `origin/<base>`:
    - Already fixed or superseded? Mark `out-of-scope` with exact evidence.
    - Proposes a bloated surface or new top-level verb when `decisions.md` favors folding into an existing command/flag? Emit a crisp `[DESIGN]` Founder Inbox card with the cleaner folded alternative instead of blindly building bloat.
-6. **Non-blocking semantic `[SMELL]` & burst flagging:**
+6. **Regression detection & non-blocking semantic `[SMELL]` flagging:**
+   - Check recent merged PRs touching the same subsystem. If a prior PR attempted to fix the same defect, mark `regression: true` and record `prior_prs: [#P, ...]` so the Owner writes a root-cause postmortem first.
    - Cluster open bugs and recent merged fixes by **underlying root cause** (even when titles/wordings differ completely).
    - When repeat regressions (`2+` prior attempts) or a sudden burst (`3+` open/recent bugs in one subsystem or root cause) appear, append a **non-blocking `[SMELL]` card** (`<= 10` lines) to `$STATE/inbox.md` and `$STATE/inbox.jsonl` summarizing the cluster and asking: *"Pause & redesign, or keep fixing?"*
    - Never automatically freeze healthy lanes on a `[SMELL]` flag — keep rolling unless the owner replies "Redesign".
@@ -28,7 +29,7 @@ Classify open issues read-only against the repository Product Brain, flag semant
 1. Group exact duplicates or one shared defect into a single unit; keep independent issues as separate units (1 unit = 1 worktree = 1 PR).
 2. **File fence (advisory, not a hard freeze):** Inspect the repo read-only to list expected touched files (prompts, Stories, source, tests). On PDD repos, check ownership via `pdd owner <path>` or top-of-file `Prompt:` headers.
 3. **Continuous rolling flow (zero artificial batch cap):**
-   - Do **not** impose an artificial `max_issues = 2` stop or custom quota math. Launch `ready` units continuously in isolated Git worktrees up to host RAM/CPU/disk headroom, letting `pdd accounts` manage provider quota silently.
+   - Do **not** impose an artificial `max_issues = 2` stop or custom quota math. With `max_concurrent: auto` (default), launch `ready` units continuously in isolated Git worktrees bounded only by host RAM/CPU/disk headroom; when `WORKFLOW.md` sets an explicit integer `1..16`, honor that concurrency cap (for example `1` for tests binding fixed local ports). Let `pdd accounts` manage provider quota silently.
    - Prefer disjoint lanes first; when two in-flight PRs inevitably touch the same file, let the second PR rebase onto updated `origin/<base>` and re-run full verification automatically after the first lands.
 4. **Priority order:** Security/data-loss bugs → CI/build blockers → regressions → user-facing bugs → features → polish.
 5. **Code Space routing (`code_space: on_demand` default):** Under `on_demand`, pure code bugs, `small-change` tasks, and plain repos go straight to Code Space; features and prompt/behavior changes open a Prompt-Space PR (`Refs #<N>`) until a person approves Code Space. Only when trusted `origin/<base>:WORKFLOW.md` opts into `code_space: auto` (or `always`) may settled bugs/features run Prompt Space → Code Space in one PR (new surfaces or breaking contracts still pause after Prompt Space with a `[DESIGN]` card).
