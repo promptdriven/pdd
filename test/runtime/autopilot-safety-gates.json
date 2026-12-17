@@ -42,6 +42,25 @@
       }
     },
     {
+      "id": "policy-product-plan-deleted",
+      "op": "check_policy",
+      "input": {
+        "base_ref": "origin/main",
+        "diff_ref": "HEAD",
+        "workflow_md": "---\nmode: auto\nproduct_plan_max_tokens: 100\n---\n# Workflow\n",
+        "triage_md": "# Triage\nClassify into ready or needs-person.\n",
+        "product_plan_md": "# Plan\n\n## Product Decisions\n1. Fold flags into existing commands.\n",
+        "changed_files": ["product/plan.md"]
+      },
+      "checks": {
+        "policy-clean-and-drift": [
+          ["result", "/ok", "=", false],
+          ["result", "/violations", "count", 1],
+          ["result", "/violations/0/code", "=", "product_plan_deleted"]
+        ]
+      }
+    },
+    {
       "id": "receipt-valid",
       "op": "verify_receipt",
       "input": {

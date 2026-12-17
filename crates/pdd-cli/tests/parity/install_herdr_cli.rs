@@ -466,6 +466,30 @@ mod autopilot_gates_tests {
             .iter()
             .any(|e| e["code"] == "product_plan_over_budget"));
 
+        // PR deleting product/plan.md must fail closed with product_plan_deleted.
+        git(
+            repo.path(),
+            &["checkout", "-q", "-b", "feat/delete-plan", "origin/main"],
+        );
+        fs::remove_file(repo.path().join("product/plan.md")).unwrap();
+        git(repo.path(), &["rm", "-q", "product/plan.md"]);
+        git(repo.path(), &["commit", "-q", "-m", "delete product plan"]);
+        let (del_code, del_out, _) = run_pdd(
+            repo.path(),
+            home.path(),
+            &["autopilot", "check-policy", "--json"],
+        );
+        assert_eq!(
+            del_code, 1,
+            "deleting product/plan.md must fail closed: {del_out}"
+        );
+        let dv: Value = serde_json::from_str(&del_out).unwrap();
+        assert!(dv["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "product_plan_deleted"));
+
         git(
             repo.path(),
             &["checkout", "-q", "-b", "feat/tamper", "origin/main"],

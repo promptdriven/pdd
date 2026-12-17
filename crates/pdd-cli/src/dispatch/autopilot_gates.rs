@@ -257,12 +257,17 @@ fn parse_workflow_frontmatter(raw: &str) -> ParsedWorkflow {
                 }
             } else if let Some(rest) = line.strip_prefix("product_plan_max_tokens:") {
                 let val = unquote_yaml_scalar(rest);
-                match val.parse::<usize>() {
-                    Ok(n) if n >= 1 => product_plan_max_tokens = n,
-                    _ => violations.push(GateViolation::new(
+                let parsed = if !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()) {
+                    val.parse::<usize>().ok().filter(|&n| n >= 1)
+                } else {
+                    None
+                };
+                match parsed {
+                    Some(n) => product_plan_max_tokens = n,
+                    None => violations.push(GateViolation::new(
                         "invalid_product_plan_budget",
                         format!(
-                            "WORKFLOW.md product_plan_max_tokens \"{val}\" is invalid; expected a positive integer >= 1."
+                            "WORKFLOW.md product_plan_max_tokens \"{val}\" is invalid; expected an unsigned positive integer >= 1."
                         ),
                         Some("WORKFLOW.md"),
                     )),
@@ -407,10 +412,20 @@ pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
             check_product_plan_budget("Base", base_plan, product_plan_max_tokens, &mut violations);
         product_plan_tokens = Some(base_tokens);
     }
+    let plan_changed = input
+        .changed_files
+        .iter()
+        .any(|f| f.trim().trim_start_matches("./").trim_start_matches('/') == PRODUCT_PLAN_PATH);
     if let Some(diff_plan) = input.diff_product_plan_md {
         let diff_tokens =
             check_product_plan_budget("Diff", diff_plan, product_plan_max_tokens, &mut violations);
         product_plan_tokens = Some(diff_tokens);
+    } else if plan_changed && input.product_plan_md.is_some() {
+        violations.push(GateViolation::new(
+            "product_plan_deleted",
+            "Diff deletes product/plan.md; deleting the living product plan requires human merge.",
+            Some(PRODUCT_PLAN_PATH),
+        ));
     }
 
     let mut effective_protected = Vec::new();
@@ -1589,6 +1604,37 @@ mod tests {
         });
         assert!(!bad_budget.ok);
         assert_eq!(bad_budget.violations[0].code, "invalid_product_plan_budget");
+
+        let signed_budget = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some("---\nmode: observe\nproduct_plan_max_tokens: +100\n---\n"),
+            triage_md: None,
+            product_plan_md: None,
+            diff_product_plan_md: None,
+            changed_files: &[],
+        });
+        assert!(!signed_budget.ok);
+        assert_eq!(
+            signed_budget.violations[0].code,
+            "invalid_product_plan_budget"
+        );
+
+        let deleted_plan = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some("---\nmode: auto\nproduct_plan_max_tokens: 100\n---\n"),
+            triage_md: None,
+            product_plan_md: Some("# Plan\n## Product Decisions\n1. Fold flags.\n"),
+            diff_product_plan_md: None,
+            changed_files: &["product/plan.md".to_string()],
+        });
+        assert!(!deleted_plan.ok);
+        assert_eq!(deleted_plan.violations[0].code, "product_plan_deleted");
+        assert_eq!(
+            deleted_plan.violations[0].path.as_deref(),
+            Some("product/plan.md")
+        );
 
         let unclosed = check_policy(&PolicyInput {
             base_ref: "origin/main",
