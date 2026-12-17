@@ -855,7 +855,13 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             } else {
                 let base_ref =
                     resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
-                collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default()
+                match collect_changed_files_from_base(&real_root, &base_ref) {
+                    Ok(changed) => changed,
+                    Err(message) => {
+                        write_stderr_safe(&format!("{message}\n"));
+                        return 2;
+                    }
+                }
             };
             let found = match discover_project(&real_root, true) {
                 Ok(f) => f,

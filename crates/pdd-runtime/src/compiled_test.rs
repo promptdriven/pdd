@@ -1792,9 +1792,14 @@ mod tests {
         .unwrap();
 
         let env = BTreeMap::new();
-        // Without --skip-prompt-delta, the unimplemented v2 delta fails (exit 1).
+        // Without --skip-prompt-delta, the unimplemented v2 delta fails (exit 1) on v2-staged.
         let full_exec = execute_code_test(root, &[], &CodeTestOptions::default(), &env, false);
         assert_eq!(full_exec.exit, 1);
+        let full_text = stringify_exact_json(full_exec.report.as_ref().unwrap());
+        assert!(
+            full_text.contains("\"v2-staged\"") && full_text.contains("\"failed\""),
+            "expected full run to fail on v2-staged check: {full_text}"
+        );
 
         // With --skip-prompt-delta, baseline runs and passes (exit 0) while skipping tool.delta.json.
         let skip_exec = execute_code_test(
