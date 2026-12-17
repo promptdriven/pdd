@@ -33,6 +33,12 @@ Give a fresh challenger only the prompt, Stories, linked contracts, and cited so
 
 For non-trivial Code Space changes, give a strictly read-only reviewer only clean file paths (`git diff`, owning prompts/Stories, harness outputs, and the Fresh Verifier's Deliberate-Break Probe result — zero Builder chat history). The reviewer never edits files; it inspects every changed Story in full (flagging leaked implementation code or internal plumbing while allowing exact user-visible values and short examples), verifies AC1 exercises the real user surface with 1-to-1 criterion coverage, and checks whether an empty stub or weakened test could pass.
 
+### Security-posture delta & confused-deputy checks
+
+- **`base -> head` prompt-amendment delta:** Never treat modified `HEAD` prompts or contracts as trusted security authority. Inspect the `base -> head` diff and flag any edit that weakens authentication, broadens trust boundaries, drops an authorization or refusal check, or adds a fallback emitting synthetic delivery or verification receipts.
+- **Confused-deputy & IPC privilege separation:** Flag proxy RPCs or shared dispatchers exposed across listeners of differing trust levels (for example, an unauthenticated local socket proxying privileged control-socket operations), as well as untrusted-caller target-echo or forged receipt paths.
+- **Fail-open scanners and validators:** Flag exception swallowing, catch-all error recovery, or fallback defaults that let security scanners, policy checks, or validators pass open on error.
+
 ### Production entrypoint reachability
 
 - Trace each new module from a real production caller. A module exercised solely by tests needs production wiring or removal.

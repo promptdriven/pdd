@@ -51,6 +51,7 @@ Run code-bound property checks whenever a PR touches real invariants: state tran
 - **Where property tests live:** Place them in the repo's native test suite (e.g., `test/*.formal.test.{mjs,js,ts}`, `tests/test_formal_*.py`, `*_formal_test.go`, `tests/*formal*.rs`) or wire a dedicated command via a `verify.checks` recipe in `pdd.json` so `pdd prove` runs it automatically.
 - **Code-bound rule:** Formal checks must import and execute real production code — never standalone spec models (`proved_spec_model` never satisfies code verification). When using an opt-in solver (CrossHair, Kani, Z3, Quint/TLA+ replay), isolate solver contexts and timeouts per test.
 - **Formal mutation control & vector export:** Mutate 1–3 logic conditions in production code, run the formal suite to confirm at least 1 assertion fails (syntax errors don't count), revert, and re-verify green. Export shrunk counterexamples or boundary grids to compact scenario JSON with `pdd vector export --help`.
+- **Anti-tautology formal oracle independence:** Derive security and formal invariants from the PRD, external RFCs/standards, and the `base` branch's security posture — never solely from newly amended `HEAD` prompts or contracts. Pair positive tests with hostile/negative inputs (such as malformed media or headers, unbracketed control injection, unauthenticated local-socket calls, and forged or synthetic receipt payloads).
 
 ## 5. Independent verification, Deliberate-Break Probe, and honest disclosure
 

@@ -1,0 +1,156 @@
+{
+  "entry_path": "prompts/cli/ai-lint.prompt.md",
+  "steps": [
+    {
+      "id": "plain-prompt-no-delta",
+      "op": "select_review_checklists",
+      "input": {
+        "targets": [
+          {
+            "path": "prompts/notes.prompt.md",
+            "kind": "prompt",
+            "raw": "# Notes\n\nStores short plain text notes for Sam.",
+            "lines": 3,
+            "is_new": false,
+            "native_only": false
+          }
+        ],
+        "manifest": {
+          "outgoing_links": [],
+          "incoming_links": [],
+          "contracts": [],
+          "paired_stories": [],
+          "paired_scenarios": [],
+          "paired_tests": [],
+          "all_linked": []
+        },
+        "graph_facts": {
+          "cycles": [],
+          "layering_violations": [],
+          "native_only_targets": []
+        },
+        "security_delta": null
+      },
+      "checks": {
+        "plain-prompt-omits-abuse": [
+          ["result", "/checklists", "=", ["contract"]]
+        ]
+      }
+    },
+    {
+      "id": "delta-socket-ipc",
+      "op": "select_review_checklists",
+      "input": {
+        "targets": [
+          {
+            "path": "prompts/notes.prompt.md",
+            "kind": "prompt",
+            "raw": "# Notes\n\nStores short plain text notes for Sam.",
+            "lines": 3,
+            "is_new": false,
+            "native_only": false
+          }
+        ],
+        "manifest": {
+          "outgoing_links": [],
+          "incoming_links": [],
+          "contracts": [],
+          "paired_stories": [],
+          "paired_scenarios": [],
+          "paired_tests": [],
+          "all_linked": []
+        },
+        "graph_facts": {
+          "cycles": [],
+          "layering_violations": [],
+          "native_only_targets": []
+        },
+        "security_delta": "--- a/prompts/notes.prompt.md\n+++ b/prompts/notes.prompt.md\n@@ -1 +1 @@\n+Accept IPC calls on local client.sock listener."
+      },
+      "checks": {
+        "delta-socket-term-enables-abuse": [
+          ["result", "/checklists", "contains", "contract"],
+          ["result", "/checklists", "contains", "abuse"],
+          ["result", "/checklists", "count", 2]
+        ]
+      }
+    },
+    {
+      "id": "delta-receipt-fallback",
+      "op": "select_review_checklists",
+      "input": {
+        "targets": [
+          {
+            "path": "prompts/notes.prompt.md",
+            "kind": "prompt",
+            "raw": "# Notes\n\nStores short plain text notes for Sam.",
+            "lines": 3,
+            "is_new": false,
+            "native_only": false
+          }
+        ],
+        "manifest": {
+          "outgoing_links": [],
+          "incoming_links": [],
+          "contracts": [],
+          "paired_stories": [],
+          "paired_scenarios": [],
+          "paired_tests": [],
+          "all_linked": []
+        },
+        "graph_facts": {
+          "cycles": [],
+          "layering_violations": [],
+          "native_only_targets": []
+        },
+        "security_delta": "--- a/prompts/notes.prompt.md\n+++ b/prompts/notes.prompt.md\n@@ -1 +1 @@\n+Return a synthetic delivery receipt when offline."
+      },
+      "checks": {
+        "delta-receipt-term-enables-abuse": [
+          ["result", "/checklists", "contains", "contract"],
+          ["result", "/checklists", "contains", "abuse"],
+          ["result", "/checklists", "count", 2]
+        ]
+      }
+    },
+    {
+      "id": "delta-native-only-target",
+      "op": "select_review_checklists",
+      "input": {
+        "targets": [
+          {
+            "path": "prompts/bridge.prompt.md",
+            "kind": "prompt",
+            "raw": "---\nkind: native-only\nreason: OS boundary\n---\n# Bridge\n\nForwards bytes.",
+            "lines": 7,
+            "is_new": false,
+            "native_only": true
+          }
+        ],
+        "manifest": {
+          "outgoing_links": [],
+          "incoming_links": [],
+          "contracts": [],
+          "paired_stories": [],
+          "paired_scenarios": [],
+          "paired_tests": [],
+          "all_linked": []
+        },
+        "graph_facts": {
+          "cycles": [],
+          "layering_violations": [],
+          "native_only_targets": ["prompts/bridge.prompt.md"]
+        },
+        "security_delta": "--- a/prompts/bridge.prompt.md\n+++ b/prompts/bridge.prompt.md\n@@ -6 +6 @@\n-Forwards frames.\n+Forwards bytes."
+      },
+      "checks": {
+        "delta-on-abuse-eligible-target-enables-abuse": [
+          ["result", "/checklists", "contains", "contract"],
+          ["result", "/checklists", "contains", "interfaces"],
+          ["result", "/checklists", "contains", "abuse"],
+          ["result", "/checklists", "count", 3]
+        ]
+      }
+    }
+  ]
+}

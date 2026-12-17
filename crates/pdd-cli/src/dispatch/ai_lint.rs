@@ -15,14 +15,14 @@ use pdd_infra::redact::{cause_text, redact_secrets};
 use pdd_infra::subprocess::run_command_with_stdin;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_lint::ai_lint::{
-    apply_verifier_decisions, build_adaptive_lint_prompt, build_ai_lint_target,
-    build_verifier_prompt, collect_linked_manifest, compute_ai_lint_cache_key,
-    find_architecture_docs, is_ai_lint_primary_path, load_checklist_docs, pass1_json_schema,
-    rank_and_cap_findings, read_ai_lint_cache, resolve_ai_lint_cache_dir, run_adaptive_ai_lint,
-    select_diff_targets, select_review_checklists, should_run_second_eyes_verifier,
-    verifier_json_schema, verify_candidate_findings, write_ai_lint_cache, AdaptiveAiLintRequest,
-    AdaptiveAiLintResult, AiLintModelRunner, VerifierDecision, AI_LINT_CACHE_SCHEMA, AI_LINT_MODES,
-    MAX_AI_LINT_FINDINGS,
+    apply_verifier_decisions, build_adaptive_lint_prompt_with_delta, build_ai_lint_target,
+    build_verifier_prompt, collect_linked_manifest, collect_prompt_security_delta,
+    compute_ai_lint_cache_key_with_delta, find_architecture_docs, is_ai_lint_primary_path,
+    load_checklist_docs, pass1_json_schema, rank_and_cap_findings, read_ai_lint_cache,
+    resolve_ai_lint_cache_dir, run_adaptive_ai_lint, select_diff_targets,
+    select_review_checklists_with_delta, should_run_second_eyes_verifier, verifier_json_schema,
+    verify_candidate_findings, write_ai_lint_cache, AdaptiveAiLintRequest, AdaptiveAiLintResult,
+    AiLintModelRunner, VerifierDecision, AI_LINT_CACHE_SCHEMA, AI_LINT_MODES, MAX_AI_LINT_FINDINGS,
 };
 use pdd_lint::rules::diff_spotlight::run_diff_spotlight_with_options;
 use pdd_lint::runner::{run_local_lint_buffered_with_warning_limit, LocalLintRequest};
@@ -688,7 +688,16 @@ pub(super) fn dispatch_adaptive_ai_lint(
         .unwrap_or_default();
     let arch_docs = find_architecture_docs(&real_root, &allowed_files);
     let mut changed_support_files: Vec<String> = Vec::new();
+    let mut resolved_diff_base_sha: Option<String> = None;
     let candidate_paths: Vec<(String, bool)> = if !plan.operands.is_empty() {
+        if let Some(diff) = diff_opt {
+            let base = diff
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(base_ref.map(str::trim).filter(|s| !s.is_empty()));
+            let spot = run_diff_spotlight_with_options(&real_root, base, None, false);
+            resolved_diff_base_sha = spot.base_sha().map(String::from);
+        }
         plan.operands
             .iter()
             .map(|op| {
@@ -705,6 +714,7 @@ pub(super) fn dispatch_adaptive_ai_lint(
             .filter(|s| !s.is_empty())
             .or(base_ref.map(str::trim).filter(|s| !s.is_empty()));
         let spot = run_diff_spotlight_with_options(&real_root, base, None, false);
+        resolved_diff_base_sha = spot.base_sha().map(String::from);
         let changed: Vec<(String, bool)> = spot
             .changed_entries()
             .iter()
@@ -736,15 +746,19 @@ pub(super) fn dispatch_adaptive_ai_lint(
         resolve_ai_lint_cache_dir(opts.env)
     };
     let (manifest, graph_facts) = collect_linked_manifest(&real_root, &allowed_files, &targets);
-    let selected = select_review_checklists(
+    let security_delta = resolved_diff_base_sha.as_deref().and_then(|base_sha| {
+        collect_prompt_security_delta(&real_root, base_sha, &targets, &manifest, &secrets)
+    });
+    let selected = select_review_checklists_with_delta(
         resolved_mode,
         &targets,
         &manifest,
         &graph_facts,
         &changed_support_files,
+        security_delta.as_deref(),
     );
     let checklist_docs = load_checklist_docs(selected.checklists(), opts.package_root);
-    let cache_key = compute_ai_lint_cache_key(
+    let cache_key = compute_ai_lint_cache_key_with_delta(
         &real_root,
         resolved_mode,
         &prov_res.label,
@@ -755,18 +769,20 @@ pub(super) fn dispatch_adaptive_ai_lint(
         &targets,
         &manifest,
         &graph_facts,
+        security_delta.as_deref(),
     );
 
     if emit_pack {
         let cached = cache_dir
             .as_deref()
             .and_then(|d| read_ai_lint_cache(d, &cache_key));
-        let prompt = build_adaptive_lint_prompt(
+        let prompt = build_adaptive_lint_prompt_with_delta(
             &targets,
             &checklist_docs,
             &manifest,
             &graph_facts,
             &secrets,
+            security_delta.as_deref(),
         );
         let pack = serde_json::json!({
             "schema_version": "pdd.ai-lint-pack.v1",
@@ -1136,6 +1152,7 @@ pub(super) fn dispatch_adaptive_ai_lint(
             cache_dir: cache_dir.as_deref(),
             workspace_policy: None,
             secrets: &secrets,
+            security_delta: security_delta.as_deref(),
         },
         &mut runner,
     );

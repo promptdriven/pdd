@@ -6,7 +6,7 @@ Static rules catch broken links and missing anchors, but ambiguous requirements 
 
 **In short**
 - Starts when a person runs `pdd lint --ai` on a repository, a Git diff, or selected paths.
-- Limits: bare runs past 12 targets auto-scope to `--diff`, explicit folders run in batches of 6, verified quotes need at least 8 characters, terminal output caps at 7 items (all `high` up to 15), Pass 2 reserves 40% of the 5-minute default timeout, and caches prune past 30 days or 500 entries.
+- Limits: bare runs past 12 targets auto-scope to `--diff`, explicit folders run in batches of 6, verified quotes need at least 8 characters, `base -> head` prompt/contract diffs cap at 32 KiB total (8 KiB per file), terminal output caps at 7 items (all `high` up to 15), Pass 2 reserves 40% of the 5-minute default timeout, and caches prune past 30 days or 500 entries.
 - When it says no: invalid flags or diff refs exit `2`, offline lint errors exit `1`, and AI warnings or an unavailable provider stay advisory with exit `0`.
 
 ![Inputs, outputs and dependencies of cli/ai-lint](../../.pdd/cards/cli/ai-lint.prompt.svg)
@@ -18,7 +18,7 @@ Static rules catch broken links and missing anchors, but ambiguous requirements 
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `select_review_checklists` | `{ targets, manifest, graph_facts }` | `{ checklists: text[] }` | — | — |
+| `select_review_checklists` | `{ targets, manifest, graph_facts, security_delta? }` | `{ checklists: text[] }` | — | — |
 | `verify_candidate_findings` | `{ findings, root: text }` | `{ verified: LintFinding[], dropped: int }` | — | `fs.read` |
 | `should_run_second_eyes_verifier` | `{ verified_findings, verify_min_override? }` | `{ run_verifier: bool }` | — | — |
 | `run_adaptive_ai_lint` | `{ cwd: text, targets: text[], diff_base?, provider?, mode?, json: bool, timeout_min? }` | `{ exit_code: int, ai_status, findings: LintFinding[], offline_result }` | `invalid_args`, `invalid_mode`, `invalid_diff_base` | `repo-hygiene-lint.run_offline_lint`, `arch-graph.derive_arch_graph`, `story-lint.is_lintable_story_path`, `agent-adapters.build_readonly_agent_args`, `agent-adapters.scrub_readonly_env`, `agent-adapters.extract_json_object`, `agent-config.load_agent_definitions`, `secret-redaction.redactSecrets`, `fs.read`, `fs.write` |
@@ -59,7 +59,7 @@ Provider resolution picks from `auto` (default), personal CLIs (`codex`, `claude
 
 Select `agy` or a Cloud provider explicitly. Both `--provider agy` and `--agent agy` run one non-interactive, read-only review per request with MCP disabled.
 
-Reviewers run in the real repository root with read-only tools (`Read`, `Glob`, `Grep` for Claude; `--sandbox read-only` for Codex; plan mode for Gemini) and scrubbed child environments, unwrapping provider envelopes cleanly. Cache files live strictly outside user repos in the first available folder of `PDD_CACHE_DIR/lint`, `XDG_CACHE_HOME/pdd/lint`, `PDD_STATE_DIR/cache/lint`, or `~/.cache/pdd/lint` (`0700` dir, `0600` files, pruned past 30 days or 500 entries, keyed on the rendered Pass-1 prompt, provider, mode, model, and linked file hashes). Hidden host-plumbing modes (`--ai-emit-pack`, `--ai-emit-verify`, `--ai-apply`) remain supported.
+Reviewers run in the real repository root with read-only tools (`Read`, `Glob`, `Grep` for Claude; `--sandbox read-only` for Codex; plan mode for Gemini) and scrubbed child environments, unwrapping provider envelopes cleanly. Cache files live strictly outside user repos in the first available folder of `PDD_CACHE_DIR/lint`, `XDG_CACHE_HOME/pdd/lint`, `PDD_STATE_DIR/cache/lint`, or `~/.cache/pdd/lint` (`0700` dir, `0600` files, pruned past 30 days or 500 entries, keyed on the rendered Pass-1 inputs including any `base -> head` security-delta hash, provider, mode, model, and linked file hashes). Hidden host-plumbing modes (`--ai-emit-pack`, `--ai-emit-verify`, `--ai-apply`) remain supported.
 
 For example: Eli runs `pdd lint --ai` inside a Claude Code session (`CLAUDECODE` set) with no flag; step 3 wins over enrolled Cloud pools, so `claude` runs in `personal` read-only mode.
 
@@ -73,7 +73,7 @@ Chooses which review checklists run for the selected targets, linked manifest, a
 
 - `interfaces`: added when targets link contracts, drawings, owned code, or `native-only` adapters.
 - `trace`: added when Stories, scenarios, or tests exist (noting inline tests such as Rust `#[cfg(test)]`).
-- `abuse`: added for `native-only` prompts or modules touching auth, trust, money, or security.
+- `abuse`: added for `native-only` prompts, modules touching auth, trust, money, or security, or a `base -> head` security delta that touches auth, trust, socket, IPC, receipt, or security terms (or modifies a prompt/contract eligible for `abuse` review). The `abuse` checklist includes rules for prompt-amendment security laundering (`base -> head`), confused-deputy and IPC privilege separation (including untrusted-caller target-echo or synthetic receipt forgery), and fail-open security scanners.
 - `design`: added for new prompts or prompts longer than 350 lines.
 - `architecture`: added when `product/plan.md ## Boundaries` or architecture docs exist.
 
@@ -103,7 +103,7 @@ Coordinates offline lint, target scoping, architecture-graph context, Pass 1, qu
 
 **Offline lint always runs first, and nothing is ever written inside the user's repository.**
 
-Bare `pdd lint --ai` with more than 12 targets auto-scopes to `--diff` and prints a one-line note pointing to `pdd lint --ai .`. Explicit folders with more than 6 targets run in deterministic batches of 6. Graph context comes directly from `derive_arch_graph` (`architecture_docs`, `boundaries`, `world_writers`, up to 60 entries per summary list). Pass 2 uses a slim prompt listing file paths only and reserves 40% of the 5-minute default timeout. Terminal output shows all `high` findings (up to 15) and fills up to 7 total slots with `medium` and `low`; `--json` returns every verified finding plus `cap7_dropped`. The summary line names the resolved provider and billing mode (`personal` or `cloud`), and on a provider error prints the last sanitized stderr line.
+Bare `pdd lint --ai` with more than 12 targets auto-scopes to `--diff` and prints a one-line note pointing to `pdd lint --ai .`. Explicit folders with more than 6 targets run in deterministic batches of 6. When `--diff` (or `--base`) is active and any target prompt or linked contract changed relative to the resolved base commit, Pass 1 includes a bounded, secret-redacted `base -> head` unified diff section (`=== BASE -> HEAD PROMPT/CONTRACT SECURITY DELTA ===`, up to 8 KiB per file and 32 KiB total) instructing the reviewer never to treat modified `HEAD` prompt or contract edits as trusted security authority and to flag weakened authentication, broadened trust boundaries, or synthetic delivery/verification receipt fallbacks; when no prompt or linked contract changed, the section is omitted. Graph context comes directly from `derive_arch_graph` (`architecture_docs`, `boundaries`, `world_writers`, up to 60 entries per summary list). Pass 2 uses a slim prompt listing file paths only and reserves 40% of the 5-minute default timeout. Terminal output shows all `high` findings (up to 15) and fills up to 7 total slots with `medium` and `low`; `--json` returns every verified finding plus `cap7_dropped`. The summary line names the resolved provider and billing mode (`personal` or `cloud`), and on a provider error prints the last sanitized stderr line.
 
 For example: a repository has 20 prompts and Eli runs bare `pdd lint --ai` with 2 prompts changed; it auto-scopes to those 2 changed targets and notes `pdd lint --ai .` for a full scan.
 
