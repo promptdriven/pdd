@@ -6,10 +6,13 @@ import { join, posix } from 'node:path';
 import { parseJson, stringifyJson } from './module-host.mjs';
 import { isExcludedPromptSvgPath } from './runtime-runner.mjs';
 import {
+  RuntimeScopeError,
   allowsUploadPath,
   checkRegularNoSymlink,
+  emitLegacySourceWarningOnce,
   isProtectedUploadPath,
   loadPhysicalWorkspaceAllowedPaths,
+  loadRuntimeInclude,
   loadRuntimeUploadPolicy,
 } from './runtime-scope.mjs';
 
@@ -419,6 +422,10 @@ function readSource(root, path, maxBytes = FILE_BYTES) {
 export function captureRepository(root) {
   const policy = loadRuntimeUploadPolicy(root);
   const workspaceAllowedPaths = policy.configured ? loadPhysicalWorkspaceAllowedPaths(root) : null;
+  const includeInfo = loadRuntimeInclude(root, policy);
+  if (includeInfo.warning) {
+    emitLegacySourceWarningOnce(root, includeInfo.warning);
+  }
   const allowPath = path => {
     if (!policy.configured) return true;
     if (!allowsUploadPath(policy, path, workspaceAllowedPaths).allowed) return false;
@@ -432,6 +439,21 @@ export function captureRepository(root) {
     }
     : null;
   const paths = new Set();
+  if (Array.isArray(includeInfo.include)) {
+    for (const incPath of includeInfo.include) {
+      if (policy.configured) {
+        const decision = allowsUploadPath(policy, incPath, workspaceAllowedPaths);
+        if (!decision.allowed) {
+          throw new RuntimeScopeError(
+            'runtime-upload-outside-allowlist',
+            `${incPath}: included path is blocked by pdd.json runtime upload policy (${decision.reason}).`,
+          );
+        }
+        checkRegularNoSymlink(root, incPath);
+      }
+      paths.add(incPath);
+    }
+  }
   const rootDirs = new Set();
   if (policy.configured && policy.root) {
     rootDirs.add(policy.root.replace(/\/$/, ''));

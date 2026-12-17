@@ -11,6 +11,9 @@ use std::fs;
 use std::path::Path;
 
 pub const RUNTIME_CONFIG_FILE: &str = "pdd.json";
+pub const LEGACY_SOURCE_CONFIG_FILE: &str = "pdd-source.json";
+pub const DEPRECATED_SOURCE_WARNING: &str = "pdd-source.json is deprecated; move \"include\" into \"runtime.include\" in pdd.json and remove pdd-source.json.";
+pub const DEPRECATED_SOURCE_IGNORED_WARNING: &str = "pdd-source.json is deprecated and ignored because pdd.json defines \"runtime.include\"; remove pdd-source.json.";
 const MAX_POLICY_BYTES: usize = 10_485_760;
 const MAX_ALLOWLIST_PATTERN_LEN: usize = 256;
 
@@ -70,6 +73,24 @@ pub struct RuntimeUploadPolicy {
     root: Option<String>,
     upload_allowlist: Option<Vec<AllowlistEntry>>,
     upload_allowlist_raw: Option<Vec<String>>,
+    include: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RuntimeIncludeSource {
+    #[serde(rename = "pdd.json")]
+    PddJson,
+    #[serde(rename = "pdd-source.json")]
+    PddSourceJson,
+    #[serde(rename = "none")]
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuntimeIncludeResolution {
+    pub include: Option<Vec<String>>,
+    pub source: RuntimeIncludeSource,
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -109,11 +130,16 @@ impl RuntimeUploadPolicy {
         self.upload_allowlist_raw.as_deref()
     }
 
+    pub fn include(&self) -> Option<&[String]> {
+        self.include.as_deref()
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "configured": self.configured,
             "root": self.root,
             "upload_allowlist": self.upload_allowlist_raw,
+            "include": self.include,
         })
     }
 
@@ -306,6 +332,123 @@ fn parse_allowlist_entry(raw: &str) -> Option<AllowlistEntry> {
     }
 }
 
+pub fn normalize_runtime_include_entry(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.trim() != raw || raw.len() > MAX_ALLOWLIST_PATTERN_LEN {
+        return None;
+    }
+    if raw.starts_with('/')
+        || raw.starts_with('~')
+        || raw.ends_with('/')
+        || has_windows_drive_prefix(raw)
+    {
+        return None;
+    }
+    if has_forbidden_root_chars(raw) || has_invalid_segment(raw) {
+        return None;
+    }
+    if is_protected_upload_path(raw) || raw == LEGACY_SOURCE_CONFIG_FILE {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+fn normalize_legacy_source_include_entry(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.trim() != raw || raw.len() > MAX_ALLOWLIST_PATTERN_LEN {
+        return None;
+    }
+    let stripped = raw.strip_prefix("./").unwrap_or(raw);
+    if stripped.is_empty()
+        || stripped.trim() != stripped
+        || stripped.starts_with('/')
+        || stripped.starts_with('~')
+        || stripped.ends_with('/')
+        || has_windows_drive_prefix(stripped)
+    {
+        return None;
+    }
+    if stripped
+        .bytes()
+        .any(|b| b <= 0x1f || b == 0x7f || b == b'\\')
+    {
+        return None;
+    }
+    if has_invalid_segment(stripped)
+        || is_protected_upload_path(stripped)
+        || stripped == LEGACY_SOURCE_CONFIG_FILE
+    {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+pub fn parse_legacy_source_config_json(text: &str) -> Result<Vec<String>, RuntimeScopeError> {
+    let doc: Value = serde_json::from_str(text).map_err(|_| {
+        config_invalid(format!(
+            "{LEGACY_SOURCE_CONFIG_FILE} contains invalid JSON."
+        ))
+    })?;
+    let Some(obj) = doc.as_object() else {
+        return Err(config_invalid(format!(
+            "{LEGACY_SOURCE_CONFIG_FILE} must be a JSON object with only an \"include\" array."
+        )));
+    };
+    if obj.len() != 1 || !obj.contains_key("include") {
+        return Err(config_invalid(format!(
+            "{LEGACY_SOURCE_CONFIG_FILE} must contain only an \"include\" array of repository-relative file paths."
+        )));
+    }
+    let Some(items) = obj.get("include").and_then(Value::as_array) else {
+        return Err(config_invalid(format!(
+            "\"include\" in {LEGACY_SOURCE_CONFIG_FILE} must be an array of exact repository-relative file paths."
+        )));
+    };
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(s) = item.as_str() else {
+            return Err(config_invalid(format!(
+                "\"include\" in {LEGACY_SOURCE_CONFIG_FILE} must be an array of exact repository-relative file paths."
+            )));
+        };
+        let Some(norm) = normalize_legacy_source_include_entry(s) else {
+            return Err(config_invalid(format!(
+                "Invalid \"include\" path \"{s}\" in {LEGACY_SOURCE_CONFIG_FILE}: must be a safe repository-relative file path."
+            )));
+        };
+        if seen.insert(norm.clone()) {
+            ordered.push(norm);
+        }
+    }
+    Ok(ordered)
+}
+
+pub fn resolve_runtime_include_from_json(
+    policy: &RuntimeUploadPolicy,
+    legacy_source_json: Option<&str>,
+) -> Result<RuntimeIncludeResolution, RuntimeScopeError> {
+    if let Some(inc) = policy.include() {
+        let warning = legacy_source_json.map(|_| DEPRECATED_SOURCE_IGNORED_WARNING.to_string());
+        return Ok(RuntimeIncludeResolution {
+            include: Some(inc.to_vec()),
+            source: RuntimeIncludeSource::PddJson,
+            warning,
+        });
+    }
+    let Some(legacy_text) = legacy_source_json else {
+        return Ok(RuntimeIncludeResolution {
+            include: None,
+            source: RuntimeIncludeSource::None,
+            warning: None,
+        });
+    };
+    let paths = parse_legacy_source_config_json(legacy_text)?;
+    Ok(RuntimeIncludeResolution {
+        include: Some(paths),
+        source: RuntimeIncludeSource::PddSourceJson,
+        warning: Some(DEPRECATED_SOURCE_WARNING.to_string()),
+    })
+}
+
 fn config_invalid(reason: impl Into<String>) -> RuntimeScopeError {
     RuntimeScopeError::new("runtime-config-invalid", reason)
 }
@@ -335,9 +478,9 @@ pub fn parse_runtime_upload_policy_value(
     };
 
     for key in runtime_obj.keys() {
-        if key != "root" && key != "upload_allowlist" {
+        if key != "root" && key != "upload_allowlist" && key != "include" {
             return Err(config_invalid(format!(
-                "Unknown key \"runtime.{key}\" in {RUNTIME_CONFIG_FILE}; allowed keys are \"root\" and \"upload_allowlist\"."
+                "Unknown key \"runtime.{key}\" in {RUNTIME_CONFIG_FILE}; allowed keys are \"root\", \"upload_allowlist\", and \"include\"."
             )));
         }
     }
@@ -390,17 +533,49 @@ pub fn parse_runtime_upload_policy_value(
         }
     };
 
-    if root.is_none() && upload_allowlist.is_none() {
+    let include = match runtime_obj.get("include") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            let mut seen = BTreeSet::new();
+            let mut ordered = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(config_invalid(format!(
+                        "\"runtime.include\" in {RUNTIME_CONFIG_FILE} must be an array of exact repository-relative file paths."
+                    )));
+                };
+                let Some(norm) = normalize_runtime_include_entry(s) else {
+                    return Err(config_invalid(format!(
+                        "Invalid \"runtime.include\" path \"{s}\" in {RUNTIME_CONFIG_FILE}: must be an exact safe repository-relative file path."
+                    )));
+                };
+                if seen.insert(norm.clone()) {
+                    ordered.push(norm);
+                }
+            }
+            Some(ordered)
+        }
+        Some(_) => {
+            return Err(config_invalid(format!(
+                "\"runtime.include\" in {RUNTIME_CONFIG_FILE} must be an array of exact repository-relative file paths."
+            )));
+        }
+    };
+
+    if root.is_none() && upload_allowlist.is_none() && include.is_none() {
         return Err(config_invalid(format!(
-            "\"runtime\" in {RUNTIME_CONFIG_FILE} must specify \"root\" and/or \"upload_allowlist\"."
+            "\"runtime\" in {RUNTIME_CONFIG_FILE} must specify \"root\", \"upload_allowlist\", and/or \"include\"."
         )));
     }
 
+    let configured = root.is_some() || upload_allowlist.is_some();
+
     Ok(RuntimeUploadPolicy {
-        configured: true,
+        configured,
         root,
         upload_allowlist,
         upload_allowlist_raw,
+        include,
     })
 }
 
@@ -460,6 +635,112 @@ pub fn load_runtime_upload_policy(root: &Path) -> Result<RuntimeUploadPolicy, Ru
     let text = String::from_utf8(bytes)
         .map_err(|_| config_unsafe(format!("{RUNTIME_CONFIG_FILE}: must be valid UTF-8 text.")))?;
     parse_runtime_upload_policy_json(&text)
+}
+
+pub fn load_runtime_include(
+    root: &Path,
+    policy: &RuntimeUploadPolicy,
+) -> Result<RuntimeIncludeResolution, RuntimeScopeError> {
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let legacy_path = canonical_root.join(LEGACY_SOURCE_CONFIG_FILE);
+    if let Some(inc) = policy.include() {
+        let warning = match fs::symlink_metadata(&legacy_path) {
+            Ok(_) => Some(DEPRECATED_SOURCE_IGNORED_WARNING.to_string()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => {
+                return Err(config_unsafe(format!(
+                    "{LEGACY_SOURCE_CONFIG_FILE}: cannot safely inspect configuration file."
+                )));
+            }
+        };
+        return Ok(RuntimeIncludeResolution {
+            include: Some(inc.to_vec()),
+            source: RuntimeIncludeSource::PddJson,
+            warning,
+        });
+    }
+    match fs::symlink_metadata(&legacy_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RuntimeIncludeResolution {
+                include: None,
+                source: RuntimeIncludeSource::None,
+                warning: None,
+            });
+        }
+        Err(_) => {
+            return Err(config_unsafe(format!(
+                "{LEGACY_SOURCE_CONFIG_FILE}: cannot safely inspect configuration file."
+            )));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(config_unsafe(format!(
+                    "{LEGACY_SOURCE_CONFIG_FILE} must be a regular file, not a symlink."
+                )));
+            }
+            if meta.len() as usize > MAX_POLICY_BYTES {
+                return Err(config_unsafe(format!(
+                    "{LEGACY_SOURCE_CONFIG_FILE} exceeds the maximum size limit."
+                )));
+            }
+        }
+    }
+    let bytes = match read_regular_bytes(
+        &canonical_root,
+        LEGACY_SOURCE_CONFIG_FILE,
+        MAX_POLICY_BYTES,
+        false,
+    ) {
+        ReadStatus::Ok(b) => b,
+        ReadStatus::Missing => {
+            return Ok(RuntimeIncludeResolution {
+                include: None,
+                source: RuntimeIncludeSource::None,
+                warning: None,
+            });
+        }
+        ReadStatus::Symlink | ReadStatus::NonFile | ReadStatus::TooLarge => {
+            return Err(config_unsafe(format!(
+                "{LEGACY_SOURCE_CONFIG_FILE} must be a regular local file within the size limit."
+            )));
+        }
+        ReadStatus::IoError(_) => {
+            return Err(config_unsafe(format!(
+                "{LEGACY_SOURCE_CONFIG_FILE}: cannot safely read configuration file."
+            )));
+        }
+    };
+    let text = String::from_utf8(bytes).map_err(|_| {
+        config_unsafe(format!(
+            "{LEGACY_SOURCE_CONFIG_FILE}: must be valid UTF-8 text."
+        ))
+    })?;
+    resolve_runtime_include_from_json(policy, Some(&text))
+}
+
+/// Fail closed when upload scoping is configured and any resolved `include` path
+/// falls outside the allowlist/workspace or traverses a symlink.
+pub fn validate_runtime_include_paths(
+    real_root: &Path,
+    policy: &RuntimeUploadPolicy,
+    workspace: Option<&WorkspacePolicy>,
+    include_paths: &[String],
+) -> Result<(), RuntimeScopeError> {
+    if !policy.is_configured() {
+        return Ok(());
+    }
+    for rel in include_paths {
+        if let Err(reason) = policy.check_path(rel, workspace) {
+            return Err(RuntimeScopeError::new(
+                "runtime-upload-outside-allowlist",
+                format!(
+                    "{rel}: included path is blocked by pdd.json runtime upload policy ({reason})."
+                ),
+            ));
+        }
+        let _ = check_regular_no_symlink(real_root, rel)?;
+    }
+    Ok(())
 }
 
 /// Inspect every path component from `real_root` to `rel_path` without following symlinks.
