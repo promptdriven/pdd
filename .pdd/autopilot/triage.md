@@ -1,6 +1,6 @@
 # Triage rules for promptdriven/pdd
 
-Autopilot loads this file from `origin/main` and applies it on top of the general classifier alongside `.pdd/autopilot/decisions.md`. Each rule covers a class of issues, never one issue number.
+Autopilot loads this file from `origin/main` and applies it on top of the general classifier alongside `product/plan.md` (`## Product Decisions`). Each rule covers a class of issues, never one issue number.
 
 ## Belongs here (`ready`)
 

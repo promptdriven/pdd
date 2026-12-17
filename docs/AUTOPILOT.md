@@ -38,22 +38,26 @@ pdd install herdr
 
 In Herdr cockpit mode, Autopilot creates isolated worktrees with `herdr --session pdd-autopilot-<repo> worktree create --no-focus`, dispatches prompts with `herdr --session pdd-autopilot-<repo> agent prompt`, inspects or waits with `herdr --session pdd-autopilot-<repo> agent list` / `agent get` / `agent wait`, and verifies completion from the worker's structured JSON exit receipt on disk rather than TUI idle heuristics.
 
-## Product Brain & 5-Minute Founder Inbox
+## Product Brain, Token-Budgeted Product Plan & 5-Minute Founder Inbox
 
 Autopilot loads your repository's living Product Brain strictly from `origin/<base>` (`git show origin/<base>:<path>`):
 
-- `product/plan.md` (fallback `ARCHITECTURE.md` / `README.md`) — architecture and boundaries.
+- `product/plan.md` (fallback `ARCHITECTURE.md` / `README.md`) — architecture, boundaries, and concise high-level "what, not how" `## Product Decisions` bounded by `product_plan_max_tokens` (default `6000` tokens). **New features always update `product/plan.md` first → Prompt Space → Code Space.**
 - `.pdd/autopilot/triage.md` — repository routing rules (`ready`, `needs-person`, `duplicate`, `cross-repo`, `out-of-scope`).
-- `.pdd/autopilot/decisions.md` — product taste, surface budget, verification bar, and non-goals.
+- Optional repo-specific Prompt-Space specs under `.pdd/autopilot/` — deterministic steps and repository rules promoted from retrospectives so repo owners can inspect, version, and fix their own Autopilot rules directly in Prompt Space.
 
 All human decisions roll into `$STATE/inbox.md` and `$STATE/inbox.jsonl` as crisp `<= 10`-line cards in **4 types only**:
 
-- **`[DESIGN]`** — Pre-code UX/API fork or cleaner folded alternative vs. `decisions.md`.
-- **`[SMELL]`** — Non-blocking alert when repeat regressions or a bug burst share one underlying root cause (*"Pause & redesign, or keep fixing?"*).
+- **`[DESIGN]`** — Pre-code UX/API fork or cleaner folded alternative vs. `product/plan.md` (`## Product Decisions`).
+- **`[SMELL]`** — Non-blocking alert when repeat regressions, a bug burst sharing one root cause, or recurring miss-triage gaps appear (*"Pause & redesign, or keep fixing?"*).
 - **`[SHIP]`** — Proved, reviewed PR ready for human merge in `mode: observe`.
 - **`[ESCALATE]`** — Real credentials, protected paths, or production actions needing a person.
 
-Whenever a human closes, rejects, or redirects an Autopilot PR, the `review-and-retro` playbook proposes pushing the lesson down the trust pyramid: permanent lint/test guard first, then a 1-line rule in `.pdd/autopilot/decisions.md`, then a playbook update.
+### Per-repo Prompt-Space retrospective & daily miss-triage report
+
+- **Per-repo deterministic Prompt-Space specs:** After running Autopilot across a few runs on a repo, `review-and-retro` promotes repeating deterministic steps and triage rules into repo-specific Prompt-Space specs (opened as a human-reviewed PR) so owners can read and adjust their own rules directly in Prompt Space.
+- **"Remove the Correction" trust pyramid:** Whenever a human closes, rejects, or redirects an Autopilot PR, `review-and-retro` proposes pushing the lesson down the trust pyramid: permanent lint/test guard first, then a repo-specific Prompt-Space spec or concise high-level rule in `product/plan.md` (`## Product Decisions`, within `product_plan_max_tokens`), then a playbook update.
+- **Automated daily miss-triage report:** A daily scheduled read-only audit run with a high-reasoning cross-family model produces a morning summary (`$STATE/miss-triage-YYYYMMDD.md`) explaining why skipped or unclaimed open issues were not taken, along with concrete recommendations to improve `.pdd/autopilot/triage.md`, repo Prompt-Space specs, or `product/plan.md`.
 
 ## Three stateless offline safety gates
 
@@ -65,7 +69,7 @@ pdd autopilot verify-receipt --receipt <path> [--head-sha <sha>] [--json]
 pdd autopilot ship-check --receipt <path> [--base origin/main] [--diff-ref HEAD] [--head-sha <sha>] [--ci-green] [--json]
 ```
 
-1. **`pdd autopilot check-policy`:** Reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` strictly from `--base` (never from the working tree or PR branch), validates schema consistency, and fails closed if `git diff --name-only <base>...<diff-ref>` edits any protected path (always protecting `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, and `.github/workflows/**`).
+1. **`pdd autopilot check-policy`:** Reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` strictly from `--base` (never from the working tree), validates schema consistency and enforces `product_plan_max_tokens` (on both base and modified `--diff-ref:product/plan.md`), and fails closed if `git diff --name-only <base>...<diff-ref>` edits any protected path (always protecting `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, and `.github/workflows/**`).
 2. **`pdd autopilot verify-receipt`:** Verifies a `pdd.autopilot.receipt.v1` JSON receipt tied to the exact `<head_sha>`: `repro_before`, passing real-surface `live_after` commands (refusing mocked-only proof), and a separate cross-family blind `SHIP` review with `0` P0 and `0` P1 findings (`reviewer_session != builder_session` and `reviewer_family != builder_family`).
 3. **`pdd autopilot ship-check`:** Combines `check-policy`, `verify-receipt`, `--ci-green`, and base-branch `mode`:
    - In **`mode: observe`**: always refuses auto-merge (`observe_mode_inbox_only`, exit `1`) and prints a `[SHIP]` Founder Inbox card.
@@ -86,16 +90,17 @@ Autopilot launches ready work continuously in isolated Git worktrees without art
 
 - **Protected files always hold for a person:** Changes to `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**`, or custom `protected_paths` fail `pdd autopilot check-policy` and never auto-merge.
 - **Cross-family independent review required:** A `same-family` or self-approved review fails `pdd autopilot verify-receipt` and never auto-merges.
-- **Trusted config only:** `/autopilot` reads `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` strictly from `git show origin/<base>:<path>`, and `pdd autopilot check-policy` reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` strictly from `--base` (while always protecting `REVIEW.md`) — never from a PR or working tree.
+- **Trusted config only:** `/autopilot` reads `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` strictly from `git show origin/<base>:<path>`, and `pdd autopilot check-policy` reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and base `product/plan.md` strictly from `--base` (enforcing `product_plan_max_tokens` on base and modified `--diff-ref:product/plan.md`, while always protecting `REVIEW.md`) — never from the working tree.
 
 ## Repository settings (`WORKFLOW.md`)
 
-Autopilot works without any config file. To customize settings for a repository, copy the starter templates from [`skills/autopilot/templates/`](../skills/autopilot/templates/), commit them (along with optional `.pdd/autopilot/triage.md` and `.pdd/autopilot/decisions.md`), and merge into your base branch.
+Autopilot works without any config file. To customize settings for a repository, copy the starter templates from [`skills/autopilot/templates/`](../skills/autopilot/templates/), commit them (along with optional `.pdd/autopilot/triage.md` and `## Product Decisions` in `product/plan.md`), and merge into your base branch.
 
 | Setting | What it controls | Default |
 |---|---|---|
 | `mode` | `observe` (human merges) or `auto` | `observe` |
 | `code_space` | How far PDD repos go past prompts in one PR: `on_demand`, `auto`, or `always` | `on_demand` |
+| `product_plan_max_tokens` | Strict max estimated token budget (`ceil(chars / 4)`) enforced on `product/plan.md` by `pdd autopilot check-policy` | `6000` |
 | `max_concurrent` | `auto` (continuous rolling flow bounded by host RAM/CPU/disk headroom, with no artificial batch cap) or an explicit integer `1–16` | `auto` |
 | `base` | Target branch for pull requests | `main` |
 | `label` | Priority GitHub label | `pdd:autopilot` |

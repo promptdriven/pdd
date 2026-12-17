@@ -20,6 +20,8 @@ const MAX_RECEIPT_BYTES: u64 = 1024 * 1024;
 const DEFAULT_BASE_REF: &str = "origin/main";
 const DEFAULT_DIFF_REF: &str = "HEAD";
 const RECEIPT_SCHEMA: &str = "pdd.autopilot.receipt.v1";
+const DEFAULT_PRODUCT_PLAN_MAX_TOKENS: usize = 6000;
+const PRODUCT_PLAN_PATH: &str = "product/plan.md";
 
 const DEFAULT_PROTECTED_PATHS: &[&str] = &[
     "WORKFLOW.md",
@@ -58,7 +60,8 @@ pub struct PolicyInput<'a> {
     pub diff_ref: &'a str,
     pub workflow_md: Option<&'a str>,
     pub triage_md: Option<&'a str>,
-    pub decisions_md: Option<&'a str>,
+    pub product_plan_md: Option<&'a str>,
+    pub diff_product_plan_md: Option<&'a str>,
     pub changed_files: &'a [String],
 }
 
@@ -69,6 +72,9 @@ pub struct PolicyResult {
     pub base_ref: String,
     pub diff_ref: String,
     pub protected_paths: Vec<String>,
+    pub product_plan_max_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product_plan_tokens: Option<usize>,
     pub violations: Vec<GateViolation>,
 }
 
@@ -140,6 +146,7 @@ fn unquote_yaml_scalar(raw: &str) -> String {
 struct ParsedWorkflow {
     mode: String,
     protected_paths: Vec<String>,
+    product_plan_max_tokens: usize,
     violations: Vec<GateViolation>,
 }
 
@@ -195,12 +202,14 @@ fn parse_workflow_frontmatter(raw: &str) -> ParsedWorkflow {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
+            product_plan_max_tokens: DEFAULT_PRODUCT_PLAN_MAX_TOKENS,
             violations,
         };
     };
 
     let mut mode = "observe".to_string();
     let mut custom_protected: Option<Vec<String>> = None;
+    let mut product_plan_max_tokens = DEFAULT_PRODUCT_PLAN_MAX_TOKENS;
     let mut in_protected_list = false;
 
     for line in lines {
@@ -245,6 +254,18 @@ fn parse_workflow_frontmatter(raw: &str) -> ParsedWorkflow {
                         ),
                         Some("WORKFLOW.md"),
                     ));
+                }
+            } else if let Some(rest) = line.strip_prefix("product_plan_max_tokens:") {
+                let val = unquote_yaml_scalar(rest);
+                match val.parse::<usize>() {
+                    Ok(n) if n >= 1 => product_plan_max_tokens = n,
+                    _ => violations.push(GateViolation::new(
+                        "invalid_product_plan_budget",
+                        format!(
+                            "WORKFLOW.md product_plan_max_tokens \"{val}\" is invalid; expected a positive integer >= 1."
+                        ),
+                        Some("WORKFLOW.md"),
+                    )),
                 }
             } else if let Some(rest) = line.strip_prefix("protected_paths:") {
                 let cleaned = strip_inline_comment(rest).trim();
@@ -292,8 +313,38 @@ fn parse_workflow_frontmatter(raw: &str) -> ParsedWorkflow {
     ParsedWorkflow {
         mode,
         protected_paths: effective,
+        product_plan_max_tokens,
         violations,
     }
+}
+
+fn estimate_tokens(text: &str) -> usize {
+    text.chars().count().div_ceil(4)
+}
+
+fn check_product_plan_budget(
+    label: &str,
+    content: &str,
+    max_tokens: usize,
+    violations: &mut Vec<GateViolation>,
+) -> usize {
+    let tokens = estimate_tokens(content);
+    if content.trim().is_empty() {
+        violations.push(GateViolation::new(
+            "empty_product_plan",
+            format!("{label} {PRODUCT_PLAN_PATH} exists but is empty."),
+            Some(PRODUCT_PLAN_PATH),
+        ));
+    } else if tokens > max_tokens {
+        violations.push(GateViolation::new(
+            "product_plan_over_budget",
+            format!(
+                "{label} {PRODUCT_PLAN_PATH} is ~{tokens} tokens (ceil(chars/4)), exceeding product_plan_max_tokens ({max_tokens}). Keep product/plan.md concise and high-level."
+            ),
+            Some(PRODUCT_PLAN_PATH),
+        ));
+    }
+    tokens
 }
 
 fn contains_whole_token_ci(haystack: &str, needle: &str) -> bool {
@@ -320,11 +371,15 @@ fn is_token_char(b: u8) -> bool {
 
 pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
     let mut violations = Vec::new();
-    let (mode, protected_paths) = match input.workflow_md {
+    let (mode, protected_paths, product_plan_max_tokens) = match input.workflow_md {
         Some(raw) => {
             let parsed = parse_workflow_frontmatter(raw);
             violations.extend(parsed.violations);
-            (parsed.mode, parsed.protected_paths)
+            (
+                parsed.mode,
+                parsed.protected_paths,
+                parsed.product_plan_max_tokens,
+            )
         }
         None => (
             "observe".to_string(),
@@ -332,6 +387,7 @@ pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
+            DEFAULT_PRODUCT_PLAN_MAX_TOKENS,
         ),
     };
 
@@ -345,14 +401,16 @@ pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
         }
     }
 
-    if let Some(decisions) = input.decisions_md {
-        if decisions.trim().is_empty() {
-            violations.push(GateViolation::new(
-                "empty_decisions_file",
-                "Base .pdd/autopilot/decisions.md exists but is empty.",
-                Some(".pdd/autopilot/decisions.md"),
-            ));
-        }
+    let mut product_plan_tokens = None;
+    if let Some(base_plan) = input.product_plan_md {
+        let base_tokens =
+            check_product_plan_budget("Base", base_plan, product_plan_max_tokens, &mut violations);
+        product_plan_tokens = Some(base_tokens);
+    }
+    if let Some(diff_plan) = input.diff_product_plan_md {
+        let diff_tokens =
+            check_product_plan_budget("Diff", diff_plan, product_plan_max_tokens, &mut violations);
+        product_plan_tokens = Some(diff_tokens);
     }
 
     let mut effective_protected = Vec::new();
@@ -418,6 +476,8 @@ pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
         base_ref: input.base_ref.to_string(),
         diff_ref: input.diff_ref.to_string(),
         protected_paths: effective_protected,
+        product_plan_max_tokens,
+        product_plan_tokens,
         violations,
     }
 }
@@ -864,6 +924,25 @@ fn git_show_optional(
     git_show(root, &spec).map(Some)
 }
 
+fn policy_error_result(
+    base_ref: &str,
+    diff_ref: &str,
+    code: &str,
+    message: impl Into<String>,
+    path: Option<&str>,
+) -> PolicyResult {
+    PolicyResult {
+        ok: false,
+        mode: "observe".to_string(),
+        base_ref: base_ref.to_string(),
+        diff_ref: diff_ref.to_string(),
+        protected_paths: Vec::new(),
+        product_plan_max_tokens: DEFAULT_PRODUCT_PLAN_MAX_TOKENS,
+        product_plan_tokens: None,
+        violations: vec![GateViolation::new(code, message, path)],
+    }
+}
+
 fn evaluate_policy_from_git(
     cwd: &Path,
     base_ref: &str,
@@ -871,18 +950,13 @@ fn evaluate_policy_from_git(
 ) -> (PolicyResult, Option<String>, Option<String>) {
     let Some(root) = git_root(cwd) else {
         return (
-            PolicyResult {
-                ok: false,
-                mode: "observe".to_string(),
-                base_ref: base_ref.to_string(),
-                diff_ref: diff_ref.to_string(),
-                protected_paths: Vec::new(),
-                violations: vec![GateViolation::new(
-                    "not_git_repo",
-                    "pdd autopilot check-policy must run inside a Git repository.",
-                    None,
-                )],
-            },
+            policy_error_result(
+                base_ref,
+                diff_ref,
+                "not_git_repo",
+                "pdd autopilot check-policy must run inside a Git repository.",
+                None,
+            ),
             None,
             None,
         );
@@ -890,18 +964,13 @@ fn evaluate_policy_from_git(
 
     let Some(base_sha) = resolve_commit(&root, base_ref) else {
         return (
-            PolicyResult {
-                ok: false,
-                mode: "observe".to_string(),
-                base_ref: base_ref.to_string(),
-                diff_ref: diff_ref.to_string(),
-                protected_paths: Vec::new(),
-                violations: vec![GateViolation::new(
-                    "invalid_base_ref",
-                    format!("Cannot resolve base ref \"{base_ref}\". Pass --base <ref>."),
-                    None,
-                )],
-            },
+            policy_error_result(
+                base_ref,
+                diff_ref,
+                "invalid_base_ref",
+                format!("Cannot resolve base ref \"{base_ref}\". Pass --base <ref>."),
+                None,
+            ),
             None,
             None,
         );
@@ -909,18 +978,13 @@ fn evaluate_policy_from_git(
 
     let Some(diff_sha) = resolve_commit(&root, diff_ref) else {
         return (
-            PolicyResult {
-                ok: false,
-                mode: "observe".to_string(),
-                base_ref: base_ref.to_string(),
-                diff_ref: diff_ref.to_string(),
-                protected_paths: Vec::new(),
-                violations: vec![GateViolation::new(
-                    "invalid_diff_ref",
-                    format!("Cannot resolve diff ref \"{diff_ref}\". Pass --diff-ref <ref>."),
-                    None,
-                )],
-            },
+            policy_error_result(
+                base_ref,
+                diff_ref,
+                "invalid_diff_ref",
+                format!("Cannot resolve diff ref \"{diff_ref}\". Pass --diff-ref <ref>."),
+                None,
+            ),
             Some(base_sha),
             None,
         );
@@ -930,18 +994,13 @@ fn evaluate_policy_from_git(
         Ok(v) => v,
         Err(e) => {
             return (
-                PolicyResult {
-                    ok: false,
-                    mode: "observe".to_string(),
-                    base_ref: base_ref.to_string(),
-                    diff_ref: diff_ref.to_string(),
-                    protected_paths: Vec::new(),
-                    violations: vec![GateViolation::new(
-                        "git_read_failed",
-                        format!("Failed reading {base_ref}:WORKFLOW.md: {e}"),
-                        Some("WORKFLOW.md"),
-                    )],
-                },
+                policy_error_result(
+                    base_ref,
+                    diff_ref,
+                    "git_read_failed",
+                    format!("Failed reading {base_ref}:WORKFLOW.md: {e}"),
+                    Some("WORKFLOW.md"),
+                ),
                 Some(base_sha),
                 Some(diff_sha),
             );
@@ -951,39 +1010,29 @@ fn evaluate_policy_from_git(
         Ok(v) => v,
         Err(e) => {
             return (
-                PolicyResult {
-                    ok: false,
-                    mode: "observe".to_string(),
-                    base_ref: base_ref.to_string(),
-                    diff_ref: diff_ref.to_string(),
-                    protected_paths: Vec::new(),
-                    violations: vec![GateViolation::new(
-                        "git_read_failed",
-                        format!("Failed reading {base_ref}:.pdd/autopilot/triage.md: {e}"),
-                        Some(".pdd/autopilot/triage.md"),
-                    )],
-                },
+                policy_error_result(
+                    base_ref,
+                    diff_ref,
+                    "git_read_failed",
+                    format!("Failed reading {base_ref}:.pdd/autopilot/triage.md: {e}"),
+                    Some(".pdd/autopilot/triage.md"),
+                ),
                 Some(base_sha),
                 Some(diff_sha),
             );
         }
     };
-    let decisions_md = match git_show_optional(&root, &base_sha, ".pdd/autopilot/decisions.md") {
+    let product_plan_md = match git_show_optional(&root, &base_sha, PRODUCT_PLAN_PATH) {
         Ok(v) => v,
         Err(e) => {
             return (
-                PolicyResult {
-                    ok: false,
-                    mode: "observe".to_string(),
-                    base_ref: base_ref.to_string(),
-                    diff_ref: diff_ref.to_string(),
-                    protected_paths: Vec::new(),
-                    violations: vec![GateViolation::new(
-                        "git_read_failed",
-                        format!("Failed reading {base_ref}:.pdd/autopilot/decisions.md: {e}"),
-                        Some(".pdd/autopilot/decisions.md"),
-                    )],
-                },
+                policy_error_result(
+                    base_ref,
+                    diff_ref,
+                    "git_read_failed",
+                    format!("Failed reading {base_ref}:{PRODUCT_PLAN_PATH}: {e}"),
+                    Some(PRODUCT_PLAN_PATH),
+                ),
                 Some(base_sha),
                 Some(diff_sha),
             );
@@ -1005,21 +1054,16 @@ fn evaluate_policy_from_git(
     );
     if !diff_out.ok() {
         return (
-            PolicyResult {
-                ok: false,
-                mode: "observe".to_string(),
-                base_ref: base_ref.to_string(),
-                diff_ref: diff_ref.to_string(),
-                protected_paths: Vec::new(),
-                violations: vec![GateViolation::new(
-                    "git_diff_failed",
-                    format!(
-                        "Failed running git diff {base_ref}...{diff_ref}: {}",
-                        diff_out.stderr_utf8().trim()
-                    ),
-                    None,
-                )],
-            },
+            policy_error_result(
+                base_ref,
+                diff_ref,
+                "git_diff_failed",
+                format!(
+                    "Failed running git diff {base_ref}...{diff_ref}: {}",
+                    diff_out.stderr_utf8().trim()
+                ),
+                None,
+            ),
             Some(base_sha),
             Some(diff_sha),
         );
@@ -1030,12 +1074,34 @@ fn evaluate_policy_from_git(
         .filter(|s| !s.is_empty())
         .collect();
 
+    let diff_product_plan_md = if changed_files.iter().any(|f| f == PRODUCT_PLAN_PATH) {
+        match git_show_optional(&root, &diff_sha, PRODUCT_PLAN_PATH) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    policy_error_result(
+                        base_ref,
+                        diff_ref,
+                        "git_read_failed",
+                        format!("Failed reading {diff_ref}:{PRODUCT_PLAN_PATH}: {e}"),
+                        Some(PRODUCT_PLAN_PATH),
+                    ),
+                    Some(base_sha),
+                    Some(diff_sha),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let result = check_policy(&PolicyInput {
         base_ref,
         diff_ref,
         workflow_md: workflow_md.as_deref(),
         triage_md: triage_md.as_deref(),
-        decisions_md: decisions_md.as_deref(),
+        product_plan_md: product_plan_md.as_deref(),
+        diff_product_plan_md: diff_product_plan_md.as_deref(),
         changed_files: &changed_files,
     });
     (result, Some(base_sha), Some(diff_sha))
@@ -1215,6 +1281,8 @@ pub(crate) fn run_check_policy(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
             "base_sha": base_sha,
             "diff_sha": diff_sha,
             "protected_paths": result.protected_paths,
+            "product_plan_max_tokens": result.product_plan_max_tokens,
+            "product_plan_tokens": result.product_plan_tokens,
             "violations": result.violations,
         }));
     } else if result.ok {
@@ -1445,17 +1513,22 @@ mod tests {
     }
 
     #[test]
-    fn check_policy_passes_clean_and_catches_drift_and_protected_edits() {
+    fn check_policy_passes_clean_and_catches_drift_budget_and_protected_edits() {
         let clean = check_policy(&PolicyInput {
             base_ref: "origin/main",
             diff_ref: "HEAD",
-            workflow_md: Some("---\nmode: observe\nprotected_paths:\n  - .github/**\n---\n# W\n"),
+            workflow_md: Some(
+                "---\nmode: observe\nproduct_plan_max_tokens: 100\nprotected_paths:\n  - .github/**\n---\n# W\n",
+            ),
             triage_md: Some("# Triage\nClassify into ready or needs-person.\n"),
-            decisions_md: Some("# Decisions\n1. Fold flags.\n"),
+            product_plan_md: Some("# Plan\n## Product Decisions\n1. Fold flags.\n"),
+            diff_product_plan_md: None,
             changed_files: &["src/lib.rs".to_string()],
         });
         assert!(clean.ok);
         assert_eq!(clean.mode, "observe");
+        assert_eq!(clean.product_plan_max_tokens, 100);
+        assert!(clean.product_plan_tokens.unwrap() <= 100);
         assert!(clean.protected_paths.contains(&"WORKFLOW.md".to_string()));
         assert!(clean
             .protected_paths
@@ -1464,9 +1537,14 @@ mod tests {
         let bad = check_policy(&PolicyInput {
             base_ref: "origin/main",
             diff_ref: "HEAD",
-            workflow_md: Some("---\nmode: auto\nprotected_paths: []\n---\n"),
+            workflow_md: Some(
+                "---\nmode: auto\nproduct_plan_max_tokens: 10\nprotected_paths: []\n---\n",
+            ),
             triage_md: Some("## Belongs here (`ready` or `needs-beef`)\n"),
-            decisions_md: Some("   \n"),
+            product_plan_md: Some("   \n"),
+            diff_product_plan_md: Some(
+                "# Product plan\n\nThis bloated plan exceeds ten tokens by containing more than forty chars.\n",
+            ),
             changed_files: &[
                 "WORKFLOW.md".to_string(),
                 ".pdd/autopilot/triage.md".to_string(),
@@ -1475,7 +1553,8 @@ mod tests {
         assert!(!bad.ok);
         let codes: Vec<&str> = bad.violations.iter().map(|v| v.code.as_str()).collect();
         assert!(codes.contains(&"retired_triage_label"));
-        assert!(codes.contains(&"empty_decisions_file"));
+        assert!(codes.contains(&"empty_product_plan"));
+        assert!(codes.contains(&"product_plan_over_budget"));
         assert_eq!(
             codes
                 .iter()
@@ -1486,24 +1565,38 @@ mod tests {
     }
 
     #[test]
-    fn check_policy_fails_closed_on_malformed_frontmatter_or_mode() {
+    fn check_policy_fails_closed_on_malformed_frontmatter_mode_or_budget() {
         let bad_mode = check_policy(&PolicyInput {
             base_ref: "origin/main",
             diff_ref: "HEAD",
             workflow_md: Some("---\nmode: yolo\n---\n"),
             triage_md: None,
-            decisions_md: None,
+            product_plan_md: None,
+            diff_product_plan_md: None,
             changed_files: &[],
         });
         assert!(!bad_mode.ok);
         assert_eq!(bad_mode.violations[0].code, "invalid_mode");
+
+        let bad_budget = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some("---\nmode: observe\nproduct_plan_max_tokens: 0\n---\n"),
+            triage_md: None,
+            product_plan_md: None,
+            diff_product_plan_md: None,
+            changed_files: &[],
+        });
+        assert!(!bad_budget.ok);
+        assert_eq!(bad_budget.violations[0].code, "invalid_product_plan_budget");
 
         let unclosed = check_policy(&PolicyInput {
             base_ref: "origin/main",
             diff_ref: "HEAD",
             workflow_md: Some("---\nmode: auto\n"),
             triage_md: None,
-            decisions_md: None,
+            product_plan_md: None,
+            diff_product_plan_md: None,
             changed_files: &[],
         });
         assert!(!unclosed.ok);
@@ -1551,7 +1644,8 @@ mod tests {
             diff_ref: "HEAD",
             workflow_md: Some("---\nmode: observe\n---\n"),
             triage_md: None,
-            decisions_md: None,
+            product_plan_md: None,
+            diff_product_plan_md: None,
             changed_files: &["src/app.rs".to_string()],
         });
         let receipt = verify_receipt(&valid_receipt("abc1234"), "abc1234");
@@ -1570,7 +1664,8 @@ mod tests {
             diff_ref: "HEAD",
             workflow_md: Some("---\nmode: auto\n---\n"),
             triage_md: None,
-            decisions_md: None,
+            product_plan_md: None,
+            diff_product_plan_md: None,
             changed_files: &["src/app.rs".to_string()],
         });
         let no_ci = ship_check(&auto_policy, &receipt, false);
@@ -1593,7 +1688,8 @@ mod tests {
                 "---\nmode: auto\nprotected_paths:\n- .github/**\n- Cargo.toml\n---\n",
             ),
             triage_md: None,
-            decisions_md: None,
+            product_plan_md: None,
+            diff_product_plan_md: None,
             changed_files: &[".github/workflows/ci.yml".to_string()],
         });
         assert!(!col0.ok);
@@ -1622,7 +1718,8 @@ mod tests {
             diff_ref: "HEAD",
             workflow_md: Some("---\nmode: observe\n---\n"),
             triage_md: None,
-            decisions_md: None,
+            product_plan_md: None,
+            diff_product_plan_md: None,
             changed_files: &["src/app.rs".to_string()],
         });
         let obs = ship_check(&obs_policy, &rec, true);
@@ -1638,7 +1735,8 @@ mod tests {
                 "---\nmode: auto\nprotected_paths:\n  - .github/\n  - /docs/**\n---\n",
             ),
             triage_md: None,
-            decisions_md: None,
+            product_plan_md: None,
+            diff_product_plan_md: None,
             changed_files: &[
                 ".github/workflows/ci.yml".to_string(),
                 "docs/secret.md".to_string(),
@@ -1660,7 +1758,8 @@ mod tests {
                 "---\nmode: auto\nprotected_paths:\n  - \"{a,b}.rs\"\n  - \"!ok.rs\"\n---\n",
             ),
             triage_md: None,
-            decisions_md: None,
+            product_plan_md: None,
+            diff_product_plan_md: None,
             changed_files: &[],
         });
         assert!(!bad_glob.ok);

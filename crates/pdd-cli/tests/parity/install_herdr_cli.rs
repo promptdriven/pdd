@@ -350,16 +350,19 @@ mod autopilot_gates_tests {
         let home = tempdir().unwrap();
         git(repo.path(), &["init", "-q", "-b", "main"]);
         fs::create_dir_all(repo.path().join(".pdd/autopilot")).unwrap();
+        fs::create_dir_all(repo.path().join("product")).unwrap();
         fs::create_dir_all(repo.path().join("src")).unwrap();
         fs::write(
             repo.path().join("WORKFLOW.md"),
-            format!("---\nmode: {mode}\nprotected_paths:\n{protected}---\n# Workflow\n"),
+            format!(
+                "---\nmode: {mode}\nproduct_plan_max_tokens: 100\nprotected_paths:\n{protected}---\n# Workflow\n"
+            ),
         )
         .unwrap();
         fs::write(repo.path().join(".pdd/autopilot/triage.md"), triage_md).unwrap();
         fs::write(
-            repo.path().join(".pdd/autopilot/decisions.md"),
-            "# Decisions\n\n1. Prove fixes on the real binary.\n",
+            repo.path().join("product/plan.md"),
+            "# Plan\n\n## Product Decisions\n1. Prove fixes on the real binary.\n",
         )
         .unwrap();
         fs::write(repo.path().join("src/app.rs"), "fn main() {}\n").unwrap();
@@ -436,6 +439,32 @@ mod autopilot_gates_tests {
         assert_eq!(v["schema_version"], "pdd.autopilot-policy.v1");
         assert_eq!(v["ok"], true);
         assert_eq!(v["mode"], "auto");
+        assert_eq!(v["product_plan_max_tokens"], 100);
+        assert!(v["product_plan_tokens"].as_u64().unwrap() <= 100);
+
+        // PR bloating product/plan.md past base product_plan_max_tokens fails closed.
+        git(
+            repo.path(),
+            &["checkout", "-q", "-b", "feat/bloat", "origin/main"],
+        );
+        fs::write(repo.path().join("product/plan.md"), "x".repeat(600)).unwrap();
+        git(repo.path(), &["add", "product/plan.md"]);
+        git(repo.path(), &["commit", "-q", "-m", "bloat product plan"]);
+        let (bloat_code, bloat_out, _) = run_pdd(
+            repo.path(),
+            home.path(),
+            &["autopilot", "check-policy", "--json"],
+        );
+        assert_eq!(
+            bloat_code, 1,
+            "over-budget product/plan.md must fail closed: {bloat_out}"
+        );
+        let bv: Value = serde_json::from_str(&bloat_out).unwrap();
+        assert!(bv["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "product_plan_over_budget"));
 
         git(
             repo.path(),

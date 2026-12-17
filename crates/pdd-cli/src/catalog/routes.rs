@@ -823,7 +823,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         options: &[OptionSpec::text("--base"), OptionSpec::text("--diff-ref"), OptionSpec::flag("--json")],
         forms: &[HelpForm {
             form: "pdd autopilot check-policy [--base REF] [--diff-ref REF] [--json]",
-            description: "Read WORKFLOW.md, .pdd/autopilot/triage.md, and .pdd/autopilot/decisions.md strictly from --base (default origin/main), validate schema hygiene, and fail closed if git diff --name-only <base>...<diff-ref> modifies any protected path.",
+            description: "Read WORKFLOW.md, .pdd/autopilot/triage.md, and product/plan.md strictly from --base (default origin/main), validate schema hygiene and product_plan_max_tokens budget, and fail closed if git diff --name-only <base>...<diff-ref> modifies any protected path.",
         }],
         hidden_forms: &[],
     },

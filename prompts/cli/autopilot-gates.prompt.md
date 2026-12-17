@@ -1,13 +1,13 @@
 # Autopilot safety gates
 
-Checks repository Autopilot policy from the base branch, validates exact-commit proof receipts, and decides whether a pull request may auto-merge or wait in the Founder Inbox.
+Checks repository Autopilot policy and product-plan token budget from the base branch, validates exact-commit proof receipts, and decides whether a pull request may auto-merge or wait in the Founder Inbox.
 
-Honor-system workflow rules fail silently when a pull request edits its own policy file, reuses a stale proof receipt, or self-approves a change. Three stateless offline checks fail closed on policy drift, missing real-surface proof, or unauthorized merges before any merge happens.
+Honor-system workflow rules fail silently when a pull request edits its own policy file, bloats the living product plan past its token budget, reuses a stale proof receipt, or self-approves a change. Three stateless offline checks fail closed on policy drift, product-plan bloat, missing real-surface proof, or unauthorized merges before any merge happens.
 
 **In short**
 - Starts when a person or `/autopilot` runs `pdd autopilot check-policy`, `pdd autopilot verify-receipt`, or `pdd autopilot ship-check`.
-- Limits: policy files are read strictly from the base ref, commit SHAs are `7` to `40` hex characters (full `40`-character commit SHA when resolved by Git in CLI runs), receipts use schema `pdd.autopilot.receipt.v1` with `mocked_only: false`, and Founder Inbox `[SHIP]` cards stay within `10` lines with sanitized single-line fields.
-- When it says no: returns `ok: false` with exact violation codes (`invalid_workflow_frontmatter`, `invalid_mode`, `invalid_protected_paths`, `retired_triage_label`, `empty_decisions_file`, `protected_path_modified`, `invalid_schema`, `missing_head_sha`, `invalid_head_sha`, `stale_head_sha`, `invalid_repro_before`, `mocked_only_proof`, `invalid_live_after`, `review_not_ship`, `blocking_findings`, `stale_review_sha`, `missing_review_session`, `self_review_forbidden`, `missing_model_family`, `same_family_review`, `ci_not_green`, `head_sha_diff_mismatch`, `same_base_and_diff`, `untrusted_base_ref`, `observe_mode_inbox_only`, or `gate_failed`) and never approves a merge.
+- Limits: policy files are read strictly from the base ref, `product/plan.md` stays within `product_plan_max_tokens` (default `6000` estimated tokens at `ceil(chars / 4)`), commit SHAs are `7` to `40` hex characters (full `40`-character commit SHA when resolved by Git in CLI runs), receipts use schema `pdd.autopilot.receipt.v1` with `mocked_only: false`, and Founder Inbox `[SHIP]` cards stay within `10` lines with sanitized single-line fields.
+- When it says no: returns `ok: false` with exact violation codes (`invalid_workflow_frontmatter`, `invalid_mode`, `invalid_protected_paths`, `invalid_product_plan_budget`, `retired_triage_label`, `empty_product_plan`, `product_plan_over_budget`, `protected_path_modified`, `invalid_schema`, `missing_head_sha`, `invalid_head_sha`, `stale_head_sha`, `invalid_repro_before`, `mocked_only_proof`, `invalid_live_after`, `review_not_ship`, `blocking_findings`, `stale_review_sha`, `missing_review_session`, `self_review_forbidden`, `missing_model_family`, `same_family_review`, `ci_not_green`, `head_sha_diff_mismatch`, `same_base_and_diff`, `untrusted_base_ref`, `observe_mode_inbox_only`, or `gate_failed`) and never approves a merge.
 
 <!-- Run pdd draw to insert the prompt card image here. -->
 
@@ -20,7 +20,7 @@ Honor-system workflow rules fail silently when a pull request edits its own poli
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `check_policy` | `{ base_ref: text, diff_ref: text, workflow_md?: text, triage_md?: text, decisions_md?: text, changed_files: text[] }` | `{ ok: bool, mode: text, base_ref: text, diff_ref: text, protected_paths: text[], violations: { code: text, message: text, path?: text }[] }` | — | — |
+| `check_policy` | `{ base_ref: text, diff_ref: text, workflow_md?: text, triage_md?: text, product_plan_md?: text, diff_product_plan_md?: text, changed_files: text[] }` | `{ ok: bool, mode: text, base_ref: text, diff_ref: text, protected_paths: text[], product_plan_max_tokens: int, product_plan_tokens?: int, violations: { code: text, message: text, path?: text }[] }` | — | — |
 | `verify_receipt` | `{ receipt: object, head_sha: text }` | `{ ok: bool, head_sha: text, violations: { code: text, message: text, path?: text }[], summary?: { issue?: text, pr?: text, title?: text, builder_family?: text, reviewer_family?: text, reviewed_sha?: text } }` | — | — |
 | `ship_check` | `{ policy_result: object, receipt_result: object, ci_green: bool }` | `{ ok: bool, decision: text, code: text, mode: text, violations: { code: text, message: text, path?: text }[], inbox_card?: text }` | — | — |
 
@@ -28,24 +28,28 @@ Honor-system workflow rules fail silently when a pull request edits its own poli
 
 ## From base policy to merge decision
 
-Elena finishes a bug fix at commit `abc1234` and runs the three Autopilot safety gates before landing her pull request. First, `check_policy` reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` from `origin/main` and compares the diff paths against protected globs. Next, `verify_receipt` checks her JSON proof receipt against commit `abc1234`, confirming a real failure before the fix, a real passing command after the fix with `mocked_only: false`, and a zero-finding `SHIP` verdict from a separate blind reviewer in a different model family. Finally, `ship_check` combines the policy result, receipt result, `--ci-green`, and base-branch mode. Because `origin/main:WORKFLOW.md` sets `mode: observe`, `ship_check` refuses auto-merge with `observe_mode_inbox_only` and prints a sanitized `[SHIP]` Founder Inbox card for a person to merge. **Every gate is stateless and fail-closed: any missing proof, stale commit SHA, retired triage label, protected path edit, or `observe` mode stops auto-merge.**
+Elena finishes a bug fix at commit `abc1234` and runs the three Autopilot safety gates before landing her pull request. First, `check_policy` reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` from `origin/main`, checks that `product/plan.md` stays within its configured `product_plan_max_tokens` budget, and compares the diff paths against protected globs. Next, `verify_receipt` checks her JSON proof receipt against commit `abc1234`, confirming a real failure before the fix, a real passing command after the fix with `mocked_only: false`, and a zero-finding `SHIP` verdict from a separate blind reviewer in a different model family. Finally, `ship_check` combines the policy result, receipt result, `--ci-green`, and base-branch mode. Because `origin/main:WORKFLOW.md` sets `mode: observe`, `ship_check` refuses auto-merge with `observe_mode_inbox_only` and prints a sanitized `[SHIP]` Founder Inbox card for a person to merge. **Every gate is stateless and fail-closed: any missing proof, stale commit SHA, retired triage label, over-budget product plan, protected path edit, or `observe` mode stops auto-merge.**
 
 ### `check_policy`
 
-**Reads Autopilot policy strictly from the base ref and verifies schema hygiene and protected paths against the changed files.**
+**Reads Autopilot policy and product-plan budget strictly from the base ref and verifies schema hygiene, token budget, and protected paths against the changed files.**
 
-All policy texts (`workflow_md`, `triage_md`, and `decisions_md`) come exclusively from `base_ref` (via `git show <base>:<path>` in the CLI), never from the pull request branch or working tree. In CLI invocations, missing Git repository or unresolvable refs/files fail closed with `not_git_repo`, `invalid_base_ref`, `invalid_diff_ref`, `git_read_failed`, or `git_diff_failed`.
+All policy settings (`workflow_md`, `triage_md`, and base `product_plan_md`) come exclusively from `base_ref` (via `git show <base>:<path>` in the CLI), never from the working tree. When `product/plan.md` is modified in `<base>...<diff_ref>`, the CLI also reads `<diff_ref>:product/plan.md` as `diff_product_plan_md` and enforces the base `product_plan_max_tokens` budget on it before merge. In CLI invocations, missing Git repository or unresolvable refs/files fail closed with `not_git_repo`, `invalid_base_ref`, `invalid_diff_ref`, `git_read_failed`, or `git_diff_failed`.
 
-- When `workflow_md` is missing (`null` or omitted), `mode` defaults to `"observe"` and the effective `protected_paths` list starts with `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, and `.github/workflows/**`.
+- When `workflow_md` is missing (`null` or omitted), `mode` defaults to `"observe"`, `product_plan_max_tokens` defaults to `6000`, and the effective `protected_paths` list starts with `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, and `.github/workflows/**`.
 - When `workflow_md` is present, it must begin with YAML frontmatter delimited by `---` on the first line and a closing `---` (or `...`) line. Missing or unclosed frontmatter adds violation `invalid_workflow_frontmatter`.
 - `mode` in frontmatter defaults to `"observe"` when omitted. Only `"observe"` and `"auto"` are valid; any other value adds violation `invalid_mode`.
+- `product_plan_max_tokens` in frontmatter defaults to `6000` when omitted. It must be a positive integer (`>= 1`); `0`, negative values, or non-integers add violation `invalid_product_plan_budget`.
 - `protected_paths` in frontmatter, when present, accepts an inline YAML list or a block YAML list (both indented and column-0 `- item` entries). Leading `/` or `./` prefixes are stripped, and entries ending in `/` (such as `.github/`) normalize to `<dir>/**` so all files under that directory are protected. Empty items, non-list values, invalid globs, or unsupported glob syntax (`{`, `}`, `[`, `]`, or leading `!`) add violation `invalid_protected_paths`.
 - Even when `workflow_md` defines custom `protected_paths` or an empty list, `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, and `.github/workflows/**` are always merged into `protected_paths` so a branch can never self-modify Autopilot policy or CI workflows without human merge.
 - When `triage_md` is present and contains the retired label token `needs-beef` (case-insensitive whole word, not inside a longer identifier), `check_policy` adds violation `retired_triage_label` with `path: ".pdd/autopilot/triage.md"`.
-- When `decisions_md` is present and blank after trimming whitespace, `check_policy` adds violation `empty_decisions_file` with `path: ".pdd/autopilot/decisions.md"`.
+- For `product_plan_md` (from base) and, when provided, `diff_product_plan_md` (from diff ref):
+  - Estimated token count is `ceil(chars / 4)` (i.e. `(chars + 3) / 4`, where `chars` is Unicode scalar count). `product_plan_tokens` reports the checked token count (using `diff_product_plan_md` when provided, otherwise `product_plan_md`).
+  - If a provided product plan is blank after trimming whitespace, `check_policy` adds violation `empty_product_plan` with `path: "product/plan.md"`.
+  - If the estimated token count exceeds `product_plan_max_tokens`, `check_policy` adds violation `product_plan_over_budget` with `path: "product/plan.md"`.
 - Every file in `changed_files` matching any effective glob in `protected_paths` adds violation `protected_path_modified` with `path` set to that file.
 
-For example: if `origin/main:WORKFLOW.md` protects `.github/**` and a pull request edits both `WORKFLOW.md` (attempting to remove `protected_paths`) and `.github/workflows/ci.yml`, `check_policy` reads `origin/main:WORKFLOW.md` and reports `protected_path_modified` for both files.
+For example: if `origin/main:WORKFLOW.md` sets `product_plan_max_tokens: 100` and a pull request updates `product/plan.md` to `500` characters (`125` estimated tokens), `check_policy` reports `product_plan_over_budget` for `product/plan.md`.
 
 `ok` is `true` only when `violations` is empty.
 

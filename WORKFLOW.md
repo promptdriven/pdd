@@ -1,6 +1,7 @@
 ---
 mode: observe
 code_space: auto
+product_plan_max_tokens: 6000
 allow_same_family_in_observe: false
 base: main
 label: pdd:autopilot
@@ -78,7 +79,7 @@ Autopilot reads this file only from `origin/main`. Invoke `/autopilot` (`$autopi
 
 ## How to verify a change here
 
-- Product rules: `AGENTS.md`, `CONTRIBUTING.md`, and `.pdd/autopilot/decisions.md`. Change the owning prompt before the code.
+- Product rules: `AGENTS.md`, `CONTRIBUTING.md`, and `product/plan.md` (`## Product Decisions`, within `product_plan_max_tokens`). New features update `product/plan.md` first -> Prompt Space -> Code Space.
 - Find the owning prompt in this order:
   1. `pdd owner <path>`.
   2. A `// Prompt:` header at the top of the file.
@@ -93,7 +94,7 @@ Autopilot reads this file only from `origin/main`. Invoke `/autopilot` (`$autopi
 
 ## Review
 
-The blind review contract is `REVIEW.md` at the base commit. Its output extends the default shape in the `review-and-retro` playbook. The review swarm runs at most `max_repair_rounds + 1` rounds (3 here). Repository triage and product taste rules are `.pdd/autopilot/triage.md` and `.pdd/autopilot/decisions.md`.
+The blind review contract is `REVIEW.md` at the base commit. Its output extends the default shape in the `review-and-retro` playbook. The review swarm runs at most `max_repair_rounds + 1` rounds (3 here). Repository triage rules are `.pdd/autopilot/triage.md` and product decisions live in `product/plan.md` (`## Product Decisions`).
 
 ## Public hygiene
 

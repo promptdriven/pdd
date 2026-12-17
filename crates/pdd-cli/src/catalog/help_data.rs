@@ -687,9 +687,9 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
         "autopilot check-policy" => Some(concat!(
             "Usage: pdd autopilot check-policy [--base REF] [--diff-ref REF] [--json]\n",
             "\n",
-            "Read WORKFLOW.md, .pdd/autopilot/triage.md, and .pdd/autopilot/decisions.md\n",
-            "strictly from --base (never from the working tree), check schema hygiene,\n",
-            "and fail closed when changed files match any protected path.\n",
+            "Read WORKFLOW.md, .pdd/autopilot/triage.md, and product/plan.md strictly\n",
+            "from --base (never from the working tree), check schema hygiene and\n",
+            "product_plan_max_tokens budget, and fail closed on protected path edits.\n",
             "\n",
             "Options:\n",
             "  --base REF      Trusted base ref (default: origin/main).\n",

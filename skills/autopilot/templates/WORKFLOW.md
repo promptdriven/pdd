@@ -1,6 +1,7 @@
 ---
 mode: observe            # observe: human merges via [SHIP] inbox card. auto: ships only when all 3 gates + CI pass.
 code_space: on_demand    # on_demand (default: pause in Prompt Space on features/prompt edits) | auto | always
+product_plan_max_tokens: 6000  # strict max estimated tokens (ceil(chars/4)) for product/plan.md
 allow_same_family_in_observe: false
 base: main
 label: pdd:autopilot
@@ -58,24 +59,22 @@ Trusted only from `origin/<base>` — never read from a PR or working tree. Chan
 
 ## How work flows here
 
-1. Load Product Brain from `origin/<base>`: `product/plan.md` (or `ARCHITECTURE.md` / `README.md`), `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md`.
+1. Load Product Brain from `origin/<base>`: `product/plan.md` (with `## Product Decisions`, within `product_plan_max_tokens`), `.pdd/autopilot/triage.md`, and any repo-specific Prompt-Space specs under `.pdd/autopilot/`.
 2. Triage open issues read-only, flag semantic `[SMELL]` root-cause bursts without blocking healthy lanes, and launch ready units continuously in isolated worktrees.
-3. Each Owner challenges the UX/API against `decisions.md`, reproduces the bug live BEFORE coding, proves the fix AFTER on the real surface, and writes a `pdd.autopilot.receipt.v1` JSON receipt.
+3. Each Owner challenges UX/API against `product/plan.md` (`## Product Decisions`), updates `product/plan.md` first for new features → Prompt Space → Code Space, reproduces bugs live BEFORE coding, proves fixes AFTER on the real surface, and writes a `pdd.autopilot.receipt.v1` JSON receipt.
 4. A separate cross-family blind Reviewer audits `<head_sha>` against `REVIEW.md` and `pdd autopilot verify-receipt` + `pdd autopilot ship-check` enforce merge readiness.
 5. `observe`: `ship-check` refuses auto-merge and posts a `[SHIP]` Founder Inbox card. `auto`: Lead merges pinned to `<head_sha>` only when BOTH trusted `origin/<base>:WORKFLOW.md` and the personal profile set `mode: auto`, the issue is not operator-marked, and `ship-check --ci-green` exits `0` (exit `0` is necessary, not sufficient alone).
+6. Retrospectives promote repeating deterministic steps into repo-specific Prompt-Space specs under `.pdd/autopilot/`, and a daily high-reasoning cross-family miss-triage report explains skipped issues and recommends triage improvements.
 
-## Starter `.pdd/autopilot/decisions.md` format
+## Starter `## Product Decisions` section in `product/plan.md`
 
-Commit `.pdd/autopilot/decisions.md` on `<base>` to give Autopilot your repository's product taste:
+Keep high-level "what, not how" product decisions inside `product/plan.md` within `product_plan_max_tokens`:
 
 ```markdown
-# Product decisions for <repo>
+## Product Decisions
 
-## Surface budget and product taste
 1. Prefer extending existing commands/flags over adding new top-level verbs.
 2. Delete dead code instead of keeping unused compatibility shims.
-
-## Verification and safety bar
 3. Prove every PR on the real compiled binary or live surface (BEFORE -> AFTER).
 4. Never touch live deploys, releases, IAM, or billing config without explicit human approval.
 ```
