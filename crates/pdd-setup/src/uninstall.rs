@@ -156,6 +156,7 @@ pub struct UninstallOptions<'a> {
     pub yes: bool,
     pub dry_run: bool,
     pub interactive: bool,
+    pub verbose: bool,
 }
 
 fn resolve_home(env: &BTreeMap<String, String>) -> PathBuf {
@@ -1588,30 +1589,45 @@ where
             show_path(&mcp.file)
         );
     }
-    if let Some(ref rc) = plan.runtime_client_dir {
-        let _ = writeln!(stdout, "  • Runtime client cache: {}", show_path(rc));
-    } else {
-        for entry in &plan.runtime_client_entries {
-            let _ = writeln!(
-                stdout,
-                "  • Runtime client cache entry: {}",
-                show_path(entry)
-            );
-        }
-    }
-    if let Some(ref rt) = plan.runtime_dir {
-        let _ = writeln!(stdout, "  • Runtime state folder: {}", show_path(rt));
-    } else {
-        for entry in &plan.runtime_entries {
-            let _ = writeln!(stdout, "  • Runtime state entry: {}", show_path(entry));
-        }
-    }
-    if let Some(ref st) = plan.state_dir {
-        let _ = writeln!(stdout, "  • PDD state folder: {}", show_path(st));
-    } else {
-        for entry in &plan.state_entries {
-            let _ = writeln!(stdout, "  • PDD state entry: {}", show_path(entry));
-        }
+    let rc_base = managed_runtime_client_dir(opts.env, &home);
+    let rt_base = pdd_runtime_dir(&home);
+    let st_base = pdd_state_dir(opts.env);
+    let mut collapsed = false;
+    collapsed |= crate::uninstall_format::write_managed_uninstall_section(
+        stdout,
+        "Runtime client cache",
+        "Runtime client cache entry",
+        plan.runtime_client_dir.as_deref(),
+        &plan.runtime_client_entries,
+        rc_base.as_deref(),
+        opts.verbose,
+        &show_path,
+    );
+    collapsed |= crate::uninstall_format::write_managed_uninstall_section(
+        stdout,
+        "Runtime state folder",
+        "Runtime state entry",
+        plan.runtime_dir.as_deref(),
+        &plan.runtime_entries,
+        rt_base.as_deref(),
+        opts.verbose,
+        &show_path,
+    );
+    collapsed |= crate::uninstall_format::write_managed_uninstall_section(
+        stdout,
+        "PDD state folder",
+        "PDD state entry",
+        plan.state_dir.as_deref(),
+        &plan.state_entries,
+        st_base.as_deref(),
+        opts.verbose,
+        &show_path,
+    );
+    if collapsed && !opts.verbose {
+        let _ = writeln!(
+            stdout,
+            "  (pass --verbose to list every individual cache/state file)"
+        );
     }
     for profile in &plan.shell_blocks {
         let _ = writeln!(stdout, "  • Legacy shell block: {}", show_path(profile));

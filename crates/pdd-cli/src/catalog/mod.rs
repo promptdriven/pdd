@@ -2,6 +2,7 @@
 
 //! Public CLI command catalog, help text, retired command guidance, and help renderer.
 
+mod accounts_help;
 mod help_data;
 mod routes;
 

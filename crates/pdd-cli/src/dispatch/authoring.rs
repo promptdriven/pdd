@@ -1425,6 +1425,7 @@ fn dispatch_try_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
 pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let check = has_flag(&plan.options, "--check");
     let json = has_flag(&plan.options, "--json");
+    let verbose = has_flag(&plan.options, "--verbose");
     let theme_str = opt_str(&plan.options, "--theme").unwrap_or("auto");
     let Some(theme) = Theme::parse(theme_str) else {
         write_stderr_safe(&format!(
@@ -1498,73 +1499,125 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return if report.ok { 0 } else { 1 };
     }
 
-    if !report.cards.is_empty() {
-        let mut out = format!(
-            "{:<28} {:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {:<22} {:>7} {:>7}  {}\n",
-            "prompt",
-            "rows",
-            "inputs",
-            "outputs",
-            "merged",
-            "on row",
-            "crossings",
-            "below P / C / S / ports",
-            "height",
-            "bytes",
-            "status"
-        );
-        for card in &report.cards {
-            let status_label = match card.status {
-                CardStatus::Written => "WRITTEN",
-                CardStatus::Unchanged => "OK",
-                CardStatus::Fresh => "OK",
-                CardStatus::Stale => "STALE",
-                CardStatus::Missing => "MISSING",
-                CardStatus::Orphan => "ORPHAN",
-                CardStatus::Failed => "FAILED",
-            };
-            let rows_col = format!("{} {}", card.entries, card.word);
-            let deps_col = format!(
-                "{} / {} / {} / {}",
-                card.deps[0], card.deps[1], card.deps[2], card.deps[3]
-            );
-            let id_col = if card.id.is_empty() {
-                let fallback = if !card.prompt_path.as_os_str().is_empty() {
-                    &card.prompt_path
-                } else {
-                    &card.svg_path
-                };
-                fallback
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+    let card_id = |card: &pdd_draw::CardReport| -> String {
+        if card.id.is_empty() {
+            let fallback = if !card.prompt_path.as_os_str().is_empty() {
+                &card.prompt_path
             } else {
-                card.id.clone()
+                &card.svg_path
             };
-            out.push_str(&format!(
-                "{id_col:<28} {rows_col:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {deps_col:<22} {:>5}px {:>7}  {status_label}\n",
-                card.inputs,
-                card.outputs,
-                card.merged,
-                card.inline,
-                card.crossings,
-                card.height,
-                card.bytes,
-            ));
-            for pr in card.problems.iter().take(8) {
-                out.push_str(&format!("     - {pr}\n"));
+            fallback
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            card.id.clone()
+        }
+    };
+    let status_label = |status: &CardStatus| -> &'static str {
+        match status {
+            CardStatus::Written => "WRITTEN",
+            CardStatus::Unchanged | CardStatus::Fresh => "OK",
+            CardStatus::Stale => "STALE",
+            CardStatus::Missing => "MISSING",
+            CardStatus::Orphan => "ORPHAN",
+            CardStatus::Failed => "FAILED",
+        }
+    };
+
+    if verbose {
+        if !report.cards.is_empty() {
+            let mut out = format!(
+                "{:<28} {:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {:<22} {:>7} {:>7}  {}\n",
+                "prompt",
+                "rows",
+                "inputs",
+                "outputs",
+                "merged",
+                "on row",
+                "crossings",
+                "below P / C / S / ports",
+                "height",
+                "bytes",
+                "status"
+            );
+            for card in &report.cards {
+                let rows_col = format!("{} {}", card.entries, card.word);
+                let deps_col = format!(
+                    "{} / {} / {} / {}",
+                    card.deps[0], card.deps[1], card.deps[2], card.deps[3]
+                );
+                let id_col = card_id(card);
+                out.push_str(&format!(
+                    "{id_col:<28} {rows_col:<13} {:>6} {:>7} {:>6} {:>6} {:>9}  {deps_col:<22} {:>5}px {:>7}  {}\n",
+                    card.inputs,
+                    card.outputs,
+                    card.merged,
+                    card.inline,
+                    card.crossings,
+                    card.height,
+                    card.bytes,
+                    status_label(&card.status),
+                ));
+                for pr in card.problems.iter().take(8) {
+                    out.push_str(&format!("     - {pr}\n"));
+                }
+            }
+            let _ = write_stdout_epipe_safe(&out);
+        }
+        for sk in &report.skipped {
+            let rel = sk.path.strip_prefix(opts.cwd).unwrap_or(&sk.path).display();
+            let _ = write_stdout_epipe_safe(&format!("skipped, no card: {rel} ({})\n", sk.reason));
+        }
+    } else {
+        let mut out = String::new();
+        for card in &report.cards {
+            let show = match card.status {
+                CardStatus::Fresh | CardStatus::Unchanged => false,
+                CardStatus::Written => !check,
+                CardStatus::Stale
+                | CardStatus::Missing
+                | CardStatus::Orphan
+                | CardStatus::Failed => true,
+            };
+            if show {
+                let id_col = card_id(card);
+                out.push_str(&format!("{id_col:<32} {}\n", status_label(&card.status)));
+                for pr in card.problems.iter().take(8) {
+                    out.push_str(&format!("  - {pr}\n"));
+                }
             }
         }
-        let _ = write_stdout_epipe_safe(&out);
-    }
-
-    for sk in &report.skipped {
-        let rel = sk.path.strip_prefix(opts.cwd).unwrap_or(&sk.path).display();
-        let _ = write_stdout_epipe_safe(&format!("skipped, no card: {rel} ({})\n", sk.reason));
+        if !out.is_empty() {
+            let _ = write_stdout_epipe_safe(&out);
+        }
     }
 
     if report.ok {
-        let _ = write_stdout_epipe_safe("all cards OK\n");
+        if verbose {
+            let _ = write_stdout_epipe_safe("all cards OK\n");
+        } else if check {
+            let skipped_note = if report.skipped.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} skipped)", report.skipped.len())
+            };
+            let card_word = if report.fresh == 1 { "card" } else { "cards" };
+            let _ = write_stdout_epipe_safe(&format!(
+                "Draw check OK: {} {card_word} valid and fresh{skipped_note}.\n",
+                report.fresh
+            ));
+        } else {
+            let skipped_note = if report.skipped.is_empty() {
+                String::new()
+            } else {
+                format!(", {} skipped", report.skipped.len())
+            };
+            let _ = write_stdout_epipe_safe(&format!(
+                "Draw OK: {} written, {} unchanged{skipped_note} (all cards OK)\n",
+                report.written, report.unchanged
+            ));
+        }
         0
     } else {
         if report.stale > 0 || report.missing > 0 {

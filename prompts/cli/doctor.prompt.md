@@ -201,7 +201,7 @@ Previews and cleans up PDD-managed skill folders, PDD MCP server entries, manage
 
 The managed runtime-client cache includes every embedded runner asset, including `hosted-context.mjs`. The cleanup preserves unrelated files inside the runner cache.
 
-When `dry_run` is `true`, it returns the full [UninstallPlan](../../contracts/setup.md#uninstallplan) without modifying or deleting anything.
+When `dry_run` is `true`, it returns the full [UninstallPlan](../../contracts/setup.md#uninstallplan) without modifying or deleting anything. In terminal output (including `--dry-run`), cache, runner, and state directories summarize by directory path, file count (plus runner directory count for hashed runner caches), and total size by default so previews stay scannable; passing `--verbose` expands the full per-file listing.
 
 It says no when:
 

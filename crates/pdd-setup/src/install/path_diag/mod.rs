@@ -778,11 +778,17 @@ pub fn path_diagnostic(
 
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
+    let mut seen_canonical = HashSet::new();
     for dir in path_list(env, cwd) {
         for name in pdd_bin_names() {
             let p = dir.join(name);
             if is_executable_file(&p) && seen.insert(p.clone()) {
-                paths.push(p);
+                let canon_key = std::fs::canonicalize(&p)
+                    .map(|c| norm_path(&c.to_string_lossy()))
+                    .unwrap_or_else(|_| norm_path(&p.to_string_lossy()));
+                if seen_canonical.insert(canon_key) {
+                    paths.push(p);
+                }
             }
         }
     }
@@ -873,6 +879,25 @@ pub fn path_diagnostic(
         ),
         None => "PATH has no executable named pdd.".to_string(),
     };
+    if mode == "version" {
+        if shadowed {
+            return vec![format!("Note: {selection} Run `pdd doctor` for details.")];
+        }
+        if let Some(other) = paths.iter().find(|p| !is_alpha(p)) {
+            return vec![format!(
+                "Note: another pdd install exists on PATH at {}; run `pdd doctor` for details.",
+                clean_diag_text(&other.to_string_lossy())
+            )];
+        }
+        if foreign_npm.is_some() || legacy_npm.is_some() {
+            return vec![
+                "Note: a competing unscoped npm \"pdd\" package exists on PATH; run `pdd doctor` for details."
+                    .to_string(),
+            ];
+        }
+        return Vec::new();
+    }
+
     if mode == "workflow" {
         return vec![format!(
             "{selection} Running pdd {version}: {}. In workflow chats use \"$PDD_BIN\"; activate environments before correcting PATH.",

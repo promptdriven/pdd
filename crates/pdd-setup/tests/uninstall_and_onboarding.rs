@@ -150,6 +150,7 @@ fn uninstall_dry_run_real_run_idempotent_and_preserves_user_data_and_symlink_tar
             yes: false,
             dry_run: true,
             interactive: false,
+            verbose: false,
         },
         None,
         Cursor::new(Vec::<u8>::new()),
@@ -184,6 +185,7 @@ fn uninstall_dry_run_real_run_idempotent_and_preserves_user_data_and_symlink_tar
             yes: true,
             dry_run: false,
             interactive: false,
+            verbose: false,
         },
         None,
         Cursor::new(Vec::<u8>::new()),
@@ -248,6 +250,7 @@ fn uninstall_dry_run_real_run_idempotent_and_preserves_user_data_and_symlink_tar
             yes: true,
             dry_run: false,
             interactive: false,
+            verbose: false,
         },
         None,
         Cursor::new(Vec::<u8>::new()),
@@ -339,6 +342,7 @@ fn uninstall_protects_foreign_overrides_preserves_adjacent_exports_restores_befo
             yes: true,
             dry_run: false,
             interactive: false,
+            verbose: false,
         },
         None,
         Cursor::new(Vec::<u8>::new()),
@@ -386,6 +390,7 @@ fn uninstall_protects_foreign_overrides_preserves_adjacent_exports_restores_befo
             yes: true,
             dry_run: false,
             interactive: false,
+            verbose: false,
         },
         Some(&mut failing_restore),
         Cursor::new(Vec::<u8>::new()),
@@ -664,6 +669,7 @@ fn uninstall_calls_claude_restore_even_when_plan_is_empty_and_cleans_custom_skil
                 yes: true,
                 dry_run: true,
                 interactive: false,
+                verbose: false,
             },
             Some(&mut restore),
             Cursor::new(Vec::<u8>::new()),
@@ -689,6 +695,7 @@ fn uninstall_calls_claude_restore_even_when_plan_is_empty_and_cleans_custom_skil
                 yes: true,
                 dry_run: false,
                 interactive: false,
+                verbose: false,
             },
             Some(&mut restore),
             Cursor::new(Vec::<u8>::new()),
@@ -736,6 +743,7 @@ fn uninstall_calls_claude_restore_even_when_plan_is_empty_and_cleans_custom_skil
             yes: true,
             dry_run: false,
             interactive: false,
+            verbose: false,
         },
         None,
         Cursor::new(Vec::<u8>::new()),
@@ -771,6 +779,7 @@ fn uninstall_calls_claude_restore_even_when_plan_is_empty_and_cleans_custom_skil
             yes: true,
             dry_run: false,
             interactive: false,
+            verbose: false,
         },
         std::slice::from_ref(&explicit_dir),
         None,
@@ -1168,6 +1177,7 @@ fn p0_3_uninstall_surgically_prunes_pdd_entries_and_preserves_unknown_cache_node
             yes: false,
             dry_run: true,
             interactive: false,
+            verbose: false,
         },
         None,
         Cursor::new(Vec::<u8>::new()),
@@ -1196,6 +1206,7 @@ fn p0_3_uninstall_surgically_prunes_pdd_entries_and_preserves_unknown_cache_node
             yes: true,
             dry_run: false,
             interactive: false,
+            verbose: false,
         },
         None,
         Cursor::new(Vec::<u8>::new()),
@@ -1248,6 +1259,7 @@ fn p0_3_uninstall_surgically_prunes_pdd_entries_and_preserves_unknown_cache_node
             yes: false,
             dry_run: false,
             interactive: false,
+            verbose: false,
         },
         None,
         Cursor::new(Vec::<u8>::new()),
@@ -1311,6 +1323,7 @@ fn p0_3_uninstall_re_verifies_state_dir_against_toctou_foreign_files_before_dele
             yes: true,
             dry_run: false,
             interactive: false,
+            verbose: false,
         },
         Some(&mut inject_toctou),
         Cursor::new(Vec::<u8>::new()),
@@ -1350,6 +1363,7 @@ fn p0_3_clean_machine_exits_0_without_yes_and_claude_restore_previews_and_gates_
             yes: false,
             dry_run: false,
             interactive: false,
+            verbose: false,
         },
         None,
         Cursor::new(Vec::<u8>::new()),
@@ -1379,6 +1393,7 @@ fn p0_3_clean_machine_exits_0_without_yes_and_claude_restore_previews_and_gates_
                 yes: false,
                 dry_run: true,
                 interactive: false,
+                verbose: false,
             },
             Some(&mut restore),
             Cursor::new(Vec::<u8>::new()),
@@ -1406,6 +1421,7 @@ fn p0_3_clean_machine_exits_0_without_yes_and_claude_restore_previews_and_gates_
                 yes: false,
                 dry_run: false,
                 interactive: false,
+                verbose: false,
             },
             Some(&mut restore),
             Cursor::new(Vec::<u8>::new()),
@@ -1431,6 +1447,7 @@ fn p0_3_clean_machine_exits_0_without_yes_and_claude_restore_previews_and_gates_
                 yes: false,
                 dry_run: false,
                 interactive: true,
+                verbose: false,
             },
             Some(&mut restore),
             Cursor::new(b"n\n".to_vec()),
@@ -1458,6 +1475,7 @@ fn p0_3_clean_machine_exits_0_without_yes_and_claude_restore_previews_and_gates_
                 yes: false,
                 dry_run: false,
                 interactive: true,
+                verbose: false,
             },
             Some(&mut restore),
             Cursor::new(b"y\n".to_vec()),
@@ -1487,6 +1505,7 @@ fn p0_3_clean_machine_exits_0_without_yes_and_claude_restore_previews_and_gates_
             yes: true,
             dry_run: false,
             interactive: false,
+            verbose: false,
         },
         Some(&mut failing),
         Cursor::new(Vec::<u8>::new()),
@@ -1557,6 +1576,7 @@ fn p1_1_uninstall_preserves_non_executable_modes_on_mcp_config_files() {
             yes: true,
             dry_run: false,
             interactive: false,
+            verbose: false,
         },
         None,
         Cursor::new(Vec::<u8>::new()),
@@ -1592,4 +1612,137 @@ fn p1_1_uninstall_preserves_non_executable_modes_on_mcp_config_files() {
         serde_json::from_str(&fs::read_to_string(&claude_file).unwrap()).unwrap();
     assert!(claude_after["mcpServers"].get("pdd").is_none());
     assert_eq!(claude_after["mcpServers"]["other"]["command"], "other-mcp");
+}
+
+#[cfg(unix)]
+#[test]
+fn p0_3_uninstall_dry_run_summarizes_runner_caches_by_default_and_expands_with_verbose() {
+    use pdd_infra::managed_assets::{COMPLETE_MARKER, EMBEDDED_RUNNERS};
+
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let rc_dir = home.join(".pdd/runtime-client");
+    fs::create_dir_all(&rc_dir).unwrap();
+    // Add an unrelated file so scan_runtime_client_dir yields Partial with per-file runner entries.
+    fs::write(rc_dir.join("keep-custom.txt"), "keep\n").unwrap();
+    for idx in 0..8 {
+        let digest = rc_dir.join("runners").join(format!("{idx:064x}"));
+        fs::create_dir_all(&digest).unwrap();
+        fs::write(digest.join(COMPLETE_MARKER), "ok\n").unwrap();
+        for asset in EMBEDDED_RUNNERS {
+            fs::write(digest.join(asset.name), "// runner asset\n").unwrap();
+        }
+    }
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_RUNTIME_CLIENT_HOME".to_string(),
+        rc_dir.to_string_lossy().into_owned(),
+    );
+
+    let mut summary_out = Vec::new();
+    let mut summary_err = Vec::new();
+    let code = run_uninstall(
+        &UninstallOptions {
+            env: &env,
+            yes: false,
+            dry_run: true,
+            interactive: false,
+            verbose: false,
+        },
+        None,
+        Cursor::new(Vec::<u8>::new()),
+        &mut summary_out,
+        &mut summary_err,
+    );
+    assert_eq!(code, 0);
+    let summary_text = String::from_utf8_lossy(&summary_out);
+    assert!(
+        summary_text.contains("8 runner dirs"),
+        "expected runner dir count summary:\n{summary_text}"
+    );
+    assert!(
+        summary_text.contains("--verbose"),
+        "expected --verbose hint:\n{summary_text}"
+    );
+    assert!(
+        summary_text.lines().count() <= 20,
+        "summary dry-run should stay concise (got {} lines):\n{summary_text}",
+        summary_text.lines().count()
+    );
+
+    let mut verbose_out = Vec::new();
+    let mut verbose_err = Vec::new();
+    let vcode = run_uninstall(
+        &UninstallOptions {
+            env: &env,
+            yes: false,
+            dry_run: true,
+            interactive: false,
+            verbose: true,
+        },
+        None,
+        Cursor::new(Vec::<u8>::new()),
+        &mut verbose_out,
+        &mut verbose_err,
+    );
+    assert_eq!(vcode, 0);
+    let verbose_text = String::from_utf8_lossy(&verbose_out);
+    assert!(
+        verbose_text.contains("Runtime client cache entry:") && verbose_text.lines().count() > 80,
+        "expected full per-file listing under --verbose (got {} lines)",
+        verbose_text.lines().count()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn p0_3_path_diagnostic_deduplicates_usr_merged_symlinks_and_emits_single_version_line() {
+    use pdd_setup::install::path_diag::path_diagnostic;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let tmp = tempdir().unwrap();
+    let usr_bin = tmp.path().join("usr/bin");
+    fs::create_dir_all(&usr_bin).unwrap();
+    let real_bin = usr_bin.join("pdd");
+    fs::write(&real_bin, "#!/bin/sh\necho 0.2.4\n").unwrap();
+    fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let merged_bin = tmp.path().join("bin");
+    symlink(&usr_bin, &merged_bin).unwrap();
+
+    // Usr-merged PATH (`/usr/bin` and `/bin` -> `/usr/bin`) pointing to the same canonical binary
+    // must NOT report a duplicate install conflict.
+    let mut env = BTreeMap::new();
+    env.insert(
+        "HOME".to_string(),
+        tmp.path().to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PATH".to_string(),
+        format!("{}:{}", usr_bin.display(), merged_bin.display()),
+    );
+    let clean = path_diagnostic(None, Some(&real_bin), tmp.path(), &env, "version");
+    assert!(
+        clean.is_empty(),
+        "usr-merged symlink must not warn: {clean:?}"
+    );
+
+    // A genuinely distinct second binary on PATH emits at most 1 hint line pointing to `pdd doctor`.
+    let other_dir = tmp.path().join("other/bin");
+    fs::create_dir_all(&other_dir).unwrap();
+    let other_bin = other_dir.join("pdd");
+    fs::write(&other_bin, "#!/bin/sh\necho 0.2.1\n").unwrap();
+    fs::set_permissions(&other_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    env.insert(
+        "PATH".to_string(),
+        format!(
+            "{}:{}:{}",
+            usr_bin.display(),
+            merged_bin.display(),
+            other_dir.display()
+        ),
+    );
+    let hint = path_diagnostic(None, Some(&real_bin), tmp.path(), &env, "version");
+    assert_eq!(hint.len(), 1, "expected single hint line: {hint:?}");
+    assert!(hint[0].contains("pdd doctor"), "{hint:?}");
 }
