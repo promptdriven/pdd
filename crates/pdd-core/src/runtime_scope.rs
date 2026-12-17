@@ -718,25 +718,24 @@ pub fn load_runtime_include(
     resolve_runtime_include_from_json(policy, Some(&text))
 }
 
-/// Fail closed when upload scoping is configured and any resolved `include` path
-/// falls outside the allowlist/workspace or traverses a symlink.
+/// Fail closed when any resolved `include` path traverses a symlink (always) or
+/// falls outside the allowlist/workspace when upload scoping is configured.
 pub fn validate_runtime_include_paths(
     real_root: &Path,
     policy: &RuntimeUploadPolicy,
     workspace: Option<&WorkspacePolicy>,
     include_paths: &[String],
 ) -> Result<(), RuntimeScopeError> {
-    if !policy.is_configured() {
-        return Ok(());
-    }
     for rel in include_paths {
-        if let Err(reason) = policy.check_path(rel, workspace) {
-            return Err(RuntimeScopeError::new(
-                "runtime-upload-outside-allowlist",
-                format!(
-                    "{rel}: included path is blocked by pdd.json runtime upload policy ({reason})."
-                ),
-            ));
+        if policy.is_configured() {
+            if let Err(reason) = policy.check_path(rel, workspace) {
+                return Err(RuntimeScopeError::new(
+                    "runtime-upload-outside-allowlist",
+                    format!(
+                        "{rel}: included path is blocked by pdd.json runtime upload policy ({reason})."
+                    ),
+                ));
+            }
         }
         let _ = check_regular_no_symlink(real_root, rel)?;
     }

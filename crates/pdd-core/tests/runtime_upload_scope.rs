@@ -494,4 +494,30 @@ fn symlinked_legacy_pdd_source_and_symlinked_include_target_fail_closed() {
         .unwrap_err();
     assert_eq!(err.code(), "runtime-upload-symlink");
     assert_eq!(err.exit_code(), 4);
+
+    // Unscoped (configured: false) runtime.include ALSO fails closed on symlinked file and symlinked ancestor!
+    let include_only =
+        parse_runtime_upload_policy_json(r#"{"runtime":{"include":["runtime/data/leak.json"]}}"#)
+            .unwrap();
+    assert!(!include_only.is_configured());
+    let err =
+        validate_runtime_include_paths(&root, &include_only, None, include_only.include().unwrap())
+            .unwrap_err();
+    assert_eq!(err.code(), "runtime-upload-symlink");
+    assert_eq!(err.exit_code(), 4);
+
+    symlink(outside.path(), root.join("linked_outside")).unwrap();
+    let ancestor_only = parse_runtime_upload_policy_json(
+        r#"{"runtime":{"include":["linked_outside/real-source.json"]}}"#,
+    )
+    .unwrap();
+    let err = validate_runtime_include_paths(
+        &root,
+        &ancestor_only,
+        None,
+        ancestor_only.include().unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "runtime-upload-symlink");
+    assert_eq!(err.exit_code(), 4);
 }

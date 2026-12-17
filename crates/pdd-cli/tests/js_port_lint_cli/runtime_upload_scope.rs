@@ -574,4 +574,32 @@ fn cli_runtime_include_and_legacy_pdd_source_lint_status_and_preflight() {
             .any(|f| f["code"] == "invalid-json" && f["path"] == "pdd-source.json"),
         "{doc}"
     );
+
+    // 8. Unscoped (configured: false) runtime.include pointing to a symlink fails closed with exit 4
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        fs::remove_file(root.join("pdd-source.json")).unwrap();
+        let outside = tempdir().unwrap();
+        write_file(outside.path(), "secret.txt", "SECRET=1\n");
+        symlink(
+            outside.path().join("secret.txt"),
+            root.join("data/leak.txt"),
+        )
+        .unwrap();
+        write_file(
+            &root,
+            "pdd.json",
+            r#"{"runtime":{"include":["data/leak.txt"]}}"#,
+        );
+        let (code, out, err) = run_pdd(&root, &["test", "--files"], &[]);
+        assert_eq!(
+            code, 4,
+            "unscoped symlinked runtime.include must fail closed with exit 4:\n{out}\n{err}"
+        );
+        assert!(
+            err.contains("runtime-upload-symlink"),
+            "expected runtime-upload-symlink in stderr, got: {err}"
+        );
+    }
 }

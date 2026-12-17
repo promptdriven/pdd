@@ -449,8 +449,8 @@ export function captureRepository(root) {
             `${incPath}: included path is blocked by pdd.json runtime upload policy (${decision.reason}).`,
           );
         }
-        checkRegularNoSymlink(root, incPath);
       }
+      checkRegularNoSymlink(root, incPath);
       paths.add(incPath);
     }
   }
