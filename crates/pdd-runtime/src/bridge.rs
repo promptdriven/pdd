@@ -7,6 +7,7 @@
 //! through the single managed `@promptdriven/runtime-client@2.2.0+` package while preserving
 //! secret redaction, clean exit codes, and server-hinted non-blocking refresh.
 
+mod scope;
 pub(crate) mod verification;
 
 use crate::client::auth::CLIENT_VERSION;
@@ -18,12 +19,17 @@ use crate::manager::{
 use crate::runners::{
     collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_RUNTIME_RUNNER,
 };
-use pdd_core::discovery::discover_project;
+use pdd_core::discovery::discover_project_with_runtime_policy;
 use pdd_core::discovery::story_plan::{summarize, ReportingPlan, RunResults, Verdict};
+use pdd_core::runtime_scope::load_runtime_upload_policy;
 use pdd_core::verification_records::{VerificationRun, VerificationScope};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::redact_secrets;
 use pdd_infra::subprocess::{lookup_env_ci, lookup_path_env, write_stdout_epipe_safe};
+use scope::{
+    load_runtime_policy_for_cwd, validate_explicit_words_against_runtime_policy,
+    write_runtime_scope_error,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1022,7 +1028,13 @@ pub fn run_check_ext(
     let verification = if !ext.suppress_stdout && is_verification(ext) {
         git_root(cwd).and_then(|root| {
             let exclude_fixture_projects = words.is_empty();
-            let found = discover_project(&root, exclude_fixture_projects).ok()?;
+            let runtime_policy = load_runtime_upload_policy(&root).ok()?;
+            let found = discover_project_with_runtime_policy(
+                &root,
+                exclude_fixture_projects,
+                &runtime_policy,
+            )
+            .ok()?;
             Some(VerificationRun::capture(
                 &found,
                 found.tests(),
@@ -1115,6 +1127,24 @@ fn run_check_command(
             return 2;
         }
     }
+    let (policy_root, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
+        Ok(loaded) => loaded,
+        Err(err) => return write_runtime_scope_error(&err, ext.base.json),
+    };
+    let non_path_words = ext.base.read.is_some()
+        || ext.base.retry.is_some()
+        || ext.base.reconcile.is_some()
+        || ext.base.reconcile_stale;
+    if !non_path_words {
+        if let Err(err) = validate_explicit_words_against_runtime_policy(
+            &policy_root,
+            cwd,
+            words,
+            &runtime_policy,
+        ) {
+            return write_runtime_scope_error(&err, ext.base.json);
+        }
+    }
     let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
@@ -1135,10 +1165,12 @@ fn run_check_command(
     let mut criterion_names = BTreeMap::new();
     if let Some(root) = git_root(cwd) {
         use pdd_core::discovery::scenario_cmds::normalize_selection_words;
+        use pdd_core::discovery::select_tests;
         use pdd_core::discovery::story_plan::{plan, PlanOptions, MIGRATION_WARNING};
-        use pdd_core::discovery::{discover_project, select_tests};
         let root = fs::canonicalize(&root).unwrap_or(root);
-        if let Ok(found) = discover_project(&root, final_words.is_empty()) {
+        if let Ok(found) =
+            discover_project_with_runtime_policy(&root, final_words.is_empty(), &runtime_policy)
+        {
             let normalized = normalize_selection_words(&final_words, cwd, &root, &found);
             let selection = select_tests(&found, &normalized);
             let selected: Vec<_> = selection.selected().iter().collect();
@@ -1274,6 +1306,7 @@ fn run_check_command(
         "verification_receipt": receipt.map(|receipt| &receipt.0),
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
+        "runtime_scope": runtime_policy.to_json(),
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
     });
     // Agent timing reads its logs while the test runs, and sends them only if the runner
@@ -1363,6 +1396,20 @@ pub fn run_try_ext(
         write_err("--product runs the product map; omit prompt files.\n");
         return 2;
     }
+    let (policy_root, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
+        Ok(loaded) => loaded,
+        Err(err) => return write_runtime_scope_error(&err, false),
+    };
+    if let Some(first_word) = words.first() {
+        if let Err(err) = validate_explicit_words_against_runtime_policy(
+            &policy_root,
+            cwd,
+            std::slice::from_ref(first_word),
+            &runtime_policy,
+        ) {
+            return write_runtime_scope_error(&err, false);
+        }
+    }
     let bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
@@ -1378,6 +1425,7 @@ pub fn run_try_ext(
         "options": options_map,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "runtime_scope": runtime_policy.to_json(),
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
     });
     let interactive_door =
@@ -1394,6 +1442,10 @@ pub fn run_try_ext(
 }
 
 pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
+    let (_, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
+        Ok(loaded) => loaded,
+        Err(err) => return write_runtime_scope_error(&err, false),
+    };
     let root = git_root(cwd);
     let compiled_scenarios = root
         .as_deref()
@@ -1424,6 +1476,7 @@ pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
         "words": [],
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "runtime_scope": runtime_policy.to_json(),
     });
     spawn_runner(&bridge, "mcp", cwd, &payload, false, false, true)
 }
@@ -1518,6 +1571,17 @@ pub fn capture_source_summary(
     tests: Option<&[String]>,
     env: &BTreeMap<String, String>,
 ) -> Result<CapturedSourceSummary, String> {
+    let (policy_root, runtime_policy) =
+        load_runtime_policy_for_cwd(root).map_err(|e| e.message().to_string())?;
+    if let Some(explicit) = tests {
+        validate_explicit_words_against_runtime_policy(
+            &policy_root,
+            root,
+            explicit,
+            &runtime_policy,
+        )
+        .map_err(|e| e.message().to_string())?;
+    }
     let bridge = prepare_bridge(root, env, true).map_err(|(_, msg)| msg)?;
     let compiled_scenarios = collect_compiled_scenarios(root);
     let payload = json!({
@@ -1525,6 +1589,7 @@ pub fn capture_source_summary(
         "tests": tests,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "runtime_scope": runtime_policy.to_json(),
     });
     let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
     let mut cmd = Command::new(&bridge.node);

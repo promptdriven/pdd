@@ -1,0 +1,193 @@
+{
+  "entry_path": "prompts/cli/runtime-upload-scope.prompt.md",
+  "steps": [
+    {
+      "id": "parse-valid-config",
+      "op": "parse_runtime_upload_policy",
+      "input": {
+        "config_json": "{\"runtime\":{\"root\":\"runtime\",\"upload_allowlist\":[\"runtime/prompts/**\",\"runtime/tests/*.json\"]}}"
+      },
+      "checks": {
+        "parse-runtime-scope": [
+          ["result", "/configured", "=", true],
+          ["result", "/root", "=", "runtime/"],
+          ["result", "/upload_allowlist/0", "=", "runtime/prompts/**"],
+          ["result", "/upload_allowlist/1", "=", "runtime/tests/*.json"]
+        ]
+      }
+    },
+    {
+      "id": "reject-unknown-key",
+      "op": "parse_runtime_upload_policy",
+      "input": {
+        "config_json": "{\"runtime\":{\"allowlist\":[\"runtime/**\"]}}"
+      },
+      "checks": {
+        "reject-unknown-or-traversal-config": [
+          ["error", "/code", "=", "runtime-config-invalid"]
+        ]
+      }
+    },
+    {
+      "id": "reject-traversal-root",
+      "op": "parse_runtime_upload_policy",
+      "input": {
+        "config_json": "{\"runtime\":{\"root\":\"../outside\"}}"
+      },
+      "checks": {
+        "reject-unknown-or-traversal-config": [
+          ["error", "/code", "=", "runtime-config-invalid"]
+        ]
+      }
+    },
+    {
+      "id": "allow-matching-prompt",
+      "op": "allows_upload_path",
+      "input": {
+        "policy": {
+          "configured": true,
+          "root": "runtime/",
+          "upload_allowlist": ["runtime/prompts/**", "runtime/tests/*.json"]
+        },
+        "path": "runtime/prompts/billing.prompt.md"
+      },
+      "checks": {
+        "allow-matching-paths-only": [
+          ["result", "/allowed", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "deny-outside-root",
+      "op": "allows_upload_path",
+      "input": {
+        "policy": {
+          "configured": true,
+          "root": "runtime/",
+          "upload_allowlist": ["runtime/prompts/**", "runtime/tests/*.json"]
+        },
+        "path": "src/billing.py"
+      },
+      "checks": {
+        "allow-matching-paths-only": [
+          ["result", "/allowed", "=", false],
+          ["result", "/reason", "=", "outside-runtime-root"]
+        ]
+      }
+    },
+    {
+      "id": "deny-outside-allowlist",
+      "op": "allows_upload_path",
+      "input": {
+        "policy": {
+          "configured": true,
+          "root": "runtime/",
+          "upload_allowlist": ["runtime/prompts/**", "runtime/tests/*.json"]
+        },
+        "path": "runtime/notes/draft.md"
+      },
+      "checks": {
+        "allow-matching-paths-only": [
+          ["result", "/allowed", "=", false],
+          ["result", "/reason", "=", "outside-upload-allowlist"]
+        ]
+      }
+    },
+    {
+      "id": "deny-secret-under-glob",
+      "op": "allows_upload_path",
+      "input": {
+        "policy": {
+          "configured": true,
+          "root": null,
+          "upload_allowlist": ["runtime/**"]
+        },
+        "path": "runtime/.env"
+      },
+      "checks": {
+        "block-protected-paths-under-glob": [
+          ["result", "/allowed", "=", false],
+          ["result", "/reason", "=", "protected-path"]
+        ]
+      }
+    },
+    {
+      "id": "deny-pdd-cache-under-glob",
+      "op": "allows_upload_path",
+      "input": {
+        "policy": {
+          "configured": true,
+          "root": null,
+          "upload_allowlist": ["**"]
+        },
+        "path": ".pdd/cache/test/run.json"
+      },
+      "checks": {
+        "block-protected-paths-under-glob": [
+          ["result", "/allowed", "=", false],
+          ["result", "/reason", "=", "protected-path"]
+        ]
+      }
+    },
+    {
+      "id": "reject-symlink-upload",
+      "op": "validate_upload_entries",
+      "input": {
+        "policy": {
+          "configured": true,
+          "root": "runtime/",
+          "upload_allowlist": ["runtime/prompts/**"]
+        },
+        "entries": [
+          { "path": "runtime/prompts/billing.prompt.md", "is_symlink": false, "has_symlink_ancestor": false },
+          { "path": "runtime/prompts/leak.prompt.md", "is_symlink": true, "has_symlink_ancestor": false }
+        ]
+      },
+      "checks": {
+        "reject-symlinks-fail-closed": [
+          ["result", "/ok", "=", false],
+          ["result", "/allowed_paths", "count", 0],
+          ["result", "/rejected/0/path", "=", "runtime/prompts/leak.prompt.md"],
+          ["result", "/rejected/0/code", "=", "runtime-upload-symlink"]
+        ]
+      }
+    },
+    {
+      "id": "intersect-workspace-allow",
+      "op": "allows_upload_path",
+      "input": {
+        "policy": {
+          "configured": true,
+          "root": null,
+          "upload_allowlist": ["runtime/**"]
+        },
+        "path": "runtime/prompts/billing.prompt.md",
+        "workspace_allowed_paths": ["runtime/prompts/"]
+      },
+      "checks": {
+        "intersect-with-workspace-policy": [
+          ["result", "/allowed", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "intersect-workspace-deny",
+      "op": "allows_upload_path",
+      "input": {
+        "policy": {
+          "configured": true,
+          "root": null,
+          "upload_allowlist": ["runtime/**"]
+        },
+        "path": "runtime/tests/billing.json",
+        "workspace_allowed_paths": ["runtime/prompts/"]
+      },
+      "checks": {
+        "intersect-with-workspace-policy": [
+          ["result", "/allowed", "=", false],
+          ["result", "/reason", "=", "outside-workspace"]
+        ]
+      }
+    }
+  ]
+}

@@ -1401,6 +1401,7 @@ fn lint_native_only_inversion_svg_reference_delete_and_rename_replacement() {
 }
 
 mod lint_graph;
+mod runtime_upload_scope;
 mod warning_limits;
 
 #[test]

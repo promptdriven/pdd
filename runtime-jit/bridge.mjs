@@ -437,15 +437,15 @@ export async function hostedCheck(host, { root, stories = [], env, stateDir, ori
     if (typeof seam.runCheck === 'function') {
       runHostedCheck = seam.runCheck;
       if (typeof seam.captureSource === 'function') {
-        const wrapped = buildHostPorts({ env, activeVersion: host.runtime.version, runtimeMod: seam });
-        extraPorts = { captureSource: wrapped.captureSource, capture: wrapped.capture };
+        const wrapped = buildHostPorts({ env, activeVersion: host.runtime.version, runtimeMod: seam, payloadCwd: root });
+        extraPorts = { captureSource: wrapped.captureSource, capture: wrapped.capture, fetch: wrapped.fetch };
       }
     }
   } else if (host.runtime.dir && existsSync(pkgIndexPath)) {
     const pkg = await import(pathToFileURL(pkgIndexPath).href);
     if (typeof pkg.runCheck === 'function') {
       runHostedCheck = pkg.runCheck;
-      extraPorts = buildHostPorts({ env, activeVersion: host.runtime.version, runtimeMod: pkg });
+      extraPorts = buildHostPorts({ env, activeVersion: host.runtime.version, runtimeMod: pkg, payloadCwd: root });
     }
   }
   if (!runHostedCheck) {

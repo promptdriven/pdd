@@ -1,6 +1,7 @@
 // Prompt: prompts/cli/repo-hygiene-lint.prompt.md
 
 use crate::rules::RawFinding;
+use pdd_core::runtime_scope::parse_runtime_upload_policy_value;
 use pdd_core::verify_paths::parse_verify_config;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_show, merge_base, resolve_commit, resolve_default_base_ref};
@@ -8,7 +9,7 @@ use pdd_infra::glob_regex::{compile_glob_matcher, GlobMatcher};
 use pdd_infra::path::is_canonical_repo_path;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -50,6 +51,7 @@ pub struct ProjectLintConfig {
     rule_severities: HashMap<String, String>,
     denied_rules: HashSet<String>,
     ignore_paths: BTreeMap<String, GlobMatcher>,
+    allowed_external_link_prefixes: BTreeSet<String>,
     config_errors: Vec<RawFinding>,
     json_errors: Vec<RawFinding>,
     notes: Vec<String>,
@@ -80,6 +82,10 @@ impl ProjectLintConfig {
         &self.notes
     }
 
+    pub fn allowed_external_link_prefixes(&self) -> &BTreeSet<String> {
+        &self.allowed_external_link_prefixes
+    }
+
     pub(crate) fn effective_policy(&self, base: Option<&BaseTrustedOverrides>) -> LintPolicy {
         let mut policy = match base {
             Some(base) => merge_base_trusted_policy(self, base),
@@ -87,6 +93,11 @@ impl ProjectLintConfig {
                 disabled: self.disabled_rules.clone(),
                 severities: self.rule_severities.clone(),
                 ignore_paths: self.ignore_paths.clone(),
+                allowed_external_link_prefixes: self
+                    .allowed_external_link_prefixes
+                    .iter()
+                    .cloned()
+                    .collect(),
                 untrusted: Vec::new(),
             },
         };
@@ -112,6 +123,7 @@ pub struct BaseTrustedOverrides {
     rule_severities: HashMap<String, String>,
     denied_rules: HashSet<String>,
     ignore_paths: BTreeMap<String, GlobMatcher>,
+    allowed_external_link_prefixes: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -119,6 +131,7 @@ pub(crate) struct LintPolicy {
     pub(crate) disabled: HashSet<String>,
     pub(crate) severities: HashMap<String, String>,
     ignore_paths: BTreeMap<String, GlobMatcher>,
+    allowed_external_link_prefixes: Vec<String>,
     pub(crate) untrusted: Vec<String>,
 }
 
@@ -127,6 +140,10 @@ impl LintPolicy {
         self.ignore_paths
             .values()
             .any(|pattern| pattern.matches(path))
+    }
+
+    pub(crate) fn allowed_external_link_prefixes(&self) -> &[String] {
+        &self.allowed_external_link_prefixes
     }
 }
 
@@ -154,9 +171,56 @@ struct ConfigAccumulator {
     rule_severities: HashMap<String, String>,
     denied_rules: HashSet<String>,
     ignore_paths: BTreeMap<String, GlobMatcher>,
+    allowed_external_link_prefixes: BTreeSet<String>,
     config_errors: Vec<RawFinding>,
     json_errors: Vec<RawFinding>,
     notes: Vec<String>,
+}
+
+fn normalize_external_link_prefix(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.trim() != raw || raw.len() > 256 {
+        return None;
+    }
+    if raw.starts_with('/') || raw.starts_with('~') {
+        return None;
+    }
+    if raw.bytes().any(|b| {
+        b <= 0x1f
+            || b == 0x7f
+            || matches!(
+                b,
+                b'\\' | b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b':' | b'$' | b'%'
+            )
+    }) {
+        return None;
+    }
+    let had_trailing_slash = raw.ends_with('/');
+    let stripped = raw.strip_prefix("./").unwrap_or(raw);
+    let body = stripped.strip_suffix('/').unwrap_or(stripped);
+    if body.is_empty() {
+        return None;
+    }
+    let mut seen_concrete = false;
+    for seg in body.split('/') {
+        if seg.is_empty() || seg == "." || seg.eq_ignore_ascii_case(".git") {
+            return None;
+        }
+        if seg == ".." {
+            if seen_concrete {
+                return None;
+            }
+        } else {
+            seen_concrete = true;
+        }
+    }
+    if !seen_concrete {
+        return None;
+    }
+    Some(if had_trailing_slash {
+        format!("{body}/")
+    } else {
+        body.to_string()
+    })
 }
 
 impl ConfigAccumulator {
@@ -195,6 +259,14 @@ impl ConfigAccumulator {
             let verify = parse_verify_config(Some(&active), "pdd.json");
             for error in verify.errors() {
                 self.add_config_error("pdd.json", error.clone());
+            }
+        }
+    }
+
+    fn check_runtime(&mut self, parsed: &Value) {
+        if parsed.get("runtime").is_some_and(|v| !v.is_null()) {
+            if let Err(err) = parse_runtime_upload_policy_value(parsed) {
+                self.add_config_error("pdd.json", err.message().to_string());
             }
         }
     }
@@ -288,6 +360,22 @@ impl ConfigAccumulator {
                 );
             }
         }
+        if let Some(value) = obj.get("allowed_external_link_prefixes") {
+            let prefixes = value.as_array().and_then(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().and_then(normalize_external_link_prefix))
+                    .collect::<Option<BTreeSet<String>>>()
+            });
+            if let Some(prefixes) = prefixes {
+                self.allowed_external_link_prefixes = prefixes;
+            } else {
+                self.add_config_error(
+                    source_path,
+                    format!("\"lint.allowed_external_link_prefixes\" in {source_path} must be an array of non-empty relative path prefixes with at least one named directory segment."),
+                );
+            }
+        }
 
         if let Some(rules_val) = obj.get("rules") {
             match rules_val.as_object() {
@@ -328,6 +416,7 @@ impl ConfigAccumulator {
             rule_severities: self.rule_severities,
             denied_rules: self.denied_rules,
             ignore_paths: self.ignore_paths,
+            allowed_external_link_prefixes: self.allowed_external_link_prefixes,
             config_errors: self.config_errors,
             json_errors: self.json_errors,
             notes: self.notes,
@@ -342,6 +431,7 @@ pub fn load_project_lint_config_from_value(value: &Value) -> ProjectLintConfig {
         return acc.finalize(false);
     };
     acc.check_verify(value);
+    acc.check_runtime(value);
     let raw_lint = if let Some(inner) = obj.get("lint") {
         acc.merge_ignore(value, "pdd.json");
         if inner.is_null() {
@@ -406,6 +496,7 @@ pub fn load_project_lint_config(root: &Path) -> ProjectLintConfig {
         return acc.finalize(false);
     }
     acc.check_verify(&parsed);
+    acc.check_runtime(&parsed);
     acc.merge_ignore(&parsed, "pdd.json");
     if let Some(lint_val) = parsed.get("lint").filter(|v| !v.is_null()) {
         acc.merge_section(lint_val, "pdd.json");
@@ -456,6 +547,7 @@ pub fn load_base_trusted_lint_overrides(
         rule_severities: acc.rule_severities,
         denied_rules: acc.denied_rules,
         ignore_paths: acc.ignore_paths,
+        allowed_external_link_prefixes: acc.allowed_external_link_prefixes,
     }
 }
 
@@ -491,11 +583,21 @@ fn merge_base_trusted_policy(
             untrusted.push(format!("lint.ignore_paths:{pattern}"));
         }
     }
+    for prefix in &lint_config.allowed_external_link_prefixes {
+        if !base_trusted.allowed_external_link_prefixes.contains(prefix) {
+            untrusted.push(format!("lint.allowed_external_link_prefixes:{prefix}"));
+        }
+    }
     untrusted.sort();
     LintPolicy {
         disabled: effective_disabled,
         severities: effective_severities,
         ignore_paths: base_trusted.ignore_paths.clone(),
+        allowed_external_link_prefixes: base_trusted
+            .allowed_external_link_prefixes
+            .iter()
+            .cloned()
+            .collect(),
         untrusted,
     }
 }

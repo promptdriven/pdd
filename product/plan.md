@@ -64,6 +64,7 @@ Never crosses: Client JIT never executes a `runtime-jit/` folder inside the targ
 - `prompts/cli/scenario-compile.prompt.md` — Short JSON (`pdd.scenario.short.v1`) to `program-scenario.v1` compiler
 - `prompts/cli/lint-exit-status.prompt.md` — offline lint warning limits and exit status
 - `prompts/cli/scenario-hygiene.prompt.md` — offline scenario admission checks
+- `prompts/cli/runtime-upload-scope.prompt.md` — declarative fail-closed `pdd.json` hosted upload scoping (`runtime.root` and `runtime.upload_allowlist`)
 - `prompts/cli/test-selection.prompt.md` — Story and affected dependency-graph test selection
 
 ### `crates/pdd-draw` (part: `cli`)
