@@ -737,11 +737,13 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     };
 
+    let call_mode = plan.local == "runtime-try" && plan.options.contains_key("--call");
     let quiet_direct = plan.local == "runtime-try"
-        && (plan
-            .options
-            .get("--quiet")
-            .is_some_and(OptionValue::is_flag)
+        && (call_mode
+            || plan
+                .options
+                .get("--quiet")
+                .is_some_and(OptionValue::is_flag)
             || plan.options.get("-q").is_some_and(OptionValue::is_flag));
     let quiet_accounts = plan.local == "accounts"
         && (plan

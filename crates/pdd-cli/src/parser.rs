@@ -438,6 +438,44 @@ fn has_refused_optional_integer(route: &RouteSpec, words: &[String], index: usiz
         })
 }
 
+fn tail_activates_call_mode(direct: &RouteSpec, tail: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < tail.len() {
+        let word = &tail[i];
+        if !word.starts_with('-') {
+            return false;
+        }
+        if word == "--call" {
+            return true;
+        }
+        let Some(opt) = direct.options.iter().find(|o| o.name == word) else {
+            return false;
+        };
+        i += match opt.kind {
+            OptionKind::Flag => 1,
+            OptionKind::OptionalInteger { .. } => {
+                if tail
+                    .get(i + 1)
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    2
+                } else {
+                    1
+                }
+            }
+            OptionKind::OptionalText => {
+                if tail.get(i + 1).is_some_and(|s| !s.starts_with('-')) {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => 2,
+        };
+    }
+    false
+}
+
 fn parse_direct_file(
     direct: &RouteSpec,
     file: &str,
@@ -463,6 +501,30 @@ fn parse_direct_file(
             local: direct.local.to_string(),
             operands,
             options: prefix_options,
+            help_prefix: Vec::new(),
+            topic: None,
+            show_all: false,
+        });
+    }
+    let call_mode = prefix_options.contains_key("--call") || tail_activates_call_mode(direct, tail);
+    if call_mode {
+        let mut merged = prefix_options;
+        let mut i = 0usize;
+        while i < tail.len() {
+            let word = &tail[i];
+            if !word.starts_with('-') {
+                return Err(fail());
+            }
+            if has_refused_optional_integer(direct, tail, i) {
+                return Err(fail());
+            }
+            i = consume_option(direct, &mut merged, tail, i, false)?.ok_or_else(fail)? + 1;
+        }
+        return Ok(ParsedPlan {
+            command_id: direct.id.to_string(),
+            local: direct.local.to_string(),
+            operands: vec![file.to_string()],
+            options: merged,
             help_prefix: Vec::new(),
             topic: None,
             show_all: false,

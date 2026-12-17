@@ -1,0 +1,257 @@
+// Prompt: prompts/cli/runtime-seam.prompt.md
+
+//! Headless `pdd run --call` planner, plain-prose UI `--serve` classifier, and
+//! runtime bridge entry point for single-operation headless calls.
+
+use super::scope::{
+    load_runtime_policy_for_cwd, validate_explicit_words_against_runtime_policy,
+    write_runtime_scope_error,
+};
+use super::{collect_compiled_scenarios, prepare_bridge, spawn_runner, write_err};
+use crate::client::auth::CLIENT_VERSION;
+use pdd_infra::redact::redact_secrets;
+use pdd_infra::subprocess::write_stdout_epipe_safe;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+#[derive(Debug, Clone, Default)]
+pub struct HeadlessCallPlanRequest<'a> {
+    pub target: &'a str,
+    pub operation: &'a str,
+    pub input_json: Option<&'a str>,
+    pub input_file: Option<&'a str>,
+    pub stdin: bool,
+    pub prompt: Option<&'a str>,
+    pub fresh: bool,
+    pub new_session: bool,
+    pub max_calls: Option<i64>,
+    pub json: bool,
+    pub quiet: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadlessCallPlanResult {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_session: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    pub exit_code: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlainUiServeInput {
+    pub has_app_map: bool,
+    pub has_http_routes: bool,
+    pub has_surfaces: bool,
+    pub has_ui_render: bool,
+    pub has_ui_controls: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlainUiServeMode {
+    PlainUi,
+    Delegate,
+}
+
+#[derive(Debug, Clone)]
+pub struct CallRequest {
+    pub target: String,
+    pub operation: String,
+    pub input: Value,
+    pub prompt: Option<String>,
+    pub fresh: bool,
+    pub new_session: bool,
+    pub max_calls: Option<u64>,
+    pub json: bool,
+    pub quiet: bool,
+}
+
+fn normalize_relative_prompt_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| (c as u32) <= 0x1f || (c as u32) == 0x7f)
+    {
+        return None;
+    }
+    let slash = trimmed.replace('\\', "/");
+    if slash.starts_with('/') {
+        return None;
+    }
+    let bytes = slash.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    let mut stripped = slash.as_str();
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest;
+    }
+    if stripped.is_empty() || stripped == "." {
+        return None;
+    }
+    if stripped
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+pub fn plan_headless_call(req: &HeadlessCallPlanRequest<'_>) -> HeadlessCallPlanResult {
+    let fail = |code: &str| HeadlessCallPlanResult {
+        ok: false,
+        input_source: None,
+        prompt: None,
+        fresh: None,
+        new_session: None,
+        json: None,
+        quiet: None,
+        error_code: Some(code.to_string()),
+        exit_code: 2,
+    };
+    if req.target.trim().is_empty() || req.operation.trim().is_empty() {
+        return fail("missing_target_or_operation");
+    }
+    let source_count = usize::from(req.input_json.is_some())
+        + usize::from(req.input_file.is_some())
+        + usize::from(req.stdin);
+    if source_count > 1 {
+        return fail("conflicting_input_sources");
+    }
+    let normalized_prompt = match req.prompt {
+        Some(raw) => match normalize_relative_prompt_path(raw) {
+            Some(clean) => Some(clean),
+            None => return fail("invalid_prompt_path"),
+        },
+        None => None,
+    };
+    if let Some(mc) = req.max_calls {
+        if !(1..=1000).contains(&mc) {
+            return fail("invalid_max_calls");
+        }
+    }
+    let input_source = if req.input_json.is_some() {
+        "inline"
+    } else if req.input_file.is_some() {
+        "file"
+    } else if req.stdin {
+        "stdin"
+    } else {
+        "default"
+    };
+    HeadlessCallPlanResult {
+        ok: true,
+        input_source: Some(input_source.to_string()),
+        prompt: normalized_prompt,
+        fresh: Some(req.fresh),
+        new_session: Some(req.new_session),
+        json: Some(req.json),
+        quiet: Some(req.quiet),
+        error_code: None,
+        exit_code: 0,
+    }
+}
+
+pub fn classify_plain_ui_serve(input: PlainUiServeInput) -> PlainUiServeMode {
+    if input.has_app_map || input.has_http_routes || input.has_surfaces {
+        return PlainUiServeMode::Delegate;
+    }
+    if input.has_ui_render || input.has_ui_controls {
+        return PlainUiServeMode::PlainUi;
+    }
+    PlainUiServeMode::Delegate
+}
+
+fn emit_call_scope_error(err: &pdd_core::runtime_scope::RuntimeScopeError, as_json: bool) -> i32 {
+    if as_json {
+        let safe = redact_secrets(err.message(), &[]);
+        let envelope = json!({
+            "ok": false,
+            "error": {
+                "code": err.code(),
+                "message": safe,
+            }
+        });
+        let _ = write_stdout_epipe_safe(&format!("{envelope}\n"));
+        err.exit_code()
+    } else {
+        write_runtime_scope_error(err, false)
+    }
+}
+
+pub fn run_call(cwd: &Path, req: &CallRequest, env: &BTreeMap<String, String>) -> i32 {
+    let (policy_root, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
+        Ok(loaded) => loaded,
+        Err(err) => return emit_call_scope_error(&err, req.json),
+    };
+    let mut explicit_words = vec![req.target.clone()];
+    if let Some(ref prompt) = req.prompt {
+        explicit_words.push(prompt.clone());
+    }
+    if let Err(err) = validate_explicit_words_against_runtime_policy(
+        &policy_root,
+        cwd,
+        &explicit_words,
+        &runtime_policy,
+    ) {
+        return emit_call_scope_error(&err, req.json);
+    }
+
+    let mut bridge = match prepare_bridge(cwd, env, true) {
+        Ok(b) => b,
+        Err((code, msg)) => {
+            let safe = redact_secrets(&msg, &[]);
+            if req.json {
+                let envelope = json!({
+                    "ok": false,
+                    "error": {
+                        "code": "runtime_unavailable",
+                        "message": safe,
+                    }
+                });
+                let _ = write_stdout_epipe_safe(&format!("{envelope}\n"));
+            } else {
+                write_err(&format!("{safe}\n"));
+            }
+            return code;
+        }
+    };
+    if req.json {
+        bridge
+            .child_env
+            .insert("PDD_CALL_JSON_MODE".to_string(), "1".to_string());
+    }
+    let compiled_scenarios = collect_compiled_scenarios(cwd);
+    let payload = json!({
+        "cwd": cwd.to_string_lossy(),
+        "target": req.target,
+        "operation": req.operation,
+        "input": req.input,
+        "prompt": req.prompt,
+        "fresh": req.fresh,
+        "new_session": req.new_session,
+        "max_calls": req.max_calls,
+        "json": req.json,
+        "quiet": req.quiet,
+        "client_version": CLIENT_VERSION,
+        "compiled_scenarios": compiled_scenarios,
+        "runtime_scope": runtime_policy.to_json(),
+    });
+    spawn_runner(&bridge, "call", cwd, &payload, req.json, false, false)
+}

@@ -11,12 +11,13 @@ pub mod manager;
 pub mod runners;
 
 pub use bridge::{
-    capture_source_summary, exit_for, is_valid_uuid, read_saved_story_evidence, run_check,
-    run_check_ext, run_jobs, run_mcp, run_request_mode, run_try, run_try_ext,
-    CapturedSourceSummary, CheckOptions, CheckOptionsExt, LiveLocalOptions,
-    SavedStoryEvidenceInput, SavedStoryEvidenceReply, SavedStoryEvidenceRow, ServeOptions,
-    TryOptions, TryOptionsExt, LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
-    STEP_MODE_UNSUPPORTED, STEP_TARGET_REQUIRED,
+    capture_source_summary, classify_plain_ui_serve, exit_for, is_valid_uuid, plan_headless_call,
+    read_saved_story_evidence, run_call, run_check, run_check_ext, run_jobs, run_mcp,
+    run_request_mode, run_try, run_try_ext, CallRequest, CapturedSourceSummary, CheckOptions,
+    CheckOptionsExt, HeadlessCallPlanRequest, HeadlessCallPlanResult, LiveLocalOptions,
+    PlainUiServeInput, PlainUiServeMode, SavedStoryEvidenceInput, SavedStoryEvidenceReply,
+    SavedStoryEvidenceRow, ServeOptions, TryOptions, TryOptionsExt, LF_CACHE_RESET_UNSUPPORTED,
+    RETRY_UNRESOLVED_UNSUPPORTED, STEP_MODE_UNSUPPORTED, STEP_TARGET_REQUIRED,
 };
 pub use compiled_test::blind_build::{run_blind_build, BlindBuildOptions};
 pub use compiled_test::target_both::{run_target_both, TargetBothOptions};

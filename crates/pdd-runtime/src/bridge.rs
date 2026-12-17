@@ -7,8 +7,14 @@
 //! through the single managed `@promptdriven/runtime-client@2.2.0+` package while preserving
 //! secret redaction, clean exit codes, and server-hinted non-blocking refresh.
 
+mod call;
 mod scope;
 pub(crate) mod verification;
+
+pub use call::{
+    classify_plain_ui_serve, plan_headless_call, run_call, CallRequest, HeadlessCallPlanRequest,
+    HeadlessCallPlanResult, PlainUiServeInput, PlainUiServeMode,
+};
 
 use crate::client::auth::CLIENT_VERSION;
 use crate::jit::{check_node, NodeCheck, NODE_EXEC_PATH_ENV};
@@ -724,6 +730,7 @@ fn spawn_runner(
     }
     #[cfg(unix)]
     let (payload_reader, payload_writer) = if subcommand == "check"
+        || subcommand == "call"
         || payload["compiled_scenarios"]
             .as_object()
             .is_some_and(|files| !files.is_empty())

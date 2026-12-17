@@ -1,0 +1,130 @@
+{
+  "entry_path": "prompts/cli/runtime-seam.prompt.md",
+  "steps": [
+    {
+      "id": "call-default-json",
+      "op": "plan_headless_call",
+      "input": {
+        "target": "place-order",
+        "operation": "place_order",
+        "json": true
+      },
+      "checks": {
+        "default-call-plan": [
+          ["result", "/ok", "=", true],
+          ["result", "/input_source", "=", "default"],
+          ["result", "/json", "=", true],
+          ["result", "/fresh", "=", false],
+          ["result", "/new_session", "=", false],
+          ["result", "/quiet", "=", false],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "call-file-and-prompt",
+      "op": "plan_headless_call",
+      "input": {
+        "target": "place-order",
+        "operation": "place_order",
+        "input_file": "payload.json",
+        "prompt": "./prompts/orders.prompt.md",
+        "fresh": true,
+        "new_session": true,
+        "quiet": true
+      },
+      "checks": {
+        "prompt-and-file-input": [
+          ["result", "/ok", "=", true],
+          ["result", "/input_source", "=", "file"],
+          ["result", "/prompt", "=", "prompts/orders.prompt.md"],
+          ["result", "/fresh", "=", true],
+          ["result", "/new_session", "=", true],
+          ["result", "/quiet", "=", true],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "call-conflicting-inputs",
+      "op": "plan_headless_call",
+      "input": {
+        "target": "place-order",
+        "operation": "place_order",
+        "input_json": "{}",
+        "stdin": true
+      },
+      "checks": {
+        "conflicting-inputs": [
+          ["result", "/ok", "=", false],
+          ["result", "/error_code", "=", "conflicting_input_sources"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "call-unsafe-prompt",
+      "op": "plan_headless_call",
+      "input": {
+        "target": "place-order",
+        "operation": "place_order",
+        "prompt": "../secrets.prompt.md"
+      },
+      "checks": {
+        "unsafe-prompt-path": [
+          ["result", "/ok", "=", false],
+          ["result", "/error_code", "=", "invalid_prompt_path"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "serve-plain-ui",
+      "op": "classify_plain_ui_serve",
+      "input": {
+        "has_app_map": false,
+        "has_http_routes": false,
+        "has_surfaces": false,
+        "has_ui_render": true,
+        "has_ui_controls": false
+      },
+      "checks": {
+        "plain-ui-serve-admission": [
+          ["result", "/mode", "=", "plain_ui"]
+        ]
+      }
+    },
+    {
+      "id": "serve-delegate-http",
+      "op": "classify_plain_ui_serve",
+      "input": {
+        "has_app_map": false,
+        "has_http_routes": true,
+        "has_surfaces": false,
+        "has_ui_render": true,
+        "has_ui_controls": true
+      },
+      "checks": {
+        "delegate-non-plain-ui": [
+          ["result", "/mode", "=", "delegate"]
+        ]
+      }
+    },
+    {
+      "id": "serve-delegate-backend",
+      "op": "classify_plain_ui_serve",
+      "input": {
+        "has_app_map": false,
+        "has_http_routes": false,
+        "has_surfaces": false,
+        "has_ui_render": false,
+        "has_ui_controls": false
+      },
+      "checks": {
+        "delegate-non-plain-ui": [
+          ["result", "/mode", "=", "delegate"]
+        ]
+      }
+    }
+  ]
+}
