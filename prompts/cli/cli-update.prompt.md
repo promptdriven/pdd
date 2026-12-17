@@ -134,7 +134,7 @@ It says no when:
 
 ### `run_install_tool`
 
-Installs an optional companion tool (`herdr` for Herdr Mission-Control) using its official platform installer, or reports what would run under `--dry-run`.
+Installs an optional companion tool (`herdr` for the optional isolated Herdr cockpit) using its official platform installer, or reports what would run under `--dry-run`.
 
 **When `herdr` is already on `PATH` (or `~/.local/bin/herdr` on Unix), doing it twice changes nothing and never re-runs the installer.**
 

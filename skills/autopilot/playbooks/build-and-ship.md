@@ -61,7 +61,7 @@ Customize defaults in `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTOPILOT_P
 
 1. **Gate 1 — Policy & Protected Paths:** `pdd autopilot check-policy --base origin/<base> --diff-ref <head_sha> --json`. Fails closed on base schema drift or any edit matching `origin/<base>` `protected_paths`.
 2. **Gate 2 — Exact-SHA Receipt & Separate Blind Review:** After the blind cross-family reviewer finishes (see [review-and-retro.md](review-and-retro.md)), run `pdd autopilot verify-receipt --receipt "$RUN/receipt-issue-<N>.json" --head-sha <head_sha> --json`.
-3. **Gate 3 — Fail-Closed Ship Decision:** Watch CI (`gh pr checks`), then run:
+3. **Gate 3 — Fail-Closed Ship Decision:** Watch CI (`gh pr checks`) and pass `--ci-green` ONLY once required checks are green on `<head_sha>`:
    ```sh
    pdd autopilot ship-check --receipt "$RUN/receipt-issue-<N>.json" --base origin/<base> --diff-ref <head_sha> --ci-green --json
    ```

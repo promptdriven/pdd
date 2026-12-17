@@ -62,7 +62,7 @@ Run `pdd init` to set up repository instructions explicitly, including in script
 
 `pdd status`, `pdd owner` and `pdd doctor` only read. They make no network call and no AI call.
 
-`pdd install herdr [--yes] [--dry-run] [--json]` installs optional Herdr Mission-Control by downloading its official platform installer (`https://herdr.dev/install.sh` on Linux/macOS or `https://herdr.dev/install.ps1` on Windows) to a temporary file and running it fail-closed. It checks `PATH` (and `~/.local/bin/herdr`) first and skips re-installing when `herdr` is already present. On an interactive terminal, it previews the command and asks `[y/N]` unless `--yes` is passed. Pass `--dry-run` to preview the command without spawning anything, or `--json` for structured JSON output.
+`pdd install herdr [--yes] [--dry-run] [--json]` installs the optional isolated Herdr cockpit by downloading its official platform installer (`https://herdr.dev/install.sh` on Linux/macOS or `https://herdr.dev/install.ps1` on Windows) to a temporary file and running it fail-closed. It checks `PATH` (and `~/.local/bin/herdr`) first and skips re-installing when `herdr` is already present. On an interactive terminal, it previews the command and asks `[y/N]` unless `--yes` is passed. Pass `--dry-run` to preview the command without spawning anything, or `--json` for structured JSON output.
 
 More detail: [Setup, skills and health checks](cli-internals.md#setup-skills-and-health-checks), [Inspect authored files](cli-internals.md#inspect-authored-files), [Find the prompt that owns a file](cli-internals.md#find-the-prompt-that-owns-a-file), [Inspect changed code files](cli-internals.md#inspect-changed-code-files-against-owning-prompts).
 
