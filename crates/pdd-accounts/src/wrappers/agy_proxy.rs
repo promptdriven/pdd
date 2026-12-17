@@ -48,6 +48,7 @@ const TLS_HOSTS: [&str; 4] = [
     TELEMETRY_HOST,
 ];
 const USERINFO_OVERRIDE_PATH: &str = "/__pdd_agy_userinfo";
+const USERINFO_OVERRIDE_PREFIX: &str = "/__pdd_agy_userinfo/";
 const USERINFO_UPSTREAM_HOST: &str = "www.googleapis.com";
 const USERINFO_UPSTREAM_PATH: &str = "/oauth2/v2/userinfo";
 const BLOCKED_HOSTS: [&str; 1] = [UPDATER];
@@ -174,6 +175,7 @@ struct Router {
     upstream: reqwest::Client,
     lease_route: Arc<RwLock<LeaseRoute>>,
     proxy_auth: String,
+    userinfo_path: String,
     tls: TlsAcceptor,
     invalidate_lease: Option<LeaseInvalidator>,
     reacquire_lease: Option<LeaseReacquirer>,
@@ -258,12 +260,15 @@ impl SessionProxy {
         let password = uuid::Uuid::new_v4().simple().to_string();
         let proxy_auth = format!("Basic {}", STANDARD.encode(format!("pdd-agy:{password}")));
         let url = format!("http://pdd-agy:{password}@{addr}");
-        let userinfo_url = format!("http://127.0.0.1:{}{USERINFO_OVERRIDE_PATH}", addr.port());
+        let userinfo_token = uuid::Uuid::new_v4().simple().to_string();
+        let userinfo_path = format!("{USERINFO_OVERRIDE_PREFIX}{userinfo_token}");
+        let userinfo_url = format!("http://127.0.0.1:{}{userinfo_path}", addr.port());
         let (shutdown, mut stop) = oneshot::channel();
         let router = Arc::new(Router {
             upstream,
             lease_route: Arc::new(RwLock::new(LeaseRoute { route, grant })),
             proxy_auth,
+            userinfo_path,
             tls,
             invalidate_lease,
             reacquire_lease,
@@ -417,7 +422,12 @@ impl Router {
     }
 
     async fn handle_plain_http(self: Arc<Self>, req: Request<Incoming>) -> Response<ProxyBody> {
-        if req.uri().path() != USERINFO_OVERRIDE_PATH {
+        let req_path = req.uri().path();
+        if !constant_time_eq(req_path.as_bytes(), self.userinfo_path.as_bytes()) {
+            if req_path == USERINFO_OVERRIDE_PATH || req_path.starts_with(USERINFO_OVERRIDE_PREFIX)
+            {
+                return respond(StatusCode::FORBIDDEN);
+            }
             return respond(StatusCode::METHOD_NOT_ALLOWED);
         }
         if req.method() != Method::GET {
@@ -766,6 +776,17 @@ fn should_invalidate_lease_for_response(status: StatusCode, lease_invalid_header
         StatusCode::FORBIDDEN => lease_invalid_header,
         _ => false,
     }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -1150,5 +1171,81 @@ mod tests {
             ))
             .expect_err("https:// upstream proxy must fail closed for plaintext CONNECT");
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn userinfo_override_uses_unique_per_session_token_and_rejects_missing_or_wrong_token() {
+        assert!(constant_time_eq(b"abc123", b"abc123"));
+        assert!(!constant_time_eq(b"abc123", b"abc124"));
+        assert!(!constant_time_eq(b"abc123", b"abc12"));
+
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let route = Url::parse("http://127.0.0.1:9/v1/agy-gateway/lse_test").unwrap();
+        let proxy1 = SessionProxy::start(
+            dir1.path(),
+            route.clone(),
+            "grant_test".into(),
+            None,
+            None,
+            None,
+            UpstreamProxyConfig::default(),
+        )
+        .unwrap();
+        let proxy2 = SessionProxy::start(
+            dir2.path(),
+            route,
+            "grant_test".into(),
+            None,
+            None,
+            None,
+            UpstreamProxyConfig::default(),
+        )
+        .unwrap();
+
+        let parsed1 = Url::parse(&proxy1.userinfo_url).unwrap();
+        let parsed2 = Url::parse(&proxy2.userinfo_url).unwrap();
+        let token1 = parsed1
+            .path()
+            .strip_prefix(USERINFO_OVERRIDE_PREFIX)
+            .expect("userinfo_url must include per-session random path token");
+        let token2 = parsed2
+            .path()
+            .strip_prefix(USERINFO_OVERRIDE_PREFIX)
+            .expect("userinfo_url must include per-session random path token");
+        assert_eq!(token1.len(), 32);
+        assert!(token1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(
+            token1, token2,
+            "each session must get a distinct path token"
+        );
+
+        let origin = format!("http://127.0.0.1:{}", parsed1.port().unwrap());
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let bare = client
+            .get(format!("{origin}{USERINFO_OVERRIDE_PATH}"))
+            .header("authorization", format!("Bearer {PLACEHOLDER}"))
+            .send()
+            .unwrap();
+        assert_eq!(bare.status().as_u16(), 403);
+
+        let wrong_token = client
+            .get(format!(
+                "{origin}{USERINFO_OVERRIDE_PREFIX}00000000000000000000000000000000"
+            ))
+            .header("authorization", format!("Bearer {PLACEHOLDER}"))
+            .send()
+            .unwrap();
+        assert_eq!(wrong_token.status().as_u16(), 403);
+
+        let other_path = client
+            .get(format!("{origin}/unrelated"))
+            .header("authorization", format!("Bearer {PLACEHOLDER}"))
+            .send()
+            .unwrap();
+        assert_eq!(other_path.status().as_u16(), 405);
     }
 }

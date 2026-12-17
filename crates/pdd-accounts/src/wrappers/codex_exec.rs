@@ -81,27 +81,7 @@ fn has_codex_json_flag(codex_args: &[String]) -> bool {
         .any(|a| a == "--json" || a == "--experimental-json")
 }
 
-const CODEX_GLOBAL_VALUE_FLAGS: &[&str] = &[
-    "-C",
-    "--cd",
-    "-c",
-    "--config",
-    "-m",
-    "--model",
-    "-p",
-    "--profile",
-    "-s",
-    "--sandbox",
-    "-a",
-    "--ask-for-approval",
-    "-i",
-    "--image",
-    "--add-dir",
-    "--enable",
-    "--disable",
-    "--local-provider",
-    "--env",
-];
+use crate::config::wrapper_native_parity::CODEX_POLICY_GLOBAL_VALUE_FLAGS;
 
 fn inject_exec_color_always(forwarded: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(forwarded.len() + 2);
@@ -118,7 +98,7 @@ fn inject_exec_color_always(forwarded: &[String]) -> Vec<String> {
             out.extend_from_slice(&forwarded[i..]);
             break;
         }
-        if CODEX_GLOBAL_VALUE_FLAGS.contains(&tok.as_str()) {
+        if CODEX_POLICY_GLOBAL_VALUE_FLAGS.contains(&tok.as_str()) {
             out.push(tok.clone());
             if let Some(val) = forwarded.get(i + 1) {
                 out.push(val.clone());
@@ -772,6 +752,26 @@ mod tests {
         assert_eq!(
             inject_exec_color_always(&args(&["-c", "foo=e", "exec", "hi"])),
             args(&["-c", "foo=e", "exec", "--color", "always", "hi"])
+        );
+        // `--remote`, `--remote-auth-token-env`, and `--color` values must not be mistaken for `e`
+        assert_eq!(
+            inject_exec_color_always(&args(&["--remote", "e", "exec", "hi"])),
+            args(&["--remote", "e", "exec", "--color", "always", "hi"])
+        );
+        assert_eq!(
+            inject_exec_color_always(&args(&["--remote-auth-token-env", "e", "exec", "hi"])),
+            args(&[
+                "--remote-auth-token-env",
+                "e",
+                "exec",
+                "--color",
+                "always",
+                "hi"
+            ])
+        );
+        assert_eq!(
+            inject_exec_color_always(&args(&["--color", "e", "exec", "hi"])),
+            args(&["--color", "e", "exec", "--color", "always", "hi"])
         );
         // Never inject after `--`
         assert_eq!(

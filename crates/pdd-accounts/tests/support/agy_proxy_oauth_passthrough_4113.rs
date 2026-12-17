@@ -443,12 +443,16 @@ fn oauth2_and_www_passthrough_child() {
         "ephemeral CA must not mention oauth2.googleapis.com"
     );
 
-    // 2. USER_INFO_OVERRIDE_URL points to loopback HTTP /__pdd_agy_userinfo (no www.googleapis.com MITM).
+    // 2. USER_INFO_OVERRIDE_URL points to loopback HTTP /__pdd_agy_userinfo/<32-hex-token> (no www.googleapis.com MITM).
     let userinfo_url = std::env::var("USER_INFO_OVERRIDE_URL")
         .expect("SessionProxy must set USER_INFO_OVERRIDE_URL");
+    let (userinfo_origin, userinfo_token) = userinfo_url
+        .split_once("/__pdd_agy_userinfo/")
+        .unwrap_or_else(|| panic!("unexpected USER_INFO_OVERRIDE_URL: {userinfo_url}"));
     assert!(
-        userinfo_url.starts_with("http://127.0.0.1:")
-            && userinfo_url.ends_with("/__pdd_agy_userinfo"),
+        userinfo_origin.starts_with("http://127.0.0.1:")
+            && userinfo_token.len() == 32
+            && userinfo_token.bytes().all(|b| b.is_ascii_hexdigit()),
         "unexpected USER_INFO_OVERRIDE_URL: {userinfo_url}"
     );
     let direct_http = reqwest::blocking::Client::builder()
@@ -491,6 +495,20 @@ fn oauth2_and_www_passthrough_child() {
         .send()
         .unwrap();
     assert_eq!(post_userinfo.status().as_u16(), 405);
+    let bare_userinfo = direct_http
+        .get(format!("{userinfo_origin}/__pdd_agy_userinfo"))
+        .header("authorization", format!("Bearer {PLACEHOLDER}"))
+        .send()
+        .unwrap();
+    assert_eq!(bare_userinfo.status().as_u16(), 403);
+    let wrong_token_userinfo = direct_http
+        .get(format!(
+            "{userinfo_origin}/__pdd_agy_userinfo/00000000000000000000000000000000"
+        ))
+        .header("authorization", format!("Bearer {PLACEHOLDER}"))
+        .send()
+        .unwrap();
+    assert_eq!(wrong_token_userinfo.status().as_u16(), 403);
 
     // 6. Shared lease stays intact after rejected local userinfo probes.
     let shared_path = PathBuf::from(std::env::var_os("AGY_4113_STATE_DIR").unwrap())
