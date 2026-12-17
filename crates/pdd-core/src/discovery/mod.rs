@@ -19,6 +19,7 @@ pub use preflight::{
 };
 
 use crate::prompt_meta::{interface_blocks, prose_sha256_with_blocks};
+use crate::runtime_scope::RuntimeUploadPolicy;
 use crate::scenario::checks::{PatchNullWarning, ScenarioRefusal};
 use crate::scenario::exact_json::{
     parse_scenario_exact_json, stringify_scenario_exact_json, to_serde_value, ExactJson,
@@ -1188,12 +1189,26 @@ pub fn discover_project(
     discover_project_with_files(root, None, exclude_fixture_projects)
 }
 
+pub fn discover_project_with_runtime_policy(
+    root: &Path,
+    exclude_fixture_projects: bool,
+    runtime_policy: &RuntimeUploadPolicy,
+) -> Result<DiscoveredProject, WorkspaceError> {
+    discover_project_with_mode_and_policy(
+        root,
+        None,
+        exclude_fixture_projects,
+        false,
+        Some(runtime_policy),
+    )
+}
+
 pub fn discover_project_with_files(
     root: &Path,
     files: Option<&[String]>,
     exclude_fixture_projects: bool,
 ) -> Result<DiscoveredProject, WorkspaceError> {
-    discover_project_with_mode(root, files, exclude_fixture_projects, false)
+    discover_project_with_mode_and_policy(root, files, exclude_fixture_projects, false, None)
 }
 
 pub fn discover_project_for_lint(
@@ -1201,17 +1216,22 @@ pub fn discover_project_for_lint(
     files: &[String],
     exclude_fixture_projects: bool,
 ) -> Result<DiscoveredProject, WorkspaceError> {
-    discover_project_with_mode(root, Some(files), exclude_fixture_projects, true)
+    discover_project_with_mode_and_policy(root, Some(files), exclude_fixture_projects, true, None)
 }
 
-fn discover_project_with_mode(
+fn discover_project_with_mode_and_policy(
     root: &Path,
     files: Option<&[String]>,
     exclude_fixture_projects: bool,
     lint: bool,
+    runtime_policy: Option<&RuntimeUploadPolicy>,
 ) -> Result<DiscoveredProject, WorkspaceError> {
-    let (visible, discovery_visible, excluded_fixtures, workspace) =
+    let (visible, mut discovery_visible, excluded_fixtures, mut workspace) =
         discovery_visible_files_with_excluded(root, files, exclude_fixture_projects)?;
+    if let Some(rp) = runtime_policy.filter(|p| p.is_configured()) {
+        discovery_visible.retain(|p| rp.allows(p));
+        workspace = rp.scoped_workspace_policy(&visible, &workspace);
+    }
     let visible_set = Arc::new(visible.iter().cloned().collect::<HashSet<String>>());
     let root_arc = Arc::new(root.to_path_buf());
 

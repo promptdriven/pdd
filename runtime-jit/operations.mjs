@@ -5,6 +5,12 @@ import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { parseJson, stringifyJson } from './module-host.mjs';
 import { isExcludedPromptSvgPath } from './runtime-runner.mjs';
+import {
+  allowsUploadPath,
+  checkRegularNoSymlink,
+  loadPhysicalWorkspaceAllowedPaths,
+  loadRuntimeUploadPolicy,
+} from './runtime-scope.mjs';
 
 export const VECTOR_DIRS = Object.freeze(['test/client-jit', 'tests/client-jit']);
 const SCENARIO_DIRS = ['test/runtime', 'tests/runtime', 'tests'];
@@ -24,7 +30,7 @@ export function captureDigest(sources) {
   return sha256(JSON.stringify(listing));
 }
 
-function walk(root, dir, out, accept, depth = 0) {
+function walk(root, dir, out, accept, depth = 0, onSymlink = null) {
   if (depth > 12) return;
   let entries;
   try { entries = readdirSync(join(root, dir), { withFileTypes: true }); }
@@ -32,8 +38,13 @@ function walk(root, dir, out, accept, depth = 0) {
   for (const entry of entries.sort((a, b) => (a.name > b.name) - (a.name < b.name))) {
     if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'target') continue;
     const path = dir ? dir + '/' + entry.name : entry.name;
-    if (entry.isDirectory()) walk(root, path, out, accept, depth + 1);
-    else if (entry.isFile() && accept(path)) out.add(path);
+    if (entry.isSymbolicLink()) {
+      if (onSymlink) onSymlink(path);
+    } else if (entry.isDirectory()) {
+      walk(root, path, out, accept, depth + 1, onSymlink);
+    } else if (entry.isFile() && accept(path)) {
+      out.add(path);
+    }
   }
 }
 
@@ -49,14 +60,54 @@ function readSource(root, path, maxBytes = FILE_BYTES) {
 
 // Read prompts, their linked contracts, Stories, scenarios and approved vectors from a PDD repo.
 export function captureRepository(root) {
+  const policy = loadRuntimeUploadPolicy(root);
+  const workspaceAllowedPaths = policy.configured ? loadPhysicalWorkspaceAllowedPaths(root) : null;
+  const allowPath = path => {
+    if (!policy.configured) return true;
+    if (!allowsUploadPath(policy, path, workspaceAllowedPaths).allowed) return false;
+    return checkRegularNoSymlink(root, path).exists;
+  };
+  const onSymlink = policy.configured
+    ? path => {
+      if (allowsUploadPath(policy, path, workspaceAllowedPaths).allowed) {
+        checkRegularNoSymlink(root, path);
+      }
+    }
+    : null;
   const paths = new Set();
-  walk(root, 'prompts', paths, path => path.endsWith('.prompt.md'));
-  walk(root, 'user_stories', paths, path => path.endsWith('.md'));
-  for (const dir of [...VECTOR_DIRS, ...SCENARIO_DIRS]) walk(root, dir, paths, path => path.endsWith('.json'));
+  const rootDirs = new Set();
+  if (policy.configured && policy.root) {
+    rootDirs.add(policy.root.replace(/\/$/, ''));
+  } else {
+    rootDirs.add('');
+    if (policy.configured && Array.isArray(policy.upload_allowlist)) {
+      for (const pattern of policy.upload_allowlist) {
+        const first = pattern.split('/')[0];
+        if (first && !first.includes('*') && !first.includes('?')) {
+          rootDirs.add(first);
+        }
+      }
+    }
+  }
+  for (const prefix of rootDirs) {
+    const sub = dir => (prefix ? `${prefix}/${dir}` : dir);
+    walk(root, sub('prompts'), paths, path => path.endsWith('.prompt.md') && allowPath(path), 0, onSymlink);
+    walk(root, sub('user_stories'), paths, path => path.endsWith('.md') && allowPath(path), 0, onSymlink);
+    for (const dir of [...VECTOR_DIRS, ...SCENARIO_DIRS]) {
+      walk(root, sub(dir), paths, path => path.endsWith('.json') && allowPath(path), 0, onSymlink);
+    }
+    if (prefix) {
+      walk(root, prefix, paths, path =>
+        (path.endsWith('.prompt.md') || path.endsWith('.md') || path.endsWith('.json'))
+        && /(?:^|\/)(?:prompts|user_stories|tests?|client-jit)\//.test(path)
+        && allowPath(path),
+      0, onSymlink);
+    }
+  }
   const sources = new Map();
   let total = 0;
   const add = (path, maxBytes = FILE_BYTES) => {
-    if (isExcludedPromptSvgPath(path) || sources.has(path)) return;
+    if (isExcludedPromptSvgPath(path) || sources.has(path) || !allowPath(path)) return;
     const bytes = readSource(root, path, maxBytes);
     if (!bytes || total + bytes.byteLength > CAPTURE_BYTES) return;
     total += bytes.byteLength;

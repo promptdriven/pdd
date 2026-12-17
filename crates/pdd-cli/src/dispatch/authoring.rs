@@ -7,10 +7,11 @@ use crate::catalog::{NAME_LINT, NAME_TEST};
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::discovery::{
-    discover_project, is_story_path, is_test_folder_json, prompt_markdown_targets, read_prompt,
-    DiscoveredProject, MatchedTest,
+    discover_project, discover_project_with_runtime_policy, is_story_path, is_test_folder_json,
+    prompt_markdown_targets, read_prompt, DiscoveredProject, MatchedTest,
 };
 use pdd_core::ownership::{find_owners, run_owner};
+use pdd_core::runtime_scope::{ensure_no_allowlisted_symlinks, load_runtime_upload_policy};
 use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
 use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
@@ -26,7 +27,8 @@ use pdd_runtime::{
     run_compiled_test_with_verbose, run_request_mode, run_target_both, run_try_ext,
     BlindBuildOptions, CallRequest, CheckOptions, CheckOptionsExt, HeadlessCallPlanRequest,
     LiveLocalOptions, ServeOptions, TargetBothOptions, TryOptions, TryOptionsExt,
-    LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
+    LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED, STEP_MODE_UNSUPPORTED,
+    STEP_TARGET_REQUIRED,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -63,6 +65,7 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--max-total-calls",
     "--no-restart-replacement",
     "--request",
+    "--step",
 ];
 
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
@@ -88,6 +91,7 @@ const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
     "--lf",
     "--cache-clear",
     "--request",
+    "--step",
 ];
 
 const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
@@ -192,6 +196,14 @@ fn opt_str<'a>(options: &'a BTreeMap<String, OptionValue>, key: &str) -> Option<
     options.get(key).and_then(OptionValue::as_str)
 }
 
+fn opt_list(options: &BTreeMap<String, OptionValue>, key: &str) -> Vec<String> {
+    match options.get(key) {
+        Some(OptionValue::List(items)) => items.clone(),
+        Some(OptionValue::Text(item)) => vec![item.clone()],
+        _ => Vec::new(),
+    }
+}
+
 fn opt_u64(options: &BTreeMap<String, OptionValue>, key: &str) -> Option<u64> {
     opt_str(options, key).and_then(|s| s.parse::<u64>().ok())
 }
@@ -253,6 +265,7 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
         fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_restart_replacement: has_flag(&plan.options, "--no-restart-replacement"),
+        steps: opt_list(&plan.options, "--step"),
         poll_ms: None,
     }
 }
@@ -566,6 +579,43 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 2;
     }
 
+    if plan.options.contains_key("--step") {
+        if [
+            "--lf",
+            "--fresh",
+            "--cache-clear",
+            "--affected",
+            "--base",
+            "--journeys",
+            "--read",
+            "--retry",
+            "--reconcile",
+            "--reconcile-stale",
+            "--files",
+            "--explain-bindings",
+        ]
+        .iter()
+        .any(|flag| plan.options.contains_key(*flag))
+        {
+            write_stderr_safe(STEP_MODE_UNSUPPORTED);
+            return 2;
+        }
+        // Only enforce single target after mode-specific guards (--target, --blind-build,
+        // --screen, --request, --live-local) are ruled out so mode-specific errors stay clear.
+        let is_other_mode = plan.options.contains_key("--target")
+            || plan.options.contains_key("--blind-build")
+            || plan.options.contains_key("--screen")
+            || plan.options.contains_key("--drawing")
+            || plan.options.contains_key("--look")
+            || plan.options.contains_key("--full-page")
+            || plan.options.contains_key("--request")
+            || plan.options.contains_key("--live-local");
+        if !is_other_mode && plan.operands.len() != 1 {
+            write_stderr_safe(STEP_TARGET_REQUIRED);
+            return 2;
+        }
+    }
+
     let explicit_base = opt_str(&plan.options, "--base");
     if explicit_base.is_some()
         && (!has_flag(&plan.options, "--affected")
@@ -823,13 +873,61 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
             collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default()
         };
-        let found = match discover_project(&real_root, true) {
+        let runtime_policy = match load_runtime_upload_policy(&real_root) {
+            Ok(p) => p,
+            Err(e) => {
+                if has_flag(&plan.options, "--json") {
+                    let payload = serde_json::json!({
+                        "repo": real_root.to_string_lossy(),
+                        "exit_code": e.exit_code(),
+                        "ok": false,
+                        "rows": [],
+                        "problems": [{
+                            "path": "pdd.json",
+                            "code": e.code(),
+                            "section": "runtime",
+                            "message": e.message(),
+                        }],
+                    });
+                    let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+                } else {
+                    write_stderr_safe(&format!("{}\n", e.message()));
+                }
+                return e.exit_code();
+            }
+        };
+        let found = match discover_project_with_runtime_policy(&real_root, true, &runtime_policy) {
             Ok(f) => f,
             Err(e) => {
                 write_stderr_safe(&format!("{}\n", e.message()));
                 return e.exit_code();
             }
         };
+        if let Err(e) = ensure_no_allowlisted_symlinks(
+            &real_root,
+            found.visible(),
+            &runtime_policy,
+            Some(found.workspace()),
+        ) {
+            if has_flag(&plan.options, "--json") {
+                let payload = serde_json::json!({
+                    "repo": real_root.to_string_lossy(),
+                    "exit_code": e.exit_code(),
+                    "ok": false,
+                    "rows": [],
+                    "problems": [{
+                        "path": "pdd.json",
+                        "code": e.code(),
+                        "section": "runtime",
+                        "message": e.message(),
+                    }],
+                });
+                let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+            } else {
+                write_stderr_safe(&format!("{}\n", e.message()));
+            }
+            return e.exit_code();
+        }
         let selected_paths =
             select_tests_affected_by_paths(&real_root, &found, found.tests(), &changed);
         let mut affected_stories: Vec<String> = Vec::new();

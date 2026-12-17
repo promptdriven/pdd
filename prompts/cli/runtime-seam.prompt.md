@@ -45,6 +45,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 - [Test selection by PDD file names and affected dependency graph](test-selection.prompt.md)
 - [Test ergonomics decision core](test-ergonomics.prompt.md)
 - [Story test plan](story-test-plan.prompt.md)
+- [Runtime upload scope](runtime-upload-scope.prompt.md)
 - [Agent time upload](agent-timing-sync.prompt.md)
 - [RuntimeBinding](../../contracts/cli.md#runtimebinding)
 - [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
@@ -113,7 +114,7 @@ It checks three places in order:
 2. Next to `PDD_PACKAGE_ROOT` and parent folders of the running `pdd` executable.
 3. The embedded runner bundle saved atomically under `~/.pdd/runtime-client/runners/<sha256>/`, or under a private temporary folder outside the repository when `HOME` is read-only.
 
-Every file materialized with the embedded runner, including `hosted-context.mjs`, `headless-call.mjs`, and `plain-ui-serve.mjs`, is a managed runner asset recognized by `pdd uninstall`.
+Every file materialized with the embedded runner, including `hosted-context.mjs`, `headless-call.mjs`, `plain-ui-serve.mjs`, and `runtime-scope.mjs`, is a managed runner asset recognized by `pdd uninstall`.
 
 For example: Dev sets `PDD_RUNTIME_RUNNER_PATH=/tmp/missing-runner.mjs`. The bridge stops right away with `runner_missing` instead of falling back to the embedded copy.
 
@@ -141,6 +142,8 @@ With `pdd test --affected --base REF`, the hosted check uses the same Git merge-
 
 The bridge attaches PDD's shared secret redactor, the shared Story test plan (keeping raw authored line counts for complexity checks and keeping unselected sibling tests out of upload archives), `--affected --files`, bounded fail-open stale-reservation auto-reconciliation, `--fresh`, `--reconcile`, `--reconcile-stale`, `--serve [PORT]`, uncited-clause reporting after check batches, and stable launcher paths for `.pdd/try/bin/<program>` shims. It never rewrites MCP JSON-RPC `stdout` or user program `stdout`.
 
+When root `pdd.json` configures `"runtime"` (`runtime.root` and/or `runtime.upload_allowlist`), every hosted command (`pdd test`, `pdd test --files`, `pdd test --affected --files`, `pdd lint --remote`, `pdd run`, `pdd mcp`, and the hosted half of `pdd test --target both`) enforces that upload scope fail-closed across bridge preflight, source discovery and capture, and HTTP upload egress. Any symlinked `pdd.json`, malformed `"runtime"` config, symlinked source file or ancestor directory, or path outside the allowlist (intersected with `pdd-workspace.json` when present) stops the hosted command with exit `4` before any bytes leave the machine, while `pdd-bindings.json` stays readable locally at the repository root. Local offline repo-root commands (`pdd lint`, `pdd lint --diff`, `pdd lint --ai`, `pdd prove`, `pdd status`, `pdd owner`, and `pdd test --target code`) remain unscoped at the repository root.
+
 Bare `pdd test` skips fixture subprojects. Explicit paths can still select them. On Unix, send check requests separately from standard input so `--live-local --allow-live-writes` can ask for confirmation at the terminal. Keep the Windows transport available. Redact secrets from human output even when collecting a Story summary.
 
 Every `pdd test --json` report omits `requested_model` at the top level and in every entry of `rows`. This covers named and legacy criteria, including `--read`, `--retry` and `--request`. A saved check read with `--request` also omits the field from the row sent to the human renderer. Include the value for internal telemetry only when `PDD_INTERNAL_TELEMETRY` is exactly `1`.
@@ -152,6 +155,7 @@ The hosted request includes the selected scenarios as in-memory `prompt-runtime.
 When `try_save_case` saves a check for an established Story, it writes grouped Short JSON using the criterion name the author selected. Read the current Story for each save, including promises with no check yet and edits made since MCP started. Ask for a name when it is missing or ambiguous. A draft can propose a new Story criterion with its checks for review. Saving a test does not silently choose a criterion, introduce copied criteria or hashes, or change an approved Story.
 
 - A check `--fresh` goes to the runtime client as `--cache-clear`, which clears `.pdd/cache/test/` and asks for `fresh: true`.
+- Repeatable `--step STEP_ID` requires exactly one scenario or Story target (`words.len() == 1`), compiles only the selected scenario into the in-memory overlay (skipping whole-Story coverage refusals so unselected steps' criteria do not block diagnostic iteration), and forwards every requested non-blank step ID in order to `@promptdriven/runtime-client` as `--step` (array of strings) while preserving call limits (`--max-calls`, `--max-total-calls`) and disabling local pass-cache reads and writes (`cache: false`). It never rewrites a diagnostic subset result into a whole-Story pass, never uses the explicit-file partial-to-zero override, and never writes `.pdd/records/` verification evidence.
 - `--lf` with `--fresh` or `--cache-clear` exits `2` before Node starts, because clearing the cache would drop `--lf` without a word.
 - `--retry-unresolved` exits `2` before Node starts, because the runtime client would run every Story again.
 - `--serve PORT` accepts `0` to `65535` and forwards the port as text, so `"0"` asks for a free port. A bare `--serve` forwards `true`, and the runtime client then uses `8080`. When the target is a plain-prose UI Story or `.prompt.md` with no named HTTP routes, no surface registry, and no Screen app map, the runner serves the UI locally on `http://127.0.0.1:<port>` using the open Try session's `render` and `handle_event` operations so Playwright and `pdd test --screen` can drive live DOM transitions without a bespoke HTTP bridge. The local UI server binds only to `127.0.0.1`, enforces `Host` and `Origin` checks (honoring `--allow-origins`, `--trust-proxy`, `--serve-token`, and `--serve-header`), serves the rendered HTML at `GET /`, serves the interactive event bridge at `GET /__pdd/ui/bridge.js`, handles interactive clicks, form submissions, links, and keys via serialized `POST /__pdd/ui/event`, exposes read-only `GET /__pdd/ui/state` and `POST /__pdd/ui/reset`, and keeps private hosted session URLs out of stdout, stderr, and HTTP responses.
@@ -164,7 +168,7 @@ When `pdd run` opens a hosted session in the browser, it uses `open` on macOS, `
 
 When a hosted `pdd test` starts, the bridge starts the agent time upload, which reads its logs while the test runs. It gives the runner a marker file name in `PDD_HOSTED_CHECK_MARKER`. The runner creates that file only when the Prompt Interpreter accepts a check submit. After the test, the upload sends only when the marker exists and waits at most `1.5` seconds. It never changes the exit code and never prints anything.
 
-After an ordinary hosted `pdd test` batch passes, save eligible verification records with scope `prompt` for prompts with complete passing Story coverage. Reused passing results count when their inputs match. `--lf`, `--request`, `--live-local`, read-only routes, and plans leave records alone.
+After an ordinary hosted `pdd test` batch passes, save eligible verification records with scope `prompt` for prompts with complete passing Story coverage. Reused passing results count when their inputs match. `--step`, `--lf`, `--request`, `--live-local`, read-only routes, and plans leave records alone.
 
 Exit codes follow one fixed scale: `0` pass, `1` failed, `2` usage, `3` unresolved or not proved, `4` refusal, and `5` auth or runtime unavailable.
 

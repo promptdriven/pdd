@@ -9,6 +9,7 @@ use pdd_core::prompt_meta::{
     extract_relative_markdown_links, is_native_only_prompt, scan_markdown_lines_and_fences,
     strip_frontmatter_preserving_lines,
 };
+use pdd_infra::path::decode_uri_component_lossy;
 use pdd_infra::redact::format_teaching_detail;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -179,8 +180,58 @@ where
 pub fn collect_prompt_dependency_findings_with_root<F>(
     target_prompts: &[String],
     all_visible_files: &[String],
+    get_prompt_text: F,
+    real_root: Option<&Path>,
+) -> Vec<RawFinding>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    collect_prompt_dependency_findings_with_options(
+        target_prompts,
+        all_visible_files,
+        get_prompt_text,
+        real_root,
+        &[],
+    )
+}
+
+fn matches_external_link_prefix(raw_target: &str, target_clean: &str, prefixes: &[String]) -> bool {
+    if prefixes.is_empty() {
+        return false;
+    }
+    let decoded_raw = decode_uri_component_lossy(raw_target);
+    let raw_clean = decoded_raw
+        .strip_prefix("./")
+        .unwrap_or(&decoded_raw)
+        .trim_end_matches('/');
+    prefixes.iter().any(|prefix| {
+        let matches = |candidate: &str| {
+            let remainder = if prefix.ends_with('/') {
+                candidate.strip_prefix(prefix.as_str())
+            } else if candidate == prefix {
+                Some("")
+            } else {
+                candidate
+                    .strip_prefix(prefix.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+            };
+            remainder.is_some_and(|rest| {
+                rest.is_empty()
+                    || !rest
+                        .split('/')
+                        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            })
+        };
+        matches(raw_clean) || matches(target_clean)
+    })
+}
+
+pub fn collect_prompt_dependency_findings_with_options<F>(
+    target_prompts: &[String],
+    all_visible_files: &[String],
     mut get_prompt_text: F,
     real_root: Option<&Path>,
+    allowed_external_link_prefixes: &[String],
 ) -> Vec<RawFinding>
 where
     F: FnMut(&str) -> Option<String>,
@@ -277,6 +328,15 @@ where
             {
                 continue;
             }
+            if !link.in_dependencies()
+                && matches_external_link_prefix(
+                    link.raw_target(),
+                    target_clean,
+                    allowed_external_link_prefixes,
+                )
+            {
+                continue;
+            }
             let in_index = link.is_canonical()
                 && (file_set.contains(target_clean) || dir_set.contains(target_clean));
             let disk_check = if in_index {
@@ -331,6 +391,18 @@ where
                         ),
                         format!(
                             "Fix the letter case of \"{}\" in {prompt_path}:{} to match \"{actual}\"",
+                            link.raw_target(),
+                            link.line()
+                        ),
+                    )
+                } else if !is_dep && !link.is_canonical() && target_clean.starts_with("../") {
+                    (
+                        format!(
+                            "{prefix} link \"{}\" resolves to \"{target_clean}\", which is not a Git-visible file or directory in this repository",
+                            link.raw_target()
+                        ),
+                        format!(
+                            "Update or remove the broken link \"{}\" in {prompt_path}:{}, or allow cross-root navigation links under lint.allowed_external_link_prefixes in pdd.json",
                             link.raw_target(),
                             link.line()
                         ),

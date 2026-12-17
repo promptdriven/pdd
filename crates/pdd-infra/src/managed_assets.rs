@@ -68,6 +68,11 @@ pub const EMBEDDED_RUNNERS: &[EmbeddedRunner] = &[
         executable: false,
     },
     EmbeddedRunner {
+        name: "runtime-scope.mjs",
+        contents: include_str!("../../../runtime-jit/runtime-scope.mjs"),
+        executable: false,
+    },
+    EmbeddedRunner {
         name: "child-env-pattern.txt",
         contents: include_str!("../../../runtime-jit/child-env-pattern.txt"),
         executable: false,
