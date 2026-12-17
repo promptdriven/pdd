@@ -561,7 +561,17 @@ src/fenced.mjs\n\
 - Authored HTML file: `docs/page.html`.\n\
 - Relative authored HTML file: `./docs/page.html`.\n\
 - The URL builder lives in `docs/builder.md`.\n\
-- Serve the browser URL. `docs/after-period.md` creates it.\n"
+- Serve the browser URL. `docs/after-period.md` creates it.\n\
+- The README links to `docs/guide.md`.\n\
+- Docs link `docs/manual.md`.\n\
+- Browser URL `./docs/page.html`, `docs/sibling.md`.\n\n\
+| Source | Link |\n\
+|---|---|\n\
+| `docs/source.md` | `./docs/page.html` |\n\
+| `docs/source.md` | `docs/missing-link.md` |\n\n\
+| Source | Browser URL |\n\
+|---|---|---|\n\
+| `docs/source.md` | `./docs/mismatched-table.html` |\n"
         );
         repo.prompt("site-publisher", &body);
 
@@ -597,6 +607,31 @@ src/fenced.mjs\n\
                 (
                     "prompts/modules/site-publisher.prompt.md",
                     line_of(&body, "`docs/after-period.md`"),
+                    "warn"
+                ),
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "`docs/guide.md`"),
+                    "warn"
+                ),
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "`docs/manual.md`"),
+                    "warn"
+                ),
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "`docs/sibling.md`"),
+                    "warn"
+                ),
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "`docs/missing-link.md`"),
+                    "warn"
+                ),
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "`./docs/mismatched-table.html`"),
                     "warn"
                 ),
             ]

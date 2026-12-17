@@ -175,8 +175,6 @@ const AUTHORED_ARTIFACT_NOUNS: &[&str] = &[
 /// label rather than a source-file reference.
 const LINK_OR_ROUTE_URL_QUALIFIERS: &[&str] = &[
     "browser",
-    "doc",
-    "docs",
     "external",
     "generated",
     "html",
@@ -194,7 +192,7 @@ const LINK_OR_ROUTE_URL_QUALIFIERS: &[&str] = &[
 ];
 
 /// Leading words in a Markdown table header that identify generated/build output
-/// columns (as long as the header does not refer to the source/input side).
+/// columns (as long as the header does not refer to authored inputs or tests).
 const GENERATED_OUTPUT_LEADERS: &[&str] = &[
     "built",
     "compiled",
@@ -203,6 +201,18 @@ const GENERATED_OUTPUT_LEADERS: &[&str] = &[
     "published",
     "rendered",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableColumnMode {
+    /// Normal authored-artifact column: every concrete repo-relative path is checked.
+    Checked,
+    /// Link/route column (for example `Link`, `Browser link`, `Route`): skips `./...`
+    /// relative URLs while still checking bare authored paths like `docs/missing.md`.
+    SkipDotRelativeUrls,
+    /// Explicit URL/href or generated/build output column (for example `Browser URL`,
+    /// `Generated file`, `Build output`): skips all spans in the column.
+    SkipAll,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CodeSpan {
@@ -219,19 +229,26 @@ fn normalized_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_url_header_words(words: &[String]) -> bool {
+fn is_explicit_url_header_words(words: &[String]) -> bool {
     let Some(last) = words.last().map(String::as_str) else {
         return false;
     };
-    if words.iter().any(|w| URL_NOUNS.contains(&w.as_str()))
+    words.iter().any(|w| URL_NOUNS.contains(&w.as_str()))
         && !AUTHORED_ARTIFACT_NOUNS.contains(&last)
-    {
-        return true;
-    }
+}
+
+fn is_link_or_route_header_words(words: &[String]) -> bool {
+    let Some(last) = words.last().map(String::as_str) else {
+        return false;
+    };
     matches!(last, "link" | "links" | "route" | "routes")
         && !words
             .iter()
             .any(|w| AUTHORED_ARTIFACT_NOUNS.contains(&w.as_str()))
+}
+
+fn is_url_header_words(words: &[String]) -> bool {
+    is_explicit_url_header_words(words) || is_link_or_route_header_words(words)
 }
 
 fn is_generated_output_header_words(words: &[String]) -> bool {
@@ -249,6 +266,14 @@ fn is_generated_output_header_words(words: &[String]) -> bool {
                 | "authored"
                 | "template"
                 | "templates"
+                | "test"
+                | "tests"
+                | "fixture"
+                | "fixtures"
+                | "prompt"
+                | "prompts"
+                | "contract"
+                | "contracts"
         )
     }) {
         return false;
@@ -263,16 +288,18 @@ fn is_generated_output_header_words(words: &[String]) -> bool {
                 "build",
                 "output" | "outputs" | "artifact" | "artifacts" | "file" | "files"
             ) | ("site", "output" | "outputs")
-                | (
-                    "output",
-                    "file" | "files" | "path" | "paths" | "html" | "page" | "pages"
-                )
         )
 }
 
-fn is_non_authored_table_column(header: &str) -> bool {
+fn classify_table_column(header: &str) -> TableColumnMode {
     let words = normalized_words(header);
-    is_url_header_words(&words) || is_generated_output_header_words(&words)
+    if is_explicit_url_header_words(&words) || is_generated_output_header_words(&words) {
+        TableColumnMode::SkipAll
+    } else if is_link_or_route_header_words(&words) {
+        TableColumnMode::SkipDotRelativeUrls
+    } else {
+        TableColumnMode::Checked
+    }
 }
 
 fn count_preceding_backslashes(bytes: &[u8], start: usize, pos: usize) -> usize {
@@ -359,12 +386,15 @@ fn has_preceding_url_label(before: &str, dot_relative: bool) -> bool {
     if URL_NOUNS.contains(&last) {
         return true;
     }
+    if !dot_relative {
+        return false;
+    }
     let prev = words.len().checked_sub(2).map(|i| words[i].as_str());
     if matches!(last, "link" | "links" | "route" | "routes") {
         if prev.is_some_and(|p| LINK_OR_ROUTE_URL_QUALIFIERS.contains(&p)) {
             return true;
         }
-        if dot_relative && has_explicit_delim && words.len() == 1 {
+        if has_explicit_delim && words.len() == 1 {
             return true;
         }
     }
@@ -413,11 +443,11 @@ fn is_inline_url_span(segment: &str, spans: &[CodeSpan], idx: usize, prev_was_ur
     };
     let before = &segment[before_start..span.open_start];
     let after = &segment[span.close_end..after_end];
-    if prev_was_url && is_url_list_connector(before) {
-        return true;
-    }
     let span_text = segment[span.content_start..span.content_end].trim();
     let dot_relative = span_text.starts_with("./");
+    if prev_was_url && dot_relative && is_url_list_connector(before) {
+        return true;
+    }
     has_preceding_url_label(before, dot_relative) || has_trailing_url_qualifier(after, dot_relative)
 }
 
@@ -602,8 +632,14 @@ fn stale_path_finding(
     )
 }
 
+#[derive(Clone, Copy)]
+struct SegmentMode {
+    own_line: bool,
+    skip_dot_relative: bool,
+}
+
 struct ActiveTable {
-    skip_cols: Vec<bool>,
+    col_modes: Vec<TableColumnMode>,
     last_line: usize,
 }
 
@@ -651,7 +687,7 @@ impl<'a, G: Fn(&str) -> bool> ArtifactScanContext<'a, G> {
         segment: &str,
         prompt_path: &str,
         line_no: usize,
-        own_line: bool,
+        mode: SegmentMode,
         seen: &mut HashSet<(usize, String)>,
         findings: &mut Vec<RawFinding>,
     ) {
@@ -667,13 +703,16 @@ impl<'a, G: Fn(&str) -> bool> ArtifactScanContext<'a, G> {
                 let Some(token) = candidate_token(word) else {
                     continue;
                 };
+                if mode.skip_dot_relative && token.starts_with("./") {
+                    continue;
+                }
                 let Some(resolved) = resolve_repo_path(token) else {
                     continue;
                 };
                 if (self.is_excluded)(&resolved) {
                     continue;
                 }
-                if !own_line {
+                if !mode.own_line {
                     let first = resolved.split('/').next().unwrap_or("");
                     if !self.top_level_set.contains(first) {
                         continue;
@@ -753,17 +792,17 @@ where
                 continue;
             }
             if is_markdown_table_separator(raw) {
+                let sep_len = split_table_row_ranges(raw).map(|ranges| ranges.len());
                 active_table = prev_table_candidate
                     .filter(|(prev_no, _)| *prev_no + 1 == line_no)
                     .and_then(|(_, prev_line)| {
                         split_table_row_ranges(prev_line).map(|ranges| (prev_line, ranges))
                     })
+                    .filter(|(_, ranges)| sep_len == Some(ranges.len()))
                     .map(|(prev_line, ranges)| ActiveTable {
-                        skip_cols: ranges
+                        col_modes: ranges
                             .into_iter()
-                            .map(|(start, end)| {
-                                is_non_authored_table_column(&prev_line[start..end])
-                            })
+                            .map(|(start, end)| classify_table_column(&prev_line[start..end]))
                             .collect(),
                         last_line: line_no,
                     });
@@ -807,19 +846,26 @@ where
                 continue;
             }
             if let Some(ranges) = table_row_ranges {
-                let skip_cols = active_table
+                let col_modes = active_table
                     .as_ref()
-                    .map(|table| table.skip_cols.as_slice())
+                    .map(|table| table.col_modes.as_slice())
                     .unwrap_or(&[]);
                 for (col_idx, (cell_start, cell_end)) in ranges.into_iter().enumerate() {
-                    if skip_cols.get(col_idx).copied().unwrap_or(false) {
+                    let mode = col_modes
+                        .get(col_idx)
+                        .copied()
+                        .unwrap_or(TableColumnMode::Checked);
+                    if mode == TableColumnMode::SkipAll {
                         continue;
                     }
                     ctx.collect_segment_findings(
                         &raw[cell_start..cell_end],
                         prompt_path,
                         line_no,
-                        false,
+                        SegmentMode {
+                            own_line: false,
+                            skip_dot_relative: mode == TableColumnMode::SkipDotRelativeUrls,
+                        },
                         &mut seen,
                         &mut findings,
                     );
@@ -831,7 +877,10 @@ where
                     raw,
                     prompt_path,
                     line_no,
-                    own_line,
+                    SegmentMode {
+                        own_line,
+                        skip_dot_relative: false,
+                    },
                     &mut seen,
                     &mut findings,
                 );
@@ -960,22 +1009,24 @@ mod tests {
             "Relative URL",
             "Site URL (published)",
             "Href",
-            "Browser link",
-            "Site link",
-            "Link",
-            "Route",
-            "Web route",
             "Generated file",
             "Generated output",
             "Generated HTML",
             "Build output",
             "Published file",
             "Rendered page",
-            "Output file",
         ] {
-            assert!(
-                is_non_authored_table_column(skipped),
-                "expected column {skipped:?} to be skipped"
+            assert_eq!(
+                classify_table_column(skipped),
+                TableColumnMode::SkipAll,
+                "expected column {skipped:?} to skip all entries"
+            );
+        }
+        for relative_only in ["Browser link", "Site link", "Link", "Route", "Web route"] {
+            assert_eq!(
+                classify_table_column(relative_only),
+                TableColumnMode::SkipDotRelativeUrls,
+                "expected column {relative_only:?} to skip only ./ relative URLs"
             );
         }
         for checked in [
@@ -986,6 +1037,7 @@ mod tests {
             "File",
             "Path",
             "Module",
+            "Output file",
             "URL parser",
             "URL source",
             "URL file",
@@ -995,9 +1047,11 @@ mod tests {
             "Prompt link",
             "Generated from",
             "Generated source",
+            "Generated tests",
         ] {
-            assert!(
-                !is_non_authored_table_column(checked),
+            assert_eq!(
+                classify_table_column(checked),
+                TableColumnMode::Checked,
                 "expected column {checked:?} to remain checked"
             );
         }
@@ -1028,7 +1082,16 @@ mod tests {
             flags("- Browser URLs: `./docs/page.html` and `./docs/other.html`, from `docs/source.md`."),
             [true, true, false]
         );
+        assert_eq!(
+            flags("- Browser URL `./docs/page.html`, `src/Missing.rs`."),
+            [true, false]
+        );
         assert_eq!(flags("- Links to `./docs/page.html` from the nav."), [true]);
+        assert_eq!(flags("- The README links to `docs/Missing.md`."), [false]);
+        assert_eq!(flags("- Adds a link to `src/Missing.rs`."), [false]);
+        assert_eq!(flags("- Browser link: `./docs/page.html`"), [true]);
+        assert_eq!(flags("- Browser link: `docs/Missing.md`"), [false]);
+        assert_eq!(flags("- Docs link `docs/Missing.md`"), [false]);
         assert_eq!(flags("- **Link:** `./docs/page.html`"), [true]);
         assert_eq!(flags("- `./docs/page.html` (browser URL)"), [true]);
         assert_eq!(
