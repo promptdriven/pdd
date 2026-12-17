@@ -284,6 +284,7 @@ Offline `pdd lint` checks repository files with zero AI or network calls.
 - Lint checks `pdd.json` syntax and configuration, Story pairing and exact criterion coverage, JSON Pointers, HTML selectors, simulation bindings, and seed world types.
 - Linked and standalone `.ui.svg` drawings get XML and safety checks. Missing or invalid `viewBox` values produce warnings.
 - Multi-part plans get boundary and prompt inventory checks. `--diff` also checks conflict markers in changed files, focused tests, and whether the Git base is available.
+- `kind: native-only` prompts get `native-only-stale-path` checks for missing or mis-cased repo-relative file paths in inline code. To document generated-site relative URLs (such as `./docs/page.html`) without a warning, place them in a Markdown table column headed as a URL, browser/site link, route, `href`, or generated output (such as `Browser URL` or `Generated file`), or label the inline code span directly in prose as a URL, `href`, browser/relative link, or web route (such as ``Browser URL: `./docs/page.html` ``); root-relative (`/docs/page.html`) and full URLs are always skipped, while authored-file columns and unlabeled repo-relative paths remain checked.
 
 Use `--fail-on-warning` to fail on any offline warning or `--max-warnings <N>` to fail above the specified count. Warnings keep their severity. Both flags also apply to the offline checks before `pdd lint --ai`.
 

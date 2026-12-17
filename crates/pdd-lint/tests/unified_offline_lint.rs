@@ -445,6 +445,165 @@ src/fenced.mjs\n\
     }
 
     #[test]
+    fn generated_site_relative_urls_in_table_do_not_trigger_false_warnings() {
+        let mut repo = Fixture::new();
+        repo.write("docs/source.md", "# Source\n");
+        repo.write("site/config.json", "{}\n");
+        let body = format!(
+            "{NATIVE_FRONTMATTER}# Docs site publisher\n\n\
+## Published pages\n\n\
+| Source | Generated file | Browser URL |\n\
+|---|---|---|\n\
+| `docs/source.md` | `site/dist/docs/page.html` | `./docs/page.html` |\n\
+| `docs/source.md` | `site/public/docs/guide.html` | `./docs/guide.html` |\n"
+        );
+        repo.prompt("site-publisher", &body);
+
+        // Before build output exists on disk (clean CI checkout)
+        let clean_result = repo.lint(&["prompts/modules/site-publisher.prompt.md"]);
+        assert!(
+            rule_findings(&clean_result).is_empty(),
+            "{:#?}",
+            clean_result.findings()
+        );
+
+        // After build output exists on disk outside Git (untracked site/dist/docs/page.html)
+        let built_html = repo.root.path().join("site/dist/docs/page.html");
+        fs::create_dir_all(built_html.parent().unwrap()).unwrap();
+        fs::write(&built_html, "<html></html>\n").unwrap();
+
+        let built_result = repo.lint(&["prompts/modules/site-publisher.prompt.md"]);
+        assert!(
+            rule_findings(&built_result).is_empty(),
+            "{:#?}",
+            built_result.findings()
+        );
+    }
+
+    #[test]
+    fn generated_site_table_still_flags_missing_and_wrong_case_authored_sources() {
+        let mut repo = Fixture::new();
+        repo.write("docs/source.md", "# Source\n");
+        // HTML only exists in untracked build output, not in docs/.
+        let built_html = repo.root.path().join("site/dist/docs/page.html");
+        fs::create_dir_all(built_html.parent().unwrap()).unwrap();
+        fs::write(&built_html, "<html></html>\n").unwrap();
+
+        let body = format!(
+            "{NATIVE_FRONTMATTER}# Docs site publisher\n\n\
+| Source | Generated file | Browser URL |\n\
+|---|---|---|\n\
+| `docs/source.md` | `site/dist/docs/page.html` | `./docs/page.html` |\n\
+| `docs/missing.md` | `site/dist/docs/missing.html` | `./docs/missing.html` |\n\
+| `./docs/absent.md` | `site/dist/docs/absent.html` | `./docs/absent.html` |\n\
+| `docs/Source.md` | `site/dist/docs/case.html` | `./docs/case.html` |\n\
+| `./docs/Source.md` | `site/dist/docs/rel-case.html` | `./docs/rel-case.html` |\n"
+        );
+        repo.prompt("site-publisher", &body);
+
+        let result = repo.lint(&["prompts/modules/site-publisher.prompt.md"]);
+        let findings: Vec<_> = result
+            .findings()
+            .iter()
+            .filter(|finding| finding.code() == RULE)
+            .collect();
+
+        assert_eq!(
+            rule_findings(&result),
+            [
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "`docs/missing.md`"),
+                    "warn"
+                ),
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "`./docs/absent.md`"),
+                    "warn"
+                ),
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "`docs/Source.md`"),
+                    "warn"
+                ),
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "`./docs/Source.md`"),
+                    "warn"
+                ),
+            ]
+        );
+        assert!(findings[0].message().contains("docs/missing.md"));
+        assert!(findings[1].message().contains("docs/absent.md"));
+        assert!(findings[2].message().contains("docs/source.md"));
+        assert!(findings[2].message().contains("letter case"));
+        assert!(findings[3].message().contains("docs/source.md"));
+        assert!(findings[3].message().contains("letter case"));
+    }
+
+    #[test]
+    fn inline_labeled_relative_urls_stay_quiet_while_unlabeled_docs_html_still_warns() {
+        let mut repo = Fixture::new();
+        repo.write("docs/source.md", "# Source\n");
+        let built_html = repo.root.path().join("site/dist/docs/page.html");
+        fs::create_dir_all(built_html.parent().unwrap()).unwrap();
+        fs::write(&built_html, "<html></html>\n").unwrap();
+
+        let body = format!(
+            "{NATIVE_FRONTMATTER}# Docs site publisher\n\n\
+- Browser URL: `./docs/page.html`.\n\
+- Renders `docs/source.md` to browser URL `./docs/page.html`.\n\
+- Renders `docs/missing.md` to browser URL `./docs/page.html`.\n\
+- Browser URLs: `./docs/page.html` and `./docs/other.html`, built from `docs/absent.md`.\n\
+- Links to `./docs/page.html` from the sidebar.\n\
+- `./docs/page.html` (browser URL) is rendered from `docs/source.md`.\n\
+- Root-relative URL `/docs/page.html` resolves from the site root.\n\
+- Authored HTML file: `docs/page.html`.\n\
+- Relative authored HTML file: `./docs/page.html`.\n\
+- The URL builder lives in `docs/builder.md`.\n\
+- Serve the browser URL. `docs/after-period.md` creates it.\n"
+        );
+        repo.prompt("site-publisher", &body);
+
+        let result = repo.lint(&["prompts/modules/site-publisher.prompt.md"]);
+        assert_eq!(
+            rule_findings(&result),
+            [
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "`docs/missing.md`"),
+                    "warn"
+                ),
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "`docs/absent.md`"),
+                    "warn"
+                ),
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "Authored HTML file: `docs/page.html`"),
+                    "warn"
+                ),
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "Relative authored HTML file: `./docs/page.html`"),
+                    "warn"
+                ),
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "`docs/builder.md`"),
+                    "warn"
+                ),
+                (
+                    "prompts/modules/site-publisher.prompt.md",
+                    line_of(&body, "`docs/after-period.md`"),
+                    "warn"
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn repository_native_only_prompts_have_no_stale_artifact_paths() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let result = lint_repo_project(ProjectLintRequest {

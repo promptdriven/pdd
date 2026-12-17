@@ -129,4 +129,68 @@ printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"{{\"
     assert_eq!(alias.json()["ai_status"], "ok", "{alias:?}");
 }
 
+#[test]
+fn lint_native_only_generated_site_relative_urls_cli() {
+    let s = Sandbox::new();
+    s.write(".gitignore", "site/dist/\n");
+    s.write("docs/source.md", "# Source page\n");
+    s.write(
+        "prompts/site.prompt.md",
+        "---\nkind: native-only\nreason: Writes generated static site pages to disk.\n---\n\n\
+# Site builder\n\n\
+| Source | Generated file | Browser URL |\n\
+|---|---|---|\n\
+| `docs/source.md` | `site/dist/docs/page.html` | `./docs/page.html` |\n\n\
+- Renders `docs/source.md` to browser URL `./docs/page.html`.\n",
+    );
+    s.init("main");
+    s.commit("track source and native-only site prompt");
+
+    // Generated HTML exists only in ignored build output, never in docs/.
+    s.write("site/dist/docs/page.html", "<html></html>\n");
+
+    let clean = s.run(&["lint", "--json", "--fail-on-warning"]);
+    assert_eq!(clean.code, 0, "{clean:?}");
+    let clean_doc = clean.json();
+    assert_eq!(clean_doc["ok"], true, "{clean:?}");
+    assert!(
+        codes_at(&clean_doc, "native-only-stale-path").is_empty(),
+        "{clean:?}"
+    );
+
+    // Missing and wrong-case authored paths in docs/ (including ./docs/...) still warn strictly.
+    s.write(
+        "prompts/site.prompt.md",
+        "---\nkind: native-only\nreason: Writes generated static site pages to disk.\n---\n\n\
+# Site builder\n\n\
+| Source | Generated file | Browser URL |\n\
+|---|---|---|\n\
+| `docs/source.md` | `site/dist/docs/page.html` | `./docs/page.html` |\n\
+| `docs/missing.md` | `site/dist/docs/missing.html` | `./docs/missing.html` |\n\
+| `./docs/Source.md` | `site/dist/docs/case.html` | `./docs/case.html` |\n\n\
+- Authored file: `docs/page.html`.\n",
+    );
+
+    let broken = s.run(&["lint", "--json", "--fail-on-warning"]);
+    assert_eq!(broken.code, 1, "{broken:?}");
+    let broken_doc = broken.json();
+    assert_eq!(
+        codes_at(&broken_doc, "native-only-stale-path").len(),
+        3,
+        "{broken:?}"
+    );
+    let messages: Vec<&str> = broken_doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "native-only-stale-path")
+        .filter_map(|f| f["message"].as_str())
+        .collect();
+    assert!(messages.iter().any(|m| m.contains("docs/missing.md")));
+    assert!(messages
+        .iter()
+        .any(|m| m.contains("docs/source.md") && m.contains("letter case")));
+    assert!(messages.iter().any(|m| m.contains("docs/page.html")));
+}
+
 // test/lint-compact-and-hints.test.mjs
