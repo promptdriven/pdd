@@ -728,6 +728,36 @@ mod autopilot_gates_tests {
             .unwrap()
             .iter()
             .any(|e| e["code"] == "untrusted_base_ref"));
+
+        // Non-default remote branch (e.g. origin/feat-x) must also fail closed with untrusted_base_ref.
+        git(
+            auto_repo.path(),
+            &["update-ref", "refs/remotes/origin/feat-x", "HEAD~1"],
+        );
+        let (feat_code, feat_out, _) = run_pdd(
+            auto_repo.path(),
+            auto_home.path(),
+            &[
+                "autopilot",
+                "ship-check",
+                "--receipt",
+                auto_receipt.to_str().unwrap(),
+                "--base",
+                "origin/feat-x",
+                "--ci-green",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            feat_code, 1,
+            "--base origin/feat-x must fail closed: {feat_out}"
+        );
+        let featj: Value = serde_json::from_str(&feat_out).unwrap();
+        assert!(featj["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "untrusted_base_ref"));
     }
 
     #[test]

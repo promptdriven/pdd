@@ -358,12 +358,15 @@ pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
     let mut effective_protected = Vec::new();
     let mut matchers = Vec::new();
     for pat in &protected_paths {
-        let trimmed = pat.trim();
-        if trimmed.starts_with('!') || trimmed.chars().any(|c| matches!(c, '{' | '}' | '[' | ']')) {
+        let trimmed = pat.trim().trim_start_matches("./").trim_start_matches('/');
+        if trimmed.is_empty()
+            || trimmed.starts_with('!')
+            || trimmed.chars().any(|c| matches!(c, '{' | '}' | '[' | ']'))
+        {
             violations.push(GateViolation::new(
                 "invalid_protected_paths",
                 format!(
-                    "Unsupported glob syntax in protected_paths entry \"{pat}\"; use literal paths, *, ?, or **."
+                    "Unsupported or empty glob syntax in protected_paths entry \"{pat}\"; use literal paths, *, ?, or **."
                 ),
                 Some("WORKFLOW.md"),
             ));
@@ -1163,12 +1166,29 @@ fn write_violations_text(header: &str, violations: &[GateViolation]) {
     let _ = write_stdout_epipe_safe(&out);
 }
 
-fn is_remote_tracking_ref(cwd: &Path, git_ref: &str) -> bool {
+fn is_trusted_default_remote_base(cwd: &Path, git_ref: &str) -> bool {
     let Some(root) = git_root(cwd) else {
         return false;
     };
-    let out = git_exec(&root, &["rev-parse", "--symbolic-full-name", git_ref]);
-    out.ok() && out.stdout_utf8().trim().starts_with("refs/remotes/")
+    let resolved = git_exec(&root, &["rev-parse", "--symbolic-full-name", git_ref]);
+    if !resolved.ok() {
+        return false;
+    }
+    let full = resolved.stdout_utf8().trim().to_string();
+    if !full.starts_with("refs/remotes/") {
+        return false;
+    }
+    let origin_head = git_exec(&root, &["symbolic-ref", "refs/remotes/origin/HEAD"]);
+    if origin_head.ok() {
+        let default_ref = origin_head.stdout_utf8().trim().to_string();
+        if !default_ref.is_empty() {
+            return full == default_ref;
+        }
+    }
+    matches!(
+        full.as_str(),
+        "refs/remotes/origin/main" | "refs/remotes/origin/master"
+    )
 }
 
 pub(crate) fn run_check_policy(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
@@ -1300,12 +1320,12 @@ pub(crate) fn run_ship_check(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     let head_sha_override = plan.options.get("--head-sha").and_then(OptionValue::as_str);
 
     let (mut policy, base_sha, diff_sha) = evaluate_policy_from_git(opts.cwd, base_ref, diff_ref);
-    if base_sha.is_some() && !is_remote_tracking_ref(opts.cwd, base_ref) {
+    if base_sha.is_some() && !is_trusted_default_remote_base(opts.cwd, base_ref) {
         policy.ok = false;
         policy.violations.push(GateViolation::new(
             "untrusted_base_ref",
             format!(
-                "Base ref \"{base_ref}\" must resolve to a remote-tracking ref (refs/remotes/...), such as origin/main."
+                "Base ref \"{base_ref}\" must resolve to the remote default branch (refs/remotes/origin/HEAD, or origin/main|origin/master)."
             ),
             None,
         ));
@@ -1610,20 +1630,28 @@ mod tests {
         assert!(card.lines().count() <= 10, "card={card}");
         assert!(!card.contains("\n- Mode: auto"), "card={card}");
 
-        // Trailing `/` directory glob protects nested files; unsupported glob syntax fails closed.
+        // Leading `/` and trailing `/` directory globs protect nested files; unsupported syntax fails closed.
         let trailing_dir = check_policy(&PolicyInput {
             base_ref: "origin/main",
             diff_ref: "HEAD",
-            workflow_md: Some("---\nmode: auto\nprotected_paths:\n  - .github/\n---\n"),
+            workflow_md: Some(
+                "---\nmode: auto\nprotected_paths:\n  - .github/\n  - /docs/**\n---\n",
+            ),
             triage_md: None,
             decisions_md: None,
-            changed_files: &[".github/workflows/ci.yml".to_string()],
+            changed_files: &[
+                ".github/workflows/ci.yml".to_string(),
+                "docs/secret.md".to_string(),
+            ],
         });
         assert!(!trailing_dir.ok);
-        assert!(trailing_dir
-            .violations
-            .iter()
-            .any(|v| v.code == "protected_path_modified"));
+        assert!(trailing_dir.violations.iter().any(|v| {
+            v.code == "protected_path_modified"
+                && v.path.as_deref() == Some(".github/workflows/ci.yml")
+        }));
+        assert!(trailing_dir.violations.iter().any(|v| {
+            v.code == "protected_path_modified" && v.path.as_deref() == Some("docs/secret.md")
+        }));
 
         let bad_glob = check_policy(&PolicyInput {
             base_ref: "origin/main",
