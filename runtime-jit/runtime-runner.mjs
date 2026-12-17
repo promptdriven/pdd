@@ -1668,6 +1668,73 @@ async function runRequestLookup({ mod, located, payload, env }) {
   return exitCode;
 }
 
+const BINDING_HEADER_RE = /^Bindings: .+; boundary: /;
+const BINDING_ENTRY_RE = /^[^:\n]+: [^:\n]+: [^:\n]+: (?:bound|missing|ambiguous|unresolved|skipped|unmatched)(?:;|$)/;
+const FILES_NOISE_RE = /^(?:Local read \([^)\n]+\): |Runtime coverage: |Module binding coverage unavailable: )/;
+
+export function isBindingTraceLine(line) {
+  return BINDING_HEADER_RE.test(line)
+    || (BINDING_ENTRY_RE.test(line) && line.includes('; considered: '));
+}
+
+export function isFilesStderrNoiseLine(line) {
+  return isBindingTraceLine(line) || FILES_NOISE_RE.test(line);
+}
+
+export function formatExplainBindingLine(line, { verbose = false } = {}) {
+  if (verbose || !BINDING_ENTRY_RE.test(line)) return line;
+  const marker = '; considered: ';
+  const idx = line.indexOf(marker);
+  if (idx < 0) return line;
+  const prefix = line.slice(0, idx + marker.length);
+  const rest = line.slice(idx + marker.length);
+  const repairIdx = rest.indexOf('; repair: ');
+  const consideredPart = repairIdx >= 0 ? rest.slice(0, repairIdx) : rest;
+  const suffix = repairIdx >= 0 ? rest.slice(repairIdx) : '';
+  const items = consideredPart.split(', ').filter(Boolean);
+  const kept = [];
+  let omitted = 0;
+  for (const item of items) {
+    if (item.endsWith(' (wrong-name)')) omitted += 1;
+    else kept.push(item);
+  }
+  if (omitted === 0) return line;
+  const noun = omitted === 1 ? 'candidate' : 'candidates';
+  const summary = kept.length > 0
+    ? `${kept.join(', ')} (+${omitted} wrong-name ${noun} omitted; pass --verbose for all)`
+    : `${omitted} wrong-name ${noun} omitted; pass --verbose for all`;
+  return `${prefix}${summary}${suffix}`;
+}
+
+export function wrapLineFilteredStream(stream, transformLine) {
+  let pending = '';
+  const emit = text => {
+    if (text) stream.write(text);
+  };
+  return {
+    isTTY: Boolean(stream?.isTTY),
+    write(chunk) {
+      pending += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+      let nl = pending.indexOf('\n');
+      while (nl >= 0) {
+        const line = pending.slice(0, nl);
+        pending = pending.slice(nl + 1);
+        const mapped = transformLine(line);
+        if (mapped !== null && mapped !== undefined) emit(`${mapped}\n`);
+        nl = pending.indexOf('\n');
+      }
+      return true;
+    },
+    flush() {
+      if (!pending) return;
+      const line = pending;
+      pending = '';
+      const mapped = transformLine(line);
+      if (mapped !== null && mapped !== undefined) emit(mapped);
+    },
+  };
+}
+
 export function flushStream(stream) {
   return new Promise(resolveFlush => {
     if (
@@ -1796,11 +1863,28 @@ async function main() {
       };
     }
     const { '--base': affectedBase, '--no-open': _noOpen, ...options } = payload.options ?? {};
+    const explainVerbose = Boolean(options['--verbose'] || options['--details']);
+    if (options['--explain-bindings']) {
+      delete options['--verbose'];
+      delete options['--details'];
+    }
     // The client accepts a resolved commit through its affected-plan host port.
     if (affectedBase !== undefined) ports.workflowBaseSha = affectedBase;
     const names = payload.criterion_names ?? {};
     if (options['--json'] || Object.keys(names).length) {
       ports.stdout = namedCriterionOutput(mod, names, options['--json'], ports.stdout, env);
+    }
+    let filteredStderr = null;
+    let filteredStdout = null;
+    if (options['--files'] && !options['--explain-bindings']) {
+      filteredStderr = wrapLineFilteredStream(ports.stderr, line =>
+        (isFilesStderrNoiseLine(line) ? null : line));
+      ports.stderr = filteredStderr;
+    }
+    if (options['--explain-bindings'] && !options['--json'] && !explainVerbose) {
+      filteredStdout = wrapLineFilteredStream(ports.stdout, line =>
+        formatExplainBindingLine(line, { verbose: false }));
+      ports.stdout = filteredStdout;
     }
     let storyRows;
     if (payload.report_story_results) {
@@ -1826,20 +1910,26 @@ async function main() {
         return exitFor(rows, ...args);
       };
     }
-    const code = await mod.runCheck(
-      {
-        cwd: payload.cwd ?? process.cwd(),
-        words: payload.words ?? [],
-        options,
-        cache: payload.cache !== false,
-        client: {
-          version: ports.clientVersion,
-          pddVersion: ports.clientVersion,
-          runtimeClientVersion: located.version,
+    let code;
+    try {
+      code = await mod.runCheck(
+        {
+          cwd: payload.cwd ?? process.cwd(),
+          words: payload.words ?? [],
+          options,
+          cache: payload.cache !== false,
+          client: {
+            version: ports.clientVersion,
+            pddVersion: ports.clientVersion,
+            runtimeClientVersion: located.version,
+          },
         },
-      },
-      ports,
-    );
+        ports,
+      );
+    } finally {
+      filteredStderr?.flush();
+      filteredStdout?.flush();
+    }
     if (code === 0 && passedTests.length) {
       try { writeFileSync(payload.verification_receipt, JSON.stringify(passedTests)); }
       catch { process.stderr.write('Warning: could not collect verification evidence for this check.\n'); }

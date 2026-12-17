@@ -544,7 +544,8 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
         String::from_utf8_lossy(&pr_out.stdout)
     );
     assert!(
-        String::from_utf8_lossy(&pr_out.stderr).contains("Unsupported command or options in pdd"),
+        String::from_utf8_lossy(&pr_out.stderr)
+            .contains("Unexpected argument \"pr\" for pdd autopilot"),
         "stderr={}",
         String::from_utf8_lossy(&pr_out.stderr)
     );
@@ -1141,7 +1142,7 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     assert!(String::from_utf8_lossy(&pr_out.stdout).is_empty());
     assert_eq!(
         String::from_utf8_lossy(&pr_out.stderr).trim(),
-        "Unsupported command or options in pdd. Run pdd --help for local authoring tools."
+        "Unexpected argument \"pr\" for pdd autopilot. Run pdd autopilot --help."
     );
     for sub in [
         "start",

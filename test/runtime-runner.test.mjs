@@ -15,9 +15,12 @@ import {
   createHintAwareFetch,
   extractServerHintFromHeaders,
   extractServerHintFromJson,
+  formatExplainBindingLine,
   groupedSavedCase,
   installCompiledScenarioOverlay,
+  isBindingTraceLine,
   isExcludedPromptSvgPath,
+  isFilesStderrNoiseLine,
   isHigherSemver,
   isWithinSemverCeiling,
   namedCaseFiles,
@@ -28,6 +31,7 @@ import {
   resolveRefreshSpec,
   resolveRuntimeClientLocation,
   stripExcludedPromptSvgsFromCapture,
+  wrapLineFilteredStream,
 } from '../runtime-jit/runtime-runner.mjs';
 import { createClientJitHost } from '../runtime-jit/bridge.mjs';
 import { runShim } from '../runtime-jit/try-doors.mjs';
@@ -1513,4 +1517,45 @@ test('Client JIT filters the environment of a real compiler child', async t => {
   for (const [name, value] of Object.entries(allowed)) assert.equal(child[name], value, name);
   for (const name of blocked) assert.equal(child[name], undefined, name);
   assert.equal(env.FIXTURE_TOKEN, 'synthetic-value');
+});
+
+test('binding trace filtering keeps --files stderr clean and collapses wrong-name in --explain-bindings', () => {
+  const header = 'Bindings: test/runtime/demo.json; boundary: step-minimal closure';
+  const boundLine = 's1: prompts/app.prompt.md: fs.read: bound; considered: simulation clock.now (wrong-name), simulation fs.read (selected), simulation fs.write (wrong-operation)';
+  const missingLine = 's1: prompts/app.prompt.md: http.request: missing; considered: simulation clock.now (wrong-name), simulation fs.read (wrong-name); repair: Fix the fixture name to http.request.';
+  const localReadLine = 'Local read (discovery, not uploaded): user_stories/demo.md';
+  const coverageLine = 'Runtime coverage: 10 of 12 prompts checkable, 2 native-only';
+  const bindingCovLine = 'Module binding coverage unavailable: no pdd-bindings.json.';
+  const realWarning = 'Warning: skipped nested fixture project test/fixtures/demo.';
+
+  assert.equal(isBindingTraceLine(header), true);
+  assert.equal(isBindingTraceLine(boundLine), true);
+  assert.equal(isBindingTraceLine(missingLine), true);
+  assert.equal(isBindingTraceLine(realWarning), false);
+  assert.equal(isFilesStderrNoiseLine(localReadLine), true);
+  assert.equal(isFilesStderrNoiseLine(coverageLine), true);
+  assert.equal(isFilesStderrNoiseLine(bindingCovLine), true);
+  assert.equal(isFilesStderrNoiseLine(realWarning), false);
+
+  const stderrChunks = [];
+  const filteredErr = wrapLineFilteredStream(
+    { isTTY: false, write: chunk => stderrChunks.push(chunk) },
+    line => (isFilesStderrNoiseLine(line) ? null : line),
+  );
+  filteredErr.write(`${realWarning}\n${header}\n${boundLine}\n${missingLine}\n${localReadLine}\n${coverageLine}\n${bindingCovLine}\n`);
+  filteredErr.flush();
+  assert.equal(stderrChunks.join(''), `${realWarning}\n`);
+
+  const compactBound = formatExplainBindingLine(boundLine, { verbose: false });
+  assert.ok(!compactBound.includes('clock.now (wrong-name)'), compactBound);
+  assert.ok(compactBound.includes('simulation fs.read (selected)'), compactBound);
+  assert.ok(compactBound.includes('simulation fs.write (wrong-operation)'), compactBound);
+  assert.ok(compactBound.includes('+1 wrong-name candidate omitted; pass --verbose for all'), compactBound);
+
+  const compactMissing = formatExplainBindingLine(missingLine, { verbose: false });
+  assert.ok(!compactMissing.includes('(wrong-name)'), compactMissing);
+  assert.ok(compactMissing.includes('2 wrong-name candidates omitted; pass --verbose for all'), compactMissing);
+  assert.ok(compactMissing.endsWith('; repair: Fix the fixture name to http.request.'), compactMissing);
+
+  assert.equal(formatExplainBindingLine(boundLine, { verbose: true }), boundLine);
 });

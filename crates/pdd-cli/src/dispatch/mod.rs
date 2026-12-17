@@ -656,7 +656,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         return run(&plan.operands, opts.cwd, opts.env, &mut stdout, &mut stderr);
     }
 
-    if plan.local == "version" {
+    if plan.local == "version" && opts.stderr_is_tty {
         for msg in path_diagnostic(
             opts.package_root,
             opts.current_bin,

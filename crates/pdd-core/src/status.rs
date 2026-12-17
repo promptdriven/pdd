@@ -488,6 +488,25 @@ fn format_files_lines(view: &StatusView, all: bool) -> Vec<String> {
 }
 
 fn format_status_lines(view: &StatusView, check: bool) -> Vec<String> {
+    if let Some(ref changed_map) = view.changed_map {
+        let scope_label = changed_map.scope().kind();
+        let heading = if check {
+            format!("pdd status --changed --check ({scope_label})")
+        } else {
+            format!("pdd status --changed ({scope_label})")
+        };
+        let rendered = format_evaluated_changed_map_text(changed_map, &heading);
+        let trimmed = rendered.strip_suffix('\n').unwrap_or(&rendered);
+        let mut lines: Vec<String> = trimmed.split('\n').map(ToString::to_string).collect();
+        if !view.verify.matched.is_empty() {
+            lines.push(format!(
+                "Touched verify paths: {}",
+                view.verify.matched.join(", ")
+            ));
+        }
+        return lines;
+    }
+
     let c = &view.counts;
     let orphan_part = if c.orphans > 0 {
         format!(
@@ -582,33 +601,18 @@ fn format_status_lines(view: &StatusView, check: bool) -> Vec<String> {
         lines.push(format!("Warning: {warning}"));
     }
 
-    if let Some(ref changed_map) = view.changed_map {
-        let scope_label = changed_map.scope().kind();
-        let heading = if check {
-            format!("pdd status --changed --check ({scope_label})")
-        } else {
-            format!("pdd status --changed ({scope_label})")
+    for row in &view.files {
+        let label = match (&row.owner, &row.source) {
+            (Some(owner), Some(src)) => format!("{owner} ({src})"),
+            (Some(owner), None) => format!("{owner} (null)"),
+            (None, _) => "unowned".to_string(),
         };
-        let rendered = format_evaluated_changed_map_text(changed_map, &heading);
-        let trimmed = rendered.strip_suffix('\n').unwrap_or(&rendered);
-        lines.push(String::new());
-        for line in trimmed.split('\n') {
-            lines.push(line.to_string());
-        }
-    } else {
-        for row in &view.files {
-            let label = match (&row.owner, &row.source) {
-                (Some(owner), Some(src)) => format!("{owner} ({src})"),
-                (Some(owner), None) => format!("{owner} (null)"),
-                (None, _) => "unowned".to_string(),
-            };
-            let note_suffix = if row.note.is_empty() {
-                String::new()
-            } else {
-                format!(" \u{2014} {}", row.note)
-            };
-            lines.push(format!("  {}: {label}{note_suffix}", row.path));
-        }
+        let note_suffix = if row.note.is_empty() {
+            String::new()
+        } else {
+            format!(" \u{2014} {}", row.note)
+        };
+        lines.push(format!("  {}: {label}{note_suffix}", row.path));
     }
     lines
 }

@@ -188,6 +188,22 @@ fn status_overview_and_secret_redaction_cover_all_secret_classes() {
         "{warned_text}"
     );
 
+    // P1: `status --changed` stays concise and does not prepend the repo summary or discovery warnings.
+    let changed_view = inspect_status(tmp.path(), &[], true).expect("changed status");
+    let changed_text = format_status_text(&changed_view);
+    assert!(
+        changed_text.contains("pdd status --changed (working-tree)"),
+        "{changed_text}"
+    );
+    assert!(
+        !changed_text.contains("PDD status:"),
+        "status --changed must not prepend overview header:\n{changed_text}"
+    );
+    assert!(
+        !changed_text.contains("Discovery warnings"),
+        "status --changed must not prepend discovery warnings:\n{changed_text}"
+    );
+
     let owned_view =
         inspect_status(tmp.path(), &["src/app.rs".to_string()], false).expect("owned status");
     assert!(format_status_text(&owned_view).contains("prompts/app.prompt.md"));

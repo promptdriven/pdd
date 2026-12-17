@@ -84,7 +84,7 @@ fn unsupported_and_retired_flags_exit_2_without_network() {
         ),
         (
             &["run", "prompts/app.prompt.md", "--serve", "070"],
-            "Unsupported command or options",
+            "Invalid value \"070\" for --serve",
         ),
         (
             &["prompts/app.prompt.md", "--agent", "codex"],

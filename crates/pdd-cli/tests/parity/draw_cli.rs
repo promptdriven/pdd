@@ -746,3 +746,42 @@ fn failed_or_check_only_draw_leaves_legacy_ignore_unchanged() {
     assert_eq!(fs::read(root.join(".pdd/.gitignore")).unwrap(), b"*\n");
     assert!(!root.join(".pdd/cards/a.prompt.svg").exists());
 }
+
+#[test]
+fn draw_check_is_compact_by_default_and_shows_telemetry_table_with_verbose() {
+    let repo = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let root = repo.path();
+    put(root, "prompts/a.prompt.md", STATUS_PROMPT);
+
+    let drawn = pdd(root, home.path(), &["draw"]);
+    assert_eq!(drawn.code, 0, "{}{}", drawn.stdout, drawn.stderr);
+
+    let compact = pdd(root, home.path(), &["draw", "--check"]);
+    assert_eq!(compact.code, 0, "{}{}", compact.stdout, compact.stderr);
+    assert!(
+        compact
+            .stdout
+            .contains("Draw check OK: 1 card valid and fresh."),
+        "{}",
+        compact.stdout
+    );
+    assert!(
+        !compact.stdout.contains("below P / C / S / ports"),
+        "default --check must hide 10-column telemetry table:\n{}",
+        compact.stdout
+    );
+
+    let verbose = pdd(root, home.path(), &["draw", "--check", "--verbose"]);
+    assert_eq!(verbose.code, 0, "{}{}", verbose.stdout, verbose.stderr);
+    assert!(
+        verbose.stdout.contains("below P / C / S / ports"),
+        "verbose --check must show 10-column telemetry table:\n{}",
+        verbose.stdout
+    );
+    assert!(
+        verbose.stdout.contains("all cards OK"),
+        "{}",
+        verbose.stdout
+    );
+}

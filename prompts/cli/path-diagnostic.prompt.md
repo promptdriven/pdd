@@ -51,7 +51,7 @@ Two installs count as the same running binary when they are symlinks to the same
 
 Checks `PATH` quickly for a shadowed `pdd` binary and returns concise warning lines, or an empty list when clean.
 
-It walks `PATH` entries in order, deduplicates aliases pointing to the running install, and probes only a shadowed first candidate with `--version` capped at `2` seconds and `64 KiB` with `PDD_PATH_PROBE=1` and `PDD_PATH_DIAG_DONE=1` set. **It never spawns login shells or scans unrelated version-manager roots, so `pdd --version` stays instant.** For example: if `/usr/local/bin/pdd` is a symlink to the running Volta install, it deduplicates the alias and returns `[]`.
+It walks `PATH` entries in order, deduplicates canonical paths through `fs::canonicalize` (so usr-merged aliases such as `/usr/bin/pdd` and `/bin/pdd` count as one binary) and aliases pointing to the running install, and probes only a shadowed first candidate with `--version` capped at `2` seconds and `64 KiB` with `PDD_PATH_PROBE=1` and `PDD_PATH_DIAG_DONE=1` set. In `mode: "version"`, when a genuine conflict remains after canonical deduplication, it returns at most one concise hint line pointing to `pdd doctor` (naming `PATH selects: <path> (<version>)` when shadowed, or the competing path when unshadowed). **It never spawns login shells or scans unrelated version-manager roots, so `pdd --version` stays instant.** For example: if `/usr/local/bin/pdd` is a symlink to the running Volta install, or `/bin/pdd` canonicalizes to `/usr/bin/pdd`, it deduplicates the alias and returns `[]`.
 
 ### `diagnose_host_installs`
 
