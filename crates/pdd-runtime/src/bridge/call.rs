@@ -3,6 +3,7 @@
 //! Headless `pdd run --call` planner, plain-prose UI `--serve` classifier, and
 //! runtime bridge entry point for single-operation headless calls.
 
+use super::metadata::resolve_repo_metadata;
 use super::scope::{
     load_runtime_policy_for_cwd, validate_explicit_words_against_runtime_policy,
     write_runtime_scope_error,
@@ -78,6 +79,7 @@ pub struct CallRequest {
     pub max_calls: Option<u64>,
     pub json: bool,
     pub quiet: bool,
+    pub no_repo_metadata: bool,
 }
 
 fn normalize_relative_prompt_path(raw: &str) -> Option<String> {
@@ -238,6 +240,7 @@ pub fn run_call(cwd: &Path, req: &CallRequest, env: &BTreeMap<String, String>) -
             .insert("PDD_CALL_JSON_MODE".to_string(), "1".to_string());
     }
     let compiled_scenarios = collect_compiled_scenarios(cwd);
+    let repo_metadata = resolve_repo_metadata(cwd, env, req.no_repo_metadata);
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "target": req.target,
@@ -252,6 +255,7 @@ pub fn run_call(cwd: &Path, req: &CallRequest, env: &BTreeMap<String, String>) -
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
         "runtime_scope": runtime_policy.to_json(),
+        "repo_metadata": repo_metadata,
     });
     spawn_runner(&bridge, "call", cwd, &payload, req.json, false, false)
 }
