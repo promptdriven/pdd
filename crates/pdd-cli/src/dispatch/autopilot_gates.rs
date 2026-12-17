@@ -27,7 +27,12 @@ const DEFAULT_PROTECTED_PATHS: &[&str] = &[
     ".pdd/autopilot/**",
     ".github/workflows/**",
 ];
-const MANDATORY_PROTECTED_PATHS: &[&str] = &["WORKFLOW.md", "REVIEW.md", ".pdd/autopilot/**"];
+const MANDATORY_PROTECTED_PATHS: &[&str] = &[
+    "WORKFLOW.md",
+    "REVIEW.md",
+    ".pdd/autopilot/**",
+    ".github/workflows/**",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GateViolation {
@@ -698,10 +703,20 @@ fn verify_blind_review(
     (builder_family, reviewer_family, reviewed_sha)
 }
 
+fn is_bidi_override(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn sanitize_card_field(raw: &str, max_chars: usize) -> String {
     let mut cleaned = String::new();
     let mut prev_space = true;
     for ch in raw.chars() {
+        if is_bidi_override(ch) {
+            continue;
+        }
         if ch.is_control() || ch.is_whitespace() {
             if !prev_space {
                 cleaned.push(' ');
@@ -1213,7 +1228,27 @@ pub(crate) fn run_verify_receipt(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
     };
     let head_sha_opt = plan.options.get("--head-sha").and_then(OptionValue::as_str);
 
-    let result = load_and_verify_receipt(opts.cwd, receipt_path, head_sha_opt);
+    let mut result = load_and_verify_receipt(opts.cwd, receipt_path, head_sha_opt);
+    if let Some(explicit_sha) = head_sha_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        let is_full_sha =
+            explicit_sha.len() == 40 && explicit_sha.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_full_sha {
+            result.ok = false;
+            if !result
+                .violations
+                .iter()
+                .any(|v| v.code == "invalid_head_sha")
+            {
+                result.violations.push(GateViolation::new(
+                    "invalid_head_sha",
+                    format!(
+                        "CLI --head-sha \"{explicit_sha}\" must be a full 40-character hex commit SHA."
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
     if as_json {
         write_json(&json!({
             "schema_version": "pdd.autopilot-receipt-check.v1",

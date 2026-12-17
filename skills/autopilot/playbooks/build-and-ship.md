@@ -17,8 +17,8 @@ Customize defaults in `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTOPILOT_P
 
 - Launch `ready` units continuously in isolated worktrees without artificial `max_issues` stops. Check host headroom before spawning (`>= 10 GB` / `15%` free disk, `20%` free RAM, load `<=` CPU cores); run worktree cleanup if disk is tight.
 - Serialize heavy builds/suites with 1–2 lock dirs under `$state_root/heavy-slot-<i/>`.
-- Let `pdd accounts` handle provider quota and rotation silently (no custom quota math) while keeping `builder_family != reviewer_family`.
-- If two PRs touch the same file, rebase the later branch cleanly onto `origin/<base>` and re-run live proof + blind review on the new `<head_sha>`.
+- Let `pdd accounts` handle provider quota and rotation silently (no custom quota math) while keeping `builder_family != reviewer_family`. If no different-family reviewer is available, stop at `merge-ready` (`same-family`, never auto-merge).
+- If two PRs touch the same file, rebase before the first push or merge `origin/<base>` after a PR is open (never force-push an open PR) and re-run live proof + blind review on the new `<head_sha>`.
 - Use native recurring wakeups (`/schedule` or 15-minute cron) to re-enter Step 0, clean merged worktrees, and launch newly unblocked issues automatically.
 
 ## 3. Owner lifecycle (1 issue = 1 worktree = 1 PR)
@@ -28,6 +28,7 @@ Customize defaults in `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTOPILOT_P
    git fetch origin <base>
    git worktree add --no-track ../wt-<repo>-issue-<N> -b pdd/issue-<N>-<slug> origin/<base>
    ```
+   Never omit `--no-track` so bare `git push` can never push to `<base>`. Never print/commit secrets or force-push open PRs.
 2. **Pre-Code Challenge & Repro-First (BEFORE editing implementation code):**
    - Verify on live `origin/<base>` that the issue is not already fixed or obsolete.
    - Challenge the proposed UX/API against `origin/<base>:.pdd/autopilot/decisions.md` and `product/plan.md`. If a cleaner folded design exists (or a real product fork appears), stop before coding and drop a `<= 10`-line `[DESIGN]` card in `$STATE/inbox.md` + `$STATE/inbox.jsonl`.
@@ -65,5 +66,5 @@ Customize defaults in `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTOPILOT_P
    pdd autopilot ship-check --receipt "$RUN/receipt-issue-<N>.json" --base origin/<base> --diff-ref <head_sha> --ci-green --json
    ```
    - In **`mode: observe`**: `ship-check` ALWAYS refuses auto-merge (`observe_mode_inbox_only`) and emits a crisp `<= 10`-line `[SHIP]` card. Append it to `$STATE/inbox.md` and `$STATE/inbox.jsonl` for the human to merge.
-   - In **`mode: auto`** (set in BOTH trusted `origin/<base>:WORKFLOW.md` and personal profile): merge ONLY when `ship-check` exits `0` (`ship_approved`) via `gh pr merge <PR> --squash --match-head-commit <head_sha>` (or `--auto` with merge queue).
+   - In **`mode: auto`** (set in BOTH trusted `origin/<base>:WORKFLOW.md` and personal profile): merge ONLY when `ship-check` exits `0` (`ship_approved`) and the issue is not operator-marked, via `gh pr merge <PR> --squash --match-head-commit <head_sha>` (or `--auto` with merge queue).
 - **Multi-repo runs (`orchestrate`):** One Coordinator manages one Lead per repo (max spawn depth 3: Coordinator → Lead → Owner/Reviewer).

@@ -62,10 +62,10 @@ Autopilot enforces policy, proof, and shipping through three deterministic offli
 ```sh
 pdd autopilot check-policy [--base origin/main] [--diff-ref HEAD] [--json]
 pdd autopilot verify-receipt --receipt <path> [--head-sha <sha>] [--json]
-pdd autopilot ship-check --receipt <path> [--base origin/main] [--ci-green] [--json]
+pdd autopilot ship-check --receipt <path> [--base origin/main] [--diff-ref HEAD] [--head-sha <sha>] [--ci-green] [--json]
 ```
 
-1. **`pdd autopilot check-policy`:** Reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` strictly from `--base` (never from the working tree or PR branch), validates schema consistency, and fails closed if `git diff --name-only <base>...<diff-ref>` edits any protected path (always protecting `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/**`).
+1. **`pdd autopilot check-policy`:** Reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` strictly from `--base` (never from the working tree or PR branch), validates schema consistency, and fails closed if `git diff --name-only <base>...<diff-ref>` edits any protected path (always protecting `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, and `.github/workflows/**`).
 2. **`pdd autopilot verify-receipt`:** Verifies a `pdd.autopilot.receipt.v1` JSON receipt tied to the exact `<head_sha>`: `repro_before`, passing real-surface `live_after` commands (refusing mocked-only proof), and a separate cross-family blind `SHIP` review with `0` P0 and `0` P1 findings (`reviewer_session != builder_session` and `reviewer_family != builder_family`).
 3. **`pdd autopilot ship-check`:** Combines `check-policy`, `verify-receipt`, `--ci-green`, and base-branch `mode`:
    - In **`mode: observe`**: always refuses auto-merge (`observe_mode_inbox_only`, exit `1`) and prints a `[SHIP]` Founder Inbox card.

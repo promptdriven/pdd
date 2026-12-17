@@ -525,7 +525,7 @@ mod autopilot_gates_tests {
         assert_eq!(vj["head_sha"], head_sha);
 
         let stale_path = home.path().join("stale.json");
-        write_receipt(&stale_path, "deadbeef0000");
+        write_receipt(&stale_path, "deadbeef00000000000000000000000000000000");
         let (s_code, s_out, _) = run_pdd(
             repo.path(),
             home.path(),
@@ -544,6 +544,33 @@ mod autopilot_gates_tests {
             .unwrap()
             .iter()
             .any(|e| e["code"] == "stale_head_sha"));
+
+        // CLI --head-sha requires full 40-char commit SHA.
+        let short_path = home.path().join("short.json");
+        write_receipt(&short_path, "abc1234");
+        let (sh_code, sh_out, _) = run_pdd(
+            repo.path(),
+            home.path(),
+            &[
+                "autopilot",
+                "verify-receipt",
+                "--receipt",
+                short_path.to_str().unwrap(),
+                "--head-sha",
+                "abc1234",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            sh_code, 1,
+            "short CLI --head-sha must fail closed: {sh_out}"
+        );
+        let shj: Value = serde_json::from_str(&sh_out).unwrap();
+        assert!(shj["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "invalid_head_sha"));
 
         let (obs_code, obs_out, _) = run_pdd(
             repo.path(),
