@@ -1,0 +1,144 @@
+{
+  "entry_path": "prompts/cli/runtime-seam.prompt.md",
+  "steps": [
+    {
+      "id": "attach-check",
+      "op": "plan_arch_graph_attachment",
+      "input": {
+        "command": "check",
+        "flags": [],
+        "has_git_root": true
+      },
+      "checks": {
+        "attach-hosted-check-and-try": [
+          ["result", "/attach", "=", true],
+          ["result", "/path", "=", ".pdd/arch-graph.json"]
+        ]
+      }
+    },
+    {
+      "id": "attach-try",
+      "op": "plan_arch_graph_attachment",
+      "input": {
+        "command": "try",
+        "flags": ["--no-open"],
+        "has_git_root": true
+      },
+      "checks": {
+        "attach-hosted-check-and-try": [
+          ["result", "/attach", "=", true],
+          ["result", "/path", "=", ".pdd/arch-graph.json"]
+        ]
+      }
+    },
+    {
+      "id": "skip-files",
+      "op": "plan_arch_graph_attachment",
+      "input": {
+        "command": "check",
+        "flags": ["--files"],
+        "has_git_root": true
+      },
+      "checks": {
+        "skip-dry-run-check-flags": [
+          ["result", "/attach", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "skip-read",
+      "op": "plan_arch_graph_attachment",
+      "input": {
+        "command": "check",
+        "flags": ["--read"],
+        "has_git_root": true
+      },
+      "checks": {
+        "skip-dry-run-check-flags": [
+          ["result", "/attach", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "skip-explain",
+      "op": "plan_arch_graph_attachment",
+      "input": {
+        "command": "check",
+        "flags": ["--explain-bindings"],
+        "has_git_root": true
+      },
+      "checks": {
+        "skip-dry-run-check-flags": [
+          ["result", "/attach", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "skip-try-stop",
+      "op": "plan_arch_graph_attachment",
+      "input": {
+        "command": "try",
+        "flags": ["--stop"],
+        "has_git_root": true
+      },
+      "checks": {
+        "skip-stop-and-non-git": [
+          ["result", "/attach", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "skip-non-git",
+      "op": "plan_arch_graph_attachment",
+      "input": {
+        "command": "check",
+        "flags": [],
+        "has_git_root": false
+      },
+      "checks": {
+        "skip-stop-and-non-git": [
+          ["result", "/attach", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "parse-writers-valid",
+      "op": "parse_product_world_writers",
+      "input": {
+        "world_text": "| Key | Writer |\n|---|---|\n| `orders` | `prompts/orders.prompt.md` |\n| `empty` | - |\n\n```markdown\n| Key | Writer |\n|---|---|\n| `fake` | `prompts/fake.prompt.md` |\n```\n"
+      },
+      "checks": {
+        "parse-world-writers-table": [
+          ["result", "/writers", "count", 1],
+          ["result", "/writers/0/key", "=", "orders"],
+          ["result", "/writers/0/writer", "=", "prompts/orders.prompt.md"],
+          ["result", "/writers/0/line", "=", 3]
+        ]
+      }
+    },
+    {
+      "id": "parse-writers-ambiguous",
+      "op": "parse_product_world_writers",
+      "input": {
+        "world_text": "| Key | Writer |\n|---|---|\n| a | p1 |\n\n| Key | Writer |\n|---|---|\n| b | p2 |\n"
+      },
+      "checks": {
+        "reject-ambiguous-world-tables": [
+          ["result", "/writers", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "parse-writers-none",
+      "op": "parse_product_world_writers",
+      "input": {
+        "world_text": "# World\n\n| Name | Value |\n|---|---|\n| x | 1 |\n"
+      },
+      "checks": {
+        "reject-ambiguous-world-tables": [
+          ["result", "/writers", "count", 0]
+        ]
+      }
+    }
+  ]
+}

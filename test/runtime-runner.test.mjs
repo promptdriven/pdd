@@ -12,6 +12,7 @@ import {
   buildHostPorts,
   buildTarArchive,
   compareSemver,
+  createArchGraphHostFiles,
   createHintAwareFetch,
   extractServerHintFromHeaders,
   extractServerHintFromJson,
@@ -26,6 +27,7 @@ import {
   namedCaseFiles,
   namedCaseInput,
   namedCriterionOutput,
+  parseProductWorldWriters,
   parseSemver,
   refreshManagedRuntimeClient,
   resolveRefreshSpec,
@@ -1560,4 +1562,160 @@ test('binding trace filtering keeps --files stderr clean and collapses wrong-nam
   assert.ok(compactMissing.endsWith('; repair: Fix the fixture name to http.request.'), compactMissing);
 
   assert.equal(formatExplainBindingLine(boundLine, { verbose: true }), boundLine);
+});
+
+test('runtime-runner forwards archGraphPath and root-contained archGraphFiles to runCheck and runTry', t => {
+  const tmp = makeTmp(t);
+  const clientDir = join(tmp, 'client');
+  writeFakeClient(clientDir, '2.5.0');
+  const callsLog = join(tmp, 'calls.json');
+  writeFileSync(join(clientDir, 'src', 'runtime', 'index.mjs'), `
+    import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+    function record(fn, req, ports) {
+      const prev = existsSync(${JSON.stringify(callsLog)}) ? JSON.parse(readFileSync(${JSON.stringify(callsLog)}, 'utf8')) : [];
+      const files = ports?.archGraphFiles;
+      prev.push({
+        fn,
+        archGraphPath: req.archGraphPath ?? null,
+        hasKey: Object.hasOwn(req, 'archGraphPath'),
+        hasArchGraphFiles: Boolean(files),
+        methods: files ? ['realpath', 'lstat', 'readlink', 'openContained', 'fstat', 'read', 'close', 'repositoryRoot', 'workspaceFiles'].filter(m => typeof files[m] === 'function') : [],
+      });
+      writeFileSync(${JSON.stringify(callsLog)}, JSON.stringify(prev, null, 2));
+      return 0;
+    }
+    export async function runCheck(req, ports) { return record('runCheck', req, ports); }
+    export async function runTry(req, ports) { return record('runTry', req, ports); }
+  `);
+  const repoDir = join(tmp, 'repo');
+  mkdirSync(join(repoDir, '.pdd'), { recursive: true });
+  writeFileSync(join(repoDir, '.pdd', 'arch-graph.json'), JSON.stringify({
+    schema_version: 'pdd.arch-graph.v1',
+    parts: [], architecture_docs: [], nodes: [], edges: [], boundaries: [], world_writers: [],
+  }));
+  const runnerPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime-jit', 'runtime-runner.mjs');
+  for (const [sub, payload] of [
+    ['check', { cwd: repoDir, words: [], options: {}, arch_graph_path: '.pdd/arch-graph.json' }],
+    ['try', { cwd: repoDir, words: [], options: {}, arch_graph_path: '.pdd/arch-graph.json' }],
+    ['check', { cwd: repoDir, words: [], options: {} }],
+  ]) {
+    const res = spawnSync(process.execPath, [runnerPath, sub], {
+      cwd: repoDir,
+      encoding: 'utf8',
+      env: { ...process.env, PDD_RUNTIME_CLIENT_PATH: clientDir, PDD_RUNTIME_PAYLOAD: JSON.stringify(payload) },
+    });
+    assert.equal(res.status, 0, res.stderr);
+  }
+  const calls = JSON.parse(readFileSync(callsLog, 'utf8'));
+  assert.equal(calls.length, 3);
+  for (const idx of [0, 1]) {
+    assert.equal(calls[idx].archGraphPath, '.pdd/arch-graph.json');
+    assert.equal(calls[idx].hasKey, true);
+    assert.equal(calls[idx].hasArchGraphFiles, true);
+    assert.equal(calls[idx].methods.length, 9);
+  }
+  assert.equal(calls[2].hasKey, false);
+  assert.equal(calls[2].hasArchGraphFiles, false);
+});
+
+test('createArchGraphHostFiles enforces containment and works with stripExcludedPromptSvgsFromCapture', async t => {
+  const tmp = makeTmp(t);
+  const repoDir = join(tmp, 'repo');
+  const outsideFile = join(tmp, 'outside.json');
+  mkdirSync(join(repoDir, '.pdd'), { recursive: true });
+  writeFileSync(outsideFile, '{"secret":true}');
+  const graphDoc = {
+    schema_version: 'pdd.arch-graph.v1',
+    parts: [{ id: 'core', folder: 'prompts/core', what: 'Core logic.', line: 3 }],
+    architecture_docs: [],
+    nodes: [{ id: 'prompts/core/app.prompt.md', kind: 'prompt', title: 'App', native_only: false, part: 'core' }],
+    edges: [],
+    boundaries: [],
+    world_writers: [{ key: 'orders', writer: 'core', source: 'contracts/world.md', line: 3 }],
+  };
+  const graphPath = join(repoDir, '.pdd', 'arch-graph.json');
+  writeFileSync(graphPath, JSON.stringify(graphDoc));
+  symlinkSync(outsideFile, join(repoDir, '.pdd', 'escape.json'));
+
+  const files = createArchGraphHostFiles();
+  const realRoot = files.realpath(repoDir);
+  const rootStat = files.lstat(realRoot);
+  assert.throws(() => files.openContained({
+    root: realRoot, rootStat, target: outsideFile, targetStat: files.lstat(outsideFile), flags: constants.O_RDONLY,
+  }));
+  const realGraph = files.realpath(graphPath);
+  const fd = files.openContained({
+    root: realRoot, rootStat, target: realGraph, targetStat: files.lstat(realGraph), flags: constants.O_RDONLY,
+  });
+  try {
+    const buf = Buffer.alloc(4096);
+    const n = files.read(fd, buf, 0, buf.length, 0);
+    assert.deepEqual(JSON.parse(buf.subarray(0, n).toString('utf8')), graphDoc);
+  } finally {
+    files.close(fd);
+  }
+
+  // If @promptdriven/runtime-client arch-graph.mjs is present locally, verify real loadArchGraph.
+  const archGraphModCandidates = [
+    join(process.env.HOME || '', '.pdd', 'runtime-client', 'current', 'node_modules', '@promptdriven', 'runtime-client', 'src', 'runtime', 'arch-graph.mjs'),
+    join(dirname(fileURLToPath(import.meta.url)), '..', 'node_modules', '@promptdriven', 'runtime-client', 'src', 'runtime', 'arch-graph.mjs'),
+  ];
+  const archGraphModPath = archGraphModCandidates.find(p => p && existsSync(p));
+  if (archGraphModPath) {
+    const { loadArchGraph } = await import(new URL(`file://${archGraphModPath}`).href);
+    const loaded = loadArchGraph({ cwd: repoDir, root: repoDir, archGraphPath: '.pdd/arch-graph.json' }, { archGraphFiles: files });
+    assert.equal(loaded.schema_version, 'pdd.arch-graph.v1');
+    assert.equal(loaded.nodes.length, 1);
+    assert.throws(() => loadArchGraph({ cwd: repoDir, root: repoDir, archGraphPath: '.pdd/escape.json' }, { archGraphFiles: files }));
+  }
+
+  // captureSource post-stripper never includes .pdd/arch-graph.json as user source.
+  const cleaned = stripExcludedPromptSvgsFromCapture({
+    files: [{ path: 'prompts/core/app.prompt.md', size: 10 }, { path: '.pdd/arch-graph.json', size: 20 }],
+    sources: [{ path: 'prompts/core/app.prompt.md', bytes: 'x' }, { path: '.pdd/arch-graph.json', bytes: '{}' }],
+    dirty_files: ['.pdd/arch-graph.json'],
+    source_dirty: true,
+    bytes: 30,
+  });
+  assert.deepEqual(cleaned.files.map(f => f.path), ['prompts/core/app.prompt.md']);
+  assert.deepEqual(cleaned.sources.map(s => s.path), ['prompts/core/app.prompt.md']);
+  assert.deepEqual(cleaned.dirty_files, []);
+  assert.equal(cleaned.source_dirty, false);
+});
+
+test('parseProductWorldWriters parses contracts/world.md tables and ignores fences or ambiguity', () => {
+  const worldMd = [
+    '# Shared world',
+    '',
+    '```markdown',
+    '| Key | Writer |',
+    '|---|---|',
+    '| `ignored` | `prompts/ignored.prompt.md` |',
+    '```',
+    '',
+    '| key | Description | WRITER |',
+    '|:---|:---|:---|',
+    '| `orders` | Active \\| pending | `prompts/orders.prompt.md` |',
+    '| `empty` | None | - |',
+    '| sessions | Active sessions | cli |',
+  ].join('\n');
+  const expected = [
+    { key: 'orders', writer: 'prompts/orders.prompt.md', line: 11 },
+    { key: 'sessions', writer: 'cli', line: 13 },
+  ];
+  assert.deepEqual(parseProductWorldWriters({ worldText: worldMd }), expected);
+  assert.deepEqual(parseProductWorldWriters(worldMd), expected);
+  assert.deepEqual(buildHostPorts({ env: {} }).parseProductWorldWriters({ worldText: worldMd }), expected);
+
+  // Ambiguous (two matching tables) or missing returns [].
+  const twoTables = '| Key | Writer |\n|---|---|\n| a | p1 |\n\n| Key | Writer |\n|---|---|\n| b | p2 |\n';
+  assert.deepEqual(parseProductWorldWriters({ worldText: twoTables }), []);
+  assert.deepEqual(parseProductWorldWriters({ worldText: '| Name | Value |\n|---|---|\n| x | 1 |\n' }), []);
+  assert.deepEqual(parseProductWorldWriters({ worldText: '' }), []);
+
+  // Matches this repository's real contracts/world.md.
+  const repoWorld = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'contracts', 'world.md'), 'utf8');
+  const repoWriters = parseProductWorldWriters({ worldText: repoWorld });
+  assert.ok(repoWriters.length >= 10, `expected >= 10 world writers, got ${repoWriters.length}`);
+  assert.ok(repoWriters.some(w => w.key === 'runtime_bindings' && w.writer === 'prompts/cli/runtime-seam.prompt.md'));
 });
