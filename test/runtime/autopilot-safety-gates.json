@@ -94,7 +94,7 @@
         "head_sha": "abc1234",
         "receipt": {
           "schema": "pdd.autopilot.receipt.v1",
-          "head_sha": "old9999",
+          "head_sha": "beef999",
           "repro_before": {
             "status": "reproduced",
             "command": "pdd test",
@@ -197,10 +197,7 @@
             "reviewed_sha": "abc1234"
           }
         },
-        "ci_green": true,
-        "issue": "#4209",
-        "pr": "#4210",
-        "title": "Autopilot safety gates"
+        "ci_green": true
       },
       "checks": {
         "ship-refuses-observe-mode": [

@@ -6,8 +6,8 @@ Honor-system workflow rules fail silently when a pull request edits its own poli
 
 **In short**
 - Starts when a person or `/autopilot` runs `pdd autopilot check-policy`, `pdd autopilot verify-receipt`, or `pdd autopilot ship-check`.
-- Limits: policy files are read strictly from the base ref, receipts use schema `pdd.autopilot.receipt.v1`, and Founder Inbox `[SHIP]` cards stay within `10` lines.
-- When it says no: returns `ok: false` with exact violation codes (`invalid_workflow_frontmatter`, `invalid_mode`, `retired_triage_label`, `protected_path_modified`, `stale_head_sha`, `self_review_forbidden`, `same_family_review`, `observe_mode_inbox_only`, or `gate_failed`) and never approves a merge.
+- Limits: policy files are read strictly from the base ref, commit SHAs are `7` to `40` hex characters, receipts use schema `pdd.autopilot.receipt.v1` with `mocked_only: false`, and Founder Inbox `[SHIP]` cards stay within `10` lines with sanitized single-line fields.
+- When it says no: returns `ok: false` with exact violation codes (`invalid_workflow_frontmatter`, `invalid_mode`, `invalid_protected_paths`, `retired_triage_label`, `empty_decisions_file`, `protected_path_modified`, `invalid_schema`, `missing_head_sha`, `invalid_head_sha`, `stale_head_sha`, `invalid_repro_before`, `mocked_only_proof`, `invalid_live_after`, `review_not_ship`, `blocking_findings`, `stale_review_sha`, `missing_review_session`, `self_review_forbidden`, `missing_model_family`, `same_family_review`, `ci_not_green`, `head_sha_diff_mismatch`, `same_base_and_diff`, `observe_mode_inbox_only`, or `gate_failed`) and never approves a merge.
 
 <!-- Run pdd draw to insert the prompt card image here. -->
 
@@ -21,25 +21,25 @@ Honor-system workflow rules fail silently when a pull request edits its own poli
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `check_policy` | `{ base_ref: text, diff_ref: text, workflow_md?: text, triage_md?: text, decisions_md?: text, changed_files: text[] }` | `{ ok: bool, mode: text, base_ref: text, diff_ref: text, protected_paths: text[], violations: { code: text, message: text, path?: text }[] }` | — | — |
-| `verify_receipt` | `{ receipt: object, head_sha: text }` | `{ ok: bool, head_sha: text, violations: { code: text, message: text }[], summary?: { issue?: text, pr?: text, title?: text, builder_family?: text, reviewer_family?: text, reviewed_sha?: text } }` | — | — |
-| `ship_check` | `{ policy_result: object, receipt_result: object, ci_green: bool, issue?: text, pr?: text, title?: text }` | `{ ok: bool, decision: text, code: text, mode: text, violations: { code: text, message: text, path?: text }[], inbox_card?: text }` | — | — |
+| `verify_receipt` | `{ receipt: object, head_sha: text }` | `{ ok: bool, head_sha: text, violations: { code: text, message: text, path?: text }[], summary?: { issue?: text, pr?: text, title?: text, builder_family?: text, reviewer_family?: text, reviewed_sha?: text } }` | — | — |
+| `ship_check` | `{ policy_result: object, receipt_result: object, ci_green: bool }` | `{ ok: bool, decision: text, code: text, mode: text, violations: { code: text, message: text, path?: text }[], inbox_card?: text }` | — | — |
 
 </details>
 
 ## From base policy to merge decision
 
-Elena finishes a bug fix at commit `abc1234` and runs the three Autopilot safety gates before landing her pull request. First, `check_policy` reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` from `origin/main` and compares the diff paths against protected globs. Next, `verify_receipt` checks her JSON proof receipt against commit `abc1234`, confirming a real failure before the fix, a real passing command after the fix, and a zero-finding `SHIP` verdict from a separate blind reviewer in a different model family. Finally, `ship_check` combines the policy result, receipt result, `--ci-green`, and base-branch mode. Because `origin/main:WORKFLOW.md` sets `mode: observe`, `ship_check` refuses auto-merge with `observe_mode_inbox_only` and prints a short `[SHIP]` Founder Inbox card for a person to merge. **Every gate is stateless and fail-closed: any missing proof, stale commit SHA, retired triage label, protected path edit, or `observe` mode stops auto-merge.**
+Elena finishes a bug fix at commit `abc1234` and runs the three Autopilot safety gates before landing her pull request. First, `check_policy` reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` from `origin/main` and compares the diff paths against protected globs. Next, `verify_receipt` checks her JSON proof receipt against commit `abc1234`, confirming a real failure before the fix, a real passing command after the fix with `mocked_only: false`, and a zero-finding `SHIP` verdict from a separate blind reviewer in a different model family. Finally, `ship_check` combines the policy result, receipt result, `--ci-green`, and base-branch mode. Because `origin/main:WORKFLOW.md` sets `mode: observe`, `ship_check` refuses auto-merge with `observe_mode_inbox_only` and prints a sanitized `[SHIP]` Founder Inbox card for a person to merge. **Every gate is stateless and fail-closed: any missing proof, stale commit SHA, retired triage label, protected path edit, or `observe` mode stops auto-merge.**
 
 ### `check_policy`
 
 **Reads Autopilot policy strictly from the base ref and verifies schema hygiene and protected paths against the changed files.**
 
-All policy texts (`workflow_md`, `triage_md`, and `decisions_md`) come exclusively from `base_ref` (via `git show <base>:<path>` in the CLI), never from the pull request branch or working tree.
+All policy texts (`workflow_md`, `triage_md`, and `decisions_md`) come exclusively from `base_ref` (via `git show <base>:<path>` in the CLI), never from the pull request branch or working tree. In CLI invocations, missing Git repository or unresolvable refs/files fail closed with `not_git_repo`, `invalid_base_ref`, `invalid_diff_ref`, `git_read_failed`, or `git_diff_failed`.
 
 - When `workflow_md` is missing (`null` or omitted), `mode` defaults to `"observe"` and the effective `protected_paths` list starts with `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, and `.github/workflows/**`.
 - When `workflow_md` is present, it must begin with YAML frontmatter delimited by `---` on the first line and a closing `---` (or `...`) line. Missing or unclosed frontmatter adds violation `invalid_workflow_frontmatter`.
 - `mode` in frontmatter defaults to `"observe"` when omitted. Only `"observe"` and `"auto"` are valid; any other value adds violation `invalid_mode`.
-- `protected_paths` in frontmatter, when present, must be a list of non-empty valid glob patterns; malformed items add violation `invalid_protected_paths`.
+- `protected_paths` in frontmatter, when present, accepts an inline YAML list or a block YAML list (both indented and column-0 `- item` entries). Empty items, non-list values, or invalid globs add violation `invalid_protected_paths`.
 - Even when `workflow_md` defines custom `protected_paths` or an empty list, `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/**` are always merged into `protected_paths` so a branch can never self-modify Autopilot policy without human merge.
 - When `triage_md` is present and contains the retired label token `needs-beef` (case-insensitive whole word, not inside a longer identifier), `check_policy` adds violation `retired_triage_label` with `path: ".pdd/autopilot/triage.md"`.
 - When `decisions_md` is present and blank after trimming whitespace, `check_policy` adds violation `empty_decisions_file` with `path: ".pdd/autopilot/decisions.md"`.
@@ -53,26 +53,29 @@ For example: if `origin/main:WORKFLOW.md` protects `.github/**` and a pull reque
 
 **Verifies a `pdd.autopilot.receipt.v1` JSON proof receipt against the exact `head_sha` before a change can ship.**
 
+In CLI invocations, unreadable or oversized (`> 1 MiB`) receipt files fail closed with `receipt_unreadable`, and malformed JSON fails closed with `invalid_receipt_json` (both carrying `path`).
+
 Every check below appends a violation on failure; `ok` is `true` only when `violations` is empty:
 
 - `schema` is not `"pdd.autopilot.receipt.v1"` → `invalid_schema`
 - `head_sha` input or receipt `head_sha` is missing/blank → `missing_head_sha`
+- `head_sha` input or receipt `head_sha` is not `7` to `40` ASCII hex characters → `invalid_head_sha`
 - receipt `head_sha` does not match expected `head_sha` (trimmed, case-insensitive) → `stale_head_sha`
 - `repro_before` is missing or invalid → `invalid_repro_before`. Valid forms are:
   - `status: "reproduced"` with non-empty `command` and non-empty `observed_failure`
   - `status: "new_feature"` with non-empty `reason`
   - `status: "credential_escalation"` with non-empty `reason`
-- `live_after` is missing, has `mocked_only: true` → `mocked_only_proof`, or its `commands` list is empty or contains any entry missing a non-empty `command`, integer `exit_code` equal to `0`, or non-empty `observed_output` → `invalid_live_after`
+- `live_after` is missing → `invalid_live_after`; `live_after.mocked_only` is not boolean `false` → `mocked_only_proof`; `live_after.commands` is empty or contains any entry missing a non-empty `command`, integer `exit_code` equal to `0`, or non-empty `observed_output` → `invalid_live_after`
 - `blind_review` is missing or fails any independent review requirement:
   - `verdict` is not `"SHIP"` → `review_not_ship`
   - integer `p0` is not `0` or integer `p1` is not `0` → `blocking_findings`
-  - `reviewed_sha` is missing or does not match expected `head_sha` (trimmed, case-insensitive) → `stale_review_sha`
+  - `reviewed_sha` is missing, not `7` to `40` ASCII hex characters, or does not match expected `head_sha` (trimmed, case-insensitive) → `stale_review_sha`
   - `builder_session` or `reviewer_session` is missing/blank → `missing_review_session`
   - `reviewer_session` equals `builder_session` (case-insensitive after trim) → `self_review_forbidden`
   - `builder_family` or `reviewer_family` is missing/blank → `missing_model_family`
   - `reviewer_family` equals `builder_family` (case-insensitive after trim) → `same_family_review`
 
-For example: a receipt with `head_sha: "abc1234"`, `blind_review.reviewed_sha: "abc1234"`, `p0: 0`, `p1: 0`, `builder_family: "google"`, `reviewer_family: "anthropic"`, `builder_session: "w1"`, and `reviewer_session: "r1"` passes, while changing `p1` to `1` returns `ok: false` with `blocking_findings`.
+For example: a receipt with `head_sha: "abc1234"`, `live_after.mocked_only: false`, `blind_review.reviewed_sha: "abc1234"`, `p0: 0`, `p1: 0`, `builder_family: "google"`, `reviewer_family: "anthropic"`, `builder_session: "w1"`, and `reviewer_session: "r1"` passes, while changing `p1` to `1` returns `ok: false` with `blocking_findings`.
 
 ### `ship_check`
 
@@ -89,10 +92,12 @@ flowchart TD
   D -- Yes --> E["Approve merge"]
 ```
 
+In CLI invocations, `ship-check` also fails closed before approving merge if `--base` resolves to the same commit as `--diff-ref` or is literally `HEAD` (`same_base_and_diff`), or if an explicit `--head-sha` differs from the resolved `--diff-ref` commit (`head_sha_diff_mismatch`).
+
 It evaluates the inputs in this order:
 
 1. Collects all `violations` from `policy_result` and `receipt_result`. When `policy_result.ok` is not `true` or `receipt_result.ok` is not `true`, it returns `ok: false`, `decision: "blocked"`, `code: "gate_failed"`, and omits `inbox_card`.
-2. When `policy_result.mode` is `"observe"`, it always refuses auto-merge with `ok: false`, `decision: "inbox_only"`, `code: "observe_mode_inbox_only"`, and sets `inbox_card` to a `[SHIP]` Founder Inbox card of at most `10` lines naming the issue/PR or title, exact `head_sha`, `mode: observe`, proof/review summary, and CI status (`green` when `ci_green` is `true`, `pending` otherwise).
+2. When `policy_result.mode` is `"observe"`, it always refuses auto-merge with `ok: false`, `decision: "inbox_only"`, `code: "observe_mode_inbox_only"`, and sets `inbox_card` to a `[SHIP]` Founder Inbox card of at most `10` lines built from sanitized single-line `receipt_result.summary` fields (collapsing control characters and newlines and capping lengths), naming the issue/PR or title, exact `head_sha`, `mode: observe`, proof/review summary, and CI status (`green` when `ci_green` is `true`, `pending` otherwise).
 3. When `policy_result.mode` is `"auto"` and `ci_green` is `false`, it adds violation `ci_not_green` and returns `ok: false`, `decision: "blocked"`, `code: "gate_failed"`.
 4. Only when `policy_result.mode` is `"auto"`, `policy_result.ok` is `true`, `receipt_result.ok` is `true`, and `ci_green` is `true`, does it return `ok: true`, `decision: "ship"`, `code: "ship_approved"`, and empty `violations`.
 

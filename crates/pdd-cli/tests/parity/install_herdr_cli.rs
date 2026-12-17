@@ -620,6 +620,57 @@ mod autopilot_gates_tests {
         assert_eq!(okj["ok"], true);
         assert_eq!(okj["decision"], "ship");
         assert_eq!(okj["code"], "ship_approved");
+
+        // P0 regression: --head-sha override mismatching resolved --diff-ref commit must fail closed.
+        let stale_auto = auto_home.path().join("stale-auto.json");
+        write_receipt(&stale_auto, "deadbeef0000");
+        let (mis_code, mis_out, _) = run_pdd(
+            auto_repo.path(),
+            auto_home.path(),
+            &[
+                "autopilot",
+                "ship-check",
+                "--receipt",
+                stale_auto.to_str().unwrap(),
+                "--head-sha",
+                "deadbeef0000",
+                "--ci-green",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            mis_code, 1,
+            "mismatched --head-sha must fail closed: {mis_out}"
+        );
+        let misj: Value = serde_json::from_str(&mis_out).unwrap();
+        assert!(misj["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "head_sha_diff_mismatch"));
+
+        // P1 regression: --base HEAD (same base & diff) in ship-check must fail closed.
+        let (same_code, same_out, _) = run_pdd(
+            auto_repo.path(),
+            auto_home.path(),
+            &[
+                "autopilot",
+                "ship-check",
+                "--receipt",
+                auto_receipt.to_str().unwrap(),
+                "--base",
+                "HEAD",
+                "--ci-green",
+                "--json",
+            ],
+        );
+        assert_eq!(same_code, 1, "--base HEAD must fail closed: {same_out}");
+        let samej: Value = serde_json::from_str(&same_out).unwrap();
+        assert!(samej["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "same_base_and_diff"));
     }
 
     #[test]

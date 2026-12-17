@@ -3,7 +3,7 @@
 PDD provides two bundled skills installed globally by `pdd setup`:
 
 - **[`/pdd`](../skills/pdd/SKILL.md)** (`$pdd` in Codex; `/pdd` in Claude Code, Gemini CLI, and Antigravity) — interactive prompt-driven development backed by six on-demand references in `skills/pdd/references/`.
-- **[`/autopilot`](../skills/autopilot/SKILL.md)** (`$autopilot` in Codex; `/autopilot` in Claude Code, Gemini CLI, and Antigravity) — skills-only autonomous GitHub issue-to-PR workflow defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`), paired with the offline `pdd autopilot` guide and `pdd metrics`.
+- **[`/autopilot`](../skills/autopilot/SKILL.md)** (`$autopilot` in Codex; `/autopilot` in Claude Code, Gemini CLI, and Antigravity) — autonomous GitHub issue-to-PR workflow defaulting to headless native subagents with an optional isolated Herdr cockpit (`pdd install herdr`), paired with offline safety gates (`pdd autopilot check-policy|verify-receipt|ship-check`) and `pdd metrics`.
 
 ## The four modes inside `/pdd`
 
@@ -58,7 +58,7 @@ Open **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** in your repo
 | | Interactive (`/pdd`) | Autonomous (`/autopilot`) |
 |---|---|---|
 | Start | `/pdd` (Claude Code, Gemini CLI, Antigravity) or `$pdd` (Codex) | `/autopilot` (Claude Code, Gemini CLI, Antigravity) or `$autopilot` (Codex); run `pdd autopilot` for a quick offline guide |
-| Runner | Current agent chat | Native subagents by default; upgrades automatically to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`) |
+| Runner | Current agent chat | Headless native subagents by default; optional isolated Herdr cockpit (`--session pdd-autopilot-<repo> --no-focus`) via `pdd install herdr` |
 | Isolation | Current checkout or topic branch | Isolated Git worktree (`../wt-<repo>-issue-<N>`) and branch (`pdd/issue-<N>-<slug>`) per issue |
 | Verification | `pdd draw`, `pdd lint`, `pdd test`, `pdd prove` | 3-lane Lead verification at exact `<head_sha>`: deterministic gates, BEFORE/AFTER live proof + Deliberate-Break Probe, and cross-family blind audit |
 | Approvals & merges | Person approves prompts and merges PRs | Trusted `origin/<base>:WORKFLOW.md` + personal profile (`observe` by default; `auto` requires both files set to `mode: auto`, cross-family `SHIP`, zero protected paths, and green CI) |
@@ -69,9 +69,9 @@ Open **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** in your repo
 
 1. **Customize repository policy (optional):** Copy the starter `WORKFLOW.md` and `REVIEW.md` from [`skills/autopilot/templates/`](../skills/autopilot/templates/), commit them, and merge them into your base branch (`code_space: on_demand` honors `/pdd`'s human prompt-approval gate by default, and `max_concurrent: auto` scales parallel disjoint lanes).
 2. **Triage and fence (`triage-and-pick`):** Read-only classification skips issues with open PRs, detects regressions, fences expected files, and groups disjoint parallel lanes in `units.tsv`.
-3. **Build and prove (`build-and-ship`):** Assigns one Owner per unit in an isolated Git worktree (`../wt-<repo>-issue-<N>`), defaulting to native subagents and automatically upgrading to Herdr Mission-Control (`herdr workspace create` / `herdr pane run`) when `herdr` is on `PATH`. Runs Prompt Space before Code Space on PDD repos, captures real BEFORE → AFTER live proof and a Deliberate-Break Probe, opens one PR, and shepherds CI.
-4. **Review and ship (`review-and-retro`):** Runs a 3-lane base-pinned review swarm at the exact `<head_sha>` (deterministic gates, independent live proof + break probe, and cross-family blind audit against `REVIEW.md`). In `observe` mode, holds for a person to merge; in `auto` mode (when both `origin/<base>:WORKFLOW.md` and your personal profile set `mode: auto`), merges only with a cross-family `SHIP`, green CI, and zero `protected_paths` edits. Use the host agent's native recurring schedule (`/schedule` / cron wakeup) to re-enter Step 0 continuously.
-5. **Scale and measure:** Install optional Herdr Mission-Control with `pdd install herdr` to watch parallel workers live in named workspaces/panes and mix CLI families (`pdd agy`, `pdd codex`, `pdd claude`). Track PR throughput, merge conversion, and regressions with `pdd metrics --window 24h` (or `--window 7d`), and print the skill setup summary with `pdd autopilot [--json]`.
+3. **Build and prove (`build-and-ship`):** Assigns one Owner per unit in an isolated Git worktree (`../wt-<repo>-issue-<N>`), defaulting to headless native subagents and supporting an optional isolated Herdr cockpit (`herdr --session pdd-autopilot-<repo> worktree create --no-focus` / `herdr agent prompt`). Challenges UX/API against `.pdd/autopilot/decisions.md`, reproduces BEFORE -> proves AFTER on the real surface (and Prompt Space before Code Space on PDD repos), runs a Deliberate-Break Probe, opens one PR, and writes a `pdd.autopilot.receipt.v1` JSON receipt.
+4. **Review and ship (`review-and-retro`):** Runs a 3-lane base-pinned review swarm at the exact `<head_sha>` (deterministic gates, independent live proof + break probe, and separate cross-family blind audit against `REVIEW.md`), enforced by `pdd autopilot check-policy`, `verify-receipt`, and `ship-check`. In `observe` mode, `ship-check` refuses auto-merge (`observe_mode_inbox_only`) and posts a `[SHIP]` Founder Inbox card; in `auto` mode, merges only when `ship-check --ci-green` exits `0`. Use the host agent's native recurring schedule (`/schedule` / cron wakeup) to re-enter Step 0 continuously.
+5. **Scale and measure:** Install the optional Herdr cockpit with `pdd install herdr` to watch parallel workers live in `--session pdd-autopilot-<repo>` and mix CLI families (`pdd agy`, `pdd codex`, `pdd claude`). Track PR throughput, merge conversion, and regressions with `pdd metrics --window 24h` (or `--window 7d`), and print the skill setup summary with `pdd autopilot [--json]`.
 
 ## Multi-part product workflow (`/pdd` in `product` mode)
 

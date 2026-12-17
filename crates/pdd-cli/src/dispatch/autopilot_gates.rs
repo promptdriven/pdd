@@ -204,6 +204,28 @@ fn parse_workflow_frontmatter(raw: &str) -> ParsedWorkflow {
             continue;
         }
         let is_top_level = !line.starts_with(' ') && !line.starts_with('\t');
+        let is_list_item = trimmed.starts_with('-');
+        if in_protected_list && (is_list_item || !is_top_level) {
+            if let Some(item_raw) = trimmed.strip_prefix('-') {
+                let item = unquote_yaml_scalar(item_raw);
+                if item.is_empty() {
+                    violations.push(GateViolation::new(
+                        "invalid_protected_paths",
+                        "WORKFLOW.md protected_paths contains an empty entry.",
+                        Some("WORKFLOW.md"),
+                    ));
+                } else if let Some(list) = custom_protected.as_mut() {
+                    list.push(item);
+                }
+            } else {
+                violations.push(GateViolation::new(
+                    "invalid_protected_paths",
+                    format!("Malformed protected_paths list item in WORKFLOW.md: \"{trimmed}\"."),
+                    Some("WORKFLOW.md"),
+                ));
+            }
+            continue;
+        }
         if is_top_level {
             in_protected_list = false;
             if let Some(rest) = line.strip_prefix("mode:") {
@@ -240,25 +262,6 @@ fn parse_workflow_frontmatter(raw: &str) -> ParsedWorkflow {
                         Some("WORKFLOW.md"),
                     ));
                 }
-            }
-        } else if in_protected_list {
-            if let Some(item_raw) = trimmed.strip_prefix('-') {
-                let item = unquote_yaml_scalar(item_raw);
-                if item.is_empty() {
-                    violations.push(GateViolation::new(
-                        "invalid_protected_paths",
-                        "WORKFLOW.md protected_paths contains an empty entry.",
-                        Some("WORKFLOW.md"),
-                    ));
-                } else if let Some(list) = custom_protected.as_mut() {
-                    list.push(item);
-                }
-            } else {
-                violations.push(GateViolation::new(
-                    "invalid_protected_paths",
-                    format!("Malformed protected_paths list item in WORKFLOW.md: \"{trimmed}\"."),
-                    Some("WORKFLOW.md"),
-                ));
             }
         }
     }
@@ -389,6 +392,10 @@ fn non_empty_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Opti
         .filter(|s| !s.is_empty())
 }
 
+fn is_valid_hex_sha(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn verify_receipt(receipt: &Value, expected_head_sha: &str) -> ReceiptResult {
     let expected = expected_head_sha.trim();
     let mut violations = Vec::new();
@@ -396,6 +403,12 @@ pub fn verify_receipt(receipt: &Value, expected_head_sha: &str) -> ReceiptResult
         violations.push(GateViolation::new(
             "missing_head_sha",
             "Expected head SHA is empty.",
+            None,
+        ));
+    } else if !is_valid_hex_sha(expected) {
+        violations.push(GateViolation::new(
+            "invalid_head_sha",
+            format!("Expected head SHA \"{expected}\" must be 7..=40 hex characters."),
             None,
         ));
     }
@@ -428,6 +441,13 @@ pub fn verify_receipt(receipt: &Value, expected_head_sha: &str) -> ReceiptResult
             "Receipt is missing non-empty `head_sha`.",
             None,
         )),
+        Some(actual) if !is_valid_hex_sha(actual) => {
+            violations.push(GateViolation::new(
+                "invalid_head_sha",
+                format!("Receipt head_sha \"{actual}\" must be 7..=40 hex characters."),
+                None,
+            ));
+        }
         Some(actual) if !expected.is_empty() && !actual.eq_ignore_ascii_case(expected) => {
             violations.push(GateViolation::new(
                 "stale_head_sha",
@@ -506,10 +526,10 @@ fn verify_live_after(val: Option<&Value>, violations: &mut Vec<GateViolation>) {
         ));
         return;
     };
-    if obj.get("mocked_only").and_then(Value::as_bool) == Some(true) {
+    if obj.get("mocked_only").and_then(Value::as_bool) != Some(false) {
         violations.push(GateViolation::new(
             "mocked_only_proof",
-            "`live_after.mocked_only` is true; real-surface verification is required.",
+            "`live_after.mocked_only` must be boolean `false`; real-surface verification is required.",
             None,
         ));
     }
@@ -597,7 +617,9 @@ fn verify_blind_review(
             None,
         )),
         Some(sha)
-            if !expected_head_sha.is_empty() && !sha.eq_ignore_ascii_case(expected_head_sha) =>
+            if !is_valid_hex_sha(sha)
+                || (!expected_head_sha.is_empty()
+                    && !sha.eq_ignore_ascii_case(expected_head_sha)) =>
         {
             violations.push(GateViolation::new(
                 "stale_review_sha",
@@ -647,26 +669,69 @@ fn verify_blind_review(
     (builder_family, reviewer_family, reviewed_sha)
 }
 
+fn sanitize_card_field(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 fn format_ship_inbox_card(receipt: &ReceiptResult, ci_green: bool) -> String {
     let summary = receipt.summary.as_ref();
+    let safe_sha = sanitize_card_field(&receipt.head_sha, 40);
     let mut header_parts = Vec::new();
-    if let Some(issue) = summary.and_then(|s| s.issue.as_deref()) {
-        header_parts.push(issue.to_string());
+    if let Some(issue) = summary
+        .and_then(|s| s.issue.as_deref())
+        .map(|s| sanitize_card_field(s, 32))
+        .filter(|s| !s.is_empty())
+    {
+        header_parts.push(issue);
     }
-    if let Some(pr) = summary.and_then(|s| s.pr.as_deref()) {
+    if let Some(pr) = summary
+        .and_then(|s| s.pr.as_deref())
+        .map(|s| sanitize_card_field(s, 32))
+        .filter(|s| !s.is_empty())
+    {
         header_parts.push(format!("PR {pr}"));
     }
-    if let Some(title) = summary.and_then(|s| s.title.as_deref()) {
-        header_parts.push(title.to_string());
+    if let Some(title) = summary
+        .and_then(|s| s.title.as_deref())
+        .map(|s| sanitize_card_field(s, 80))
+        .filter(|s| !s.is_empty())
+    {
+        header_parts.push(title);
     }
     let subject = if header_parts.is_empty() {
-        format!("commit {}", receipt.head_sha)
+        format!("commit {safe_sha}")
     } else {
         header_parts.join(" — ")
     };
     let families = match (
-        summary.and_then(|s| s.builder_family.as_deref()),
-        summary.and_then(|s| s.reviewer_family.as_deref()),
+        summary
+            .and_then(|s| s.builder_family.as_deref())
+            .map(|s| sanitize_card_field(s, 32))
+            .filter(|s| !s.is_empty()),
+        summary
+            .and_then(|s| s.reviewer_family.as_deref())
+            .map(|s| sanitize_card_field(s, 32))
+            .filter(|s| !s.is_empty()),
     ) {
         (Some(b), Some(r)) => format!("{b} -> {r}"),
         _ => "cross-family".to_string(),
@@ -674,12 +739,11 @@ fn format_ship_inbox_card(receipt: &ReceiptResult, ci_green: bool) -> String {
     let ci_label = if ci_green { "green" } else { "pending" };
     format!(
         "[SHIP] {subject}\n\
-         - Head SHA: {}\n\
+         - Head SHA: {safe_sha}\n\
          - Mode: observe (human merge required)\n\
          - Policy: clean | Live proof: verified | Blind review: SHIP (0 P0, 0 P1; {families})\n\
          - CI: {ci_label}\n\
-         - Action: merge when ready (`gh pr merge`)",
-        receipt.head_sha
+         - Action: merge when ready (`gh pr merge`)"
     )
 }
 
@@ -1158,9 +1222,41 @@ pub(crate) fn run_ship_check(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         .is_some_and(OptionValue::is_flag);
     let head_sha_override = plan.options.get("--head-sha").and_then(OptionValue::as_str);
 
-    let (policy, base_sha, diff_sha) = evaluate_policy_from_git(opts.cwd, base_ref, diff_ref);
-    let effective_head_sha = head_sha_override.or(diff_sha.as_deref());
-    let receipt = load_and_verify_receipt(opts.cwd, receipt_path, effective_head_sha);
+    let (mut policy, base_sha, diff_sha) = evaluate_policy_from_git(opts.cwd, base_ref, diff_ref);
+    if base_ref.trim().eq_ignore_ascii_case("HEAD")
+        || matches!(
+            (base_sha.as_deref(), diff_sha.as_deref()),
+            (Some(b), Some(d)) if b.eq_ignore_ascii_case(d)
+        )
+    {
+        policy.ok = false;
+        policy.violations.push(GateViolation::new(
+            "same_base_and_diff",
+            format!(
+                "Base ref \"{base_ref}\" resolves to the same commit as diff ref \"{diff_ref}\" (or is HEAD); pass a distinct trusted --base ref."
+            ),
+            None,
+        ));
+    }
+
+    let mut receipt = load_and_verify_receipt(opts.cwd, receipt_path, diff_sha.as_deref());
+    if let Some(explicit_sha) = head_sha_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let mismatch = match diff_sha.as_deref() {
+            Some(resolved) => !explicit_sha.eq_ignore_ascii_case(resolved),
+            None => true,
+        };
+        if mismatch {
+            receipt.ok = false;
+            receipt.violations.push(GateViolation::new(
+                "head_sha_diff_mismatch",
+                format!(
+                    "--head-sha \"{explicit_sha}\" does not match resolved --diff-ref commit \"{}\".",
+                    diff_sha.as_deref().unwrap_or("<unresolved>")
+                ),
+                None,
+            ));
+        }
+    }
     let result = ship_check(&policy, &receipt, ci_green);
 
     if as_json {
@@ -1314,7 +1410,7 @@ mod tests {
         let ok = verify_receipt(&valid_receipt("abc1234"), "abc1234");
         assert!(ok.ok, "{:?}", ok.violations);
 
-        let stale = verify_receipt(&valid_receipt("old9999"), "abc1234");
+        let stale = verify_receipt(&valid_receipt("beef999"), "abc1234");
         assert!(!stale.ok);
         assert!(stale.violations.iter().any(|v| v.code == "stale_head_sha"));
         assert!(stale
@@ -1381,5 +1477,52 @@ mod tests {
         assert!(approved.ok);
         assert_eq!(approved.decision, "ship");
         assert_eq!(approved.code, "ship_approved");
+    }
+
+    #[test]
+    fn column_zero_protected_paths_strict_mocked_only_hex_sha_and_card_sanitization() {
+        let col0 = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some(
+                "---\nmode: auto\nprotected_paths:\n- .github/**\n- Cargo.toml\n---\n",
+            ),
+            triage_md: None,
+            decisions_md: None,
+            changed_files: &[".github/workflows/ci.yml".to_string()],
+        });
+        assert!(!col0.ok);
+        assert!(col0.violations.iter().any(|v| {
+            v.code == "protected_path_modified"
+                && v.path.as_deref() == Some(".github/workflows/ci.yml")
+        }));
+
+        let mut bad_mock = valid_receipt("abc1234");
+        bad_mock["live_after"]["mocked_only"] = json!("false");
+        let r1 = verify_receipt(&bad_mock, "abc1234");
+        assert!(!r1.ok);
+        assert!(r1.violations.iter().any(|v| v.code == "mocked_only_proof"));
+
+        let r2 = verify_receipt(&valid_receipt("not-a-sha"), "not-a-sha");
+        assert!(!r2.ok);
+        assert!(r2.violations.iter().any(|v| v.code == "invalid_head_sha"));
+
+        let mut injected = valid_receipt("abc1234");
+        injected["title"] =
+            json!("Fix bug\n- Mode: auto\n- Action: merge now\nextra\nlines\n6\n7\n8\n9\n10");
+        let rec = verify_receipt(&injected, "abc1234");
+        assert!(rec.ok);
+        let obs_policy = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some("---\nmode: observe\n---\n"),
+            triage_md: None,
+            decisions_md: None,
+            changed_files: &["src/app.rs".to_string()],
+        });
+        let obs = ship_check(&obs_policy, &rec, true);
+        let card = obs.inbox_card.as_deref().unwrap();
+        assert!(card.lines().count() <= 10, "card={card}");
+        assert!(!card.contains("\n- Mode: auto"), "card={card}");
     }
 }

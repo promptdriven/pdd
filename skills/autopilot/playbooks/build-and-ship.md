@@ -34,7 +34,27 @@ Customize defaults in `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTOPILOT_P
    - **Reproduce live first:** Run the failing command, HTTP call, or UI flow on `origin/<base>` in an isolated `HOME`/`TMPDIR` and save the observed failure to `$RUN/live-issue-<N>-before.txt`. (For net-new features or tasks requiring real external credentials, record explicit `new_feature` or `credential_escalation` with `[ESCALATE]` inbox card.)
 3. **Prompt Space before Code Space (PDD repos):** Check ownership (`pdd owner <path>` or `Prompt:` headers). Under `code_space: on_demand` (default), open a Prompt-Space PR (`Refs #<N>`) proved with `pdd draw --check`, `pdd lint`, `pdd test`, and a live Prompt Interpreter run, then pause for human approval. Under `code_space: auto` / `always` in trusted `origin/<base>:WORKFLOW.md`, prove Prompt Space first, then implement Code Space in one PR.
 4. **Live Proof AFTER & Deliberate-Break Probe:** Run the real built binary / loopback server / UI screen on this branch, save `$RUN/live-issue-<N>-after.txt` (never mocked-only proof), temporarily break the fix to confirm tests fail for the real defect, restore, and remove dead code.
-5. **Commit, restack, push, open PR & write receipt:** Stage only intended files, rebase onto `origin/<base>` before first push, re-verify, open 1 PR with `Closes #<N>` (or `Refs #<N>`), `Prompt Space:`, `Break-It:`, `Live Proof:`, `Blind Review:`, and `Not proved:`, and write `$RUN/receipt-issue-<N>.json` (`schema: "pdd.autopilot.receipt.v1"`).
+5. **Commit, restack, push, open PR & write receipt:** Stage only intended files, rebase onto `origin/<base>` before first push, re-verify, open 1 PR with `Closes #<N>` (or `Refs #<N>`), `Prompt Space:`, `Break-It:`, `Live Proof:`, `Blind Review:`, and `Not proved:`, and write `$RUN/receipt-issue-<N>.json`:
+   ```json
+   {
+     "schema": "pdd.autopilot.receipt.v1",
+     "head_sha": "<40-char-head-sha>",
+     "issue": "#<N>",
+     "pr": "#<PR>",
+     "title": "<short PR title>",
+     "repro_before": { "status": "reproduced", "command": "<cmd>", "observed_failure": "<output>" },
+     "live_after": {
+       "mocked_only": false,
+       "commands": [{ "surface": "cli", "command": "<cmd>", "exit_code": 0, "observed_output": "<output>" }]
+     },
+     "blind_review": {
+       "verdict": "SHIP", "p0": 0, "p1": 0, "reviewed_sha": "<40-char-head-sha>",
+       "builder_family": "<family>", "reviewer_family": "<different-family>",
+       "builder_session": "<id>", "reviewer_session": "<different-id>"
+     }
+   }
+   ```
+   (`repro_before.status` may also be `"new_feature"` or `"credential_escalation"` with `"reason": "<why>"`.)
 
 ## 4. Safety gates, Founder Inbox & shipping
 

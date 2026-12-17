@@ -151,7 +151,7 @@ More detail: [Tests on the PDD interpreter](cli-internals.md#tests-on-the-pdd-in
 
 ## Autopilot on this machine
 
-Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent, defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`). Read the [Autopilot guide](AUTOPILOT.md) first.
+Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent, defaulting to headless native subagents with an optional isolated Herdr cockpit (`--session pdd-autopilot-<repo> --no-focus`) via `pdd install herdr`, paired with three stateless offline safety gates (`check-policy`, `verify-receipt`, `ship-check`). Read the [Autopilot guide](AUTOPILOT.md) first.
 
 <!-- BEGIN GENERATED: cli-commands:autopilot -->
 | Command | What it does |

@@ -82,6 +82,12 @@ Autopilot launches ready work continuously in isolated Git worktrees without art
 | **`observe`** *(default)* | Autopilot opens a verified, reviewed PR and posts a `[SHIP]` inbox card. **You merge.** | Default on every repo. Start here. |
 | **`auto`** | Autopilot merges (or enqueues) only when `pdd autopilot ship-check --ci-green` exits `0` on `<head_sha>`. | Set `mode: auto` in BOTH trusted `WORKFLOW.md` on `origin/<base>` and `~/.config/pdd-autopilot/profile.md`, and configure a reviewer from a different model family than the builder. |
 
+**Guardrails that stay on even in `auto` mode:**
+
+- **Protected files always hold for a person:** Changes to `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**`, or custom `protected_paths` fail `pdd autopilot check-policy` and never auto-merge.
+- **Cross-family independent review required:** A `same-family` or self-approved review fails `pdd autopilot verify-receipt` and never auto-merges.
+- **Trusted config only:** Both `/autopilot` and `pdd autopilot check-policy` read `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` strictly from `git show origin/<base>:<path>` — never from a PR or working tree.
+
 ## Repository settings (`WORKFLOW.md`)
 
 Autopilot works without any config file. To customize settings for a repository, copy the starter templates from [`skills/autopilot/templates/`](../skills/autopilot/templates/), commit them (along with optional `.pdd/autopilot/triage.md` and `.pdd/autopilot/decisions.md`), and merge into your base branch.
@@ -97,6 +103,14 @@ Autopilot works without any config file. To customize settings for a repository,
 | `metrics` | `pdd metrics` defaults: `timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope` | Local timezone, `00:00`, 7 days |
 | `trusted_users` | Extra GitHub logins whose comments Autopilot reads | Owner and write collaborators |
 | `protected_paths` | File globs that always require human merge | `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**` |
+
+### `code_space` behavior on PDD repositories
+
+| Value | What happens |
+|---|---|
+| `on_demand` *(default)* | Pure code bugs and plain repos go straight to code. Features and prompt changes open a Prompt-Space-only PR (`Refs #<N>`) with a live Prompt Interpreter preview and pause until a person approves Code Space. |
+| `auto` | Opt-in via trusted `WORKFLOW.md`: settled bugs and features change prompts and Stories first, prove them with `pdd lint` and `pdd test`, then implement code in the same PR. New product surfaces or breaking contracts still stop after the prompt change for a person. |
+| `always` | Opt-in via trusted `WORKFLOW.md`: completes Prompt Space → Code Space in one PR unless blocked by a real product or security fork. |
 
 ## Measure outcomes (`pdd metrics`)
 
