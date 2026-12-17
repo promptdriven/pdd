@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   RUNTIME_CLIENT_DEFAULT_SPEC,
   buildHostPorts,
@@ -1618,7 +1618,74 @@ test('runtime-runner forwards archGraphPath and root-contained archGraphFiles to
   assert.equal(calls[2].hasArchGraphFiles, false);
 });
 
-test('createArchGraphHostFiles enforces containment and works with stripExcludedPromptSvgsFromCapture', async t => {
+function resolveRuntimeClientArchGraphModule() {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const candidates = [
+    join(repoRoot, 'node_modules', '@promptdriven', 'runtime-client', 'src', 'runtime', 'arch-graph.mjs'),
+    ...(process.env.PDD_RUNTIME_CLIENT_DIR
+      ? [join(process.env.PDD_RUNTIME_CLIENT_DIR, 'src', 'runtime', 'arch-graph.mjs')]
+      : []),
+    ...(process.env.HOME
+      ? [join(process.env.HOME, '.pdd', 'runtime-client', 'current', 'node_modules', '@promptdriven', 'runtime-client', 'src', 'runtime', 'arch-graph.mjs')]
+      : []),
+  ];
+  const archGraphPath = candidates.find(candidate => existsSync(candidate));
+  if (!archGraphPath) return null;
+  return {
+    archGraphPath,
+    checkCorePath: join(dirname(archGraphPath), 'runtime-check-core.mjs'),
+  };
+}
+
+function assertStrictArchGraphV1(doc) {
+  assert.equal(doc.schema_version, 'pdd.arch-graph.v1');
+  const expectedTopKeys = ['architecture_docs', 'boundaries', 'edges', 'nodes', 'parts', 'schema_version', 'world_writers'];
+  assert.deepEqual(Object.keys(doc).sort(), expectedTopKeys);
+  const isNodeId = value => typeof value === 'string' && value.length > 0 && !value.includes('#')
+    && !value.includes('\\') && !value.split('/').some(seg => !seg || seg === '.' || seg === '..' || seg.toLowerCase() === '.git')
+    && (value.includes('/') || /[^.]\.[^.]/.test(value));
+  for (const part of doc.parts) {
+    assert.deepEqual(Object.keys(part).sort(), ['folder', 'id', 'line', 'what']);
+    assert.equal(typeof part.id, 'string');
+    assert.equal(typeof part.folder, 'string');
+    assert.ok(typeof part.what === 'string' && part.what.trim().length > 0);
+    assert.ok(Number.isSafeInteger(part.line) && part.line > 0);
+  }
+  const nodeIds = new Set();
+  for (const node of doc.nodes) {
+    assert.ok(isNodeId(node.id), `invalid nodeId: ${node.id}`);
+    assert.ok(!nodeIds.has(node.id), `duplicate nodeId: ${node.id}`);
+    nodeIds.add(node.id);
+    for (const [key, value] of Object.entries(node)) {
+      assert.ok(value !== null && value !== undefined, `node.${key} must be omitted rather than null`);
+      if (key === 'native_only') assert.equal(typeof value, 'boolean');
+      else assert.equal(typeof value, 'string');
+    }
+  }
+  for (const edge of doc.edges) {
+    assert.ok(nodeIds.has(edge.from), `edge.from missing: ${edge.from}`);
+    assert.ok(nodeIds.has(edge.to), `edge.to missing: ${edge.to}`);
+    for (const [key, value] of Object.entries(edge)) {
+      assert.ok(value !== null && value !== undefined, `edge.${key} must be omitted rather than null`);
+    }
+  }
+  for (const boundary of doc.boundaries) {
+    assert.ok(!Object.hasOwn(boundary, 'contracts'), 'boundaries[] must not include extra contracts key');
+    assert.deepEqual(Object.keys(boundary).sort(), ['contract', 'from', 'line', 'source', 'to', 'what_crosses']);
+    assert.ok(typeof boundary.contract === 'string' && !boundary.contract.includes('#'), `boundary.contract must not include #: ${boundary.contract}`);
+    assert.ok(typeof boundary.source === 'string' && !boundary.source.includes('#'));
+    assert.ok(Number.isSafeInteger(boundary.line) && boundary.line > 0);
+  }
+  for (const writer of doc.world_writers) {
+    assert.deepEqual(Object.keys(writer).sort(), ['key', 'line', 'source', 'writer']);
+    assert.equal(typeof writer.key, 'string');
+    assert.equal(typeof writer.writer, 'string');
+    assert.equal(typeof writer.source, 'string');
+    assert.ok(Number.isSafeInteger(writer.line) && writer.line > 0);
+  }
+}
+
+test('createArchGraphHostFiles enforces containment, strict v1 schema, and capture exclusion', t => {
   const tmp = makeTmp(t);
   const repoDir = join(tmp, 'repo');
   const outsideFile = join(tmp, 'outside.json');
@@ -1628,9 +1695,16 @@ test('createArchGraphHostFiles enforces containment and works with stripExcluded
     schema_version: 'pdd.arch-graph.v1',
     parts: [{ id: 'core', folder: 'prompts/core', what: 'Core logic.', line: 3 }],
     architecture_docs: [],
-    nodes: [{ id: 'prompts/core/app.prompt.md', kind: 'prompt', title: 'App', native_only: false, part: 'core' }],
-    edges: [],
-    boundaries: [],
+    nodes: [
+      { id: 'prompts/core/app.prompt.md', kind: 'prompt', title: 'App', native_only: false, part: 'core' },
+      { id: 'contracts/world.md', kind: 'contract', title: 'World' },
+    ],
+    edges: [
+      { from: 'prompts/core/app.prompt.md', to: 'contracts/world.md', kind: 'uses_contract', source_line: 4, anchor: 'orders' },
+    ],
+    boundaries: [
+      { from: ['caller'], to: ['core'], what_crosses: 'req', contract: 'contracts/world.md', source: 'product/plan.md', line: 7 },
+    ],
     world_writers: [{ key: 'orders', writer: 'core', source: 'contracts/world.md', line: 3 }],
   };
   const graphPath = join(repoDir, '.pdd', 'arch-graph.json');
@@ -1650,24 +1724,18 @@ test('createArchGraphHostFiles enforces containment and works with stripExcluded
   try {
     const buf = Buffer.alloc(4096);
     const n = files.read(fd, buf, 0, buf.length, 0);
-    assert.deepEqual(JSON.parse(buf.subarray(0, n).toString('utf8')), graphDoc);
+    const parsed = JSON.parse(buf.subarray(0, n).toString('utf8'));
+    assert.deepEqual(parsed, graphDoc);
+    assertStrictArchGraphV1(parsed);
   } finally {
     files.close(fd);
   }
 
-  // If @promptdriven/runtime-client arch-graph.mjs is present locally, verify real loadArchGraph.
-  const archGraphModCandidates = [
-    join(process.env.HOME || '', '.pdd', 'runtime-client', 'current', 'node_modules', '@promptdriven', 'runtime-client', 'src', 'runtime', 'arch-graph.mjs'),
-    join(dirname(fileURLToPath(import.meta.url)), '..', 'node_modules', '@promptdriven', 'runtime-client', 'src', 'runtime', 'arch-graph.mjs'),
-  ];
-  const archGraphModPath = archGraphModCandidates.find(p => p && existsSync(p));
-  if (archGraphModPath) {
-    const { loadArchGraph } = await import(new URL(`file://${archGraphModPath}`).href);
-    const loaded = loadArchGraph({ cwd: repoDir, root: repoDir, archGraphPath: '.pdd/arch-graph.json' }, { archGraphFiles: files });
-    assert.equal(loaded.schema_version, 'pdd.arch-graph.v1');
-    assert.equal(loaded.nodes.length, 1);
-    assert.throws(() => loadArchGraph({ cwd: repoDir, root: repoDir, archGraphPath: '.pdd/escape.json' }, { archGraphFiles: files }));
-  }
+  // Always-run strict schema check catches null optional fields, extra contracts key, # fragments, and invalid nodeIds.
+  assert.throws(() => assertStrictArchGraphV1({ ...graphDoc, nodes: [{ id: 'no-dot', kind: 'code' }], edges: [] }));
+  assert.throws(() => assertStrictArchGraphV1({ ...graphDoc, nodes: [{ id: 'prompts/a.prompt.md', kind: 'prompt', title: null }], edges: [] }));
+  assert.throws(() => assertStrictArchGraphV1({ ...graphDoc, boundaries: [{ ...graphDoc.boundaries[0], contracts: ['contracts/world.md'] }] }));
+  assert.throws(() => assertStrictArchGraphV1({ ...graphDoc, boundaries: [{ ...graphDoc.boundaries[0], contract: 'contracts/world.md#orders' }] }));
 
   // captureSource post-stripper never includes .pdd/arch-graph.json as user source.
   const cleaned = stripExcludedPromptSvgsFromCapture({
@@ -1681,6 +1749,65 @@ test('createArchGraphHostFiles enforces containment and works with stripExcluded
   assert.deepEqual(cleaned.sources.map(s => s.path), ['prompts/core/app.prompt.md']);
   assert.deepEqual(cleaned.dirty_files, []);
   assert.equal(cleaned.source_dirty, false);
+});
+
+test('real runtime-client loadArchGraph and requestedArchGraph accept root and subdirectory absolute paths', async t => {
+  const resolved = resolveRuntimeClientArchGraphModule();
+  if (!resolved) {
+    t.skip('runtime-client < 2.5.0 does not ship arch-graph.mjs');
+    return;
+  }
+  const { loadArchGraph } = await import(pathToFileURL(resolved.archGraphPath).href);
+  const { withGraphHost, requestedArchGraph } = await import(pathToFileURL(resolved.checkCorePath).href);
+
+  const tmp = makeTmp(t);
+  const repoDir = join(tmp, 'repo');
+  const subDir = join(repoDir, 'packages', 'sub');
+  const outsideFile = join(tmp, 'outside.json');
+  mkdirSync(join(repoDir, '.pdd'), { recursive: true });
+  mkdirSync(subDir, { recursive: true });
+  writeFileSync(outsideFile, '{"secret":true}');
+  const gitInit = spawnSync('git', ['init', '-q'], { cwd: repoDir, encoding: 'utf8' });
+  assert.equal(gitInit.status, 0, gitInit.stderr);
+
+  const graphDoc = {
+    schema_version: 'pdd.arch-graph.v1',
+    parts: [{ id: 'core', folder: 'prompts/core', what: 'Core logic.', line: 3 }],
+    architecture_docs: [],
+    nodes: [{ id: 'prompts/core/app.prompt.md', kind: 'prompt', title: 'App', native_only: false, part: 'core' }],
+    edges: [],
+    boundaries: [],
+    world_writers: [{ key: 'orders', writer: 'core', source: 'contracts/world.md', line: 3 }],
+  };
+  const absGraphPath = join(repoDir, '.pdd', 'arch-graph.json');
+  writeFileSync(absGraphPath, JSON.stringify(graphDoc));
+  symlinkSync(outsideFile, join(repoDir, '.pdd', 'escape.json'));
+
+  const files = createArchGraphHostFiles();
+  const realAbsGraphPath = files.realpath(absGraphPath);
+
+  // Relative path from repo root
+  const fromRoot = loadArchGraph({ cwd: repoDir, root: repoDir, archGraphPath: '.pdd/arch-graph.json' }, { archGraphFiles: files });
+  assertStrictArchGraphV1(fromRoot);
+  assert.equal(fromRoot.nodes.length, 1);
+
+  // Absolute path inside repo when cwd is a nested subdirectory
+  const fromSub = loadArchGraph({ cwd: subDir, root: repoDir, archGraphPath: realAbsGraphPath }, { archGraphFiles: files });
+  assertStrictArchGraphV1(fromSub);
+  assert.equal(fromSub.nodes.length, 1);
+
+  // Full withGraphHost + requestedArchGraph from nested subdirectory (matching bridge/runner runtime call)
+  const viaHost = withGraphHost(
+    { cwd: subDir, archGraphPath: realAbsGraphPath },
+    { archGraphFiles: files },
+    () => requestedArchGraph(subDir, realAbsGraphPath, { archGraphFiles: files }, {}),
+  );
+  assertStrictArchGraphV1(viaHost);
+  assert.equal(viaHost.nodes.length, 1);
+
+  // Rejects escaping symlink and .. traversal
+  assert.throws(() => loadArchGraph({ cwd: repoDir, root: repoDir, archGraphPath: '.pdd/escape.json' }, { archGraphFiles: files }));
+  assert.throws(() => loadArchGraph({ cwd: subDir, root: repoDir, archGraphPath: '../../.pdd/arch-graph.json' }, { archGraphFiles: files }));
 });
 
 test('parseProductWorldWriters parses contracts/world.md tables and ignores fences or ambiguity', () => {
@@ -1712,6 +1839,8 @@ test('parseProductWorldWriters parses contracts/world.md tables and ignores fenc
   assert.deepEqual(parseProductWorldWriters({ worldText: twoTables }), []);
   assert.deepEqual(parseProductWorldWriters({ worldText: '| Name | Value |\n|---|---|\n| x | 1 |\n' }), []);
   assert.deepEqual(parseProductWorldWriters({ worldText: '' }), []);
+  // ASCII case-insensitive only (Kelvin sign U+212A must not match ASCII 'K').
+  assert.deepEqual(parseProductWorldWriters({ worldText: '| \u212Aey | Writer |\n|---|---|\n| a | p1 |\n' }), []);
 
   // Matches this repository's real contracts/world.md.
   const repoWorld = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'contracts', 'world.md'), 'utf8');

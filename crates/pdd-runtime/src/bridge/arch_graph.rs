@@ -52,7 +52,6 @@ const SECRET_EXTS: &[&str] = &[
 ];
 
 /// Decide whether a hosted command should derive and attach `.pdd/arch-graph.json`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn plan_arch_graph_attachment(
     command: &str,
     flags: &[&str],
@@ -88,18 +87,30 @@ pub fn plan_arch_graph_attachment(
 }
 
 pub(super) fn should_attach_check_arch_graph(opts: &CheckOptions) -> bool {
-    !(opts.read.is_some()
-        || opts.retry.is_some()
-        || opts.reconcile.is_some()
-        || opts.reconcile_stale
-        || opts.files
-        || opts.explain_bindings
-        || opts.local_only
-        || opts.lint_only)
+    let candidates = [
+        (opts.read.is_some(), "--read"),
+        (opts.retry.is_some(), "--retry"),
+        (opts.reconcile.is_some(), "--reconcile"),
+        (opts.reconcile_stale, "--reconcile-stale"),
+        (opts.files, "--files"),
+        (opts.explain_bindings, "--explain-bindings"),
+        (opts.local_only, "--local"),
+        (opts.lint_only, "--lint"),
+    ];
+    let flags: Vec<&str> = candidates
+        .into_iter()
+        .filter_map(|(active, flag)| active.then_some(flag))
+        .collect();
+    plan_arch_graph_attachment("check", &flags, true).is_some()
 }
 
 pub(super) fn should_attach_try_arch_graph(opts: &TryOptions) -> bool {
-    !(opts.stop || opts.save_last)
+    let candidates = [(opts.stop, "--stop"), (opts.save_last, "--save-last")];
+    let flags: Vec<&str> = candidates
+        .into_iter()
+        .filter_map(|(active, flag)| active.then_some(flag))
+        .collect();
+    plan_arch_graph_attachment("try", &flags, true).is_some()
 }
 
 fn is_repo_path(value: &str) -> bool {
@@ -251,50 +262,31 @@ fn ws_allows(workspace: Option<&WorkspacePolicy>, path: &str) -> bool {
     workspace.is_none_or(|ws| ws.allows(path))
 }
 
-/// Project `pdd-core`'s `ArchGraph` into the strict wire schema enforced by
-/// `@promptdriven/runtime-client`'s `validateArchGraph`.
-pub(crate) fn normalize_arch_graph_for_wire(
+fn normalize_parts(graph: &ArchGraph, workspace: Option<&WorkspacePolicy>) -> Vec<Value> {
+    if !ws_allows(workspace, "product/map.md") {
+        return Vec::new();
+    }
+    graph
+        .parts
+        .iter()
+        .filter_map(|p| {
+            let folder = p.folder.as_deref()?;
+            let what = p.what.as_deref()?;
+            if !is_folder(folder) || what.trim().is_empty() || p.line == 0 {
+                return None;
+            }
+            Some(json!({ "id": p.id, "folder": folder, "what": what, "line": p.line }))
+        })
+        .take(MAX_LIST_ITEMS)
+        .collect()
+}
+
+fn normalize_nodes(
     graph: &ArchGraph,
     workspace: Option<&WorkspacePolicy>,
-) -> Option<Value> {
-    if graph.schema_version != ARCH_GRAPH_SCHEMA {
-        return None;
-    }
-
-    let parts: Vec<Value> = if ws_allows(workspace, "product/map.md") {
-        graph
-            .parts
-            .iter()
-            .filter_map(|p| {
-                let folder = p.folder.as_deref()?;
-                let what = p.what.as_deref()?;
-                if !is_folder(folder) || what.trim().is_empty() || p.line == 0 {
-                    return None;
-                }
-                Some(json!({
-                    "id": p.id,
-                    "folder": folder,
-                    "what": what,
-                    "line": p.line,
-                }))
-            })
-            .take(MAX_LIST_ITEMS)
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let mut architecture_docs: Vec<String> = graph
-        .architecture_docs
-        .iter()
-        .filter(|p| is_safe_repo_path(p) && ws_allows(workspace, p))
-        .cloned()
-        .collect();
-    architecture_docs.sort();
-    architecture_docs.truncate(MAX_LIST_ITEMS);
-
-    let mut seen_nodes = HashSet::new();
-    let mut nodes: Vec<Value> = Vec::new();
+) -> (Vec<Value>, HashSet<String>) {
+    let mut seen = HashSet::new();
+    let mut nodes = Vec::new();
     for n in &graph.nodes {
         if nodes.len() >= MAX_LIST_ITEMS {
             break;
@@ -302,7 +294,7 @@ pub(crate) fn normalize_arch_graph_for_wire(
         if !is_node_id(&n.id)
             || !is_allowed_node_kind(n.kind)
             || !ws_allows(workspace, &n.id)
-            || !seen_nodes.insert(n.id.clone())
+            || !seen.insert(n.id.clone())
         {
             continue;
         }
@@ -325,26 +317,29 @@ pub(crate) fn normalize_arch_graph_for_wire(
         }
         nodes.push(Value::Object(obj));
     }
+    (nodes, seen)
+}
 
-    let mut seen_edges = HashSet::new();
-    let mut edges: Vec<Value> = Vec::new();
+fn normalize_edges(graph: &ArchGraph, valid_nodes: &HashSet<String>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut edges = Vec::new();
     for e in &graph.edges {
         if edges.len() >= MAX_LIST_ITEMS {
             break;
         }
-        if !seen_nodes.contains(&e.from)
-            || !seen_nodes.contains(&e.to)
+        if !valid_nodes.contains(&e.from)
+            || !valid_nodes.contains(&e.to)
             || !is_allowed_edge_kind(e.kind)
         {
             continue;
         }
-        let edge_key = (
+        let key = (
             e.from.clone(),
             e.to.clone(),
             e.kind.to_string(),
             e.anchor.clone(),
         );
-        if !seen_edges.insert(edge_key) {
+        if !seen.insert(key) {
             continue;
         }
         let mut obj = Map::new();
@@ -369,13 +364,21 @@ pub(crate) fn normalize_arch_graph_for_wire(
         }
         edges.push(Value::Object(obj));
     }
+    edges
+}
 
-    let boundaries: Vec<Value> = graph
+fn normalize_boundaries(graph: &ArchGraph, workspace: Option<&WorkspacePolicy>) -> Vec<Value> {
+    graph
         .boundaries
         .iter()
         .filter_map(|b| {
-            let raw_contract = b.contract.as_deref()?;
-            let contract = raw_contract.split('#').next().unwrap_or("").trim();
+            let contract = b
+                .contract
+                .as_deref()?
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim();
             if contract.is_empty()
                 || !is_safe_repo_path(contract)
                 || !is_safe_repo_path(&b.source)
@@ -397,9 +400,11 @@ pub(crate) fn normalize_arch_graph_for_wire(
             }))
         })
         .take(MAX_LIST_ITEMS)
-        .collect();
+        .collect()
+}
 
-    let world_writers: Vec<Value> = graph
+fn normalize_world_writers(graph: &ArchGraph, workspace: Option<&WorkspacePolicy>) -> Vec<Value> {
+    graph
         .world_writers
         .iter()
         .filter_map(|w| {
@@ -418,7 +423,31 @@ pub(crate) fn normalize_arch_graph_for_wire(
             }))
         })
         .take(MAX_LIST_ITEMS)
+        .collect()
+}
+
+/// Project `pdd-core`'s `ArchGraph` into the strict wire schema enforced by
+/// `@promptdriven/runtime-client`'s `validateArchGraph`.
+pub(crate) fn normalize_arch_graph_for_wire(
+    graph: &ArchGraph,
+    workspace: Option<&WorkspacePolicy>,
+) -> Option<Value> {
+    if graph.schema_version != ARCH_GRAPH_SCHEMA {
+        return None;
+    }
+    let parts = normalize_parts(graph, workspace);
+    let mut architecture_docs: Vec<String> = graph
+        .architecture_docs
+        .iter()
+        .filter(|p| is_safe_repo_path(p) && ws_allows(workspace, p))
+        .cloned()
         .collect();
+    architecture_docs.sort();
+    architecture_docs.truncate(MAX_LIST_ITEMS);
+    let (nodes, valid_nodes) = normalize_nodes(graph, workspace);
+    let edges = normalize_edges(graph, &valid_nodes);
+    let boundaries = normalize_boundaries(graph, workspace);
+    let world_writers = normalize_world_writers(graph, workspace);
 
     let wire = json!({
         "schema_version": ARCH_GRAPH_SCHEMA,
@@ -429,11 +458,7 @@ pub(crate) fn normalize_arch_graph_for_wire(
         "boundaries": boundaries,
         "world_writers": world_writers,
     });
-
-    if value_has_credential(&wire) {
-        return None;
-    }
-    Some(wire)
+    (!value_has_credential(&wire)).then_some(wire)
 }
 
 /// Best-effort derive, validate, and write `.pdd/arch-graph.json`.
@@ -528,6 +553,26 @@ mod tests {
         );
         assert_eq!(plan_arch_graph_attachment("check", &[], false), None);
         assert_eq!(plan_arch_graph_attachment("jobs", &[], true), None);
+
+        // Production option predicates delegate to plan_arch_graph_attachment.
+        assert!(should_attach_check_arch_graph(&CheckOptions::default()));
+        assert!(!should_attach_check_arch_graph(&CheckOptions {
+            files: true,
+            ..CheckOptions::default()
+        }));
+        assert!(!should_attach_check_arch_graph(&CheckOptions {
+            lint_only: true,
+            ..CheckOptions::default()
+        }));
+        assert!(!should_attach_check_arch_graph(&CheckOptions {
+            reconcile_stale: true,
+            ..CheckOptions::default()
+        }));
+        assert!(should_attach_try_arch_graph(&TryOptions::default()));
+        assert!(!should_attach_try_arch_graph(&TryOptions {
+            save_last: true,
+            ..TryOptions::default()
+        }));
     }
 
     #[test]

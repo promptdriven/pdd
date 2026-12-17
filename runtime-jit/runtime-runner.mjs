@@ -539,7 +539,8 @@ export function parseProductWorldWriters(input) {
     }
   }
   if (current.length) tables.push(current);
-  const colIndex = (header, name) => header.findIndex(cell => cell.toLowerCase() === name);
+  const asciiLower = value => value.replace(/[A-Z]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 32));
+  const colIndex = (header, name) => header.findIndex(cell => asciiLower(cell) === name);
   const matches = tables.filter(rows => rows.length > 0
     && colIndex(rows[0].cells, 'key') >= 0
     && colIndex(rows[0].cells, 'writer') >= 0);
