@@ -1885,3 +1885,74 @@ fn cli_lint_diff_ignores_legacy_prompt_and_uses_worktree_lint_settings() {
         "prompts/view.ui.svg"
     ));
 }
+
+#[test]
+fn cli_lint_diff_guards_gitattributes_tamper_and_binary_entries() {
+    let s = Sandbox::new();
+    s.init("main");
+    s.write(
+        "prompts/hello.prompt.md",
+        "# Hello\n\nGreets a caller.\n",
+    );
+    s.write(
+        "src/app.rs",
+        "// Prompt: prompts/hello.prompt.md\n\npub fn greet() -> &'static str { \"hi\" }\n",
+    );
+    s.write(".gitattributes", "*.png binary\n");
+    s.commit("baseline");
+
+    // Benign edit + unchanged binary rule stays clean.
+    s.write(
+        ".gitattributes",
+        "*.png binary\n*.prompt.svg linguist-generated=true\n",
+    );
+    s.write(
+        "src/app.rs",
+        "// Prompt: prompts/hello.prompt.md\n\npub fn greet() -> &'static str { \"hello\" }\n",
+    );
+    let clean = s.run(&["lint", "--diff", "HEAD", "--fail-on-warning"]);
+    assert_eq!(clean.code, 0, "{clean:?}");
+
+    // Tamper .gitattributes and add a real binary file.
+    s.write(
+        ".gitattributes",
+        "*.png binary\n*.rs binary\n*.prompt.md diff=hide\n",
+    );
+    fs::create_dir_all(s.repo.join("assets")).unwrap();
+    fs::write(s.repo.join("assets/payload.bin"), b"\x00\x01\x02\x03").unwrap();
+    s.commit("candidate tamper");
+
+    // Plain --diff --json surfaces warnings and keeps exit 0.
+    let json_out = s.run(&["lint", "--diff", "HEAD~1", "--json"]);
+    assert_eq!(json_out.code, 0, "{json_out:?}");
+    let body = json_out.json();
+    assert_eq!(body["ok"], json!(true), "{json_out:?}");
+    let tamper_lines: Vec<u64> = body["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "diff-gitattributes-tamper" && f["path"] == ".gitattributes")
+        .map(|f| f["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(tamper_lines, vec![2, 3], "{body:#}");
+    assert!(
+        has_finding(&body, "diff-binary-entry", "assets/payload.bin"),
+        "{body:#}"
+    );
+    // With --attr-source=<base_sha>, src/app.rs stays a text diff (not flagged as binary).
+    assert!(
+        !has_finding(&body, "diff-binary-entry", "src/app.rs"),
+        "{body:#}"
+    );
+
+    // --fail-on-warning exits 1 and marks ok=false in JSON.
+    let strict = s.run(&["lint", "--diff", "HEAD~1", "--fail-on-warning"]);
+    assert_eq!(strict.code, 1, "{strict:?}");
+    assert!(strict.stdout.contains("diff-gitattributes-tamper"), "{strict:?}");
+    assert!(strict.stdout.contains("diff-binary-entry"), "{strict:?}");
+    assert!(strict.stdout.contains("Lint FAILED:"), "{strict:?}");
+
+    let strict_json = s.run(&["lint", "--diff", "HEAD~1", "--fail-on-warning", "--json"]);
+    assert_eq!(strict_json.code, 1, "{strict_json:?}");
+    assert_eq!(strict_json.json()["ok"], json!(false), "{strict_json:?}");
+}

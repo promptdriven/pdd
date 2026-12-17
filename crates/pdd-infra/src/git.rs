@@ -56,6 +56,7 @@ pub fn git_exec(cwd: &Path, args: &[&str]) -> GitOutput {
     loop {
         let count = match args {
             ["--literal-pathspecs", ..] => 1,
+            [opt, ..] if opt.starts_with("--attr-source=") => 1,
             ["-c", _, ..] => 2,
             _ => break,
         };
@@ -466,4 +467,42 @@ fn audit_literal_diff_disables_external_converters_and_monitors() {
         let status = git_exec(root, &[prefix, &["status", "--porcelain"]].concat());
         assert!(status.ok() && !root.join("monitor-ran").exists());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn git_exec_preserves_attr_source_global_option_before_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "test@example.com"],
+    ] {
+        assert!(git_exec(root, args).ok());
+    }
+    std::fs::write(root.join("app.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+    assert!(git_exec(root, &["add", "app.rs"]).ok());
+    assert!(git_exec(root, &["commit", "-q", "-m", "base"]).ok());
+    let base_sha = git_exec(root, &["rev-parse", "HEAD"])
+        .stdout_utf8()
+        .trim()
+        .to_string();
+
+    // Candidate marks *.rs as binary in .gitattributes.
+    std::fs::write(root.join(".gitattributes"), "*.rs binary\n").unwrap();
+    std::fs::write(root.join("app.rs"), "fn main() { println!(\"v2\"); }\n").unwrap();
+
+    let attr_arg = format!("--attr-source={base_sha}");
+    let out = git_exec(root, &[&attr_arg, "diff", "--numstat", &base_sha, "--", "app.rs"]);
+    if !out.ok() && out.stderr_utf8().to_ascii_lowercase().contains("unknown option") {
+        // Git < 2.40 does not support --attr-source.
+        return;
+    }
+    assert!(out.ok(), "stderr: {}", out.stderr_utf8());
+    assert!(
+        out.stdout_utf8().starts_with("1\t1\tapp.rs"),
+        "expected text numstat with --attr-source={base_sha}, got: {:?}",
+        out.stdout_utf8()
+    );
 }

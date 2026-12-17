@@ -1,0 +1,79 @@
+{
+  "entry_path": "prompts/cli/repo-hygiene-lint.prompt.md",
+  "steps": [
+    {
+      "id": "tamper-gitattributes",
+      "op": "check_diff_tamper",
+      "input": {
+        "gitattributes": [
+          {
+            "path": ".gitattributes",
+            "before": "",
+            "after": "*.rs binary\n*.prompt.md diff=hide\n"
+          }
+        ],
+        "numstat": []
+      },
+      "checks": {
+        "flag-gitattributes-tamper": [
+          ["result", "/warnings", "count", 2],
+          ["result", "/warnings/0/path", "=", ".gitattributes"],
+          ["result", "/warnings/0/line", "=", 1],
+          ["result", "/warnings/0/code", "=", "diff-gitattributes-tamper"],
+          ["result", "/warnings/0/severity", "=", "warn"],
+          ["result", "/warnings/1/path", "=", ".gitattributes"],
+          ["result", "/warnings/1/line", "=", 2],
+          ["result", "/warnings/1/code", "=", "diff-gitattributes-tamper"],
+          ["result", "/warnings/1/severity", "=", "warn"]
+        ]
+      }
+    },
+    {
+      "id": "binary-and-rename",
+      "op": "check_diff_tamper",
+      "input": {
+        "gitattributes": [],
+        "numstat": [
+          "-\t-\tassets/payload.bin",
+          "-\t-\t",
+          "assets/old.bin",
+          "assets/new.bin"
+        ]
+      },
+      "checks": {
+        "flag-binary-and-rename": [
+          ["result", "/warnings", "count", 2],
+          ["result", "/warnings/0/path", "=", "assets/new.bin"],
+          ["result", "/warnings/0/line", "=", 1],
+          ["result", "/warnings/0/code", "=", "diff-binary-entry"],
+          ["result", "/warnings/0/severity", "=", "warn"],
+          ["result", "/warnings/1/path", "=", "assets/payload.bin"],
+          ["result", "/warnings/1/line", "=", 1],
+          ["result", "/warnings/1/code", "=", "diff-binary-entry"],
+          ["result", "/warnings/1/severity", "=", "warn"]
+        ]
+      }
+    },
+    {
+      "id": "benign-and-unchanged",
+      "op": "check_diff_tamper",
+      "input": {
+        "gitattributes": [
+          {
+            "path": ".gitattributes",
+            "before": "*.png binary\n",
+            "after": "*.png binary\n# generated card\n*.prompt.svg linguist-generated=true\n"
+          }
+        ],
+        "numstat": [
+          "3\t1\tsrc/app.rs"
+        ]
+      },
+      "checks": {
+        "allow-benign-and-unchanged": [
+          ["result", "/warnings", "count", 0]
+        ]
+      }
+    }
+  ]
+}

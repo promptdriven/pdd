@@ -6,10 +6,12 @@ pub use inventory::{find_conflict_markers, find_executable_only_markers, Conflic
 
 use crate::rules::scope::DiffEntryLite;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
-use pdd_infra::git::{git_exec, merge_base, resolve_default_base_ref, split_null_tokens};
+use pdd_infra::git::{
+    git_exec, git_show, merge_base, resolve_default_base_ref, split_null_tokens, GitOutput,
+};
 use pdd_infra::redact::{cause_text, format_teaching_detail};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -77,6 +79,8 @@ pub struct DiffSpotlightResult {
     changed_entries: Vec<DiffEntryLite>,
     deleted_paths: Vec<String>,
     errors: Vec<DiffErrorItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<DiffErrorItem>,
     advisories: Vec<String>,
 }
 
@@ -129,9 +133,166 @@ impl DiffSpotlightResult {
         &self.errors
     }
 
+    pub fn warnings(&self) -> &[DiffErrorItem] {
+        &self.warnings
+    }
+
     pub fn advisories(&self) -> &[String] {
         &self.advisories
     }
+}
+
+pub const DIFF_GITATTRIBUTES_TAMPER_CODE: &str = "diff-gitattributes-tamper";
+pub const DIFF_BINARY_ENTRY_CODE: &str = "diff-binary-entry";
+
+#[derive(Debug, Clone)]
+pub struct GitattributesChange<'a> {
+    pub path: &'a str,
+    pub before: &'a str,
+    pub after: &'a str,
+}
+
+fn is_gitattributes_path(path: &str) -> bool {
+    path == ".gitattributes" || path.ends_with("/.gitattributes")
+}
+
+fn is_risky_gitattribute_token(token: &str) -> bool {
+    matches!(token, "binary" | "-diff" | "merge=binary")
+        || token.starts_with("diff=")
+        || token.starts_with("textconv=")
+        || token.starts_with("filter=")
+}
+
+fn parse_risky_gitattributes(content: &str) -> Vec<(usize, String, String)> {
+    let mut out = Vec::new();
+    for (idx, raw_line) in content.split('\n').enumerate() {
+        let trimmed = raw_line.trim_ascii();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_ascii_whitespace();
+        let Some(pattern) = parts.next() else {
+            continue;
+        };
+        for token in parts {
+            if is_risky_gitattribute_token(token) {
+                out.push((idx + 1, pattern.to_string(), token.to_string()));
+            }
+        }
+    }
+    out
+}
+
+pub fn check_diff_tamper(
+    gitattributes: &[GitattributesChange<'_>],
+    numstat: &[String],
+) -> Vec<DiffErrorItem> {
+    let mut warnings = Vec::new();
+
+    for change in gitattributes {
+        let mut before_counts: HashMap<(String, String), usize> = HashMap::new();
+        for (_, pattern, token) in parse_risky_gitattributes(change.before) {
+            *before_counts.entry((pattern, token)).or_insert(0) += 1;
+        }
+        for (line, pattern, token) in parse_risky_gitattributes(change.after) {
+            let key = (pattern.clone(), token.clone());
+            if let Some(remaining) = before_counts.get_mut(&key) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    continue;
+                }
+            }
+            let detail = format_teaching_detail(
+                &format!(
+                    ".gitattributes rule \"{pattern} {token}\" in {}:{} can hide or alter Git diff output",
+                    change.path, line
+                ),
+                &format!(
+                    "Remove the risky \"{token}\" attribute from {}:{} or review the change carefully",
+                    change.path, line
+                ),
+                "pdd lint --diff",
+            );
+            warnings.push(DiffErrorItem {
+                path: change.path.to_string(),
+                line,
+                code: DIFF_GITATTRIBUTES_TAMPER_CODE.to_string(),
+                formatted: format!(
+                    "Warning: diff gate: {}:{} [{DIFF_GITATTRIBUTES_TAMPER_CODE}] {detail}",
+                    change.path, line
+                ),
+            });
+        }
+    }
+
+    let mut i = 0usize;
+    while i < numstat.len() {
+        let token = &numstat[i];
+        i += 1;
+        let Some(rest) = token.strip_prefix("-\t-\t") else {
+            // Skip rename/copy old/new path tokens on non-binary `-z` entries (`<add>\t<del>\t`).
+            if token.ends_with('\t') && token.matches('\t').count() == 2 {
+                i = i.saturating_add(2);
+            }
+            continue;
+        };
+        let path = if !rest.is_empty() {
+            rest.to_string()
+        } else {
+            let old_path = numstat.get(i).map(String::as_str).unwrap_or("");
+            let new_path = numstat.get(i + 1).map(String::as_str).unwrap_or("");
+            i = i.saturating_add(2);
+            if !new_path.is_empty() {
+                new_path.to_string()
+            } else if !old_path.is_empty() {
+                old_path.to_string()
+            } else {
+                continue;
+            }
+        };
+        let detail = format_teaching_detail(
+            &format!("Binary diff entry for \"{path}\" cannot be inspected as plain text"),
+            &format!(
+                "Verify that \"{path}\" is an intentional binary asset or replace it with a reviewable text format"
+            ),
+            "pdd lint --diff",
+        );
+        warnings.push(DiffErrorItem {
+            path: path.clone(),
+            line: 1,
+            code: DIFF_BINARY_ENTRY_CODE.to_string(),
+            formatted: format!(
+                "Warning: diff gate: {path}:1 [{DIFF_BINARY_ENTRY_CODE}] {detail}"
+            ),
+        });
+    }
+
+    warnings.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.code.cmp(&b.code))
+    });
+    warnings
+}
+
+fn git_diff_with_attr_source(real_root: &Path, base_sha: &str, diff_args: &[&str]) -> GitOutput {
+    if !base_sha.is_empty() && base_sha != GIT_EMPTY_TREE_SHA {
+        let attr_source = format!("--attr-source={base_sha}");
+        let mut with_attr = Vec::with_capacity(diff_args.len() + 1);
+        with_attr.push(attr_source.as_str());
+        with_attr.extend_from_slice(diff_args);
+        let out = git_exec(real_root, &with_attr);
+        if out.ok()
+            || !out
+                .stderr_utf8()
+                .to_ascii_lowercase()
+                .contains("unknown option")
+        {
+            return out;
+        }
+    }
+    git_exec(real_root, diff_args)
 }
 
 pub fn analyze_diff_entries(entries: &[DiffSpotlightEntry]) -> DiffSpotlightResult {
@@ -207,6 +368,7 @@ pub fn analyze_diff_entries(entries: &[DiffSpotlightEntry]) -> DiffSpotlightResu
         changed_entries: Vec::new(),
         deleted_paths: Vec::new(),
         errors,
+        warnings: Vec::new(),
         advisories: Vec::new(),
     }
 }
@@ -240,6 +402,7 @@ fn base_unavailable_result(
             code: "diff-base-unavailable".to_string(),
             formatted: format!("Error: diff gate: .:1 [diff-base-unavailable] {detail}"),
         }],
+        warnings: Vec::new(),
         advisories: Vec::new(),
     }
 }
@@ -502,8 +665,9 @@ pub fn run_diff_spotlight_with_options(
         }
     };
 
-    let diff_res = git_exec(
+    let diff_res = git_diff_with_attr_source(
         &real_root,
+        &base_sha,
         &[
             "diff",
             "--no-ext-diff",
@@ -640,6 +804,58 @@ pub fn run_diff_spotlight_with_options(
         .collect();
 
     let analysis = analyze_diff_entries(&scoped_entries);
+
+    let mut gitattributes_owned: Vec<(String, String, String)> = Vec::new();
+    for entry in &scoped_entries {
+        if entry.new_path.is_empty() || !is_gitattributes_path(&entry.new_path) {
+            continue;
+        }
+        let before = if entry.untracked == Some(true)
+            || entry.status == "A"
+            || entry.old_path.is_empty()
+            || base_sha == GIT_EMPTY_TREE_SHA
+        {
+            String::new()
+        } else {
+            git_show(&real_root, &format!("{base_sha}:{}", entry.old_path)).unwrap_or_default()
+        };
+        gitattributes_owned.push((entry.new_path.clone(), before, entry.after.clone()));
+    }
+    let gitattributes_refs: Vec<GitattributesChange<'_>> = gitattributes_owned
+        .iter()
+        .map(|(path, before, after)| GitattributesChange {
+            path: path.as_str(),
+            before: before.as_str(),
+            after: after.as_str(),
+        })
+        .collect();
+
+    let numstat_res = git_diff_with_attr_source(
+        &real_root,
+        &base_sha,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            "-z",
+            "--find-renames",
+            &base_sha,
+            "--",
+        ],
+    );
+    let numstat_tokens = if numstat_res.ok() {
+        split_null_tokens(&numstat_res.stdout_utf8())
+    } else {
+        Vec::new()
+    };
+
+    let mut warnings = check_diff_tamper(&gitattributes_refs, &numstat_tokens);
+    if let Some(fset) = filter_paths {
+        warnings.retain(|w| fset.contains(w.path()));
+    }
+    warnings.extend(analysis.warnings);
+
     DiffSpotlightResult {
         ok: analysis.ok,
         base_available: true,
@@ -653,6 +869,93 @@ pub fn run_diff_spotlight_with_options(
         changed_entries,
         deleted_paths,
         errors: analysis.errors,
+        warnings,
         advisories: analysis.advisories,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_diff_tamper_flags_risky_gitattributes_and_ignores_benign() {
+        let warnings = check_diff_tamper(
+            &[
+                GitattributesChange {
+                    path: ".gitattributes",
+                    before: "*.png binary\n*.md diff=old\n",
+                    after: concat!(
+                        "*.png binary\n",
+                        "# comment about *.rs binary\n",
+                        "*.prompt.svg linguist-generated=true\n",
+                        "* text=auto eol=lf\n",
+                        "*.rs binary\n",
+                        "*.prompt.md diff=hide\n",
+                        "*.txt -diff\n",
+                        "*.log textconv=cat\n",
+                        "*.cfg filter=smudge\n",
+                        "*.lock merge=binary\n",
+                        "*.md diff=new\n",
+                    ),
+                },
+                GitattributesChange {
+                    path: "sub/.gitattributes",
+                    before: "",
+                    after: "secret.txt -diff\n",
+                },
+            ],
+            &[],
+        );
+        let summary: Vec<(&str, usize, &str)> = warnings
+            .iter()
+            .map(|w| (w.path(), w.line(), w.code()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (".gitattributes", 5, DIFF_GITATTRIBUTES_TAMPER_CODE),
+                (".gitattributes", 6, DIFF_GITATTRIBUTES_TAMPER_CODE),
+                (".gitattributes", 7, DIFF_GITATTRIBUTES_TAMPER_CODE),
+                (".gitattributes", 8, DIFF_GITATTRIBUTES_TAMPER_CODE),
+                (".gitattributes", 9, DIFF_GITATTRIBUTES_TAMPER_CODE),
+                (".gitattributes", 10, DIFF_GITATTRIBUTES_TAMPER_CODE),
+                (".gitattributes", 11, DIFF_GITATTRIBUTES_TAMPER_CODE),
+                ("sub/.gitattributes", 1, DIFF_GITATTRIBUTES_TAMPER_CODE),
+            ]
+        );
+    }
+
+    #[test]
+    fn check_diff_tamper_flags_binary_numstat_including_renames_and_skips_text_renames() {
+        let tokens: Vec<String> = vec![
+            "3\t1\tsrc/app.rs",
+            "1\t0\t",
+            "src/old.rs",
+            "-\t-\tsrc/tricky.rs",
+            "-\t-\tassets/payload.bin",
+            "-\t-\t",
+            "assets/old.bin",
+            "assets/new.bin",
+            "-\t-\t",
+            "assets/deleted.bin",
+            "",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let warnings = check_diff_tamper(&[], &tokens);
+        let summary: Vec<(&str, usize, &str)> = warnings
+            .iter()
+            .map(|w| (w.path(), w.line(), w.code()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("assets/deleted.bin", 1, DIFF_BINARY_ENTRY_CODE),
+                ("assets/new.bin", 1, DIFF_BINARY_ENTRY_CODE),
+                ("assets/payload.bin", 1, DIFF_BINARY_ENTRY_CODE),
+            ]
+        );
     }
 }
