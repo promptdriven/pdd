@@ -8,6 +8,7 @@ A **Story** states one cohesive standalone user loop (`<= 35` lines, `1–6` cri
 - **Edit the existing Story:** When extending an existing user-facing slice, update its Story and scenario rather than minting a duplicate.
 - **`1` Story per cohesive standalone user loop:** Keep related steps of one loop together (`1–3` Stories for small apps; `<= 35` lines, `1–6` criteria each).
 - **Technical invariants belong in `.prompt.md`:** Keep schema edge cases, normalization, buffer limits, and security invariants in `.prompt.md` (verified natively), never in `user_stories/*.md`.
+- **Responsive viewport checks stay out of Stories:** Never add fake viewport switchers (`Desktop | Tablet | Mobile`) or contrast/overlay test controls to Stories, `contracts/*.md`, or production UI; sweep viewports externally with `pdd test --screen` or a headless browser ([ui-and-screens.md](ui-and-screens.md#4-run-and-test-the-screen)).
 
 ## 2. Story structure
 
