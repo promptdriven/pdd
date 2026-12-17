@@ -29,6 +29,7 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--maintenance-timeout",
     "--fail-fast",
     "--no-open",
+    "--no-repo-metadata",
     "--direct",
     "--stop",
     "--no-wait",

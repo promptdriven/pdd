@@ -258,6 +258,7 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         details: has_flag(&plan.options, "--details") || has_flag(&plan.options, "--verbose"),
         json: has_flag(&plan.options, "--json"),
         no_open: has_flag(&plan.options, "--no-open"),
+        no_repo_metadata: has_flag(&plan.options, "--no-repo-metadata"),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         max_total_calls: opt_u64(&plan.options, "--max-total-calls"),
         timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
@@ -293,6 +294,7 @@ pub fn build_try_options(plan: &ParsedPlan) -> TryOptions {
         maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
         fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_open: has_flag(&plan.options, "--no-open"),
+        no_repo_metadata: has_flag(&plan.options, "--no-repo-metadata"),
         direct: has_flag(&plan.options, "--direct"),
         no_wait: has_flag(&plan.options, "--no-wait"),
         data_file: opt_str(&plan.options, "--data").map(String::from),
@@ -1415,6 +1417,7 @@ fn dispatch_try_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         max_calls,
         json,
         quiet,
+        no_repo_metadata: has_flag(&plan.options, "--no-repo-metadata"),
     };
     run_call(opts.cwd, &req, opts.env)
 }

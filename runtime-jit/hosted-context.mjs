@@ -367,14 +367,33 @@ function plainHeaders(headers) {
   return { ...headers };
 }
 
+/** True when repository metadata headers are disabled by flag or environment. */
+export function isRepoMetadataOptedOut(env = process.env, repoMetadata = null) {
+  if (repoMetadata?.opt_out === true) return true;
+  const noMeta = String(env?.PDD_NO_REPO_METADATA ?? '').trim().toLowerCase();
+  if (noMeta === '1' || noMeta === 'true' || noMeta === 'yes' || noMeta === 'on') return true;
+  const telemetry = String(env?.PDD_TELEMETRY ?? '').trim().toLowerCase();
+  if (telemetry === '0' || telemetry === 'false' || telemetry === 'off' || telemetry === 'no') return true;
+  return false;
+}
+
 /**
- * Wrap the runtime fetch so every job submit (`POST /v1/check`, `POST /v1/try`) carries the
- * repository (`X-PDD-Repo-Slug`, `owner/name`) and the story heading (`X-PDD-Story-Title`,
- * percent-encoded). PDD Cloud shows them in Billing and Repos. Other requests pass unchanged.
+ * Wrap the runtime fetch so every job submit (`POST /v1/check`, `POST /v1/try`, and
+ * `POST /v1/try/<id>/call`) carries repository metadata (`X-PDD-Repo-Slug`,
+ * `X-PDD-Project-Id`) unless opted out, and job submits carry the story heading
+ * (`X-PDD-Story-Title`, percent-encoded). Other requests pass unchanged.
  */
-export function withJobContextHeaders(fetchFn, { cwd = process.cwd(), env = process.env } = {}) {
+export function withJobContextHeaders(fetchFn, { cwd = process.cwd(), env = process.env, repoMetadata = null } = {}) {
   let repoRoot = null;
   let repoSlug = null;
+  const optedOut = isRepoMetadataOptedOut(env, repoMetadata);
+  const hasBridgeMetadata = Boolean(repoMetadata && typeof repoMetadata === 'object');
+  const bridgeSlug = !optedOut && hasBridgeMetadata && typeof repoMetadata.repo_slug === 'string'
+    ? repoMetadata.repo_slug.trim()
+    : '';
+  const bridgeProjectId = !optedOut && hasBridgeMetadata && typeof repoMetadata.project_id === 'string'
+    ? repoMetadata.project_id.trim()
+    : '';
   // Files each uploaded source holds, by its `source_sha256`.
   const uploads = new Map();
   return async (url, init = {}) => {
@@ -393,22 +412,40 @@ export function withJobContextHeaders(fetchFn, { cwd = process.cwd(), env = proc
         const bytes = await bodyBytes(init.body);
         if (sha && bytes) uploads.set(String(sha), tarPaths(bytes));
       }
-      if (method === 'POST' && (path === '/v1/check' || path === '/v1/try')) {
-        repoRoot ??= gitTopLevel(cwd);
-        repoSlug ??= detectRepoSlug(cwd);
-        const request = await readSubmitRequest(init.body);
-        const scenario = request?.scenario ?? request?.seed;
-        const storyPath = storyPathForScenario(scenario);
-        // The title goes only with a story file this job really uploads.
-        let uploaded = null;
-        const inline = init.body && typeof init.body.get === 'function' ? init.body.get('source') : null;
-        if (inline) uploaded = tarPaths((await bodyBytes(inline)) ?? new Uint8Array());
-        else if (typeof request?.source_sha256 === 'string') uploaded = uploads.get(request.source_sha256) ?? null;
-        const title = storyPath && uploaded?.has(storyPath) ? storyTitleForScenario(repoRoot, scenario) : '';
-        const headers = plainHeaders(init.headers);
-        if (repoSlug) headers['X-PDD-Repo-Slug'] = repoSlug;
-        if (title) headers['X-PDD-Story-Title'] = encodeURIComponent(title);
-        init = { ...init, headers };
+      const isSubmit = method === 'POST' && (path === '/v1/check' || path === '/v1/try');
+      const isDoorCall = method === 'POST' && /^\/v1\/try\/[^/]+\/call$/.test(path);
+      if (isSubmit || isDoorCall) {
+        let resolvedSlug = '';
+        let resolvedProjectId = '';
+        if (!optedOut) {
+          if (hasBridgeMetadata) {
+            resolvedSlug = bridgeSlug;
+            resolvedProjectId = bridgeProjectId;
+          } else {
+            repoSlug ??= detectRepoSlug(cwd);
+            resolvedSlug = repoSlug;
+          }
+        }
+        let title = '';
+        if (isSubmit) {
+          repoRoot ??= gitTopLevel(cwd);
+          const request = await readSubmitRequest(init.body);
+          const scenario = request?.scenario ?? request?.seed;
+          const storyPath = storyPathForScenario(scenario);
+          // The title goes only with a story file this job really uploads.
+          let uploaded = null;
+          const inline = init.body && typeof init.body.get === 'function' ? init.body.get('source') : null;
+          if (inline) uploaded = tarPaths((await bodyBytes(inline)) ?? new Uint8Array());
+          else if (typeof request?.source_sha256 === 'string') uploaded = uploads.get(request.source_sha256) ?? null;
+          title = storyPath && uploaded?.has(storyPath) ? storyTitleForScenario(repoRoot, scenario) : '';
+        }
+        if (resolvedSlug || resolvedProjectId || title) {
+          const headers = plainHeaders(init.headers);
+          if (resolvedSlug) headers['X-PDD-Repo-Slug'] = resolvedSlug;
+          if (resolvedProjectId) headers['X-PDD-Project-Id'] = resolvedProjectId;
+          if (title) headers['X-PDD-Story-Title'] = encodeURIComponent(title);
+          init = { ...init, headers };
+        }
       }
     } catch {}
     const response = await fetchFn(url, init);

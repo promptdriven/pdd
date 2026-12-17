@@ -53,7 +53,7 @@ Maya opens a terminal in her repository and runs `pdd --help`. The CLI prints th
 
 ## Running commands and checking versions
 
-`pdd test --no-open` passes the request to keep the billing page closed to the hosted runner.
+`pdd test --no-open` passes the request to keep the billing page closed to the hosted runner. `--no-repo-metadata` on `pdd test` and `pdd run` (including `--call` and shorthand `pdd <target>`) opts out of `X-PDD-Repo-Slug` and `X-PDD-Project-Id` headers on hosted requests.
 
 ### `runPdd`
 

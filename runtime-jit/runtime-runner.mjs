@@ -21,6 +21,7 @@ import {
   buildHostedEmbedOpenUrl,
   detectRepoSlug,
   finishTryExit,
+  isRepoMetadataOptedOut,
   openerCommand,
   storyLabel,
   watchTryClosedFromWebsite,
@@ -1284,6 +1285,7 @@ export function buildHostPorts({
   payloadCwd = null,
   payloadTargetLabel = '',
   runtimeScope = null,
+  repoMetadata = null,
 } = {}) {
   const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const folders = value => value.split('/').slice(0, -1);
@@ -1438,7 +1440,7 @@ export function buildHostPorts({
   }
   const baseFetch = withJobContextHeaders(
     createHintAwareFetch({ activeVersion, env }),
-    { cwd: payloadCwd || process.cwd(), env },
+    { cwd: payloadCwd || process.cwd(), env, repoMetadata },
   );
   const guardedFetch = fetchGuardConfig
     ? withRuntimeScopeFetchGuard(baseFetch, fetchGuardConfig)
@@ -1474,7 +1476,11 @@ export function buildHostPorts({
         }) : buildHostedEmbedOpenUrl(rawUrl, {
           direct: Boolean(payloadOptions?.['--direct']),
           env,
-          repoSlug: detectRepoSlug(payloadCwd || process.cwd()),
+          repoSlug: isRepoMetadataOptedOut(env, repoMetadata)
+            ? ''
+            : (repoMetadata && typeof repoMetadata === 'object'
+              ? String(repoMetadata.repo_slug || '')
+              : detectRepoSlug(payloadCwd || process.cwd())),
           label: String(payloadTargetLabel || ''),
         });
         if (url === null) { done(false); return; }
@@ -1851,6 +1857,7 @@ async function main() {
     payloadCwd: payload.cwd ?? process.cwd(),
     payloadTargetLabel: Array.isArray(payload.words) && payload.words[0] ? storyLabel(payload.words[0]) : '',
     runtimeScope: scopeRoot ? { ...scopeOverlay, root: scopeRoot } : null,
+    repoMetadata: payload.repo_metadata ?? null,
   });
 
   if (command === 'check') {

@@ -1192,3 +1192,36 @@ fn cli_ux_polish_story_vectors_replay_on_the_binary() {
         }
     }
 }
+
+#[test]
+fn no_repo_metadata_parses_across_test_run_shorthand_and_call() {
+    use pdd_cli::parser::ResolvedDirectTarget;
+    let rt = |w: &str| match w {
+        "my-story" => Some(ResolvedDirectTarget {
+            kind: "story".into(),
+            operand: "my-story".into(),
+        }),
+        _ => None,
+    };
+    for words in [
+        &["test", "--no-repo-metadata"][..],
+        &["test", "my-story", "--fresh", "--no-repo-metadata"],
+        &["run", "--no-repo-metadata", "prompts/a.prompt.md"],
+        &["run", "prompts/a.prompt.md", "--no-repo-metadata"],
+        &["prompts/a.prompt.md", "--no-repo-metadata"],
+        &["my-story", "--no-repo-metadata"],
+        &["run", "my-story", "--call", "ping", "--no-repo-metadata"],
+        &["my-story", "--call", "ping", "--no-repo-metadata"],
+    ] {
+        let plan =
+            parse_argv(&argv(words), rt).unwrap_or_else(|e| panic!("{words:?}: {}", e.message));
+        assert!(
+            plan.options.contains_key("--no-repo-metadata"),
+            "missing --no-repo-metadata for {words:?}"
+        );
+    }
+    let test_plan = parse_argv(&argv(&["test", "--no-repo-metadata"]), rt).unwrap();
+    assert!(pdd_cli::dispatch::build_test_check_options(&test_plan).no_repo_metadata);
+    let run_plan = parse_argv(&argv(&["prompts/a.prompt.md", "--no-repo-metadata"]), rt).unwrap();
+    assert!(pdd_cli::dispatch::build_try_options(&run_plan).no_repo_metadata);
+}
