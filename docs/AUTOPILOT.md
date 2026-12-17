@@ -86,7 +86,7 @@ Autopilot launches ready work continuously in isolated Git worktrees without art
 
 - **Protected files always hold for a person:** Changes to `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**`, or custom `protected_paths` fail `pdd autopilot check-policy` and never auto-merge.
 - **Cross-family independent review required:** A `same-family` or self-approved review fails `pdd autopilot verify-receipt` and never auto-merges.
-- **Trusted config only:** Both `/autopilot` and `pdd autopilot check-policy` read `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` strictly from `git show origin/<base>:<path>` — never from a PR or working tree.
+- **Trusted config only:** `/autopilot` reads `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` strictly from `git show origin/<base>:<path>`, and `pdd autopilot check-policy` reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` strictly from `--base` (while always protecting `REVIEW.md`) — never from a PR or working tree.
 
 ## Repository settings (`WORKFLOW.md`)
 

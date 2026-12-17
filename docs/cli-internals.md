@@ -162,7 +162,7 @@ The [Autopilot guide](AUTOPILOT.md) covers everyday usage and the [CLI reference
 
 ### Workflow configuration (`WORKFLOW.md`) and playbooks
 
-The bundled `/autopilot` skill (`skills/autopilot/`) ships three playbooks (`triage-and-pick.md`, `build-and-ship.md`, `review-and-retro.md`) plus starter `WORKFLOW.md` (with `.pdd/autopilot/decisions.md` format) and `REVIEW.md` templates in `skills/autopilot/templates/`. To customize repository policy, commit `WORKFLOW.md`, `REVIEW.md`, and optional `.pdd/autopilot/triage.md` and `.pdd/autopilot/decisions.md` to your base branch (`origin/<base>`). Both `/autopilot` and `pdd autopilot check-policy` read these files strictly via `git show origin/<base>:<path>` — never from a pull request, topic branch, or working tree.
+The bundled `/autopilot` skill (`skills/autopilot/`) ships three playbooks (`triage-and-pick.md`, `build-and-ship.md`, `review-and-retro.md`) plus starter `WORKFLOW.md` (with `.pdd/autopilot/decisions.md` format) and `REVIEW.md` templates in `skills/autopilot/templates/`. To customize repository policy, commit `WORKFLOW.md`, `REVIEW.md`, and optional `.pdd/autopilot/triage.md` and `.pdd/autopilot/decisions.md` to your base branch (`origin/<base>`). `/autopilot` reads `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` strictly via `git show origin/<base>:<path>`, and `pdd autopilot check-policy` reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `.pdd/autopilot/decisions.md` strictly from `--base` (always protecting `REVIEW.md`) — never from a pull request, topic branch, or working tree.
 
 | Key in `WORKFLOW.md` | Meaning | Default |
 |---|---|---|
