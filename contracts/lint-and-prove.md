@@ -81,6 +81,7 @@ Writer: prompts/cli/scenario-compile.prompt.md. Authored grouped Short JSON unde
 |---|---|---|---|
 | schema_version | text | wire only | `prompt-runtime.program-scenario.v1`. Compatibility reads also accept the legacy `pdd.scenario.short.v1` header. |
 | story_path | text | wire only | Repository-relative Story path resolved by filename. |
+| phase | text | no | Optional delivery phase: `"baseline"` (default) or `"prompt-pr"` for staged Prompt-Space delta companions skipped by `--skip-prompt-delta`; stripped from hosted wire payloads. |
 | entry_path | text | no | Default [PromptSpine](#promptspine) entry for steps omitting `entry_path`. |
 | initial_world | object | yes | Starting world object, optional `$seed` file, and `set` pointer overrides. |
 | simulation | object | no | Port bindings (`fixture.lookup`, `key-value.put`, `collection.merge`, `blob.write`, `port.write`); world writes must target keys in `contracts/world.md` or `initial_world`. |

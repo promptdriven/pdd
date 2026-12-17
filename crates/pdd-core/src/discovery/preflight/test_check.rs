@@ -29,6 +29,7 @@ const TOP_KEYS: &[&str] = &[
     "context_byte_budget",
     "criteria_scope",
     "prompt_mappings",
+    "phase",
 ];
 
 const REQUIRED_KEYS: &[&str] = &["schema_version", "criteria", "initial_world", "steps"];
@@ -458,6 +459,16 @@ pub fn document_refusal(
             "schema_version",
             format!("schema_version must be \"{V1_SCENARIO_SCHEMA}\"."),
         ));
+    }
+    if let Some(phase_val) = doc.get("phase") {
+        if let Err(msg) = crate::scenario::validate_phase_value(phase_val) {
+            return Some(PreflightProblem::new(
+                test_path,
+                "invalid-document",
+                "phase",
+                msg,
+            ));
+        }
     }
     None
 }

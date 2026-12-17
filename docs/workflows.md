@@ -149,6 +149,16 @@ flowchart LR
 
 Cross-part journeys live in `user_stories/journeys/J1-<slug>.md` with paired `tests/J1.json` and are checked with `pdd test --journeys [J1]` in Prompt Space and unmocked `verify.checks` recipes via `pdd prove` in Code Space. See [Build a whole product](build-a-whole-product.md) and the [product reference](../skills/pdd/references/product.md).
 
+## Staged Prompt-Space PRs (`Through: prompt-pr`) in brownfield repositories
+
+When `product/plan.md` sets `Through: prompt-pr`, teams stage prompt, Story, and scenario updates ahead of Code-Space implementation while native PR CI continues replaying baseline scenarios against unchanged code:
+
+1. **Keep baseline scenarios intact:** Leave `tests/<story>.json` (including all refusal, error, and zero-call negative probes) unchanged so native CI keeps verifying existing Code Space.
+2. **Add a declarative delta companion:** Put new Prompt-Space-only criteria checks in a companion file such as `tests/<story>.delta.json` with top-level `"phase": "prompt-pr"`. Both files pair with `user_stories/<story>.md` and contribute to the same Story union.
+3. **Verify the full Story union in Prompt Space:** Run `pdd lint --diff origin/main --fail-on-warning` and `pdd test --affected --base origin/main` (or preview offline with `pdd test --affected --base origin/main --files`). Any touched companion expands to the full Story union so baseline negative probes stay enforced alongside delta checks; `pdd lint` warns with `dropped-negative-probes` if a `product/map.md` or `product/plan.md` selector, single-file delta selection, or diff drops baseline negative probes.
+4. **Replay baseline scenarios in native CI:** Run `pdd test --target code --skip-prompt-delta` (or `pdd test --target code --affected --base origin/main --skip-prompt-delta`). `--skip-prompt-delta` skips `"phase": "prompt-pr"` companions without failing Story coverage and records them under `skipped_prompt_delta` until Code Space lands and removes `"phase": "prompt-pr"`.
+5. **Split oversized scenarios instead of dropping assertions:** When a scenario grows past 15 steps, split it into companion `<slug>.<variant>.json` files within the Story union rather than deferring Prompt-Space assertions or negative probes to Code Space.
+
 ## Where skills live
 
 `pdd setup` installs the `/pdd` and `/autopilot` skills globally into user skill folders without touching repository files:

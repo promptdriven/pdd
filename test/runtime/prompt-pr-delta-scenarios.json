@@ -1,0 +1,192 @@
+{
+  "entry_path": "prompts/cli/scenario-compile.prompt.md",
+  "steps": [
+    {
+      "id": "compile-prompt-pr-phase",
+      "op": "compileScenario",
+      "input": {
+        "path": "tests/vault.delta.json",
+        "storyPath": "user_stories/vault.md",
+        "storySource": "# Vault access\n\nAs an operator, I want safe previews, so that secret paths stay blocked.\n\n## Acceptance criteria\n\n1. **read-file** Reading a normal file returns its text.\n2. **reject-traversal** Reading a traversal path returns `path_traversal` and performs zero writes.\n3. **preview-v2** Requesting a v2 preview returns `v2`.\n",
+        "doc": {
+          "phase": "prompt-pr",
+          "entry_path": "prompts/vault.prompt.md",
+          "steps": [
+            {
+              "id": "preview",
+              "op": "preview",
+              "input": { "path": "notes.md", "version": 2 },
+              "checks": {
+                "preview-v2": [["result", "/version", "=", "v2"]]
+              }
+            }
+          ]
+        }
+      },
+      "checks": {
+        "phase-prompt-pr": [
+          ["result", "/refusal", "=", null],
+          ["result", "/doc/phase", "=", "prompt-pr"]
+        ]
+      }
+    },
+    {
+      "id": "reject-bad-phase",
+      "op": "compileScenario",
+      "input": {
+        "path": "tests/vault.bad.json",
+        "storyPath": "user_stories/vault.md",
+        "storySource": "# Vault access\n\nAs an operator, I want safe previews, so that secret paths stay blocked.\n\n## Acceptance criteria\n\n1. **read-file** Reading a normal file returns its text.\n",
+        "doc": {
+          "phase": "staging",
+          "entry_path": "prompts/vault.prompt.md",
+          "steps": [
+            {
+              "id": "read",
+              "op": "read",
+              "input": { "path": "notes.md" },
+              "checks": {
+                "read-file": [["result", "/ok", "=", true]]
+              }
+            }
+          ]
+        }
+      },
+      "checks": {
+        "reject-invalid-phase": [
+          ["result", "/refusal/code", "=", "invalid-document"]
+        ]
+      }
+    },
+    {
+      "id": "plan-story-union",
+      "entry_path": "prompts/cli/story-test-plan.prompt.md",
+      "op": "plan",
+      "input": {
+        "snapshot": {
+          "stories": {
+            "user_stories/vault.md": "# Vault access\n\nAs an operator, I want safe previews, so that secret paths stay blocked.\n\n## Acceptance criteria\n\n1. **read-file** Reading a normal file returns its text.\n2. **reject-traversal** Reading a traversal path returns `path_traversal` and performs zero writes.\n3. **preview-v2** Requesting a v2 preview returns `v2`.\n"
+          },
+          "scenarios": {
+            "tests/vault.json": {
+              "entry_path": "prompts/vault.prompt.md",
+              "steps": [
+                {
+                  "id": "read-ok",
+                  "op": "read",
+                  "input": { "path": "notes.md" },
+                  "checks": {
+                    "read-file": [["result", "/text", "=", "hello"]]
+                  }
+                },
+                {
+                  "id": "deny-traversal",
+                  "op": "read",
+                  "input": { "path": "../secret" },
+                  "error": "path_traversal",
+                  "checks": {
+                    "reject-traversal": [
+                      ["error", "/code", "=", "path_traversal"],
+                      ["calls", "fs.write", "=", 0]
+                    ]
+                  }
+                }
+              ]
+            },
+            "tests/vault.delta.json": {
+              "phase": "prompt-pr",
+              "entry_path": "prompts/vault.prompt.md",
+              "steps": [
+                {
+                  "id": "preview",
+                  "op": "preview",
+                  "input": { "path": "notes.md", "version": 2 },
+                  "checks": {
+                    "preview-v2": [["result", "/version", "=", "v2"]]
+                  }
+                }
+              ]
+            }
+          },
+          "prompts": {
+            "prompts/vault.prompt.md": "# Vault\n\n### `read`\n\nReads a file or returns `path_traversal`.\n\n### `preview`\n\nReturns v2 preview.\n"
+          }
+        },
+        "selection": ["tests/vault.json", "tests/vault.delta.json"],
+        "options": {}
+      },
+      "checks": {
+        "story-union-coverage": [
+          ["result", "/stories/0/members", "=", ["tests/vault.delta.json", "tests/vault.json"]],
+          ["result", "/stories/0/covered", "=", ["read-file", "reject-traversal", "preview-v2"]],
+          ["result", "/stories/0/uncovered", "=", []],
+          ["result", "/findings", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "narrow-delta-drops-negative-probes",
+      "entry_path": "prompts/cli/story-test-plan.prompt.md",
+      "op": "plan",
+      "input": {
+        "snapshot": {
+          "stories": {
+            "user_stories/vault.md": "# Vault access\n\nAs an operator, I want safe previews, so that secret paths stay blocked.\n\n## Acceptance criteria\n\n1. **read-file** Reading a normal file returns its text.\n2. **reject-traversal** Reading a traversal path returns `path_traversal` and performs zero writes.\n3. **preview-v2** Requesting a v2 preview returns `v2`.\n"
+          },
+          "scenarios": {
+            "tests/vault.json": {
+              "entry_path": "prompts/vault.prompt.md",
+              "steps": [
+                {
+                  "id": "read-ok",
+                  "op": "read",
+                  "input": { "path": "notes.md" },
+                  "checks": {
+                    "read-file": [["result", "/text", "=", "hello"]]
+                  }
+                },
+                {
+                  "id": "deny-traversal",
+                  "op": "read",
+                  "input": { "path": "../secret" },
+                  "error": "path_traversal",
+                  "checks": {
+                    "reject-traversal": [
+                      ["error", "/code", "=", "path_traversal"],
+                      ["calls", "fs.write", "=", 0]
+                    ]
+                  }
+                }
+              ]
+            },
+            "tests/vault.delta.json": {
+              "phase": "prompt-pr",
+              "entry_path": "prompts/vault.prompt.md",
+              "steps": [
+                {
+                  "id": "preview",
+                  "op": "preview",
+                  "input": { "path": "notes.md", "version": 2 },
+                  "checks": {
+                    "preview-v2": [["result", "/version", "=", "v2"]]
+                  }
+                }
+              ]
+            }
+          },
+          "prompts": {
+            "prompts/vault.prompt.md": "# Vault\n\n### `read`\n\nReads a file or returns `path_traversal`.\n\n### `preview`\n\nReturns v2 preview.\n"
+          }
+        },
+        "selection": ["tests/vault.delta.json"],
+        "options": {}
+      },
+      "checks": {
+        "retain-negative-probes": [
+          ["result", "/stories/0/dropped_negative_probes/0/scenario_path", "=", "tests/vault.json"],
+          ["result", "/stories/0/dropped_negative_probes/0/criteria", "=", ["reject-traversal"]]
+        ]
+      }
+    }
+  ]
+}

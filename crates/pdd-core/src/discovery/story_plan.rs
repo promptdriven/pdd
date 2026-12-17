@@ -6,7 +6,10 @@ use crate::scenario::exact_json::{
     parse_exact_json, parse_scenario_exact_json, stringify_scenario_exact_json, ExactJson,
     ExactValue,
 };
-use crate::scenario::{criterion_name, extract_story_criteria};
+use crate::scenario::{
+    criterion_name, extract_negative_probes, extract_story_criteria, negative_probe_criteria,
+    negative_probe_steps, strip_wire_phase, NegativeProbe, ScenarioPhase,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -22,10 +25,12 @@ pub struct PlanOptions {
 pub struct PlannedFile<'a> {
     pub test: &'a MatchedTest,
     pub selected: bool,
+    pub phase: ScenarioPhase,
     pub inspection: StreamedTestInspection,
     pub authored: Option<String>,
     pub compiled: Option<String>,
     pub names_by_id: BTreeMap<String, String>,
+    pub negative_probes: Vec<NegativeProbe>,
 }
 
 impl PlannedFile<'_> {
@@ -38,12 +43,21 @@ impl PlannedFile<'_> {
         let path = self.test.story_path()?;
         let wire =
             crate::scenario::bind_legacy_wire_ids(text, path).unwrap_or_else(|| text.to_string());
+        let wire = strip_wire_phase(&wire).unwrap_or(wire);
         scope_wire_document(&wire).or(Some(wire))
     }
 
     pub fn legacy(&self) -> bool {
         self.inspection.legacy
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DroppedNegativeProbeSource {
+    pub scenario_path: String,
+    pub phase: ScenarioPhase,
+    pub step_ids: Vec<String>,
+    pub criteria: Vec<String>,
 }
 
 fn scope_wire_document(wire: &str) -> Option<String> {
@@ -152,6 +166,56 @@ impl StoryPlan<'_> {
             .as_ref()?
             .missing_exact(story)
     }
+
+    pub fn has_selected_prompt_pr(&self, story: &str) -> bool {
+        self.stories.get(story).is_some_and(|planned| {
+            planned.members.iter().any(|member| {
+                let file = &self.files[member];
+                file.selected && file.phase.is_prompt_pr()
+            })
+        })
+    }
+
+    /// Return unselected baseline siblings for `story` that carry negative probes
+    /// not already negatively probed by any selected companion.
+    pub fn dropped_negative_probes(&self, story: &str) -> Vec<DroppedNegativeProbeSource> {
+        let Some(planned) = self.stories.get(story) else {
+            return Vec::new();
+        };
+        let mut selected_probed_criteria = BTreeSet::new();
+        for member in &planned.members {
+            let file = &self.files[member];
+            if file.selected {
+                selected_probed_criteria.extend(negative_probe_criteria(&file.negative_probes));
+            }
+        }
+        let mut dropped = Vec::new();
+        for member in &planned.members {
+            let file = &self.files[member];
+            if file.selected || file.phase.is_prompt_pr() || file.negative_probes.is_empty() {
+                continue;
+            }
+            let sibling_criteria = negative_probe_criteria(&file.negative_probes);
+            let missing_criteria: Vec<String> = sibling_criteria
+                .into_iter()
+                .filter(|name| !selected_probed_criteria.contains(name))
+                .collect();
+            let step_ids: Vec<String> = negative_probe_steps(&file.negative_probes)
+                .into_iter()
+                .collect();
+            if !missing_criteria.is_empty()
+                || (selected_probed_criteria.is_empty() && !step_ids.is_empty())
+            {
+                dropped.push(DroppedNegativeProbeSource {
+                    scenario_path: member.clone(),
+                    phase: file.phase,
+                    step_ids,
+                    criteria: missing_criteria,
+                });
+            }
+        }
+        dropped
+    }
 }
 
 /// Read the selected work and its local siblings using the same discovery
@@ -241,13 +305,16 @@ fn plan_with_preflight<'a>(
             .documents
             .take()
             .map_or((None, None), |(raw, compiled)| (Some(raw), Some(compiled)));
+        let phase = inspection.phase();
         let mut file = PlannedFile {
             test,
             selected: is_selected,
+            phase,
             inspection,
             authored,
             compiled,
             names_by_id: BTreeMap::new(),
+            negative_probes: Vec::new(),
         };
         let source = story_path
             .and_then(|path| cache.get(path))
@@ -278,6 +345,13 @@ fn plan_with_preflight<'a>(
                     }
                 }
             }
+        }
+        if let Some(doc_val) = file
+            .compiled
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        {
+            file.negative_probes = extract_negative_probes(&doc_val, &file.names_by_id);
         }
         output.files.insert(test.path().to_string(), file);
     }
@@ -507,6 +581,141 @@ mod tests {
         assert_eq!(
             scoped["steps"][0]["simulation_overrides"][0]["criterion_id"],
             ids[1]
+        );
+    }
+
+    #[test]
+    fn phase_prompt_pr_validates_strips_from_wire_and_detects_dropped_negative_probes() {
+        use crate::discovery::discover_project_with_files;
+        use crate::discovery::markdown_refs::story_complexity_warning_line;
+        use crate::scenario::{compile_scenario_text, ScenarioPhase};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("prompts")).unwrap();
+        std::fs::create_dir_all(root.join("user_stories")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+
+        let prompt = "# Vault\n\n### `read`\n\nReads a file or returns `path_traversal`.\n\n### `preview`\n\nReturns v2 preview.\n";
+        let story = "# Vault access\n\nAs an operator, I want safe previews, so that secret paths stay blocked.\n\n## Acceptance criteria\n\n1. **read-file** Reading a normal file returns hello.\n2. **reject-traversal** Reading a traversal path returns path_traversal and performs zero writes.\n3. **preview-v2** Requesting a v2 preview returns v2.\n";
+        let baseline = r#"{
+  "entry_path": "prompts/vault.prompt.md",
+  "steps": [
+    {
+      "id": "read-ok",
+      "op": "read",
+      "input": {"path": "notes.md"},
+      "checks": {"read-file": [["result", "/text", "=", "hello"]]}
+    },
+    {
+      "id": "deny-traversal",
+      "op": "read",
+      "input": {"path": "../secret"},
+      "error": "path_traversal",
+      "checks": {
+        "reject-traversal": [
+          ["error", "/code", "=", "path_traversal"],
+          ["calls", "fs.write", "=", 0]
+        ]
+      }
+    }
+  ]
+}"#;
+        let delta = r#"{
+  "phase": "prompt-pr",
+  "entry_path": "prompts/vault.prompt.md",
+  "steps": [
+    {
+      "id": "preview-v2-step",
+      "op": "preview",
+      "input": {"path": "notes.md", "version": 2},
+      "checks": {"preview-v2": [["result", "/version", "=", "v2"]]}
+    }
+  ]
+}"#;
+        std::fs::write(root.join("prompts/vault.prompt.md"), prompt).unwrap();
+        std::fs::write(root.join("user_stories/vault.md"), story).unwrap();
+        std::fs::write(root.join("tests/vault.json"), baseline).unwrap();
+        std::fs::write(root.join("tests/vault.delta.json"), delta).unwrap();
+
+        // Invalid phase is refused offline.
+        let bad = compile_scenario_text(
+            r#"{"phase":"staging","entry_path":"prompts/vault.prompt.md","steps":[{"id":"s1","op":"read","input":{},"checks":{"read-file":[["result","/ok","=",true]]}}]}"#,
+            "tests/vault.bad.json",
+            Some("user_stories/vault.md"),
+            Some(story),
+        )
+        .unwrap();
+        assert_eq!(bad.refusal().unwrap().code(), "invalid-document");
+        assert_eq!(bad.refusal().unwrap().section(), "phase");
+
+        let files = vec![
+            "prompts/vault.prompt.md".to_string(),
+            "user_stories/vault.md".to_string(),
+            "tests/vault.json".to_string(),
+            "tests/vault.delta.json".to_string(),
+        ];
+        let found = discover_project_with_files(root, Some(&files), true).unwrap();
+
+        // Full Story union has zero dropped negative probes and strips "phase" from wire payload.
+        let all_selected: Vec<_> = found.tests().iter().collect();
+        let union_plan = plan(
+            &found,
+            &all_selected,
+            PlanOptions {
+                include_documents: true,
+                explicit_file: false,
+            },
+        );
+        assert!(union_plan
+            .coverage_problem("user_stories/vault.md")
+            .is_none());
+        assert!(union_plan
+            .dropped_negative_probes("user_stories/vault.md")
+            .is_empty());
+        let delta_file = &union_plan.files["tests/vault.delta.json"];
+        assert_eq!(delta_file.phase, ScenarioPhase::PromptPr);
+        let wire: Value = serde_json::from_str(&delta_file.hosted_document().unwrap()).unwrap();
+        assert!(
+            wire.get("phase").is_none(),
+            "hosted wire payload must strip local-only phase key: {wire}"
+        );
+
+        // Selecting ONLY the prompt-pr delta surfaces the omitted baseline negative probes.
+        let delta_only: Vec<_> = found
+            .tests()
+            .iter()
+            .filter(|t| t.path() == "tests/vault.delta.json")
+            .collect();
+        let narrow_plan = plan(
+            &found,
+            &delta_only,
+            PlanOptions {
+                include_documents: true,
+                explicit_file: true,
+            },
+        );
+        assert!(narrow_plan.has_selected_prompt_pr("user_stories/vault.md"));
+        let dropped = narrow_plan.dropped_negative_probes("user_stories/vault.md");
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].scenario_path, "tests/vault.json");
+        assert_eq!(dropped[0].criteria, vec!["reject-traversal"]);
+        assert_eq!(dropped[0].step_ids, vec!["deny-traversal"]);
+
+        // Oversized Story warning teaches companion-split anti-deferral guidance.
+        let big_steps: Vec<Value> = (1..=16)
+            .map(|i| json!({"step_id": format!("s{i}")}))
+            .collect();
+        let warn = story_complexity_warning_line(
+            "tests/vault.json",
+            Some("user_stories/vault.md"),
+            &json!({"steps": big_steps}),
+            50,
+        )
+        .unwrap();
+        assert!(
+            warn.contains("companion scenario files") && warn.contains("rather than dropping"),
+            "oversized warning must teach companion split instead of deferral: {warn}"
         );
     }
 }

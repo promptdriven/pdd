@@ -24,7 +24,7 @@ use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EX
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
 use pdd_runtime::{
     is_valid_uuid, plan_headless_call, run_blind_build, run_call, run_check, run_check_ext,
-    run_compiled_test_with_verbose, run_request_mode, run_target_both, run_try_ext,
+    run_compiled_test_with_options, run_request_mode, run_target_both, run_try_ext,
     BlindBuildOptions, CallRequest, CheckOptions, CheckOptionsExt, HeadlessCallPlanRequest,
     LiveLocalOptions, ServeOptions, TargetBothOptions, TryOptions, TryOptionsExt,
     LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED, STEP_MODE_UNSUPPORTED,
@@ -59,6 +59,7 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--full-page",
     "--target",
     "--ports",
+    "--skip-prompt-delta",
     "--blind-build",
     "--builds",
     "--resume",
@@ -71,6 +72,7 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
     "--target",
     "--ports",
+    "--skip-prompt-delta",
     "--blind-build",
     "--builds",
     "--agent",
@@ -588,6 +590,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             "--cache-clear",
             "--affected",
             "--base",
+            "--skip-prompt-delta",
             "--journeys",
             "--read",
             "--retry",
@@ -618,9 +621,11 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         }
     }
 
+    let is_affected = has_flag(&plan.options, "--affected");
     let explicit_base = opt_str(&plan.options, "--base");
+    let skip_prompt_delta = has_flag(&plan.options, "--skip-prompt-delta");
     if explicit_base.is_some()
-        && (!has_flag(&plan.options, "--affected")
+        && (!is_affected
             || [
                 "--read",
                 "--retry",
@@ -632,6 +637,14 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             .any(|flag| plan.options.contains_key(*flag)))
     {
         write_stderr_safe("Use --base only with a new pdd test --affected selection.\n");
+        return 2;
+    }
+    let skip_delta_allowed = opt_str(&plan.options, "--target") == Some("code")
+        || (is_affected && has_flag(&plan.options, "--files"));
+    if skip_prompt_delta && !skip_delta_allowed {
+        write_stderr_safe(
+            "--skip-prompt-delta is only supported with pdd test --target code or pdd test --affected --files; Prompt Space verifies baseline and prompt-pr scenarios together.\n",
+        );
         return 2;
     }
 
@@ -799,22 +812,86 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     }
 
     if opt_str(&plan.options, "--target") == Some("code") {
-        let disallowed = plan
-            .options
-            .keys()
-            .any(|k| !matches!(k.as_str(), "--target" | "--json" | "--verbose" | "--ports"));
+        let disallowed = plan.options.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "--target"
+                    | "--json"
+                    | "--verbose"
+                    | "--ports"
+                    | "--skip-prompt-delta"
+                    | "--affected"
+                    | "--base"
+            )
+        });
         if disallowed {
             write_stderr_safe(
-                "pdd test --target code accepts only --json, --verbose and Story selections.\n",
+                "pdd test --target code accepts only --json, --verbose, --skip-prompt-delta, --affected [--base REF], and Story selections.\n",
             );
             return 2;
         }
-        return run_compiled_test_with_verbose(
+        let code_operands = if is_affected {
+            if !plan.operands.is_empty() {
+                write_stderr_safe(
+                    "Do not pass explicit Story names with --affected on pdd test --target code.\n",
+                );
+                return 2;
+            }
+            let Some(root) = git_root(opts.cwd) else {
+                write_stderr_safe("pdd test --target code needs a Git repository.\nFix: run it inside your project, or run `git init`.\n");
+                return 2;
+            };
+            let real_root = fs::canonicalize(&root).unwrap_or(root);
+            let changed = if let Some(base_ref) = explicit_base {
+                match explicit_affected_anchor(&real_root, base_ref)
+                    .and_then(|anchor| collect_changed_files(&real_root, &anchor))
+                {
+                    Ok(changed) => changed,
+                    Err(message) => {
+                        write_stderr_safe(&format!("{message}\n"));
+                        return 2;
+                    }
+                }
+            } else {
+                let base_ref =
+                    resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
+                collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default()
+            };
+            let found = match discover_project(&real_root, true) {
+                Ok(f) => f,
+                Err(e) => {
+                    write_stderr_safe(&format!("{}\n", e.message()));
+                    return e.exit_code();
+                }
+            };
+            let selected =
+                select_tests_affected_by_paths(&real_root, &found, found.tests(), &changed);
+            if selected.is_empty() {
+                if has_flag(&plan.options, "--json") {
+                    let payload = serde_json::json!({
+                        "target": "code",
+                        "stories": [],
+                        "affected_tests": [],
+                        "skipped_prompt_delta": [],
+                        "ai_calls": 0,
+                    });
+                    let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+                } else {
+                    let _ = write_stdout_epipe_safe("No affected Story tests.\n");
+                }
+                return 0;
+            }
+            selected
+        } else {
+            plan.operands.clone()
+        };
+        return run_compiled_test_with_options(
             opts.cwd,
-            &plan.operands,
+            &code_operands,
             has_flag(&plan.options, "--json"),
             has_flag(&plan.options, "--verbose"),
             opt_str(&plan.options, "--ports"),
+            skip_prompt_delta,
             opts.env,
         );
     }
@@ -854,7 +931,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 2;
     }
 
-    if has_flag(&plan.options, "--affected") && has_flag(&plan.options, "--files") {
+    if is_affected && has_flag(&plan.options, "--files") {
         let Some(root) = git_root(opts.cwd) else {
             write_stderr_safe("No Git project root is available.\n");
             return 2;
@@ -930,8 +1007,22 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             }
             return e.exit_code();
         }
-        let selected_paths =
+        let all_selected_paths =
             select_tests_affected_by_paths(&real_root, &found, found.tests(), &changed);
+        let mut selected_paths: Vec<String> = Vec::new();
+        let mut skipped_prompt_delta: Vec<String> = Vec::new();
+        for tp in all_selected_paths {
+            let is_delta = found
+                .tests()
+                .iter()
+                .find(|mt| mt.path() == tp)
+                .is_some_and(|mt| mt.phase().is_prompt_pr());
+            if skip_prompt_delta && is_delta {
+                skipped_prompt_delta.push(tp);
+            } else {
+                selected_paths.push(tp);
+            }
+        }
         let mut affected_stories: Vec<String> = Vec::new();
         let mut seen_stories: BTreeSet<String> = BTreeSet::new();
         let mut target_lines: Vec<String> = Vec::new();
@@ -948,7 +1039,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             }
         }
         if has_flag(&plan.options, "--json") {
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "repo": real_root.to_string_lossy(),
                 "exit_code": 0,
                 "summary_line": format!("{} affected Story test(s). 0 AI calls.", selected_paths.len()),
@@ -958,6 +1049,9 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 "files": selected_paths,
                 "warnings": [],
             });
+            if skip_prompt_delta || !skipped_prompt_delta.is_empty() {
+                payload["skipped_prompt_delta"] = serde_json::json!(skipped_prompt_delta);
+            }
             let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
             return 0;
         }
@@ -969,6 +1063,13 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 out.push_str(&line);
                 out.push('\n');
             }
+        }
+        if !skipped_prompt_delta.is_empty() {
+            out.push_str(&format!(
+                "  Skipped {} prompt-pr delta scenario(s): {}\n",
+                skipped_prompt_delta.len(),
+                skipped_prompt_delta.join(", ")
+            ));
         }
         let _ = write_stdout_epipe_safe(&out);
         return 0;
@@ -1177,7 +1278,7 @@ fn select_tests_affected_by_paths(
         }
     }
 
-    candidates
+    let direct_hits: Vec<&MatchedTest> = candidates
         .iter()
         .filter(|test| {
             let direct_hit = changed_set.contains(test.path())
@@ -1194,6 +1295,23 @@ fn select_tests_affected_by_paths(
                     })
             });
             direct_hit || prompt_hit
+        })
+        .collect();
+    // Expand any directly-hit companion scenario to its full Story union so
+    // baseline negative probes in sibling files are never silently dropped.
+    let affected_stories: HashSet<&str> = direct_hits
+        .iter()
+        .filter_map(|test| test.story_path())
+        .collect();
+    let direct_paths: HashSet<&str> = direct_hits.iter().map(|test| test.path()).collect();
+
+    candidates
+        .iter()
+        .filter(|test| {
+            direct_paths.contains(test.path())
+                || test
+                    .story_path()
+                    .is_some_and(|sp| affected_stories.contains(sp))
         })
         .map(|t| t.path().to_string())
         .collect()

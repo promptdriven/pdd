@@ -23,4 +23,7 @@ pub use bridge::{
 };
 pub use compiled_test::blind_build::{run_blind_build, BlindBuildOptions};
 pub use compiled_test::target_both::{run_target_both, TargetBothOptions};
-pub use compiled_test::{run_compiled_test, run_compiled_test_ext, run_compiled_test_with_verbose};
+pub use compiled_test::{
+    run_compiled_test, run_compiled_test_ext, run_compiled_test_with_options,
+    run_compiled_test_with_verbose,
+};

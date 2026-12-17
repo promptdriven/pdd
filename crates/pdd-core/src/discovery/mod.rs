@@ -281,12 +281,19 @@ impl MatchedTest {
         }
         self.loaded_state().story_source.as_deref()
     }
+
+    pub fn phase(&self) -> crate::scenario::ScenarioPhase {
+        self.doc()
+            .map(crate::scenario::scenario_phase_from_doc)
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct StreamedTestInspection {
     patch_warnings: Vec<PatchNullWarning>,
     legacy: bool,
+    phase: crate::scenario::ScenarioPhase,
     documents: Option<(String, String)>,
     entry_paths: Vec<String>,
     refusals: Vec<PreflightProblem>,
@@ -295,6 +302,10 @@ pub struct StreamedTestInspection {
 }
 
 impl StreamedTestInspection {
+    pub fn phase(&self) -> crate::scenario::ScenarioPhase {
+        self.phase
+    }
+
     pub fn entry_paths(&self) -> &[String] {
         &self.entry_paths
     }
@@ -458,6 +469,7 @@ impl DiscoveredProject {
             return StreamedTestInspection {
                 patch_warnings: Vec::new(),
                 legacy: false,
+                phase: crate::scenario::ScenarioPhase::Baseline,
                 documents: None,
                 entry_paths,
                 refusals,
@@ -514,10 +526,16 @@ impl DiscoveredProject {
         );
         let refusals = outcome.refusals;
         warnings.extend(outcome.warnings);
+        let phase = state
+            .doc
+            .as_ref()
+            .map(crate::scenario::scenario_phase_from_doc)
+            .unwrap_or_default();
         // `state` (and its parsed/compiled JSON DOM) is dropped immediately here.
         StreamedTestInspection {
             patch_warnings: state.short_warnings,
             legacy: state.legacy,
+            phase,
             documents: state.documents,
             entry_paths,
             refusals,

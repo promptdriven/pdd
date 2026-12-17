@@ -1221,6 +1221,7 @@ fn run_check_command(
                 if plan.migration_warning() {
                     write_err(&format!("Warning: {MIGRATION_WARNING}\n"));
                 }
+                scope::warn_dropped_negative_probes(&plan);
                 let problems: Vec<_> = plan
                     .files
                     .values()

@@ -47,6 +47,7 @@ pub struct CodeTestOptions {
     pub implementation_root: Option<PathBuf>,
     pub dry: bool,
     pub ports: Option<String>,
+    pub skip_prompt_delta: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -955,8 +956,16 @@ fn execute_code_test(
 
     let mut runs = Vec::new();
     let mut selected_owned = Vec::new();
+    let mut skipped_prompt_delta: Vec<String> = Vec::new();
 
     for test in selection.selected() {
+        let Some(file) = story_plan.files.get(test.path()) else {
+            continue;
+        };
+        if opts.skip_prompt_delta && file.phase.is_prompt_pr() {
+            skipped_prompt_delta.push(test.path().to_string());
+            continue;
+        }
         selected_owned.push(test.clone());
         let story = test
             .story_path()
@@ -964,9 +973,6 @@ fn execute_code_test(
             .unwrap_or_else(|| test.story().to_string());
         let steps_out = groups.entry(story.clone()).or_default();
 
-        let Some(file) = story_plan.files.get(test.path()) else {
-            continue;
-        };
         let Some(doc) = file.exact_document() else {
             let reason = file
                 .inspection
@@ -1210,9 +1216,24 @@ fn execute_code_test(
         }
     }
 
+    skipped_prompt_delta.sort();
     let (mut report, all_passed) =
         build_story_entries_report(commit.clone(), dirty, opts.ports.as_deref(), &groups);
     append_story_results(&mut report, &story_plan);
+    if opts.skip_prompt_delta || !skipped_prompt_delta.is_empty() {
+        if let ExactValue::Object(ref mut fields) = report {
+            fields.push((
+                "skipped_prompt_delta".to_string(),
+                ExactValue::Array(
+                    skipped_prompt_delta
+                        .iter()
+                        .cloned()
+                        .map(ExactValue::String)
+                        .collect(),
+                ),
+            ));
+        }
+    }
     let story_incomplete = story_plan.stories.iter().any(|(path, story)| {
         story
             .members
@@ -1224,29 +1245,32 @@ fn execute_code_test(
         .get("stories")
         .and_then(ExactValue::as_array)
         .unwrap_or(&[]);
-    let none_ran = !stories_arr.is_empty()
-        && stories_arr.iter().all(|row| {
-            let steps = row
-                .get("steps")
-                .and_then(ExactValue::as_array)
-                .unwrap_or(&[]);
-            !steps.is_empty()
-                && steps.iter().all(|step| {
-                    step.get("status").and_then(ExactValue::as_str) == Some("not run")
-                        && !step
-                            .get("checks")
-                            .and_then(ExactValue::as_array)
-                            .unwrap_or(&[])
-                            .iter()
-                            .any(|c| {
-                                matches!(
-                                    c.get("status").and_then(ExactValue::as_str),
-                                    Some("passed" | "failed")
-                                )
-                            })
-                })
-        });
-    let exit = if all_passed && !story_incomplete {
+    let all_skipped_delta =
+        opts.skip_prompt_delta && stories_arr.is_empty() && !skipped_prompt_delta.is_empty();
+    let none_ran = all_skipped_delta
+        || (!stories_arr.is_empty()
+            && stories_arr.iter().all(|row| {
+                let steps = row
+                    .get("steps")
+                    .and_then(ExactValue::as_array)
+                    .unwrap_or(&[]);
+                !steps.is_empty()
+                    && steps.iter().all(|step| {
+                        step.get("status").and_then(ExactValue::as_str) == Some("not run")
+                            && !step
+                                .get("checks")
+                                .and_then(ExactValue::as_array)
+                                .unwrap_or(&[])
+                                .iter()
+                                .any(|c| {
+                                    matches!(
+                                        c.get("status").and_then(ExactValue::as_str),
+                                        Some("passed" | "failed")
+                                    )
+                                })
+                    })
+            }));
+    let exit = if all_passed && !story_incomplete && !all_skipped_delta {
         0
     } else if none_ran {
         5
@@ -1328,11 +1352,24 @@ pub fn run_compiled_test_with_verbose(
     ports: Option<&str>,
     env: &BTreeMap<String, String>,
 ) -> i32 {
+    run_compiled_test_with_options(cwd, words, json, verbose, ports, false, env)
+}
+
+pub fn run_compiled_test_with_options(
+    cwd: &Path,
+    words: &[String],
+    json: bool,
+    verbose: bool,
+    ports: Option<&str>,
+    skip_prompt_delta: bool,
+    env: &BTreeMap<String, String>,
+) -> i32 {
     let exec = execute_code_test(
         cwd,
         words,
         &CodeTestOptions {
             ports: ports.map(String::from),
+            skip_prompt_delta,
             ..CodeTestOptions::default()
         },
         env,
@@ -1488,6 +1525,28 @@ pub fn run_compiled_test_with_verbose(
                 let _ = write_stdout_epipe_safe(&detail);
             }
         }
+        if let Some(skipped) = report
+            .get("skipped_prompt_delta")
+            .and_then(ExactValue::as_array)
+            .filter(|items| !items.is_empty())
+        {
+            let names: Vec<&str> = skipped.iter().filter_map(ExactValue::as_str).collect();
+            let _ = write_stdout_epipe_safe(&format!(
+                "Skipped {} prompt-pr delta scenario(s): {}\n",
+                names.len(),
+                names.join(", ")
+            ));
+            if exec.exit == 5
+                && report
+                    .get("stories")
+                    .and_then(ExactValue::as_array)
+                    .is_some_and(|rows| rows.is_empty())
+            {
+                let _ = write_stdout_epipe_safe(
+                    "No baseline scenarios to run after --skip-prompt-delta.\n",
+                );
+            }
+        }
         if any_not_run {
             let _ = write_stdout_epipe_safe(
                 "Hint: --target code is for stateless CLI prompts; use pdd prove or pdd test for UI/stateful Stories.\n",
@@ -1635,5 +1694,144 @@ mod tests {
             report_text.contains("Step simulation overrides are not supported."),
             "unexpected report: {report_text}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skip_prompt_delta_replays_baseline_and_exits_5_when_only_delta_selected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::create_dir_all(root.join("user_stories")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+
+        let cli_bin = root.join("bin/tool");
+        fs::write(
+            &cli_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"v1\" ]; then printf 'ok-v1\\n'; exit 0; fi\nprintf 'unknown\\n' >&2; exit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&cli_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            root.join("pdd.json"),
+            serde_json::json!({
+                "code": {
+                    "commands": {
+                        "prompts/tool.prompt.md": cli_bin.to_string_lossy()
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("prompts/tool.prompt.md"),
+            "# Tool\n\n## Commands\n\nEntry: `main({ argv, stdin? })`\n\n| Command | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `main` | `{ argv }` | `{ exit_code, stdout, stderr }` | — | — |\n\n### `main`\n\nHandles `v1` and staged `v2`.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("user_stories/tool.md"),
+            "# Tool CLI\n\nAs an operator, I want v1 preserved while v2 is staged in Prompt Space.\n\n## Acceptance criteria\n\n1. **v1-ok** `tool v1` prints ok-v1 and exits 0.\n2. **v1-bad** `tool bad` exits 1.\n3. **v2-staged** `tool v2` prints ok-v2 and exits 0.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/tool.json"),
+            r#"{
+  "entry_path": "prompts/tool.prompt.md",
+  "steps": [
+    {
+      "id": "run-v1",
+      "op": "main",
+      "input": {"argv": ["v1"]},
+      "checks": {
+        "v1-ok": [["result", "/exit_code", "=", 0], ["result", "/stdout", "=", "ok-v1\n"]]
+      }
+    },
+    {
+      "id": "run-bad",
+      "op": "main",
+      "input": {"argv": ["bad"]},
+      "checks": {
+        "v1-bad": [["result", "/exit_code", "=", 1]]
+      }
+    }
+  ]
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/tool.delta.json"),
+            r#"{
+  "phase": "prompt-pr",
+  "entry_path": "prompts/tool.prompt.md",
+  "steps": [
+    {
+      "id": "run-v2",
+      "op": "main",
+      "input": {"argv": ["v2"]},
+      "checks": {
+        "v2-staged": [["result", "/exit_code", "=", 0], ["result", "/stdout", "=", "ok-v2\n"]]
+      }
+    }
+  ]
+}
+"#,
+        )
+        .unwrap();
+
+        let env = BTreeMap::new();
+        // Without --skip-prompt-delta, the unimplemented v2 delta fails (exit 1).
+        let full_exec = execute_code_test(root, &[], &CodeTestOptions::default(), &env, false);
+        assert_eq!(full_exec.exit, 1);
+
+        // With --skip-prompt-delta, baseline runs and passes (exit 0) while skipping tool.delta.json.
+        let skip_exec = execute_code_test(
+            root,
+            &[],
+            &CodeTestOptions {
+                skip_prompt_delta: true,
+                ..CodeTestOptions::default()
+            },
+            &env,
+            false,
+        );
+        assert_eq!(skip_exec.exit, 0);
+        let report = skip_exec.report.unwrap();
+        let skipped = report
+            .get("skipped_prompt_delta")
+            .and_then(ExactValue::as_array)
+            .unwrap();
+        assert_eq!(
+            skipped
+                .iter()
+                .filter_map(ExactValue::as_str)
+                .collect::<Vec<_>>(),
+            vec!["tests/tool.delta.json"]
+        );
+
+        // Selecting ONLY the prompt-pr delta with --skip-prompt-delta exits 5.
+        let only_delta_exec = execute_code_test(
+            root,
+            &["tests/tool.delta.json".to_string()],
+            &CodeTestOptions {
+                skip_prompt_delta: true,
+                ..CodeTestOptions::default()
+            },
+            &env,
+            false,
+        );
+        assert_eq!(only_delta_exec.exit, 5);
     }
 }

@@ -1225,3 +1225,189 @@ fn no_repo_metadata_parses_across_test_run_shorthand_and_call() {
     let run_plan = parse_argv(&argv(&["prompts/a.prompt.md", "--no-repo-metadata"]), rt).unwrap();
     assert!(pdd_cli::dispatch::build_try_options(&run_plan).no_repo_metadata);
 }
+
+#[cfg(unix)]
+#[test]
+fn prompt_pr_delta_diff_story_union_and_skip_prompt_delta_cli_flow() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = sandbox();
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    fs::create_dir_all(root.join("prompts")).unwrap();
+    fs::create_dir_all(root.join("user_stories")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("bin")).unwrap();
+
+    let cli_bin = root.join("bin/vault-cli");
+    fs::write(
+        &cli_bin,
+        "#!/bin/sh\nif [ \"$1\" = \"read\" ]; then printf 'hello\\n'; exit 0; fi\nprintf 'denied\\n' >&2; exit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&cli_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        root.join("pdd.json"),
+        serde_json::json!({
+            "code": {
+                "commands": {
+                    "prompts/vault.prompt.md": cli_bin.to_string_lossy()
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("prompts/vault.prompt.md"),
+        "# Vault\n\n## Commands\n\nEntry: `main({ argv, stdin? })`\n\n| Command | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `main` | `{ argv }` | `{ exit_code, stdout, stderr }` | — | — |\n\n### `main`\n\nReads or refuses.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("user_stories/vault.md"),
+        "# Vault CLI\n\nAs an operator, I want safe reads, so that traversal fails.\n\n## Acceptance criteria\n\n1. **read-ok** `vault read` prints hello and exits 0.\n2. **deny-bad** `vault bad` exits 1.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/vault.json"),
+        r#"{
+  "entry_path": "prompts/vault.prompt.md",
+  "steps": [
+    {
+      "id": "read-ok",
+      "op": "main",
+      "input": {"argv": ["read"]},
+      "checks": {"read-ok": [["result", "/exit_code", "=", 0], ["result", "/stdout", "=", "hello\n"]]}
+    },
+    {
+      "id": "deny-bad",
+      "op": "main",
+      "input": {"argv": ["bad"]},
+      "checks": {"deny-bad": [["result", "/exit_code", "=", 1]]}
+    }
+  ]
+}
+"#,
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "baseline"]);
+
+    // Prompt PR adds ONLY a new criterion + prompt-pr delta file without touching tests/vault.json.
+    fs::write(
+        root.join("user_stories/vault.md"),
+        "# Vault CLI\n\nAs an operator, I want safe reads, so that traversal fails.\n\n## Acceptance criteria\n\n1. **read-ok** `vault read` prints hello and exits 0.\n2. **deny-bad** `vault bad` exits 1.\n3. **preview-v2** `vault v2` prints v2 and exits 0.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/vault.delta.json"),
+        r#"{
+  "phase": "prompt-pr",
+  "entry_path": "prompts/vault.prompt.md",
+  "steps": [
+    {
+      "id": "preview-v2",
+      "op": "main",
+      "input": {"argv": ["v2"]},
+      "checks": {"preview-v2": [["result", "/exit_code", "=", 0], ["result", "/stdout", "=", "v2\n"]]}
+    }
+  ]
+}
+"#,
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "prompt-pr delta"]);
+
+    // 1. `pdd test --affected --base HEAD~1 --files --json` expands to the full Story union (both baseline + delta).
+    let diff_files = pdd_in(
+        root,
+        sb.home.path(),
+        &[
+            "test",
+            "--affected",
+            "--base",
+            "HEAD~1",
+            "--files",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        diff_files.code, 0,
+        "{}{}",
+        diff_files.stdout, diff_files.stderr
+    );
+    let diff_doc: Value = serde_json::from_str(&diff_files.stdout).unwrap();
+    let affected = diff_doc["affected_tests"].as_array().unwrap();
+    assert!(
+        affected.contains(&serde_json::json!("tests/vault.json"))
+            && affected.contains(&serde_json::json!("tests/vault.delta.json")),
+        "affected selection must retain baseline sibling in Story union: {diff_doc}"
+    );
+
+    // 2. Adding `--skip-prompt-delta` keeps only baseline tests and records skipped_prompt_delta.
+    let diff_skip = pdd_in(
+        root,
+        sb.home.path(),
+        &[
+            "test",
+            "--affected",
+            "--base",
+            "HEAD~1",
+            "--files",
+            "--skip-prompt-delta",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        diff_skip.code, 0,
+        "{}{}",
+        diff_skip.stdout, diff_skip.stderr
+    );
+    let skip_doc: Value = serde_json::from_str(&diff_skip.stdout).unwrap();
+    assert_eq!(
+        skip_doc["affected_tests"],
+        serde_json::json!(["tests/vault.json"])
+    );
+    assert_eq!(
+        skip_doc["skipped_prompt_delta"],
+        serde_json::json!(["tests/vault.delta.json"])
+    );
+
+    // 3. `pdd test --target code --affected --base HEAD~1 --skip-prompt-delta --json` replays baseline and passes (exit 0).
+    let code_skip = pdd_in(
+        root,
+        sb.home.path(),
+        &[
+            "test",
+            "--target",
+            "code",
+            "--affected",
+            "--base",
+            "HEAD~1",
+            "--skip-prompt-delta",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        code_skip.code, 0,
+        "{}{}",
+        code_skip.stdout, code_skip.stderr
+    );
+    let code_doc: Value = serde_json::from_str(&code_skip.stdout).unwrap();
+    assert_eq!(
+        code_doc["skipped_prompt_delta"],
+        serde_json::json!(["tests/vault.delta.json"])
+    );
+
+    // 4. `--skip-prompt-delta` on hosted Prompt-Space `pdd test` fails closed with exit 2.
+    let bad_skip = pdd_in(root, sb.home.path(), &["test", "--skip-prompt-delta"]);
+    assert_eq!(bad_skip.code, 2, "{}{}", bad_skip.stdout, bad_skip.stderr);
+    assert!(
+        bad_skip.stderr.contains("--skip-prompt-delta"),
+        "{}",
+        bad_skip.stderr
+    );
+}

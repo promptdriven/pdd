@@ -6,6 +6,12 @@ pub mod exact_json;
 mod html_selector;
 pub use html_selector::validate_html_selector;
 mod macros;
+pub mod phase;
+pub use phase::{
+    extract_negative_probes, map_criterion_names, negative_probe_criteria, negative_probe_steps,
+    scenario_phase_from_doc, strip_wire_phase, validate_phase_value, NegativeProbe,
+    NegativeProbeKind, ScenarioPhase, PHASE_BASELINE, PHASE_PROMPT_PR,
+};
 pub mod simulation;
 pub(crate) mod story_criteria;
 
@@ -56,6 +62,7 @@ const ALLOWED_TOP_KEYS: &[&str] = &[
     "prompt_mappings",
     "seeds",
     "entry_path",
+    "phase",
 ];
 
 const ALLOWED_STEP_KEYS: &[&str] = &[
@@ -906,6 +913,12 @@ pub(crate) fn compile_scenario_exact(
             None,
         );
         return (doc.clone(), false, Some(refusal), Vec::new());
+    }
+    if let Some(phase_val) = doc.get("phase") {
+        if let Err(msg) = phase::validate_phase_exact(phase_val) {
+            let refusal = ScenarioRefusal::new("invalid-document", "phase", msg, None, None);
+            return (doc.clone(), false, Some(refusal), Vec::new());
+        }
     }
     if !is_short_scenario_doc_exact(doc, raw_has_dollar) {
         if doc.get("schema_version").and_then(ExactJson::as_str) == Some(V1_SCENARIO_SCHEMA)

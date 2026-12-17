@@ -1,5 +1,6 @@
 // Prompt: prompts/cli/runtime-upload-scope.prompt.md
 
+use pdd_core::discovery::story_plan::StoryPlan;
 use pdd_core::runtime_scope::{
     check_regular_no_symlink, load_runtime_upload_policy, RuntimeScopeError, RuntimeUploadPolicy,
 };
@@ -179,4 +180,39 @@ pub(crate) fn validate_explicit_words_against_runtime_policy(
         }
     }
     Ok(())
+}
+
+pub(crate) fn warn_dropped_negative_probes(plan: &StoryPlan<'_>) {
+    for (story_path, planned) in &plan.stories {
+        if !plan.has_selected_prompt_pr(story_path) {
+            continue;
+        }
+        let dropped = plan.dropped_negative_probes(story_path);
+        if dropped.is_empty() {
+            continue;
+        }
+        let selected_delta = planned
+            .members
+            .iter()
+            .find(|m| {
+                let f = &plan.files[*m];
+                f.selected && f.phase.is_prompt_pr()
+            })
+            .map(String::as_str)
+            .unwrap_or(story_path.as_str());
+        let summary: Vec<String> = dropped
+            .iter()
+            .map(|src| {
+                if !src.criteria.is_empty() {
+                    format!("{} [{}]", src.scenario_path, src.criteria.join(", "))
+                } else {
+                    format!("{} [{}]", src.scenario_path, src.step_ids.join(", "))
+                }
+            })
+            .collect();
+        write_scope_err(&format!(
+            "Warning: selecting prompt-pr companion {selected_delta} alone omits baseline negative probes for {story_path}: {}. Run `pdd test {story_path}` to verify the full Story union.\n",
+            summary.join("; ")
+        ));
+    }
 }

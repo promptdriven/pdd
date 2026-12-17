@@ -4,6 +4,7 @@ pub mod boundary_rules;
 pub mod config;
 pub mod diff_spotlight;
 mod native_artifact;
+pub(crate) mod negative_probes;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
 pub mod scope;

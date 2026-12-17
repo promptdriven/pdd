@@ -18,8 +18,8 @@ Developers need fast offline proof that real compiled code satisfies the same St
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `execute_code_test_report` | `{ root: text, words: text[], implementation_root?, dry: bool, ports: "sim" \| "real" }` | `{ exit: int, report, runs, error? }` | `git_required`, `selection_error` | `story-test-plan.plan`, `story-test-plan.summarize`, `code-binding.resolve_code_binding`, `code-checks.evaluate_code_check`, `code-transports.run_cli_step`, `code-transports.create_http_session`, `code-transports.create_mcp_session` |
-| `run_compiled_test` | `{ root: text, words: text[], json: bool, verbose: bool, ports: "sim" \| "real" }` | `{ exit_code: int }` | `git_required`, `selection_error` | `execute_code_test_report`, `fs.write` |
+| `execute_code_test_report` | `{ root: text, words: text[], implementation_root?, dry: bool, ports: "sim" \| "real", skip_prompt_delta?: bool }` | `{ exit: int, report, runs, error? }` | `git_required`, `selection_error` | `story-test-plan.plan`, `story-test-plan.summarize`, `code-binding.resolve_code_binding`, `code-checks.evaluate_code_check`, `code-transports.run_cli_step`, `code-transports.create_http_session`, `code-transports.create_mcp_session` |
+| `run_compiled_test` | `{ root: text, words: text[], json: bool, verbose: bool, ports: "sim" \| "real", skip_prompt_delta?: bool }` | `{ exit_code: int }` | `git_required`, `selection_error` | `execute_code_test_report`, `fs.write` |
 
 ## External ports
 
@@ -69,6 +69,7 @@ For example: Maya runs `pdd test --target code` in default `sim` mode on a Story
 Runs selected scenarios in memory and returns `{ exit, report, runs, error? }` without printing or writing files, so `target-both` and `blind-build` can compare exact-integer results. **Preflight runs in one batched pass across selected scenarios, and every HTTP or MCP server started for a scenario is always closed when that scenario finishes.**
 
 - Executes only the selected scenarios in the shared plan. The plan reads sibling definitions for Story coverage. The shared summary reports results by criterion name. A passing file can exit `0` with a partial Story when the Story has full planned coverage. `kind: native-only` targets and malformed or stale scenarios stay honestly `not run`.
+- When `skip_prompt_delta` is `true` (`--skip-prompt-delta`), skips selected scenarios declaring `"phase": "prompt-pr"` without failing Story coverage so brownfield native CI can replay baseline scenarios against unchanged code. Reports skipped paths in `skipped_prompt_delta` and text output, omits `code` verification records for Stories with skipped delta companions, and exits `5` only if zero baseline scenarios remain to run.
 - Resolves `cli`, `http`, `mcp`, and `door` bindings through `resolve_code_binding` (`shell: false`). A `door` binding stays honestly `not run` until a door kernel runtime is attached.
 - Resolves nested `$step_result` references from earlier passing steps and reuses one HTTP or MCP session per `(binding, cwd)` inside each scenario.
 - Populates `runs` with every runnable `cli` and `http` step.

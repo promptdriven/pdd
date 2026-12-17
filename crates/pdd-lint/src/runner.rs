@@ -2,6 +2,10 @@
 
 use crate::exit_status::lint_exit_status;
 use crate::rules::diff_spotlight::{run_diff_spotlight_with_options, DiffSpotlightResult};
+use crate::rules::negative_probes::{
+    collect_diff_dropped_negative_probe_findings, collect_product_doc_selector_swap_findings,
+    collect_single_file_delta_probe_findings,
+};
 use crate::rules::scenario_compile_lint::collect_planned_scenario_findings;
 use crate::rules::scope::{is_fixture_dir, resolve_lint_scope, LintScope, LintScopeRequest};
 use crate::rules::{
@@ -492,12 +496,14 @@ fn run_lint(
     let single_scenario_target = !is_diff_requested
         && matches!(req.words, [word] if word.ends_with(".json"))
         && scope.direct_files().len() == 1;
+    let diff_base_sha = diff_result.as_ref().and_then(|d| d.base_sha());
     if let Err(error) = apply_runtime_findings(
         &root,
         &effective_files,
         &scope,
         &project,
         single_scenario_target,
+        diff_base_sha,
         &mut problems,
         &mut warnings,
         &mut findings,
@@ -575,6 +581,7 @@ fn runtime_findings(
     scope: &LintScope,
     project: &ProjectLintResult,
     single_scenario_target: bool,
+    diff_base_sha: Option<&str>,
 ) -> Result<Vec<LintFinding>, WorkspaceError> {
     let include_fixtures = scope.direct_files().iter().any(|path| is_fixture_dir(path));
     let found = discover_project_for_lint(root, files, !include_fixtures)?;
@@ -813,6 +820,47 @@ fn runtime_findings(
             ));
         }
     }
+    let probe_raw = collect_single_file_delta_probe_findings(&story_plan, single_scenario_target)
+        .into_iter()
+        .chain(collect_product_doc_selector_swap_findings(
+            root,
+            files,
+            scope,
+            &found,
+            &story_plan,
+        ))
+        .chain(collect_diff_dropped_negative_probe_findings(
+            root,
+            diff_base_sha,
+            &story_plan,
+        ));
+    for finding in probe_raw {
+        if project.ignores_path(finding.file_path()) {
+            continue;
+        }
+        let Some(severity) = finding_severity(project, finding.code(), finding.default_severity())
+        else {
+            continue;
+        };
+        let spec = DiagnosticSpec {
+            category: finding.category(),
+            file_path: finding.file_path(),
+            line: finding.line(),
+            code: finding.code(),
+            detail: finding.detail(),
+            fix: finding.fix(),
+            rerun: finding.rerun(),
+        };
+        findings.push(LintFinding::new(
+            spec.file_path,
+            spec.line,
+            spec.code,
+            spec.category,
+            severity,
+            spec.detail,
+            format_diagnostic_line(&spec, severity),
+        ));
+    }
     Ok(findings)
 }
 
@@ -874,12 +922,16 @@ pub fn run_offline_lint_gate(
     let mut findings = project.findings().to_vec();
     let untrusted_config_overrides = project.untrusted_config_overrides().to_vec();
 
+    let resolved_base_sha = trust_base_ref
+        .filter(|s| !s.is_empty())
+        .and_then(|base_ref| pdd_infra::git::merge_base(root, "HEAD", base_ref));
     apply_runtime_findings(
         root,
         &effective_files,
         scope,
         &project,
         single_scenario_target,
+        resolved_base_sha.as_deref(),
         &mut errors,
         &mut warnings,
         &mut findings,
@@ -946,6 +998,7 @@ fn apply_runtime_findings(
     scope: &LintScope,
     project: &ProjectLintResult,
     single_scenario_target: bool,
+    diff_base_sha: Option<&str>,
     errors: &mut Vec<String>,
     warnings: &mut Vec<String>,
     findings: &mut Vec<LintFinding>,
@@ -956,6 +1009,7 @@ fn apply_runtime_findings(
         scope,
         project,
         single_scenario_target,
+        diff_base_sha,
     )?;
     for finding in runtime {
         if finding.severity() == "error" {
