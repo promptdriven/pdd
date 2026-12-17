@@ -237,6 +237,7 @@ struct PruneOutcome {
 const PDD_EXCLUSIVE_SUBDIRS: &[&str] = &[
     "claude-runtime",
     "agy-runtime",
+    "agy-rt",
     "agy-enrollment",
     "codex-runtime",
     "codex-home",

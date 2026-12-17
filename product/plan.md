@@ -114,6 +114,7 @@ Never crosses: Client JIT never executes a `runtime-jit/` folder inside the targ
 - `prompts/cli/accounts-cli.prompt.md` — `pdd accounts` subcommands (enroll, import, list, show, use, next, reset, share, audit)
 - `prompts/cli/codex-limits.prompt.md` — bounded stdio JSON-RPC Codex 5-hour and weekly quota window reader
 - `prompts/cli/codex-seat-visibility.prompt.md` — active seat visibility banner and machine-output suppression
+- `prompts/cli/wrapper-native-parity.prompt.md` — Codex and Claude native-parity launch, environment, mirror, and OAuth enrollment policies
 - `prompts/cli/pdd-codex.prompt.md` — isolated `pdd-codex` launcher and mid-session quota rotation
 - `prompts/cli/pdd-claude.prompt.md` — isolated `pdd-claude` launcher and gateway configuration
 - `prompts/cli/pdd-agy.prompt.md` (`kind: native-only`) — isolated `pdd-agy` Antigravity launcher, `--account LABEL` pinning, and loopback proxy

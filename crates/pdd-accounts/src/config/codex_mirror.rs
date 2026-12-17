@@ -17,6 +17,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use uuid::Uuid;
 
 pub const MIRRORED_CODEX_DOT_TMP_ENTRIES: &[&str] = &[
     "bundled-marketplaces",
@@ -55,7 +56,6 @@ const ISOLATED_CODEX_HOME_EXACT: &[&str] = &[
     "logs_2.sqlite-shm",
     "models_cache.json",
     "shell_snapshots",
-    "mcp-oauth-locks",
     ".sqlite-maintenance.lock",
     "installation_id",
     ".codex-global-state.json",
@@ -72,6 +72,12 @@ pub fn is_isolated_codex_home_entry(name: &str) -> bool {
         return true;
     }
     let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "session_index.jsonl.lock" | "slash_command_usage.lock" | "mcp-oauth-locks"
+    ) {
+        return false;
+    }
     if ISOLATED_CODEX_HOME_EXACT.contains(&lower.as_str()) {
         return true;
     }
@@ -83,6 +89,10 @@ pub fn is_isolated_codex_home_entry(name: &str) -> bool {
         || lower.ends_with(".tmp")
         || lower.ends_with(".lock")
         || lower.ends_with("-lock")
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite3")
+        || lower.contains(".sqlite-")
+        || lower.contains(".sqlite3-")
         || lower.ends_with("-wal")
         || lower.ends_with("-shm")
         || lower.ends_with("-journal")
@@ -721,10 +731,425 @@ pub fn normalize_codex_config_writeback(
         return false;
     }
     let write_path = target.write_path();
+    if let Some(surgical) = surgically_normalize_codex_toml(
+        &after_content,
+        &parsed,
+        &next,
+        &resolved_user,
+        &prefixes,
+        env,
+    ) {
+        return write_atomic_private(write_path, surgical.as_bytes(), 0o700, 0o600).is_ok();
+    }
     let Ok(serialized) = serialize_toml_config(&next, &write_path.to_string_lossy()) else {
         return false;
     };
     write_atomic_private(write_path, serialized.as_bytes(), 0o700, 0o600).is_ok()
+}
+
+fn toml_escape_basic_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn apply_basic_toml_replacements(segment: &str, replacements: &[(String, String)]) -> String {
+    let mut out = segment.to_string();
+    for (from, to) in replacements {
+        let escaped_from = toml_escape_basic_string(from);
+        if out.contains(escaped_from.as_str()) {
+            let escaped_to = toml_escape_basic_string(to);
+            out = out.replace(escaped_from.as_str(), escaped_to.as_str());
+        }
+    }
+    out
+}
+
+fn apply_literal_toml_replacements(
+    segment: &str,
+    replacements: &[(String, String)],
+    multiline: bool,
+) -> String {
+    let mut out = segment.to_string();
+    let forbidden = if multiline { "'''" } else { "'" };
+    for (from, to) in replacements {
+        if to.contains(forbidden) {
+            continue;
+        }
+        if out.contains(from.as_str()) {
+            out = out.replace(from.as_str(), to.as_str());
+        }
+    }
+    out
+}
+
+fn rewrite_toml_quoted_strings(source: &str, replacements: &[(String, String)]) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        if bytes[i..].starts_with(b"\"\"\"") {
+            out.push_str("\"\"\"");
+            i += 3;
+            let start = i;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    // Advance past ASCII backslash and the full next UTF-8 codepoint.
+                    i += 1;
+                    if i < bytes.len() {
+                        i += source[i..].chars().next().map_or(0, char::len_utf8);
+                    }
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    let mut end = i;
+                    while end + 3 < bytes.len() && bytes[end + 3] == b'"' && end - i < 2 {
+                        end += 1;
+                    }
+                    out.push_str(&apply_basic_toml_replacements(
+                        &source[start..end],
+                        replacements,
+                    ));
+                    out.push_str("\"\"\"");
+                    i = end + 3;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                out.push_str(&source[start..]);
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"'''") {
+            out.push_str("'''");
+            i += 3;
+            let start = i;
+            if let Some(rel_end) = source[start..].find("'''") {
+                let mut end = start + rel_end;
+                while end + 3 < bytes.len()
+                    && bytes[end + 3] == b'\''
+                    && end - (start + rel_end) < 2
+                {
+                    end += 1;
+                }
+                out.push_str(&apply_literal_toml_replacements(
+                    &source[start..end],
+                    replacements,
+                    true,
+                ));
+                out.push_str("'''");
+                i = end + 3;
+            } else {
+                out.push_str(&source[start..]);
+                i = bytes.len();
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            out.push('"');
+            i += 1;
+            let start = i;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    // Advance past ASCII backslash and the full next UTF-8 codepoint.
+                    i += 1;
+                    if i < bytes.len() {
+                        i += source[i..].chars().next().map_or(0, char::len_utf8);
+                    }
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    out.push_str(&apply_basic_toml_replacements(
+                        &source[start..i],
+                        replacements,
+                    ));
+                    out.push('"');
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                out.push_str(&source[start..]);
+            }
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            out.push('\'');
+            i += 1;
+            let start = i;
+            if let Some(rel_end) = source[start..].find('\'') {
+                let end = start + rel_end;
+                out.push_str(&apply_literal_toml_replacements(
+                    &source[start..end],
+                    replacements,
+                    false,
+                ));
+                out.push('\'');
+                i = end + 1;
+            } else {
+                out.push_str(&source[start..]);
+                i = bytes.len();
+            }
+            continue;
+        }
+        let ch = source[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn surgically_normalize_codex_toml(
+    after_content: &str,
+    parsed: &Map<String, Value>,
+    expected_next: &Map<String, Value>,
+    resolved_user: &Path,
+    prefixes: &[String],
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut replacements: Vec<(String, String)> = Vec::new();
+    let user_str = resolved_user.to_string_lossy();
+
+    if let Some(markets) = parsed.get("marketplaces").and_then(Value::as_object) {
+        for table_val in markets.values() {
+            let Some(source) = table_val
+                .as_object()
+                .and_then(|t| t.get("source"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let trimmed = source.trim();
+            let Some(rel) = strip_codex_home_prefix(trimmed, prefixes, env) else {
+                continue;
+            };
+            if !is_mirrored_codex_relative_path(&rel) {
+                continue;
+            }
+            let mut dest = resolved_user.to_path_buf();
+            for seg in rel.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                dest.push(seg);
+            }
+            replacements.push((trimmed.to_string(), dest.to_string_lossy().into_owned()));
+        }
+    }
+
+    if let Some(state_tbl) = parsed
+        .get("hooks")
+        .and_then(Value::as_object)
+        .and_then(|h| h.get("state"))
+        .and_then(Value::as_object)
+    {
+        for (key, entry) in state_tbl {
+            if !entry.is_object() {
+                continue;
+            }
+            let Some(rest) = strip_codex_home_prefix(key, prefixes, env) else {
+                continue;
+            };
+            if !is_mirrored_codex_relative_path(rest.split(':').next().unwrap_or("")) {
+                continue;
+            }
+            replacements.push((key.clone(), format!("{user_str}/{rest}")));
+        }
+    }
+
+    if replacements.is_empty() {
+        return None;
+    }
+    replacements.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    replacements.dedup();
+
+    let rewritten = rewrite_toml_quoted_strings(after_content, &replacements);
+    if rewritten == after_content {
+        return None;
+    }
+    let reparsed = parse_codex_toml_quiet(Some(&rewritten))?;
+    if reparsed != *expected_next {
+        return None;
+    }
+    Some(rewritten)
+}
+
+fn is_codex_runtime_bookkeeping_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "lease.json"
+            | "lock"
+            | "pids"
+            | "shared.json"
+            | "runtime.json"
+            | "ca.pem"
+            | "session.json"
+            | "membership.json"
+    ) || lower.starts_with("app-server-")
+        || lower.starts_with(".pdd-")
+        || lower.starts_with("pane-")
+}
+
+fn is_safe_codex_writeback_dir(path: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            return false;
+        };
+        if ft.is_symlink() || !(ft.is_file() || ft.is_dir()) {
+            return false;
+        }
+        if ft.is_dir() && !is_safe_codex_writeback_dir(&ent.path()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy_codex_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    let _ = set_unix_mode(dst, 0o700);
+    for ent in fs::read_dir(src)? {
+        let ent = ent?;
+        let ft = ent.file_type()?;
+        let child_dst = dst.join(ent.file_name());
+        if ft.is_dir() {
+            copy_codex_dir_recursive(&ent.path(), &child_dst)?;
+        } else if ft.is_file() {
+            fs::copy(ent.path(), &child_dst)?;
+            if let Ok(meta) = ent.metadata() {
+                let _ = fs::set_permissions(&child_dst, meta.permissions());
+            }
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "non-regular codex writeback entry",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Move newly created top-level user files and directories from a temporary/runtime
+/// `CODEX_HOME` back to `user_codex_home` without clobbering existing targets or
+/// leaking isolated runtime artifacts (`auth.json`, `lease.json`, `*.sqlite*`, etc.).
+pub fn write_back_new_codex_runtime_entries(
+    user_codex_home: &Path,
+    runtime_codex_home: &Path,
+) -> usize {
+    let real_user = canonicalize_codex_path(&resolve_absolute(user_codex_home));
+    let real_rt = canonicalize_codex_path(&resolve_absolute(runtime_codex_home));
+    if real_user == real_rt {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(&real_rt) else {
+        return 0;
+    };
+    let mut moved = 0usize;
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if is_isolated_codex_home_entry(&name) || is_codex_runtime_bookkeeping_entry(&name) {
+            continue;
+        }
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !(ft.is_file() || ft.is_dir()) {
+            continue;
+        }
+        let target = real_user.join(&name);
+        if fs::symlink_metadata(&target).is_ok() {
+            continue;
+        }
+        let src = ent.path();
+        if ft.is_file() {
+            let is_secret = name.eq_ignore_ascii_case(".credentials.json");
+            let ok = match fs::hard_link(&src, &target) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&src);
+                    true
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(_) => {
+                    if let Ok(bytes) = fs::read(&src) {
+                        let mut opts = fs::OpenOptions::new();
+                        opts.write(true).create_new(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            opts.mode(0o600);
+                        }
+                        match opts.open(&target) {
+                            Ok(mut file) => {
+                                use std::io::Write;
+                                if file.write_all(&bytes).is_ok() {
+                                    drop(file);
+                                    let _ = fs::remove_file(&src);
+                                    true
+                                } else {
+                                    drop(file);
+                                    let _ = fs::remove_file(&target);
+                                    false
+                                }
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+            };
+            if ok {
+                if is_secret {
+                    let _ = set_unix_mode(&target, 0o600);
+                }
+                moved += 1;
+            }
+        } else if ft.is_dir() && is_safe_codex_writeback_dir(&src) {
+            let ok = match fs::rename(&src, &target) {
+                Ok(()) => true,
+                Err(_) => {
+                    let tmp = real_user.join(format!(".pdd-codex-wb-{}", Uuid::new_v4().simple()));
+                    let copied = copy_codex_dir_recursive(&src, &tmp).is_ok()
+                        && fs::rename(&tmp, &target).is_ok();
+                    if copied {
+                        let _ = fs::remove_dir_all(&src);
+                        true
+                    } else {
+                        let _ = fs::remove_dir_all(&tmp);
+                        false
+                    }
+                }
+            };
+            if ok {
+                moved += 1;
+            }
+        }
+    }
+    moved
 }
 
 pub fn ensure_user_codex_home_baseline(user_home: &Path) -> Result<PathBuf, CloudAccountsError> {
@@ -788,4 +1213,175 @@ pub fn ensure_user_codex_home_baseline(user_home: &Path) -> Result<PathBuf, Clou
     }
 
     Ok(cfg_path)
+}
+
+#[cfg(test)]
+mod windows_toml_normalization_tests {
+    use super::*;
+
+    #[test]
+    fn surgically_normalize_codex_toml_handles_windows_paths_without_escape_corruption() {
+        let env = BTreeMap::new();
+        let resolved_user = Path::new(r"C:\temp\user\.codex");
+        let prefixes = vec![
+            r"C:\runtime\pdd-codex".to_string(),
+            "C:/runtime/pdd-codex".to_string(),
+        ];
+
+        // 1. Basic double-quoted strings (both forward-slash and escaped backslash) with \t / \u hazards
+        let basic_src = "# keep user comment\n[marketplaces.fwd]\nsource = \"C:/runtime/pdd-codex/plugins/demo\"\n\n[marketplaces.back]\nsource = \"C:\\\\runtime\\\\pdd-codex\\\\plugins\\\\demo\"\n";
+        let parsed = parse_codex_toml_quiet(Some(basic_src)).unwrap();
+        let mut expected_dest = resolved_user.to_path_buf();
+        expected_dest.push("plugins");
+        expected_dest.push("demo");
+        let expected_str = expected_dest.to_string_lossy().into_owned();
+        let mut expected_next = parsed.clone();
+        expected_next["marketplaces"]["fwd"]["source"] = Value::String(expected_str.clone());
+        expected_next["marketplaces"]["back"]["source"] = Value::String(expected_str.clone());
+
+        let rewritten = surgically_normalize_codex_toml(
+            basic_src,
+            &parsed,
+            &expected_next,
+            resolved_user,
+            &prefixes,
+            &env,
+        )
+        .expect("surgical rewrite should succeed for Windows basic TOML strings");
+        assert!(rewritten.contains("# keep user comment"), "{rewritten}");
+        let reparsed = parse_codex_toml_quiet(Some(&rewritten)).unwrap();
+        assert_eq!(reparsed, expected_next);
+        assert!(
+            !reparsed["marketplaces"]["fwd"]["source"]
+                .as_str()
+                .unwrap()
+                .contains('\t'),
+            "must never turn \\t into a literal tab"
+        );
+
+        // 2. Literal single-quoted string keeps single backslashes without doubling
+        let literal_src = "# literal comment\n[marketplaces.lit]\nsource = 'C:\\runtime\\pdd-codex\\plugins\\demo'\n";
+        let lit_parsed = parse_codex_toml_quiet(Some(literal_src)).unwrap();
+        let mut lit_expected = lit_parsed.clone();
+        lit_expected["marketplaces"]["lit"]["source"] = Value::String(expected_str.clone());
+        let lit_rewritten = surgically_normalize_codex_toml(
+            literal_src,
+            &lit_parsed,
+            &lit_expected,
+            resolved_user,
+            &prefixes,
+            &env,
+        )
+        .expect("surgical rewrite should succeed for Windows literal TOML strings");
+        assert!(
+            lit_rewritten.contains("# literal comment"),
+            "{lit_rewritten}"
+        );
+        assert_eq!(
+            parse_codex_toml_quiet(Some(&lit_rewritten)).unwrap(),
+            lit_expected
+        );
+
+        // 3. Literal single-quoted string with apostrophe in destination safely falls back (returns None)
+        let apo_user = Path::new(r"C:\temp\o'brien\.codex");
+        let mut apo_dest = apo_user.to_path_buf();
+        apo_dest.push("plugins");
+        apo_dest.push("demo");
+        let mut apo_expected = lit_parsed.clone();
+        apo_expected["marketplaces"]["lit"]["source"] =
+            Value::String(apo_dest.to_string_lossy().into_owned());
+        assert!(
+            surgically_normalize_codex_toml(
+                literal_src,
+                &lit_parsed,
+                &apo_expected,
+                apo_user,
+                &prefixes,
+                &env,
+            )
+            .is_none(),
+            "apostrophe in single-quoted literal path must trigger clean serializer fallback"
+        );
+    }
+
+    #[test]
+    fn surgically_normalize_codex_toml_handles_non_ascii_utf8_and_multiline_strings() {
+        let env = BTreeMap::new();
+        let resolved_user = Path::new(r"C:\temp\user\.codex");
+        let prefixes = vec![
+            r"C:\runtime\pdd-codex".to_string(),
+            "C:/runtime/pdd-codex".to_string(),
+        ];
+        let mut expected_dest = resolved_user.to_path_buf();
+        expected_dest.push("plugins");
+        expected_dest.push("demo");
+        let expected_str = expected_dest.to_string_lossy().into_owned();
+
+        // Includes non-ASCII UTF-8 (accented, em-dash, emoji, CJK) inside """...""" and '''...''',
+        // a multiline backslash line-ending continuation, and Windows paths inside both multiline forms.
+        let src = concat!(
+            "# comment with UTF-8: café — 🚀 日本語\n",
+            "developer_instructions = \"\"\"\n",
+            "Always keep café — 🚀 日本語 intact \\\n",
+            "across lines.\n",
+            "\"\"\"\n",
+            "notes = '''\n",
+            "Literal café — 🚀 日本語 block\n",
+            "'''\n",
+            "[marketplaces.multi_basic]\n",
+            "source = \"\"\"C:/runtime/pdd-codex/plugins/demo\"\"\"\n",
+            "[marketplaces.multi_lit]\n",
+            "source = '''C:\\runtime\\pdd-codex\\plugins\\demo'''\n",
+        );
+        let parsed = parse_codex_toml_quiet(Some(src)).unwrap();
+        let mut expected_next = parsed.clone();
+        expected_next["marketplaces"]["multi_basic"]["source"] =
+            Value::String(expected_str.clone());
+        expected_next["marketplaces"]["multi_lit"]["source"] = Value::String(expected_str);
+
+        let rewritten = surgically_normalize_codex_toml(
+            src,
+            &parsed,
+            &expected_next,
+            resolved_user,
+            &prefixes,
+            &env,
+        )
+        .expect("multiline UTF-8 TOML should normalize cleanly without panic");
+        assert!(rewritten.contains("café — 🚀 日本語"), "{rewritten}");
+        let reparsed = parse_codex_toml_quiet(Some(&rewritten)).unwrap();
+        assert_eq!(reparsed, expected_next);
+
+        // Edge case: pathological backslash immediately before multi-byte UTF-8 inside """ and " must never panic.
+        let escaped_non_ascii = "a = \"\"\"\\é\"\"\"\nb = \"\\é\"\n";
+        let untouched = rewrite_toml_quoted_strings(escaped_non_ascii, &[]);
+        assert_eq!(untouched, escaped_non_ascii);
+    }
+
+    #[test]
+    fn write_back_new_codex_runtime_entries_uses_atomic_non_clobbering_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user");
+        let rt = tmp.path().join("rt");
+        fs::create_dir_all(&user).unwrap();
+        fs::create_dir_all(&rt).unwrap();
+        fs::write(user.join("existing.jsonl"), b"original-user-data\n").unwrap();
+        fs::write(rt.join("existing.jsonl"), b"runtime-do-not-clobber\n").unwrap();
+        fs::write(rt.join("brand-new.jsonl"), b"new-history\n").unwrap();
+
+        let moved = write_back_new_codex_runtime_entries(&user, &rt);
+        assert_eq!(moved, 1);
+        assert_eq!(
+            fs::read_to_string(user.join("existing.jsonl")).unwrap(),
+            "original-user-data\n"
+        );
+        assert_eq!(
+            fs::read_to_string(user.join("brand-new.jsonl")).unwrap(),
+            "new-history\n"
+        );
+        assert!(
+            !rt.join("brand-new.jsonl").exists(),
+            "source file must be unlinked after atomic hard_link write-back"
+        );
+    }
 }

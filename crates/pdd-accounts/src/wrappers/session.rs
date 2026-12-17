@@ -87,12 +87,13 @@ pub(super) fn heartbeat_seat_updates(
         .get("account")
         .filter(|value| value.is_object())
         .unwrap_or(reply);
-    let nonblank = |key| {
-        seat.get(key)
+    fn nonblank_in<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+        obj.get(key)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-    };
+    }
+    let nonblank = |key| nonblank_in(seat, key).or_else(|| nonblank_in(reply, key));
     let next_id = nonblank("account_id");
     let previous_id = previous_id.map(str::trim).filter(|s| !s.is_empty());
     let switched = matches!((next_id, previous_id), (Some(next), Some(prev)) if next != prev);
@@ -100,16 +101,17 @@ pub(super) fn heartbeat_seat_updates(
     if let Some(id) = next_id {
         updates.insert("account_id".into(), Value::String(id.into()));
     }
-    let owner = seat.get("is_owner").and_then(Value::as_bool).or_else(|| {
-        seat.get("shared")
-            .and_then(Value::as_bool)
-            .map(|shared| !shared)
-    });
+    let owner_in = |obj: &Value| {
+        obj.get("is_owner").and_then(Value::as_bool).or_else(|| {
+            obj.get("shared")
+                .and_then(Value::as_bool)
+                .map(|shared| !shared)
+        })
+    };
+    let owner = owner_in(seat).or_else(|| owner_in(reply));
+    let label = nonblank("label").or_else(|| nonblank("account_label"));
     for (key, value) in [
-        (
-            "label",
-            nonblank("label").map(|label| Value::String(label.into())),
-        ),
+        ("label", label.map(|label| Value::String(label.into()))),
         ("is_owner", owner.map(Value::Bool)),
         (
             "owner_login",
@@ -141,6 +143,7 @@ const AUTO_FAIL_CLOSED_CODES: &[&str] = &[
     "symlink_refused",
     "invalid_settings",
     "invalid_lease",
+    "invalid_direct_upstream",
     "invalid_codex_config",
     "reauth_required",
     "unsafe_path",
@@ -420,6 +423,13 @@ pub struct HeartbeatConfig {
     pub env: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeartbeatLeasePolicy {
+    FollowReplacements,
+    FixedStopOnChange,
+    PersistentOwnLease,
+}
+
 /// Background heartbeat worker that cleanly wakes and exits when `stop()` / `Drop` is called.
 pub struct HeartbeatHandle {
     stopped: Arc<AtomicBool>,
@@ -441,7 +451,12 @@ impl HeartbeatHandle {
         FRef: Fn(&str, &Value) + Send + 'static,
         FInv: Fn(&str) + Send + 'static,
     {
-        Self::start_inner(cfg, true, on_refresh, on_invalidated)
+        Self::start_inner(
+            cfg,
+            HeartbeatLeasePolicy::FollowReplacements,
+            on_refresh,
+            on_invalidated,
+        )
     }
 
     pub(crate) fn start_for_current_lease<FRef, FInv>(
@@ -453,12 +468,35 @@ impl HeartbeatHandle {
         FRef: Fn(&str, &Value) + Send + 'static,
         FInv: Fn(&str) + Send + 'static,
     {
-        Self::start_inner(cfg, false, on_refresh, on_invalidated)
+        Self::start_inner(
+            cfg,
+            HeartbeatLeasePolicy::FixedStopOnChange,
+            on_refresh,
+            on_invalidated,
+        )
+    }
+
+    /// Keep heartbeating `cfg.initial_lease_id` even if another window replaces `lease_path`.
+    pub fn start_persistent_own_lease<FRef, FInv>(
+        cfg: HeartbeatConfig,
+        on_refresh: FRef,
+        on_invalidated: FInv,
+    ) -> Self
+    where
+        FRef: Fn(&str, &Value) + Send + 'static,
+        FInv: Fn(&str) + Send + 'static,
+    {
+        Self::start_inner(
+            cfg,
+            HeartbeatLeasePolicy::PersistentOwnLease,
+            on_refresh,
+            on_invalidated,
+        )
     }
 
     fn start_inner<FRef, FInv>(
         cfg: HeartbeatConfig,
-        follow_replacements: bool,
+        policy: HeartbeatLeasePolicy,
         on_refresh: FRef,
         on_invalidated: FInv,
     ) -> Self
@@ -517,23 +555,52 @@ impl HeartbeatHandle {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        if !follow_replacements && lid != cfg.initial_lease_id {
-                            break;
-                        }
-                        target_lease_id = lid.to_string();
-                        if let Some(last_beat_ms) = meta
-                            .get("last_heartbeat_at")
-                            .and_then(Value::as_str)
-                            .and_then(parse_iso_to_epoch_ms)
-                        {
-                            if now_epoch_ms() - last_beat_ms < min_spacing_ms {
-                                continue;
+                        match policy {
+                            HeartbeatLeasePolicy::FollowReplacements => {
+                                target_lease_id = lid.to_string();
+                                if let Some(last_beat_ms) = meta
+                                    .get("last_heartbeat_at")
+                                    .and_then(Value::as_str)
+                                    .and_then(parse_iso_to_epoch_ms)
+                                {
+                                    if now_epoch_ms() - last_beat_ms < min_spacing_ms {
+                                        continue;
+                                    }
+                                }
+                            }
+                            HeartbeatLeasePolicy::FixedStopOnChange => {
+                                if lid != cfg.initial_lease_id {
+                                    break;
+                                }
+                                target_lease_id = lid.to_string();
+                                if let Some(last_beat_ms) = meta
+                                    .get("last_heartbeat_at")
+                                    .and_then(Value::as_str)
+                                    .and_then(parse_iso_to_epoch_ms)
+                                {
+                                    if now_epoch_ms() - last_beat_ms < min_spacing_ms {
+                                        continue;
+                                    }
+                                }
+                            }
+                            HeartbeatLeasePolicy::PersistentOwnLease => {
+                                if lid == cfg.initial_lease_id {
+                                    if let Some(last_beat_ms) = meta
+                                        .get("last_heartbeat_at")
+                                        .and_then(Value::as_str)
+                                        .and_then(parse_iso_to_epoch_ms)
+                                    {
+                                        if now_epoch_ms() - last_beat_ms < min_spacing_ms {
+                                            continue;
+                                        }
+                                    }
+                                }
                             }
                         }
-                    } else if cfg.shared {
+                    } else if cfg.shared && policy != HeartbeatLeasePolicy::PersistentOwnLease {
                         break;
                     }
-                } else if cfg.shared {
+                } else if cfg.shared && policy != HeartbeatLeasePolicy::PersistentOwnLease {
                     break;
                 }
 
@@ -903,11 +970,33 @@ pub(super) enum TeeStdinMode {
     Null,
 }
 
+const MAX_STDOUT_JSON_LINE_BYTES: usize = 64 * 1024;
+
+pub(crate) fn is_codex_json_preamble_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    val.as_object()
+        .and_then(|o| o.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| {
+            matches!(
+                t,
+                "thread.started" | "turn.started" | "turn.failed" | "error"
+            )
+        })
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct SpawnWrappedTeeResult {
     exit_code: i32,
     spawn_error: Option<String>,
     stdout_bytes: u64,
+    has_non_preamble_json_output: bool,
     classified_failure: Option<CodexExecFailureMatch>,
 }
 
@@ -922,6 +1011,10 @@ impl SpawnWrappedTeeResult {
 
     pub(super) fn stdout_bytes(&self) -> u64 {
         self.stdout_bytes
+    }
+
+    pub(super) fn has_non_preamble_json_output(&self) -> bool {
+        self.has_non_preamble_json_output
     }
 
     pub(super) fn classified_failure(&self) -> Option<&CodexExecFailureMatch> {
@@ -975,6 +1068,7 @@ pub(super) fn spawn_wrapped_binary_tee(
                 exit_code: code,
                 spawn_error: Some(msg),
                 stdout_bytes: 0,
+                has_non_preamble_json_output: false,
                 classified_failure: None,
             };
         }
@@ -1056,10 +1150,13 @@ pub(super) fn spawn_wrapped_binary_tee(
     };
 
     let stdout_handle = child.stdout.take().map(|mut reader| {
-        thread::spawn(move || -> u64 {
+        thread::spawn(move || -> (u64, bool) {
             let mut out = io::stdout();
             let mut buf = [0u8; 8192];
             let mut total = 0u64;
+            let mut has_non_preamble = false;
+            let mut line_buf: Vec<u8> = Vec::new();
+            let mut line_overflow = false;
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -1067,12 +1164,40 @@ pub(super) fn spawn_wrapped_binary_tee(
                         total = total.saturating_add(n as u64);
                         let _ = out.write_all(&buf[..n]);
                         let _ = out.flush();
+                        if !has_non_preamble {
+                            for &b in &buf[..n] {
+                                if b == b'\n' {
+                                    if line_overflow
+                                        || !is_codex_json_preamble_line(&String::from_utf8_lossy(
+                                            &line_buf,
+                                        ))
+                                    {
+                                        has_non_preamble = true;
+                                        line_buf.clear();
+                                        break;
+                                    }
+                                    line_buf.clear();
+                                    line_overflow = false;
+                                } else if line_buf.len() < MAX_STDOUT_JSON_LINE_BYTES {
+                                    line_buf.push(b);
+                                } else {
+                                    line_overflow = true;
+                                }
+                            }
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
-            total
+            if !has_non_preamble
+                && (line_overflow
+                    || (!line_buf.is_empty()
+                        && !is_codex_json_preamble_line(&String::from_utf8_lossy(&line_buf))))
+            {
+                has_non_preamble = true;
+            }
+            (total, has_non_preamble)
         })
     });
 
@@ -1124,7 +1249,9 @@ pub(super) fn spawn_wrapped_binary_tee(
     if let Some(h) = replay_stdin_handle {
         let _ = h.join();
     }
-    let stdout_bytes = stdout_handle.and_then(|h| h.join().ok()).unwrap_or(0);
+    let (stdout_bytes, has_non_preamble_json_output) = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or((0, false));
     let classified_failure = stderr_handle.and_then(|h| h.join().ok()).flatten();
 
     match status {
@@ -1132,12 +1259,14 @@ pub(super) fn spawn_wrapped_binary_tee(
             exit_code: exit_status_to_code(st),
             spawn_error: None,
             stdout_bytes,
+            has_non_preamble_json_output,
             classified_failure,
         },
         Err(err) => SpawnWrappedTeeResult {
             exit_code: 1,
             spawn_error: Some(err.to_string()),
             stdout_bytes,
+            has_non_preamble_json_output,
             classified_failure,
         },
     }
@@ -1689,5 +1818,42 @@ mod heartbeat_tests {
             String::from_utf8(buf).unwrap(),
             "Hint: put --account <label> right after pdd codex, before codex flags.\n"
         );
+    }
+
+    #[test]
+    fn heartbeat_seat_updates_handles_both_nested_and_top_level_account_id() {
+        use super::heartbeat_seat_updates;
+        use serde_json::{json, Value};
+        // Shape A: nested account.account_id alongside seat metadata
+        let nested_reply = json!({
+            "lease_id": "lse_1",
+            "account": {
+                "account_id": "acc_nested_2",
+                "label": "seat-b",
+                "is_owner": false,
+                "owner_login": "teammate-b"
+            }
+        });
+        let nested_updates = heartbeat_seat_updates(Some("acc_1"), &nested_reply);
+        assert_eq!(nested_updates["account_id"], "acc_nested_2");
+        assert_eq!(nested_updates["label"], "seat-b");
+        assert_eq!(nested_updates["is_owner"], false);
+        assert_eq!(nested_updates["owner_login"], "teammate-b");
+
+        // Shape B: top-level account_id with nested account metadata object (live gateway wire shape)
+        let split_reply = json!({
+            "lease_id": "lse_1",
+            "account_id": "acc_split_2",
+            "account": {
+                "label": "seat-owner",
+                "is_owner": true,
+                "owner_login": null
+            }
+        });
+        let split_updates = heartbeat_seat_updates(Some("acc_1"), &split_reply);
+        assert_eq!(split_updates["account_id"], "acc_split_2");
+        assert_eq!(split_updates["label"], "seat-owner");
+        assert_eq!(split_updates["is_owner"], true);
+        assert_eq!(split_updates["owner_login"], Value::Null);
     }
 }

@@ -5,7 +5,7 @@
 //! rotation, stdin replay, and structured `pdd-codex: [<code>]` stderr errors.
 
 use super::codex_session::{
-    acquire_shared_codex_session_with_options, build_clean_codex_child_env,
+    acquire_shared_codex_session_with_options, build_clean_codex_child_env_with_refresh,
     evict_shared_codex_lease, normalize_writeback_under_lock, release_pinned_codex_session,
     release_shared_codex_session_for_lease, release_shared_codex_session_pid,
     start_codex_heartbeat, CodexRuntimeSession,
@@ -22,6 +22,7 @@ use crate::cloud::state::mark_local_account_reauth_required;
 use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
 };
+use crate::config::wrapper_native_parity::{resolve_codex_launch_policy, CodexLaunchPolicyInput};
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
 use crate::wrappers::session::signal_to_exit_code;
 use pdd_infra::fs_safe::resolve_absolute;
@@ -63,7 +64,64 @@ const EXEC_VALUE_FLAGS: &[&str] = &[
 ];
 
 pub fn is_codex_exec_subcommand(subcommand: &str) -> bool {
-    matches!(subcommand, "exec" | "e")
+    matches!(subcommand, "exec" | "e" | "review")
+}
+
+fn has_codex_color_flag(codex_args: &[String]) -> bool {
+    codex_args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--color" || a.starts_with("--color="))
+}
+
+fn has_codex_json_flag(codex_args: &[String]) -> bool {
+    codex_args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--json" || a == "--experimental-json")
+}
+
+use crate::config::wrapper_native_parity::CODEX_POLICY_GLOBAL_VALUE_FLAGS;
+
+fn inject_exec_color_always(forwarded: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(forwarded.len() + 2);
+    let mut i = 0usize;
+    let mut found_subcommand = false;
+    while i < forwarded.len() {
+        let tok = &forwarded[i];
+        if found_subcommand {
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            out.extend_from_slice(&forwarded[i..]);
+            break;
+        }
+        if CODEX_POLICY_GLOBAL_VALUE_FLAGS.contains(&tok.as_str()) {
+            out.push(tok.clone());
+            if let Some(val) = forwarded.get(i + 1) {
+                out.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if tok.starts_with('-') {
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        out.push(tok.clone());
+        found_subcommand = true;
+        if matches!(tok.as_str(), "exec" | "e") {
+            out.push("--color".to_string());
+            out.push("always".to_string());
+        }
+        i += 1;
+    }
+    out
 }
 
 pub fn resolve_codex_exec_output_file(codex_args: &[String], base_cwd: &Path) -> Option<PathBuf> {
@@ -295,7 +353,8 @@ fn wait_for_captured_stdin(
         return (false, Vec::new());
     };
     if !guard.eof && !guard.overflow {
-        let wait_ms = if expects_stdin { 250 } else { 20 };
+        let _ = expects_stdin;
+        let wait_ms = 250;
         if let Ok((g, _)) = cvar.wait_timeout_while(guard, Duration::from_millis(wait_ms), |s| {
             !s.eof && !s.overflow
         }) {
@@ -313,12 +372,14 @@ fn wait_for_captured_stdin(
 pub(super) struct CodexExecRunContext<'a> {
     pub codex_bin: &'a str,
     pub codex_args: &'a [String],
+    pub subcommand: &'a str,
     pub misplaced_flag: Option<&'static str>,
     pub cwd: &'a Path,
     pub env: &'a BTreeMap<String, String>,
     pub passthrough_env: &'a BTreeMap<String, String>,
     pub auto_fail_open: bool,
     pub allow_paid_credits: Option<bool>,
+    pub is_output_tty: bool,
     pub sig_guard: &'a WrapperSignalGuard,
 }
 
@@ -345,6 +406,18 @@ pub(super) fn run_codex_exec_with_failover(
         let output_snapshot = OutputFileSnapshot::capture(output_file.clone());
         let mut hb = start_codex_heartbeat(&session, ctx.cwd, ctx.env, ctx.codex_bin);
         let user_cfg_text = fs::read_to_string(session.user_config_path()).unwrap_or_default();
+        let is_json_output = has_codex_json_flag(ctx.codex_args);
+        let has_user_color_flag = has_codex_color_flag(ctx.codex_args);
+        let launch_policy = resolve_codex_launch_policy(&CodexLaunchPolicyInput {
+            argv: ctx.codex_args.to_vec(),
+            is_owner: session.is_owner() == Some(true),
+            auto_rotate: session.auto_rotate(),
+            is_tty: ctx.is_output_tty,
+            has_user_color_flag,
+            is_json_output,
+            gateway_base_url: session.gateway_base_url(),
+            lease_id: session.lease_id().unwrap_or_default().to_string(),
+        });
         let cli_flags = build_codex_gateway_cli_args(&CodexGatewayCliArgsInput {
             backend_api_url: session.backend_api_url(),
             user_codex_home: Some(session.user_codex_home()),
@@ -352,18 +425,34 @@ pub(super) fn run_codex_exec_with_failover(
             empty_subshell_codex_home: None,
             user_config_text: Some(&user_cfg_text),
             native_backend_api: session.native_backend_api(),
+            features_apps: launch_policy.features_apps,
             codex_args: ctx.codex_args,
             cwd: Some(ctx.cwd),
             env: ctx.env,
         });
-        let forwarded = strip_codex_cli_env_exclude_args(ctx.codex_args);
+        let no_color_set = ctx.env.get("NO_COLOR").is_some_and(|v| !v.is_empty());
+        let mut forwarded = strip_codex_cli_env_exclude_args(ctx.codex_args);
+        if launch_policy.color_mode == "always"
+            && !no_color_set
+            && matches!(ctx.subcommand, "exec" | "e")
+        {
+            forwarded = inject_exec_color_always(&forwarded);
+        }
         let mut full_args = cli_flags;
         full_args.extend(forwarded);
-        let child_env = build_clean_codex_child_env(
+        let mut child_env = build_clean_codex_child_env_with_refresh(
             ctx.env,
             session.runtime_dir(),
             Some(session.grant_token()),
+            launch_policy.refresh_token_url_override.as_deref(),
         );
+        if launch_policy.color_mode == "always"
+            && ctx.subcommand == "review"
+            && !no_color_set
+            && !child_env.contains_key("CLICOLOR_FORCE")
+        {
+            child_env.insert("CLICOLOR_FORCE".to_string(), "1".to_string());
+        }
 
         let stdin_mode = if stdin_is_tty {
             TeeStdinMode::Inherit
@@ -457,7 +546,12 @@ pub(super) fn run_codex_exec_with_failover(
 
         evict_shared_codex_lease(&session, ctx.cwd, ctx.env, Some(ctx.codex_bin));
 
-        let produced_output = res.stdout_bytes() > 0 || output_snapshot.was_written_non_empty();
+        let produced_stdout = if is_json_output {
+            res.has_non_preamble_json_output()
+        } else {
+            res.stdout_bytes() > 0
+        };
+        let produced_output = produced_stdout || output_snapshot.was_written_non_empty();
         let (stdin_overflow, replay_bytes) = if let Some(ref shared) = captured_stdin {
             wait_for_captured_stdin(shared, expects_stdin)
         } else {
@@ -465,7 +559,11 @@ pub(super) fn run_codex_exec_with_failover(
         };
 
         if produced_output {
-            release_shared_codex_session_pid(session.runtime_dir(), session.pid());
+            release_shared_codex_session_pid(
+                session.runtime_dir(),
+                Some(session.user_codex_home()),
+                session.pid(),
+            );
             let msg = redact_secrets(
                 &format!(
                     "pdd-codex: [{failure_code}] Codex seat \"{failed_label}\" failed after producing output ({summary}); evicted cached lease without re-running."
@@ -485,7 +583,11 @@ pub(super) fn run_codex_exec_with_failover(
         }
 
         if stdin_overflow {
-            release_shared_codex_session_pid(session.runtime_dir(), session.pid());
+            release_shared_codex_session_pid(
+                session.runtime_dir(),
+                Some(session.user_codex_home()),
+                session.pid(),
+            );
             let msg = redact_secrets(
                 &format!(
                     "pdd-codex: [{failure_code}] Codex seat \"{failed_label}\" failed ({summary}); evicted cached lease without re-running because piped stdin exceeded replay buffer."
@@ -505,7 +607,11 @@ pub(super) fn run_codex_exec_with_failover(
         }
 
         if attempt >= MAX_CODEX_EXEC_ROTATIONS {
-            release_shared_codex_session_pid(session.runtime_dir(), session.pid());
+            release_shared_codex_session_pid(
+                session.runtime_dir(),
+                Some(session.user_codex_home()),
+                session.pid(),
+            );
             let total_attempts = attempt + 1;
             let msg = redact_secrets(
                 &format!(
@@ -614,11 +720,63 @@ fn release_session(
     } else {
         let _ = release_shared_codex_session_for_lease(
             session.runtime_dir(),
+            Some(session.user_codex_home()),
             session.pid(),
             session.lease_id(),
             cwd,
             env,
             Some(codex_bin),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inject_exec_color_always_skips_global_value_flags_and_double_dash() {
+        let args = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // `-C e` must NOT confuse the directory name `e` for the `e` subcommand!
+        assert_eq!(
+            inject_exec_color_always(&args(&["-C", "e", "exec", "hi"])),
+            args(&["-C", "e", "exec", "--color", "always", "hi"])
+        );
+        // `--model e` followed by `e` subcommand injects after subcommand `e`
+        assert_eq!(
+            inject_exec_color_always(&args(&["--model", "e", "e", "hi"])),
+            args(&["--model", "e", "e", "--color", "always", "hi"])
+        );
+        // `-c` value flag followed by `exec`
+        assert_eq!(
+            inject_exec_color_always(&args(&["-c", "foo=e", "exec", "hi"])),
+            args(&["-c", "foo=e", "exec", "--color", "always", "hi"])
+        );
+        // `--remote`, `--remote-auth-token-env`, and `--color` values must not be mistaken for `e`
+        assert_eq!(
+            inject_exec_color_always(&args(&["--remote", "e", "exec", "hi"])),
+            args(&["--remote", "e", "exec", "--color", "always", "hi"])
+        );
+        assert_eq!(
+            inject_exec_color_always(&args(&["--remote-auth-token-env", "e", "exec", "hi"])),
+            args(&[
+                "--remote-auth-token-env",
+                "e",
+                "exec",
+                "--color",
+                "always",
+                "hi"
+            ])
+        );
+        assert_eq!(
+            inject_exec_color_always(&args(&["--color", "e", "exec", "hi"])),
+            args(&["--color", "e", "exec", "--color", "always", "hi"])
+        );
+        // Never inject after `--`
+        assert_eq!(
+            inject_exec_color_always(&args(&["--", "exec", "hi"])),
+            args(&["--", "exec", "hi"])
         );
     }
 }

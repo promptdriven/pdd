@@ -22,7 +22,7 @@ Editing personal Claude config files breaks existing chats, plugins, and hooks, 
 | `acquire_shared_claude_session` | `{ env, user_settings?, now?, cached_lease?, live_lease_ids?, selected_account_id?, revoked_account_ids?, allow_paid_credits? }` | [SeatLease](../../contracts/accounts.md#seatlease) | `unsafe_runtime_dir`, `symlink_refused`, `all_cooling`, `reauth_required` | `login-pool.lease_cloud_account`, `fs.lock`, `fs.read_shared_lease`, `fs.unlink`, `fs.write_shared_lease`, `fs.write` |
 | `acquire_pinned_claude_session` | `{ env, preferred_account, user_settings?, allow_paid_credits? }` | [SeatLease](../../contracts/accounts.md#seatlease) | `unsafe_runtime_dir`, `symlink_refused`, `all_cooling`, `reauth_required` | `login-pool.lease_cloud_account`, `fs.write` |
 | `release_shared_claude_session` | `{ env, lease_id, cached_lease?, live_lease_ids? }` | Lease ID sent for release or `null` | `unsafe_runtime_dir`, `symlink_refused` | `fs.lock`, `fs.read_shared_lease`, `fs.unlink`, `cloud.release_lease` |
-| `run_pdd_claude` | `{ argv: text[], cwd, env }` | `{ exit_code: int }` | `claude_not_found`, `invalid_settings` | `login-pool.lease_cloud_account`, `secret-redaction.redactSecrets`, `process.spawn` |
+| `run_pdd_claude` | `{ argv: text[], cwd, env }` | `{ exit_code: int }` | `claude_not_found`, `invalid_settings` | `wrapper-native-parity.resolve_claude_launch_policy`, `login-pool.lease_cloud_account`, `secret-redaction.redactSecrets`, `process.spawn` |
 
 ## External ports
 
@@ -37,6 +37,7 @@ Editing personal Claude config files breaks existing chats, plugins, and hooks, 
 
 ## Dependencies
 
+- [Wrapper native-parity launch and enrollment policies](wrapper-native-parity.prompt.md#resolve_claude_launch_policy)
 - [Cloud accounts and login pool](login-pool.prompt.md)
 - [Shared secret redaction](secret-redaction.prompt.md)
 - [AgentWrapperConfig](../../contracts/accounts.md#agentwrapperconfig)
@@ -56,7 +57,7 @@ Priya runs `pdd claude --effort high` in her project folder. The launcher parses
 
 If legacy PDD gateway residue is found in `~/.claude/settings.json`, the launcher cleans only that PDD residue via `restoreLocalClaudeGatewayConfig` without touching user-managed settings.
 
-Because `env` blocks in `~/.claude/settings.json` override process environment variables and repeated `--settings` flags do not merge, the launcher extracts any user `--settings` values, takes the final valid JSON object or settings file, merges PDD's gateway `env` (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_BASE_URL`, empty `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and `apiKeyHelper`, plus `"0"` Bedrock, Vertex, and Foundry flags), writes it to a per-invocation `0600` file under `<runtimeDir>/sessions/`, and passes `--settings <path>` to `claude` instead of inline JSON on argv.
+Because `env` blocks in `~/.claude/settings.json` override process environment variables and repeated `--settings` flags do not merge, the launcher extracts any user `--settings` values, takes the final valid JSON object or settings file, merges PDD's gateway `env` resolved by `resolve_claude_launch_policy` (root-origin `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_API_BASE_URL`, `CLAUDE_CODE_GB_BASE_URL`, `CLAUDE_CODE_ENDPOINT_SERVES_WEB_SEARCH="1"`, `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY="1"`, optional `CLAUDE_CODE_RATE_LIMIT_TIER`, `DISABLE_LOGIN_COMMAND="1"`, `DISABLE_LOGOUT_COMMAND="1"`, `ANTHROPIC_API_KEY=<pddg_grant>` without `CLAUDE_CODE_OAUTH_TOKEN` on `--bare` or `CLAUDE_CODE_OAUTH_TOKEN=<pddg_grant>` with blank `ANTHROPIC_API_KEY` otherwise, empty `ANTHROPIC_AUTH_TOKEN` and `apiKeyHelper`, plus `"0"` Bedrock, Vertex, and Foundry flags), writes it to a per-invocation `0600` file under `<runtimeDir>/sessions/`, and passes `--settings <path>` to `claude` instead of inline JSON on argv.
 
 ## Argument parsing, leasing, and execution
 
@@ -64,7 +65,7 @@ Because `env` blocks in `~/.claude/settings.json` override process environment v
 
 **Splits leading PDD wrapper flags from the Claude argument list and refuses detached background flags before any Cloud call.**
 
-It accepts leading `--account LABEL`, `--allow-credits`, `--no-credits`, and `--pdd-help` only before `--` or the first non-option token, forwarding `allow_paid_credits` on lease requests when specified. In `pdd claude` subcommand mode, it keeps the entire remainder verbatim after leading PDD flags. Local `--version`, `-v`, `--help`, `-h`, and offline subcommands (`mcp`, `plugin`, `doctor`, `update`, `agents`, `logs`, `auth status`) pass straight through to stock `claude` without acquiring a Cloud lease.
+It accepts leading `--account LABEL`, `--allow-credits`, `--no-credits`, and `--pdd-help` only before `--` or the first non-option token, forwarding `allow_paid_credits` on lease requests when specified. In `pdd claude` subcommand mode, it keeps the entire remainder verbatim after leading PDD flags. Local `--version`, `-v`, `--help`, `-h`, and offline subcommands (`mcp`, `plugin`, `doctor`, `update`, `agents`, `logs`, `accept-program`) pass straight through to stock `claude` without acquiring a Cloud lease unless a session-only flag (`--model`, `--effort`, `--autocompact`, `--cloud`, `--desktop`, `--rc`, `--allow-account-switch`) is present; `auth status` reports PDD seat status instead of personal login, following [Wrapper native-parity launch and enrollment policies](wrapper-native-parity.prompt.md#resolve_claude_launch_policy).
 
 `logout` clears only the PDD shared runtime lease. `login`, `auth login`, and `setup-token` print enrollment guidance without touching personal credentials.
 
@@ -92,7 +93,7 @@ For example, Priya closes her last Claude window abruptly and leaves behind a le
 
 A fresh shared request uses the current seat selection and the existing Cloud rotation rules. Reuse relies on locally known seat state and existing heartbeat results. A transient service or list-fetch error alone does not establish revocation.
 
-Cache invalidation leaves each live session's private settings in place. A heartbeat or exit from an older lease cannot recreate that cached lease or change its replacement. When the last live holder exits normally, the launcher unlinks its cached lease and releases the Cloud lease. An explicit `--account LABEL` takes priority over a saved pin. A plain launch also uses a private pinned lease when the saved seat has a nonempty label, `state: "cooling"`, `auto_rotate: false`, and boolean `pinned_while_cooling: true`. Without that marker, a cooling seat uses normal ready-account selection. The private `0700` `pdd-claude-pin-*` folder is removed on exit when the pinned lease is released.
+Cache invalidation leaves each live session's private settings in place. Window 1 keeps heartbeating its own `lease_id` even after Window 2 replaces `v2/lease.json`, while an older lease's heartbeat or exit never recreates the shared pointer or overwrites its replacement. When the last live holder exits normally, the launcher unlinks its cached lease and releases the Cloud lease. An explicit `--account LABEL` takes priority over a saved pin. A plain launch also uses a private pinned lease when the saved seat has a nonempty label, `state: "cooling"`, `auto_rotate: false`, and boolean `pinned_while_cooling: true`. Without that marker, a cooling seat uses normal ready-account selection. The private `0700` `pdd-claude-pin-*` folder is removed on exit when the pinned lease is released.
 
 When a heartbeat moves the lease to a different account, the cached lease records the new account ID, label, ownership, and owner login. Missing seat details on the new account clear the old values. A heartbeat that keeps or omits the account ID preserves details that the reply omits or sets to `null`.
 
@@ -115,11 +116,11 @@ It says no when:
 
 **Runs the full `pdd-claude` or `pdd claude` lifecycle with isolated settings, heartbeat, optional JSON effort provenance, and guaranteed cleanup.**
 
-After acquiring a lease, if the server returned `preferred_unavailable_fallback` (`{ label, reason }`) or a `paid_credits` lease (`billing_mode` or `funding.tier`), it writes a redacted one-line notice to `stderr`. It always unlinks the per-session `0600` settings file first on exit or signal before releasing locks or returning. It strips `PDD_*` and ambient Anthropic auth or routing variables from the child environment and redacts secrets from every error line.
+After acquiring a lease, if the server returned `preferred_unavailable_fallback` (`{ label, reason }`) or a `paid_credits` lease (`billing_mode` or `funding.tier`), it writes a redacted one-line notice to `stderr`. It always unlinks the per-session `0600` settings file first on exit or signal before releasing locks or returning. It strips `PDD_*` and all `11` modern `v2.1.349` conflicting Anthropic routing/auth environment variables listed in `resolve_claude_launch_policy` from the child environment and redacts secrets from every error line.
 
 When `PDD_CLAUDE_AUTO_FAIL_OPEN=1` is set and no `--account` pin was requested, it falls back to stock `claude` (stripping `PDD_*`) only on transient or unavailable lease errors, never on security, validation, or `reauth_required` errors.
 
-For foreground runs whose final `--output-format` is `json` (unless `PDD_CLAUDE_PRESERVE_JSON=1` is set), if effort was requested via `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, or explicit `--settings` `effortLevel`, and stdout is a single valid JSON object without `pdd_effort`, the launcher inserts top-level `pdd_effort: { requested_effort, source }` (`"flag"`, `"environment"`, or `"settings"`), releases session files before printing, and leaves all other bytes, stderr, and exit status unchanged.
+By default, `--output-format json` stdout is passed through byte-for-byte without mutation (`mutate_json_stdout: false`) so stock JSON and TTY callers see native output. Only when effort-provenance injection is explicitly opted in (`inject_effort_opt_in: true`) on a print run (`-p`/`--print`) with `--output-format json`, effort requested via `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, or explicit `--settings` `effortLevel`, and stdout being a single valid JSON object without `pdd_effort`, does the launcher insert top-level `pdd_effort: { requested_effort, source }` (`"flag"`, `"environment"`, or `"settings"`), releasing session files before printing.
 
 Whenever the spawned `claude` process runs and exits non-zero (with no spawn error and no interrupting signal) and any leading-only PDD wrapper flag (`--account`, `--account=*`, `--allow-credits`, `--no-credits`, or `--pdd-help`) appeared in the forwarded arguments before `--`, write a single-line hint to `stderr` for the first such flag: `Hint: put <flag> right after pdd claude, before claude flags.` (showing `--account <label>` for `--account` or `--account=*` without echoing the supplied value). Do not print the hint when `claude` exits `0`, fails to spawn, is interrupted by a signal, or when the wrapper flag was leading or appeared after `--`.
 

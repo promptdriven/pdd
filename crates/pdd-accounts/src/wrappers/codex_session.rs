@@ -23,7 +23,7 @@ use crate::config::codex_gateway::{
 };
 use crate::config::codex_mirror::{
     ensure_user_codex_home_baseline, needs_codex_config_writeback_normalization,
-    normalize_codex_config_writeback,
+    normalize_codex_config_writeback, write_back_new_codex_runtime_entries,
 };
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
@@ -46,7 +46,8 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const NO_LEASE_TOP_FLAGS: &[&str] = &["--version", "-V", "--help", "-h"];
-pub(crate) const NO_LEASE_SUBCOMMANDS: &[&str] = &["help", "completion"];
+pub(crate) const NO_LEASE_SUBCOMMANDS: &[&str] =
+    &["help", "completion", "update", "sandbox", "app"];
 pub(crate) const LOCAL_MCP_SUBCOMMANDS: &[&str] = &["add", "remove", "list", "get"];
 pub(crate) const LOCAL_OFFLINE_SUBCOMMANDS: &[&str] = &[
     "features",
@@ -79,6 +80,8 @@ const CODEX_GLOBAL_VALUE_FLAGS: &[&str] = &[
     "--add-dir",
     "-a",
     "--ask-for-approval",
+    "--env",
+    "--color",
 ];
 const CODEX_GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--strict-config",
@@ -91,6 +94,7 @@ const CODEX_GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--no-alt-screen",
     "--no-daemon",
     "--full-auto",
+    "--cloud",
 ];
 
 pub const PDD_CODEX_HELP_TEXT: &str = "\
@@ -125,7 +129,7 @@ fn is_known_codex_or_wrapper_option(token: &str) -> bool {
     {
         return true;
     }
-    let flag_name = if token.starts_with("--") {
+    let flag_name = if token.starts_with('-') {
         token.split('=').next().unwrap_or(token)
     } else {
         token
@@ -255,7 +259,7 @@ pub(crate) fn inspect_codex_invocation(codex_args: &[String]) -> CodexInvocation
             i += 2;
             continue;
         }
-        if token.starts_with("--") && token.contains('=') {
+        if token.starts_with('-') && token.contains('=') {
             let flag_name = token.split('=').next().unwrap_or(token);
             if CODEX_GLOBAL_VALUE_FLAGS.contains(&flag_name) {
                 i += 1;
@@ -831,6 +835,17 @@ impl CodexRuntimeSession {
         &self.backend_api_url
     }
 
+    pub(super) fn gateway_base_url(&self) -> String {
+        let trimmed = self.backend_api_url.trim().trim_end_matches('/');
+        if trimmed.len() >= "/backend-api".len()
+            && trimmed[trimmed.len() - "/backend-api".len()..].eq_ignore_ascii_case("/backend-api")
+        {
+            trimmed[..trimmed.len() - "/backend-api".len()].to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     pub(super) fn native_backend_api(&self) -> bool {
         self.native_backend_api
     }
@@ -1141,11 +1156,20 @@ pub(super) fn evict_shared_codex_lease(
     }
 }
 
-pub(super) fn release_shared_codex_session_pid(runtime_dir: &Path, pid: u32) {
+pub(super) fn release_shared_codex_session_pid(
+    runtime_dir: &Path,
+    user_codex_home: Option<&Path>,
+    pid: u32,
+) {
     let locked = with_codex_runtime_lock(runtime_dir, || {
         let pids_dir = runtime_dir.join("pids");
         unlink_quiet(&pids_dir.join(pid.to_string()));
-        let _ = sweep_live_pids(&pids_dir, true, &default_is_pid_alive);
+        let remaining = sweep_live_pids(&pids_dir, true, &default_is_pid_alive);
+        if remaining.is_empty() {
+            if let Some(user_home) = user_codex_home {
+                let _ = write_back_new_codex_runtime_entries(user_home, runtime_dir);
+            }
+        }
         Ok(())
     });
     if locked.is_err() {
@@ -1160,11 +1184,12 @@ pub fn release_shared_codex_session(
     env: &BTreeMap<String, String>,
     codex_bin: Option<&str>,
 ) -> Option<String> {
-    release_shared_codex_session_for_lease(runtime_dir, pid, None, cwd, env, codex_bin)
+    release_shared_codex_session_for_lease(runtime_dir, None, pid, None, cwd, env, codex_bin)
 }
 
 pub(super) fn release_shared_codex_session_for_lease(
     runtime_dir: &Path,
+    user_codex_home: Option<&Path>,
     pid: u32,
     expected_lease_id: Option<&str>,
     cwd: &Path,
@@ -1205,6 +1230,9 @@ pub(super) fn release_shared_codex_session_for_lease(
                 unlink_quiet(&runtime_dir.join("auth.json"));
                 unlink_quiet(&runtime_dir.join("lease.json"));
                 stop_codex_app_server_daemon(runtime_dir, env, codex_bin);
+                if let Some(user_home) = user_codex_home {
+                    let _ = write_back_new_codex_runtime_entries(user_home, runtime_dir);
+                }
             }
             return Ok(None);
         };
@@ -1220,6 +1248,9 @@ pub(super) fn release_shared_codex_session_for_lease(
             unlink_quiet(&runtime_dir.join("auth.json"));
             unlink_quiet(&runtime_dir.join("lease.json"));
             stop_codex_app_server_daemon(runtime_dir, env, codex_bin);
+            if let Some(user_home) = user_codex_home {
+                let _ = write_back_new_codex_runtime_entries(user_home, runtime_dir);
+            }
         }
         Ok(Some(lid))
     });
@@ -1334,6 +1365,7 @@ pub(super) fn release_pinned_codex_session(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) {
+    let _ = write_back_new_codex_runtime_entries(&session.user_codex_home, &session.runtime_dir);
     let _ = fs::remove_dir_all(&session.runtime_dir);
     if let Some(ref lid) = session.lease_id {
         let _ = release_cloud_lease(lid, cwd, env, 2500);
@@ -1346,8 +1378,12 @@ pub fn build_clean_codex_child_env(
     grant_token: Option<&str>,
 ) -> BTreeMap<String, String> {
     let mut next = strip_pdd_env(base_env);
+    // Codex ChatGPT OAuth mode ignores ambient OPENAI_API_KEY (verified empirically on codex 0.178.0),
+    // so preserve user OPENAI_API_KEY for child tools while scrubbing all Codex/gateway override keys.
     for key in pdd_infra::redact::CODEX_CHILD_ENV_KEYS {
-        next.remove(*key);
+        if *key != "OPENAI_API_KEY" {
+            next.remove(*key);
+        }
     }
     next.insert(
         "CODEX_HOME".to_string(),
@@ -1355,6 +1391,27 @@ pub fn build_clean_codex_child_env(
     );
     if let Some(gt) = grant_token.filter(|s| s.starts_with("pddg_")) {
         next.insert("CODEX_CONNECTORS_TOKEN".to_string(), gt.to_string());
+    }
+    next
+}
+
+pub(crate) fn build_clean_codex_child_env_with_refresh(
+    base_env: &BTreeMap<String, String>,
+    runtime_dir: &Path,
+    grant_token: Option<&str>,
+    refresh_token_url_override: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut next = build_clean_codex_child_env(base_env, runtime_dir, grant_token);
+    if let Some(url) = refresh_token_url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        next.insert(
+            "CODEX_REFRESH_TOKEN_URL_OVERRIDE".to_string(),
+            url.to_string(),
+        );
+    } else {
+        next.remove("CODEX_REFRESH_TOKEN_URL_OVERRIDE");
     }
     next
 }
@@ -1722,4 +1779,99 @@ fn herdr_resume_skips_known_options_and_never_uses_picker_prompts() {
         let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
         assert_eq!(inspect_codex_invocation(&args).resume_id(), expected);
     }
+}
+
+#[test]
+fn shared_codex_release_defers_writeback_until_last_live_holder_exits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let user_codex = tmp.path().join("user-codex");
+    let runtime_dir = tmp.path().join("pdd-codex-shared");
+    let pids_dir = runtime_dir.join("pids");
+    fs::create_dir_all(&user_codex).unwrap();
+    fs::create_dir_all(&pids_dir).unwrap();
+    fs::create_dir_all(runtime_dir.join("agents")).unwrap();
+    fs::write(runtime_dir.join("history.jsonl"), b"window-b-entry\n").unwrap();
+    fs::write(runtime_dir.join("agents/draft.toml"), b"name = \"b\"\n").unwrap();
+
+    // Window A (exiting synthetic pid) and Window B (live current process pid) share runtime_dir.
+    let live_pid = std::process::id();
+    let exiting_pid = live_pid.saturating_add(1_000_000);
+    fs::write(pids_dir.join(exiting_pid.to_string()), b"{}").unwrap();
+    fs::write(pids_dir.join(live_pid.to_string()), b"{}").unwrap();
+
+    let env = BTreeMap::new();
+    // Window A exits while Window B is still alive: must NOT move runtime files out from under Window B!
+    let _ = release_shared_codex_session_for_lease(
+        &runtime_dir,
+        Some(&user_codex),
+        exiting_pid,
+        None,
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert!(
+        runtime_dir.join("history.jsonl").is_file(),
+        "Window A exiting must keep history.jsonl in shared runtime_dir for live Window B"
+    );
+    assert!(
+        runtime_dir.join("agents/draft.toml").is_file(),
+        "Window A exiting must keep agents/draft.toml in shared runtime_dir for live Window B"
+    );
+    assert!(!user_codex.join("history.jsonl").exists());
+
+    // Window B (last live holder) exits: files ARE moved cleanly into user_codex!
+    let _ = release_shared_codex_session_for_lease(
+        &runtime_dir,
+        Some(&user_codex),
+        live_pid,
+        None,
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(
+        fs::read_to_string(user_codex.join("history.jsonl")).unwrap(),
+        "window-b-entry\n"
+    );
+    assert_eq!(
+        fs::read_to_string(user_codex.join("agents/draft.toml")).unwrap(),
+        "name = \"b\"\n"
+    );
+}
+
+#[test]
+fn build_clean_codex_child_env_preserves_openai_api_key_and_strips_other_codex_keys() {
+    let base = BTreeMap::from([
+        ("OPENAI_API_KEY".into(), "sk-user-tool-key".into()),
+        ("CODEX_API_KEY".into(), "strip-me".into()),
+        ("CODEX_ACCESS_TOKEN".into(), "strip-me".into()),
+        ("OPENAI_BASE_URL".into(), "https://override.invalid".into()),
+        ("PDD_CODEX_GATEWAY_GRANT".into(), "strip-me".into()),
+        ("CODEX_CONNECTORS_TOKEN".into(), "stale-connector".into()),
+        ("PDD_TOKEN".into(), "strip-pdd-token".into()),
+    ]);
+    let rt = Path::new("/tmp/codex-rt-test");
+    let cleaned = build_clean_codex_child_env(&base, rt, Some("pddg_lse_1_tok"));
+    assert_eq!(
+        cleaned.get("OPENAI_API_KEY").map(String::as_str),
+        Some("sk-user-tool-key"),
+        "ambient OPENAI_API_KEY must be preserved for child tools"
+    );
+    for stripped in [
+        "CODEX_API_KEY",
+        "CODEX_ACCESS_TOKEN",
+        "OPENAI_BASE_URL",
+        "PDD_CODEX_GATEWAY_GRANT",
+        "PDD_TOKEN",
+    ] {
+        assert!(
+            !cleaned.contains_key(stripped),
+            "{stripped} must be stripped"
+        );
+    }
+    assert_eq!(
+        cleaned.get("CODEX_CONNECTORS_TOKEN").map(String::as_str),
+        Some("pddg_lse_1_tok")
+    );
 }

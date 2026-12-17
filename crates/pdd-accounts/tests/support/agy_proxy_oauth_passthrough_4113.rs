@@ -266,7 +266,9 @@ fn handle_direct_upstream(socket: TcpStream, requests: &Mutex<Vec<RecordedReques
                 "error": "third_party_unauthorized",
             }),
         );
-    } else if path.starts_with("/www.googleapis.com/") {
+    } else if path.starts_with("/www.googleapis.com/")
+        || path.starts_with("/daily-cloudcode-pa.googleapis.com/")
+    {
         write_json_response(
             socket,
             200,
@@ -345,8 +347,9 @@ fn oauth2_and_www_passthrough_preserves_third_party_traffic_and_isolates_gateway
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // Verify gateway received ONLY Antigravity requests (cloudcode-pa, daily-cloudcode-pa,
-    // and www.googleapis.com with exact placeholder bearer auth).
+    // Verify gateway received ONLY Antigravity requests (USER_INFO_OVERRIDE_URL ->
+    // www.googleapis.com/oauth2/v2/userinfo, cloudcode-pa, daily-cloudcode-pa, aicode
+    // with exact placeholder bearer auth).
     let gw = cloud.state.lock().unwrap();
     assert_eq!(gw.leases, 1);
     assert_eq!(gw.releases, 1);
@@ -362,6 +365,7 @@ fn oauth2_and_www_passthrough_preserves_third_party_traffic_and_isolates_gateway
             format!("/v1/agy-gateway/{LEASE_ID}/www.googleapis.com/oauth2/v2/userinfo?alt=json"),
             format!("/v1/agy-gateway/{LEASE_ID}/cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"),
             format!("/v1/agy-gateway/{LEASE_ID}/daily-cloudcode-pa.googleapis.com/v1internal:generateContent"),
+            format!("/v1/agy-gateway/{LEASE_ID}/aicode.googleapis.com/v1internal:generateContent"),
         ]
     );
     for req in &gw.gateway_requests {
@@ -372,8 +376,9 @@ fn oauth2_and_www_passthrough_preserves_third_party_traffic_and_isolates_gateway
         assert!(!req.headers.contains_key("proxy-authorization"));
     }
 
-    // Verify direct upstream received all non-placeholder oauth2.googleapis.com and www.googleapis.com
-    // requests with caller credentials intact and ZERO gateway grant leakage.
+    // Verify direct upstream received all non-placeholder cloudcode requests with caller
+    // credentials intact and ZERO gateway grant leakage (oauth2.googleapis.com and
+    // www.googleapis.com are no longer MITM-intercepted).
     let direct = upstream.requests.lock().unwrap();
     let direct_paths: Vec<(&str, &str)> = direct
         .iter()
@@ -381,21 +386,10 @@ fn oauth2_and_www_passthrough_preserves_third_party_traffic_and_isolates_gateway
         .collect();
     assert_eq!(
         direct_paths,
-        vec![
-            ("POST", "/oauth2.googleapis.com/token"),
-            ("POST", "/oauth2.googleapis.com/token"),
-            ("POST", "/oauth2.googleapis.com/token"),
-            ("POST", "/oauth2.googleapis.com/token"),
-            ("POST", "/oauth2.googleapis.com/token"),
-            (
-                "GET",
-                "/oauth2.googleapis.com/tokeninfo?access_token=third-party-check"
-            ),
-            ("POST", "/oauth2.googleapis.com/revoke"),
-            ("GET", "/www.googleapis.com/drive/v3/about?fields=user"),
-            ("GET", "/www.googleapis.com/discovery/v1/apis"),
-            ("GET", "/www.googleapis.com/status/401"),
-        ]
+        vec![(
+            "GET",
+            "/daily-cloudcode-pa.googleapis.com/v1internal:direct"
+        ),]
     );
     for req in direct.iter() {
         assert!(
@@ -411,26 +405,10 @@ fn oauth2_and_www_passthrough_preserves_third_party_traffic_and_isolates_gateway
             "proxy credentials leaked to direct upstream"
         );
     }
-    assert!(direct[0]
-        .body
-        .contains("refresh_token=1%2F%2Freal-gcloud-refresh"));
-    assert!(direct[1].body.contains("scope=pdd-agy-placeholder"));
-    assert!(direct[2]
-        .body
-        .contains("\"refresh_token\":\"1//real-json-refresh\""));
     assert_eq!(
-        direct[3].body,
-        r#"{"refresh_token":"real-tok","refresh_token":"pdd-agy-placeholder"}"#
+        direct[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer third-party-gcp-token")
     );
-    assert_eq!(
-        direct[4].body,
-        r#"{"refresh_token":"pdd-agy-placeholder","refresh_token":"pdd-agy-placeholder"}"#
-    );
-    assert_eq!(
-        direct[7].headers.get("authorization").map(String::as_str),
-        Some("Bearer real-third-party-oauth-cred")
-    );
-    assert!(!direct[8].headers.contains_key("authorization"));
 }
 
 #[test]
@@ -455,128 +433,36 @@ fn oauth2_and_www_passthrough_child() {
 
     let client = proxy_client();
 
-    // 1. Antigravity placeholder POST /token (form-encoded) -> local stub, never hits upstream.
-    let form_stub: Value = client
-        .post("https://oauth2.googleapis.com/token")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(format!(
-            "grant_type=refresh_token&refresh_token={PLACEHOLDER}"
-        ))
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(form_stub["access_token"], PLACEHOLDER);
-    assert_eq!(form_stub["token_type"], "Bearer");
-    assert!(form_stub.get("source").is_none());
+    // 1. oauth2.googleapis.com is NOT in the MITM host list: the ephemeral session CA
+    // must NOT include oauth2.googleapis.com so curl/gcloud/python verify real OS TLS chains.
+    assert!(
+        !ca_der
+            .as_ref()
+            .windows(b"oauth2.googleapis.com".len())
+            .any(|w| w == b"oauth2.googleapis.com"),
+        "ephemeral CA must not mention oauth2.googleapis.com"
+    );
 
-    // 2. Antigravity placeholder POST /token (JSON) -> local stub, never hits upstream.
-    let json_stub: Value = client
-        .post("https://oauth2.googleapis.com/token")
-        .header("content-type", "application/json")
-        .body(json!({"grant_type": "refresh_token", "refresh_token": PLACEHOLDER}).to_string())
-        .send()
-        .unwrap()
-        .json()
+    // 2. USER_INFO_OVERRIDE_URL points to loopback HTTP /__pdd_agy_userinfo/<32-hex-token> (no www.googleapis.com MITM).
+    let userinfo_url = std::env::var("USER_INFO_OVERRIDE_URL")
+        .expect("SessionProxy must set USER_INFO_OVERRIDE_URL");
+    let (userinfo_origin, userinfo_token) = userinfo_url
+        .split_once("/__pdd_agy_userinfo/")
+        .unwrap_or_else(|| panic!("unexpected USER_INFO_OVERRIDE_URL: {userinfo_url}"));
+    assert!(
+        userinfo_origin.starts_with("http://127.0.0.1:")
+            && userinfo_token.len() == 32
+            && userinfo_token.bytes().all(|b| b.is_ascii_hexdigit()),
+        "unexpected USER_INFO_OVERRIDE_URL: {userinfo_url}"
+    );
+    let direct_http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
         .unwrap();
-    assert_eq!(json_stub["access_token"], PLACEHOLDER);
-    assert!(json_stub.get("source").is_none());
 
-    // 3. Third-party gcloud/SDK POST /token (form-encoded real refresh_token) -> direct upstream.
-    let real_form: Value = client
-        .post("https://oauth2.googleapis.com/token")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body("grant_type=refresh_token&refresh_token=1%2F%2Freal-gcloud-refresh&client_id=gcloud")
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(real_form["source"], "direct-oauth-upstream");
-    assert_eq!(real_form["access_token"], "real-upstream-access-token");
-
-    // 4. Third-party POST /token where scope happens to contain placeholder text -> still upstream!
-    let scope_collision: Value = client
-        .post("https://oauth2.googleapis.com/token")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(format!(
-            "grant_type=refresh_token&refresh_token=1%2F%2Freal-other&scope={PLACEHOLDER}"
-        ))
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(scope_collision["source"], "direct-oauth-upstream");
-
-    // 5. Third-party JSON POST /token -> direct upstream.
-    let real_json: Value = client
-        .post("https://oauth2.googleapis.com/token")
-        .header("content-type", "application/json")
-        .body(
-            json!({"grant_type": "refresh_token", "refresh_token": "1//real-json-refresh"})
-                .to_string(),
-        )
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(real_json["source"], "direct-oauth-upstream");
-
-    // 5b. Duplicate JSON refresh_token keys (real + placeholder, and duplicate placeholder)
-    // must fail closed and forward directly upstream rather than returning the local stub.
-    let dup_mixed_json: Value = client
-        .post("https://oauth2.googleapis.com/token")
-        .header("content-type", "application/json")
-        .body(r#"{"refresh_token":"real-tok","refresh_token":"pdd-agy-placeholder"}"#)
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(dup_mixed_json["source"], "direct-oauth-upstream");
-
-    let dup_placeholder_json: Value = client
-        .post("https://oauth2.googleapis.com/token")
-        .header("content-type", "application/json")
-        .body(r#"{"refresh_token":"pdd-agy-placeholder","refresh_token":"pdd-agy-placeholder"}"#)
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(dup_placeholder_json["source"], "direct-oauth-upstream");
-
-    // 6. Oversized POST /token (> 64 KiB) -> 413 Payload Too Large locally.
-    let oversized = client
-        .post("https://oauth2.googleapis.com/token")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body("x".repeat(70 * 1024))
-        .send()
-        .unwrap();
-    assert_eq!(oversized.status().as_u16(), 413);
-
-    // 7. Third-party GET /tokeninfo -> direct upstream (NOT 403!).
-    let tokeninfo_resp = client
-        .get("https://oauth2.googleapis.com/tokeninfo?access_token=third-party-check")
-        .send()
-        .unwrap();
-    assert_eq!(tokeninfo_resp.status().as_u16(), 200);
-    let tokeninfo: Value = tokeninfo_resp.json().unwrap();
-    assert_eq!(tokeninfo["source"], "direct-oauth-upstream");
-    assert_eq!(tokeninfo["endpoint"], "tokeninfo");
-
-    // 8. Third-party POST /revoke -> direct upstream (NOT 403!).
-    let revoke_resp = client
-        .post("https://oauth2.googleapis.com/revoke")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body("token=third-party-token")
-        .send()
-        .unwrap();
-    assert_eq!(revoke_resp.status().as_u16(), 200);
-    let revoke: Value = revoke_resp.json().unwrap();
-    assert_eq!(revoke["source"], "direct-oauth-upstream");
-    assert_eq!(revoke["revoked"], true);
-
-    // 9. www.googleapis.com WITH Antigravity placeholder bearer -> PDD Cloud gateway.
-    let agy_www: Value = client
-        .get("https://www.googleapis.com/oauth2/v2/userinfo")
+    // 3. GET USER_INFO_OVERRIDE_URL WITH Antigravity placeholder bearer -> PDD Cloud gateway userinfo.
+    let agy_www: Value = direct_http
+        .get(&userinfo_url)
         .header("authorization", format!("Bearer {PLACEHOLDER}"))
         .send()
         .unwrap()
@@ -584,9 +470,9 @@ fn oauth2_and_www_passthrough_child() {
         .unwrap();
     assert_eq!(agy_www["source"], "pdd-cloud-gateway");
 
-    // 10. www.googleapis.com WITH lowercase `bearer` + placeholder -> PDD Cloud gateway.
-    let agy_www_lower: Value = client
-        .get("https://www.googleapis.com/oauth2/v2/userinfo?alt=json")
+    // 4. GET USER_INFO_OVERRIDE_URL?alt=json WITH lowercase `bearer` + placeholder -> PDD Cloud gateway.
+    let agy_www_lower: Value = direct_http
+        .get(format!("{userinfo_url}?alt=json"))
         .header("authorization", format!("bearer {PLACEHOLDER}"))
         .send()
         .unwrap()
@@ -594,39 +480,40 @@ fn oauth2_and_www_passthrough_child() {
         .unwrap();
     assert_eq!(agy_www_lower["source"], "pdd-cloud-gateway");
 
-    // 11. www.googleapis.com WITH third-party bearer token -> direct upstream, NOT gateway.
-    let third_party_www: Value = client
-        .get("https://www.googleapis.com/drive/v3/about?fields=user")
-        .header("authorization", "Bearer real-third-party-oauth-cred")
+    // 5. Missing or wrong auth on USER_INFO_OVERRIDE_URL fails closed with 403; non-GET returns 405.
+    let unauth_userinfo = direct_http.get(&userinfo_url).send().unwrap();
+    assert_eq!(unauth_userinfo.status().as_u16(), 403);
+    let wrong_auth_userinfo = direct_http
+        .get(&userinfo_url)
+        .header("authorization", "Bearer wrong-token")
         .send()
-        .unwrap()
-        .json()
         .unwrap();
-    assert_eq!(third_party_www["source"], "direct-www-upstream");
-
-    // 12. www.googleapis.com WITHOUT Authorization header -> direct upstream, NOT gateway.
-    let unauth_www: Value = client
-        .get("https://www.googleapis.com/discovery/v1/apis")
+    assert_eq!(wrong_auth_userinfo.status().as_u16(), 403);
+    let post_userinfo = direct_http
+        .post(&userinfo_url)
+        .header("authorization", format!("Bearer {PLACEHOLDER}"))
         .send()
-        .unwrap()
-        .json()
         .unwrap();
-    assert_eq!(unauth_www["source"], "direct-www-upstream");
+    assert_eq!(post_userinfo.status().as_u16(), 405);
+    let bare_userinfo = direct_http
+        .get(format!("{userinfo_origin}/__pdd_agy_userinfo"))
+        .header("authorization", format!("Bearer {PLACEHOLDER}"))
+        .send()
+        .unwrap();
+    assert_eq!(bare_userinfo.status().as_u16(), 403);
+    let wrong_token_userinfo = direct_http
+        .get(format!(
+            "{userinfo_origin}/__pdd_agy_userinfo/00000000000000000000000000000000"
+        ))
+        .header("authorization", format!("Bearer {PLACEHOLDER}"))
+        .send()
+        .unwrap();
+    assert_eq!(wrong_token_userinfo.status().as_u16(), 403);
 
-    // 13. Direct upstream 401 on third-party www.googleapis.com must NOT invalidate shared lease.
+    // 6. Shared lease stays intact after rejected local userinfo probes.
     let shared_path = PathBuf::from(std::env::var_os("AGY_4113_STATE_DIR").unwrap())
         .join("agy-runtime/shared.json");
     assert!(shared_path.is_file());
-    let third_party_401 = client
-        .get("https://www.googleapis.com/status/401")
-        .header("authorization", "Bearer expired-third-party-cred")
-        .send()
-        .unwrap();
-    assert_eq!(third_party_401.status().as_u16(), 401);
-    assert!(
-        shared_path.is_file(),
-        "third-party direct upstream 401 must not invalidate Antigravity shared lease"
-    );
 
     // 14. cloudcode-pa.googleapis.com and daily-cloudcode-pa.googleapis.com still route via gateway.
     let cloudcode: Value = client
@@ -646,6 +533,26 @@ fn oauth2_and_www_passthrough_child() {
         .json()
         .unwrap();
     assert_eq!(daily["source"], "pdd-cloud-gateway");
+
+    // 15. aicode.googleapis.com WITH placeholder bearer -> PDD Cloud gateway.
+    let aicode: Value = client
+        .post("https://aicode.googleapis.com/v1internal:generateContent")
+        .header("authorization", format!("Bearer {PLACEHOLDER}"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(aicode["source"], "pdd-cloud-gateway");
+
+    // 16. daily-cloudcode-pa.googleapis.com WITHOUT placeholder bearer -> direct upstream, NOT gateway.
+    let direct_cloudcode: Value = client
+        .get("https://daily-cloudcode-pa.googleapis.com/v1internal:direct")
+        .header("authorization", "Bearer third-party-gcp-token")
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(direct_cloudcode["source"], "direct-www-upstream");
 }
 
 #[test]
@@ -683,16 +590,16 @@ fn preserves_user_no_proxy_entries_while_stripping_managed_host_bypasses_and_wil
     let text1 = fs::read_to_string(&report).unwrap();
     assert!(
         text1.contains(
-            "NO_PROXY=localhost,127.0.0.1,.corp.internal,storage.googleapis.com,10.0.0.0/8\n"
+            "NO_PROXY=::1,localhost,127.0.0.1,.corp.internal,storage.googleapis.com,oauth2.googleapis.com,10.0.0.0/8\n"
         ),
         "unexpected NO_PROXY output: {text1}"
     );
     assert!(
-        text1.contains("no_proxy=[::1],my-app.us-central1.run.app\n"),
+        text1.contains("no_proxy=localhost,127.0.0.1,[::1],my-app.us-central1.run.app\n"),
         "unexpected no_proxy output: {text1}"
     );
 
-    // Case 2: Wildcard-only NO_PROXY is omitted while valid lowercase no_proxy is preserved.
+    // Case 2: Wildcard-only NO_PROXY falls back to loopback defaults while valid no_proxy is preserved.
     let out2 = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .envs(&env)
@@ -704,15 +611,15 @@ fn preserves_user_no_proxy_entries_while_stripping_managed_host_bypasses_and_wil
     assert!(out2.status.success(), "{out2:?}");
     let text2 = fs::read_to_string(&report).unwrap();
     assert!(
-        text2.contains("NO_PROXY_SET=\n"),
-        "wildcard-only NO_PROXY should be removed, got: {text2}"
+        text2.contains("NO_PROXY=localhost,127.0.0.1,::1\n"),
+        "wildcard-only NO_PROXY should fall back to loopback defaults, got: {text2}"
     );
     assert!(
-        text2.contains("no_proxy=localhost,.internal.local\n"),
-        "valid no_proxy should be preserved, got: {text2}"
+        text2.contains("no_proxy=127.0.0.1,::1,localhost,.internal.local\n"),
+        "valid no_proxy should be preserved with loopback entries, got: {text2}"
     );
 
-    // Case 3: Neither NO_PROXY nor no_proxy set -> neither injected into child env.
+    // Case 3: Neither NO_PROXY nor no_proxy set -> loopback defaults injected into both.
     let out3 = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .envs(&env)
@@ -721,8 +628,14 @@ fn preserves_user_no_proxy_entries_while_stripping_managed_host_bypasses_and_wil
         .unwrap();
     assert!(out3.status.success(), "{out3:?}");
     let text3 = fs::read_to_string(&report).unwrap();
-    assert!(text3.contains("NO_PROXY_SET=\n"), "{text3}");
-    assert!(text3.contains("no_proxy_set=\n"), "{text3}");
+    assert!(
+        text3.contains("NO_PROXY=localhost,127.0.0.1,::1\n"),
+        "{text3}"
+    );
+    assert!(
+        text3.contains("no_proxy=localhost,127.0.0.1,::1\n"),
+        "{text3}"
+    );
 }
 
 #[test]

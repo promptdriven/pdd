@@ -13,9 +13,10 @@ use super::format::{
     extract_codex_email, next_disambiguated_label, sanitize_label, sanitize_status_text,
 };
 use super::import_auth::{
-    assert_non_symlink_import_file, detect_import_provider, parse_claude_token_text,
-    read_claude_token_from_path, read_codex_full_auth_bundle, read_local_claude_token,
-    resolve_codex_import_source, scrub_imported_codex_source_refresh_token,
+    assert_non_symlink_import_file, detect_import_provider, parse_claude_credential_bundle_text,
+    read_claude_credential_bundle_from_path, read_codex_full_auth_bundle,
+    read_local_claude_credential_bundle, resolve_codex_import_source,
+    scrub_imported_codex_source_refresh_token, ClaudeCredentialBundle,
 };
 use super::share::{
     apply_share_payloads_to_accounts, fetch_accounts_list, format_share_suffix,
@@ -700,18 +701,30 @@ pub fn extract_isolated_claude_setup_token(
     login_output: &str,
     now_ms: i64,
 ) -> Result<String, CloudAccountsError> {
-    if !login_output.trim().is_empty() {
-        if let Some(tok) =
-            parse_claude_token_text(login_output, "claude setup-token output", now_ms, false)?
-        {
-            return Ok(tok);
-        }
-    }
+    extract_isolated_claude_setup_bundle(temp_claude_dir, login_output, now_ms)
+        .map(|bundle| bundle.oauth_token)
+}
+
+pub fn extract_isolated_claude_setup_bundle(
+    temp_claude_dir: Option<&Path>,
+    login_output: &str,
+    now_ms: i64,
+) -> Result<ClaudeCredentialBundle, CloudAccountsError> {
     if let Some(dir) = temp_claude_dir {
-        match read_claude_token_from_path(dir, Some(now_ms)) {
-            Ok(tok) => return Ok(tok),
+        match read_claude_credential_bundle_from_path(dir, Some(now_ms)) {
+            Ok(bundle) => return Ok(bundle),
             Err(err) if err.code() == "expired_local_login" => return Err(err),
             Err(_) => {}
+        }
+    }
+    if !login_output.trim().is_empty() {
+        if let Some(bundle) = parse_claude_credential_bundle_text(
+            login_output,
+            "claude setup-token output",
+            now_ms,
+            false,
+        )? {
+            return Ok(bundle);
         }
     }
     Err(CloudAccountsError::new(
@@ -1292,13 +1305,13 @@ fn enroll_single_iteration(
     };
 
     let mut temp_claude_dir: Option<PathBuf> = None;
-    let oauth_token_res = (|| -> Result<Option<String>, CloudAccountsError> {
+    let claude_bundle_res = (|| -> Result<Option<ClaudeCredentialBundle>, CloudAccountsError> {
         if agy_bundle.is_some() {
             return Ok(None);
         }
         if mode == "add" {
             if loop_state.is_none() && !piped_stdin.trim().is_empty() {
-                return Ok(Some(extract_isolated_claude_setup_token(
+                return Ok(Some(extract_isolated_claude_setup_bundle(
                     None,
                     piped_stdin,
                     now_ms,
@@ -1327,15 +1340,18 @@ fn enroll_single_iteration(
                 return Ok(None);
             }
             let combined = format!("{}\n{}", login_res.stdout, login_res.stderr);
-            let tok = extract_isolated_claude_setup_token(Some(&dir), &combined, now_ms)?;
+            let cred = extract_isolated_claude_setup_bundle(Some(&dir), &combined, now_ms)?;
             remove_temp_private_dir(temp_claude_dir.as_deref());
             temp_claude_dir = None;
-            Ok(Some(tok))
+            Ok(Some(cred))
         } else if let Some(from_str) = from_option.map(str::trim).filter(|s| !s.is_empty()) {
             let path = resolve_absolute(&cwd.join(from_str));
-            Ok(Some(read_claude_token_from_path(&path, Some(now_ms))?))
+            Ok(Some(read_claude_credential_bundle_from_path(
+                &path,
+                Some(now_ms),
+            )?))
         } else {
-            Ok(Some(read_local_claude_token(
+            Ok(Some(read_local_claude_credential_bundle(
                 env,
                 piped_stdin,
                 Some(now_ms),
@@ -1346,8 +1362,8 @@ fn enroll_single_iteration(
 
     let bundle = if let Some(bundle) = agy_bundle {
         bundle
-    } else if let Some(oauth_token) = oauth_token_res? {
-        json!({ "oauth_token": oauth_token })
+    } else if let Some(claude_bundle) = claude_bundle_res? {
+        claude_bundle.to_upload_json()
     } else {
         return Ok(IterationOutcome {
             exit_code: 1,

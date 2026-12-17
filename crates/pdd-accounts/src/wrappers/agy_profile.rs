@@ -39,11 +39,22 @@ const DATA_DIRS: &[&str] = &[
     ".gemini/antigravity-cli/brain",
     ".gemini/antigravity-cli/skills",
     ".gemini/antigravity-cli/presence",
+    ".gemini/antigravity-cli/knowledge",
+    ".gemini/antigravity-cli/crashes",
+    ".gemini/antigravity-cli/log",
+    ".gemini/antigravity-cli/mcp",
+    ".gemini/antigravity-cli/annotations",
+    ".gemini/antigravity-cli/implicit",
+    ".gemini/antigravity-cli/scratch",
+    ".gemini/antigravity-browser-profile",
     ".gemini/antigravity/conversations",
     ".gemini/antigravity/conversations_precompact",
     ".gemini/antigravity/brain",
     ".gemini/antigravity/skills",
     ".gemini/config/skills",
+    ".gemini/config/plugins",
+    ".gemini/config/projects",
+    ".gemini/config/sidecars",
     ".gemini/skills",
 ];
 
@@ -65,9 +76,6 @@ pub(crate) fn isolated_agy_env(
                     | "GOOGLE_API_KEY"
                     | "GOOGLE_GEMINI_BASE_URL"
                     | "GOOGLE_VERTEX_BASE_URL"
-                    | "GOOGLE_APPLICATION_CREDENTIALS"
-                    | "GH_TOKEN"
-                    | "GITHUB_TOKEN"
                     | "JETSKI_OAUTH_TOKEN"
                     | "AICODE_ENDPOINT_URL"
                     | "ANTIGRAVITY_APP_DATA_DIR"
@@ -76,7 +84,6 @@ pub(crate) fn isolated_agy_env(
                     | "ANTIGRAVITY_CREDENTIAL_SCOPE"
                     | "GEMINI_HOME"
                     | "JETSKI_APP_DATA_DIR"
-                    | "CLOUDSDK_CONFIG"
             )
     });
     child.insert("HOME".into(), home.to_string_lossy().into_owned());
@@ -87,6 +94,7 @@ pub(crate) fn isolated_agy_env(
         }
     }
     child.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "true".into());
+    child.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
     child
 }
 
@@ -200,12 +208,7 @@ fn private_agy_path(relative: &Path) -> bool {
         let name = component.to_string_lossy().to_ascii_lowercase();
         matches!(
             name.as_str(),
-            "antigravity-oauth-token"
-                | "acp-auth-state.json"
-                | "plugin-secrets.json"
-                | "daemon"
-                | "updater"
-                | "persistent_terminals"
+            "antigravity-oauth-token" | "daemon" | "updater" | "persistent_terminals"
         ) || [
             ".pid",
             ".sock",
@@ -284,12 +287,56 @@ fn read_resume_index(home: &Path) -> io::Result<Option<ResumeIndex>> {
     }
 }
 
+fn is_secret_persisted_agy_file(relative: &Path) -> bool {
+    relative.starts_with(".gemini")
+        && relative.file_name().is_some_and(|name| {
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "plugin-secrets.json" | "acp-auth-state.json"
+            )
+        })
+}
+
+fn is_transient_entry(relative: &Path) -> bool {
+    relative.iter().any(|component| {
+        let name = component.to_string_lossy().to_ascii_lowercase();
+        name == ".ds_store"
+            || name.starts_with(".pdd-agy-")
+            || [
+                ".pid",
+                ".sock",
+                ".lock",
+                ".db-wal",
+                ".db-shm",
+                ".db-journal",
+                ".tmp",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    })
+}
+
+fn tighten_secret_file_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 fn can_publish_directory(source_home: &Path, relative: &Path) -> io::Result<bool> {
     for entry in fs::read_dir(source_home.join(relative))? {
         let entry = entry?;
         let path = relative.join(entry.file_name());
         let kind = entry.file_type()?;
         if private_agy_path(&path)
+            || is_transient_entry(&path)
             || !(kind.is_file() || kind.is_dir())
             || (kind.is_dir() && !can_publish_directory(source_home, &path)?)
         {
@@ -297,6 +344,38 @@ fn can_publish_directory(source_home: &Path, relative: &Path) -> io::Result<bool
         }
     }
     Ok(true)
+}
+
+fn copy_dir_recursive(source: &Path, destination: &Path) -> io::Result<()> {
+    create_private_dir_atomic(destination, true)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let dst = destination.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst)?;
+        } else if kind.is_file() {
+            let mut in_opts = OpenOptions::new();
+            open_options_nofollow(in_opts.read(true));
+            let mut input = in_opts.open(entry.path())?;
+            let mut out_opts = OpenOptions::new();
+            open_options_nofollow(out_opts.write(true).create_new(true));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                out_opts.mode(0o600);
+            }
+            let mut output = out_opts.open(&dst)?;
+            io::copy(&mut input, &mut output)?;
+            output.set_permissions(input.metadata()?.permissions())?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot copy non-regular entry across devices",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn log_conflict(relative: &Path) {
@@ -355,6 +434,19 @@ fn publish(source: &Path, target: &Path, before: Option<&Metadata>) -> io::Resul
                 install_replacement(&temporary, target, before)
             })();
             let _ = fs::remove_file(temporary);
+            result
+        }
+        Err(error)
+            if error.kind() == io::ErrorKind::CrossesDevices
+                && before.is_none()
+                && source.is_dir() =>
+        {
+            let temporary = target.with_file_name(format!(".pdd-agy-dir-{}.tmp", Uuid::new_v4()));
+            let result = (|| {
+                copy_dir_recursive(source, &temporary)?;
+                install_replacement(&temporary, target, None)
+            })();
+            let _ = fs::remove_dir_all(&temporary);
             result
         }
         result => result,
@@ -439,11 +531,25 @@ impl Profile {
                 }
             }
         }
-        #[cfg(unix)]
-        if regular_file(&personal, Path::new(SUMMARY_DB)).is_ok()
-            && matches!(metadata(&personal, Path::new(".gemini/antigravity-cli")), Ok(Some(meta)) if meta.is_dir())
-        {
-            link_entry(&personal.join(SUMMARY_DB), &isolated.join(SUMMARY_DB))?;
+        match regular_file(&personal, Path::new(SUMMARY_DB)) {
+            Ok(Some(meta)) if matches!(metadata(&personal, Path::new(".gemini/antigravity-cli")), Ok(Some(dir)) if dir.is_dir()) =>
+            {
+                #[cfg(unix)]
+                {
+                    let _ = meta;
+                    link_entry(&personal.join(SUMMARY_DB), &isolated.join(SUMMARY_DB))?;
+                }
+                #[cfg(not(unix))]
+                {
+                    let bytes = read_file(&personal.join(SUMMARY_DB))?;
+                    write_atomic_private(&isolated.join(SUMMARY_DB), &bytes, 0o700, 0o600)
+                        .map_err(io::Error::other)?;
+                    initial.insert(PathBuf::from(SUMMARY_DB), meta);
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+            Err(error) => return Err(error),
         }
         let mut onboarding = None;
         for path in [ONBOARDING_PATH, RESUME_PATH] {
@@ -565,15 +671,20 @@ impl Profile {
                     self.write_onboarding()?;
                     continue;
                 }
-                if !(kind.is_file() || kind.is_dir()) || !linkable(&self.personal, &relative, kind)
+                if relative == Path::new(SUMMARY_DB) {
+                    if kind.is_file() {
+                        self.write_summary_db(&entry.path())?;
+                    }
+                    continue;
+                }
+                if !(kind.is_file() || kind.is_dir())
+                    || !linkable(&self.personal, &relative, kind)
+                    || is_transient_entry(&relative)
                 {
                     continue;
                 }
 
                 let before = self.initial.get(&relative);
-                if before.is_none() && branch.as_os_str().is_empty() {
-                    continue;
-                }
                 let target = self.personal.join(&relative);
                 match metadata(&self.personal, &relative) {
                     Ok(Some(current))
@@ -581,7 +692,11 @@ impl Profile {
                             && current.is_file()
                             && before.is_some_and(|before| same_file(before, &current)) =>
                     {
-                        fs::set_permissions(entry.path(), current.permissions())?;
+                        if is_secret_persisted_agy_file(&relative) {
+                            tighten_secret_file_permissions(&entry.path())?;
+                        } else {
+                            fs::set_permissions(entry.path(), current.permissions())?;
+                        }
                         if !publish(&entry.path(), &target, before)? {
                             log_conflict(&relative);
                         }
@@ -593,6 +708,9 @@ impl Profile {
                                 redact_secrets(&relative.to_string_lossy(), &[])
                             );
                             continue;
+                        }
+                        if kind.is_file() && is_secret_persisted_agy_file(&relative) {
+                            tighten_secret_file_permissions(&entry.path())?;
                         }
                         match publish(&entry.path(), &target, None) {
                             Err(error)
@@ -610,6 +728,27 @@ impl Profile {
                     Ok(_) | Err(_) => log_conflict(&relative),
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn write_summary_db(&self, source: &Path) -> io::Result<()> {
+        let relative = Path::new(SUMMARY_DB);
+        let before = self.initial.get(relative);
+        let target = self.personal.join(relative);
+        match regular_file(&self.personal, relative) {
+            Ok(Some(current)) if before.is_some_and(|before| same_file(before, &current)) => {
+                fs::set_permissions(source, current.permissions())?;
+                if !publish(source, &target, before)? {
+                    log_conflict(relative);
+                }
+            }
+            Ok(None) if before.is_none() => {
+                if !publish(source, &target, None)? {
+                    log_conflict(relative);
+                }
+            }
+            Ok(_) | Err(_) => log_conflict(relative),
         }
         Ok(())
     }

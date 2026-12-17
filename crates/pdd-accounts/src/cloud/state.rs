@@ -245,17 +245,22 @@ fn resolve_verified_agy_session_personal_home(env: &BTreeMap<String, String>) ->
         return None;
     }
     let home_path = resolve_absolute(raw_path);
-    if home_path.file_name().and_then(|n| n.to_str()) != Some("home") {
-        return None;
-    }
+    let home_name = home_path.file_name().and_then(|n| n.to_str())?;
     let session_dir = home_path.parent()?;
     let session_name = session_dir.file_name()?.to_str()?;
-    let session_id = session_name.strip_prefix("session-")?;
-    if Uuid::parse_str(session_id).is_err() {
-        return None;
-    }
     let runtime_root = session_dir.parent()?;
-    if runtime_root.file_name().and_then(|n| n.to_str()) != Some("agy-runtime") {
+    let runtime_root_name = runtime_root.file_name().and_then(|n| n.to_str())?;
+    let is_short_layout = home_name == "h"
+        && runtime_root_name == "agy-rt"
+        && session_name
+            .strip_prefix("s-")
+            .is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    let is_legacy_layout = home_name == "home"
+        && runtime_root_name == "agy-runtime"
+        && session_name
+            .strip_prefix("session-")
+            .is_some_and(|id| Uuid::parse_str(id).is_ok());
+    if !is_short_layout && !is_legacy_layout {
         return None;
     }
 
@@ -298,14 +303,27 @@ fn resolve_verified_agy_session_personal_home(env: &BTreeMap<String, String>) ->
             .map(|s| s.trim())
             .is_some_and(|s| !s.is_empty());
     let expected_runtime_root = if has_explicit_state_base {
-        resolve_absolute(&resolve_pdd_state_base(env).join("agy-runtime"))
+        resolve_absolute(&resolve_pdd_state_base(env).join(runtime_root_name))
     } else {
         canon_personal
             .join(".local")
             .join("state")
             .join("pdd")
-            .join("agy-runtime")
+            .join(runtime_root_name)
     };
+    let other_root_name = if runtime_root_name == "agy-rt" {
+        "agy-runtime"
+    } else {
+        "agy-rt"
+    };
+    if let Some(state_parent) = expected_runtime_root.parent() {
+        let other_root = state_parent.join(other_root_name);
+        if personal_path.starts_with(&other_root)
+            || fs::canonicalize(&other_root).is_ok_and(|c| canon_personal.starts_with(&c))
+        {
+            return None;
+        }
+    }
     if !is_strict_private_dir(&expected_runtime_root, expected_uid) {
         return None;
     }

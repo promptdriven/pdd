@@ -21,7 +21,10 @@ use crate::cloud::classify::{is_local_reauth_unresolved, is_reauth_required_acco
 use crate::cloud::client::release_cloud_lease;
 use crate::cloud::state::{is_cloud_accounts_active, read_cloud_accounts_state};
 use crate::config::claude_gateway::{
-    build_claude_gateway_settings_overlay, restore_local_claude_gateway_config,
+    build_claude_gateway_settings_overlay_with_options, restore_local_claude_gateway_config,
+};
+use crate::config::wrapper_native_parity::{
+    resolve_claude_launch_policy, ClaudeLaunchPolicyInput, MODERN_CLAUDE_STRIPPED_ENV_VARS,
 };
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
@@ -73,7 +76,8 @@ Behavior:
   - Injects a private 0600 temporary --settings file per session and deletes it on exit.
   - Shares one PDD Cloud lease across windows and auto-rotates on quota or auth limits
     (unless --account is set).
-  - Set PDD_CLAUDE_PRESERVE_JSON=1 to keep stock JSON output byte for byte.
+  - Stock --output-format json passes through byte-for-byte by default (set
+    PDD_CLAUDE_INJECT_EFFORT_JSON=1 on -p/--print runs to opt into effort provenance).
 
 Enroll with: pdd accounts add --provider claude  (alias: pdd-claude --account <label>)
 ";
@@ -83,6 +87,11 @@ pub fn build_pdd_claude_child_env(base_env: &BTreeMap<String, String>) -> BTreeM
     for key in STRIPPED_CLAUDE_ENV_VARS {
         out.remove(*key);
     }
+    for key in MODERN_CLAUDE_STRIPPED_ENV_VARS {
+        out.remove(key);
+    }
+    out.remove("CLAUDE_CODE_GB_BASE_URL");
+    out.remove("CLAUDE_CODE_RATE_LIMIT_TIER");
     out
 }
 
@@ -277,9 +286,15 @@ fn write_session_settings_file(
     lease: &Value,
     env: &BTreeMap<String, String>,
     user_settings: Option<&Map<String, Value>>,
-) -> Result<PathBuf, CloudAccountsError> {
+    has_bare_flag: bool,
+) -> Result<(PathBuf, BTreeMap<String, String>), CloudAccountsError> {
     assert_safe_runtime_dir(sessions_dir, false, None, "pdd-claude sessions")?;
-    let built = build_claude_gateway_settings_overlay(lease, env, user_settings)?;
+    let built = build_claude_gateway_settings_overlay_with_options(
+        lease,
+        env,
+        user_settings,
+        has_bare_flag,
+    )?;
     let unique = &Uuid::new_v4().simple().to_string()[..12];
     let mut settings = built.settings().clone();
     if super::herdr::Pane::from_env(env).is_some() {
@@ -292,7 +307,22 @@ fn write_session_settings_file(
     );
     write_atomic_private(&settings_path, text.as_bytes(), 0o700, 0o600)
         .map_err(|e| CloudAccountsError::new(e, "io_error"))?;
-    Ok(settings_path)
+    let mut bare_env = BTreeMap::new();
+    if has_bare_flag {
+        if let Some(env_obj) = built.settings().get("env").and_then(Value::as_object) {
+            for (k, v) in env_obj {
+                if let Some(val) = v.as_str() {
+                    // Vars neutralized to "" in the JSON settings overlay are already scrubbed from
+                    // child_env by build_pdd_claude_child_env; omit empty strings so process.env
+                    // never gets e.g. CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR="".
+                    if !val.is_empty() {
+                        bare_env.insert(k.clone(), val.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok((settings_path, bare_env))
 }
 
 fn normalize_claude_lease_record(reply: &Value, now_ms: i64) -> Result<Value, CloudAccountsError> {
@@ -318,6 +348,14 @@ fn normalize_claude_lease_record(reply: &Value, now_ms: i64) -> Result<Value, Cl
         "label": reply.pointer("/account/label").and_then(Value::as_str),
         "delivery_mode": lease.get("delivery_mode").and_then(Value::as_str).unwrap_or("gateway_grant"),
         "anthropic_base_url": lease.get("anthropic_base_url").and_then(Value::as_str),
+        "gateway_api_base_url": lease.get("gateway_api_base_url").and_then(Value::as_str),
+        "gateway_gb_base_url": lease.get("gateway_gb_base_url").and_then(Value::as_str),
+        "rate_limit_tier": lease
+            .get("rate_limit_tier")
+            .or_else(|| reply.pointer("/account/rate_limit_tier"))
+            .and_then(Value::as_str),
+        "is_owner": reply.pointer("/account/is_owner").and_then(Value::as_bool),
+        "owner_login": reply.pointer("/account/owner_login").and_then(Value::as_str),
         "claude_oauth_token": token,
         "gateway_bearer_token": token,
         "expires_at": lease.get("expires_at").and_then(Value::as_str),
@@ -382,6 +420,7 @@ pub struct ClaudeRuntimeSession {
     label: Option<String>,
     is_paid_credits: bool,
     preferred_unavailable_fallback: Option<PreferredUnavailableFallback>,
+    bare_env: BTreeMap<String, String>,
     // The OS drops the lock even on SIGKILL. A reused PID cannot inherit it.
     holder_lock: Option<Arc<ClaudeHolderLock>>,
 }
@@ -426,7 +465,7 @@ pub fn acquire_shared_claude_session(
     pid: u32,
     user_settings: Option<&Map<String, Value>>,
 ) -> Result<ClaudeRuntimeSession, CloudAccountsError> {
-    acquire_shared_claude_session_with_options(cwd, env, pid, user_settings, None)
+    acquire_shared_claude_session_with_options(cwd, env, pid, user_settings, None, false)
 }
 
 fn acquire_shared_claude_session_with_options(
@@ -435,6 +474,7 @@ fn acquire_shared_claude_session_with_options(
     pid: u32,
     user_settings: Option<&Map<String, Value>>,
     allow_paid_credits: Option<bool>,
+    has_bare_flag: bool,
 ) -> Result<ClaudeRuntimeSession, CloudAccountsError> {
     let now_ms = now_epoch_ms();
     let runtime_root = resolve_claude_runtime_root(env);
@@ -550,7 +590,12 @@ fn acquire_shared_claude_session_with_options(
                 assert_claude_account_not_reauth(reply.get("account"), None)?;
                 let mut meta_val = normalize_claude_lease_record(&reply, now_ms)?;
                 meta_val["selected_account_id"] = json!(selected_id);
-                build_claude_gateway_settings_overlay(&meta_val, env, user_settings)?;
+                build_claude_gateway_settings_overlay_with_options(
+                    &meta_val,
+                    env,
+                    user_settings,
+                    has_bare_flag,
+                )?;
                 let meta_text = format!(
                     "{}\n",
                     serde_json::to_string_pretty(&meta_val).unwrap_or_else(|_| "{}".to_string())
@@ -562,8 +607,14 @@ fn acquire_shared_claude_session_with_options(
             }
         };
 
-        let settings_path =
-            write_session_settings_file(&sessions_dir, pid, &lease_val, env, user_settings)?;
+        let (settings_path, bare_env) = write_session_settings_file(
+            &sessions_dir,
+            pid,
+            &lease_val,
+            env,
+            user_settings,
+            has_bare_flag,
+        )?;
         let pid_path = pids_dir.join(pid.to_string());
         let lock_path = pid_path.with_extension("lock");
         let pid_text = format!(
@@ -612,6 +663,7 @@ fn acquire_shared_claude_session_with_options(
             is_paid_credits: lease_val.get("billing_mode").and_then(Value::as_str)
                 == Some("paid_credits"),
             preferred_unavailable_fallback,
+            bare_env,
             holder_lock: Some(Arc::new(ClaudeHolderLock(holder_lock))),
         })
     })
@@ -685,6 +737,7 @@ pub fn acquire_pinned_claude_session(
         pid,
         user_settings,
         None,
+        false,
     )
 }
 
@@ -695,6 +748,7 @@ fn acquire_pinned_claude_session_with_options(
     pid: u32,
     user_settings: Option<&Map<String, Value>>,
     allow_paid_credits: Option<bool>,
+    has_bare_flag: bool,
 ) -> Result<ClaudeRuntimeSession, CloudAccountsError> {
     let now_ms = now_epoch_ms();
     let runtime_root = resolve_claude_runtime_root(env);
@@ -751,12 +805,13 @@ fn acquire_pinned_claude_session_with_options(
             // `pdd accounts` shows `*` only while this process is alive.
             obj.insert("pid".to_string(), Value::from(pid));
         }
-        let settings_path = write_session_settings_file(
+        let (settings_path, bare_env) = write_session_settings_file(
             &runtime_dir.join("sessions"),
             pid,
             &lease_meta,
             env,
             user_settings,
+            has_bare_flag,
         )?;
         let lease_path = runtime_dir.join("lease.json");
         let meta_text = format!(
@@ -784,6 +839,7 @@ fn acquire_pinned_claude_session_with_options(
             is_paid_credits: lease_meta.get("billing_mode").and_then(Value::as_str)
                 == Some("paid_credits"),
             preferred_unavailable_fallback: extract_preferred_unavailable_fallback(&reply),
+            bare_env,
             holder_lock: None,
         })
     })();
@@ -869,7 +925,7 @@ fn start_claude_heartbeat(
     let refresh_lease_id = lease_id.clone();
     let invalidate_lease_id = lease_id.clone();
 
-    HeartbeatHandle::start_for_current_lease(
+    HeartbeatHandle::start_persistent_own_lease(
         HeartbeatConfig {
             initial_lease_id: lease_id.clone(),
             lease_path: session.lease_path.clone(),
@@ -1045,6 +1101,45 @@ impl ClaudeLaunch {
     }
 }
 
+fn format_pdd_claude_auth_status(env: &BTreeMap<String, String>) -> String {
+    let shared = shared_claude_runtime_dir(env, None);
+    let lease_path = shared
+        .join(SHARED_CLAUDE_RUNTIME_VERSION)
+        .join("lease.json");
+    if let Some(meta) = read_safe_json_regular_file(&lease_path, Some(current_uid())) {
+        let label = meta
+            .get("label")
+            .or_else(|| meta.get("account_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let expires = meta
+            .get("expires_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        return format!(
+            "PDD Cloud Claude auth status: active shared seat \"{label}\" (expires {expires}).\nRun `pdd accounts status` for full pool details. Your personal ~/.claude login is untouched.\n"
+        );
+    }
+    let saved = read_cloud_accounts_state(env);
+    if let Some(active) = saved.active_for("claude") {
+        let label = active
+            .get("label")
+            .or_else(|| active.get("account_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        return format!(
+            "PDD Cloud Claude auth status: selected PDD Cloud seat \"{label}\" (no active shared lease).\nRun `pdd accounts status` for full pool details. Your personal ~/.claude login is untouched.\n"
+        );
+    }
+    "PDD Cloud Claude auth status: no active PDD Cloud Claude lease.\nRun `pdd accounts status` or `pdd accounts add --provider claude`. Your personal ~/.claude login is untouched.\n"
+        .to_string()
+}
 fn run_claude(
     argv: &[String],
     cwd: &Path,
@@ -1080,11 +1175,25 @@ fn run_claude(
         && parsed.preferred_account().is_none();
     let passthrough_env = strip_pdd_env(env);
     let inspection = inspect_claude_invocation(parsed.claude_args());
-
-    let wants_effort = inspection.mode() == "leased"
-        && !inspection.has_background_flag()
-        && inspection.output_format() == Some("json")
+    let inject_effort_opt_in = env.get("PDD_CLAUDE_INJECT_EFFORT_JSON").map(String::as_str)
+        == Some("1")
         && env.get("PDD_CLAUDE_PRESERVE_JSON").map(String::as_str) != Some("1");
+    let launch_policy = resolve_claude_launch_policy(&ClaudeLaunchPolicyInput {
+        argv: parsed.claude_args().to_vec(),
+        has_bare_flag: inspection.has_bare_flag(),
+        has_print_flag: inspection.has_print_flag(),
+        output_format: inspection.output_format().map(String::from),
+        inject_effort_opt_in,
+        env_keys: env.keys().cloned().collect(),
+        gateway_origin: String::new(),
+        pddg_grant: String::new(),
+        rate_limit_tier: None,
+        is_window_1_with_replaced_cache: false,
+        is_owner: false,
+        auto_rotate: true,
+        lease_id: String::new(),
+    });
+    let wants_effort = launch_policy.mutate_json_stdout && !inspection.has_background_flag();
     let launch = |args: &[String],
                   child_env: &BTreeMap<String, String>,
                   extracted: Option<&ExtractedClaudeSettings>,
@@ -1193,6 +1302,16 @@ fn run_claude(
         };
     }
 
+    if inspection.mode() == "auth_status_pdd" {
+        if auto_fail_open && !is_cloud_accounts_active(env, None, Some("claude")) {
+            return launch(parsed.claude_args(), &passthrough_env, None, stderr)
+                .finish(stdout, stderr);
+        }
+        let status_text = format_pdd_claude_auth_status(env);
+        let _ = write!(stdout, "{}", redact_secrets(&status_text, &[]));
+        return 0;
+    }
+
     if inspection.mode() == "login_hint" {
         let _ = write!(
             stdout,
@@ -1222,13 +1341,6 @@ fn run_claude(
         return 2;
     }
 
-    if inspection.has_bare_flag() {
-        let _ = writeln!(
-            stderr,
-            "Warning: `claude --bare` disables OAuth authentication in Claude Code; pdd-claude pool tokens require standard mode (without `--bare`)."
-        );
-    }
-
     let extracted = match extract_and_parse_user_claude_settings(parsed.claude_args(), cwd) {
         Ok(e) => e,
         Err(err) => {
@@ -1239,6 +1351,7 @@ fn run_claude(
 
     let pid = std::process::id();
     let allow_paid_credits = parsed.allow_paid_credits();
+    let has_bare_flag = inspection.has_bare_flag();
     let pinned_label =
         super::session::resolve_launch_pin("claude", parsed.preferred_account(), env);
     let session_res = match pinned_label.as_deref() {
@@ -1249,6 +1362,7 @@ fn run_claude(
             pid,
             extracted.user_settings(),
             allow_paid_credits,
+            has_bare_flag,
         ),
         None => acquire_shared_claude_session_with_options(
             cwd,
@@ -1256,6 +1370,7 @@ fn run_claude(
             pid,
             extracted.user_settings(),
             allow_paid_credits,
+            has_bare_flag,
         ),
     };
 
@@ -1301,6 +1416,12 @@ fn run_claude(
         let final_args =
             inject_claude_settings_arg(extracted.stripped_args(), &session.settings_path);
         let mut child_env = build_pdd_claude_child_env(env);
+        if has_bare_flag {
+            for (k, v) in &session.bare_env {
+                child_env.insert(k.clone(), v.clone());
+            }
+            child_env.remove("CLAUDE_CODE_OAUTH_TOKEN");
+        }
         if super::herdr::Pane::from_env(env).is_some() {
             child_env.insert("HERDR_PDD_WRAPPER".into(), "claude".into());
             if let Some(id) = inspection.resume_id.as_deref() {
@@ -1415,6 +1536,58 @@ mod tests {
             "{\"result\":\"ok\",\"pdd_effort\":{\"requested_effort\":\"low\"}}\n",
         ] {
             assert_eq!(rewrite(raw, "max", "flag"), raw.as_bytes(), "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn bare_settings_env_omits_empty_neutralization_entries() {
+        use super::write_session_settings_file;
+        use std::collections::BTreeMap;
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sessions_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let lease = json!({
+            "delivery_mode": "gateway_grant",
+            "claude_oauth_token": "pddg_bare_test_tok",
+            "gateway_api_base_url": "https://gw.example.invalid",
+        });
+        let env = BTreeMap::new();
+        let (_path, bare_env) = write_session_settings_file(
+            &sessions_dir,
+            std::process::id(),
+            &lease,
+            &env,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            bare_env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("pddg_bare_test_tok")
+        );
+        assert_eq!(
+            bare_env.get("CLAUDE_CODE_USE_MANTLE").map(String::as_str),
+            Some("0")
+        );
+        for empty_key in [
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_UNIX_SOCKET",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_HOST_CREDS_FILE",
+        ] {
+            assert!(
+                !bare_env.contains_key(empty_key),
+                "empty neutralization entry {empty_key} must be omitted from --bare child_env"
+            );
         }
     }
 }

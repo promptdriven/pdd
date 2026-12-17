@@ -68,6 +68,7 @@ pub const CLAUDE_OPTIONAL_VALUE_FLAGS: &[&str] = &[
     "--from-pr",
     "--prompt-suggestions",
     "-r",
+    "--rc",
     "--remote-control",
     "--resume",
     "--teleport",
@@ -76,6 +77,7 @@ pub const CLAUDE_OPTIONAL_VALUE_FLAGS: &[&str] = &[
 ];
 
 pub const CLAUDE_BOOL_FLAGS: &[&str] = &[
+    "--allow-account-switch",
     "--allow-dangerously-skip-permissions",
     "--ax-screen-reader",
     "--bare",
@@ -110,7 +112,16 @@ pub const CLAUDE_BOOL_FLAGS: &[&str] = &[
 pub const CLAUDE_SESSION_ONLY_FLAGS: &[&str] = &[
     "--agent",
     "--agents",
+    "--allow-account-switch",
     "--allow-dangerously-skip-permissions",
+    "--autocompact",
+    "--cloud",
+    "--desktop",
+    "--effort",
+    "--model",
+    "--rc",
+    "--remote-control",
+    "--teleport",
     "--allowedTools",
     "--allowed-tools",
     "--append-system-prompt",
@@ -175,6 +186,7 @@ const PASS_THROUGH_SUBCOMMANDS: &[&str] = &[
     "rm",
     "respawn",
     "gateway",
+    "accept-program",
 ];
 
 fn is_known_claude_or_wrapper_option(token: &str) -> bool {
@@ -269,6 +281,7 @@ pub struct ClaudeInvocation {
     subcommand_arg: Option<String>,
     has_bare_flag: bool,
     has_background_flag: bool,
+    has_print_flag: bool,
     output_format: Option<String>,
     effort: Option<String>,
     pub(super) resume_id: Option<String>,
@@ -295,6 +308,10 @@ impl ClaudeInvocation {
         self.has_background_flag
     }
 
+    pub fn has_print_flag(&self) -> bool {
+        self.has_print_flag
+    }
+
     pub(super) fn output_format(&self) -> Option<&str> {
         self.output_format.as_deref()
     }
@@ -304,21 +321,15 @@ impl ClaudeInvocation {
     }
 }
 
-fn is_reserved_subcommand(name: Option<&str>) -> bool {
-    let Some(s) = name else {
-        return false;
-    };
-    matches!(s, "logout" | "login" | "setup-token" | "auth")
-        || PASS_THROUGH_SUBCOMMANDS.contains(&s)
-}
-
 pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
     let mut subcommand: Option<String> = None;
     let mut subcommand_arg: Option<String> = None;
     let mut has_help_or_version = false;
-    let mut has_bare_flag = false;
-    let mut has_background_flag = false;
-    let mut has_session_only_flag = false;
+    let mut saw_bare_flag = false;
+    let mut saw_background_flag = false;
+    let mut has_print_flag = false;
+    let mut has_session_only_before_subcmd = false;
+    let mut has_any_session_only = false;
     let mut output_format = None;
     let mut effort = None;
     let mut resume_id = None;
@@ -335,29 +346,30 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             continue;
         }
         if token == "--bare" {
+            has_any_session_only = true;
             if subcommand.is_none() {
-                has_session_only_flag = true;
+                has_session_only_before_subcmd = true;
             }
-            if !is_reserved_subcommand(subcommand.as_deref()) {
-                has_bare_flag = true;
-            }
+            saw_bare_flag = true;
             i += 1;
             continue;
         }
         if token == "--bg" || token == "--background" {
+            has_any_session_only = true;
             if subcommand.is_none() {
-                has_session_only_flag = true;
+                has_session_only_before_subcmd = true;
             }
-            if !is_reserved_subcommand(subcommand.as_deref()) {
-                has_background_flag = true;
-            }
+            saw_background_flag = true;
             i += 1;
             continue;
         }
         if let Some((flag_name, value)) = token.split_once('=').filter(|_| token.starts_with("--"))
         {
-            if subcommand.is_none() && CLAUDE_SESSION_ONLY_FLAGS.contains(&flag_name) {
-                has_session_only_flag = true;
+            if CLAUDE_SESSION_ONLY_FLAGS.contains(&flag_name) {
+                has_any_session_only = true;
+                if subcommand.is_none() {
+                    has_session_only_before_subcmd = true;
+                }
             }
             match flag_name {
                 "--output-format" => output_format = Some(value.to_string()),
@@ -368,8 +380,11 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             i += 1;
             continue;
         }
-        if subcommand.is_none() && CLAUDE_SESSION_ONLY_FLAGS.contains(&token.as_str()) {
-            has_session_only_flag = true;
+        if CLAUDE_SESSION_ONLY_FLAGS.contains(&token.as_str()) {
+            has_any_session_only = true;
+            if subcommand.is_none() {
+                has_session_only_before_subcmd = true;
+            }
         }
         if CLAUDE_VARIADIC_VALUE_FLAGS.contains(&token.as_str()) {
             if claude_args.get(i + 1).is_some_and(|next| next == "--") {
@@ -412,6 +427,15 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             i += 1;
             continue;
         }
+        if matches!(token.as_str(), "-p" | "--print") {
+            has_print_flag = true;
+            has_any_session_only = true;
+            if subcommand.is_none() {
+                has_session_only_before_subcmd = true;
+            }
+            i += 1;
+            continue;
+        }
         if CLAUDE_BOOL_FLAGS.contains(&token.as_str()) || token.starts_with('-') {
             i += 1;
             continue;
@@ -426,15 +450,24 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
 
     let mode = if has_help_or_version {
         "pass_through"
-    } else if !has_session_only_flag && subcommand.as_deref() == Some("logout") {
+    } else if !has_session_only_before_subcmd
+        && (subcommand.as_deref() == Some("logout")
+            || (subcommand.as_deref() == Some("auth")
+                && subcommand_arg.as_deref() == Some("logout")))
+    {
         "logout"
-    } else if !has_session_only_flag
+    } else if !has_session_only_before_subcmd
+        && subcommand.as_deref() == Some("auth")
+        && subcommand_arg.as_deref() == Some("status")
+    {
+        "auth_status_pdd"
+    } else if !has_session_only_before_subcmd
         && (matches!(subcommand.as_deref(), Some("login" | "setup-token"))
             || (subcommand.as_deref() == Some("auth")
-                && matches!(subcommand_arg.as_deref(), Some("login" | "logout"))))
+                && subcommand_arg.as_deref() == Some("login")))
     {
         "login_hint"
-    } else if !has_session_only_flag
+    } else if !has_any_session_only
         && (subcommand.as_deref() == Some("auth")
             || subcommand
                 .as_deref()
@@ -445,12 +478,16 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
         "leased"
     };
 
+    let has_bare_flag = saw_bare_flag && mode == "leased";
+    let has_background_flag = saw_background_flag && mode == "leased";
+
     ClaudeInvocation {
         mode,
         subcommand,
         subcommand_arg,
         has_bare_flag,
         has_background_flag,
+        has_print_flag,
         output_format,
         effort,
         resume_id,
@@ -697,5 +734,32 @@ mod tests {
         ]));
         assert_eq!(inv_double_dash_after_flag.output_format(), Some("json"));
         assert_eq!(inv_double_dash_after_flag.effort(), None);
+    }
+
+    #[test]
+    fn post_subcommand_session_flags_route_to_leased_matching_policy() {
+        let args = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // Post-subcommand session flags override offline passthrough subcommands (P1-6)
+        let update_model = inspect_claude_invocation(&args(&["update", "--model", "sonnet"]));
+        assert_eq!(update_model.mode(), "leased");
+
+        let mcp_print = inspect_claude_invocation(&args(&["mcp", "-p", "explain mcp"]));
+        assert_eq!(mcp_print.mode(), "leased");
+        assert!(mcp_print.has_print_flag());
+
+        let update_bare = inspect_claude_invocation(&args(&["update", "--bare"]));
+        assert_eq!(update_bare.mode(), "leased");
+        assert!(update_bare.has_bare_flag());
+
+        // Pure passthrough subcommands without session-only flags stay pass_through
+        assert_eq!(
+            inspect_claude_invocation(&args(&["update"])).mode(),
+            "pass_through"
+        );
+        assert_eq!(
+            inspect_claude_invocation(&args(&["mcp", "list"])).mode(),
+            "pass_through"
+        );
     }
 }

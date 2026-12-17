@@ -1,0 +1,420 @@
+{
+  "entry_path": "prompts/cli/wrapper-native-parity.prompt.md",
+  "steps": [
+    {
+      "id": "owner-solo-interactive",
+      "op": "resolve_codex_launch_policy",
+      "input": {
+        "argv": [],
+        "is_owner": true,
+        "auto_rotate": false,
+        "lease_id": "lse_cx_owner_1",
+        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_owner_1/",
+        "is_tty": true,
+        "has_user_color_flag": false,
+        "is_json_output": false
+      },
+      "checks": {
+        "owner-solo-features": [
+          [
+            "result",
+            "/route",
+            "=",
+            "leased_interactive"
+          ],
+          [
+            "result",
+            "/features_apps",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/shell_snapshot",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/preserve_user_openai_api_key",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/refresh_token_url_override",
+            "=",
+            "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_owner_1/oauth/token"
+          ],
+          [
+            "result",
+            "/suppress_seat_notice",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/color_mode",
+            "=",
+            "auto"
+          ],
+          [
+            "result",
+            "/mirror_policy/symlink_sqlite",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/mirror_policy/preserve_lock_siblings",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/mirror_policy/preserve_new_user_files",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/mirror_policy/preserve_config_comments",
+            "=",
+            true
+          ]
+        ]
+      }
+    },
+    {
+      "id": "shared-cloud-env-launch",
+      "op": "resolve_codex_launch_policy",
+      "input": {
+        "argv": [
+          "--cloud",
+          "--env",
+          "prod"
+        ],
+        "is_owner": false,
+        "auto_rotate": true,
+        "lease_id": "lse_cx_shared_2",
+        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_shared_2",
+        "is_tty": true,
+        "has_user_color_flag": false,
+        "is_json_output": false
+      },
+      "checks": {
+        "shared-seat-isolation": [
+          [
+            "result",
+            "/route",
+            "=",
+            "leased_interactive"
+          ],
+          [
+            "result",
+            "/features_apps",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/shell_snapshot",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/refresh_token_url_override",
+            "=",
+            "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_shared_2/oauth/token"
+          ],
+          [
+            "result",
+            "/suppress_seat_notice",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "owner-auto-rotate-still-disables-apps",
+      "op": "resolve_codex_launch_policy",
+      "input": {
+        "argv": [],
+        "is_owner": true,
+        "auto_rotate": true,
+        "lease_id": "lse_cx_rot_3",
+        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_rot_3",
+        "is_tty": true,
+        "has_user_color_flag": false,
+        "is_json_output": false
+      },
+      "checks": {
+        "shared-seat-isolation": [
+          [
+            "result",
+            "/route",
+            "=",
+            "leased_interactive"
+          ],
+          [
+            "result",
+            "/features_apps",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "review-with-equals-short-flags",
+      "op": "resolve_codex_launch_policy",
+      "input": {
+        "argv": [
+          "-C=/tmp/repo",
+          "-m=gpt-5.4",
+          "review"
+        ],
+        "is_owner": false,
+        "auto_rotate": true,
+        "lease_id": "lse_cx_rev_4",
+        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_rev_4",
+        "is_tty": true,
+        "has_user_color_flag": false,
+        "is_json_output": false
+      },
+      "checks": {
+        "review-exec-and-colors": [
+          [
+            "result",
+            "/route",
+            "=",
+            "leased_exec"
+          ],
+          [
+            "result",
+            "/suppress_seat_notice",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/color_mode",
+            "=",
+            "always"
+          ],
+          [
+            "result",
+            "/refresh_token_url_override",
+            "=",
+            "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_rev_4/oauth/token"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "offline-update-subcommand",
+      "op": "resolve_codex_launch_policy",
+      "input": {
+        "argv": [
+          "update"
+        ],
+        "is_owner": true,
+        "auto_rotate": false,
+        "lease_id": "",
+        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/none",
+        "is_tty": true,
+        "has_user_color_flag": false,
+        "is_json_output": false
+      },
+      "checks": {
+        "modern-offline-routing": [
+          [
+            "result",
+            "/route",
+            "=",
+            "offline_passthrough"
+          ],
+          [
+            "result",
+            "/refresh_token_url_override",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/suppress_seat_notice",
+            "=",
+            true
+          ]
+        ]
+      }
+    },
+    {
+      "id": "offline-sandbox-subcommand",
+      "op": "resolve_codex_launch_policy",
+      "input": {
+        "argv": [
+          "sandbox",
+          "--",
+          "ls"
+        ],
+        "is_owner": true,
+        "auto_rotate": false,
+        "lease_id": "",
+        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/none",
+        "is_tty": true,
+        "has_user_color_flag": false,
+        "is_json_output": false
+      },
+      "checks": {
+        "modern-offline-routing": [
+          [
+            "result",
+            "/route",
+            "=",
+            "offline_passthrough"
+          ],
+          [
+            "result",
+            "/refresh_token_url_override",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "offline-plugin-marketplace",
+      "op": "resolve_codex_launch_policy",
+      "input": {
+        "argv": [
+          "plugin",
+          "marketplace",
+          "list"
+        ],
+        "is_owner": true,
+        "auto_rotate": false,
+        "lease_id": "",
+        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/none",
+        "is_tty": true,
+        "has_user_color_flag": false,
+        "is_json_output": false
+      },
+      "checks": {
+        "modern-offline-routing": [
+          [
+            "result",
+            "/route",
+            "=",
+            "offline_config_mirror"
+          ],
+          [
+            "result",
+            "/refresh_token_url_override",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "logout-subcommand",
+      "op": "resolve_codex_launch_policy",
+      "input": {
+        "argv": [
+          "logout"
+        ],
+        "is_owner": true,
+        "auto_rotate": false,
+        "lease_id": "",
+        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/none",
+        "is_tty": true,
+        "has_user_color_flag": false,
+        "is_json_output": false
+      },
+      "checks": {
+        "modern-offline-routing": [
+          [
+            "result",
+            "/route",
+            "=",
+            "logout"
+          ],
+          [
+            "result",
+            "/refresh_token_url_override",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "remote-control-suppresses-notice",
+      "op": "resolve_codex_launch_policy",
+      "input": {
+        "argv": [
+          "remote-control"
+        ],
+        "is_owner": true,
+        "auto_rotate": false,
+        "lease_id": "lse_cx_rc_5",
+        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_rc_5",
+        "is_tty": true,
+        "has_user_color_flag": false,
+        "is_json_output": false
+      },
+      "checks": {
+        "quiet-subcommand-notices": [
+          [
+            "result",
+            "/route",
+            "=",
+            "leased_interactive"
+          ],
+          [
+            "result",
+            "/suppress_seat_notice",
+            "=",
+            true
+          ]
+        ]
+      }
+    },
+    {
+      "id": "plugin-list-suppresses-notice",
+      "op": "resolve_codex_launch_policy",
+      "input": {
+        "argv": [
+          "plugin",
+          "list"
+        ],
+        "is_owner": false,
+        "auto_rotate": true,
+        "lease_id": "lse_cx_pl_6",
+        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_pl_6",
+        "is_tty": true,
+        "has_user_color_flag": false,
+        "is_json_output": false
+      },
+      "checks": {
+        "quiet-subcommand-notices": [
+          [
+            "result",
+            "/route",
+            "=",
+            "leased_interactive"
+          ],
+          [
+            "result",
+            "/suppress_seat_notice",
+            "=",
+            true
+          ]
+        ]
+      }
+    }
+  ]
+}

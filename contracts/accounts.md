@@ -104,6 +104,11 @@ Writer: prompts/cli/login-pool.prompt.md. One enrolled PDD Cloud seat for Codex,
 | verify_status | text | no | Present on verification. One of `verified`, `cooldown`, `unverifiable`, or `refused`. |
 | verify_error_code | text | no | Present on verification. A stable diagnostic code, or null. |
 | verify_error_message | text | no | Present on verification. A static diagnostic message, or null. |
+| enrollment_mode | text | no | Claude credential mode: `full_oauth` (refreshable OAuth bundle) or legacy `setup_token` (inference-only). |
+| refresh_token | text | no | Redacted Claude full-scope OAuth refresh token enrolled alongside the access token (`full_oauth` mode only; omitted for legacy `setup_token`). |
+| scopes | array | no | Granted OAuth scope strings preserved on Claude `full_oauth` enrollment (such as `user:inference`, `user:profile`, `user:mcp_servers`, `user:sessions:claude_code`, `user:file_upload`, `user:plugins`). |
+| subscription_type | text | no | Claude subscription plan recorded on enrollment (for example `max` or `pro`), or null when unknown. |
+| rate_limit_tier | text | no | Claude rate-limit tier recorded on enrollment (for example `default_claude_max_20x`), or null when unknown. |
 
 ### SeatLease
 Writer: prompts/cli/login-pool.prompt.md. Active materialized credential lease binding one [AccountSeat](#accountseat) to an isolated PDD home or step overlay.
@@ -118,6 +123,10 @@ Writer: prompts/cli/login-pool.prompt.md. Active materialized credential lease b
 | isolated_home | text | yes | PDD-managed home (`codex-home`, `claude-home`, or ephemeral `agy` session dir); personal homes stay untouched. |
 | expires_at | text | yes | RFC 3339 UTC lease expiry timestamp. |
 | pinned | bool | yes | True when pinned via `pdd accounts use` or `pdd agy --account`. |
+| owner_solo_mode | bool | no | True when the lease serves the account owner without auto-rotation (`is_owner` and `!auto_rotate`), unlocking owner-only native capabilities. |
+| rate_limit_tier | text | no | Provider rate-limit tier forwarded to the wrapped CLI (such as `CLAUDE_CODE_RATE_LIMIT_TIER`) when available. |
+| gateway_api_base_url | text | no | Root-origin gateway URL for non-SDK API calls (`CLAUDE_CODE_API_BASE_URL` for Claude). |
+| gateway_gb_base_url | text | no | Root-origin gateway URL for Claude growthbook/feature-flag calls (`CLAUDE_CODE_GB_BASE_URL`). |
 
 ### CooldownWindow
 Writer: prompts/cli/login-pool.prompt.md. Rate-limit cooldown excluding an exhausted [AccountSeat](#accountseat) until quota resets.
@@ -158,6 +167,7 @@ Sent by wrappers (`pdd-codex`, `pdd-claude`, `pdd-agy`), `pdd accounts`, or isol
 | auto_rotate | bool | no | Allow Cloud to pick the next ready seat sorted by soonest weekly reset. |
 | allow_cooling | bool | yes | Permits cooling seat only when `preferred_label` is set. |
 | allow_paid_credits | bool | no | Optional explicit opt-in (`true`) or veto (`false`) for extra-credits fallback. |
+| requested_pool | text | no | Optional Antigravity model pool (`gemini` or `claude_gpt`) so Cloud routes and cools seats per model group. |
 | timeout_ms | integer | yes | Bounded request timeout in ms (default `15000`). |
 
 ### LeaseResponse
@@ -173,6 +183,10 @@ Returned by PDD Cloud for a [LeaseRequest](#leaserequest); raw credentials mater
 | next_ready_at | text | no | Soonest RFC 3339 UTC `cooling_until` when `error_code` is `all_cooling`. |
 | billing_mode | text | no | Optional funding mode (`included` or `paid_credits`) when granted. |
 | preferred_unavailable_fallback | object | no | Optional `{ label, reason }` when a preferred seat was unavailable and Cloud auto-rotated. |
+| owner_solo_mode | bool | no | True when the granted lease runs in owner solo mode (`is_owner` and `!auto_rotate`), allowing owner-only native capabilities. |
+| rate_limit_tier | text | no | Optional provider rate-limit tier propagated to the wrapped CLI (such as `CLAUDE_CODE_RATE_LIMIT_TIER`). |
+| gateway_api_base_url | text | no | Optional root-origin gateway URL for non-SDK provider API calls (`CLAUDE_CODE_API_BASE_URL`). |
+| gateway_gb_base_url | text | no | Optional root-origin gateway URL for Claude growthbook/feature-flag calls (`CLAUDE_CODE_GB_BASE_URL`). |
 
 ### SeatVisibilityReport
 Produced by `codex-seat-visibility` and `pdd accounts status`/`list` to show active seat identity safely; never saved.

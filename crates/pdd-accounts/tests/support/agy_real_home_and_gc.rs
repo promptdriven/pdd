@@ -356,8 +356,8 @@ cat "$HOME/../session.json" > "$META_COPY""#,
     let out = fs::read_to_string(&out_file).unwrap();
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 3);
-    assert!(lines[0].contains("/agy-runtime/session-"));
-    assert!(lines[0].ends_with("/home"));
+    assert!(lines[0].contains("/agy-rt/s-"));
+    assert!(lines[0].ends_with("/h"));
     assert_eq!(
         PathBuf::from(lines[1]),
         real_home.join(".local").join("state")
@@ -706,7 +706,7 @@ PDD_ACCOUNTS_URL="{origin}" PDD_TOKEN="fake-pdd-token" PDD_AGY_BIN="{inner}" "{b
     }
     let inner_home = fields.get("INNER_HOME").unwrap();
     assert_ne!(inner_home, &outer_home);
-    assert!(inner_home.contains("/agy-runtime/session-"));
+    assert!(inner_home.contains("/agy-rt/s-"));
 
     // Zero symlinks in nested session point into outer session-A/home
     assert_eq!(
