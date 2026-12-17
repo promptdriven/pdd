@@ -8,12 +8,17 @@
 //! secret redaction, clean exit codes, and server-hinted non-blocking refresh.
 
 mod call;
+pub(crate) mod metadata;
 mod scope;
 pub(crate) mod verification;
 
 pub use call::{
     classify_plain_ui_serve, plan_headless_call, run_call, CallRequest, HeadlessCallPlanRequest,
     HeadlessCallPlanResult, PlainUiServeInput, PlainUiServeMode,
+};
+pub use metadata::{
+    normalize_remote_to_repo_slug, repo_metadata_opted_out, resolve_repo_metadata,
+    RepoMetadataHeaders,
 };
 
 use crate::client::auth::CLIENT_VERSION;
@@ -84,6 +89,7 @@ pub struct CheckOptions {
     pub details: bool,
     pub json: bool,
     pub no_open: bool,
+    pub no_repo_metadata: bool,
     pub max_calls: Option<u64>,
     pub max_total_calls: Option<u64>,
     pub timeout_secs: Option<u64>,
@@ -129,6 +135,7 @@ pub struct TryOptions {
     pub maintenance_timeout_secs: Option<u64>,
     pub fail_fast: bool,
     pub no_open: bool,
+    pub no_repo_metadata: bool,
     pub direct: bool,
     pub no_wait: bool,
     pub data_file: Option<String>,
@@ -1303,6 +1310,7 @@ fn run_check_command(
             }
         }
     }
+    let repo_metadata = resolve_repo_metadata(cwd, env, ext.base.no_repo_metadata);
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": final_words,
@@ -1314,6 +1322,7 @@ fn run_check_command(
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
         "runtime_scope": runtime_policy.to_json(),
+        "repo_metadata": repo_metadata,
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
     });
     // Agent timing reads its logs while the test runs, and sends them only if the runner
@@ -1426,6 +1435,7 @@ pub fn run_try_ext(
     };
     let options_map = build_try_options_json(ext, words, env);
     let compiled_scenarios = collect_compiled_scenarios(cwd);
+    let repo_metadata = resolve_repo_metadata(cwd, env, ext.base.no_repo_metadata);
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": words,
@@ -1433,6 +1443,7 @@ pub fn run_try_ext(
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
         "runtime_scope": runtime_policy.to_json(),
+        "repo_metadata": repo_metadata,
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
     });
     let interactive_door =
@@ -1476,6 +1487,7 @@ pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
             return code;
         }
     };
+    let repo_metadata = resolve_repo_metadata(cwd, env, false);
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "snapshot_executable": std::env::current_exe().ok(),
@@ -1484,6 +1496,7 @@ pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
         "runtime_scope": runtime_policy.to_json(),
+        "repo_metadata": repo_metadata,
     });
     spawn_runner(&bridge, "mcp", cwd, &payload, false, false, true)
 }

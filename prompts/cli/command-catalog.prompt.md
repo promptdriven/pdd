@@ -58,7 +58,7 @@ User-facing help always names the hosted service the `Prompt Interpreter` (or "P
 
 ## Catalog lookups
 
-`pdd test --no-open` disables opening the billing page automatically. Both focused and full test help list this option.
+`pdd test --no-open` disables opening the billing page automatically. Both focused and full test help list this option. `--no-repo-metadata` on `pdd test` and `pdd run` (and shorthand `pdd <target>`) suppresses `X-PDD-Repo-Slug` and `X-PDD-Project-Id` headers on hosted requests.
 
 ### `find_route`
 

@@ -425,6 +425,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "  --fresh          Clear the test cache and request fresh checks.\n",
             "  --lf             Re-run only previously failed Stories.\n",
             "  --no-open        Skip opening the billing page automatically.\n",
+            "  --no-repo-metadata  Suppress X-PDD-Repo-Slug & X-PDD-Project-Id headers.\n",
             "  --verbose        Show full step details and ungrouped skip reasons.\n",
             "  --json           Print structured JSON output.\n",
             "  --timeout MIN    Limit wait per Story (1..120 minutes).\n",
@@ -460,7 +461,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "  pdd run place-order --page           Open a Story in the browser\n",
             "  pdd run . --serve 8080               Serve the project on localhost:8080\n",
             "\n",
-            "More (--call --input/--stdin, --live-local, --data): `pdd run --help --all`.",
+            "More (--call, --live-local, --no-repo-metadata): `pdd run --help --all`.",
         )),
         "mcp" => Some(concat!(
             "Usage: pdd mcp\n",
