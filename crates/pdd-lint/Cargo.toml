@@ -8,6 +8,7 @@ license.workspace = true
 libc.workspace = true
 pdd-infra = { path = "../pdd-infra" }
 pdd-core = { path = "../pdd-core" }
+pdd-draw = { path = "../pdd-draw" }
 regex.workspace = true
 roxmltree.workspace = true
 serde.workspace = true

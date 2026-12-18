@@ -3,7 +3,7 @@ name: autopilot
 description: "Autonomous GitHub issue-to-PR workflow for any repo, with or without PDD. Loads token-budgeted product/plan.md, proves fixes repro-first on the real surface, enforces blind cross-family review and stateless safety gates, promotes repeating steps into per-repo Prompt-Space specs, runs daily high-reasoning miss-triage reports, and populates a 5-minute Founder Inbox."
 disable-model-invocation: true
 metadata:
-  pdd-skills: 0.2.4
+  pdd-skills: 0.2.6
 ---
 
 # Autopilot
