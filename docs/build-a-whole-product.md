@@ -27,7 +27,8 @@ The [product reference](../skills/pdd/references/product.md) defines every table
 | `contracts/<topic>.md` | 3–8 related entities per topic: compact Mermaid `erDiagram` under `## Entity map`, saved records (`Writer:`) under `## Records`, and unsaved messages under `## Messages` using four-column tables (`Field \| Type \| Req \| Rules`). |
 | `contracts/seed-world.json` | Realistic starting data for runs and tests (every top-level key matches a `Key` row in `contracts/world.md`). |
 | `prompts/<part>/*.prompt.md` | Plain-English module prompts with cards rendered into `.pdd/cards/` by `pdd draw` and exact contract `#section` links under `## Dependencies`. |
-| `prompts/<part>/views/*.ui.svg` | Realistic SVG mockups next to each user-facing screen prompt (optional shared `product/design.md` for multi-screen UIs, never linked from prompts or contracts). |
+| `product/design.md` | Short (~25–30 line) shared visual token sheet for any UI product (1+ styled screen), linked under `## Dependencies` of every UI screen prompt so the Prompt Interpreter reads it. |
+| `prompts/<part>/views/*.ui.svg` | Realistic SVG mockups next to each user-facing screen prompt. |
 | `user_stories/journeys/J1-<slug>.md` | Cross-part journey Story paired with `tests/J1.json`. |
 
 ## Write topic contracts cleanly
@@ -82,7 +83,7 @@ Stories and journeys load shared starting data from `contracts/seed-world.json` 
 
 ## Keep prompts under the 64 KiB contract cap
 
-Under `## Dependencies` inside each prompt's `<details>` spine, link only the exact contract sections the prompt needs — for example `[Order](../../contracts/orders.md#order)`. A link without a `#section` anchor loads the entire contract file, even when other links select specific sections. Every contract link anywhere in the prompt counts toward the **64 KiB per-prompt cap** (`referenced-contract-cap-exceeded`). Prompts and contracts never link `README.md`, `product/*.md`, or `product/design.md`.
+Under `## Dependencies` inside each prompt's `<details>` spine, link only the exact contract sections the prompt needs — for example `[Order](../../contracts/orders.md#order)` — plus `[Design](../../product/design.md)` on UI screen prompts when `product/design.md` exists. A link without a `#section` anchor loads the entire file, even when other links select specific sections. Every linked Markdown file counts toward the **64 KiB per-prompt cap** (`referenced-contract-cap-exceeded`), so keep `product/design.md` concise (~25–30 lines). Non-UI prompts and contracts never link `README.md` or `product/*.md`, and UI prompts never link `README.md` or other `product/*.md` files.
 
 ## Plan, build, and verify slices
 

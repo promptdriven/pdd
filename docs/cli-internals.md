@@ -282,7 +282,7 @@ Offline `pdd lint` checks repository files with zero AI or network calls.
 - Prompts and Stories need valid UTF-8 and closed Markdown fences. Lint checks conflicts, exact-case dependencies, relative links to PDD artifacts, and owner headers in the first 4 KiB.
 - All selected prompts get frontmatter checks and checkable prompts get the 64 KiB referenced contract check. Lint also checks contract anchors, dependency cycles, dependency direction, and declared Calls.
 - Lint checks `pdd.json` syntax and configuration, Story pairing and exact criterion coverage, JSON Pointers, HTML selectors, simulation bindings, and seed world types.
-- Linked and standalone `.ui.svg` drawings get XML and safety checks. Missing or invalid `viewBox` values produce warnings.
+- Linked and standalone `.ui.svg` drawings get XML and safety checks. Missing or invalid `viewBox` values produce warnings, and UI screen prompts linking `.ui.svg` under `## Appearance` warn (`ui-missing-design-link`) when `product/design.md` exists but is not linked under `## Dependencies`.
 - Multi-part plans get boundary and prompt inventory checks. `--diff` also checks conflict markers in changed files, focused tests, and whether the Git base is available.
 
 Use `--fail-on-warning` to fail on any offline warning or `--max-warnings <N>` to fail above the specified count. Warnings keep their severity. Both flags also apply to the offline checks before `pdd lint --ai`.

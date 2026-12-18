@@ -11,7 +11,7 @@ metadata:
 
 ## Step 0 - Orient & mode
 
-1. Run `pdd status --json` (or inspect `prompts/`, `user_stories/`, `pdd.json`, `AGENTS.md`). On existing repos, suggest `pdd init` (no flags) once if `has_pdd_block` is `false`; run directly only if requested or on new PDD repos.
+1. Run `pdd status --json` (or inspect `prompts/`, `user_stories/`, `pdd.json`, `AGENTS.md`). On existing repos, suggest `pdd init` once if `has_pdd_block` is `false`; run directly if requested or on new repos.
 2. Pick mode in strict order (`product` → `bug` → `feature` → `small-change`):
    - **`product`** - Multi-part roadmap, `contracts/`, `product/plan.md`, `product/architecture.md` ([product.md](references/product.md)); stay in `## Boundaries`, link `#section`.
    - **`bug`** - Broken behavior. Reproduce first; fix ideas are clues; stop before changing a public contract or after 3 identical failures.
@@ -29,18 +29,18 @@ metadata:
 - **Prompt Space only:** Zero code (`index.html`, `src/`) pre-approval. Deliver `prompts/*.prompt.md`, `.prompt.svg` (`pdd draw`), `views/*.ui.svg` (UI), `user_stories/*.md`, `tests/<story>.json`.
 - **Bugs:** Fix defect + guard. If prompt is right, state `Defect:`/`Not caught because:`, use Red→Green TDD.
 - **Read guides first:** [prompting.md](references/prompting.md), [stories.md](references/stories.md) (+ [product.md](references/product.md) multi-part, [ui-and-screens.md](references/ui-and-screens.md) UI); **100% Truth** (`// Prompt: <path>` in top 4 KiB).
-- **1-Wave Parallel Authoring:** Spawn subagents for new UI or multi-artifact/part work (skip if 1-file, small bugfix/CLI, or unavailable/disallowed; when skipped, do 1 then prompts→mockups→Stories/tests):
-  1. **Setup & contract** *(always; reuse existing)*: dirs, contracts/plan (multi-part), `product/design.md` (2+ screens); lock paths, ops, ports, errors, `Tag#id`s, `state.*`, rules, values/labels, named criteria.
-  2. **Wave (no mid-run chat):** Exclusive ownership (keep unrelated edits) + contract + guide path (workers read it unless full current text is in their context); spawn together (async if supported) while writing `prompts/*.prompt.md`:
+- **1-Wave Parallel Authoring:** Spawn subagents for new UI or multi-artifact/part work (skip if 1-file, tiny fix/CLI, or unavailable; else do 1 then prompts→mockups→Stories/tests):
+  1. **Setup & contract** *(always; reuse existing)*: dirs, contracts/plan (multi-part), short (~25–30 line) `product/design.md` for any UI app (1+ styled screen) linked under every UI prompt's `## Dependencies` (`- [Design](../product/design.md)`); lock paths, ops, ports, errors, `Tag#id`s, `state.*`, rules, values/labels, named criteria.
+  2. **Wave (no mid-run chat):** Exclusive ownership (keep unrelated edits) + contract + guide path (workers read unless already in context); spawn async while writing `prompts/*.prompt.md`:
      - **Story+Tests** *(if needed; from contract)*: `user_stories/*.md`, `tests/<story>.json` (or `test/`/`tests/runtime/`).
      - **Mockup** *(UI)*: `views/*.ui.svg` next to prompt (`prompts/views/` or `prompts/<part>/views/`) matching contract.
-  3. **Wait & integrate:** Wait after writing prompts (no polling/early lint; on fail/timeout, confirm stopped/isolated & inspect edits before recovery, else stop & report), reconcile IDs/rules/values vs contract (escalate conflicts), run `pdd draw && pdd lint`.
+  3. **Wait & integrate:** Wait after writing prompts (no polling/early lint; on fail/timeout, confirm stopped & inspect edits before recovery, else stop & report), reconcile vs contract, run `pdd draw && pdd lint`.
 
 ## Step 3 - Prove in Prompt Space & approve
 
-No code until checks pass & Code Space approved *(pure code bugs, `small-change`, `"all the way"` if green, or opt-out skip only approval — run applicable checks)*:
+No code until checks pass & Code Space approved *(code bugs, `small-change`, `"all the way"` if green, or opt-out skip approval only — run checks)*:
 
-1. **Draw & lint:** `pdd draw && pdd lint` (`pdd draw --check` verifies; optional `--ai`; reuse if unchanged). Lint-only: stop & report unproved. If committing: `git status` + diff, stage/commit intended PDD files/hunks only (never `-A`; pause on unrelated staged/mixed edits).
+1. **Draw & lint:** `pdd draw && pdd lint` (`pdd draw --check`; optional `--ai`; reuse if unchanged). Lint-only: report unproved. Committing: check `git status`/diff, stage intended files only (never `-A`; pause on mixed edits).
 2. **Test:** `pdd test --jit [STORY...]` (Node 22.16+); exit `2`/`5` → `pdd test` (never code on failure; `pdd test --read --details`).
 3. **Interpreter** *(private URLs)*: `pdd <PROMPT.md>` (`--cli`, `--serve [PORT]`, `[ARGS...]`/`--page --tab call`, `--page` UI).
 4. **Review & wait:** 30s reader check ([review.md](references/review.md); premise check: pricing/security/multi-party), 1-screen summary, wait.

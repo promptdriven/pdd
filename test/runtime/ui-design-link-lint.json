@@ -1,0 +1,221 @@
+{
+  "entry_path": "prompts/cli/svg-layout.prompt.md",
+  "simulation": {
+    "fs.read": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "prompts/inbox.prompt.md"},
+          "result": {
+            "text": "# Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Controls\n\n| Control | Tag#id | Takes | Returns | Calls |\n|---|---|---|---|---|\n| Refresh | `button#refresh` | `click` | `state.items` | — |\n\n</details>\n",
+            "content": "# Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Controls\n\n| Control | Tag#id | Takes | Returns | Calls |\n|---|---|---|---|---|\n| Refresh | `button#refresh` | `click` | `state.items` | — |\n\n</details>\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/phone/inbox.prompt.md"},
+          "result": {
+            "text": "# Phone Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Controls\n\n| Control | Tag#id | Takes | Returns | Calls |\n|---|---|---|---|---|\n| Refresh | `button#refresh` | `click` | `state.items` | — |\n\n</details>\n",
+            "content": "# Phone Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Controls\n\n| Control | Tag#id | Takes | Returns | Calls |\n|---|---|---|---|---|\n| Refresh | `button#refresh` | `click` | `state.items` | — |\n\n</details>\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/linked-rel.prompt.md"},
+          "result": {
+            "text": "# Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Dependencies\n\n- [Design](../product/design.md)\n\n</details>\n",
+            "content": "# Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Dependencies\n\n- [Design](../product/design.md)\n\n</details>\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/phone/linked-anchor.prompt.md"},
+          "result": {
+            "text": "# Phone Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Dependencies\n\n- [Design tokens](../../product/design.md#palette)\n\n</details>\n",
+            "content": "# Phone Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Dependencies\n\n- [Design tokens](../../product/design.md#palette)\n\n</details>\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/linked-rooted.prompt.md"},
+          "result": {
+            "text": "# Rooted Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Dependencies\n\n- [Design](product/design.md)\n\n</details>\n",
+            "content": "# Rooted Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Dependencies\n\n- [Design](product/design.md)\n\n</details>\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/under-appearance.prompt.md"},
+          "result": {
+            "text": "# Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\nSee [Design](../product/design.md).\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Dependencies\n\n</details>\n",
+            "content": "# Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\nSee [Design](../product/design.md).\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Dependencies\n\n</details>\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/prose-and-fence.prompt.md"},
+          "result": {
+            "text": "# Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Dependencies\n\nFollow product/design.md for tokens.\n\n```markdown\n- [Design](../product/design.md)\n```\n\n</details>\n",
+            "content": "# Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Dependencies\n\nFollow product/design.md for tokens.\n\n```markdown\n- [Design](../product/design.md)\n```\n\n</details>\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/non-ui.prompt.md"},
+          "result": {
+            "text": "# Orders API\n\nValidates order payloads and never renders views/inbox.ui.svg directly.\n",
+            "content": "# Orders API\n\nValidates order payloads and never renders views/inbox.ui.svg directly.\n"
+          }
+        },
+        {
+          "args": {"path": "fixtures/demo/prompts/inbox.prompt.md"},
+          "result": {
+            "text": "# Fixture Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n",
+            "content": "# Fixture Inbox\n\n## Appearance\n\nFidelity: Relational\n\n![Inbox](views/inbox.ui.svg)\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/views/inbox.ui.svg"},
+          "result": {
+            "text": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 844\" width=\"390\" height=\"844\"><rect id=\"card\" x=\"16\" y=\"16\" width=\"358\" height=\"120\"/></svg>",
+            "content": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 844\" width=\"390\" height=\"844\"><rect id=\"card\" x=\"16\" y=\"16\" width=\"358\" height=\"120\"/></svg>"
+          }
+        },
+        {
+          "args": {"path": "prompts/phone/views/inbox.ui.svg"},
+          "result": {
+            "text": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 844\" width=\"390\" height=\"844\"><rect id=\"card\" x=\"16\" y=\"16\" width=\"358\" height=\"120\"/></svg>",
+            "content": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 844\" width=\"390\" height=\"844\"><rect id=\"card\" x=\"16\" y=\"16\" width=\"358\" height=\"120\"/></svg>"
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "missing-root-prompt",
+      "op": "collect_svg_layout_findings",
+      "input": {
+        "root": "/work",
+        "files": ["product/design.md", "prompts/inbox.prompt.md", "prompts/views/inbox.ui.svg"],
+        "prompt_paths": ["prompts/inbox.prompt.md"]
+      },
+      "checks": {
+        "warn-missing-design-link": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "ui-missing-design-link"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/path", "=", "prompts/inbox.prompt.md"],
+          ["result", "/findings/0/line", "=", 7],
+          ["result", "/findings/0/message", "contains", "[Design](../product/design.md)"]
+        ]
+      }
+    },
+    {
+      "id": "missing-nested-prompt",
+      "op": "collect_svg_layout_findings",
+      "input": {
+        "root": "/work",
+        "files": ["product/design.md", "prompts/phone/inbox.prompt.md", "prompts/phone/views/inbox.ui.svg"],
+        "prompt_paths": ["prompts/phone/inbox.prompt.md"]
+      },
+      "checks": {
+        "nested-relative-fix": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "ui-missing-design-link"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/path", "=", "prompts/phone/inbox.prompt.md"],
+          ["result", "/findings/0/line", "=", 7],
+          ["result", "/findings/0/message", "contains", "[Design](../../product/design.md)"]
+        ]
+      }
+    },
+    {
+      "id": "linked-valid-forms",
+      "op": "collect_svg_layout_findings",
+      "input": {
+        "root": "/work",
+        "files": [
+          "product/design.md",
+          "prompts/linked-rel.prompt.md",
+          "prompts/phone/linked-anchor.prompt.md",
+          "prompts/linked-rooted.prompt.md",
+          "prompts/views/inbox.ui.svg",
+          "prompts/phone/views/inbox.ui.svg"
+        ],
+        "prompt_paths": [
+          "prompts/linked-rel.prompt.md",
+          "prompts/phone/linked-anchor.prompt.md",
+          "prompts/linked-rooted.prompt.md"
+        ]
+      },
+      "checks": {
+        "accept-valid-design-links": [
+          ["result", "/drawings_count", "=", 2],
+          ["result", "/findings", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "wrong-placement-appearance",
+      "op": "collect_svg_layout_findings",
+      "input": {
+        "root": "/work",
+        "files": ["product/design.md", "prompts/under-appearance.prompt.md", "prompts/views/inbox.ui.svg"],
+        "prompt_paths": ["prompts/under-appearance.prompt.md"]
+      },
+      "checks": {
+        "reject-wrong-placement": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "ui-missing-design-link"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/line", "=", 7]
+        ]
+      }
+    },
+    {
+      "id": "wrong-placement-prose-and-fence",
+      "op": "collect_svg_layout_findings",
+      "input": {
+        "root": "/work",
+        "files": ["product/design.md", "prompts/prose-and-fence.prompt.md", "prompts/views/inbox.ui.svg"],
+        "prompt_paths": ["prompts/prose-and-fence.prompt.md"]
+      },
+      "checks": {
+        "reject-wrong-placement": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "ui-missing-design-link"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/line", "=", 7]
+        ]
+      }
+    },
+    {
+      "id": "non-ui-and-fixture-prompts",
+      "op": "collect_svg_layout_findings",
+      "input": {
+        "root": "/work",
+        "files": [
+          "product/design.md",
+          "prompts/non-ui.prompt.md",
+          "fixtures/demo/prompts/inbox.prompt.md",
+          "prompts/views/inbox.ui.svg"
+        ],
+        "prompt_paths": ["prompts/non-ui.prompt.md", "fixtures/demo/prompts/inbox.prompt.md"]
+      },
+      "checks": {
+        "zero-false-positives": [
+          ["result", "/findings", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "repo-without-design-doc",
+      "op": "collect_svg_layout_findings",
+      "input": {
+        "root": "/work",
+        "files": ["prompts/inbox.prompt.md", "prompts/views/inbox.ui.svg"],
+        "prompt_paths": ["prompts/inbox.prompt.md"]
+      },
+      "checks": {
+        "zero-false-positives": [
+          ["result", "/drawings_count", "=", 1],
+          ["result", "/findings", "=", []]
+        ]
+      }
+    }
+  ]
+}

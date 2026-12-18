@@ -249,7 +249,7 @@ The stranger test removes machine detail; the test-writer test stops you from re
 
 A UI screen follows the same fixed top and plain body with two screen-specific rules:
 
-1. **Visible `## Appearance` before the card:** Place `## Appearance` (with `Fidelity: Relational|Measured|Exact` and `![...](views/<state>__<layout>.ui.svg)` links) directly between `**In short**` and the `<stem>.prompt.svg` card.
+1. **Visible `## Appearance` before the card:** Place `## Appearance` (with `Fidelity: Relational|Measured|Exact` and `![...](views/<state>__<layout>.ui.svg)` links) directly between `**In short**` and the `<stem>.prompt.svg` card. For any UI app with visual styling, keep a short (~25–30 line) `product/design.md` token sheet and link it under `## Dependencies` of every UI screen prompt (such as `- [Design](../product/design.md)`).
 2. **Selectors and state stay inside `<details>`; the body speaks only in what the person sees.** Put every interactive control in `## Controls` (`Tag#id` column, plus a `Display-only:` line below the table) and every screen state field in `## Screen state`. Below `</details>`, name controls by their visible labels (`**New Game**`, `Send`) and put exact visible text in backticks — keep `button#id`, `span#id`, and `state.*` names completely out of body prose.
 
 Give every action a button whose `value` matches its action name, and read button actions from `event.value` (falling back to `event.target` when `value` is null). Keys may repeat actions (name them by browser key name such as `ArrowUp`, `Enter`, `Escape`, or `p`). State what a tap never does when that is the point of the screen (`"Opening a card never sends a reply"`). When a screen spawns or orders varying items, state the exact deterministic rule or accept a seed.

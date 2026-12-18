@@ -31,6 +31,7 @@ Still stuck? Find your message in the tables below.
 | `pdd draw` skips a prompt | Prompts without a `Takes`/`Returns` table under `<details><summary>Inputs, outputs &amp; dependencies</summary>` are skipped cleanly. Add an `## Interface` table if the prompt should emit a card. |
 | `pdd lint` reports `referenced-contract-cap-exceeded` | Every contract link counts toward the 64 KiB cap, and links without a `#section` anchor load the whole file. Link specific `#section` anchors (such as `../../contracts/orders.md#order`) or split oversized contracts by topic. |
 | `pdd lint` reports `svg-unsafe-content` or `svg-invalid-viewbox` | Keep `.ui.svg` drawings within the safe SVG allowlist (no `<script>`, `<foreignObject>`, `<filter>`, or `feDropShadow`) and set explicit unitless numeric `width` and `height` matching `viewBox`. |
+| `pdd lint` reports `ui-missing-design-link` | Add the suggested relative Markdown link (such as `- [Design](../product/design.md)`) under `## Dependencies` of the UI screen prompt so Prompt Interpreter uploads include `product/design.md`. |
 
 ## Coding agents (`/pdd`, `/autopilot`, and Cloud wrappers)
 
