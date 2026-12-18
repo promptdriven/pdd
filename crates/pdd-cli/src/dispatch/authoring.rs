@@ -18,7 +18,7 @@ use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, s
 use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::redact::cause_text;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
-use pdd_lint::runner::{run_local_lint_with_warning_limit, LocalLintRequest};
+use pdd_lint::runner::{run_local_lint_with_opts, LocalLintOptions, LocalLintRequest};
 use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_with_options};
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
@@ -523,6 +523,12 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             ));
             return 2;
         }
+        if has_flag(&plan.options, "--fix") {
+            write_stderr_safe(&format!(
+                "pdd {NAME_LINT} --remote does not support --fix. Use offline pdd {NAME_LINT} --fix instead.\n"
+            ));
+            return 2;
+        }
         let check_opts = build_lint_remote_check_options(plan);
         return run_check(opts.cwd, &plan.operands, &check_opts, opts.env);
     }
@@ -561,11 +567,14 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         base_ref,
         include_svg: true,
     };
-    run_local_lint_with_warning_limit(
+    run_local_lint_with_opts(
         &req,
-        no_git,
-        has_flag(&plan.options, "--metrics"),
-        max_warnings,
+        LocalLintOptions {
+            no_git,
+            metrics: has_flag(&plan.options, "--metrics"),
+            max_warnings,
+            fix: has_flag(&plan.options, "--fix"),
+        },
     )
 }
 
