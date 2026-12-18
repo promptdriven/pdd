@@ -232,6 +232,26 @@
           ["calls", "dispatch.startRun", "=", 0]
         ]
       }
+    },
+    {
+      "id": "explicit-help-ignores-invalid-entry",
+      "op": "runPdd",
+      "input": {
+        "argv": ["--help"],
+        "project_entry": {
+          "present": true,
+          "valid": false,
+          "error": "Invalid pdd.json \"entry\": target file \"prompts/missing.prompt.md\" was not found."
+        }
+      },
+      "checks": {
+        "invalid-entry-blocks-bare-run": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "pdd <PROMPT.md|STORY|.>"],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
     }
   ]
 }
