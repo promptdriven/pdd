@@ -29,6 +29,8 @@ Display-only: status line `p#status`.
 - **Say what a tap never does** when that is the point of the screen (*"Opening a card never sends a reply"*).
 - **Buttons, keys and deterministic items.** Give every action a button whose `value` matches its action name, and read button actions from `event.value` (falling back to `event.target` when `value` is null). A key may repeat a button action; name keys by browser name (`ArrowUp`, `Enter`, `Escape`, `p`). When the screen spawns, picks or orders items that can vary, state the exact deterministic rule in prose or accept a seed/fixed input in test mode (otherwise assert the invariant in the scenario, not a random slot).
 - **One screen per prompt.** Give each separate screen its own prompt and mockup, and list sibling screen prompts under `## Dependencies` of the screen that opens first.
+- **Interactive fresh open (`render({})`).** Every root/entry UI screen's fresh/default state (`render({})`) must offer an interactive control to move forward (such as `Sign in`, `Get started`, `Setup`, or `New item`) — never a dead-end text card with zero actions.
+- **Link real sibling prompts, not mocked ports.** Whenever another runnable `.prompt.md` in the same repository already implements an operation (allowed by `product/plan.md` `## Boundaries`), link that real `.prompt.md` under `## Dependencies` and call it directly so the runtime's Dependency/Interface Map connects them live. Reserve `## External ports` strictly for systems outside the repository (OAuth, payment providers, email, OS/filesystem, third-party APIs).
 
 ## 2. Timers
 
@@ -60,5 +62,5 @@ timer: 1000ms
 ## 4. Run and test the screen
 
 - Run the screen live on the Prompt Interpreter with `pdd prompts/<app>.prompt.md --page` (sessions refresh on their own after prompt edits; on a headless machine add `--no-open` to print the URL instead of opening a browser, and do not re-run with `--no-wait` in a loop; `pdd mcp` also exposes interactive tools when asked).
-- A Story opens the screen with a `render` step and sends each click, key, form or timer tick as a `handle_event` step ([stories.md](stories.md)).
+- A Story opens a root screen with a fresh-open `render` (`{"state": {}}`) step verifying an actionable control and sends each click, key, form or timer tick as a `handle_event` step; when Screen A links Screen B under `## Dependencies`, wire navigation cleanly and test clicking from Screen A into Screen B in a real multi-step flow ([stories.md](stories.md)).
 - Keep Prompt Interpreter URLs private and never invent expected values ([SKILL.md](../SKILL.md) Step 3).

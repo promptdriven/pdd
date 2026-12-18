@@ -117,6 +117,8 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
 
 **Record or author cleanly:** once the prompt exists (parallel Wave-1 workers draft from the locked contract), you may record clicks with `pdd mcp` (`try_open` → `try_run` → `try_save_case`) and trim, or author scenario JSON directly when MCP is unavailable. Open with `render` (`{"state": {}}`) and send actions via `handle_event` (`button`, `key`, `submit`, `link`, `tick`). Assert rendered `html_*` (`html_exists`, `html_text`, `html_attr`, `html_count`) on initial render, view/screen/status switches, errors/modals, and key promised visible outcomes (such as an updated score or message); use `/state/...` for internal or intermediate state changes rather than repeating unchanged labels or redundant steps (`5–8` focused steps typical). HTML selectors must target a single element with a tag prefix (write `tag#id` like `span#score` or `div.cell` — never bare `#score` or CSS combinators like `#board .cell` or `div#board > div.cell`).
 
+- **Fresh open & multi-screen click-through:** While variant or edge-case tests may seed a reachable state directly, a root/entry UI screen's Story suite must include at least one fresh-open `render` (`{}` or `{"state": {}}`) step verifying that an actionable control is rendered (`pdd lint` warns with `ui-missing-fresh-open` otherwise). When Screen A links Screen B under `## Dependencies`, wire navigation cleanly and test clicking from Screen A into Screen B in a real multi-step flow rather than only isolated files.
+
 ```json
 {
   "entry_path": "prompts/counter.prompt.md",

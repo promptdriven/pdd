@@ -8,7 +8,7 @@ Use this reference in `product` mode when planning or coordinating a multi-part 
   - **Single cohesive part:** write `product/map.md` only and deliver via normal `feature` mode.
   - **Multiple decoupled parts:** define boundaries and planned runs in `product/plan.md`, write topic contracts in `contracts/`, and keep `product/architecture.md` alongside the map and plan.
   - **Broad cross-part rollouts:** define vertical slices where Slice 1 is one thin end-to-end journey through the parts.
-- Parts share **contracts**, not internal code. Feature tests fake sibling parts strictly through those contracts. Contract changes go through a plan PR.
+- Parts share **contracts**, not internal code, and contract changes go through a plan PR. Whenever another runnable `.prompt.md` in the same repository already implements an operation allowed by `product/plan.md` `## Boundaries`, link that real sibling `.prompt.md` under `## Dependencies` and call it directly so the runtime's Dependency/Interface Map connects them live; reserve `## External ports` strictly for systems outside the repository (OAuth, payment providers, email, OS/filesystem, third-party APIs).
 
 ## 2. `product/map.md`
 
@@ -39,6 +39,7 @@ Start with `# <Product name>: plan` (optional `Through: prompt-pr|code` before t
 | `## Prompts` | List each part's checkable `.prompt.md` files and `kind: native-only` boundary specs, plus how parts start and wire together |
 
 - Describe what crosses each boundary in plain words (such as orders, status updates, or auth tokens) and link the shared topic contract in `Contract` so `pdd lint` checks cross-part boundaries and contract symmetry.
+- **Link real sibling prompts across built boundaries:** Once both sides of a `## Boundaries` row have runnable (non-`native-only`) prompts, link the target `.prompt.md` under `## Dependencies` in the calling prompt instead of mocking it via `## External ports` (`pdd lint` warns with `boundary-unlinked-prompts` when a built boundary has zero prompt dependency links).
 - Write each `## Boundaries` row in the direction the connection opens (clients behind NAT dial the server; the server cannot dial them). Put message shapes for every cross-part socket, HTTP stream, or SSE channel in one shared topic contract that both parts link.
 - Split code generation along part and build boundaries. A single-part run writes code only inside its own part's build module. Journey runs with `Part: all` wire parts together through their contracts.
 - Planned-run issues carry `<!-- pdd-product: run=RUN -->` on its own line (case-sensitive).
