@@ -11,9 +11,11 @@ metadata:
 
 ## Step 0 - Orient & mode
 
-1. Run `pdd status --json` (or inspect `prompts/`, `user_stories/`, `pdd.json`, `AGENTS.md`). On existing repos, suggest `pdd init` (no flags) once if `has_pdd_block` is `false`; run directly only if requested or on new PDD repos.
+1. **1-Turn Orient (parallel; never split):**
+   - `[ -z "$(ls -A | grep -Fvx .git)" ] && pdd init; pdd status --json` (no flags; also init if requested; existing: suggest once if `has_pdd_block: false`; or inspect `prompts/`, `user_stories/`, `pdd.json`, `AGENTS.md`).
+   - Read `references/` for request: `prompting.md`, `stories.md` if authoring (+ `ui-and-screens.md`/`product.md` if UI/multi-part); re-read only if context is lost.
 2. Pick mode in strict order (`product` → `bug` → `feature` → `small-change`):
-   - **`product`** - Multi-part roadmap, `contracts/`, `product/plan.md`, `product/architecture.md` ([product.md](references/product.md)); stay in `## Boundaries`, link `#section`.
+   - **`product`** - Multi-part roadmap, `contracts/`, `product/plan.md`, `product/architecture.md`; stay in `## Boundaries`, link `#section`.
    - **`bug`** - Broken behavior. Reproduce first; fix ideas are clues; stop before changing a public contract or after 3 identical failures.
    - **`feature`** - New/changed behavior or product code (`src/`, `app/`, `lib/`, `packages/`).
    - **`small-change`** *(last)* - Non-product paths (docs, CI, config, lockfiles, test upkeep), `0` owned/product files (`pdd status --changed`, `pdd owner`).
@@ -28,7 +30,7 @@ metadata:
 
 - **Prompt Space only:** Zero code (`index.html`, `src/`) pre-approval. Deliver `prompts/*.prompt.md`, `.prompt.svg` (`pdd draw`), `views/*.ui.svg` (UI), `user_stories/*.md`, `tests/<story>.json`.
 - **Bugs:** Fix defect + guard. If prompt is right, state `Defect:`/`Not caught because:`, use Red→Green TDD.
-- **Read guides first:** [prompting.md](references/prompting.md), [stories.md](references/stories.md) (+ [product.md](references/product.md) multi-part, [ui-and-screens.md](references/ui-and-screens.md) UI); **100% Truth** (`// Prompt: <path>` in top 4 KiB).
+- **100% Truth:** `// Prompt: <path>` in top 4 KiB; reuse Step 0 guides (load newly needed).
 - **1-Wave Parallel Authoring:** Spawn subagents for new UI or multi-artifact/part work (skip if 1-file, small bugfix/CLI, or unavailable/disallowed; when skipped, do 1 then prompts→mockups→Stories/tests):
   1. **Setup & contract** *(always; reuse existing)*: dirs, contracts/plan (multi-part), `product/design.md` (2+ screens); lock paths, ops, ports, errors, `Tag#id`s, `state.*`, rules, values/labels, named criteria.
   2. **Wave (no mid-run chat):** Exclusive ownership (keep unrelated edits) + contract + guide path (workers read it unless full current text is in their context); spawn together (async if supported) while writing `prompts/*.prompt.md`:
