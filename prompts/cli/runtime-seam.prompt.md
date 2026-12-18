@@ -24,6 +24,8 @@ Hosted commands send repository prompts and scenarios over the network with the 
 | `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.preflight_authored_suites`, `story-test-plan.plan`, `story-test-plan.summarize`, `agent-timing-sync.sync_agent_turns` |
 | `plan_headless_call` | `{ target: text, operation: text, input_json?: text, input_file?: text, stdin?: bool, prompt?: text, fresh?: bool, new_session?: bool, max_calls?: int, json?: bool, quiet?: bool }` | `{ ok: bool, input_source?: text, prompt?: text, fresh?: bool, new_session?: bool, json?: bool, quiet?: bool, error_code?: text, exit_code: int }` | — | — |
 | `classify_plain_ui_serve` | `{ has_app_map: bool, has_http_routes: bool, has_surfaces: bool, has_ui_render: bool, has_ui_controls: bool }` | `{ mode: "plain_ui" \| "delegate" }` | — | — |
+| `plan_arch_graph_attachment` | `{ command: "check" \| "try" \| "lint" \| "jobs" \| "mcp", flags?: text[], has_git_root?: bool }` | `{ attach: bool, path?: text }` | — | — |
+| `parse_product_world_writers` | `{ world_text: text }` | `{ writers: { key: text, writer: text, line: int }[] }` | — | — |
 | `runtime_origin` | `{ env }` | `{ valid: bool, origin: text }` | `invalid_origin` | — |
 
 ## Shared state
@@ -173,6 +175,8 @@ When a hosted `pdd test` starts, the bridge starts the agent time upload, which 
 
 After an ordinary hosted `pdd test` batch passes, save eligible verification records with scope `prompt` for prompts with complete passing Story coverage. Reused passing results count when their inputs match. `--step`, `--lf`, `--request`, `--live-local`, read-only routes, and plans leave records alone.
 
+When `plan_arch_graph_attachment` returns `attach: true` for a hosted `check` or `try` run, the bridge derives a `pdd.arch-graph.v1` snapshot from repository files (respecting any configured `pdd.json` runtime upload policy and `pdd-workspace.json`), prepares it for the runtime client's wire schema (omitting the multi-contract `contracts` array on boundaries, stripping `#` anchors from `contract`, dropping boundaries without a valid `contract`, dropping parts missing `folder` or nonblank `what`, and keeping only safe repo-relative node IDs and edges), checks that strings pass secret redaction and the serialized JSON fits within `2097152` bytes, ensures `.pdd/.gitignore` exists using local-only ignore rules without modifying custom rules or dirtying `git status`, writes `.pdd/arch-graph.json` atomically without following symlinks, and sends `arch_graph_path` in the runner payload. If derivation, safety checks, or writing fail (such as outside a Git repository, in a read-only tree, or on a symlinked `.pdd` path), the bridge omits `arch_graph_path` and continues the run without failing. When `arch_graph_path` is present, the runner passes `archGraphPath` to `runCheck` and `runTry` along with a root-contained `archGraphFiles` host port (including `repositoryRoot` and `workspaceFiles` policy readers, reading directly past any upload-scope overlay only for the validated graph and workspace policy file). The source capture wrapper never uploads `.pdd/arch-graph.json` as user source. The runner also binds `parseProductWorldWriters` instead of returning an empty stub, accepting `{ worldText }` (or raw text) and returning the parsed rows from `parse_product_world_writers`.
+
 Exit codes follow one fixed scale: `0` pass, `1` failed, `2` usage, `3` unresolved or not proved, `4` refusal, and `5` auth or runtime unavailable.
 
 It says no when:
@@ -213,3 +217,31 @@ Decides whether `pdd <STORY|PROMPT.md> --serve` starts the local plain-prose UI 
 - Otherwise, return `{ mode: "delegate" }` so non-UI targets keep their existing refusal message.
 
 For example: a plain-prose UI Story with `has_ui_render: true` and `has_app_map: false`, `has_http_routes: false`, `has_surfaces: false` returns `{ mode: "plain_ui" }`, while an API Story with `has_http_routes: true` returns `{ mode: "delegate" }`.
+
+## Architecture graph attachment and world writers
+
+### `plan_arch_graph_attachment`
+
+Decides whether a hosted bridge invocation should derive and write `.pdd/arch-graph.json` and pass `arch_graph_path` to the runtime runner.
+
+**Only hosted `check` and `try` runs inside a Git repository without dry-run or non-session flags attach `.pdd/arch-graph.json`.**
+
+- Return `{ attach: false }` (omitting `path`) when `has_git_root` is not `true` or `command` is neither `"check"` nor `"try"`.
+- For `"check"`, return `{ attach: false }` when `flags` includes any of `--read`, `--retry`, `--reconcile`, `--reconcile-stale`, `--files`, `--explain-bindings`, `--local`, or `--lint`.
+- For `"try"`, return `{ attach: false }` when `flags` includes `--stop` or `--save-last`.
+- Otherwise return `{ attach: true, path: ".pdd/arch-graph.json" }`.
+
+For example: `command: "check"` with `has_git_root: true` and `flags: ["--files"]` returns `{ attach: false }`, while `flags: []` returns `{ attach: true, path: ".pdd/arch-graph.json" }`.
+
+### `parse_product_world_writers`
+
+Parses the `Key` and `Writer` Markdown table from `contracts/world.md` text and returns `{ writers }` for product composition and hygiene checks.
+
+**Return rows only when exactly one non-fenced Markdown table declares both `Key` and `Writer` columns.**
+
+- Ignore lines inside fenced code blocks opened by three or more backticks (`` ` ``) or tildes (`~`) indented at most `3` spaces, until closed by a matching fence character of at least the opening length (also indented at most `3` spaces).
+- Group contiguous non-fenced lines whose trimmed text starts with `|` into one table, splitting cells on unescaped `|` (treating an odd number of immediately preceding backslashes as an escaped literal `|`), removing one leading and one trailing empty outer cell, trimming each cell, stripping one balanced pair of surrounding backticks when the inner text contains no backticks, and dropping separator rows where every cell matches `^:?-+:?$`.
+- Select tables whose first row contains both `Key` and `Writer` (ASCII case-insensitive). When zero or more than one table matches, return `{ writers: [] }`.
+- For each remaining row in that table, append `{ key, writer, line }` using the `1`-based line number from `world_text` whenever both cells are non-empty and not equal to `"-"`.
+
+For example: a single table with header `| Key | Writer |` on line `1`, separator on line `2`, and `` | `orders` | `prompts/orders.prompt.md` | `` on line `3` returns `{ writers: [{ key: "orders", writer: "prompts/orders.prompt.md", line: 3 }] }`.

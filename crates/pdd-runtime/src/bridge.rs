@@ -7,6 +7,7 @@
 //! through the single managed `@promptdriven/runtime-client@2.2.0+` package while preserving
 //! secret redaction, clean exit codes, and server-hinted non-blocking refresh.
 
+mod arch_graph;
 mod call;
 pub(crate) mod metadata;
 mod scope;
@@ -1311,7 +1312,12 @@ fn run_check_command(
         }
     }
     let repo_metadata = resolve_repo_metadata(cwd, env, ext.base.no_repo_metadata);
-    let payload = json!({
+    let arch_graph_path = if arch_graph::should_attach_check_arch_graph(&ext.base) {
+        arch_graph::prepare_arch_graph(cwd, &runtime_policy)
+    } else {
+        None
+    };
+    let mut payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": final_words,
         "options": options_map,
@@ -1325,6 +1331,9 @@ fn run_check_command(
         "repo_metadata": repo_metadata,
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
     });
+    if let (Some(map), Some(path)) = (payload.as_object_mut(), arch_graph_path) {
+        map.insert("arch_graph_path".to_string(), Value::String(path));
+    }
     // Agent timing reads its logs while the test runs, and sends them only if the runner
     // really submitted a hosted check (it creates the marker file then).
     let timing = home_dir(env).and_then(|home| {
@@ -1436,7 +1445,12 @@ pub fn run_try_ext(
     let options_map = build_try_options_json(ext, words, env);
     let compiled_scenarios = collect_compiled_scenarios(cwd);
     let repo_metadata = resolve_repo_metadata(cwd, env, ext.base.no_repo_metadata);
-    let payload = json!({
+    let arch_graph_path = if arch_graph::should_attach_try_arch_graph(&ext.base) {
+        arch_graph::prepare_arch_graph(cwd, &runtime_policy)
+    } else {
+        None
+    };
+    let mut payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": words,
         "options": options_map,
@@ -1446,6 +1460,9 @@ pub fn run_try_ext(
         "repo_metadata": repo_metadata,
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
     });
+    if let (Some(map), Some(path)) = (payload.as_object_mut(), arch_graph_path) {
+        map.insert("arch_graph_path".to_string(), Value::String(path));
+    }
     let interactive_door =
         (ext.base.cli || ext.base.shell) && io::IsTerminal::is_terminal(&io::stdin());
     spawn_runner(

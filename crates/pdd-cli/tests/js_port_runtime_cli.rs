@@ -1823,8 +1823,11 @@ fn pd_check_server(legacy: bool, fail_calc2: Arc<AtomicBool>) -> PdServer {
             return (404, "{}".to_string());
         }
         let first_clause = doc["clause_table"][0]["id"].clone();
-        let failed =
-            legacy || (fail_calc2.load(Ordering::SeqCst) && doc.to_string().contains("calc2"));
+        let failed = legacy
+            || (fail_calc2.load(Ordering::SeqCst)
+                && doc["scenario"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("calc2")));
         let pass = json!({"step_id": "s1", "criterion_id": "AC1", "passed": true, "target": "result", "path": "/stdout", "op": "equals", "expected": "5\n", "actual": "5\n"});
         let second = json!({"step_id": "s2", "criterion_id": "AC1", "passed": !failed, "target": "result", "path": "/stdout", "op": "equals", "expected": "2\n", "actual": if failed { "3\n" } else { "2\n" }});
         let steps = if legacy {

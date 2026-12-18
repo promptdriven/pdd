@@ -947,6 +947,7 @@ version = "0.2.5"
 dependencies = [
  "libc",
  "pdd-core",
+ "pdd-draw",
  "pdd-infra",
  "regex",
  "roxmltree",
