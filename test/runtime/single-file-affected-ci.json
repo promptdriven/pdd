@@ -64,6 +64,22 @@
       }
     },
     {
+      "id": "unowned-code-triggers-code-full",
+      "op": "planAffectedCiScope",
+      "input": {
+        "changed_files": ["src/legacy-helper.ts"],
+        "code_owners": { "src/billing.ts": "prompts/billing.prompt.md" },
+        "stories_by_prompt": { "prompts/billing.prompt.md": ["tests/billing.json"] }
+      },
+      "checks": {
+        "code-pr-scopes-to-changed-module": [
+          ["result", "/mode", "=", "code-full"],
+          ["result", "/run_code_space", "=", true],
+          ["result", "/fallback_reason", "=", "shared-config-or-unowned-code"]
+        ]
+      }
+    },
+    {
       "id": "compile-inline-prompt-target",
       "entry_path": "prompts/cli/scenario-compile.prompt.md",
       "op": "compileScenario",

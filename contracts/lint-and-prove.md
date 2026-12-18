@@ -84,7 +84,7 @@ Writer: prompts/cli/scenario-compile.prompt.md. Authored grouped Short JSON unde
 | entry_path | text | no | Default [PromptSpine](#promptspine) entry for steps omitting `entry_path`. |
 | initial_world | object | yes | Starting world object, optional `$seed` file, and `set` pointer overrides. |
 | simulation | object | no | Port bindings (`fixture.lookup`, `key-value.put`, `collection.merge`, `blob.write`, `port.write`); world writes must target keys in `contracts/world.md` or `initial_world`. |
-| steps | array | yes | Ordered `{ id, entry_path, op, input, checks, expected_error, target? }` steps (warn above 15). Optional inline `"target": "prompt" \| "both"` (default `"both"`) marks a single step or check Prompt-Space-only in mixed-module edits; stripped on the hosted wire and skipped cleanly by `--target code`. |
+| steps | array | yes | Ordered `{ id, entry_path, op, input, checks, expected_error, target? }` steps (warn above 15). Optional inline step-level `"target": "prompt" \| "both"` (default `"both"`) marks a single step Prompt-Space-only in mixed-module edits (check objects retain their assertion-surface `"target"` field); stripped on the hosted wire and skipped cleanly by `--target code`. |
 | criteria | array | wire only | Criterion ID and text pairs from the paired Story for the checks in this document. |
 
 An authored Story keeps one single source-of-truth scenario file (`tests/<name>.json` or `test/runtime/<name>.json`) edited directly in place — never separate `.delta.json` companion files. Each step groups its check tuples or check objects by the exact bold name from its Story. Setup steps may omit checks. When genuinely separate scenarios exist as sibling files, each has its own starting world and supplies exact coverage together.

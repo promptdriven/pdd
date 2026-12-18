@@ -105,8 +105,8 @@ Classify `changed_files` from top to bottom and stop at the first match:
 
 | # | Diff shape | Result |
 |---|---|---|
-| 1 | Every path in `changed_files` is a non-code PDD or doc path (`prompts/**`, `contracts/**`, `user_stories/**`, `tests/**`, `test/runtime/**`, `product/**`, `docs/**`, `.pdd/cards/**`, `skills/**`, `AGENTS.md`, `README.md`) — zero implementation code files touched | `{ mode: "prompt-only", run_prompt_space: true, run_code_space: false, selected_code_scenarios: [] }` |
-| 2 | Any changed path is a root build or test manifest (`package.json`, `Cargo.toml`, `pdd.json`, `pyproject.toml`, `.github/workflows/**`) or an implementation code path missing from `code_owners` | `{ mode: "code-full", run_prompt_space: true, run_code_space: true, selected_code_scenarios: [], fallback_reason: "shared-config-or-unowned-code" }` |
+| 1 | `changed_files` is non-empty and every path is a non-code PDD or doc path (`prompts/**`, `contracts/**`, `user_stories/**`, `tests/**`, `test/runtime/**`, `product/**`, `docs/**`, `.pdd/cards/**`, `skills/**`, `AGENTS.md`, `CLAUDE.md`, `README.md`) — zero implementation code files touched | `{ mode: "prompt-only", run_prompt_space: true, run_code_space: false, selected_code_scenarios: [] }` |
+| 2 | `changed_files` is empty, or any changed path is a root build or test manifest (`package.json`, `Cargo.toml`, `pdd.json`, `pyproject.toml`, `.github/workflows/**`) or an implementation code path missing from `code_owners` | `{ mode: "code-full", run_prompt_space: true, run_code_space: true, selected_code_scenarios: [], fallback_reason: "shared-config-or-unowned-code" }` |
 | 3 | Every changed implementation code path maps in `code_owners` to a `.prompt.md` path | `{ mode: "code-affected", run_prompt_space: true, run_code_space: true, selected_code_scenarios: <sorted unique scenarios from stories_by_prompt for those owning prompts> }` |
 
 Unchanged modules that are still iterating in Prompt Space are omitted from `selected_code_scenarios` so they are never falsely failed when another module's code changes.

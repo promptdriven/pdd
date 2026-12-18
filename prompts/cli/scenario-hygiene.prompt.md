@@ -43,7 +43,7 @@ Priya runs `pdd lint tests/ledger.json`. The scenario calls an external `stock.g
 - Check required external calls against scenario bindings. An operation-specific Calls section can name several required ports, including through an explicit peer call. When an interface table lists several ports for different branches, a positive call assertion identifies the required port. Report a missing or misspelled required binding as `invalid-simulation-binding`.
 - Validate HTML selectors, simulation binding pointers, and result pointers. A pointer that cannot select a value from its specified result template reports `impossible-result-value-pointer`.
 - A merge patch that sets a key to `null` removes the key and warns with `patch-null-deletes-key`. A pointer assignment can store an actual null.
-- When a scenario exceeds the advisory `15`-step `scenario-oversized` warning, advise keeping all Prompt-Space assertions and negative probes intact (never deferring assertions or security checks to Code Space to get under 15 steps).
+- When a scenario exceeds the advisory `15`-step `scenario-oversized` warning, advise splitting genuinely large multi-flow scenarios into `<slug>.<variant>.json` sibling files rather than dropping Prompt-Space assertions or negative probes to Code Space to get under 15 steps (and never creating `.delta.json` Prompt-PR forks).
 
 ### `check_negative_probe_retention`
 
@@ -54,7 +54,7 @@ Compares base-ref scenarios against head-ref scenarios for one Story during `pdd
 A check or step counts as a negative probe for criterion `C` when any of these hold on a step referencing `C`:
 
 1. an `error` check (`["error", ...]` or `target: "error"`) or `expected_error`
-2. a forbidden side-effect call count (`["calls", <port>, "=", 0]`)
+2. a forbidden side-effect call count (`["calls", <port>, "=", 0]` or compiled `target: "calls"` with `equals` / `=` `0`)
 3. a `simulation_overrides` fault injection whose `criterion_id` equals `C`
 4. an explicit refusal outcome (`result` `/exit_code` with `!= 0` or `=` a positive integer `1..255`, `/status` with `>= 400` or `=` a `4xx`/`5xx` integer, or `/ok` `= false`)
 
