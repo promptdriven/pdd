@@ -7,6 +7,7 @@ mod native_artifact;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
 pub mod scope;
+pub mod ui_fresh_open;
 
 use crate::rules::boundary_rules::{
     collect_plan_missing_prompt_findings, collect_product_boundary_findings,
@@ -26,6 +27,7 @@ use crate::rules::prompt_rules::{
 use crate::rules::scope::{
     is_eligible_production_code_file, is_fixture_dir, scenario_prompt_refs, LintScope, ScopeCaches,
 };
+use crate::rules::ui_fresh_open::{collect_ui_fresh_open_findings, UI_MISSING_FRESH_OPEN};
 use crate::story::{is_candidate_scenario_json, is_lintable_story_path, lint_story};
 use crate::ui::{collect_svg_layout_findings_with_drawings, SvgLayoutRequest, SvgLayoutStats};
 use pdd_core::discovery::match_tests_for_lint;
@@ -978,6 +980,44 @@ pub fn lint_repo_project_with_svg(
                 fix,
             ));
         }
+    }
+
+    let ui_fresh_open_enabled = !lint_policy.disabled.contains(UI_MISSING_FRESH_OPEN)
+        && lint_policy
+            .severities
+            .get(UI_MISSING_FRESH_OPEN)
+            .is_none_or(|severity| severity != "off");
+    if ui_fresh_open_enabled {
+        let ui_report_prompts: HashSet<String> =
+            if req.test_paths.is_some() && req.prompt_paths.is_none() && !has_explicit_scope {
+                let mut refs = HashSet::new();
+                for sc in &target_scenarios {
+                    if let Some(raw) = caches.get_full(&real_root, sc) {
+                        if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+                            refs.extend(scenario_prompt_refs(&doc));
+                        }
+                    }
+                }
+                refs
+            } else {
+                target_prompt_set.clone()
+            };
+        let ui_prompt_texts: HashMap<String, String> = artifact_index_files
+            .iter()
+            .filter(|p| p.ends_with(".prompt.md"))
+            .filter_map(|p| Some((p.clone(), caches.get_prompt(&real_root, p)?)))
+            .collect();
+        let ui_scenario_texts: HashMap<String, String> = artifact_index_files
+            .iter()
+            .filter(|p| is_candidate_scenario_json(p))
+            .filter_map(|p| Some((p.clone(), caches.get_full(&real_root, p)?)))
+            .collect();
+        raw_findings.extend(collect_ui_fresh_open_findings(
+            &artifact_index_files,
+            &ui_report_prompts,
+            |p| ui_prompt_texts.get(p).cloned(),
+            |p| ui_scenario_texts.get(p).cloned(),
+        ));
     }
 
     let mut product_prompt_match_set = target_prompt_set.clone();
