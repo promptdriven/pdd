@@ -342,7 +342,7 @@ pub fn prompt_refusal(prompt: &PromptRead, section: &str) -> Option<PreflightPro
             let msg = if fm_err == "native-reason-missing" {
                 format!("{path} /reason must state in plain words why the effect cannot be faked.")
             } else {
-                format!("{path} frontmatter must declare only kind: native-only and reason (or prompt_svg: true|false).")
+                format!("{path} frontmatter must declare only kind: native-only, reason, optional owns, and optional prompt_svg: true|false.")
             };
             return Some(PreflightProblem::new(path, fm_err, section, msg));
         }
@@ -420,7 +420,7 @@ fn frontmatter_problem(
     let message = if code == "native-reason-missing" {
         format!("{path} must state in `reason` why the native effect cannot be faked.")
     } else {
-        format!("{path} frontmatter must use `kind: native-only` and `reason`, or `prompt_svg: true|false`.")
+        format!("{path} frontmatter must use `kind: native-only` and `reason` (with optional `owns`), or `prompt_svg: true|false`.")
     };
     Some(PreflightProblem::new(path, code, "frontmatter", message))
 }

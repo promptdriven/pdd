@@ -6,10 +6,21 @@ mod svg_appearance;
 pub mod svg_xml;
 
 use crate::ui::svg_xml::{classify_svg_error_code, safe_read, validate_svg_xml_with_location};
-use pdd_core::discovery::markdown_refs::{appearance_path_candidates, appearance_references};
+use pdd_core::discovery::markdown_refs::{
+    appearance_path_candidates, appearance_references, mask_markdown_prose,
+};
+use pdd_core::prompt_meta::{
+    extract_relative_markdown_links, scan_markdown_lines_and_fences,
+    strip_prompt_metadata_preserving_lines, RelativeMarkdownLink,
+};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
+use pdd_infra::path::{normalize_posix_path, posix_dirname};
+use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
+
+const DESIGN_DOC_PATH: &str = "product/design.md";
 
 #[derive(Debug, Clone)]
 pub struct SvgLayoutFinding {
@@ -192,6 +203,7 @@ pub(crate) fn collect_svg_layout_findings_with_drawings(
     let excluded = |path: &str| {
         pdd_core::graph::facts::is_fixture_dir(path) || path.split('/').any(|part| part == ".pdd")
     };
+    let has_design_doc = allowed_set.contains(DESIGN_DOC_PATH);
     for prompt in &target_prompts {
         let Ok(raw_prompt) = read_repo_file(prompt, &policy) else {
             continue;
@@ -287,6 +299,11 @@ pub(crate) fn collect_svg_layout_findings_with_drawings(
                 ));
             }
         }
+        if has_design_doc && !excluded(prompt) {
+            if let Some(finding) = missing_design_link_finding(prompt, &raw_prompt) {
+                findings.push(finding);
+            }
+        }
     }
 
     for drawing in drawing_paths {
@@ -335,4 +352,284 @@ fn drawing_finding(
         _ => (4, "error", format!("Fix the XML syntax or drawing path in {drawing}")),
     };
     SvgLayoutFinding::new(path, line, order, code, "svg layout", severity, detail, fix)
+}
+
+fn missing_design_link_finding(prompt: &str, raw_prompt: &str) -> Option<SvgLayoutFinding> {
+    static H2_RE: OnceLock<Regex> = OnceLock::new();
+    static DEPS_RE: OnceLock<Regex> = OnceLock::new();
+    static HEADING_END_RE: OnceLock<Regex> = OnceLock::new();
+    static DETAILS_BOUNDARY_RE: OnceLock<Regex> = OnceLock::new();
+
+    let h2_re = H2_RE.get_or_init(|| Regex::new(r"^ {0,3}##[ \t]+(.+?)[ \t]*$").expect("re"));
+    let deps_re = DEPS_RE.get_or_init(|| Regex::new(r"(?i)^dependencies\b").expect("re"));
+    let heading_end_re =
+        HEADING_END_RE.get_or_init(|| Regex::new(r"^ {0,3}#{1,2}[ \t]+").expect("re"));
+    let details_re = DETAILS_BOUNDARY_RE
+        .get_or_init(|| Regex::new(r"(?i)^ {0,3}</?details(?:\b|\s*>)").expect("re"));
+
+    let cleaned = strip_prompt_metadata_preserving_lines(raw_prompt);
+    let scan = scan_markdown_lines_and_fences(&cleaned);
+
+    let mut in_appearance = false;
+    let mut in_deps = false;
+    let mut appearance_line_nums = HashSet::new();
+    let mut first_svg_line: Option<usize> = None;
+    let mut deps_lines: Vec<String> = Vec::new();
+
+    for item in scan.prose_lines() {
+        let trimmed = item.text().trim_end();
+        if details_re.is_match(trimmed) {
+            in_appearance = false;
+            in_deps = false;
+            continue;
+        }
+        if let Some(cap) = h2_re.captures(trimmed) {
+            let title = cap[1].trim();
+            in_appearance = title.eq_ignore_ascii_case("appearance");
+            in_deps = deps_re.is_match(title);
+            continue;
+        }
+        if heading_end_re.is_match(trimmed) {
+            in_appearance = false;
+            in_deps = false;
+            continue;
+        }
+        if in_appearance {
+            appearance_line_nums.insert(item.line_no());
+            if first_svg_line.is_none()
+                && appearance_references(item.text())
+                    .keys()
+                    .any(|path| path.to_ascii_lowercase().ends_with(".ui.svg"))
+            {
+                first_svg_line = Some(item.line_no());
+            }
+        } else if in_deps {
+            deps_lines.push(item.text().to_string());
+        }
+    }
+
+    if appearance_line_nums.is_empty() {
+        return None;
+    }
+
+    let links = extract_relative_markdown_links(raw_prompt, prompt);
+    let ref_svg_line = links
+        .iter()
+        .filter(|link| {
+            appearance_line_nums.contains(&link.line())
+                && link.target().to_ascii_lowercase().ends_with(".ui.svg")
+        })
+        .map(RelativeMarkdownLink::line)
+        .min();
+    let line = match (first_svg_line, ref_svg_line) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+
+    if links_design_doc(&links, &deps_lines) {
+        return None;
+    }
+
+    let rel_link = relative_design_link(prompt);
+    Some(SvgLayoutFinding::new(
+        prompt,
+        line,
+        5,
+        "ui-missing-design-link",
+        "svg layout",
+        "warn",
+        format!(
+            "UI screen prompt {prompt} references a .ui.svg drawing without linking {DESIGN_DOC_PATH} under ## Dependencies"
+        ),
+        format!(
+            "Add `[Design]({rel_link})` under `## Dependencies` in {prompt} so {DESIGN_DOC_PATH} stays in the runtime upload closure"
+        ),
+    ))
+}
+
+fn links_design_doc(links: &[RelativeMarkdownLink], deps_lines: &[String]) -> bool {
+    if links.iter().any(|link| {
+        link.in_dependencies()
+            && !link.is_image()
+            && (link.target() == DESIGN_DOC_PATH
+                || normalize_posix_path(link.raw_target()) == DESIGN_DOC_PATH)
+    }) {
+        return true;
+    }
+    static ROOTED_LINK_RE: OnceLock<Regex> = OnceLock::new();
+    let rooted_re = ROOTED_LINK_RE.get_or_init(|| {
+        Regex::new(r#"(?:^|[^!])\[[^\[\]\r\n]*\]\(\s*<?(/[^()\s<>#\r\n?]+)"#).expect("re")
+    });
+    deps_lines.iter().any(|line| {
+        let masked = mask_markdown_prose(line);
+        rooted_re
+            .captures_iter(&masked)
+            .any(|cap| normalize_posix_path(cap[1].trim_start_matches('/')) == DESIGN_DOC_PATH)
+    })
+}
+
+fn relative_design_link(prompt: &str) -> String {
+    let dir = posix_dirname(prompt);
+    if dir.is_empty() || dir == "." {
+        return DESIGN_DOC_PATH.to_string();
+    }
+    let from: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    let to: Vec<&str> = DESIGN_DOC_PATH.split('/').collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut parts = vec![".."; from.len() - common];
+    parts.extend_from_slice(&to[common..]);
+    parts.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn make_repo(files: &[(&str, &str)]) -> (TempDir, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut names = Vec::new();
+        for (rel, body) in files {
+            let abs = tmp.path().join(rel);
+            fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            fs::write(abs, body).unwrap();
+            names.push((*rel).to_string());
+        }
+        (tmp, names)
+    }
+
+    const VALID_SVG: &str =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 844\" width=\"390\" height=\"844\"/>\n";
+
+    #[test]
+    fn relative_design_link_computes_exact_paths() {
+        assert_eq!(relative_design_link("home.prompt.md"), "product/design.md");
+        assert_eq!(
+            relative_design_link("prompts/home.prompt.md"),
+            "../product/design.md"
+        );
+        assert_eq!(
+            relative_design_link("prompts/phone/inbox.prompt.md"),
+            "../../product/design.md"
+        );
+        assert_eq!(relative_design_link("product/home.prompt.md"), "design.md");
+    }
+
+    #[test]
+    fn warns_only_when_design_doc_exists_and_ui_prompt_omits_dep_link() {
+        let prompt_missing =
+            "# Home\n\n## Appearance\n\n![Home](views/home.ui.svg)\n\n## Dependencies\n\nNone.\n";
+        let (tmp, files) = make_repo(&[
+            ("product/design.md", "# Design\n"),
+            ("prompts/views/home.ui.svg", VALID_SVG),
+            ("prompts/home.prompt.md", prompt_missing),
+        ]);
+        let findings = collect_svg_layout_findings(
+            &SvgLayoutRequest {
+                root: tmp.path(),
+                files: &files,
+                prompt_paths: None,
+                skip_missing_drawing: false,
+            },
+            None,
+            None,
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let (path, line, order, code, category, sev, detail, fix) =
+            findings[0].clone().into_parts();
+        assert_eq!(
+            (
+                path.as_str(),
+                line,
+                order,
+                code.as_str(),
+                category.as_str(),
+                sev.as_str()
+            ),
+            (
+                "prompts/home.prompt.md",
+                5,
+                5,
+                "ui-missing-design-link",
+                "svg layout",
+                "warn"
+            )
+        );
+        assert!(detail.contains("product/design.md"), "{detail}");
+        assert!(fix.contains("[Design](../product/design.md)"), "{fix}");
+    }
+
+    #[test]
+    fn accepts_relative_anchored_and_rooted_design_links_and_skips_body_only_or_fenced() {
+        for dep in [
+            "- [Design](../product/design.md)",
+            "- [Design](../product/design.md#palette)",
+            "- [Design](product/design.md)",
+            "- [Design](/product/design.md#colors)",
+        ] {
+            let prompt = format!(
+                "# Home\n\n## Appearance\n\n![Home](views/home.ui.svg)\n\n## Dependencies\n\n{dep}\n"
+            );
+            assert!(
+                missing_design_link_finding("prompts/home.prompt.md", &prompt).is_none(),
+                "expected no warning for {dep}"
+            );
+        }
+
+        // Link only in body (outside ## Dependencies) still warns.
+        let body_only = "# Home\n\n## Appearance\n\n![Home](views/home.ui.svg)\n\n## Notes\n\nSee [Design](../product/design.md).\n";
+        assert!(missing_design_link_finding("prompts/home.prompt.md", body_only).is_some());
+
+        // .ui.svg only mentioned outside ## Appearance or in a fenced block does not warn.
+        let prose_only = "# Docs\n\nSee ![Home](views/home.ui.svg).\n";
+        assert!(missing_design_link_finding("prompts/docs.prompt.md", prose_only).is_none());
+
+        let fenced_only = "# Home\n\n## Appearance\n\n```md\n![Home](views/home.ui.svg)\n```\n";
+        assert!(missing_design_link_finding("prompts/home.prompt.md", fenced_only).is_none());
+
+        // Reference-style .ui.svg inside ## Appearance is detected.
+        let ref_style = "# Home\n\n## Appearance\n\n![Home][h]\n\n[h]: views/home.ui.svg\n";
+        let f = missing_design_link_finding("prompts/home.prompt.md", ref_style).unwrap();
+        assert_eq!(f.into_parts().1, 5);
+    }
+
+    #[test]
+    fn skips_fixture_dirs_and_missing_design_doc() {
+        let prompt = "# Home\n\n## Appearance\n\n![Home](views/home.ui.svg)\n";
+        let (tmp, files) = make_repo(&[
+            ("product/design.md", "# Design\n"),
+            ("test/fixtures/ui/views/home.ui.svg", VALID_SVG),
+            ("test/fixtures/ui/home.prompt.md", prompt),
+        ]);
+        let findings = collect_svg_layout_findings(
+            &SvgLayoutRequest {
+                root: tmp.path(),
+                files: &files,
+                prompt_paths: None,
+                skip_missing_drawing: false,
+            },
+            None,
+            None,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+
+        let (tmp2, files2) = make_repo(&[
+            ("prompts/views/home.ui.svg", VALID_SVG),
+            ("prompts/home.prompt.md", prompt),
+        ]);
+        let findings2 = collect_svg_layout_findings(
+            &SvgLayoutRequest {
+                root: tmp2.path(),
+                files: &files2,
+                prompt_paths: None,
+                skip_missing_drawing: false,
+            },
+            None,
+            None,
+        );
+        assert!(findings2.is_empty(), "{findings2:?}");
+    }
 }
