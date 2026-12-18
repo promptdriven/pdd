@@ -484,23 +484,43 @@ impl<'a> Budget<'a> {
             self.load(path);
         }
         for (path, fragment) in expanded {
+            if self.omitted_paths.contains(&path) || self.selections[&path].whole {
+                continue;
+            }
             let Some(raw) = self.cache.read(self.root, self.workspace, &path) else {
                 continue;
             };
             let clean = strip_interface(&raw);
             let headings = MarkdownSections::new(&clean);
-            let Some(next) = headings.accounted_excerpt(&path, &self.selections[&path].selectors)
-            else {
-                continue;
-            };
-            let old = self.loaded.get_mut(&path).expect("loaded reference");
-            let used = self.used - *old + next.len();
+            let (promoted_whole, next_len) =
+                match headings.accounted_excerpt(&path, &self.selections[&path].selectors) {
+                    Some(next) => (false, next.len()),
+                    None => {
+                        self.selections
+                            .get_mut(&path)
+                            .expect("loaded reference")
+                            .whole = true;
+                        (true, clean.len())
+                    }
+                };
+            let old_len = self.loaded[&path];
+            let used = self.used - old_len + next_len;
             if used <= CAP {
                 self.used = used;
-                *old = next.len();
-                if let Some(added) = headings.extract(&[fragment], false).text {
+                *self.loaded.get_mut(&path).expect("loaded reference") = next_len;
+                let added = if promoted_whole {
+                    Some(clean)
+                } else {
+                    headings.extract(&[fragment], false).text
+                };
+                if let Some(added) = added {
                     self.queue.push_back((path, added));
                 }
+            } else if promoted_whole {
+                self.loaded.remove(&path);
+                self.used -= old_len;
+                self.omitted_paths.insert(path.clone());
+                self.omitted.push((path, next_len));
             }
         }
     }
@@ -609,5 +629,87 @@ mod tests {
                 assert!(problem.is_none(), "{name}: unexpected {problem:?}");
             }
         }
+    }
+
+    #[test]
+    fn transitive_unresolved_fragment_promotes_loaded_file_to_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join("prompts")).unwrap();
+
+        let big_a = issue_4226_guide();
+        let big_a_len = big_a.trim().len();
+        fs::write(root.join("docs/a.md"), &big_a).unwrap();
+        let b = "# B\n\nSee [missing](a.md#no-such-heading) and [again](a.md#still-missing).\n";
+        fs::write(root.join("docs/b.md"), b).unwrap();
+        let small_a = "# Small A\n\n## Small\n\nTiny.\n\n## Rest\n\nMore text.\n";
+        fs::write(root.join("docs/small_a.md"), small_a).unwrap();
+        let small_b = "# Small B\n\nSee [missing](small_a.md#no-such-heading).\n";
+        fs::write(root.join("docs/small_b.md"), small_b).unwrap();
+
+        let visible: HashSet<String> = [
+            "docs/a.md",
+            "docs/b.md",
+            "docs/small_a.md",
+            "docs/small_b.md",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let workspace = WorkspacePolicy::default();
+        let mut cache = ContractCapCache::default();
+
+        // Over-cap: docs/a.md starts section-scoped (#small-section), then docs/b.md links an unresolved fragment.
+        let over_prompt =
+            "# Over\n\n## Dependencies\n\n- [A](../docs/a.md#small-section)\n- [B](../docs/b.md)\n";
+        let prob = cache
+            .problem(
+                root,
+                &visible,
+                &workspace,
+                "prompts/over.prompt.md",
+                over_prompt,
+            )
+            .expect("expected full-file cap refusal after transitive unresolved fragment");
+        assert_eq!(prob.code(), CONTRACT_CAP_REFUSAL);
+        let expected_size = format_bytes(big_a_len);
+        assert!(
+            prob.message()
+                .contains(&format!("docs/a.md ({expected_size} B)")),
+            "expected full size {expected_size} B in: {}",
+            prob.message()
+        );
+        assert_eq!(
+            prob.message().matches("docs/a.md (").count(),
+            1,
+            "duplicate unresolved fragments must not double-omit: {}",
+            prob.message()
+        );
+
+        // Under-cap: docs/small_a.md promotes to whole-file cleanly without refusing.
+        let under_prompt = "# Under\n\n## Dependencies\n\n- [A](../docs/small_a.md#small)\n- [B](../docs/small_b.md)\n";
+        assert!(
+            cache
+                .problem(
+                    root,
+                    &visible,
+                    &workspace,
+                    "prompts/under.prompt.md",
+                    under_prompt,
+                )
+                .is_none(),
+            "under-cap transitive promotion should not refuse"
+        );
+        let mut budget = Budget::new(
+            "prompts/under.prompt.md",
+            root,
+            &visible,
+            &workspace,
+            &mut cache,
+        );
+        budget.check(under_prompt);
+        assert!(budget.selections["docs/small_a.md"].whole);
+        assert_eq!(budget.loaded["docs/small_a.md"], small_a.trim().len());
     }
 }
