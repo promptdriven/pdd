@@ -5,9 +5,9 @@ Checks that every UI screen prompt in a multi-screen surface can be reached from
 The Prompt Interpreter derives allowed screen transitions strictly from Markdown links inside each active screen prompt. A screen without an incoming link becomes unreachable, and a screen without outgoing links traps a person with no way back.
 
 **In short**
-- Starts when offline `pdd lint` checks UI screen prompts for multi-screen reachability and dead ends.
-- Limits: applies to surfaces with 2 or more UI screens, skips `.pdd/`, `fixtures/`, and `testdata/`, and makes 0 AI calls and 0 network calls.
-- When it warns: emits advisory `warn` findings (`ui-unreachable-screen` or `ui-dead-end-screen`) at each screen's first `.ui.svg` line without modifying any file.
+- Starts when offline `pdd lint` or preflight checks UI screen prompts for multi-screen reachability, dead ends, and lightweight navigation edge classification.
+- Limits: connectivity applies to surfaces with 2 or more UI screens; UI screen links add `0` bytes to the 64 KiB contract cap; skips `.pdd/`, `fixtures/`, and `testdata/` with 0 AI calls and 0 network calls.
+- When it warns: emits advisory `warn` findings (`ui-unreachable-screen` or `ui-dead-end-screen`) at each screen's first `.ui.svg` line (or line `1` for `kind: screen` without `.ui.svg`) without modifying any file.
 
 <!-- Run pdd draw to insert the prompt card image here. -->
 
@@ -21,6 +21,7 @@ The Prompt Interpreter derives allowed screen transitions strictly from Markdown
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `check_ui_screen_connectivity` | `{ root: text, files: text[], prompt_paths: text[], entry_paths?: text[] }` | `{ findings: LintFinding[], surfaces: { surface: text, entry_paths: text[], screen_count: int, reachable_count: int }[] }` | — | `fs.read` |
+| `classify_ui_navigation_edges` | `{ caller_path: text, caller_is_ui_screen: bool, targets: { path: text, is_ui_screen: bool, bytes: int, external_ports?: text[] }[] }` | `{ navigation_edges: text[], contract_dependencies: text[], cycle_edges: text[], accounted_bytes: int, imported_ports: text[] }` | — | — |
 
 ## External ports
 
@@ -54,7 +55,7 @@ flowchart TD
   E -- Yes --> OK["Screen passes"]
 ```
 
-To discover UI screens, inspect every `.prompt.md` path in `prompt_paths`. Skip any path under `.pdd/` or fixture subprojects (`fixtures/` or `testdata/`, at root or nested under any directory), and ignore paths that do not end with `.prompt.md`. Call `fs.read` with `{ path }` for each remaining prompt and read `content` (falling back to `text`; skip the path if `fs.read` returns `null` or no text). A prompt is a UI screen if and only if its `## Appearance` section (from the `## Appearance` heading until the next `# ` or `## ` heading or end of file, outside fenced code blocks) contains at least one `.ui.svg` image (`![...](...)`) or Markdown link (`[...](...)`) outside fenced code blocks (` ``` ` or `~~~`). Record `appearance_line` as the 1-based line number of that first `.ui.svg` reference under `## Appearance`. Ignore non-UI prompts completely; they never appear in `surfaces` and never emit findings.
+To discover UI screens, inspect every `.prompt.md` path in `prompt_paths`. Skip any path under `.pdd/` or fixture subprojects (`fixtures/` or `testdata/`, at root or nested under any directory), and ignore paths that do not end with `.prompt.md`. Call `fs.read` with `{ path }` for each remaining prompt and read `content` (falling back to `text`; skip the path if `fs.read` returns `null` or no text). A prompt is a UI screen if and only if either (1) its `## Appearance` section (from the `## Appearance` heading until the next `# ` or `## ` heading or end of file, outside fenced code blocks) contains at least one `.ui.svg` image (`![...](...)`) or Markdown link (`[...](...)`) outside fenced code blocks (` ``` ` or `~~~`), or (2) its leading YAML frontmatter (`---` ... `---` at the top of the file) declares `kind: screen`. Record `appearance_line` as the 1-based line number of that first `.ui.svg` reference under `## Appearance`, or `1` when a `kind: screen` prompt has no `.ui.svg` reference under `## Appearance`. Ignore non-UI prompts completely; they never appear in `surfaces` and never emit findings.
 
 Group discovered UI screens by UI surface directory:
 
@@ -85,3 +86,18 @@ From the surface's `entry_paths`, run breadth-first search across outgoing scree
 Do not also emit `ui-dead-end-screen` on an unreachable screen, even when that unreachable screen has zero outgoing links. For example: if `inbox` and `start-work` link each other while `settings` is left out, `settings` gets only `ui-unreachable-screen` and `reachable_count` is `2`.
 
 Sort `surfaces` lexicographically by `surface`, and sort `findings` lexicographically by `path`, then numerically ascending by `line`, then lexicographically by `code`. The check runs offline with 0 AI calls, 0 network calls, and never modifies any file.
+
+### `classify_ui_navigation_edges`
+
+Classifies a prompt's outgoing target links into lightweight UI navigation edges versus inlined contract and code dependencies, returning `{ navigation_edges, contract_dependencies, cycle_edges, accounted_bytes, imported_ports }`.
+
+**Links to UI screen prompts act as lightweight navigation edges that contribute zero contract bytes, import zero sibling external ports, and never form UI-to-UI dependency cycles.**
+
+Ignore self-links where `target.path` equals `caller_path`, and deduplicate `targets` by `path` (first occurrence wins). Sort every output string list (`navigation_edges`, `contract_dependencies`, `cycle_edges`, and `imported_ports`) lexicographically.
+
+Classify each remaining target by `target.is_ui_screen`:
+
+- When `target.is_ui_screen` is `true`, add `target.path` to `navigation_edges`. It adds `0` to `accounted_bytes` (never counted in the `65,536`-byte / 64 KiB contract cap and not transitively expanded into the caller's contract budget) and its `external_ports` are excluded from `imported_ports` (preventing cross-screen port leakage and `unknown-target` errors in single-screen tests). Exclude `target.path` from `cycle_edges` when `caller_is_ui_screen` is `true` so two-way UI screen links never trigger `prompt-dependency-cycle`; include `target.path` in `cycle_edges` when `caller_is_ui_screen` is `false` so cycles involving non-UI prompts remain flagged.
+- When `target.is_ui_screen` is `false`, add `target.path` to `contract_dependencies`, add `target.bytes` to `accounted_bytes`, add `target.path` to `cycle_edges` if `target.path` ends with `.prompt.md`, and union any `external_ports` (when present) into `imported_ports` (deduplicated).
+
+Links in `navigation_edges` stay in the multi-screen upload closure so the Prompt Interpreter can navigate across linked screens live. For example: when `prompts/phone/inbox.prompt.md` links 6 sibling UI screens totaling `72,000` bytes with sibling external ports plus a `2,400`-byte `product/design.md` contract, `accounted_bytes` is `2400`, `cycle_edges` is `[]`, `imported_ports` is `[]`, all 6 screens appear in `navigation_edges`, and `contract_dependencies` is `["product/design.md"]`.

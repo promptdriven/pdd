@@ -1,0 +1,131 @@
+{
+  "entry_path": "prompts/cli/ui-screen-connectivity.prompt.md",
+  "simulation": {
+    "fs.read": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "prompts/kiosk/home.prompt.md"},
+          "result": {
+            "content": "---\nkind: screen\n---\n\n# Kiosk Home\n\nTap [Help](help.prompt.md).\n",
+            "text": "---\nkind: screen\n---\n\n# Kiosk Home\n\nTap [Help](help.prompt.md).\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/kiosk/help.prompt.md"},
+          "result": {
+            "content": "---\nkind: screen\n---\n\n# Kiosk Help\n\nShows support phone number.\n",
+            "text": "---\nkind: screen\n---\n\n# Kiosk Help\n\nShows support phone number.\n"
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "seven-screen-cap-and-cycle",
+      "op": "classify_ui_navigation_edges",
+      "input": {
+        "caller_path": "prompts/phone/inbox.prompt.md",
+        "caller_is_ui_screen": true,
+        "targets": [
+          {"path": "prompts/phone/start-work.prompt.md", "is_ui_screen": true, "bytes": 12000, "external_ports": ["sessions.list"]},
+          {"path": "prompts/phone/settings.prompt.md", "is_ui_screen": true, "bytes": 12000, "external_ports": ["settings.save"]},
+          {"path": "prompts/phone/activity.prompt.md", "is_ui_screen": true, "bytes": 12000, "external_ports": ["sessions.list"]},
+          {"path": "prompts/phone/billing.prompt.md", "is_ui_screen": true, "bytes": 12000},
+          {"path": "prompts/phone/profile.prompt.md", "is_ui_screen": true, "bytes": 12000},
+          {"path": "prompts/phone/search.prompt.md", "is_ui_screen": true, "bytes": 12000},
+          {"path": "product/design.md", "is_ui_screen": false, "bytes": 2400}
+        ]
+      },
+      "checks": {
+        "seven-screen-cap-and-cycle-safe": [
+          ["result", "/accounted_bytes", "=", 2400],
+          ["result", "/cycle_edges", "=", []],
+          ["result", "/imported_ports", "=", []],
+          ["result", "/contract_dependencies", "=", ["product/design.md"]],
+          ["result", "/navigation_edges", "count", 6],
+          ["result", "/navigation_edges", "=", [
+            "prompts/phone/activity.prompt.md",
+            "prompts/phone/billing.prompt.md",
+            "prompts/phone/profile.prompt.md",
+            "prompts/phone/search.prompt.md",
+            "prompts/phone/settings.prompt.md",
+            "prompts/phone/start-work.prompt.md"
+          ]]
+        ]
+      }
+    },
+    {
+      "id": "non-ui-peer-preserved",
+      "op": "classify_ui_navigation_edges",
+      "input": {
+        "caller_path": "prompts/phone/inbox.prompt.md",
+        "caller_is_ui_screen": true,
+        "targets": [
+          {"path": "prompts/phone/settings.prompt.md", "is_ui_screen": true, "bytes": 12000, "external_ports": ["inbox.fetch"]},
+          {"path": "prompts/domain/billing.prompt.md", "is_ui_screen": false, "bytes": 8500, "external_ports": ["ledger.write"]}
+        ]
+      },
+      "checks": {
+        "non-ui-peer-keeps-budget-cycle-and-ports": [
+          ["result", "/accounted_bytes", "=", 8500],
+          ["result", "/cycle_edges", "=", ["prompts/domain/billing.prompt.md"]],
+          ["result", "/imported_ports", "=", ["ledger.write"]],
+          ["result", "/navigation_edges", "=", ["prompts/phone/settings.prompt.md"]],
+          ["result", "/contract_dependencies", "=", ["prompts/domain/billing.prompt.md"]]
+        ]
+      }
+    },
+    {
+      "id": "non-ui-caller-cycle",
+      "op": "classify_ui_navigation_edges",
+      "input": {
+        "caller_path": "prompts/domain/router.prompt.md",
+        "caller_is_ui_screen": false,
+        "targets": [
+          {"path": "prompts/phone/inbox.prompt.md", "is_ui_screen": true, "bytes": 11000, "external_ports": ["inbox.fetch"]}
+        ]
+      },
+      "checks": {
+        "non-ui-caller-keeps-cycle-edge": [
+          ["result", "/accounted_bytes", "=", 0],
+          ["result", "/cycle_edges", "=", ["prompts/phone/inbox.prompt.md"]],
+          ["result", "/imported_ports", "=", []],
+          ["result", "/navigation_edges", "=", ["prompts/phone/inbox.prompt.md"]],
+          ["result", "/contract_dependencies", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "kind-screen-frontmatter",
+      "op": "check_ui_screen_connectivity",
+      "input": {
+        "root": "/work",
+        "files": [
+          "prompts/kiosk/home.prompt.md",
+          "prompts/kiosk/help.prompt.md"
+        ],
+        "prompt_paths": [
+          "prompts/kiosk/home.prompt.md",
+          "prompts/kiosk/help.prompt.md"
+        ]
+      },
+      "checks": {
+        "kind-screen-frontmatter-discovered": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "ui-dead-end-screen"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/category", "=", "svg layout"],
+          ["result", "/findings/0/path", "=", "prompts/kiosk/help.prompt.md"],
+          ["result", "/findings/0/line", "=", 1],
+          ["result", "/surfaces", "count", 1],
+          ["result", "/surfaces/0/surface", "=", "prompts/kiosk"],
+          ["result", "/surfaces/0/entry_paths", "=", ["prompts/kiosk/home.prompt.md"]],
+          ["result", "/surfaces/0/screen_count", "=", 2],
+          ["result", "/surfaces/0/reachable_count", "=", 2]
+        ]
+      }
+    }
+  ]
+}
