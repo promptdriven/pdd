@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="345" viewBox="0 0 920 345" role="img"><title>Inputs, outputs and dependencies of cli/ui-screen-connectivity</title><style>.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.fe{fill:#EFF6FF}.fh{fill:#1E40AF}.fq{fill:#FFFBEB}.ft{fill:#92400E}.fw{fill:#F1F5F9}.fz{fill:#334155}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1b{fill:#CBD5E1}.f1c{fill:#475569}.f1d{fill:#475569}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.f1n{fill:#F4F7FB}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.sr{stroke:#FDE68A}.sx{stroke:#CBD5E1}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.fe{fill:#0F1E3A}.fh{fill:#93C5FD}.fq{fill:#2A1F0A}.ft{fill:#FCD34D}.fw{fill:#1C2128}.fz{fill:#C9D1D9}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1b{fill:#3D444D}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.f1n{fill:#181F28}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.sr{stroke:#78350F}.sx{stroke:#3D444D}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="344" rx="12" class="f14 s1a"/>
+<rect x="298" y="23" width="308" height="225" rx="10" class="f10" opacity="0.07"/>
+<rect x="297" y="20" width="310" height="225" rx="10" class="f1g s1b"/>
+<path d="M297 72V30A10 10 0 0 1 307 20H597A10 10 0 0 1 607 30V72Z" class="f10"/>
+<rect x="91" y="91.5" width="168" height="134" rx="7" class="f1h"/>
+<path d="M91 115.5V98.5A7 7 0 0 1 98 91.5H252A7 7 0 0 1 259 98.5V115.5Z" class="f1j"/>
+<line x1="91" y1="115.5" x2="259" y2="115.5" class="s1b"/>
+<rect x="91" y="115.5" width="168" height="22" class="f1h"/>
+<rect x="216" y="118.5" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="91" y="137.5" width="168" height="22" class="f1i"/>
+<rect x="204" y="140.5" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="91" y="159.5" width="168" height="22" class="f1h"/>
+<rect x="204" y="162.5" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="91" y="181.5" width="168" height="19" class="f1j"/>
+<line x1="91" y1="181.5" x2="259" y2="181.5" class="s1b"/>
+<line x1="91" y1="200.5" x2="259" y2="200.5" class="s1a"/>
+<path d="M91 200.5H259V218.5A7 7 0 0 1 252 225.5H98A7 7 0 0 1 91 218.5Z" class="f1h"/>
+<rect x="204" y="203.5" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="91" y="91.5" width="168" height="134" rx="7" fill="none" class="s1b"/>
+<rect x="645" y="82" width="184" height="153" rx="7" class="f1g"/>
+<path d="M645 106V89A7 7 0 0 1 652 82H822A7 7 0 0 1 829 89V106Z" class="f1m"/>
+<line x1="645" y1="106" x2="829" y2="106" class="s1b"/>
+<rect x="645" y="106" width="184" height="22" class="f1g"/>
+<rect x="723" y="109" width="96" height="16" rx="4" class="fw sx"/>
+<rect x="645" y="128" width="184" height="22" class="f1l"/>
+<rect x="723" y="131" width="96" height="16" rx="4" class="fq sr"/>
+<rect x="645" y="150" width="184" height="20.5" class="f1n"/>
+<rect x="657" y="150" width="2" height="20.5" class="f1b"/>
+<rect x="787" y="153" width="32" height="14.5" rx="4" class="fe sf"/>
+<rect x="645" y="170.5" width="184" height="20.5" class="f1n"/>
+<rect x="657" y="170.5" width="2" height="20.5" class="f1b"/>
+<rect x="775" y="173.5" width="44" height="14.5" rx="4" class="fe sf"/>
+<rect x="645" y="191" width="184" height="20.5" class="f1n"/>
+<rect x="657" y="191" width="2" height="20.5" class="f1b"/>
+<rect x="787" y="194" width="32" height="14.5" rx="4" class="f8 s9"/>
+<path d="M645 211.5H829V228A7 7 0 0 1 822 235H652A7 7 0 0 1 645 228Z" class="f1n"/>
+<rect x="657" y="211.5" width="2" height="23.5" class="f1b"/>
+<rect x="787" y="214.5" width="32" height="14.5" rx="4" class="f8 s9"/>
+<rect x="645" y="82" width="184" height="153" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="275" width="527" height="50" rx="10" class="f1g s1b"/>
+<rect x="142.3" y="287" width="136.96" height="26" rx="13" class="f2 s3"/>
+<circle cx="156.3" cy="300" r="8" class="f1"/>
+<rect x="563" y="275" width="337" height="50" rx="10" class="f1g s1b"/>
+<rect x="725.83" y="287" width="107.52" height="26" rx="13" class="f8 s9"/>
+<circle cx="739.83" cy="300" r="8" class="f7"/>
+<g fill="none" stroke-width="1.5">
+<path d="M585 245V267" class="s6"/>
+<path d="M259 158.5H289M607 158.5H637M422 245V267" class="s1d"/>
+</g>
+<path d="M585 274l-5 -8h10z" class="f6"/>
+<path d="M296 158.5l-8 -5v10zM422 274l-5 -8h10zM644 158.5l-8 -5v10z" class="f1d"/>
+<circle cx="259" cy="158.5" r="3" class="f1d"/>
+<circle cx="607" cy="158.5" r="3" class="f1d"/>
+<circle cx="422" cy="245" r="3" class="f1d"/>
+<circle cx="585" cy="245" r="3" class="f6"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11.5" class="f12"><text x="313" y="58">1 operation</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="311" y="163">1</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="91" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="645" y="43">OUTPUTS</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="249" y="107">3 req · 1 opt</text><text x="819" y="97.5">2 req</text></g>
+<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="102" y="194.3">OPTIONAL (1)</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="304">CONTRACTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="156.3" y="303.5">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="579" y="304">EXTERNAL PORTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="739.83" y="303.5">E</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="313" y="42">cli/ui-screen-connectivity</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="333" y="163">check_ui_screen_connectivity</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="232.5" y="130.2">str</text><text x="226.5" y="152.2">str[]</text><text x="226.5" y="174.2">str[]</text><text x="226.5" y="215.2">str[]</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="102" y="130.5">root</text><text x="102" y="152.5">files</text><text x="102" y="174.5">prompt_paths</text><text x="656" y="121">findings</text><text x="656" y="143">surfaces</text></g>
+<g font-size="10.3" class="f1c"><text x="102" y="215.5">entry_paths</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="771" y="120.7">LintFinding[]</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="ft"><text x="771" y="142.7">array&lt;object&gt;</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="middle" class="fh"><text x="803" y="163.5">str</text><text x="797" y="184">str[]</text></g>
+<g font-size="10" class="f18"><text x="664" y="163">↳ <tspan class="f13">surface</tspan></text><text x="664" y="183.5">↳ <tspan class="f13">entry_paths</tspan></text><text x="664" y="204">↳ <tspan class="f13">screen_count</tspan></text><text x="664" y="224.5">↳ <tspan class="f13">reachable_count</tspan></text></g>
+<g font-size="9.2" font-weight="700" text-anchor="middle" class="fb"><text x="803" y="204.5">int</text><text x="803" y="225">int</text></g>
+<g font-size="11.5" class="f5"><text x="170.3" y="304">LintFinding</text></g>
+<g font-size="11.5" class="fb"><text x="753.83" y="304">fs.read</text></g>
+</g>
+</svg>

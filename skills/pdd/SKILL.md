@@ -65,6 +65,6 @@ Load `verification.md` first:
 - [prompting](references/prompting.md): 100% Truth, headers, ports/CLI, `native-only`
 - [stories](references/stories.md): scenarios, sim, operators, `--live-local`
 - [product](references/product.md): multi-part maps, plans, contracts, arch
-- [ui-and-screens](references/ui-and-screens.md): UI prose, `.ui.svg`, timers, keys, live
+- [ui-and-screens](references/ui-and-screens.md): UI prose, `.ui.svg`, 2-way links, live
 - [verification](references/verification.md): Code Space, `pdd prove`, properties, break
 - [review](references/review.md): reader, `--ai`, premise, brownfield
