@@ -337,8 +337,12 @@ impl<'a> MarkdownSections<'a> {
     }
 
     pub fn accounted_excerpt(&self, path: &str, selectors: &[String]) -> Option<String> {
-        let SectionSelection { text, titles, .. } = self.extract(selectors, true);
-        let mut text = text?;
+        let SectionSelection {
+            text,
+            titles,
+            unmatched,
+        } = self.extract(selectors, true);
+        let mut text = text.filter(|_| unmatched.is_empty())?;
         let loaded: HashSet<_> = titles.iter().map(|title| key(title)).collect();
         let unloaded: Vec<_> = self
             .headings
@@ -403,4 +407,48 @@ pub fn project_contract(text: &str, selectors: &[String]) -> Option<String> {
 
 pub fn uses_section_tools(text: &str) -> bool {
     SECTION_TOOL.is_match(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GUIDE: &str = "# Guide\n\n<a id=\"service-boundary\"></a>\n## Service scope\n\nParent rule.\n\n### Small section\n\nTwo words.\n\nSetext heading\n--------------\n\nUnderlined body.\n\n## Other notes\n\nEnd.\n";
+
+    #[test]
+    fn accounted_excerpt_returns_none_when_any_selector_misses() {
+        let sections = MarkdownSections::new(GUIDE);
+        for selectors in [
+            vec!["service-boundary"],
+            vec!["no-such-heading"],
+            vec!["setext-heading"],
+            vec!["service-boundary", "small-section"],
+            vec!["small-section", "service-boundary"],
+            vec!["no-such-heading", "small-section"],
+        ] {
+            let owned: Vec<String> = selectors.into_iter().map(str::to_owned).collect();
+            assert!(
+                sections
+                    .accounted_excerpt("docs/guide.md", &owned)
+                    .is_none(),
+                "expected None for selectors {owned:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accounted_excerpt_preserves_nested_section_deduplication() {
+        let sections = MarkdownSections::new(GUIDE);
+        let parent = sections
+            .accounted_excerpt("docs/guide.md", &["service-scope".to_owned()])
+            .expect("parent matches");
+        let nested = sections
+            .accounted_excerpt(
+                "docs/guide.md",
+                &["service-scope".to_owned(), "small-section".to_owned()],
+            )
+            .expect("parent + child match");
+        assert_eq!(nested, parent);
+        assert!(nested.contains("Two words."));
+    }
 }

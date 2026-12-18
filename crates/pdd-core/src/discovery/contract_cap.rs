@@ -538,3 +538,76 @@ impl<'a> Budget<'a> {
         )).with_hint(format!("Link specific contract sections with #heading anchors (e.g. {first}#heading) or split oversized contracts so referenced content fits within {} bytes.", format_bytes(CAP))))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn issue_4226_guide() -> String {
+        format!(
+            "# Project rules\n\n{}<a id=\"service-boundary\"></a>\n## Service scope\n\n{}\n### Small section\n\nTwo words.\n\n## Other notes\n\nEnd.\n",
+            "Introductory text.\n".repeat(3700),
+            "Required parent rule.\n".repeat(390),
+        )
+    }
+
+    #[test]
+    fn partial_unmatched_fragments_fall_back_to_full_file_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::write(root.join("docs/guide.md"), issue_4226_guide()).unwrap();
+        let visible: HashSet<String> = ["docs/guide.md".to_owned()].into_iter().collect();
+        let workspace = WorkspacePolicy::default();
+        let mut cache = ContractCapCache::default();
+
+        for (name, fragments, expect_cap) in [
+            ("alias", vec!["#service-boundary"], true),
+            ("missing", vec!["#no-such-heading"], true),
+            (
+                "alias_then_child",
+                vec!["#service-boundary", "#small-section"],
+                true,
+            ),
+            (
+                "child_then_alias",
+                vec!["#small-section", "#service-boundary"],
+                true,
+            ),
+            (
+                "missing_then_child",
+                vec!["#no-such-heading", "#small-section"],
+                true,
+            ),
+            ("whole", vec![""], true),
+            ("child", vec!["#small-section"], false),
+            ("parent", vec!["#service-scope"], false),
+            (
+                "heading_then_child",
+                vec!["#service-scope", "#small-section"],
+                false,
+            ),
+        ] {
+            let links: String = fragments
+                .iter()
+                .map(|frag| format!("- [Section](../docs/guide.md{frag})\n"))
+                .collect();
+            let text = format!("# Test\n\n## Dependencies\n\n{links}\n## Behavior\n\nOk.\n");
+            let path = format!("prompts/{name}.prompt.md");
+            let problem = cache.problem(root, &visible, &workspace, &path, &text);
+            if expect_cap {
+                let prob = problem.unwrap_or_else(|| panic!("{name}: expected cap refusal"));
+                assert_eq!(prob.code(), CONTRACT_CAP_REFUSAL, "{name}");
+                assert!(
+                    prob.message().contains("78,997 B"),
+                    "{name}: {}",
+                    prob.message()
+                );
+            } else {
+                assert!(problem.is_none(), "{name}: unexpected {problem:?}");
+            }
+        }
+    }
+}
