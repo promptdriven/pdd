@@ -7,7 +7,7 @@ Drawings are opened in browsers and editors by teammates and automated checks. A
 **In short**
 - Starts when offline `pdd lint` scans `.ui.svg` drawings linked by prompts.
 - Limits: `viewBox` width and height `>= 1e-3`, aspect ratio `<= 50`, coordinates within `[-1_000_000, 1_000_000]`, exact disk letter case, no symlinks, and 0 AI calls.
-- When it fails: emits coded findings (`svg-invalid-xml`, `svg-unsafe-content`, `svg-invalid-viewbox`, or link advisories) without modifying any file.
+- When it fails: emits coded findings (`svg-invalid-xml`, `svg-unsafe-content`, `svg-invalid-viewbox`, `ui-missing-design-link`, or link advisories) without modifying any file.
 
 ![Inputs, outputs and dependencies of cli/svg-layout](../../.pdd/cards/cli/svg-layout.prompt.svg)
 
@@ -49,6 +49,8 @@ If a prompt links a `.ui.svg` file outside `## Dependencies` as a plain Markdown
 For example: on macOS, linking `views/Ledger.ui.svg` when disk holds `views/ledger.ui.svg` reports a wrong-case finding so Linux checkouts do not break later.
 
 Lint also checks standalone `.ui.svg` files inside the reporting scope. Skip drawings under `.pdd/` and fixture subprojects. A missing `viewBox` emits `svg-invalid-viewbox`, the same warning used for invalid geometry.
+
+When `product/design.md` is present in the workspace-allowed `files` list and an in-scope prompt (outside `.pdd/` and fixture subprojects) references at least one `.ui.svg` drawing under `## Appearance`, the prompt must link `product/design.md` under `## Dependencies` (relative or repository-rooted, with or without a `#anchor`). If it omits that link, the checker emits one advisory `warn` finding with code `ui-missing-design-link` pointing to the prompt path and the 1-based line of the first `.ui.svg` reference under `## Appearance`, along with a fix suggesting the exact relative Markdown link from that prompt to `product/design.md`. Prompts without `.ui.svg` references under `## Appearance` and repositories without `product/design.md` emit zero `ui-missing-design-link` warnings.
 
 ## Validating XML safety and geometry
 
