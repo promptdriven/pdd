@@ -1,0 +1,259 @@
+{
+  "entry_path": "prompts/cli/client-jit-vectors.prompt.md",
+  "steps": [
+    {
+      "id": "partial-checks-hanoi",
+      "op": "diagnose_operation_vectors",
+      "input": {
+        "path": "prompts/hanoi.prompt.md",
+        "operation": "main",
+        "explicit_vector_count": 0,
+        "reads_world": true,
+        "writes_world": true,
+        "steps": [
+          {
+            "scenario_path": "tests/hanoi.json",
+            "step_id": "board-init",
+            "first": true,
+            "has_plain_object_input": true,
+            "has_dollar_ref": false,
+            "checks": [
+              {
+                "target": "result",
+                "path": "/stdout",
+                "op": "equals"
+              }
+            ]
+          }
+        ]
+      },
+      "checks": {
+        "partial-checks-explain-missing-whole-targets": [
+          ["result", "/eligible", "=", false],
+          ["result", "/vector_source", "=", null],
+          ["result", "/usable_vector_count", "=", 0],
+          ["result", "/diagnostic/code", "=", "missing-whole-result-and-world"],
+          ["result", "/diagnostic/scenario_path", "=", "tests/hanoi.json"],
+          ["result", "/diagnostic/step_id", "=", "board-init"],
+          ["result", "/diagnostic/missing_targets", "=", ["result", "world"]],
+          ["result", "/diagnostic/examples/0", "=", "[\"result\", \"\", \"=\", {\"exit_code\": 0, \"stdout\": \"...\", \"stderr\": \"\"}]"],
+          ["result", "/diagnostic/examples/1", "=", "[\"world\", \"\", \"=\", {...}]"],
+          ["result", "/diagnostic/alternative", "=", "tests/client-jit/*.json"],
+          ["result", "/diagnostic/message", "contains", "board-init"],
+          ["result", "/diagnostic/message", "contains", "tests/client-jit/*.json"]
+        ]
+      }
+    },
+    {
+      "id": "complete-first-step-hanoi",
+      "op": "diagnose_operation_vectors",
+      "input": {
+        "path": "prompts/hanoi.prompt.md",
+        "operation": "main",
+        "explicit_vector_count": 0,
+        "reads_world": true,
+        "writes_world": true,
+        "steps": [
+          {
+            "scenario_path": "tests/hanoi.json",
+            "step_id": "board-init",
+            "first": true,
+            "has_plain_object_input": true,
+            "has_dollar_ref": false,
+            "checks": [
+              {
+                "target": "result",
+                "path": "",
+                "op": "equals"
+              },
+              {
+                "target": "world",
+                "path": "",
+                "op": "equals",
+                "value_is_object": true
+              }
+            ]
+          }
+        ]
+      },
+      "checks": {
+        "complete-first-step-becomes-eligible": [
+          ["result", "/eligible", "=", true],
+          ["result", "/vector_source", "=", "stories"],
+          ["result", "/usable_vector_count", "=", 1],
+          ["result", "/diagnostic", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "later-step-hanoi",
+      "op": "diagnose_operation_vectors",
+      "input": {
+        "path": "prompts/hanoi.prompt.md",
+        "operation": "main",
+        "explicit_vector_count": 0,
+        "reads_world": true,
+        "writes_world": true,
+        "steps": [
+          {
+            "scenario_path": "tests/hanoi.json",
+            "step_id": "reject-illegal",
+            "first": false,
+            "has_plain_object_input": true,
+            "has_dollar_ref": false,
+            "checks": [
+              {
+                "target": "result",
+                "path": "",
+                "op": "equals"
+              },
+              {
+                "target": "world",
+                "path": "",
+                "op": "equals",
+                "value_is_object": true
+              }
+            ]
+          }
+        ]
+      },
+      "checks": {
+        "later-state-dependent-step-explained": [
+          ["result", "/eligible", "=", false],
+          ["result", "/vector_source", "=", null],
+          ["result", "/usable_vector_count", "=", 0],
+          ["result", "/diagnostic/code", "=", "state-dependent-step"],
+          ["result", "/diagnostic/scenario_path", "=", "tests/hanoi.json"],
+          ["result", "/diagnostic/step_id", "=", "reject-illegal"],
+          ["result", "/diagnostic/missing_targets", "=", []],
+          ["result", "/diagnostic/examples", "=", []],
+          ["result", "/diagnostic/alternative", "=", "tests/client-jit/*.json"],
+          ["result", "/diagnostic/message", "contains", "reject-illegal"]
+        ]
+      }
+    },
+    {
+      "id": "explicit-vectors-override",
+      "op": "diagnose_operation_vectors",
+      "input": {
+        "path": "prompts/hanoi.prompt.md",
+        "operation": "main",
+        "explicit_vector_count": 2,
+        "reads_world": true,
+        "writes_world": true,
+        "steps": [
+          {
+            "scenario_path": "tests/hanoi.json",
+            "step_id": "board-init",
+            "first": true,
+            "has_plain_object_input": true,
+            "has_dollar_ref": false,
+            "checks": [
+              {
+                "target": "result",
+                "path": "/stdout",
+                "op": "equals"
+              }
+            ]
+          }
+        ]
+      },
+      "checks": {
+        "explicit-vectors-override-story-checks": [
+          ["result", "/eligible", "=", true],
+          ["result", "/vector_source", "=", "vectors"],
+          ["result", "/usable_vector_count", "=", 2],
+          ["result", "/diagnostic", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "targeted-compile-no-vectors",
+      "op": "evaluate_compile_outcome",
+      "input": {
+        "targeted": true,
+        "operations": [
+          {
+            "path": "prompts/hanoi.prompt.md",
+            "operation": "main",
+            "status": "no-vectors",
+            "diagnostic": {
+              "code": "missing-whole-result-and-world",
+              "scenario_path": "tests/hanoi.json",
+              "step_id": "board-init",
+              "missing_targets": ["result", "world"],
+              "examples": [
+                "[\"result\", \"\", \"=\", {\"exit_code\": 0, \"stdout\": \"...\", \"stderr\": \"\"}]",
+                "[\"world\", \"\", \"=\", {...}]"
+              ],
+              "alternative": "tests/client-jit/*.json",
+              "message": "Step board-init in tests/hanoi.json is missing whole result and world equals checks using empty pointer \"\"; add whole checks or explicit vectors in tests/client-jit/*.json."
+            }
+          }
+        ]
+      },
+      "checks": {
+        "targeted-no-vectors-fails-unambiguously": [
+          ["result", "/ok", "=", false],
+          ["result", "/exit_code", "=", 1],
+          ["result", "/generator_calls_allowed", "=", 0],
+          ["result", "/results", "count", 1],
+          ["result", "/results/0/path", "=", "prompts/hanoi.prompt.md"],
+          ["result", "/results/0/operation", "=", "main"],
+          ["result", "/results/0/status", "=", "no-vectors"],
+          ["result", "/results/0/reason", "=", "Step board-init in tests/hanoi.json is missing whole result and world equals checks using empty pointer \"\"; add whole checks or explicit vectors in tests/client-jit/*.json."],
+          ["result", "/results/0/vector_diagnostic/code", "=", "missing-whole-result-and-world"],
+          ["result", "/results/0/vector_diagnostic/step_id", "=", "board-init"]
+        ]
+      }
+    },
+    {
+      "id": "untargeted-compile-mixed",
+      "op": "evaluate_compile_outcome",
+      "input": {
+        "targeted": false,
+        "operations": [
+          {
+            "path": "prompts/calc.prompt.md",
+            "operation": "add",
+            "status": "ready"
+          },
+          {
+            "path": "prompts/hanoi.prompt.md",
+            "operation": "main",
+            "status": "no-vectors",
+            "diagnostic": {
+              "code": "missing-whole-result-and-world",
+              "scenario_path": "tests/hanoi.json",
+              "step_id": "board-init",
+              "missing_targets": ["result", "world"],
+              "examples": [
+                "[\"result\", \"\", \"=\", {\"exit_code\": 0, \"stdout\": \"...\", \"stderr\": \"\"}]",
+                "[\"world\", \"\", \"=\", {...}]"
+              ],
+              "alternative": "tests/client-jit/*.json",
+              "message": "Step board-init in tests/hanoi.json is missing whole result and world equals checks using empty pointer \"\"; add whole checks or explicit vectors in tests/client-jit/*.json."
+            }
+          }
+        ]
+      },
+      "checks": {
+        "untargeted-workspace-reports-reason-and-skips-generator": [
+          ["result", "/ok", "=", true],
+          ["result", "/exit_code", "=", 0],
+          ["result", "/generator_calls_allowed", "=", 1],
+          ["result", "/results", "count", 2],
+          ["result", "/results/0/path", "=", "prompts/calc.prompt.md"],
+          ["result", "/results/0/operation", "=", "add"],
+          ["result", "/results/0/status", "=", "ready"],
+          ["result", "/results/1/path", "=", "prompts/hanoi.prompt.md"],
+          ["result", "/results/1/operation", "=", "main"],
+          ["result", "/results/1/status", "=", "no-vectors"],
+          ["result", "/results/1/reason", "=", "Step board-init in tests/hanoi.json is missing whole result and world equals checks using empty pointer \"\"; add whole checks or explicit vectors in tests/client-jit/*.json."],
+          ["result", "/results/1/vector_diagnostic/code", "=", "missing-whole-result-and-world"],
+          ["result", "/results/1/vector_diagnostic/step_id", "=", "board-init"]
+        ]
+      }
+    }
+  ]
+}

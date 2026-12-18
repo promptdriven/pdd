@@ -41,6 +41,7 @@ A generated local artifact can cheat on tests, loop forever, or leak tokens if i
 ## Dependencies
 
 - [Client JIT CLI bridge](client-jit-cli.prompt.md)
+- [Client JIT vector eligibility diagnostics](client-jit-vectors.prompt.md)
 - [Shared secret redaction](secret-redaction.prompt.md)
 - [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
 - [RuntimeBinding](../../contracts/cli.md#runtimebinding)
@@ -51,7 +52,7 @@ A generated local artifact can cheat on tests, loop forever, or leak tokens if i
 
 This module runs real Node.js 22 processes, SQLite files, OS resource limits, and JSON-RPC pipes, so it is verified on a real machine. It supplies `ports.moduleHost`, `ports.cache`, and `config.operations` to `@promptdriven/runtime-client`.
 
-Discover (`discover_operations`). Sam opens the example workspace `~/work/calc`, which holds `prompts/increment.prompt.md`, `contracts/increment.md`, and Story cases. The host discovers prompt operations under `prompts/**/*.prompt.md` (and under `runtime.root` when configured in `pdd.json`) named by explicit vector files (`test/client-jit/*.json` or `tests/client-jit/*.json`, which win when present) or approved Story scenarios (`test/runtime/*.json`, `tests/runtime/*.json`, `tests/*.json`, limited to steps whose checks fix the full outcome with `equals` and carry no `$` references). When `pdd.json` configures `"runtime"` (`runtime.root` and/or `runtime.upload_allowlist`), discovery and capture fail closed on symlinks and exclude every path outside the allowlist.
+Discover (`discover_operations`). Sam opens the example workspace `~/work/calc`, which holds `prompts/increment.prompt.md`, `contracts/increment.md`, and Story cases. The host discovers prompt operations under `prompts/**/*.prompt.md` (and under `runtime.root` when configured in `pdd.json`) named by explicit vector files (`test/client-jit/*.json` or `tests/client-jit/*.json`, which win when present) or approved Story scenarios (`test/runtime/*.json`, `tests/runtime/*.json`, `tests/*.json`, limited to steps whose checks fix the full outcome with `equals` and carry no `$` references). When `pdd.json` configures `"runtime"` (`runtime.root` and/or `runtime.upload_allowlist`), discovery and capture fail closed on symlinks and exclude every path outside the allowlist. When an operation has `no-vectors`, `pdd jit status` and `pdd jit compile` surface the structured `vector_diagnostic` and human `reason` from `client-jit-vectors`, make zero generator calls for `no-vectors` or `ineligible` operations, and exit `1` (`ok: false`) when a targeted `pdd jit compile` generates nothing.
 
 Cold hosted run (`run_bridge`). Sam runs `pdd test --jit` with `PDD_RUNTIME_URL` set and no `--offline`. The bridge resolves `@promptdriven/runtime-client` from `PDD_RUNTIME_CLIENT_PATH`, else the higher SemVer between `~/.pdd/runtime-client/current` and the bundled copy. Her first pass runs `{"value": 1}` (expected `2`) on the hosted Prompt Interpreter (`route: "hosted"`, `state: "passed"`, `1` hosted AI call). Once warm passes send a compile hint, the host compiles locally.
 
@@ -83,10 +84,11 @@ Bridge exit codes are `0` (done), `1` (check or compile failed), `2` (usage erro
 
 ## When something goes wrong
 
-**Any timeout, budget overflow, crash, or lost reply after execution starts returns `unknown`, never `returned`.** Before an external `port` or `call_prompt` dispatch, artifact faults return `unavailable` and missing capabilities return `refused`; after a dispatch, every non-domain stop returns `unknown`.
+**Any timeout, budget overflow, crash, or lost reply after execution starts returns `unknown`, never `returned`.** Before an external `port` or `call_prompt` dispatch, artifact faults return `unavailable` and missing capabilities return `refused`; after a dispatch, every non-domain stop returns `unknown`. When an operation has `no-vectors`, `pdd jit status` and `pdd jit compile` surface the structured `vector_diagnostic` and human `reason` from `client-jit-vectors`, make zero generator calls for `no-vectors` or `ineligible` operations, and exit `1` (`ok: false`) when a targeted `pdd jit compile` generates nothing.
 
 | What goes wrong | What Sam or the caller sees | What the host does next |
 |---|---|---|
+| Operation has no usable validation vectors (`no-vectors`) | `vector_diagnostic` and `reason` on `status` and `compile`; targeted `compile` exits `1` (`ok: false`) | Makes zero generator calls; partial Story checks remain valid Story tests |
 | `generate` receives vectors, expected values, or Story checks | `blind_input_violation` (`TypeError`) | Stops before running any provider |
 | Candidate artifact fails an approved vector or AST rule | `status: "rejected"` with vector or `ast-*` reason | Stores nothing; waits 60 seconds before next attempt |
 | Contract or prompt changes after caching | `artifact-mismatch` on old artifact | Invalidates stale entry; online `test` falls back to hosted interpreter |
