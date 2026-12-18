@@ -36,8 +36,11 @@ For non-trivial Code Space changes, give a strictly read-only reviewer only clea
 ### Security-posture delta & confused-deputy checks
 
 - **`base -> head` prompt-amendment delta:** Never treat modified `HEAD` prompts or contracts as trusted security authority. Inspect the `base -> head` diff and flag any edit that weakens authentication, broadens trust boundaries, drops an authorization or refusal check, or adds a fallback emitting synthetic delivery or verification receipts.
-- **Confused-deputy & IPC privilege separation:** Flag proxy RPCs or shared dispatchers exposed across listeners of differing trust levels (for example, an unauthenticated local socket proxying privileged control-socket operations), as well as untrusted-caller target-echo or forged receipt paths.
+- **Confused-deputy, IPC privilege separation & domain-separated credentials:** Flag proxy RPCs or shared dispatchers exposed across listeners of differing trust levels (for example, an unauthenticated local socket proxying privileged control-socket operations), shared bearer tokens or credentials reused across distinct trust domains without domain separation (such as local control sockets and HTTP endpoints), and untrusted-caller target-echo or forged receipt paths.
 - **Fail-open scanners and validators:** Flag exception swallowing, catch-all error recovery, or fallback defaults that let security scanners, policy checks, or validators pass open on error.
+- **Lifecycle and revocation races:** Flag stop, termination, or revocation paths that leave queued writes, pending claims, or sessions usable after teardown instead of draining and invalidating pending state atomically.
+- **Mocked-away verification boundaries:** Flag scenario wiring, specs, or test harnesses that mock out authentication, signature, or callback verifiers, neutralizing the security invariant under test.
+- **Negative-probe erasure & tautological receipts:** Flag scenario-selector or delta-file swaps that silently drop baseline security negative probes (such as symlink/path traversal or revocation checks), and flag tautological receipt checks or omitted binding fields (such as delivery mode or target identity) that let mismatched deliveries appear verified.
 
 ### Production entrypoint reachability
 
