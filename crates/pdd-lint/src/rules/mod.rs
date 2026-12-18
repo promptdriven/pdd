@@ -801,6 +801,7 @@ pub fn lint_repo_project_with_svg(
             &target_prompts,
             &artifact_index_files,
             &real_root,
+            lint_policy.allowed_external_link_prefixes(),
             |path| !policy.allows(path) || is_secret_path(path) || lint_policy.ignores(path),
             |path| caches.get_prompt(&real_root, path),
         ));
