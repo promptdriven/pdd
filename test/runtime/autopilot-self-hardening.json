@@ -1,0 +1,200 @@
+{
+  "entry_path": "prompts/cli/autopilot-hardening.prompt.md",
+  "steps": [
+    {
+      "id": "classify-mixed-retro-entries",
+      "op": "classify_retro_candidates",
+      "input": {
+        "entries": [
+          { "cycle_id": "cyc-1", "step_id": "post-release-updates", "kind": "release-action", "missed_or_flaky": true, "deterministic": true },
+          { "cycle_id": "cyc-1", "step_id": "post-release-updates", "kind": "release-action", "missed_or_flaky": true, "deterministic": true },
+          { "cycle_id": "cyc-2", "step_id": "post-release-updates", "kind": "release-action", "missed_or_flaky": true, "deterministic": true },
+          { "cycle_id": "cyc-1", "step_id": "verify-vm-config", "kind": "validation-gate", "missed_or_flaky": true, "deterministic": true },
+          { "cycle_id": "cyc-1", "step_id": "triage-novel-bug", "kind": "triage", "missed_or_flaky": true, "deterministic": false },
+          { "cycle_id": "cyc-2", "step_id": "triage-novel-bug", "kind": "triage", "missed_or_flaky": true, "deterministic": false }
+        ]
+      },
+      "checks": {
+        "promote-repeated-deterministic-steps": [
+          ["result", "/candidates", "count", 1],
+          ["result", "/candidates/0/step_id", "=", "post-release-updates"],
+          ["result", "/candidates/0/missed_cycles", "=", 2],
+          ["result", "/candidates/0/target_stage", "=", "autopilot-2"],
+          ["result", "/candidates/0/requires_prompt_space_first", "=", true],
+          ["result", "/candidates/0/pr_mode", "=", "draft"],
+          ["result", "/watching", "=", ["verify-vm-config"]],
+          ["result", "/kept_in_coordinator", "=", ["triage-novel-bug"]]
+        ]
+      }
+    },
+    {
+      "id": "reject-zero-threshold",
+      "op": "classify_retro_candidates",
+      "input": {
+        "entries": [],
+        "min_occurrences": 0
+      },
+      "checks": {
+        "reject-bad-retro-inputs": [
+          ["error", "/code", "=", "invalid_threshold"]
+        ]
+      }
+    },
+    {
+      "id": "reject-blank-step-id",
+      "op": "classify_retro_candidates",
+      "input": {
+        "entries": [
+          { "cycle_id": "cyc-1", "step_id": "   ", "kind": "check", "missed_or_flaky": true, "deterministic": true }
+        ]
+      },
+      "checks": {
+        "reject-bad-retro-inputs": [
+          ["error", "/code", "=", "invalid_retro_entry"]
+        ]
+      }
+    },
+    {
+      "id": "approve-prompt-space-observe-proposal",
+      "op": "plan_promotion_proposal",
+      "input": {
+        "step_id": "post-release-updates",
+        "kind": "release-action",
+        "proposed_paths": [
+          "./prompts/release-updates.prompt.md",
+          "user_stories/release-updates.md",
+          "tests/release-updates.json"
+        ],
+        "includes_prompt_and_story": true,
+        "initial_mode": "observe"
+      },
+      "checks": {
+        "allow-clean-prompt-space-proposal": [
+          ["result", "/ok", "=", true],
+          ["result", "/stage", "=", "autopilot-2"],
+          ["result", "/draft_pr", "=", true],
+          ["result", "/enforcement_mode", "=", "observe"],
+          ["result", "/shadow_hours_required", "=", 48],
+          ["result", "/proposed_paths/0", "=", "prompts/release-updates.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "reject-missing-prompt-space",
+      "op": "plan_promotion_proposal",
+      "input": {
+        "step_id": "post-release-updates",
+        "kind": "release-action",
+        "proposed_paths": ["scripts/post-updates.mjs"],
+        "includes_prompt_and_story": false,
+        "initial_mode": "observe"
+      },
+      "checks": {
+        "block-unsafe-promotion-proposals": [
+          ["result", "/ok", "=", false],
+          ["result", "/error", "=", "prompt_space_required"]
+        ]
+      }
+    },
+    {
+      "id": "reject-direct-auto-mode",
+      "op": "plan_promotion_proposal",
+      "input": {
+        "step_id": "post-release-updates",
+        "kind": "release-action",
+        "proposed_paths": ["prompts/release-updates.prompt.md"],
+        "includes_prompt_and_story": true,
+        "initial_mode": "auto"
+      },
+      "checks": {
+        "block-unsafe-promotion-proposals": [
+          ["result", "/ok", "=", false],
+          ["result", "/error", "=", "observe_mode_required"]
+        ]
+      }
+    },
+    {
+      "id": "reject-protected-workflow-edit",
+      "op": "plan_promotion_proposal",
+      "input": {
+        "step_id": "post-release-updates",
+        "kind": "release-action",
+        "proposed_paths": ["prompts/release-updates.prompt.md", ".github/workflows/ci.yml"],
+        "includes_prompt_and_story": true,
+        "initial_mode": "observe"
+      },
+      "checks": {
+        "block-unsafe-promotion-proposals": [
+          ["result", "/ok", "=", false],
+          ["result", "/error", "=", "protected_path_blocked"]
+        ]
+      }
+    },
+    {
+      "id": "block-47h-shadow-window",
+      "op": "evaluate_shadow_graduation",
+      "input": {
+        "check_id": "post-release-updates",
+        "mode": "observe",
+        "started_at_hours": 100,
+        "now_hours": 147,
+        "shadow_cycles": 3,
+        "regressions": 0,
+        "protected_path_surprises": 0,
+        "ship_check_failures": 0,
+        "human_approved": true
+      },
+      "checks": {
+        "enforce-48h-shadow-bar": [
+          ["result", "/eligible_for_auto", "=", false],
+          ["result", "/stage", "=", "autopilot-2"],
+          ["result", "/blocking_reasons", "=", ["shadow_window_incomplete"]]
+        ]
+      }
+    },
+    {
+      "id": "block-regression-surprise-and-missing-approval",
+      "op": "evaluate_shadow_graduation",
+      "input": {
+        "check_id": "post-release-updates",
+        "mode": "observe",
+        "started_at_hours": 100,
+        "now_hours": 150,
+        "shadow_cycles": 3,
+        "regressions": 1,
+        "protected_path_surprises": 1,
+        "ship_check_failures": 0,
+        "human_approved": false
+      },
+      "checks": {
+        "enforce-48h-shadow-bar": [
+          ["result", "/eligible_for_auto", "=", false],
+          ["result", "/stage", "=", "autopilot-2"],
+          ["result", "/blocking_reasons", "=", ["shadow_regressions_present", "protected_path_surprise", "human_approval_required"]]
+        ]
+      }
+    },
+    {
+      "id": "graduate-clean-48h-shadow-check",
+      "op": "evaluate_shadow_graduation",
+      "input": {
+        "check_id": "post-release-updates",
+        "mode": "observe",
+        "started_at_hours": 100,
+        "now_hours": 148,
+        "shadow_cycles": 3,
+        "regressions": 0,
+        "protected_path_surprises": 0,
+        "ship_check_failures": 0,
+        "human_approved": true
+      },
+      "checks": {
+        "graduate-clean-shadow-to-autopilot-3": [
+          ["result", "/eligible_for_auto", "=", true],
+          ["result", "/stage", "=", "autopilot-3"],
+          ["result", "/blocking_reasons", "=", []]
+        ]
+      }
+    }
+  ]
+}
