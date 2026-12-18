@@ -32,11 +32,18 @@ fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontmatterOwnedPath {
+    pub path: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptFrontmatter {
     pub has_frontmatter: bool,
     pub kind: Option<String>,
     pub reason: Option<String>,
     pub prompt_svg: Option<bool>,
+    pub owns: Vec<FrontmatterOwnedPath>,
     pub error: Option<&'static str>,
 }
 
@@ -46,6 +53,40 @@ pub struct PlainProseCall {
     pub target: String,
     pub target_operation: Option<String>,
     pub from_dependencies: bool,
+}
+
+fn strip_unquoted_yaml_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'#' if idx == 0 || bytes[idx - 1].is_ascii_whitespace() => {
+                return raw[..idx].trim_end();
+            }
+            _ => {}
+        }
+    }
+    raw.trim_end()
 }
 
 fn unquote_frontmatter_scalar(raw: &str) -> String {
@@ -64,135 +105,222 @@ fn unquote_frontmatter_scalar(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// Parse optional leading YAML frontmatter (`kind: native-only`, `reason: ...`, `prompt_svg: false`),
+fn unquote_owns_entry(raw: &str) -> String {
+    unquote_frontmatter_scalar(strip_unquoted_yaml_comment(raw))
+}
+
+fn parse_yaml_flow_list(inner: &str) -> Option<Vec<String>> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b',' => {
+                let item = unquote_frontmatter_scalar(&trimmed[start..idx]);
+                if item.trim().is_empty() {
+                    return None;
+                }
+                items.push(item);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    let tail = unquote_frontmatter_scalar(&trimmed[start..]);
+    if tail.trim().is_empty() {
+        return None;
+    }
+    items.push(tail);
+    Some(items)
+}
+
+impl PromptFrontmatter {
+    fn absent() -> Self {
+        Self {
+            has_frontmatter: false,
+            kind: None,
+            reason: None,
+            prompt_svg: None,
+            owns: Vec::new(),
+            error: None,
+        }
+    }
+
+    fn fail(mut self, code: &'static str) -> Self {
+        self.error = Some(code);
+        self
+    }
+}
+
+fn parse_owns_inline(
+    raw_val: &str,
+    line_no: usize,
+    out: &mut Vec<FrontmatterOwnedPath>,
+) -> Option<bool> {
+    let cleaned = strip_unquoted_yaml_comment(raw_val).trim();
+    if cleaned.is_empty() {
+        return Some(true);
+    }
+    if let Some(after_open) = cleaned.strip_prefix('[') {
+        let inner = after_open.strip_suffix(']')?;
+        for path in parse_yaml_flow_list(inner)? {
+            out.push(FrontmatterOwnedPath {
+                path,
+                line: line_no,
+            });
+        }
+        return Some(false);
+    }
+    let scalar = unquote_frontmatter_scalar(cleaned);
+    if scalar.trim().is_empty() {
+        return None;
+    }
+    out.push(FrontmatterOwnedPath {
+        path: scalar,
+        line: line_no,
+    });
+    Some(false)
+}
+
+/// Parse optional leading YAML frontmatter (`kind: native-only`, `reason: ...`, optional `owns:`, `prompt_svg: false`),
 /// matching `@promptdriven/runtime-client` `parsePromptFrontmatter` and `pdd draw`.
 pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
     let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
     if !stripped.starts_with("---") {
-        return PromptFrontmatter {
-            has_frontmatter: false,
-            kind: None,
-            reason: None,
-            prompt_svg: None,
-            error: None,
-        };
+        return PromptFrontmatter::absent();
     }
     static START_RE: OnceLock<Regex> = OnceLock::new();
     let start_re = START_RE.get_or_init(|| Regex::new(r"^---[ \t]*\r?\n").expect("re"));
     let Some(start_m) = start_re.find(stripped) else {
-        return PromptFrontmatter {
-            has_frontmatter: false,
-            kind: None,
-            reason: None,
-            prompt_svg: None,
-            error: None,
-        };
+        return PromptFrontmatter::absent();
     };
     let rest = &stripped[start_m.end()..];
     static CLOSE_RE: OnceLock<Regex> = OnceLock::new();
     let close_re = CLOSE_RE.get_or_init(|| Regex::new(r"(?m)^---[ \t]*(?:\r?\n|$)").expect("re"));
+    let mut fm = PromptFrontmatter {
+        has_frontmatter: true,
+        ..PromptFrontmatter::absent()
+    };
     let Some(close_m) = close_re.find(rest) else {
-        return PromptFrontmatter {
-            has_frontmatter: true,
-            kind: None,
-            reason: None,
-            prompt_svg: None,
-            error: Some("frontmatter-invalid"),
-        };
+        return fm.fail("frontmatter-invalid");
     };
     let body = &rest[..close_m.start()];
     static KV_RE: OnceLock<Regex> = OnceLock::new();
     let kv_re =
         KV_RE.get_or_init(|| Regex::new(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$").expect("re"));
+    static LIST_ITEM_RE: OnceLock<Regex> = OnceLock::new();
+    let list_item_re =
+        LIST_ITEM_RE.get_or_init(|| Regex::new(r"^[ \t]*-(?:[ \t]+(.*)|[ \t]*)$").expect("re"));
 
-    let mut kind: Option<String> = None;
-    let mut reason: Option<String> = None;
-    let mut prompt_svg: Option<bool> = None;
-    for raw_line in body.split('\n') {
+    let mut seen_owns = false;
+    let mut in_owns_block = false;
+    let mut owns_block_has_item = false;
+
+    for (idx, raw_line) in body.split('\n').enumerate() {
+        let line_no = idx + 2;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        if in_owns_block {
+            if let Some(item_cap) = list_item_re.captures(line) {
+                let raw_item = item_cap.get(1).map(|m| m.as_str()).unwrap_or("");
+                let item = unquote_owns_entry(raw_item);
+                if item.trim().is_empty() {
+                    return fm.fail("frontmatter-invalid");
+                }
+                fm.owns.push(FrontmatterOwnedPath {
+                    path: item,
+                    line: line_no,
+                });
+                owns_block_has_item = true;
+                continue;
+            }
+            if !owns_block_has_item {
+                return fm.fail("frontmatter-invalid");
+            }
+            in_owns_block = false;
+        }
         let Some(cap) = kv_re.captures(line) else {
-            return PromptFrontmatter {
-                has_frontmatter: true,
-                kind,
-                reason,
-                prompt_svg,
-                error: Some("frontmatter-invalid"),
-            };
+            return fm.fail("frontmatter-invalid");
         };
         let key = &cap[1];
-        let val = unquote_frontmatter_scalar(&cap[2]);
+        let raw_val = &cap[2];
         match key {
-            "kind" if kind.is_none() => kind = Some(val),
-            "reason" if reason.is_none() => reason = Some(val),
-            "prompt_svg" if prompt_svg.is_none() => {
+            "kind" if fm.kind.is_none() => fm.kind = Some(unquote_frontmatter_scalar(raw_val)),
+            "reason" if fm.reason.is_none() => {
+                fm.reason = Some(unquote_frontmatter_scalar(raw_val))
+            }
+            "prompt_svg" if fm.prompt_svg.is_none() => {
+                let val = unquote_frontmatter_scalar(raw_val);
                 if val.eq_ignore_ascii_case("true") {
-                    prompt_svg = Some(true);
+                    fm.prompt_svg = Some(true);
                 } else if val.eq_ignore_ascii_case("false") {
-                    prompt_svg = Some(false);
+                    fm.prompt_svg = Some(false);
                 } else {
-                    return PromptFrontmatter {
-                        has_frontmatter: true,
-                        kind,
-                        reason,
-                        prompt_svg,
-                        error: Some("frontmatter-invalid"),
-                    };
+                    return fm.fail("frontmatter-invalid");
                 }
             }
-            _ => {
-                return PromptFrontmatter {
-                    has_frontmatter: true,
-                    kind,
-                    reason,
-                    prompt_svg,
-                    error: Some("frontmatter-invalid"),
+            "owns" if !seen_owns => {
+                seen_owns = true;
+                let Some(starts_block) = parse_owns_inline(raw_val, line_no, &mut fm.owns) else {
+                    return fm.fail("frontmatter-invalid");
                 };
+                in_owns_block = starts_block;
+                owns_block_has_item = false;
             }
+            _ => return fm.fail("frontmatter-invalid"),
         }
     }
-    if kind.is_none() && reason.is_none() && prompt_svg.is_some() {
-        return PromptFrontmatter {
-            has_frontmatter: true,
-            kind: None,
-            reason: None,
-            prompt_svg,
-            error: None,
-        };
+    if in_owns_block && !owns_block_has_item {
+        return fm.fail("frontmatter-invalid");
     }
-    if kind.as_deref() != Some("native-only") {
-        return PromptFrontmatter {
-            has_frontmatter: true,
-            kind,
-            reason,
-            prompt_svg,
-            error: Some("frontmatter-invalid"),
-        };
+    if fm.kind.is_none() && fm.reason.is_none() && !seen_owns && fm.prompt_svg.is_some() {
+        return fm;
     }
-    let clean_reason = reason
+    if fm.kind.as_deref() != Some("native-only") {
+        return fm.fail("frontmatter-invalid");
+    }
+    let clean_reason = fm
+        .reason
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
     if clean_reason.is_none() {
-        return PromptFrontmatter {
-            has_frontmatter: true,
-            kind,
-            reason,
-            prompt_svg,
-            error: Some("native-reason-missing"),
-        };
+        return fm.fail("native-reason-missing");
     }
-    PromptFrontmatter {
-        has_frontmatter: true,
-        kind,
-        reason: clean_reason,
-        prompt_svg,
-        error: None,
-    }
+    fm.reason = clean_reason;
+    fm
 }
 
 fn strip_frontmatter_and_interfaces_cow(text: &str) -> Cow<'_, str> {
