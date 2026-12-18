@@ -1,22 +1,26 @@
 // Prompt: prompts/cli/repo-hygiene-lint.prompt.md
 
 //! Native-only artifact-path lint: a `kind: native-only` prompt is never
-//! executed by the interpreter, so a stale repository-relative path in its
-//! prose (a verification script, a production source file, a test helper) can
-//! drift for a long time without an execution failure. This rule extracts
-//! explicit artifact references from Markdown prose structurally (inline code
-//! spans outside fences and comments) and resolves them against the visible
-//! repository file index and the real directory tree.
+//! executed by the interpreter, so stale repository-relative artifact
+//! declarations can drift without an execution failure.
 //!
-//! Limits of the shared Markdown scanner: fenced code and HTML comments are
-//! excluded, but four-space-indented code blocks are not distinguished from
-//! prose. Inline code spans are paired within one line, so a span that wraps
-//! onto the next line is not recognized.
+//! This rule checks ONLY explicit, unambiguous repository-artifact declarations
+//! in `kind: native-only` prompts — zero prose backtick-scraping and zero
+//! English word-list heuristics:
+//! 1. Frontmatter `owns:` entries (`owns:\n  - docs/source.md` or `owns: [...]`).
+//! 2. Explicit ``Own `path` `` lines outside fenced code blocks and HTML comments.
+//! 3. Non-dependency relative Markdown links (`[label](path)`) to repository
+//!    files not already checked by `broken-dependency-link`,
+//!    `broken-relative-link`, or `prompt-card-missing` (skipping external URLs,
+//!    fragment/root-relative URLs, and `lint.allowed_external_link_prefixes`).
 
-use crate::rules::prompt_rules::find_exact_case_on_disk;
+use crate::rules::prompt_rules::{find_exact_case_on_disk, matches_external_link_prefix};
+use crate::rules::scope::is_contract_doc_path;
 use crate::rules::RawFinding;
+use crate::story::is_lintable_story_path;
+use pdd_core::discovery::markdown_refs::parse_prompt_frontmatter;
 use pdd_core::prompt_meta::{
-    is_markdown_table_separator, is_native_only_prompt, scan_markdown_lines_and_fences,
+    extract_relative_markdown_links, is_native_only_prompt, scan_markdown_lines_and_fences,
     strip_prompt_metadata_preserving_lines,
 };
 use pdd_infra::path::join_posix;
@@ -28,100 +32,12 @@ pub(crate) const NATIVE_ONLY_STALE_PATH: &str = "native-only-stale-path";
 const CATEGORY: &str = "prompt artifact";
 const SEVERITY: &str = "warn";
 
-/// Generated, vendored or runtime-state directories. A reference into one of
-/// them is never an authored artifact that a prompt can go stale on.
-const NON_AUTHORED_DIRS: &[&str] = &[
-    ".git",
-    ".next",
-    ".pdd",
-    ".pytest_cache",
-    ".venv",
-    "__pycache__",
-    "build",
-    "coverage",
-    "dist",
-    "node_modules",
-    "out",
-    "target",
-    "vendor",
-    "venv",
-];
-
-/// Prose that marks a path as planned, conditional, illustrative or historical
-/// rather than a concrete artifact that must exist today.
-const NON_CONCRETE_MARKERS: &[&str] = &[
-    "conceptually",
-    "deleted",
-    "e.g.",
-    "example",
-    "for example",
-    "for instance",
-    "future",
-    "hypothetical",
-    "if available",
-    "if needed",
-    "if present",
-    "illustrative",
-    "imagine",
-    "like",
-    "may",
-    "no longer",
-    "not yet",
-    "optional",
-    "placeholder",
-    "planned",
-    "previously",
-    "proposal",
-    "removed",
-    "renamed",
-    "sketch",
-    "such as",
-    "tbd",
-    "to be added",
-    "to be created",
-    "todo",
-    "used to be",
-    "when available",
-    "when present",
-    "will be",
-];
-
-/// Short alphabetic markers (`may`, `like`) must stand alone as words so that
-/// `maybe` or `likely` do not count as illustrative prose.
-fn marker_present(text: &str, marker: &str) -> bool {
-    if marker.chars().all(|c| c.is_ascii_alphabetic()) && marker.len() <= 4 {
-        return text.match_indices(marker).any(|(start, _)| {
-            let before = text[..start].chars().next_back();
-            let after = text[start + marker.len()..].chars().next();
-            !before.is_some_and(|c| c.is_alphanumeric())
-                && !after.is_some_and(|c| c.is_alphanumeric())
-        });
-    }
-    text.contains(marker)
-}
-
-/// Characters that never occur in a concrete repository-relative reference:
-/// globs, placeholders, URLs/schemes, shell expansions, quotes, Windows
-/// separators and punctuation from surrounding Markdown emphasis.
+/// Characters that never occur in a concrete repository-relative path token
+/// inside an `Own` line inline-code span.
 const NON_PATH_CHARS: &[char] = &[
     '*', '?', '[', ']', '{', '}', '<', '>', '|', '\'', '"', '`', '$', '%', '~', '\\', '=', '&',
     '^', '(', ')', ':',
 ];
-
-fn heading_title(line: &str) -> Option<&str> {
-    let hashes = line.bytes().take_while(|&byte| byte == b'#').count();
-    let rest = &line[hashes..];
-    if !(1..=6).contains(&hashes) || (!rest.is_empty() && !rest.starts_with([' ', '\t'])) {
-        return None;
-    }
-    Some(rest.trim().trim_end_matches('#').trim_end())
-}
-
-/// Backticked paths in these sections are covered by the dependency and link rules.
-fn is_link_owned_section(title: &str) -> bool {
-    let lower = title.trim().to_ascii_lowercase();
-    lower.starts_with("dependenc") || lower.starts_with("caller")
-}
 
 /// Inline code spans of one Markdown line as content byte ranges, using
 /// CommonMark's run-length pairing (a backtick run closes on the next run of
@@ -173,77 +89,17 @@ fn inline_code_spans(line: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-fn is_env_variable_segment(segment: &str) -> bool {
-    segment.len() > 1
-        && segment
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+fn is_own_declaration_line(trimmed: &str) -> bool {
+    let subject = trimmed.trim_start_matches(['-', '*', '+']).trim_start();
+    subject.starts_with("Own ") || subject.starts_with("Own:")
 }
 
-/// Trim Markdown punctuation that commonly wraps a path, then keep the word
-/// only when it can be an explicit repository-relative artifact reference.
-fn candidate_token(word: &str) -> Option<&str> {
-    let token = word
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches([',', ';', ':', '.', '!', '?', ')']);
-    let token = token.split(['#', '?']).next().unwrap_or(token);
-    if token.is_empty() || token.len() > 1000 || !token.contains('/') {
+fn resolve_repo_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 1000 || trimmed.starts_with('/') {
         return None;
     }
-    if token.starts_with('/') || token.starts_with('@') || token.starts_with("..") {
-        return None;
-    }
-    if let Some(rest) = token.strip_prefix("./") {
-        // `./name.ext` is a module-relative sibling reference, not a repository path.
-        if !rest.contains('/') {
-            return None;
-        }
-    }
-    if token
-        .chars()
-        .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
-    {
-        return None;
-    }
-    let clean = token.strip_prefix("./").unwrap_or(token);
-    let segments: Vec<&str> = clean
-        .split('/')
-        .filter(|segment| !segment.is_empty() && *segment != ".")
-        .collect();
-    if segments.is_empty() {
-        return None;
-    }
-    if segments.iter().enumerate().any(|(index, segment)| {
-        *segment == ".."
-            || NON_AUTHORED_DIRS.contains(segment)
-            || (index == 0 && is_env_variable_segment(segment))
-    }) {
-        return None;
-    }
-    let base = segments.last()?;
-    let (stem, extension) = base.rsplit_once('.')?;
-    if stem.is_empty() && !base.starts_with('.') {
-        return None;
-    }
-    if extension.is_empty()
-        || !extension.as_bytes()[0].is_ascii_alphabetic()
-        || !extension.chars().all(|c| c.is_ascii_alphanumeric())
-    {
-        return None;
-    }
-    if stem
-        .split('.')
-        .any(|part| part.len() == 1 && part.as_bytes()[0].is_ascii_uppercase())
-        || stem.contains("...")
-    {
-        return None;
-    }
-    Some(token)
-}
-
-fn resolve_repo_path(token: &str) -> Option<String> {
-    let clean = token.strip_prefix("./").unwrap_or(token);
+    let clean = trimmed.strip_prefix("./").unwrap_or(trimmed);
     let resolved = join_posix(".", clean);
     if resolved.is_empty() || resolved == "." || resolved == ".." || resolved.starts_with("../") {
         return None;
@@ -252,6 +108,29 @@ fn resolve_repo_path(token: &str) -> Option<String> {
         return None;
     }
     Some(resolved)
+}
+
+fn is_link_owned_by_prompt_rules(
+    prompt_path: &str,
+    target_clean: &str,
+    target_lower: &str,
+    is_canonical: bool,
+    is_image: bool,
+    in_dependencies: bool,
+) -> bool {
+    if in_dependencies {
+        return true;
+    }
+    let generated_card = is_canonical
+        && is_image
+        && target_clean.ends_with(".prompt.svg")
+        && (target_clean.starts_with(".pdd/cards/")
+            || prompt_path.strip_suffix(".prompt.md") == target_clean.strip_suffix(".prompt.svg"));
+    generated_card
+        || target_lower.ends_with(".prompt.md")
+        || target_lower.ends_with(".ui.svg")
+        || is_contract_doc_path(target_lower)
+        || is_lintable_story_path(target_lower)
 }
 
 fn stale_path_finding(
@@ -291,18 +170,122 @@ fn stale_path_finding(
     )
 }
 
-/// Report explicit repository-relative artifact references that no longer
+struct RepoIndex<'a> {
+    file_set: HashSet<&'a str>,
+    lower_file_map: HashMap<String, String>,
+    dir_set: HashSet<String>,
+    lower_dir_map: HashMap<String, String>,
+}
+
+impl<'a> RepoIndex<'a> {
+    fn build(all_visible_files: &'a [String]) -> Self {
+        let file_set: HashSet<&str> = all_visible_files.iter().map(String::as_str).collect();
+        let mut lower_file_map: HashMap<String, String> = HashMap::new();
+        let mut dir_set: HashSet<String> = HashSet::new();
+        let mut lower_dir_map: HashMap<String, String> = HashMap::new();
+        for file in all_visible_files {
+            lower_file_map
+                .entry(file.to_ascii_lowercase())
+                .or_insert_with(|| file.clone());
+            let mut index = file.find('/');
+            while let Some(pos) = index {
+                let dir = &file[..pos];
+                if dir_set.insert(dir.to_string()) {
+                    lower_dir_map
+                        .entry(dir.to_ascii_lowercase())
+                        .or_insert_with(|| dir.to_string());
+                }
+                index = file[pos + 1..].find('/').map(|next| pos + 1 + next);
+            }
+        }
+        Self {
+            file_set,
+            lower_file_map,
+            dir_set,
+            lower_dir_map,
+        }
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        self.file_set.contains(path) || self.dir_set.contains(path)
+    }
+
+    fn ci_match(&self, path: &str) -> Option<&str> {
+        let lower = path.to_ascii_lowercase();
+        self.lower_file_map
+            .get(&lower)
+            .or_else(|| self.lower_dir_map.get(&lower))
+            .map(String::as_str)
+    }
+
+    fn is_own_span_path_candidate(&self, span: &str) -> bool {
+        if span.is_empty()
+            || span.len() > 1000
+            || span
+                .chars()
+                .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
+        {
+            return false;
+        }
+        span.contains('/') || span.contains('.') || self.ci_match(span).is_some()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_declared_path<G>(
+    prompt_path: &str,
+    line: usize,
+    resolved: String,
+    canonical: bool,
+    index: &RepoIndex<'_>,
+    real_root: &Path,
+    is_excluded: &G,
+    dir_cache: &mut HashMap<PathBuf, Vec<String>>,
+    seen: &mut HashSet<(usize, String)>,
+    findings: &mut Vec<RawFinding>,
+) where
+    G: Fn(&str) -> bool,
+{
+    if resolved.is_empty() || is_excluded(&resolved) || !seen.insert((line, resolved.clone())) {
+        return;
+    }
+    let in_index = canonical && index.contains(&resolved);
+    let (exact_on_disk, actual_on_disk) = if canonical {
+        find_exact_case_on_disk(real_root, &resolved, dir_cache)
+    } else {
+        (false, None)
+    };
+    if in_index && exact_on_disk {
+        return;
+    }
+    let actual_case = actual_on_disk
+        .as_deref()
+        .filter(|actual| *actual != resolved)
+        .or_else(|| {
+            canonical
+                .then(|| index.ci_match(&resolved))
+                .flatten()
+                .filter(|actual| *actual != resolved)
+        });
+    findings.push(stale_path_finding(
+        prompt_path,
+        line,
+        findings.len(),
+        &resolved,
+        actual_case,
+    ));
+}
+
+/// Report explicit repository-relative artifact declarations that no longer
 /// resolve in a `kind: native-only` prompt.
 ///
 /// `is_excluded` receives the normalized repository path and covers workspace
-/// policy, secret paths and lint ignore patterns. A reference whose leading
-/// directory is not part of the repository is treated as an external or
-/// historical layout mention and skipped, except on an `Own ...` line, which
-/// is an explicit artifact claim.
+/// policy, secret paths and lint ignore patterns.
 pub(crate) fn collect_native_only_stale_path_findings<F, G>(
     target_prompts: &[String],
     all_visible_files: &[String],
     real_root: &Path,
+    allowed_external_link_prefixes: &[String],
     is_excluded: G,
     mut get_prompt_text: F,
 ) -> Vec<RawFinding>
@@ -310,27 +293,10 @@ where
     F: FnMut(&str) -> Option<String>,
     G: Fn(&str) -> bool,
 {
-    let file_set: HashSet<&str> = all_visible_files.iter().map(String::as_str).collect();
-    let mut top_level_set: HashSet<&str> = HashSet::new();
-    let mut dir_set: HashSet<String> = HashSet::new();
-    for file in all_visible_files {
-        match file.split_once('/') {
-            Some((first, _)) => {
-                top_level_set.insert(first);
-            }
-            None => {
-                top_level_set.insert(file.as_str());
-            }
-        }
-        let mut index = file.find('/');
-        while let Some(pos) = index {
-            dir_set.insert(file[..pos].to_string());
-            index = file[pos + 1..].find('/').map(|next| pos + 1 + next);
-        }
-    }
-
+    let index = RepoIndex::build(all_visible_files);
     let mut findings = Vec::new();
     let mut dir_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
+
     for prompt_path in target_prompts {
         let Some(text) = get_prompt_text(prompt_path) else {
             continue;
@@ -338,78 +304,127 @@ where
         if !is_native_only_prompt(&text) {
             continue;
         }
-        let cleaned = strip_prompt_metadata_preserving_lines(&text);
-        let scan = scan_markdown_lines_and_fences(&cleaned);
-        let mut section: Option<&str> = None;
         let mut seen: HashSet<(usize, String)> = HashSet::new();
-        for item in scan.prose_lines() {
-            let raw = item.text();
-            let trimmed = raw.trim_start();
-            if let Some(title) = heading_title(trimmed) {
-                section = Some(title);
-                continue;
-            }
-            if section.is_some_and(is_link_owned_section) || is_markdown_table_separator(raw) {
-                continue;
-            }
-            if !raw.contains('`') {
-                continue;
-            }
-            let spans = inline_code_spans(raw);
-            let mut masked = raw.as_bytes().to_vec();
-            for (start, end) in &spans {
-                for byte in &mut masked[*start..*end] {
-                    *byte = b' ';
+
+        // 1. Frontmatter `owns:` declarations.
+        let frontmatter = parse_prompt_frontmatter(&text);
+        if frontmatter.error.is_none() {
+            for owned in frontmatter.owns {
+                let raw = owned.path.trim();
+                if raw.is_empty() {
+                    continue;
                 }
-            }
-            let marker_text = String::from_utf8_lossy(&masked).to_ascii_lowercase();
-            if NON_CONCRETE_MARKERS
-                .iter()
-                .any(|marker| marker_present(&marker_text, marker))
-            {
-                continue;
-            }
-            let subject = trimmed.trim_start_matches(['-', '*', '+']).trim_start();
-            let own_line = subject.starts_with("Own ");
-            for (start, end) in spans {
-                for word in raw[start..end].split_whitespace() {
-                    let Some(token) = candidate_token(word) else {
-                        continue;
-                    };
-                    let Some(resolved) = resolve_repo_path(token) else {
-                        continue;
-                    };
-                    if is_excluded(&resolved) {
-                        continue;
-                    }
-                    if !own_line {
-                        let first = resolved.split('/').next().unwrap_or("");
-                        if !top_level_set.contains(first) {
-                            continue;
-                        }
-                    }
-                    if !seen.insert((item.line_no(), resolved.clone())) {
-                        continue;
-                    }
-                    if file_set.contains(resolved.as_str()) || dir_set.contains(&resolved) {
-                        continue;
-                    }
-                    let (exact, actual) =
-                        find_exact_case_on_disk(real_root, &resolved, &mut dir_cache);
-                    if exact {
-                        continue;
-                    }
-                    findings.push(stale_path_finding(
+                match resolve_repo_path(raw) {
+                    Some(resolved) => check_declared_path(
                         prompt_path,
-                        item.line_no(),
-                        findings.len(),
-                        &resolved,
-                        actual.as_deref(),
-                    ));
+                        owned.line,
+                        resolved,
+                        true,
+                        &index,
+                        real_root,
+                        &is_excluded,
+                        &mut dir_cache,
+                        &mut seen,
+                        &mut findings,
+                    ),
+                    None => check_declared_path(
+                        prompt_path,
+                        owned.line,
+                        raw.to_string(),
+                        false,
+                        &index,
+                        real_root,
+                        &is_excluded,
+                        &mut dir_cache,
+                        &mut seen,
+                        &mut findings,
+                    ),
                 }
             }
         }
+
+        // 2. Explicit `Own <path>` lines outside fenced code blocks and comments.
+        let cleaned = strip_prompt_metadata_preserving_lines(&text);
+        let scan = scan_markdown_lines_and_fences(&cleaned);
+        for item in scan.prose_lines() {
+            let raw = item.text();
+            if !raw.contains('`') || !is_own_declaration_line(raw.trim_start()) {
+                continue;
+            }
+            for (start, end) in inline_code_spans(raw) {
+                let span = raw[start..end].trim();
+                if !index.is_own_span_path_candidate(span) {
+                    continue;
+                }
+                let trimmed = span.split(['#', '?']).next().unwrap_or(span).trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match resolve_repo_path(trimmed) {
+                    Some(resolved) => check_declared_path(
+                        prompt_path,
+                        item.line_no(),
+                        resolved,
+                        true,
+                        &index,
+                        real_root,
+                        &is_excluded,
+                        &mut dir_cache,
+                        &mut seen,
+                        &mut findings,
+                    ),
+                    None => check_declared_path(
+                        prompt_path,
+                        item.line_no(),
+                        trimmed.to_string(),
+                        false,
+                        &index,
+                        real_root,
+                        &is_excluded,
+                        &mut dir_cache,
+                        &mut seen,
+                        &mut findings,
+                    ),
+                }
+            }
+        }
+
+        // 3. Non-dependency relative Markdown links to repository files.
+        for link in extract_relative_markdown_links(&text, prompt_path) {
+            let target_clean = link.target().trim_end_matches('/');
+            let target_lower = target_clean.to_ascii_lowercase();
+            if is_link_owned_by_prompt_rules(
+                prompt_path,
+                target_clean,
+                &target_lower,
+                link.is_canonical(),
+                link.is_image(),
+                link.in_dependencies(),
+            ) {
+                continue;
+            }
+            if matches_external_link_prefix(
+                link.raw_target(),
+                target_clean,
+                allowed_external_link_prefixes,
+            ) {
+                continue;
+            }
+            check_declared_path(
+                prompt_path,
+                link.line(),
+                target_clean.to_string(),
+                link.is_canonical(),
+                &index,
+                real_root,
+                &is_excluded,
+                &mut dir_cache,
+                &mut seen,
+                &mut findings,
+            );
+        }
     }
+
     findings
 }
 
@@ -433,38 +448,15 @@ mod tests {
     }
 
     #[test]
-    fn candidate_tokens_keep_only_explicit_repo_relative_artifacts() {
-        assert_eq!(
-            candidate_token("test/foo.test.mjs"),
-            Some("test/foo.test.mjs")
-        );
-        assert_eq!(candidate_token("./src/foo.mjs,"), Some("./src/foo.mjs"));
-        assert_eq!(candidate_token("./runtime-seam.mjs"), None);
-        assert_eq!(candidate_token("(src/foo.rs)"), Some("src/foo.rs"));
-        assert_eq!(candidate_token("src/foo.mjs#anchor"), Some("src/foo.mjs"));
-        assert_eq!(candidate_token("src/*.mjs"), None);
-        assert_eq!(candidate_token("https://example.test/a.mjs"), None);
-        assert_eq!(candidate_token("@scope/pkg/file.mjs"), None);
-        assert_eq!(candidate_token("~/.local/state/x.json"), None);
-        assert_eq!(candidate_token("HOME/.local/state/x.json"), None);
-        assert_eq!(candidate_token("docs/API/x.md"), Some("docs/API/x.md"));
-        assert_eq!(candidate_token("../outside/file.mjs"), None);
-        assert_eq!(candidate_token("src/foo"), None);
-        assert_eq!(candidate_token("src/foo."), None);
-        assert_eq!(candidate_token("tests/<S>.json"), None);
-        assert_eq!(candidate_token("user_stories/S.md"), None);
-        assert_eq!(candidate_token("node_modules/pkg/index.js"), None);
-        assert_eq!(candidate_token("src/v1.2"), None);
-        assert_eq!(candidate_token("just-a-name.mjs"), None);
-    }
-
-    #[test]
-    fn short_markers_match_whole_words_only() {
-        assert!(marker_present("a file may be added", "may"));
-        assert!(!marker_present("maybe later", "may"));
-        assert!(marker_present("files like `a.mjs`", "like"));
-        assert!(!marker_present("likely stale", "like"));
-        assert!(marker_present("for example `a.mjs`", "for example"));
+    fn own_declaration_line_matches_plain_and_bulleted_forms() {
+        assert!(is_own_declaration_line("Own `src/host.rs`."));
+        assert!(is_own_declaration_line("- Own `src/host.rs`."));
+        assert!(is_own_declaration_line("* Own only `src/host.rs`."));
+        assert!(is_own_declaration_line("Own: `src/host.rs`."));
+        assert!(!is_own_declaration_line("- Missing: `src/gone.rs`."));
+        assert!(!is_own_declaration_line(
+            "| `docs/source.md` | `./docs/page.html` |"
+        ));
     }
 
     #[test]
@@ -481,8 +473,10 @@ mod tests {
             resolve_repo_path("test/a/../b.mjs"),
             Some("test/b.mjs".to_string())
         );
+        assert_eq!(resolve_repo_path("docs/"), Some("docs".to_string()));
         assert_eq!(resolve_repo_path("../../etc/passwd"), None);
         assert_eq!(resolve_repo_path("test/../../etc/passwd"), None);
+        assert_eq!(resolve_repo_path("/etc/passwd"), None);
         assert_eq!(resolve_repo_path(".git/config"), None);
     }
 }

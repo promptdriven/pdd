@@ -423,6 +423,56 @@ fn prompt_svg_frontmatter_and_table_or_bold_port_declarations_pass_discovery_and
         parse_prompt_frontmatter("---\nprompt_svg: false\nprompt_svg: true\n---\n\n# Bad\n");
     assert_eq!(fm_dup.error, Some("frontmatter-invalid"));
 
+    let fm_owns_block = parse_prompt_frontmatter(
+        "---\nkind: native-only\nreason: Renders docs site.\nowns:\n  - docs/source.md\n  - \"src/site builder.rs\" # comment\n---\n\n# Site\n",
+    );
+    assert_eq!(fm_owns_block.error, None);
+    assert_eq!(fm_owns_block.owns.len(), 2);
+    assert_eq!(fm_owns_block.owns[0].path, "docs/source.md");
+    assert_eq!(fm_owns_block.owns[0].line, 5);
+    assert_eq!(fm_owns_block.owns[1].path, "src/site builder.rs");
+    assert_eq!(fm_owns_block.owns[1].line, 6);
+
+    let fm_owns_flow = parse_prompt_frontmatter(
+        "---\nkind: native-only\nreason: Renders docs site.\nowns: [docs/source.md, 'scripts/build.sh']\n---\n",
+    );
+    assert_eq!(fm_owns_flow.error, None);
+    assert_eq!(fm_owns_flow.owns.len(), 2);
+    assert_eq!(fm_owns_flow.owns[0].path, "docs/source.md");
+    assert_eq!(fm_owns_flow.owns[0].line, 4);
+    assert_eq!(fm_owns_flow.owns[1].path, "scripts/build.sh");
+    assert_eq!(fm_owns_flow.owns[1].line, 4);
+
+    let fm_owns_scalar = parse_prompt_frontmatter(
+        "---\nkind: native-only\nreason: Renders docs site.\nowns: docs/source.md\n---\n",
+    );
+    assert_eq!(fm_owns_scalar.error, None);
+    assert_eq!(fm_owns_scalar.owns.len(), 1);
+    assert_eq!(fm_owns_scalar.owns[0].path, "docs/source.md");
+
+    let fm_owns_empty_flow = parse_prompt_frontmatter(
+        "---\nkind: native-only\nreason: Renders docs site.\nowns: []\n---\n",
+    );
+    assert_eq!(fm_owns_empty_flow.error, None);
+    assert!(fm_owns_empty_flow.owns.is_empty());
+
+    let fm_owns_non_native =
+        parse_prompt_frontmatter("---\nprompt_svg: false\nowns:\n  - docs/source.md\n---\n");
+    assert_eq!(fm_owns_non_native.error, Some("frontmatter-invalid"));
+
+    let fm_owns_empty_block =
+        parse_prompt_frontmatter("---\nkind: native-only\nreason: Empty owns.\nowns:\n---\n");
+    assert_eq!(fm_owns_empty_block.error, Some("frontmatter-invalid"));
+
+    let fm_owns_dup = parse_prompt_frontmatter(
+        "---\nkind: native-only\nreason: Dup owns.\nowns: [a.rs]\nowns: [b.rs]\n---\n",
+    );
+    assert_eq!(fm_owns_dup.error, Some("frontmatter-invalid"));
+
+    let fm_owns_blank_item =
+        parse_prompt_frontmatter("---\nkind: native-only\nreason: Blank item.\nowns:\n  - \n---\n");
+    assert_eq!(fm_owns_blank_item.error, Some("frontmatter-invalid"));
+
     // End-to-end: a normal <details> prompt with `prompt_svg: false` plus Markdown table and
     // `- **port.op**` bold port declarations must be read as an executable prompt (not native-only)
     // and satisfy Calls validation cleanly while still catching undeclared calls.

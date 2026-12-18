@@ -1,0 +1,290 @@
+{
+  "entry_path": "prompts/cli/repo-hygiene-lint.prompt.md",
+  "initial_world": {
+    "files": {
+      "/repo/product/design.md": {
+        "kind": "file",
+        "content": "# Design\n\nPalette: #111827, #2563eb.\n"
+      },
+      "/repo/contracts/orders.md": {
+        "kind": "file",
+        "content": "# Orders\n\n## Order\n\n| Field | Type | Req | Rules |\n|---|---|---|---|\n| id | text | yes | Unique id |\n"
+      },
+      "/repo/prompts/views/home.ui.svg": {
+        "kind": "file",
+        "content": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 600\"></svg>\n"
+      },
+      "/repo/prompts/home.prompt.md": {
+        "kind": "file",
+        "content": "# Home\n\n![Home](./views/home.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Controls\n\n| Control | Takes | Returns |\n|---|---|---|\n| `Refresh` | `{}` | `{ ok: bool }` |\n\n## Dependencies\n\n- [Order](../contracts/Orders.md#order)\n\n</details>"
+      },
+      "/repo/prompts/broken.prompt.md": {
+        "kind": "file",
+        "content": "# Broken\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Dependencies\n\n- [Missing](../contracts/orders.md#missing)\n\n</details>\n"
+      },
+      "/repo/prompts/clean.prompt.md": {
+        "kind": "file",
+        "content": "# Clean\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Dependencies\n\n- [Order](../contracts/orders.md#order)\n\n</details>\n"
+      }
+    }
+  },
+  "simulation": {
+    "fs.read": "kv.get(/files, key=/path)",
+    "fs.write": "kv.put(/files, key=/path, value=/file)",
+    "prompt-draw.draw_paths_in": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "cwd": "/repo",
+            "paths": [
+              "prompts/home.prompt.md"
+            ],
+            "check": false,
+            "theme": "auto"
+          },
+          "result": {
+            "ok": true,
+            "written": 1,
+            "unchanged": 0,
+            "fresh": 0,
+            "stale": 0,
+            "missing": 0,
+            "orphan": 0,
+            "failed": 0,
+            "cards": [
+              {
+                "prompt_path": "/repo/prompts/home.prompt.md",
+                "svg_path": "/repo/.pdd/cards/home.prompt.svg",
+                "status": "written",
+                "problems": []
+              }
+            ],
+            "skipped": [],
+            "warnings": []
+          }
+        },
+        {
+          "args": {
+            "cwd": "/repo",
+            "paths": [
+              "prompts/broken.prompt.md"
+            ],
+            "check": false,
+            "theme": "auto"
+          },
+          "result": {
+            "ok": true,
+            "written": 0,
+            "unchanged": 0,
+            "fresh": 0,
+            "stale": 0,
+            "missing": 0,
+            "orphan": 0,
+            "failed": 0,
+            "cards": [],
+            "skipped": [],
+            "warnings": []
+          }
+        },
+        {
+          "args": {
+            "cwd": "/repo",
+            "paths": [
+              "prompts/clean.prompt.md"
+            ],
+            "check": false,
+            "theme": "auto"
+          },
+          "result": {
+            "ok": true,
+            "written": 0,
+            "unchanged": 1,
+            "fresh": 0,
+            "stale": 0,
+            "missing": 0,
+            "orphan": 0,
+            "failed": 0,
+            "cards": [
+              {
+                "prompt_path": "/repo/prompts/clean.prompt.md",
+                "svg_path": "/repo/.pdd/cards/clean.prompt.svg",
+                "status": "unchanged",
+                "problems": []
+              }
+            ],
+            "skipped": [],
+            "warnings": []
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "fix-home-prompt",
+      "op": "apply_safe_lint_fixes",
+      "input": {
+        "root": "/repo",
+        "target_prompts": [
+          "prompts/home.prompt.md"
+        ],
+        "visible_files": [
+          "product/design.md",
+          "contracts/orders.md",
+          "prompts/views/home.ui.svg",
+          "prompts/home.prompt.md"
+        ],
+        "no_git": true
+      },
+      "checks": {
+        "sync-missing-prompt-card": [
+          [
+            "result",
+            "/fixes_applied",
+            "count",
+            5
+          ],
+          [
+            "result",
+            "/fixes_applied/0/code",
+            "=",
+            "prompt-card-sync"
+          ],
+          [
+            "result",
+            "/fixes_applied/0/path",
+            "=",
+            ".pdd/cards/home.prompt.svg"
+          ]
+        ],
+        "insert-ui-design-link": [
+          [
+            "result",
+            "/fixes_applied/4/code",
+            "=",
+            "ui-design-link"
+          ],
+          [
+            "result",
+            "/fixes_applied/4/path",
+            "=",
+            "prompts/home.prompt.md"
+          ],
+          [
+            "world",
+            "/files/~1repo~1prompts~1home.prompt.md/content",
+            "contains",
+            "- [product/design.md](../product/design.md)"
+          ]
+        ],
+        "normalize-mechanical-links": [
+          [
+            "result",
+            "/fixes_applied/1/code",
+            "=",
+            "link-case-fix"
+          ],
+          [
+            "result",
+            "/fixes_applied/2/code",
+            "=",
+            "link-path-normalize"
+          ],
+          [
+            "result",
+            "/fixes_applied/3/code",
+            "=",
+            "trailing-newline"
+          ],
+          [
+            "world",
+            "/files/~1repo~1prompts~1home.prompt.md/content",
+            "contains",
+            "../contracts/orders.md#order"
+          ],
+          [
+            "world",
+            "/files/~1repo~1prompts~1home.prompt.md/content",
+            "not_contains",
+            "./views/home.ui.svg"
+          ],
+          [
+            "world",
+            "/files/~1repo~1prompts~1home.prompt.md/content",
+            "not_contains",
+            "../contracts/Orders.md"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "preserve-broken-anchor",
+      "op": "apply_safe_lint_fixes",
+      "input": {
+        "root": "/repo",
+        "target_prompts": [
+          "prompts/broken.prompt.md"
+        ],
+        "visible_files": [
+          "contracts/orders.md",
+          "prompts/broken.prompt.md"
+        ],
+        "no_git": true
+      },
+      "checks": {
+        "preserve-semantic-failures": [
+          [
+            "result",
+            "/fixes_applied",
+            "count",
+            0
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ],
+          [
+            "world",
+            "/files/~1repo~1prompts~1broken.prompt.md/content",
+            "contains",
+            "../contracts/orders.md#missing"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "idempotent-clean-prompt",
+      "op": "apply_safe_lint_fixes",
+      "input": {
+        "root": "/repo",
+        "target_prompts": [
+          "prompts/clean.prompt.md"
+        ],
+        "visible_files": [
+          "contracts/orders.md",
+          "prompts/clean.prompt.md"
+        ],
+        "no_git": true
+      },
+      "checks": {
+        "idempotent-second-run": [
+          [
+            "result",
+            "/fixes_applied",
+            "count",
+            0
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}
