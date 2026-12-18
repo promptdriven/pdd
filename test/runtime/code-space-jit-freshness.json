@@ -1,0 +1,348 @@
+{
+  "entry_path": "prompts/cli/code-space-jit.prompt.md",
+  "steps": [
+    {
+      "id": "classify-payments-fresh",
+      "op": "classify_code_unit_freshness",
+      "input": {
+        "unit_id": "payments",
+        "prompt_path": "prompts/payments.prompt.md",
+        "code_paths": ["src/payments.rs"],
+        "current_prompt_hash": "prompt-pay-1",
+        "current_closure_hash": "closure-pay-1",
+        "current_code_hash": "code-pay-1",
+        "current_story_hash": "story-pay-1",
+        "record": {
+          "prompt_hash": "prompt-pay-1",
+          "dependency_closure_hash": "closure-pay-1",
+          "code_hash": "code-pay-1",
+          "last_verified_story_hash": "story-pay-1",
+          "verified_at": "2026-12-18T10:00:00Z"
+        }
+      },
+      "checks": {
+        "fresh-multilang-units-ready": [
+          ["result", "/unit_id", "=", "payments"],
+          ["result", "/state", "=", "ready"],
+          ["result", "/route", "=", "real-code"],
+          ["result", "/reason", "=", "fresh"],
+          ["result", "/auto_verify_story", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "dispatch-payments-ready",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "unit_id": "payments",
+        "boundary": "cli",
+        "declared_boundaries": ["cli"],
+        "freshness_state": {"$step": "classify-payments-fresh#/state"},
+        "expected_code_hash": "code-pay-1",
+        "live_code_hash": "code-pay-1"
+      },
+      "checks": {
+        "fresh-multilang-units-ready": [
+          ["result", "/execute", "=", true],
+          ["result", "/route", "=", "real-code"],
+          ["result", "/refusal_code", "=", null],
+          ["result", "/stamped_ready", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "classify-payments-prompt-changed",
+      "op": "classify_code_unit_freshness",
+      "input": {
+        "unit_id": "payments",
+        "prompt_path": "prompts/payments.prompt.md",
+        "code_paths": ["src/payments.rs"],
+        "current_prompt_hash": "prompt-pay-2",
+        "current_closure_hash": "closure-pay-1",
+        "current_code_hash": "code-pay-1",
+        "current_story_hash": "story-pay-1",
+        "record": {
+          "prompt_hash": "prompt-pay-1",
+          "dependency_closure_hash": "closure-pay-1",
+          "code_hash": "code-pay-1",
+          "last_verified_story_hash": "story-pay-1",
+          "verified_at": "2026-12-18T10:00:00Z"
+        }
+      },
+      "checks": {
+        "prompt-or-dependency-edit-flips-stale": [
+          ["result", "/unit_id", "=", "payments"],
+          ["result", "/state", "=", "stale"],
+          ["result", "/route", "=", "hosted-interpreter"],
+          ["result", "/reason", "=", "prompt-changed"],
+          ["result", "/auto_verify_story", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "classify-payments-dependency-stale",
+      "op": "classify_code_unit_freshness",
+      "input": {
+        "unit_id": "payments",
+        "prompt_path": "prompts/payments.prompt.md",
+        "code_paths": ["src/payments.rs"],
+        "current_prompt_hash": "prompt-pay-1",
+        "current_closure_hash": "closure-pay-2",
+        "current_code_hash": "code-pay-1",
+        "current_story_hash": "story-pay-1",
+        "record": {
+          "prompt_hash": "prompt-pay-1",
+          "dependency_closure_hash": "closure-pay-1",
+          "code_hash": "code-pay-1",
+          "last_verified_story_hash": "story-pay-1",
+          "verified_at": "2026-12-18T10:00:00Z"
+        }
+      },
+      "checks": {
+        "prompt-or-dependency-edit-flips-stale": [
+          ["result", "/unit_id", "=", "payments"],
+          ["result", "/state", "=", "stale"],
+          ["result", "/route", "=", "hosted-interpreter"],
+          ["result", "/reason", "=", "dependency-stale"],
+          ["result", "/auto_verify_story", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "dispatch-payments-stale-blocked",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "unit_id": "payments",
+        "boundary": "cli",
+        "declared_boundaries": ["cli"],
+        "freshness_state": {"$step": "classify-payments-prompt-changed#/state"},
+        "expected_code_hash": "code-pay-1",
+        "live_code_hash": "code-pay-1",
+        "auto_verify_passed": true
+      },
+      "checks": {
+        "prompt-or-dependency-edit-flips-stale": [
+          ["result", "/execute", "=", false],
+          ["result", "/route", "=", "hosted-interpreter"],
+          ["result", "/refusal_code", "=", "stale-unit"],
+          ["result", "/stamped_ready", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "classify-auth-code-changed",
+      "op": "classify_code_unit_freshness",
+      "input": {
+        "unit_id": "auth",
+        "prompt_path": "prompts/auth.prompt.md",
+        "code_paths": ["src/auth.mjs"],
+        "current_prompt_hash": "prompt-auth-1",
+        "current_closure_hash": "closure-auth-1",
+        "current_code_hash": "code-auth-2",
+        "current_story_hash": "story-auth-1",
+        "record": {
+          "prompt_hash": "prompt-auth-1",
+          "dependency_closure_hash": "closure-auth-1",
+          "code_hash": "code-auth-1",
+          "last_verified_story_hash": "story-auth-1",
+          "verified_at": "2026-12-18T10:00:00Z"
+        }
+      },
+      "checks": {
+        "hand-edited-code-triggers-auto-verify": [
+          ["result", "/unit_id", "=", "auth"],
+          ["result", "/state", "=", "unverified"],
+          ["result", "/route", "=", "hosted-interpreter"],
+          ["result", "/reason", "=", "code-changed"],
+          ["result", "/auto_verify_story", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "dispatch-auth-auto-verify-pass",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "unit_id": "auth",
+        "boundary": "http",
+        "declared_boundaries": ["http"],
+        "freshness_state": {"$step": "classify-auth-code-changed#/state"},
+        "expected_code_hash": "code-auth-2",
+        "live_code_hash": "code-auth-2",
+        "auto_verify_passed": true
+      },
+      "checks": {
+        "hand-edited-code-triggers-auto-verify": [
+          ["result", "/execute", "=", true],
+          ["result", "/route", "=", "real-code"],
+          ["result", "/refusal_code", "=", null],
+          ["result", "/stamped_ready", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "dispatch-auth-auto-verify-fail",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "unit_id": "auth",
+        "boundary": "http",
+        "declared_boundaries": ["http"],
+        "freshness_state": {"$step": "classify-auth-code-changed#/state"},
+        "expected_code_hash": "code-auth-2",
+        "live_code_hash": "code-auth-2",
+        "auto_verify_passed": false
+      },
+      "checks": {
+        "hand-edited-code-triggers-auto-verify": [
+          ["result", "/execute", "=", false],
+          ["result", "/route", "=", "hosted-interpreter"],
+          ["result", "/refusal_code", "=", "verification-failed"],
+          ["result", "/stamped_ready", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "classify-prompt-only",
+      "op": "classify_code_unit_freshness",
+      "input": {
+        "unit_id": "draft",
+        "prompt_path": "prompts/draft.prompt.md",
+        "code_paths": [],
+        "current_prompt_hash": "prompt-draft-1",
+        "current_closure_hash": "closure-draft-1",
+        "current_story_hash": "story-draft-1"
+      },
+      "checks": {
+        "prompt-only-unit-routes-to-interpreter": [
+          ["result", "/unit_id", "=", "draft"],
+          ["result", "/state", "=", "prompt-only"],
+          ["result", "/route", "=", "hosted-interpreter"],
+          ["result", "/reason", "=", "no-code"],
+          ["result", "/auto_verify_story", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "dispatch-prompt-only",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "unit_id": "draft",
+        "boundary": "port",
+        "declared_boundaries": ["port"],
+        "freshness_state": {"$step": "classify-prompt-only#/state"},
+        "expected_code_hash": "",
+        "live_code_hash": ""
+      },
+      "checks": {
+        "prompt-only-unit-routes-to-interpreter": [
+          ["result", "/execute", "=", false],
+          ["result", "/route", "=", "hosted-interpreter"],
+          ["result", "/refusal_code", "=", "no-code"],
+          ["result", "/stamped_ready", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "dispatch-undeclared-boundary",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "unit_id": "payments",
+        "boundary": "http",
+        "declared_boundaries": ["cli"],
+        "freshness_state": "ready",
+        "expected_code_hash": "code-pay-1",
+        "live_code_hash": "code-pay-1"
+      },
+      "checks": {
+        "pre-dispatch-guards-undeclared-and-hash-drift": [
+          ["result", "/execute", "=", false],
+          ["result", "/route", "=", "hosted-interpreter"],
+          ["result", "/refusal_code", "=", "undeclared-boundary"],
+          ["result", "/stamped_ready", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "dispatch-live-hash-drift",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "unit_id": "payments",
+        "boundary": "cli",
+        "declared_boundaries": ["cli"],
+        "freshness_state": "ready",
+        "expected_code_hash": "code-pay-1",
+        "live_code_hash": "code-pay-drifted"
+      },
+      "checks": {
+        "pre-dispatch-guards-undeclared-and-hash-drift": [
+          ["result", "/execute", "=", false],
+          ["result", "/route", "=", "hosted-interpreter"],
+          ["result", "/refusal_code", "=", "code-hash-mismatch"],
+          ["result", "/stamped_ready", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "summarize-multilang-status",
+      "op": "summarize_code_jit_status",
+      "input": {
+        "units": [
+          {
+            "unit_id": "payments",
+            "prompt_path": "prompts/payments.prompt.md",
+            "language": "rust",
+            "state": "stale",
+            "reason": "prompt-changed"
+          },
+          {
+            "unit_id": "auth",
+            "prompt_path": "prompts/auth.prompt.md",
+            "language": "js",
+            "state": "ready",
+            "reason": "fresh"
+          },
+          {
+            "unit_id": "orders",
+            "prompt_path": "prompts/orders.prompt.md",
+            "language": "python",
+            "state": "ready",
+            "reason": "fresh"
+          }
+        ],
+        "real_code_calls_saved": 14
+      },
+      "checks": {
+        "status-summary-isolates-stale-unit": [
+          ["result", "/total_units", "=", 3],
+          ["result", "/ready_count", "=", 2],
+          ["result", "/stale_count", "=", 1],
+          ["result", "/unverified_count", "=", 0],
+          ["result", "/prompt_only_count", "=", 0],
+          ["result", "/real_code_calls_saved", "=", 14],
+          ["result", "/units", "=", [
+            {
+              "unit_id": "auth",
+              "prompt_path": "prompts/auth.prompt.md",
+              "language": "js",
+              "state": "ready",
+              "reason": "fresh"
+            },
+            {
+              "unit_id": "orders",
+              "prompt_path": "prompts/orders.prompt.md",
+              "language": "python",
+              "state": "ready",
+              "reason": "fresh"
+            },
+            {
+              "unit_id": "payments",
+              "prompt_path": "prompts/payments.prompt.md",
+              "language": "rust",
+              "state": "stale",
+              "reason": "prompt-changed"
+            }
+          ]]
+        ]
+      }
+    }
+  ]
+}
