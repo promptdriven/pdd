@@ -20,18 +20,21 @@ Broken dependency links, missing contract anchors, or boundary crossings waste t
 |---|---|---|---|---|
 | `load_project_lint_config` | `{ root: text, enforce_base_trust: bool, base_ref? }` | `{ rules, disable, deny, ignore_paths, notes }` | `pdd-config-invalid` | `fs.read`, `git.exec` |
 | `resolve_lint_scope` | `{ root: text, targets: text[], diff_base?, no_git: bool }` | `{ visible_files, scoped_prompts, scoped_stories, scoped_scenarios, diff_info? }` | `invalid_diff_base`, `unmatched_target` | `git.exec`, `lint_files.walk` |
-| `run_offline_lint` | `{ cwd: text, targets: text[], diff_base?, no_git: bool, json: bool, metrics: bool, max_warnings? }` | `{ ok: bool, exit_code: int, summary_line, counts, findings: LintFinding[], problems, warnings, metrics? }` | `discovery_failed`, `invalid_args` | `lint-exit-status.lint_exit_status`, `story-lint.lint_story`, `scenario-compile.compileScenario`, `svg-layout.collect_svg_layout_findings`, `arch-graph.derive_arch_graph`, `fs.read` |
+| `run_offline_lint` | `{ cwd: text, targets: text[], diff_base?, no_git: bool, json: bool, metrics: bool, max_warnings?, fix?: bool }` | `{ ok: bool, exit_code: int, summary_line, counts, findings: LintFinding[], problems, warnings, metrics?, fixes_applied? }` | `discovery_failed`, `invalid_args` | `lint-exit-status.lint_exit_status`, `story-lint.lint_story`, `scenario-compile.compileScenario`, `svg-layout.collect_svg_layout_findings`, `arch-graph.derive_arch_graph`, `fs.read` |
+| `apply_safe_lint_fixes` | `{ root: text, target_prompts: text[], visible_files: text[], no_git: bool }` | `{ fixes_applied: { code: text, path: text, description: text }[] }` | `io_error` | `prompt-draw.draw_paths_in`, `fs.read`, `fs.write` |
 | `check_diff_tamper` | `{ gitattributes: { path: text, before: text, after: text }[], numstat: text[] }` | `{ warnings: LintFinding[] }` | — | — |
 
 ## External ports
 
 - `fs.read` takes `{ path }` with an absolute file path and returns `{ value }`. A regular file has `value: { kind: "file", content: text }`. An absent file returns null as the value.
 - `lint_files.walk` takes the absolute root as `{ path }` and returns `{ paths }` with absolute file paths when `no_git` is true. Lint reports paths relative to the root.
+- `fs.write` takes `{ path, file }` with an absolute file path and saves `file: { kind: "file", content: text }`.
 - `git.exec`
 
 ## Dependencies
 
 - [Lint exit status](lint-exit-status.prompt.md)
+- [Deterministic prompt card renderer](prompt-draw.prompt.md)
 - [Story and scenario plan](story-test-plan.prompt.md)
 - [Story structural lint](story-lint.prompt.md)
 - [Short scenario compiler](scenario-compile.prompt.md)
@@ -111,6 +114,23 @@ It says no when:
 
 - repository discovery fails or cannot enumerate visible files → `discovery_failed` (exit `2`)
 - incompatible flags are passed (such as `--no-git` with `--diff`) → `invalid_args` (exit `2`)
+
+### `apply_safe_lint_fixes`
+
+**When `--fix` is passed to offline `pdd lint` (including the `--local` compatibility flag), applies only safe, deterministic mechanical fixes on scoped `.prompt.md` files before re-running offline lint.**
+
+Plain `pdd lint` without `--fix` stays read-only. With `--fix`, it skips ignored paths, secrets, symlinks, non-UTF-8 files, and prompts containing unresolved conflict markers or unclosed code fences, then applies fixes in order:
+
+1. **Mechanical link normalization:** on inline relative Markdown links outside frontmatter, fenced code blocks, and inline code spans, rewrite only unambiguous mechanical defects while preserving link labels, `#anchor` fragments, and titles: redundant `./`, `/./`, `/.`, or `\` path syntax resolving to an existing repo file (`link-path-normalize`), exact-case mismatches with a single case-insensitive repo match (`link-case-fix`), and repo-root-relative paths containing `/` whose target exists uniquely at repo root (`relative-link-fix`).
+2. **Missing `product/design.md` link (`ui-design-link`):** when `product/design.md` exists as a regular visible file at repo root and a scoped UI prompt (`prompts/**/*.prompt.md` referencing a `.ui.svg` outside code blocks) omits `product/design.md` in `## Dependencies`, insert `- [product/design.md](<rel>)` cleanly in `## Dependencies` (or insert `## Dependencies` right before `</details>`, or at EOF when neither exists).
+3. **Trailing newline normalization (`trailing-newline`):** ensure non-empty scoped `.prompt.md` files end with a newline (matching CRLF when present, else LF).
+4. **Prompt card sync (`prompt-card-sync`):** invoke `prompt-draw.draw_paths_in` on scoped prompts so missing or stale `.pdd/cards/*.prompt.svg` cards and their prompt image links stay synchronized with the post-fix prompts.
+
+It never weakens lint rules and never edits Stories, scenario JSON tests, contracts, `pdd.json`, source code, missing contract anchors, nonexistent link targets, ambiguous case collisions, or security and SVG rules. After applying fixes, `run_offline_lint` re-enumerates visible files, re-runs full offline lint, and returns the post-fix exit code. In `--json` mode with `--fix`, `pdd.local-lint.v1` includes `fixes_applied` (a deterministically sorted array, `[]` when no fixes were needed). In text mode, each applied fix prints `Fixed: <path> [<code>] <description>` to `stdout` before the lint summary. Running `--fix` again on an already-clean prompt performs zero writes and returns `fixes_applied: []`.
+
+It says no when:
+
+- a scoped file cannot be read or written safely (for example, a symlink traversal is detected) → `io_error`
 
 ### `check_diff_tamper`
 
