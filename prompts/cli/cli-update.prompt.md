@@ -20,7 +20,8 @@ Running an updater against a Git checkout, a root-owned prefix, or the wrong pac
 |---|---|---|---|---|
 | `plan_auto_update` | `{ eligible_command: bool, interactive: bool, stdin_tty: bool, stdout_tty: bool, stderr_tty: bool, env, install_kind: text, writable: bool, elapsed_seconds?: int, busy?: bool }` | `{ start: bool, wait: bool }` | — | — |
 | `apply_auto_update` | `{ install_kind: text, current_version: text, candidate?, command_result: {stdout: text, stderr: text, exit_code: int} }` | `{ installed_version: text, command_result }` | — | `install.activate` |
-| `run_cli_update` | `{ cwd, env, package_root?, dry_run: bool }` | `{ exit_code: int }` | `unowned_prefix`, `git_checkout_refused`, `npm_failed`, `native_binary_missing` | `install-kind.classify_install_kind`, `install-kind.npm_command_for_install`, `release-notice.pick_latest_release`, `path-diagnostic.format_host_install_warnings`, `skills-install.sync_owned_user_skills`, `process.spawn`, `http.get` |
+| `run_cli_update` | `{ cwd, env, package_root?, dry_run: bool }` | `{ exit_code: int }` | `unowned_prefix`, `git_checkout_refused`, `npm_failed`, `native_binary_missing` | `install-kind.classify_install_kind`, `install-kind.npm_command_for_install`, `release-notice.pick_latest_release`, `path-diagnostic.format_host_install_warnings`, `skills-install.sync_owned_user_skills`, `cli-update.preview_runtime_client_update`, `process.spawn`, `http.get` |
+| `preview_runtime_client_update` | `{ active_version?: text, active_source?: "managed" \| "bundled" \| "override" \| "none", override_path?: text, registry_versions?: text[], registry_available: bool, no_install?: bool }` | `{ status: "update_available" \| "up_to_date" \| "override" \| "install_disabled" \| "check_unavailable", active_version: text or null, active_source: text, latest_compatible: text or null, apply_command: text or null, line: text, writes_marker: bool, writes_files: bool }` | — | — |
 | `run_install_tool` | `{ tool?: text, dry_run: bool, json: bool, cwd, env }` | `{ exit_code: int, ok: bool, tool?, installed: bool, version?, path?, platform, command?, executed: bool, error? }` | `unsupported_tool`, `install_failed` | `process.spawn` |
 
 ## External ports
@@ -121,6 +122,8 @@ Classifies the install, checks the latest release, performs the channel-appropri
 
 After a successful update (or up-to-date check), it clears cached `release-check.json` and refreshes `@promptdriven/runtime-client@latest` into `~/.pdd/runtime-client/current` (failing open when offline). It then invokes the newly installed executable with `setup --update` (`PDD_NO_UPDATE_CHECK=1`, 60-second timeout); if an older binary exits `2` on unknown `--update`, it retries once with `setup --upgrade` and falls back to local skill sync if needed. Finally it runs `format_host_install_warnings` fail-open to `stderr`. Exit codes are `0` on a clean update or up-to-date sync, `1` on install refusal or failed upgrade or sync, and `2` on unsupported flags such as `--main`.
 
+On explicit `pdd update --dry-run` (and `--check`), PDD reports the CLI update status and the managed `@promptdriven/runtime-client` preview separately by calling `preview_runtime_client_update`, so an already current CLI (such as `pdd 0.2.6 is already up to date.`) never hides an available managed runtime-client release during the 24-hour background cooldown. When `dry_run` is `true`, the command is strictly read-only: it preserves the installed client (`~/.pdd/runtime-client/current`), bundled and installed skills, `release-check.json`, and the daily background check timestamp (`last-npm-check`), while normal interactive commands keep their existing 24-hour background schedule unchanged.
+
 For example: npm finishes upgrading `@promptdriven/pdd`, but the optional native binary package is absent afterward; the version verification fails with `native_binary_missing` and exits `1`.
 
 It says no when:
@@ -129,6 +132,31 @@ It says no when:
 - `pdd` is running from a Git checkout → `git_checkout_refused`
 - npm, Volta, `uv tool`, or `pipx` upgrade returns a failure or hits `EEXIST` → `npm_failed`
 - the platform-native binary is missing or does not match the installed CLI version after upgrade → `native_binary_missing`
+
+### `preview_runtime_client_update`
+
+Previews whether a compatible managed `@promptdriven/runtime-client` update is available for `pdd update --dry-run` (and `--check`) without changing any files or timestamps.
+
+**A runtime-client preview is always read-only, respects explicit overrides and install opt-outs first, and recommends only strictly newer compatible stable releases.**
+
+Always return `writes_marker: false` and `writes_files: false`. Normalize a missing or `null` `active_version` to `null` and a missing or `null` `active_source` to `"none"`. Echo the normalized `active_version` and `active_source` in every response (with `active_source` set to `"override"` in case 1).
+
+Check these cases from top to bottom and stop at the first match:
+
+| # | Case | Returned fields |
+|---|---|---|
+| 1 | `active_source` is `"override"`, or `override_path` is a non-empty string | `status: "override"`, `active_source: "override"`, `latest_compatible: null`, `apply_command: null`; `line` states that `@promptdriven/runtime-client` is pinned by `PDD_RUNTIME_CLIENT_PATH` (naming `active_version` when present and `override_path` when provided) so managed updates are skipped |
+| 2 | `no_install` is `true` (`PDD_RUNTIME_CLIENT_NO_INSTALL=1`) | `status: "install_disabled"`, `latest_compatible: null`, `apply_command: null`; `line` states that managed `@promptdriven/runtime-client` updates are disabled by `PDD_RUNTIME_CLIENT_NO_INSTALL=1` (naming `active_version` and `active_source` when present) |
+| 3 | `registry_available` is `false` | `status: "check_unavailable"`, `latest_compatible: null`, `apply_command: null`; `line` states that the `@promptdriven/runtime-client` update check could not be completed (naming `active_version` and `active_source` when present, such as `Runtime client: @promptdriven/runtime-client@2.5.0 (managed) — update check could not be completed.`) |
+| 4 | `registry_available` is `true` | Filter `registry_versions` (treating a missing list as empty) to strict `MAJOR.MINOR.PATCH` stable versions using ASCII digits only (no leading `v`, no prerelease `-...`, no build `+...`, no invalid strings) in range `>=2.2.0 <3.0.0`, and pick the highest numeric SemVer as `latest_compatible` (or `null` if none qualify) |
+
+In case 4, pick the outcome from `latest_compatible` and `active_version`:
+
+- If `latest_compatible` is non-null and either `active_version` is `null` or `latest_compatible` is strictly newer than `active_version` by numeric SemVer comparison, return `status: "update_available"`, `apply_command: "pdd update"`, and `line` reporting the active client version and source (or `not installed` when `active_version` is `null`), the available `latest_compatible` version, and `pdd update` (such as `Runtime client: @promptdriven/runtime-client@2.5.0 (managed) -> 2.6.0 available. Run \`pdd update\` to apply.`).
+- Otherwise, if `active_version` is non-null, return `status: "up_to_date"`, `apply_command: null`, keep `latest_compatible` as the highest compatible stable version found (or `null` if none qualified), and set `line` to `Runtime client: @promptdriven/runtime-client@<active_version> (<active_source>) is up to date.`.
+- Otherwise (both `active_version` and `latest_compatible` are `null`), return `status: "check_unavailable"`, `apply_command: null`, and `line` stating that no compatible `@promptdriven/runtime-client` release was found and the check could not be completed.
+
+For example: Tessa has `active_version: "2.5.0"` (`active_source: "managed"`) and `registry_versions: ["2.5.0", "2.6.0", "2.7.0-beta.1", "3.0.0"]` with `registry_available: true`; `preview_runtime_client_update` returns `status: "update_available"`, `latest_compatible: "2.6.0"`, `apply_command: "pdd update"`, `writes_marker: false`, `writes_files: false`, and `line` naming `2.5.0`, `2.6.0`, and `pdd update`.
 
 ## Optional companion tool installer
 
