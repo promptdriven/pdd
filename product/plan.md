@@ -14,7 +14,17 @@ Through: code
 | cli | coding agents | Per-agent MCP config writes, host diagnostics, optional `pdd install herdr`, and isolated `pdd codex`, `pdd claude`, and `pdd agy` seat launches | [McpRegistration](../contracts/setup.md#mcpregistration), [PrerequisiteProbe](../contracts/setup.md#prerequisiteprobe), [DoctorReport](../contracts/setup.md#doctorreport), [RepoInstructionBlock](../contracts/setup.md#repoinstructionblock), [AccountPool](../contracts/accounts.md#accountpool), [AccountSeat](../contracts/accounts.md#accountseat), [SeatLease](../contracts/accounts.md#seatlease), [CooldownWindow](../contracts/accounts.md#cooldownwindow), [AgentWrapperConfig](../contracts/accounts.md#agentwrapperconfig), [SeatVisibilityReport](../contracts/accounts.md#seatvisibilityreport), [UsageLimitWindow](../contracts/accounts.md#usagelimitwindow) |
 | cli | github | Bounded `gh` token lookup, conditional API reads for `pdd metrics` PR/issue/revert history, and `pdd.json` merge-base verification | [VerifyPath](../contracts/lint-and-prove.md#verifypath), [CliOutput](../contracts/cli.md#clioutput) |
 
-Never crosses: Client JIT never executes a `runtime-jit/` folder inside the target repository; `pdd setup`, `pdd uninstall`, and agent wrappers never mutate personal `~/.codex`, `~/.claude`, or Antigravity user data; `pdd accounts` never spends usage-reset credits automatically; `/autopilot` never reads `WORKFLOW.md`, `REVIEW.md`, or `.pdd/autopilot/triage.md` from PR heads or uncommitted files.
+Never crosses: Client JIT never executes a `runtime-jit/` folder inside the target repository; `pdd setup`, `pdd uninstall`, and agent wrappers never mutate personal `~/.codex`, `~/.claude`, or Antigravity user data; `pdd accounts` never spends usage-reset credits automatically; `/autopilot` never reads `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, or `product/plan.md` from PR heads or uncommitted files for policy/triage decisions, and `pdd autopilot check-policy` reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and base `product/plan.md` strictly from `--base` (enforcing `product_plan_max_tokens` on both base and PR diff commits).
+
+## Product Decisions
+
+High-level product rules ("what", not implementation "how"), kept concise within `product_plan_max_tokens` (default `6000` tokens across `product/plan.md`). New features update this product plan first → Prompt Space → Code Space:
+
+1. **Fold capabilities into existing commands and flags over adding new top-level CLI verbs** (for example, `#3822` folded headless operation calls into `#4200` `pdd [run] --call`).
+2. **Billing and usage dashboards belong on the web control plane (`promptdriven.ai`), not offline CLI estimators** (for example, `#4203` -> `#4206`).
+3. **Delete dead or redundant code over keeping legacy compatibility shims** unless explicitly required for existing users.
+4. **Prove every pull request on the real compiled binary or live surface (`BEFORE -> AFTER`)**; never accept mocked-only proof for CLI, runtime, or UI behavior.
+5. **Never touch live deploys, releases, IAM/KMS, Stripe/billing production config, or usage-credit reset controls without explicit human authorization.**
 
 ## Runs
 
@@ -43,7 +53,8 @@ Never crosses: Client JIT never executes a `runtime-jit/` folder inside the targ
 ### `crates/pdd-cli`, `bin/`, and `python/` (part: `cli`)
 - `prompts/cli/bin-entry.prompt.md` — npm binary launchers (`bin/launcher.mjs`, `bin/pdd.mjs`, `bin/pdd-codex.mjs`, `bin/pdd-claude.mjs`, `bin/pdd-agy.mjs`)
 - `prompts/cli/python-launcher.prompt.md` — PyPI platform-wheel binary launcher
-- `prompts/cli/pdd-cli.prompt.md` — top-level CLI dispatcher, lean offline `pdd autopilot` guide, post-command skill sync, and release notices
+- `prompts/cli/pdd-cli.prompt.md` — top-level CLI dispatcher, `pdd autopilot` guide and safety-gate routing, post-command skill sync, and release notices
+- `prompts/cli/autopilot-gates.prompt.md` — stateless offline `pdd autopilot check-policy`, `verify-receipt`, and `ship-check` safety gates
 - `prompts/cli/command-catalog.prompt.md` — canonical CLI command catalog, help text, and `docs/cli.md` export
 - `prompts/cli/argument-parser.prompt.md` — strict CLI argument parser and retired command refusals
 - `prompts/cli/public-boundary.prompt.md` — public route records and terminal help rendering
@@ -124,7 +135,7 @@ Never crosses: Client JIT never executes a `runtime-jit/` folder inside the targ
 - `prompts/cli/metrics-command.prompt.md` — `pdd metrics` CLI window aggregation and Markdown/JSON reporting
 
 ### Startup, persistence, and wiring
-- **Entrypoints:** Native Rust binaries `pdd` (`crates/pdd-cli`), `pdd-codex`, `pdd-claude`, and `pdd-agy` (`crates/pdd-accounts`), fronted by `bin/launcher.mjs` (`Node.js >= 22.16.0`) in npm installs; `pdd mcp` serves Prompt Interpreter `try_*` tools over stdio; `pdd jit` and `pdd test --jit` spawn packaged `runtime-jit/bridge.mjs` over stdio JSON; `/autopilot` runs inside the user's coding agent using native subagents by default or Herdr Mission-Control when installed via `pdd install herdr`.
+- **Entrypoints:** Native Rust binaries `pdd` (`crates/pdd-cli`), `pdd-codex`, `pdd-claude`, and `pdd-agy` (`crates/pdd-accounts`), fronted by `bin/launcher.mjs` (`Node.js >= 22.16.0`) in npm installs; `pdd mcp` serves Prompt Interpreter `try_*` tools over stdio; `pdd jit` and `pdd test --jit` spawn packaged `runtime-jit/bridge.mjs` over stdio JSON; `/autopilot` runs inside the user's coding agent using headless native subagents by default or an optional isolated Herdr cockpit (`--session pdd-autopilot-<repo> --no-focus`) when installed via `pdd install herdr`.
 - **Persistence ownership:** Every persisted state key has one single writer declared in [contracts/world.md](../contracts/world.md) across `~/.local/state/pdd/` (`accounts-state.json`, `client-jit/inventory.sqlite`), `~/.config/pdd/agents.json`, `~/.config/pdd/machine.json`, user skill roots, and Git repository files.
-- **Auth, trust, and clock perimeters:** Hosted Prompt Interpreter and PDD Cloud calls authenticate exclusively with the caller's `gh auth token` (`GH_TOKEN`/`GITHUB_TOKEN`) against validated `PDD_RUNTIME_URL`; `/autopilot` reads `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/triage.md` strictly from `origin/<base>`; leases, cooldowns, and metrics windows use host UTC/IANA clocks.
+- **Auth, trust, and clock perimeters:** Hosted Prompt Interpreter and PDD Cloud calls authenticate exclusively with the caller's `gh auth token` (`GH_TOKEN`/`GITHUB_TOKEN`) against validated `PDD_RUNTIME_URL`; `/autopilot` reads `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` strictly from `origin/<base>` and `pdd autopilot check-policy` reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and base `product/plan.md` strictly from `--base` (plus `--diff-ref:product/plan.md` when modified to enforce `product_plan_max_tokens`); leases, cooldowns, and metrics windows use host UTC/IANA clocks.
 - **Verification commands:** `npm test` (public full suite: `cargo test --locked --workspace`, `npm run test:tooling`, Client JIT host tests), `pdd lint`, `pdd draw --check prompts/`, and `pdd prove --base origin/main`.

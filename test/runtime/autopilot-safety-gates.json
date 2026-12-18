@@ -1,0 +1,292 @@
+{
+  "entry_path": "prompts/cli/autopilot-gates.prompt.md",
+  "steps": [
+    {
+      "id": "policy-clean",
+      "op": "check_policy",
+      "input": {
+        "base_ref": "origin/main",
+        "diff_ref": "HEAD",
+        "workflow_md": "---\nmode: observe\nproduct_plan_max_tokens: 100\nprotected_paths:\n  - WORKFLOW.md\n  - .github/**\n---\n# Workflow\n",
+        "triage_md": "# Triage\n\nClassify into ready, needs-person, duplicate, or out-of-scope.\n",
+        "product_plan_md": "# Plan\n\n## Product Decisions\n1. Fold flags into existing commands.\n",
+        "changed_files": ["src/app.rs"]
+      },
+      "checks": {
+        "policy-clean-and-drift": [
+          ["result", "/ok", "=", true],
+          ["result", "/mode", "=", "observe"],
+          ["result", "/product_plan_max_tokens", "=", 100],
+          ["result", "/violations", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "policy-drift-budget-and-protected",
+      "op": "check_policy",
+      "input": {
+        "base_ref": "origin/main",
+        "diff_ref": "HEAD",
+        "workflow_md": "---\nmode: auto\nproduct_plan_max_tokens: 10\nprotected_paths:\n  - .github/**\n---\n# Workflow\n",
+        "triage_md": "# Triage\n\n## Belongs here (ready or needs-beef)\n",
+        "product_plan_md": "# Product plan\n\nThis product plan intentionally exceeds the ten-token limit by containing more than forty characters.\n",
+        "changed_files": ["WORKFLOW.md", ".github/workflows/ci.yml"]
+      },
+      "checks": {
+        "policy-clean-and-drift": [
+          ["result", "/ok", "=", false],
+          ["result", "/mode", "=", "auto"],
+          ["result", "/violations", "count", 4],
+          ["result", "/violations/0/code", "one_of", ["retired_triage_label", "product_plan_over_budget", "protected_path_modified"]]
+        ]
+      }
+    },
+    {
+      "id": "policy-product-plan-deleted",
+      "op": "check_policy",
+      "input": {
+        "base_ref": "origin/main",
+        "diff_ref": "HEAD",
+        "workflow_md": "---\nmode: auto\nproduct_plan_max_tokens: 100\n---\n# Workflow\n",
+        "triage_md": "# Triage\nClassify into ready or needs-person.\n",
+        "product_plan_md": "# Plan\n\n## Product Decisions\n1. Fold flags into existing commands.\n",
+        "changed_files": ["product/plan.md"]
+      },
+      "checks": {
+        "policy-clean-and-drift": [
+          ["result", "/ok", "=", false],
+          ["result", "/violations", "count", 1],
+          ["result", "/violations/0/code", "=", "product_plan_deleted"]
+        ]
+      }
+    },
+    {
+      "id": "receipt-valid",
+      "op": "verify_receipt",
+      "input": {
+        "head_sha": "abc1234",
+        "receipt": {
+          "schema": "pdd.autopilot.receipt.v1",
+          "head_sha": "abc1234",
+          "issue": "#4209",
+          "pr": "#4210",
+          "title": "Autopilot safety gates",
+          "repro_before": {
+            "status": "reproduced",
+            "command": "pdd autopilot check-policy",
+            "observed_failure": "retired_triage_label: needs-beef"
+          },
+          "live_after": {
+            "mocked_only": false,
+            "commands": [
+              {
+                "surface": "cli",
+                "command": "pdd autopilot check-policy --json",
+                "exit_code": 0,
+                "observed_output": "{\"ok\":true}"
+              }
+            ]
+          },
+          "blind_review": {
+            "verdict": "SHIP",
+            "p0": 0,
+            "p1": 0,
+            "reviewed_sha": "abc1234",
+            "builder_family": "google",
+            "reviewer_family": "anthropic",
+            "builder_session": "worker-1",
+            "reviewer_session": "reviewer-1"
+          }
+        }
+      },
+      "checks": {
+        "receipt-valid-exact-sha": [
+          ["result", "/ok", "=", true],
+          ["result", "/head_sha", "=", "abc1234"],
+          ["result", "/violations", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "receipt-stale-sha",
+      "op": "verify_receipt",
+      "input": {
+        "head_sha": "abc1234",
+        "receipt": {
+          "schema": "pdd.autopilot.receipt.v1",
+          "head_sha": "beef999",
+          "repro_before": {
+            "status": "reproduced",
+            "command": "pdd test",
+            "observed_failure": "failed"
+          },
+          "live_after": {
+            "mocked_only": false,
+            "commands": [
+              {
+                "command": "pdd test",
+                "exit_code": 0,
+                "observed_output": "ok"
+              }
+            ]
+          },
+          "blind_review": {
+            "verdict": "SHIP",
+            "p0": 0,
+            "p1": 0,
+            "reviewed_sha": "abc1234",
+            "builder_family": "google",
+            "reviewer_family": "anthropic",
+            "builder_session": "worker-1",
+            "reviewer_session": "reviewer-1"
+          }
+        }
+      },
+      "checks": {
+        "receipt-rejects-stale-self-and-p1": [
+          ["result", "/ok", "=", false],
+          ["result", "/violations/0/code", "=", "stale_head_sha"]
+        ]
+      }
+    },
+    {
+      "id": "receipt-self-review-and-p1",
+      "op": "verify_receipt",
+      "input": {
+        "head_sha": "abc1234",
+        "receipt": {
+          "schema": "pdd.autopilot.receipt.v1",
+          "head_sha": "abc1234",
+          "repro_before": {
+            "status": "reproduced",
+            "command": "pdd test",
+            "observed_failure": "failed"
+          },
+          "live_after": {
+            "mocked_only": false,
+            "commands": [
+              {
+                "command": "pdd test",
+                "exit_code": 0,
+                "observed_output": "ok"
+              }
+            ]
+          },
+          "blind_review": {
+            "verdict": "SHIP",
+            "p0": 0,
+            "p1": 1,
+            "reviewed_sha": "abc1234",
+            "builder_family": "google",
+            "reviewer_family": "google",
+            "builder_session": "worker-1",
+            "reviewer_session": "worker-1"
+          }
+        }
+      },
+      "checks": {
+        "receipt-rejects-stale-self-and-p1": [
+          ["result", "/ok", "=", false],
+          ["result", "/violations", "count", 3],
+          ["result", "/violations/0/code", "one_of", ["blocking_findings", "self_review_forbidden", "same_family_review"]]
+        ]
+      }
+    },
+    {
+      "id": "ship-observe-refused",
+      "op": "ship_check",
+      "input": {
+        "policy_result": {
+          "ok": true,
+          "mode": "observe",
+          "base_ref": "origin/main",
+          "diff_ref": "HEAD",
+          "protected_paths": ["WORKFLOW.md"],
+          "product_plan_max_tokens": 6000,
+          "violations": []
+        },
+        "receipt_result": {
+          "ok": true,
+          "head_sha": "abc1234",
+          "violations": [],
+          "summary": {
+            "issue": "#4209",
+            "pr": "#4210",
+            "title": "Autopilot safety gates",
+            "builder_family": "google",
+            "reviewer_family": "anthropic",
+            "reviewed_sha": "abc1234"
+          }
+        },
+        "ci_green": true
+      },
+      "checks": {
+        "ship-refuses-observe-mode": [
+          ["result", "/ok", "=", false],
+          ["result", "/decision", "=", "inbox_only"],
+          ["result", "/code", "=", "observe_mode_inbox_only"],
+          ["result", "/inbox_card", "contains", "[SHIP]"],
+          ["result", "/inbox_card", "contains", "abc1234"]
+        ]
+      }
+    },
+    {
+      "id": "ship-auto-ci-not-green",
+      "op": "ship_check",
+      "input": {
+        "policy_result": {
+          "ok": true,
+          "mode": "auto",
+          "base_ref": "origin/main",
+          "diff_ref": "HEAD",
+          "protected_paths": ["WORKFLOW.md"],
+          "product_plan_max_tokens": 6000,
+          "violations": []
+        },
+        "receipt_result": {
+          "ok": true,
+          "head_sha": "abc1234",
+          "violations": []
+        },
+        "ci_green": false
+      },
+      "checks": {
+        "ship-auto-requires-all-gates": [
+          ["result", "/ok", "=", false],
+          ["result", "/decision", "=", "blocked"],
+          ["result", "/code", "=", "gate_failed"],
+          ["result", "/violations/0/code", "=", "ci_not_green"]
+        ]
+      }
+    },
+    {
+      "id": "ship-auto-approved",
+      "op": "ship_check",
+      "input": {
+        "policy_result": {
+          "ok": true,
+          "mode": "auto",
+          "base_ref": "origin/main",
+          "diff_ref": "HEAD",
+          "protected_paths": ["WORKFLOW.md"],
+          "product_plan_max_tokens": 6000,
+          "violations": []
+        },
+        "receipt_result": {
+          "ok": true,
+          "head_sha": "abc1234",
+          "violations": []
+        },
+        "ci_green": true
+      },
+      "checks": {
+        "ship-auto-requires-all-gates": [
+          ["result", "/ok", "=", true],
+          ["result", "/decision", "=", "ship"],
+          ["result", "/code", "=", "ship_approved"],
+          ["result", "/violations", "count", 0]
+        ]
+      }
+    }
+  ]
+}

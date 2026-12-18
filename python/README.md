@@ -59,7 +59,7 @@
 - [**Usage guide**](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md) — From install to pull request in five steps.
 - [**Prompting guide**](https://github.com/promptdriven/pdd/blob/main/docs/PROMPTING.md) — Real examples of prompts, `.prompt.svg` cards, and Stories.
 - [**CLI reference**](https://github.com/promptdriven/pdd/blob/main/docs/cli.md) — Everyday commands and complete reference.
-- [**Autopilot**](https://github.com/promptdriven/pdd/blob/main/docs/AUTOPILOT.md) — Skills-only `/autopilot` with native subagents, optional `pdd install herdr`, and `pdd metrics`.
+- [**Autopilot**](https://github.com/promptdriven/pdd/blob/main/docs/AUTOPILOT.md) — `/autopilot` with headless native subagents, offline safety gates (`pdd autopilot check-policy|verify-receipt|ship-check`), optional isolated Herdr cockpit (`pdd install herdr`), and `pdd metrics`.
 - [**Troubleshooting**](https://github.com/promptdriven/pdd/blob/main/docs/TROUBLESHOOTING.md) — Run `pdd doctor`, then find your fix.
 - [**Contributing**](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md) — Build, test, and open a pull request.
 

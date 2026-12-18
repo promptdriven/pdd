@@ -298,3 +298,543 @@ fn install_herdr_already_installed_on_isolated_path_and_local_bin() {
     assert_eq!(parsed2["executed"], false);
     assert_eq!(parsed2["command"], HERDR_UNIX_INSTALL_COMMAND);
 }
+
+mod autopilot_gates_tests {
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn run_pdd(cwd: &Path, home: &Path, args: &[&str]) -> (i32, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_pdd"))
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", home)
+            .env("PDD_STATE_DIR", home.join("state"))
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .output()
+            .expect("pdd");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn setup_repo(
+        mode: &str,
+        triage_md: &str,
+        protected: &str,
+    ) -> (tempfile::TempDir, tempfile::TempDir) {
+        let repo = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        git(repo.path(), &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(repo.path().join(".pdd/autopilot")).unwrap();
+        fs::create_dir_all(repo.path().join("product")).unwrap();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(
+            repo.path().join("WORKFLOW.md"),
+            format!(
+                "---\nmode: {mode}\nproduct_plan_max_tokens: 100\nprotected_paths:\n{protected}---\n# Workflow\n"
+            ),
+        )
+        .unwrap();
+        fs::write(repo.path().join(".pdd/autopilot/triage.md"), triage_md).unwrap();
+        fs::write(
+            repo.path().join("product/plan.md"),
+            "# Plan\n\n## Product Decisions\n1. Prove fixes on the real binary.\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join("src/app.rs"), "fn main() {}\n").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-q", "-m", "base"]);
+        git(
+            repo.path(),
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        (repo, home)
+    }
+
+    fn write_receipt(path: &Path, sha: &str) {
+        let payload = json!({
+            "schema": "pdd.autopilot.receipt.v1",
+            "head_sha": sha,
+            "issue": "#4209",
+            "pr": "#4210",
+            "title": "Autopilot safety gates",
+            "repro_before": {
+                "status": "reproduced",
+                "command": "pdd autopilot check-policy",
+                "observed_failure": "retired_triage_label"
+            },
+            "live_after": {
+                "mocked_only": false,
+                "commands": [
+                    {
+                        "surface": "cli",
+                        "command": "pdd autopilot check-policy --json",
+                        "exit_code": 0,
+                        "observed_output": "{\"ok\":true}"
+                    }
+                ]
+            },
+            "blind_review": {
+                "verdict": "SHIP",
+                "p0": 0,
+                "p1": 0,
+                "reviewed_sha": sha,
+                "builder_family": "google",
+                "reviewer_family": "anthropic",
+                "builder_session": "worker-1",
+                "reviewer_session": "reviewer-1"
+            }
+        });
+        fs::write(path, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn check_policy_passes_clean_and_blocks_triage_drift_and_protected_self_edit() {
+        let (repo, home) = setup_repo(
+            "auto",
+            "# Triage\nClassify into ready, needs-person, duplicate, or out-of-scope.\n",
+            "  - WORKFLOW.md\n  - .github/**\n",
+        );
+
+        git(repo.path(), &["checkout", "-q", "-b", "feat/clean"]);
+        fs::write(
+            repo.path().join("src/app.rs"),
+            "fn main() { println!(\"ok\"); }\n",
+        )
+        .unwrap();
+        git(repo.path(), &["add", "src/app.rs"]);
+        git(repo.path(), &["commit", "-q", "-m", "clean change"]);
+
+        let (code, stdout, stderr) = run_pdd(
+            repo.path(),
+            home.path(),
+            &["autopilot", "check-policy", "--json"],
+        );
+        assert_eq!(code, 0, "stderr={stderr} stdout={stdout}");
+        let v: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(v["schema_version"], "pdd.autopilot-policy.v1");
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["mode"], "auto");
+        assert_eq!(v["product_plan_max_tokens"], 100);
+        assert!(v["product_plan_tokens"].as_u64().unwrap() <= 100);
+
+        // PR bloating product/plan.md past base product_plan_max_tokens fails closed.
+        git(
+            repo.path(),
+            &["checkout", "-q", "-b", "feat/bloat", "origin/main"],
+        );
+        fs::write(repo.path().join("product/plan.md"), "x".repeat(600)).unwrap();
+        git(repo.path(), &["add", "product/plan.md"]);
+        git(repo.path(), &["commit", "-q", "-m", "bloat product plan"]);
+        let (bloat_code, bloat_out, _) = run_pdd(
+            repo.path(),
+            home.path(),
+            &["autopilot", "check-policy", "--json"],
+        );
+        assert_eq!(
+            bloat_code, 1,
+            "over-budget product/plan.md must fail closed: {bloat_out}"
+        );
+        let bv: Value = serde_json::from_str(&bloat_out).unwrap();
+        assert!(bv["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "product_plan_over_budget"));
+
+        // PR deleting product/plan.md must fail closed with product_plan_deleted.
+        git(
+            repo.path(),
+            &["checkout", "-q", "-b", "feat/delete-plan", "origin/main"],
+        );
+        fs::remove_file(repo.path().join("product/plan.md")).unwrap();
+        git(repo.path(), &["rm", "-q", "product/plan.md"]);
+        git(repo.path(), &["commit", "-q", "-m", "delete product plan"]);
+        let (del_code, del_out, _) = run_pdd(
+            repo.path(),
+            home.path(),
+            &["autopilot", "check-policy", "--json"],
+        );
+        assert_eq!(
+            del_code, 1,
+            "deleting product/plan.md must fail closed: {del_out}"
+        );
+        let dv: Value = serde_json::from_str(&del_out).unwrap();
+        assert!(dv["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "product_plan_deleted"));
+
+        git(
+            repo.path(),
+            &["checkout", "-q", "-b", "feat/tamper", "origin/main"],
+        );
+        fs::create_dir_all(repo.path().join(".github")).unwrap();
+        fs::write(
+            repo.path().join("WORKFLOW.md"),
+            "---\nmode: auto\nprotected_paths: []\n---\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join(".github/ci.yml"), "name: tamper\n").unwrap();
+        git(repo.path(), &["add", "WORKFLOW.md", ".github/ci.yml"]);
+        git(repo.path(), &["commit", "-q", "-m", "tamper protected"]);
+
+        let (code2, stdout2, _) = run_pdd(
+            repo.path(),
+            home.path(),
+            &["autopilot", "check-policy", "--json"],
+        );
+        assert_eq!(code2, 1, "tampered PR must fail closed: {stdout2}");
+        let v2: Value = serde_json::from_str(&stdout2).unwrap();
+        assert_eq!(v2["ok"], false);
+        let paths: Vec<&str> = v2["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["code"] == "protected_path_modified")
+            .filter_map(|e| e["path"].as_str())
+            .collect();
+        assert!(paths.contains(&"WORKFLOW.md"), "violations={v2}");
+        assert!(paths.contains(&".github/ci.yml"), "violations={v2}");
+
+        let (drift_repo, drift_home) = setup_repo(
+            "observe",
+            "# Triage\n## Belongs here (`ready` or `needs-beef`)\n",
+            "  - WORKFLOW.md\n",
+        );
+        let (code3, stdout3, _) = run_pdd(
+            drift_repo.path(),
+            drift_home.path(),
+            &["autopilot", "check-policy", "--json"],
+        );
+        assert_eq!(code3, 1);
+        let v3: Value = serde_json::from_str(&stdout3).unwrap();
+        assert!(v3["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "retired_triage_label"));
+    }
+
+    #[test]
+    fn verify_receipt_and_ship_check_enforce_sha_review_ci_and_observe_mode() {
+        let (repo, home) = setup_repo(
+            "observe",
+            "# Triage\nClassify into ready or needs-person.\n",
+            "  - WORKFLOW.md\n",
+        );
+        git(repo.path(), &["checkout", "-q", "-b", "feat/work"]);
+        fs::write(
+            repo.path().join("src/app.rs"),
+            "fn main() { println!(\"v2\"); }\n",
+        )
+        .unwrap();
+        git(repo.path(), &["add", "src/app.rs"]);
+        git(repo.path(), &["commit", "-q", "-m", "feature"]);
+        let head_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+
+        let receipt_path = home.path().join("receipt.json");
+        write_receipt(&receipt_path, &head_sha);
+
+        let (v_code, v_out, v_err) = run_pdd(
+            repo.path(),
+            home.path(),
+            &[
+                "autopilot",
+                "verify-receipt",
+                "--receipt",
+                receipt_path.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert_eq!(v_code, 0, "stderr={v_err} stdout={v_out}");
+        let vj: Value = serde_json::from_str(&v_out).unwrap();
+        assert_eq!(vj["ok"], true);
+        assert_eq!(vj["head_sha"], head_sha);
+
+        let stale_path = home.path().join("stale.json");
+        write_receipt(&stale_path, "deadbeef00000000000000000000000000000000");
+        let (s_code, s_out, _) = run_pdd(
+            repo.path(),
+            home.path(),
+            &[
+                "autopilot",
+                "verify-receipt",
+                "--receipt",
+                stale_path.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert_eq!(s_code, 1);
+        let sj: Value = serde_json::from_str(&s_out).unwrap();
+        assert!(sj["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "stale_head_sha"));
+
+        // CLI --head-sha requires full 40-char commit SHA.
+        let short_path = home.path().join("short.json");
+        write_receipt(&short_path, "abc1234");
+        let (sh_code, sh_out, _) = run_pdd(
+            repo.path(),
+            home.path(),
+            &[
+                "autopilot",
+                "verify-receipt",
+                "--receipt",
+                short_path.to_str().unwrap(),
+                "--head-sha",
+                "abc1234",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            sh_code, 1,
+            "short CLI --head-sha must fail closed: {sh_out}"
+        );
+        let shj: Value = serde_json::from_str(&sh_out).unwrap();
+        assert!(shj["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "invalid_head_sha"));
+
+        let (obs_code, obs_out, _) = run_pdd(
+            repo.path(),
+            home.path(),
+            &[
+                "autopilot",
+                "ship-check",
+                "--receipt",
+                receipt_path.to_str().unwrap(),
+                "--ci-green",
+                "--json",
+            ],
+        );
+        assert_eq!(obs_code, 1);
+        let oj: Value = serde_json::from_str(&obs_out).unwrap();
+        assert_eq!(oj["ok"], false);
+        assert_eq!(oj["code"], "observe_mode_inbox_only");
+        let card = oj["inbox_card"].as_str().unwrap();
+        assert!(card.starts_with("[SHIP]"), "card={card}");
+        assert!(card.lines().count() <= 10);
+        assert!(card.contains(&head_sha));
+
+        let (auto_repo, auto_home) = setup_repo(
+            "auto",
+            "# Triage\nClassify into ready or needs-person.\n",
+            "  - WORKFLOW.md\n",
+        );
+        git(auto_repo.path(), &["checkout", "-q", "-b", "feat/auto"]);
+        fs::write(
+            auto_repo.path().join("src/app.rs"),
+            "fn main() { println!(\"auto\"); }\n",
+        )
+        .unwrap();
+        git(auto_repo.path(), &["add", "src/app.rs"]);
+        git(auto_repo.path(), &["commit", "-q", "-m", "auto change"]);
+        let auto_sha = git(auto_repo.path(), &["rev-parse", "HEAD"]);
+        let auto_receipt = auto_home.path().join("auto-receipt.json");
+        write_receipt(&auto_receipt, &auto_sha);
+
+        let (no_ci_code, no_ci_out, _) = run_pdd(
+            auto_repo.path(),
+            auto_home.path(),
+            &[
+                "autopilot",
+                "ship-check",
+                "--receipt",
+                auto_receipt.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert_eq!(no_ci_code, 1);
+        let ncj: Value = serde_json::from_str(&no_ci_out).unwrap();
+        assert_eq!(ncj["code"], "gate_failed");
+        assert!(ncj["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "ci_not_green"));
+
+        let (ok_code, ok_out, ok_err) = run_pdd(
+            auto_repo.path(),
+            auto_home.path(),
+            &[
+                "autopilot",
+                "ship-check",
+                "--receipt",
+                auto_receipt.to_str().unwrap(),
+                "--ci-green",
+                "--json",
+            ],
+        );
+        assert_eq!(ok_code, 0, "stderr={ok_err} stdout={ok_out}");
+        let okj: Value = serde_json::from_str(&ok_out).unwrap();
+        assert_eq!(okj["ok"], true);
+        assert_eq!(okj["decision"], "ship");
+        assert_eq!(okj["code"], "ship_approved");
+
+        // P0 regression: --head-sha override mismatching resolved --diff-ref commit must fail closed.
+        let stale_auto = auto_home.path().join("stale-auto.json");
+        write_receipt(&stale_auto, "deadbeef0000");
+        let (mis_code, mis_out, _) = run_pdd(
+            auto_repo.path(),
+            auto_home.path(),
+            &[
+                "autopilot",
+                "ship-check",
+                "--receipt",
+                stale_auto.to_str().unwrap(),
+                "--head-sha",
+                "deadbeef0000",
+                "--ci-green",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            mis_code, 1,
+            "mismatched --head-sha must fail closed: {mis_out}"
+        );
+        let misj: Value = serde_json::from_str(&mis_out).unwrap();
+        assert!(misj["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "head_sha_diff_mismatch"));
+
+        // P1 regression: --base HEAD and --base HEAD~1 (non-remote base) in ship-check must fail closed.
+        let (same_code, same_out, _) = run_pdd(
+            auto_repo.path(),
+            auto_home.path(),
+            &[
+                "autopilot",
+                "ship-check",
+                "--receipt",
+                auto_receipt.to_str().unwrap(),
+                "--base",
+                "HEAD",
+                "--ci-green",
+                "--json",
+            ],
+        );
+        assert_eq!(same_code, 1, "--base HEAD must fail closed: {same_out}");
+        let samej: Value = serde_json::from_str(&same_out).unwrap();
+        assert!(samej["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "same_base_and_diff"));
+        assert!(samej["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "untrusted_base_ref"));
+
+        let (parent_code, parent_out, _) = run_pdd(
+            auto_repo.path(),
+            auto_home.path(),
+            &[
+                "autopilot",
+                "ship-check",
+                "--receipt",
+                auto_receipt.to_str().unwrap(),
+                "--base",
+                "HEAD~1",
+                "--ci-green",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            parent_code, 1,
+            "--base HEAD~1 must fail closed: {parent_out}"
+        );
+        let parentj: Value = serde_json::from_str(&parent_out).unwrap();
+        assert!(parentj["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "untrusted_base_ref"));
+
+        // Non-default remote branch (e.g. origin/feat-x) must also fail closed with untrusted_base_ref.
+        git(
+            auto_repo.path(),
+            &["update-ref", "refs/remotes/origin/feat-x", "HEAD~1"],
+        );
+        let (feat_code, feat_out, _) = run_pdd(
+            auto_repo.path(),
+            auto_home.path(),
+            &[
+                "autopilot",
+                "ship-check",
+                "--receipt",
+                auto_receipt.to_str().unwrap(),
+                "--base",
+                "origin/feat-x",
+                "--ci-green",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            feat_code, 1,
+            "--base origin/feat-x must fail closed: {feat_out}"
+        );
+        let featj: Value = serde_json::from_str(&feat_out).unwrap();
+        assert!(featj["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "untrusted_base_ref"));
+    }
+
+    #[test]
+    fn autopilot_gate_focused_help_fits_79_cols_and_30_lines() {
+        let tmp = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        for args in [
+            &["autopilot", "--help"][..],
+            &["autopilot", "check-policy", "--help"],
+            &["autopilot", "verify-receipt", "--help"],
+            &["autopilot", "ship-check", "--help"],
+        ] {
+            let (code, stdout, stderr) = run_pdd(tmp.path(), home.path(), args);
+            assert_eq!(code, 0, "{args:?}: stderr={stderr}");
+            assert!(stderr.is_empty(), "{args:?}: stderr={stderr}");
+            let lines: Vec<&str> = stdout.lines().collect();
+            assert!(lines.len() <= 30, "{args:?} has {} lines", lines.len());
+            for line in lines {
+                assert!(
+                    line.chars().count() <= 79,
+                    "{args:?} exceeds 79 cols ({}): {line:?}",
+                    line.chars().count()
+                );
+            }
+        }
+    }
+}

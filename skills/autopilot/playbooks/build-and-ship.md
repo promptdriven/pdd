@@ -1,25 +1,25 @@
-# Build, babysit, and ship
+# Build, verify, and ship
 
-Run a rolling window of single-issue Owners off `origin/<base>`, babysit CI, and land verified PRs safely.
+Run continuous rolling single-issue Owners in isolated worktrees off `origin/<base>`, enforce product-plan-first features, pre-code challenge, and repro-first live proof, emit structured receipts, and ship only through deterministic safety gates.
 
 ## 1. Profile & runner selection (`setup`)
 
-To customize defaults, write `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTOPILOT_PROFILE`) with `mode` (`observe` | `auto`), `cli` (`agy` | `claude` | `codex` | `gemini`), `runner` (`subagents` | `herdr` | `exec`), `reviewer_cli` (a different model family for cross-family blind review), and `state_root`. Never wait on interactive setup when no profile exists — use safe defaults (`mode: observe`, `runner: subagents`).
+Customize defaults in `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTOPILOT_PROFILE`): `mode` (`observe` | `auto`), `cli` (`agy` | `claude` | `codex` | `gemini`), `runner` (`subagents` | `exec` | `herdr`), `reviewer_cli` (different model family), and `state_root`. Missing profile defaults safely to `mode: observe`, `runner: subagents`.
 
-- **Default (`subagents`):** Works Day-0 inside Antigravity, Claude Code, Codex, and Gemini with zero extra setup.
-- **Herdr Mission-Control auto-upgrade (`herdr`):** When `herdr` is installed on `PATH` (especially inside an active Herdr session, or when `runner: herdr` is set in profile), automatically run in **Herdr Mission-Control mode**. Optional 1-line install: `pdd install herdr`.
+- **Default (`subagents` / `exec`):** Structured headless workers with zero extra installs. Each worker writes a JSON exit receipt (`$RUN/receipt-issue-<N>.json`, schema `pdd.autopilot.receipt.v1`) when done.
+- **Optional isolated Herdr cockpit (`--cockpit` or `runner: herdr`):** Install once with `pdd install herdr`. Strictly isolate every Autopilot run inside `--session pdd-autopilot-<repo>` with `--no-focus` so it never hijacks your active terminal:
+  - Create worktree/pane: `herdr --session pdd-autopilot-<repo> worktree create --cwd <repo> --branch pdd/issue-<N>-<slug> --base origin/<base> --path ../wt-<repo>-issue-<N> --no-focus`
+  - Dispatch task: `herdr --session pdd-autopilot-<repo> agent prompt <agent-id> "<prompt>"`
+  - Inspect / wait: `herdr --session pdd-autopilot-<repo> agent list`, `herdr --session pdd-autopilot-<repo> agent get <agent-id>`, or `herdr --session pdd-autopilot-<repo> agent wait <agent-id> --until done --until blocked --timeout <ms>` (never poll `herdr workspace list` for `agent_status`).
+  - **Completion truth:** Always confirm completion via the worker's structured JSON exit receipt on disk (`pdd.autopilot.receipt.v1`), never flaky TUI idle state alone.
 
-## 2. Rolling window, Herdr Mission-Control & continuous loop
+## 2. Continuous rolling flow
 
-- Start a unit from `$RUN/units.tsv` only when its `blocked_by` parents are merged and no active unit overlaps its file fence. With `max_concurrent: auto` (default), run up to `min(16, independent_lanes, machine_budget)` parallel workers.
-- Before spawning a worker, verify host headroom (at least 10 GB / 15% free disk, 20% free RAM, load average `<=` CPU cores). If disk is tight, run worktree cleanup first.
-- Serialize heavy builds or full test suites with 1–2 lock directories under `$state_root/heavy-slot-<i/>`.
-- If a provider account is rate-limited (`pdd accounts`), fall back to another ready provider while preserving `worker_family != reviewer_family`. If no different-family reviewer is available, stop at `merge-ready` (`same-family`).
-- **Spawning & monitoring by runner:**
-  - **`subagents`:** Launch each Owner and blind Reviewer as a native subagent in its isolated worktree.
-  - **`herdr` (Mission-Control):** Create one named Herdr workspace/pane per Owner (`herdr workspace create` / `herdr pane run`) inside `../wt-<repo>-issue-<N>` running the chosen CLI (`pdd agy`, `pdd codex`, `pdd claude`, etc.) so the person can watch workers live, mix CLI families, isolate crashes, and jump in to steer directly. Launch each cross-family blind Reviewer in its own Herdr pane (or `exec` subprocess) using a different model family. Monitor completion via `herdr workspace list` (`agent_status: done|working`) and `herdr pane read <pane>` — never blind sleep loops.
-  - **`exec`:** Launch headless CLI subprocesses (`claude -p`, `codex exec`) and wait synchronously on child PIDs.
-- **Continuous autonomous loop (wakeup trigger):** Do not stall forever at the `>` prompt after a batch finishes or while lanes wait on CI/review. Use the host agent's native recurring schedule (e.g. `/schedule` or cron wakeup every 15 minutes, or on PR merge) to re-enter Step 0: `git fetch origin <base>`, refresh open PR fences, reclaim merged worktrees, and dispatch any newly unblocked lanes automatically.
+- Launch `ready` units continuously in isolated worktrees without artificial `max_issues` stops (`max_concurrent: auto` scales up to host headroom; an explicit integer `1..16` in `WORKFLOW.md` caps active workers). Check host headroom before spawning (`>= 10 GB` / `15%` free disk, `20%` free RAM, load `<=` CPU cores); run worktree cleanup if disk is tight.
+- Serialize heavy builds/suites with 1–2 lock dirs under `$state_root/heavy-slot-<i/>`.
+- Let `pdd accounts` handle provider quota and rotation silently (no custom quota math) while keeping `builder_family != reviewer_family`. If no different-family reviewer is available, stop at `merge-ready` (`same-family`, never auto-merge).
+- If two PRs touch the same file, rebase before the first push or merge `origin/<base>` after a PR is open (never force-push an open PR) and re-run live proof + blind review on the new `<head_sha>`.
+- Use native recurring wakeups (`/schedule` or 15-minute cron) to re-enter Step 0, clean merged worktrees, and launch newly unblocked issues automatically.
 
 ## 3. Owner lifecycle (1 issue = 1 worktree = 1 PR)
 
@@ -28,35 +28,46 @@ To customize defaults, write `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTO
    git fetch origin <base>
    git worktree add --no-track ../wt-<repo>-issue-<N> -b pdd/issue-<N>-<slug> origin/<base>
    ```
-   Never omit `--no-track` so bare `git push` can never push to `<base>`.
-2. **Code Space policy** (precedence: explicit person instruction → trusted `WORKFLOW.md` `code_space` → default `on_demand`):
-   - `on_demand` *(default — honors `/pdd` Step 3 human approval gate)*: Pure code bugs (prompt already right), non-product `small-change`, and plain repos go straight to Code Space. For features and prompt/behavior changes, stay in Prompt Space (`prompts/`, `user_stories/`, `.ui.svg`, `tests/*.json`, `product/{map,plan,architecture}.md`), run `pdd draw && pdd draw --check`, scoped `pdd lint`, `pdd test` (`--jit` with plain `pdd test` fallback on exit `2`/`5`), and a live Prompt Interpreter run (`--cli`, `--serve`, `--page`, or direct `pdd <PROMPT.md>`), open a Prompt-Space PR with `Refs #<N>` (never `Closes #<N>`), and pause for human approval before Code Space.
-   - `auto` *(explicit operator opt-in in trusted `WORKFLOW.md` only)*: Pure code bugs or unowned files go straight to Code Space; settled features/prompt bugs prove Prompt Space first, then implement Code Space in the same PR; new product surfaces or breaking contracts still stop after Prompt Space with a `gates.md` note.
-   - `always` *(explicit operator opt-in)*: Complete Prompt Space → Code Space in one PR unless blocked by a real product/security fork.
-   - On hybrid repos, always use a full checkout (never sparse-checkout out code targets linked by prompts).
-3. **Ownership & regressions:** Check file ownership via `pdd owner <path>` or top-of-file owner lines. For `regression: true` units, read `prior_prs` first and explain why the earlier fix failed; park after 2+ failed fixes on the same subsystem for an architecture review.
-4. **Live Proof (BEFORE → AFTER):** Exercise the real built user surface (CLI binary, loopback HTTP server, real UI screen, or live Prompt Interpreter) in an isolated `HOME`/`TMPDIR` on `origin/<base>` vs. this branch, saving receipts under `$RUN/live-issue-<N>-{before,after}/out.txt`. Never substitute unit mocks for live proof; if live proof requires production credentials or paid external APIs, record it honestly under `Not proved:`.
-5. **Deliberate-Break Probe & cleanup:** Temporarily revert the fix (keep the new test), verify the test fails for the real defect, restore and verify pass, try an adversarial edge input, and delete any dead code or stray debug prints.
-6. **Commit, restack, push, open PR:** Stage only fenced files by name (never `git add -A`), rebase onto `origin/<base>` before the first push, re-verify, and open one PR with:
-   ```markdown
-   Closes #<N>   (or Refs #<N> for Prompt-Space-only PRs)
-
-   <2-3 sentences: what changed and why>
-
-   - **Prompt Space:** <changed prompts/Stories, "none (pure code bug)", or "plain repo">
-   - **Break-It:** <probe and result>
-   - **Live Proof:** <surface, command, BEFORE -> AFTER; or "none (<reason>)">
-   - **Blind Review:** pending at <short_sha>
-   - **Not proved:** <exact gaps, or "nothing known">
+   Never omit `--no-track` so bare `git push` can never push to `<base>`. Never print/commit secrets or force-push open PRs.
+2. **Pre-Code Challenge & Repro-First (BEFORE editing implementation code):**
+   - Verify on live `origin/<base>` that the issue is not already fixed or obsolete.
+   - Challenge the proposed UX/API against `origin/<base>:product/plan.md` (`## Product Decisions`). If a cleaner folded design exists (or a real product fork appears), stop before coding and drop a `<= 10`-line `[DESIGN]` card in `$STATE/inbox.md` + `$STATE/inbox.jsonl`.
+   - **Reproduce live first:** Run the failing command, HTTP call, or UI flow on `origin/<base>` in an isolated `HOME`/`TMPDIR` and save the observed failure to `$RUN/live-issue-<N>-before.txt`. (For net-new features or tasks requiring real external credentials, record explicit `new_feature` or `credential_escalation` with `[ESCALATE]` inbox card.)
+3. **Product Plan First → Prompt Space → Code Space (PDD repos):**
+   - **New features always update the living product plan (`product/plan.md`) first** (high-level "what", not implementation "how", staying strictly within `product_plan_max_tokens`), then update Prompt Space (`prompts/`, `user_stories/`), then Code Space.
+   - Check file ownership (`pdd owner <path>` or `Prompt:` headers). Code Space precedence: explicit person instruction → trusted `origin/<base>:WORKFLOW.md` `code_space` → default `on_demand`. Under `on_demand`, pure code bugs, `small-change`, and plain repos go straight to Code Space; features and prompt changes open a Prompt-Space PR (`Refs #<N>`) proved with `pdd draw --check`, `pdd lint`, `pdd test`, and a live Prompt Interpreter run, then pause for human approval. Under `auto`, settled bugs/features prove Prompt Space first then implement Code Space in one PR, while new product surfaces or breaking contracts stop after Prompt Space with a `[DESIGN]` card. Under `always`, complete Product Plan → Prompt Space → Code Space unless blocked by a real product/security fork. On hybrid repos, always use a full checkout (never sparse-checkout out code targets linked by prompts).
+4. **Live Proof AFTER & Deliberate-Break Probe:** Run the real built binary / loopback server / UI screen on this branch, save `$RUN/live-issue-<N>-after.txt` (never mocked-only proof), temporarily break the fix to confirm tests fail for the real defect, restore, and remove dead code.
+5. **Commit, restack, push, open PR & write receipt:** Stage only fenced files by name (never `git add -A`), rebase onto `origin/<base>` before first push, re-verify, open 1 PR with `Closes #<N>` (or `Refs #<N>`), `Prompt Space:`, `Break-It:`, `Live Proof:`, `Blind Review:`, and `Not proved:`, and write `$RUN/receipt-issue-<N>.json`:
+   ```json
+   {
+     "schema": "pdd.autopilot.receipt.v1",
+     "head_sha": "<40-char-head-sha>",
+     "issue": "#<N>",
+     "pr": "#<PR>",
+     "title": "<short PR title>",
+     "repro_before": { "status": "reproduced", "command": "<cmd>", "observed_failure": "<output>" },
+     "live_after": {
+       "mocked_only": false,
+       "commands": [{ "surface": "cli", "command": "<cmd>", "exit_code": 0, "observed_output": "<output>" }]
+     },
+     "blind_review": {
+       "verdict": "SHIP", "p0": 0, "p1": 0, "reviewed_sha": "<40-char-head-sha>",
+       "builder_family": "<family>", "reviewer_family": "<different-family>",
+       "builder_session": "<id>", "reviewer_session": "<different-id>"
+     }
+   }
    ```
+   (`repro_before.status` may also be `"new_feature"` or `"credential_escalation"` with `"reason": "<why>"`.)
 
-## 4. Babysit CI & ship safely
+## 4. Safety gates, Founder Inbox & shipping
 
-- **Babysit:** Watch PR checks (`gh pr checks`). After a PR is open, update from base with `git merge origin/<base>` (never force-push). Fix real PR failures; report pre-existing base flakes honestly.
-- **Shipping gate:** Only the Lead may merge, and ONLY when:
-  1. Trusted `WORKFLOW.md` AND personal profile both set `mode: auto`.
-  2. Latest review swarm returned `VERDICT: SHIP` from a **different model family** on the exact `<head_sha>`.
-  3. Zero touched files match `protected_paths`, and the issue is not operator-marked.
-  4. All required CI checks are green on `<head_sha>`.
-- Merge with `gh pr merge <PR> --squash --match-head-commit <head_sha>` (or `--auto` if merge queue is enabled). In `mode: observe`, leave the PR merge-ready with full receipts for the person.
+1. **Gate 1 — Policy, Product-Plan Budget & Protected Paths:** `pdd autopilot check-policy --base origin/<base> --diff-ref <head_sha> --json`. Fails closed on base schema drift, `product/plan.md` exceeding `product_plan_max_tokens`, or any edit matching `origin/<base>` `protected_paths`.
+2. **Gate 2 — Exact-SHA Receipt & Separate Blind Review:** After the blind cross-family reviewer finishes (see [review-and-retro.md](review-and-retro.md)), run `pdd autopilot verify-receipt --receipt "$RUN/receipt-issue-<N>.json" --head-sha <head_sha> --json`.
+3. **Gate 3 — Fail-Closed Ship Decision:** Watch CI (`gh pr checks`) and pass `--ci-green` ONLY once required checks are green on `<head_sha>`:
+   ```sh
+   pdd autopilot ship-check --receipt "$RUN/receipt-issue-<N>.json" --base origin/<base> --diff-ref <head_sha> --ci-green --json
+   ```
+   - In **`mode: observe`**: `ship-check` ALWAYS refuses auto-merge (`observe_mode_inbox_only`) and emits a crisp `<= 10`-line `[SHIP]` card. Append it to `$STATE/inbox.md` and `$STATE/inbox.jsonl` for the human to merge.
+   - In **`mode: auto`** (set in BOTH trusted `origin/<base>:WORKFLOW.md` and personal profile): merge ONLY when `ship-check` exits `0` (`ship_approved`) and the issue is not operator-marked, via `gh pr merge <PR> --squash --match-head-commit <head_sha>` (or `--auto` with merge queue).
+   - **Without `pdd` installed:** Leave verified PRs at `merge-ready` with a `[SHIP]` inbox card and never auto-merge.
 - **Multi-repo runs (`orchestrate`):** One Coordinator manages one Lead per repo (max spawn depth 3: Coordinator → Lead → Owner/Reviewer).
