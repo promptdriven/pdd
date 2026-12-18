@@ -144,6 +144,18 @@ Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native test
 }
 ```
 
+### Common syntax cheat sheet
+
+Form `submit` puts its `fields` map inside `event.value` (keyed by input `name`, or `id` when unnamed; never `event.fields`). Boolean HTML attributes require `""` (never bare `[disabled]` or `[checked]`): use `html_attr` with `=` for an exact check, or `html_exists` with `[attr=""]` paired with an exact check. Bind external services under top-level `simulation` (seed matching `initial_world` keys such as `events: []` and `clock: {"now": "2026-01-01T00:00:00Z"}`; see §4):
+
+```json
+{
+  "simulation": {"clock.now": "clock.now", "mail.send": "port.write(/events)", "svc.get": "fake.prompt(prompts/svc.prompt.md#get)"},
+  "input": {"state": {"$step": "open#/state"}, "event": {"kind": "submit", "target": "item-form", "value": {"title": "Ship"}}},
+  "checks": {"save-disabled": [["html_attr", "button#save", "disabled", "=", ""], ["html_exists", "input#agree[checked=\"\"]"]]}
+}
+```
+
 ## 4. Simulation port bindings and `--live-local`
 
 Omitted `null` pointers auto-fill; run fast offline `pdd lint` to validate every binding key and pointer.

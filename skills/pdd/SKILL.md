@@ -2,7 +2,7 @@
 name: pdd
 description: Prompt-driven development workflow. Use when planning a product, fixing a bug, adding a feature, or making a small non-product change in a repository that uses PDD.
 metadata:
-  pdd-skills: 0.2.4
+  pdd-skills: 0.2.6
 ---
 
 # PDD
@@ -11,12 +11,12 @@ metadata:
 
 ## Step 0 - Orient & mode
 
-1. Run `pdd status --json` (or check `prompts/`, `user_stories/`, `pdd.json`, `AGENTS.md`). On existing repos, suggest `pdd init` once if `has_pdd_block` is `false` (run directly on request or new repos).
+1. Run `pdd status --json` (or inspect `prompts/`, `user_stories/`, `pdd.json`, `AGENTS.md`). Existing repos: suggest `pdd init` (no flags) once if `has_pdd_block` is `false`; run directly if requested/new.
 2. Pick mode in strict order (`product` → `bug` → `feature` → `small-change`):
-   - **`product`** - Multi-part roadmap, `contracts/`, `product/plan.md`, `product/architecture.md` ([product.md](references/product.md)); stay in `## Boundaries`, link `#section`.
-   - **`bug`** - Broken behavior. Reproduce first; fix ideas are clues; stop before changing a public contract or after 3 identical failures.
+   - **`product`** - Multi-part roadmap, `contracts/`, `product/plan.md`, `product/architecture.md` (`product.md`); stay in `## Boundaries`, link `#section`.
+   - **`bug`** - Broken behavior. Repro first; fix ideas are clues; stop before changing public contracts or after 3 identical fails.
    - **`feature`** - New/changed behavior or product code (`src/`, `app/`, `lib/`, `packages/`).
-   - **`small-change`** *(last)* - Non-product paths (docs, CI, config, lockfiles, test upkeep), `0` owned/product files (`pdd status --changed`, `pdd owner`).
+   - **`small-change`** *(last)* - Non-product (docs, CI, config, lockfiles, test upkeep), `0` owned/product files (`pdd status --changed`, `pdd owner`).
 3. **Hybrid:** Bug + Feature → reproduce/fix bug first, then clarify new behavior.
 
 ## Step 1 - Explore & forks
@@ -26,48 +26,46 @@ metadata:
 
 ## Step 2 - Author Prompt Space first (zero code)
 
-- **Prompt Space only:** Zero code (`index.html`, `src/`) pre-approval. Deliver `prompts/*.prompt.md`, `.prompt.svg` (`pdd draw`), `views/*.ui.svg` (UI), `user_stories/*.md`, `tests/<story>.json`.
-- **Bugs:** Fix defect + guard. If prompt is right, state `Defect:`/`Not caught because:`, use Red→Green TDD.
-- **Read guides first:** [prompting.md](references/prompting.md), [stories.md](references/stories.md) (+ [product.md](references/product.md) multi-part, [ui-and-screens.md](references/ui-and-screens.md) UI); **100% Truth** (`// Prompt: <path>` in top 4 KiB).
-- **Wiring & fresh open:** Link runnable sibling `.prompt.md` under `## Dependencies` (reserve `External ports` for outside systems); root UI `render({})` must be interactive & tested with screen click-through.
-- **1-Wave Parallel Authoring:** Spawn subagents for new UI or multi-artifact/part work (skip if 1-file, small bugfix/CLI, or unavailable/disallowed; when skipped, do 1 then prompts→mockups→Stories/tests):
-  1. **Setup & contract** *(always; reuse existing)*: dirs, contracts/plan (multi-part), `product/design.md` (2+ screens); lock paths, ops, ports, errors, `Tag#id`s, `state.*`, rules, values/labels, named criteria.
-  2. **Wave (no mid-run chat):** Exclusive ownership + contract + guide path (workers read it unless in context); spawn together while writing `prompts/*.prompt.md`:
-     - **Story+Tests** *(if needed; from contract)*: `user_stories/*.md`, `tests/<story>.json` (or `test/`/`tests/runtime/`).
-     - **Mockup** *(UI)*: `views/*.ui.svg` next to prompt (`prompts/views/` or `prompts/<part>/views/`) matching contract.
-  3. **Wait & integrate:** Wait after writing prompts (no polling/early lint; on fail/timeout, verify stopped & inspect edits before recovery, else stop), reconcile vs contract, run `pdd draw && pdd lint`.
+- **Prompt Space only:** Zero code (`index.html`, `src/`) pre-approval; deliver `prompts/*.prompt.md`, `.prompt.svg` (`pdd draw`), `views/*.ui.svg` (UI), `user_stories/*.md`, `tests/<story>.json`.
+- **Bugs:** Fix defect + guard. If prompt is right, state `Defect:`/`Not caught because:`, Red→Green TDD.
+- **Read guides first:** `prompting.md`, `stories.md` (+ `product.md` multi-part, `ui-and-screens.md` UI); **100% Truth** (`// Prompt: <path>` in top 4 KiB).
+- **Wiring & fresh open:** Link sibling `.prompt.md` in `## Dependencies` (`External ports` for outside systems only); root UI `render({})` must be interactive & click-through tested.
+- **1-Wave Parallel Authoring:** Spawn subagents for new UI or multi-artifact/screen/part work (skip: 1-file/small bugfix/CLI/unavailable; else 1→prompts→mockups→Stories/tests):
+  1. **Setup & contract** *(1 short turn; reuse existing)*: dirs, contracts/plan, `product/design.md` (2+ screens); lock paths, routes, ops, ports, errors, `Tag#id`s, `state.*`, exact rules, values/labels, named criteria — **end turn** (never fuse contracts + all prompts in 1 turn).
+  2. **Wave (next turn, no mid-run chat):** Exclusive ownership (keep unrelated edits) + contract + guide path (read unless full text in context); in 1 parallel batch (async if supported), **spawn Story+Tests first** (critical path; contract-only, no SVG coords) + UI **Mockup**(s) beside `prompts/*.prompt.md` (never weaken checks/mockups):
+     - **Story+Tests** *(if needed; 1/Story+test JSON if 2+)*: `user_stories/<story>.md`, `tests/<story>.json` (or `test/`/`tests/runtime/`).
+     - **Mockup** *(UI; 1/screen or group if 2+)*: `views/*.ui.svg` beside prompt (`prompts[/<part>]/views/`) matching contract.
+  3. **Wait & integrate:** Wait after prompts (no polling/early lint; on fail/timeout, confirm stopped/isolated & inspect edits before recovery, else stop/report), reconcile vs contract (escalate conflicts), run `pdd lint --fix`.
 
 ## Step 3 - Prove in Prompt Space & approve
 
-No code until checks pass & Code Space approved *(pure code bugs, `small-change`, `"all the way"` if green, or opt-out skip only approval — run applicable checks)*:
+No code until checks pass & Code Space approved *(code bugs, `small-change`, `"all the way"` if green, or opt-out skip approval only; run checks)*:
 
-1. **Draw & lint:** `pdd draw && pdd lint` (`--check`, `--ai`; reuse if unchanged). Lint-only: stop & report unproved. If committing: check `git status`/diff, stage intended files only (never `-A`; pause on mixed edits).
+1. **Draw & lint:** `pdd lint --fix` (`pdd draw --check` verifies; optional `--ai`; reuse if unchanged). Lint-only: stop/report unproved. Commit: `git status` + diff (pause on unrelated/mixed edits), chain `pdd lint --fix && git add <files> && git commit ...` (no commit-only turn; intended files/hunks only, never `-A`).
 2. **Test:** `pdd test --jit [STORY...]` (Node 22.16+); exit `2`/`5` → `pdd test` (never code on failure; `pdd test --read --details`).
 3. **Interpreter** *(private URLs)*: `pdd <PROMPT.md>` (`--cli`, `--serve [PORT]`, `[ARGS...]`/`--page --tab call`, `--page` UI).
-4. **Review & wait:** 30s reader check ([review.md](references/review.md); premise check: pricing/security/multi-party), 1-screen summary, wait.
-- **Two-strike stop:** On 2 service failures (exit `5`, server `4`, unresolved `3`), pause; report cmd, exit, sanitized error (`Not proved`). Repair exit `1`.
+4. **Review & wait:** 30s reader check (`review.md`; premise check: pricing/security/multi-party), 1-screen summary, wait.
+- **Two-strike stop:** On 2 service fails (exit `5`, server `4`, unresolved `3`), pause; report cmd, exit, sanitized error (`Not proved`). Repair exit `1`.
 
 ## Step 4 - Build, prove, verify
 
-Load [verification.md](references/verification.md) first:
+Load `verification.md` first:
 
-- Exercise real surface, update `verify.checks`, cover each Story criterion 1-to-1 natively (Red→Green TDD on bugs).
+- Exercise real surface, update `verify.checks`, cover each Story criterion 1:1 natively (Red→Green TDD on bugs).
 - Run `pdd draw --check`, `pdd lint --diff`, native tests, safe local live checks (ask before creds), **`pdd prove`**.
-- **Independent check:** Trivial pure-code fixes (`pdd prove contrast --base ... --test "<cmd>" --expect ...`) verify in-session; non-trivial: Fresh Verifier + Blind Read-Only Reviewer ([review.md](references/review.md); if disallowed/unavailable, disclose `Not proved`).
+- **Independent check:** Trivial code fixes (`pdd prove contrast --base ... --test "<cmd>" --expect ...`) verify in-session; non-trivial: Fresh Verifier + Blind Read-Only Reviewer (`review.md`; if unavailable, disclose `Not proved`).
 
 ## Rules that never bend
 
 - Expected values come from Story/person — never weaken tests.
-- Approvals happen in chat or GitHub PR review — never invent decisions ([prompting.md §5](references/prompting.md#5-expected-values-approvals-and-merges)).
+- Approvals happen in chat or PR review — never invent decisions ([prompting.md §5](references/prompting.md#5-expected-values-approvals-and-merges)).
 - Deliver **1 PR** (`Through: prompt-pr` exempt). Merge only on explicit human request. Disclose `Not proved:` honestly.
 
-## References (load strictly on demand)
+## References (load on demand)
 
-| Need | File |
-|---|---|
-| Prompting, 100% Truth, headers, ports/CLI, `native-only` | [prompting.md](references/prompting.md) |
-| Stories, scenarios, sim, operators, `--live-local` | [stories.md](references/stories.md) |
-| Multi-part maps, plans, contracts, arch | [product.md](references/product.md) |
-| UI prose, `.ui.svg`, timers, keys, live | [ui-and-screens.md](references/ui-and-screens.md) |
-| Code Space, `pdd prove`, properties, break | [verification.md](references/verification.md) |
-| Reader, `--ai`, premise, brownfield, review | [review.md](references/review.md) |
+- [prompting](references/prompting.md): 100% Truth, headers, ports/CLI, `native-only`
+- [stories](references/stories.md): scenarios, sim, operators, `--live-local`
+- [product](references/product.md): multi-part maps, plans, contracts, arch
+- [ui-and-screens](references/ui-and-screens.md): UI prose, `.ui.svg`, timers, keys, live
+- [verification](references/verification.md): Code Space, `pdd prove`, properties, break
+- [review](references/review.md): reader, `--ai`, premise, brownfield

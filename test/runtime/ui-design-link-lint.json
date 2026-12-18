@@ -1,0 +1,111 @@
+{
+  "entry_path": "prompts/cli/svg-layout.prompt.md",
+  "simulation": {
+    "fs.read": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "prompts/home.prompt.md"},
+          "result": {
+            "text": "# Home\n\n## Appearance\n\n![Home](views/home__main.ui.svg)\n\n## Dependencies\n\nNone.\n",
+            "content": "# Home\n\n## Appearance\n\n![Home](views/home__main.ui.svg)\n\n## Dependencies\n\nNone.\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/views/home__main.ui.svg"},
+          "result": {
+            "text": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 844\" width=\"390\" height=\"844\"></svg>",
+            "content": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 844\" width=\"390\" height=\"844\"></svg>"
+          }
+        },
+        {
+          "args": {"path": "prompts/phone/inbox.prompt.md"},
+          "result": {
+            "text": "# Inbox\n\n## Appearance\n\n![Inbox](views/inbox.ui.svg)\n\n## Dependencies\n\n- [Design](../../product/design.md#palette)\n",
+            "content": "# Inbox\n\n## Appearance\n\n![Inbox](views/inbox.ui.svg)\n\n## Dependencies\n\n- [Design](../../product/design.md#palette)\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/phone/views/inbox.ui.svg"},
+          "result": {
+            "text": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 844\" width=\"390\" height=\"844\"></svg>",
+            "content": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 844\" width=\"390\" height=\"844\"></svg>"
+          }
+        },
+        {
+          "args": {"path": "prompts/billing.prompt.md"},
+          "result": {
+            "text": "# Billing\n\nComputes invoice totals in cents.\n\n## Dependencies\n\nNone.\n",
+            "content": "# Billing\n\nComputes invoice totals in cents.\n\n## Dependencies\n\nNone.\n"
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "missing-design-link",
+      "op": "collect_svg_layout_findings",
+      "input": {
+        "root": "/work",
+        "files": ["product/design.md", "prompts/home.prompt.md", "prompts/views/home__main.ui.svg"],
+        "prompt_paths": ["prompts/home.prompt.md"]
+      },
+      "checks": {
+        "missing-design-link-warns": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "ui-missing-design-link"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/path", "=", "prompts/home.prompt.md"],
+          ["result", "/findings/0/line", "=", 5],
+          ["result", "/drawings_count", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "linked-design-doc",
+      "op": "collect_svg_layout_findings",
+      "input": {
+        "root": "/work",
+        "files": ["product/design.md", "prompts/phone/inbox.prompt.md", "prompts/phone/views/inbox.ui.svg"],
+        "prompt_paths": ["prompts/phone/inbox.prompt.md"]
+      },
+      "checks": {
+        "linked-design-doc-passes": [
+          ["result", "/findings", "=", []],
+          ["result", "/drawings_count", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "non-ui-prompt",
+      "op": "collect_svg_layout_findings",
+      "input": {
+        "root": "/work",
+        "files": ["product/design.md", "prompts/billing.prompt.md"],
+        "prompt_paths": ["prompts/billing.prompt.md"]
+      },
+      "checks": {
+        "non-ui-prompt-passes": [
+          ["result", "/findings", "=", []],
+          ["result", "/drawings_count", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "no-design-doc",
+      "op": "collect_svg_layout_findings",
+      "input": {
+        "root": "/work",
+        "files": ["prompts/home.prompt.md", "prompts/views/home__main.ui.svg"],
+        "prompt_paths": ["prompts/home.prompt.md"]
+      },
+      "checks": {
+        "no-design-doc-passes": [
+          ["result", "/findings", "=", []],
+          ["result", "/drawings_count", "=", 1]
+        ]
+      }
+    }
+  ]
+}
