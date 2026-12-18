@@ -69,6 +69,8 @@ Clara edits a record heading in `contracts/cli.md` and runs `pdd lint --diff mai
 
 A local generated card link in a prompt whose SVG is missing produces a `prompt-card-missing` warning with `run pdd draw` as the fix. Plain `pdd lint` exits `0` when that warning is its only finding. Other broken relative links keep their normal severity. For prompt-card images, lint can find an existing card under `.pdd/cards/` even before it is added to Git.
 
+For resolved non-image relative Markdown links outside fenced code blocks and inline code that carry `#fragment` anchors (excluding `.prompt.md` files and non-dependency links matching `lint.allowed_external_link_prefixes`), lint checks each fragment against the target file's ATX H1-H6 headings using GitHub-style slug, normalized title, collapsed-hyphen, and leading-identifier matching. HTML-only anchors (such as `<a id="...">`) and setext (underlined) headings are not matched as heading selectors. Links under `## Dependencies` to `contracts/` keep their `contract-anchor-missing` error and do not emit a second diagnostic. Every other unresolved Markdown fragment — including ordinary Markdown dependencies such as `docs/guide.md` — produces an `unresolved-markdown-fragment` warning at the 1-based line of the link, naming the link and fragment and stating which anchor forms are supported. This warning runs even when the target file is under 64 KiB or another link to the same file resolves.
+
 For example: if a prompt links `../../contracts/cli.md#missing` on line `22`, lint emits `prompts/cli/demo.prompt.md:22 [contract-anchor-missing]` with `Fix:` and `Rerun: pdd lint`.
 
 ## Loading config, scoping files, and running checks

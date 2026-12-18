@@ -15,6 +15,65 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+fn is_markdown_doc_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") && !lower.ends_with(".prompt.md")
+}
+
+fn has_markdown_anchor<F>(
+    anchor_cache: &mut HashMap<(String, String), bool>,
+    get_prompt_text: &mut F,
+    target_clean: &str,
+    anchor: &str,
+) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let key = (target_clean.to_string(), anchor.to_string());
+    *anchor_cache.entry(key).or_insert_with(|| {
+        // An unreadable file is not an anchor fact.
+        get_prompt_text(target_clean).is_none_or(|text| {
+            MarkdownSections::new(&text)
+                .extract(&[anchor.to_string()], false)
+                .unmatched
+                .is_empty()
+        })
+    })
+}
+
+fn unresolved_fragment_finding(
+    prompt_path: &str,
+    line: usize,
+    raw_target: &str,
+    target_path: &str,
+    anchor: &str,
+    in_dependencies: bool,
+) -> RawFinding {
+    let (prefix, category) = if in_dependencies {
+        ("Dependency", "prompt dependency")
+    } else {
+        ("Relative", "prompt link")
+    };
+    RawFinding::new(
+        prompt_path,
+        line,
+        2,
+        "unresolved-markdown-fragment",
+        category,
+        "warn",
+        format_teaching_detail(
+            &format!(
+                "{prefix} link \"{raw_target}#{anchor}\" names fragment \"#{anchor}\", which does not match any Markdown ATX H1-H6 heading in {target_path}"
+            ),
+            &format!(
+                "Link an existing ATX H1-H6 heading in {target_path} from {prompt_path}:{line} (only ATX `#` heading slugs, normalized titles, collapsed-hyphen forms, and leading identifiers are matched; HTML-only `<a id=\"...\">` anchors and setext headings are not supported), or add the missing heading"
+            ),
+            "pdd lint",
+        ),
+        None,
+    )
+}
+
 fn contract_anchor_finding(
     prompt_path: &str,
     line: usize,
@@ -330,6 +389,38 @@ where
                     || is_contract_doc_path(&target_lower)
                     || is_lintable_story_path(&target_lower))
             {
+                if !link.is_image()
+                    && !link.anchors().is_empty()
+                    && is_markdown_doc_path(&target_lower)
+                    && !matches_external_link_prefix(
+                        link.raw_target(),
+                        target_clean,
+                        allowed_external_link_prefixes,
+                    )
+                    && link.is_canonical()
+                    && file_set.contains(target_clean)
+                    && real_root.is_none_or(|rr| {
+                        find_exact_case_on_disk(rr, target_clean, &mut dir_cache).0
+                    })
+                {
+                    for anchor in link.anchors() {
+                        if !has_markdown_anchor(
+                            &mut anchor_cache,
+                            &mut get_prompt_text,
+                            target_clean,
+                            anchor,
+                        ) {
+                            findings.push(unresolved_fragment_finding(
+                                prompt_path,
+                                link.line(),
+                                link.raw_target(),
+                                target_clean,
+                                anchor,
+                                false,
+                            ));
+                        }
+                    }
+                }
                 continue;
             }
             if !link.in_dependencies()
@@ -437,23 +528,36 @@ where
                 ));
             } else if link.in_dependencies() && is_contract_doc_path(target_clean) {
                 for anchor in link.anchors() {
-                    let key = (target_clean.to_string(), anchor.clone());
-                    let found = *anchor_cache.entry(key).or_insert_with(|| {
-                        // An unreadable contract is not an anchor fact.
-                        get_prompt_text(target_clean).is_none_or(|text| {
-                            MarkdownSections::new(&text)
-                                .extract(std::slice::from_ref(anchor), false)
-                                .unmatched
-                                .is_empty()
-                        })
-                    });
-                    if !found {
+                    if !has_markdown_anchor(
+                        &mut anchor_cache,
+                        &mut get_prompt_text,
+                        target_clean,
+                        anchor,
+                    ) {
                         findings.push(contract_anchor_finding(
                             prompt_path,
                             link.line(),
                             link.raw_target(),
                             target_clean,
                             anchor,
+                        ));
+                    }
+                }
+            } else if !link.is_image() && is_markdown_doc_path(&target_lower) {
+                for anchor in link.anchors() {
+                    if !has_markdown_anchor(
+                        &mut anchor_cache,
+                        &mut get_prompt_text,
+                        target_clean,
+                        anchor,
+                    ) {
+                        findings.push(unresolved_fragment_finding(
+                            prompt_path,
+                            link.line(),
+                            link.raw_target(),
+                            target_clean,
+                            anchor,
+                            link.in_dependencies(),
                         ));
                     }
                 }

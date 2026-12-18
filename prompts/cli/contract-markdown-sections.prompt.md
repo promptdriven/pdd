@@ -7,7 +7,7 @@ Loading full contract files for every prompt wastes the 64 KiB budget, while sli
 **In short**
 - Starts when lint or upload preparation extracts linked `#section` ranges, calculates accounted contract bytes, builds an upload projection, or checks whether a prompt calls contract-section tools.
 - Limits: ATX headings levels 1 to 6 with 0 to 3 leading spaces; up to 40 unloaded headings listed in the size-accounting table of contents; projections kept only when strictly smaller than the full file.
-- When it fails: `extract` lists missed selectors in `unmatched`, and `project_contract` returns empty so the caller keeps the full contract file.
+- When it fails: `extract` lists missed selectors in `unmatched`, and both `accounted_excerpt` and `project_contract` return empty whenever any selector misses so the caller keeps the full file.
 
 ![Inputs, outputs and dependencies of cli/contract-markdown-sections](../../.pdd/cards/cli/contract-markdown-sections.prompt.svg)
 
@@ -35,7 +35,7 @@ Lena links `[SeatLease](../../contracts/accounts.md#seatlease)` from a prompt. T
 
 ## How headings and anchors match
 
-The parser reads ATX headings at levels 1 through 6 with 0 to 3 leading spaces, a space or tab after the opening `#` marks, and optional closing `#` marks. **Headings inside backtick or tilde code fences are always ignored, and each section ends right before the next heading at the same or higher level.**
+The parser reads ATX headings at levels 1 through 6 with 0 to 3 leading spaces, a space or tab after the opening `#` marks, and optional closing `#` marks. HTML-only anchors (such as `<a id="...">`) and setext (underlined) headings are not matched as heading selectors. **Headings inside backtick or tilde code fences are always ignored, and each section ends right before the next heading at the same or higher level.**
 
 Files may start with a UTF-8 BOM and use LF, CRLF, or CR line endings. GitHub-style slugs keep Unicode letters, Unicode numbers, underscores, and hyphens, turn each space or tab into `-`, strip inline formatting, link labels, and HTML entities, and append incrementing numeric suffixes (`-1`, `-2`) for duplicate headings. Selectors are percent-decoded when valid and may start with `#`.
 
@@ -64,9 +64,11 @@ For example: calling `extract` with `selectors: ["seatlease", "missing-anchor"]`
 
 Builds the size-accounted excerpt for a contract path by combining extracted sections with the unloaded-section table of contents. **The unloaded table of contents counts against the 64 KiB cap, so local byte accounting includes it whenever any heading is left out.**
 
+Whenever any selector misses (including when another selector in the same file matches), `accounted_excerpt` returns empty so callers fall back to the full file instead of silently counting a partial excerpt.
+
 The table of contents lists up to `40` unloaded H2 headings (or H2 through H6 headings when the file has no H2 headings), showing each title, its UTF-8 byte length, and the remaining unloaded count if more than `40` exist. When every heading in the contract is loaded, the table of contents note is omitted.
 
-For example: a contract has 45 H2 headings and a prompt links only 2 of them. `accounted_excerpt` lists the first 40 unloaded H2 headings with their byte lengths plus a remaining count of `3`.
+For example: a contract has 45 H2 headings and a prompt links only 2 of them. `accounted_excerpt` lists the first 40 unloaded H2 headings with their byte lengths plus a remaining count of `3`. If a third selector is `#no-such-heading` or an HTML-only `<a id="alias"></a>`, `accounted_excerpt` returns empty.
 
 ### `project_contract`
 

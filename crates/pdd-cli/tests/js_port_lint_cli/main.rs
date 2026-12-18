@@ -1404,6 +1404,7 @@ mod lint_fix;
 mod lint_graph;
 mod runtime_upload_scope;
 mod ui_design_link;
+mod unresolved_md_fragments;
 mod warning_limits;
 
 #[test]

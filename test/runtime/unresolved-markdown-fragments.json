@@ -1,0 +1,173 @@
+{
+  "entry_path": "prompts/cli/repo-hygiene-lint.prompt.md",
+  "initial_world": {
+    "files": {
+      "/r1/docs/guide.md": {
+        "kind": "file",
+        "content": "# Guide\n\n<a id=\"service-boundary\"></a>\n## Service scope\n\nParent text.\n\n### Small section\n\nTwo words.\n"
+      },
+      "/r1/prompts/alias-first.prompt.md": {
+        "kind": "file",
+        "content": "# Alias first\n\n## Dependencies\n\n- [A](../docs/guide.md#service-boundary)\n- [B](../docs/guide.md#small-section)\n"
+      },
+      "/r2/docs/guide.md": {
+        "kind": "file",
+        "content": "# Guide\n\n<a id=\"service-boundary\"></a>\n## Service scope\n\nParent text.\n\n### Small section\n\nTwo words.\n"
+      },
+      "/r2/prompts/child-first.prompt.md": {
+        "kind": "file",
+        "content": "# Child first\n\n## Dependencies\n\n- [B](../docs/guide.md#small-section)\n- [A](../docs/guide.md#service-boundary)\n"
+      },
+      "/r3/docs/guide.md": {
+        "kind": "file",
+        "content": "# Guide\n\n## Service scope\n\nParent text.\n\n### Small section\n\nTwo words.\n"
+      },
+      "/r3/prompts/typo.prompt.md": {
+        "kind": "file",
+        "content": "# Typo\n\n## Dependencies\n\n- [A](../docs/guide.md#no-such-heading)\n- [B](../docs/guide.md#small-section)\n"
+      },
+      "/r4/docs/guide.md": {
+        "kind": "file",
+        "content": "# Guide\n\n## Service scope\n\nParent text.\n\n### Small section\n\nTwo words.\n"
+      },
+      "/r4/prompts/valid.prompt.md": {
+        "kind": "file",
+        "content": "# Valid\n\n## Dependencies\n\n- [A](../docs/guide.md#service-scope)\n- [B](../docs/guide.md#small-section)\n"
+      },
+      "/r4/prompts/whole.prompt.md": {
+        "kind": "file",
+        "content": "# Whole\n\n## Dependencies\n\n- [Guide](../docs/guide.md)\n"
+      },
+      "/r5/contracts/orders.md": {
+        "kind": "file",
+        "content": "# Orders\n\n### Order\n\nOne order.\n"
+      },
+      "/r5/prompts/contract.prompt.md": {
+        "kind": "file",
+        "content": "# Contract\n\n## Dependencies\n\n- [Missing](../contracts/orders.md#missing)\n"
+      }
+    },
+    "peer_calls": []
+  },
+  "simulation": {
+    "fs.read": "kv.get(/files, key=/path)",
+    "git.exec": "port.write(/peer_calls)",
+    "arch-graph.derive_arch_graph": {"action": "port.write", "world_pointer": "/peer_calls", "result_template": null},
+    "story-lint.lint_story": {"action": "port.write", "world_pointer": "/peer_calls", "result_template": null},
+    "scenario-compile.compileScenario": {"action": "port.write", "world_pointer": "/peer_calls", "result_template": null},
+    "svg-layout.collect_svg_layout_findings": {"action": "port.write", "world_pointer": "/peer_calls", "result_template": null},
+    "lint_files.walk": {
+      "action": "fixture.lookup",
+      "cases": [
+        {"args": {"path": "/r1"}, "result": {"paths": ["/r1/docs/guide.md", "/r1/prompts/alias-first.prompt.md"]}},
+        {"args": {"path": "/r2"}, "result": {"paths": ["/r2/docs/guide.md", "/r2/prompts/child-first.prompt.md"]}},
+        {"args": {"path": "/r3"}, "result": {"paths": ["/r3/docs/guide.md", "/r3/prompts/typo.prompt.md"]}},
+        {"args": {"path": "/r4"}, "result": {"paths": ["/r4/docs/guide.md", "/r4/prompts/valid.prompt.md", "/r4/prompts/whole.prompt.md"]}},
+        {"args": {"path": "/r5"}, "result": {"paths": ["/r5/contracts/orders.md", "/r5/prompts/contract.prompt.md"]}}
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "alias-first",
+      "op": "run_offline_lint",
+      "input": {"cwd": "/r1", "targets": [], "no_git": true, "json": true, "metrics": false},
+      "checks": {
+        "html-anchor-before-valid": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "unresolved-markdown-fragment"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/line", "=", 5],
+          ["result", "/findings/0/message", "contains", "#service-boundary"]
+        ]
+      }
+    },
+    {
+      "id": "child-first",
+      "op": "run_offline_lint",
+      "input": {"cwd": "/r2", "targets": [], "no_git": true, "json": true, "metrics": false},
+      "checks": {
+        "valid-before-html-anchor": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "unresolved-markdown-fragment"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/line", "=", 6],
+          ["result", "/findings/0/message", "contains", "#service-boundary"]
+        ]
+      }
+    },
+    {
+      "id": "typo",
+      "op": "run_offline_lint",
+      "input": {"cwd": "/r3", "targets": [], "no_git": true, "json": true, "metrics": false},
+      "checks": {
+        "misspelled-heading": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "unresolved-markdown-fragment"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/line", "=", 5],
+          ["result", "/findings/0/message", "contains", "#no-such-heading"]
+        ]
+      }
+    },
+    {
+      "id": "valid-and-whole",
+      "op": "run_offline_lint",
+      "input": {"cwd": "/r4", "targets": [], "no_git": true, "json": true, "metrics": false},
+      "checks": {
+        "valid-nested-and-whole": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/ok", "=", true],
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "contract-no-dup",
+      "op": "run_offline_lint",
+      "input": {"cwd": "/r5", "targets": [], "no_git": true, "json": true, "metrics": false},
+      "checks": {
+        "contract-anchor-no-duplicate": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "contract-anchor-missing"],
+          ["result", "/findings/0/severity", "=", "error"]
+        ]
+      }
+    },
+    {
+      "id": "partial-excerpt",
+      "entry_path": "prompts/cli/contract-markdown-sections.prompt.md",
+      "op": "accounted_excerpt",
+      "input": {
+        "text": "# Guide\n\n<a id=\"service-boundary\"></a>\n## Service scope\n\nParent text.\n\n### Small section\n\nTwo words.\n",
+        "path": "docs/guide.md",
+        "selectors": ["service-boundary", "small-section"]
+      },
+      "checks": {
+        "partial-excerpt-returns-empty": [
+          ["result", "/excerpt", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "valid-excerpt",
+      "entry_path": "prompts/cli/contract-markdown-sections.prompt.md",
+      "op": "accounted_excerpt",
+      "input": {
+        "text": "# Guide\n\n## Service scope\n\nParent text.\n\n### Small section\n\nTwo words.\n",
+        "path": "docs/guide.md",
+        "selectors": ["service-scope", "small-section"]
+      },
+      "checks": {
+        "partial-excerpt-returns-empty": [
+          ["result", "/excerpt", "exists"],
+          ["result", "/excerpt", "contains", "Service scope"]
+        ]
+      }
+    }
+  ]
+}
