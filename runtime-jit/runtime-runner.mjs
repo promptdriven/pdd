@@ -3,12 +3,13 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
 import fs, {
-  closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync,
-  renameSync, rmSync, statSync, unlinkSync, writeFileSync,
+  closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
+  openSync, readFileSync, readSync, readlinkSync, realpathSync, renameSync, rmSync, statSync,
+  unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse as parsePath, posix, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { Transform } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
@@ -460,6 +461,218 @@ function parseProductDocsSimple(input) {
   }
   const product = { name: title, parts, boundaries: [], journeys: [], runs: [], hasMap: Boolean(mapText), hasPlan: Boolean(planText) };
   return { product, ...product };
+}
+
+function cleanMarkdownCell(value) {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('`') && trimmed.endsWith('`')) {
+    const inner = trimmed.slice(1, -1);
+    if (!inner.includes('`')) return inner.trim();
+  }
+  return trimmed;
+}
+
+function splitMarkdownTableCells(line) {
+  const text = line.trim();
+  const cells = [''];
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch !== '|') {
+      cells[cells.length - 1] += ch;
+      continue;
+    }
+    const last = cells[cells.length - 1];
+    let backslashes = 0;
+    for (let j = last.length - 1; j >= 0 && last[j] === '\\'; j -= 1) backslashes += 1;
+    if (backslashes % 2 === 1) {
+      cells[cells.length - 1] = last.slice(0, -1) + '|';
+    } else {
+      cells.push('');
+    }
+  }
+  if (text.startsWith('|') && cells.length > 0) cells.shift();
+  if (cells.length > 0 && cells[cells.length - 1] === '') cells.pop();
+  return cells.map(cleanMarkdownCell);
+}
+
+const MARKDOWN_SEP_CELL_RE = /^:?-+:?$/;
+
+/**
+ * Parse the single non-fenced `Key | Writer` table in `contracts/world.md`.
+ * Matches `pdd_core::graph::product::parse_world_writers`.
+ */
+export function parseProductWorldWriters(input) {
+  const worldText = typeof input === 'string'
+    ? input
+    : (typeof input === 'object' && input !== null
+      ? (input.worldText ?? (input instanceof Map ? input.get('contracts/world.md') : input['contracts/world.md']) ?? '')
+      : '');
+  if (typeof worldText !== 'string' || !worldText) return [];
+  const tables = [];
+  let current = [];
+  let fence = null;
+  const lines = worldText.split('\n');
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx].endsWith('\r') ? lines[idx].slice(0, -1) : lines[idx];
+    const trimmed = line.trimStart();
+    const indent = line.length - trimmed.length;
+    const first = trimmed[0] === '`' || trimmed[0] === '~' ? trimmed[0] : null;
+    let run = 0;
+    if (first) {
+      while (run < trimmed.length && trimmed[run] === first) run += 1;
+    }
+    if (first && indent <= 3 && run >= 3) {
+      if (!fence) fence = { ch: first, len: run };
+      else if (fence.ch === first && run >= fence.len) fence = null;
+      if (current.length) { tables.push(current); current = []; }
+      continue;
+    }
+    if (fence) continue;
+    if (trimmed.startsWith('|')) {
+      const cells = splitMarkdownTableCells(line);
+      if (cells.length > 0 && !cells.every(cell => MARKDOWN_SEP_CELL_RE.test(cell))) {
+        current.push({ line: idx + 1, cells });
+      }
+    } else if (current.length) {
+      tables.push(current);
+      current = [];
+    }
+  }
+  if (current.length) tables.push(current);
+  const asciiLower = value => value.replace(/[A-Z]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 32));
+  const colIndex = (header, name) => header.findIndex(cell => asciiLower(cell) === name);
+  const matches = tables.filter(rows => rows.length > 0
+    && colIndex(rows[0].cells, 'key') >= 0
+    && colIndex(rows[0].cells, 'writer') >= 0);
+  if (matches.length !== 1) return [];
+  const table = matches[0];
+  const keyCol = colIndex(table[0].cells, 'key');
+  const writerCol = colIndex(table[0].cells, 'writer');
+  const out = [];
+  for (let i = 1; i < table.length; i += 1) {
+    const { line, cells } = table[i];
+    const key = (cells[keyCol] ?? '').trim();
+    const writer = (cells[writerCol] ?? '').trim();
+    if (!key || key === '-' || !writer || writer === '-') continue;
+    out.push({ key, writer, line });
+  }
+  return out;
+}
+
+const ARCH_GRAPH_REL_PATH = '.pdd/arch-graph.json';
+const MAX_WORKSPACE_POLICY_BYTES = 10_485_760;
+
+/**
+ * Root-contained filesystem host port for `@promptdriven/runtime-client`'s `loadArchGraph`
+ * and `withGraphHost` (including `repositoryRoot` and `workspaceFiles`). Uses `origIo` when
+ * a runtime upload-scope overlay is active so local `.pdd/arch-graph.json` and
+ * `pdd-workspace.json` remain readable without weakening source upload filtering.
+ */
+export function createArchGraphHostFiles(origIo = null) {
+  const getRealpath = origIo?.realpathSync ?? realpathSync;
+  const getLstat = origIo?.lstatSync ?? lstatSync;
+  const openFile = origIo?.openSync ?? openSync;
+  const readFile = origIo?.readFileSync ?? readFileSync;
+  const runSpawn = origIo?.spawnSync ?? spawnSync;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const nonBlock = fsConstants.O_NONBLOCK ?? 0;
+  return {
+    realpath: p => getRealpath(p),
+    lstat: p => getLstat(p),
+    readlink: p => readlinkSync(p),
+    fstat: fd => fstatSync(fd),
+    read: (fd, buffer, offset, length, position) => readSync(fd, buffer, offset, length, position),
+    close: fd => closeSync(fd),
+    openContained({ root, rootStat, target, targetStat, flags }) {
+      if (typeof root !== 'string' || typeof target !== 'string' || !isAbsolute(root) || !isAbsolute(target)) {
+        throw new Error('openContained requires absolute root and target paths.');
+      }
+      const rel = relative(root, target);
+      if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        throw new Error('target escapes repository root.');
+      }
+      const currentRoot = getLstat(root);
+      if (!currentRoot.isDirectory() || currentRoot.dev !== rootStat.dev || currentRoot.ino !== rootStat.ino) {
+        throw new Error('repository root changed.');
+      }
+      let at = root;
+      const segments = rel.split(sep);
+      for (let i = 0; i < segments.length - 1; i += 1) {
+        at = join(at, segments[i]);
+        const st = getLstat(at);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error('ancestor is not a real directory.');
+        }
+      }
+      const safeFlags = (typeof flags === 'number' ? flags : 0) | fsConstants.O_RDONLY | noFollow | nonBlock;
+      const fd = openFile(target, safeFlags);
+      try {
+        const opened = fstatSync(fd);
+        if (!opened.isFile() || opened.dev !== targetStat.dev || opened.ino !== targetStat.ino) {
+          throw new Error('target file changed.');
+        }
+        return fd;
+      } catch (err) {
+        closeSync(fd);
+        throw err;
+      }
+    },
+    repositoryRoot(cwd) {
+      const res = runSpawn('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', timeout: 5000 });
+      if (res.status === 0 && res.stdout?.trim()) return res.stdout.trim();
+      return resolve(cwd);
+    },
+    workspaceFiles(root) {
+      let observed;
+      let canonicalRoot;
+      return {
+        stat({ path: relPath }) {
+          try {
+            canonicalRoot = getRealpath(root);
+            const full = resolve(canonicalRoot, relPath);
+            let at = parsePath(full).root;
+            for (const part of full.slice(at.length).split(sep).filter(Boolean)) {
+              at = join(at, part);
+              const st = getLstat(at);
+              if (st.isSymbolicLink()) throw new Error('symbolic link');
+              if (at !== full && !st.isDirectory()) throw new Error('non-directory ancestor');
+              if (at === full) {
+                if (!st.isFile()) throw new Error('not regular');
+                observed = st;
+              }
+            }
+          } catch (error) {
+            if (error?.code === 'ENOENT') return { exists: false, is_symlink: false, size: 0 };
+            throw error;
+          }
+          const git = runSpawn('git', ['ls-files', '-z', '-co', '--exclude-standard', '--', relPath], { cwd: canonicalRoot });
+          if (git.status !== 0 || !git.stdout.toString().split('\0').includes(relPath)) {
+            throw new Error('not Git-visible');
+          }
+          return { exists: true, is_symlink: false, size: observed.size };
+        },
+        read({ path: relPath }) {
+          const fd = openFile(join(canonicalRoot, relPath), fsConstants.O_RDONLY | noFollow | nonBlock);
+          try {
+            const st = fstatSync(fd);
+            if (!observed || !st.isFile() || st.size > MAX_WORKSPACE_POLICY_BYTES
+              || st.ino !== observed.ino || st.dev !== observed.dev
+              || st.mtimeMs !== observed.mtimeMs || st.ctimeMs !== observed.ctimeMs) {
+              throw new Error('changed');
+            }
+            const content = new TextDecoder('utf-8', { fatal: true }).decode(readFile(fd));
+            const after = fstatSync(fd);
+            if (after.size !== st.size || after.mtimeMs !== st.mtimeMs || after.ctimeMs !== st.ctimeMs) {
+              throw new Error('changed');
+            }
+            return { content };
+          } finally {
+            closeSync(fd);
+          }
+        },
+      };
+    },
+  };
 }
 
 function createLiveLocalHost(env, terminalOutput) {
@@ -1191,57 +1404,66 @@ function entryPathOf(entry) {
   return typeof entry === 'string' ? entry : entry?.path ?? '';
 }
 
+function isExcludedArchGraphPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath) return false;
+  return rawPath.trim().replaceAll('\\', '/').replace(/^\.\//, '') === ARCH_GRAPH_REL_PATH;
+}
+
+function isExcludedCapturePath(rawPath) {
+  return isExcludedPromptSvgPath(rawPath) || isExcludedArchGraphPath(rawPath);
+}
+
 function isExcludedRef(ref) {
-  if (typeof ref === 'string') return isExcludedPromptSvgPath(ref);
+  if (typeof ref === 'string') return isExcludedCapturePath(ref);
   if (!ref || typeof ref !== 'object') return false;
-  return isExcludedPromptSvgPath(ref.target ?? ref.path ?? ref.to ?? ref.file ?? '');
+  return isExcludedCapturePath(ref.target ?? ref.path ?? ref.to ?? ref.file ?? '');
 }
 
 export function stripExcludedPromptSvgsFromCapture(capture) {
   if (!capture || typeof capture !== 'object') return capture;
   const hasExcluded =
-    (Array.isArray(capture.files) && capture.files.some(entry => isExcludedPromptSvgPath(entryPathOf(entry))))
-    || (Array.isArray(capture.sources) && capture.sources.some(entry => isExcludedPromptSvgPath(entryPathOf(entry))))
-    || (Array.isArray(capture.clauses) && capture.clauses.some(item => isExcludedPromptSvgPath(item?.path)))
-    || (Array.isArray(capture.dirty_files) && capture.dirty_files.some(path => isExcludedPromptSvgPath(path)))
-    || (Array.isArray(capture.reads) && capture.reads.some(item => isExcludedPromptSvgPath(entryPathOf(item))))
+    (Array.isArray(capture.files) && capture.files.some(entry => isExcludedCapturePath(entryPathOf(entry))))
+    || (Array.isArray(capture.sources) && capture.sources.some(entry => isExcludedCapturePath(entryPathOf(entry))))
+    || (Array.isArray(capture.clauses) && capture.clauses.some(item => isExcludedCapturePath(item?.path)))
+    || (Array.isArray(capture.dirty_files) && capture.dirty_files.some(path => isExcludedCapturePath(path)))
+    || (Array.isArray(capture.reads) && capture.reads.some(item => isExcludedCapturePath(entryPathOf(item))))
     || (Array.isArray(capture.references) && capture.references.some(isExcludedRef))
-    || (Array.isArray(capture.prunedSiblingPaths) && capture.prunedSiblingPaths.some(path => isExcludedPromptSvgPath(path)))
+    || (Array.isArray(capture.prunedSiblingPaths) && capture.prunedSiblingPaths.some(path => isExcludedCapturePath(path)))
     || (capture.raw_file_hashes && typeof capture.raw_file_hashes === 'object'
-      && Object.keys(capture.raw_file_hashes).some(path => isExcludedPromptSvgPath(path)))
+      && Object.keys(capture.raw_file_hashes).some(path => isExcludedCapturePath(path)))
     || (Array.isArray(capture.stories) && capture.stories.some(story =>
-      (Array.isArray(story?.files) && story.files.some(entry => isExcludedPromptSvgPath(entryPathOf(entry))))
+      (Array.isArray(story?.files) && story.files.some(entry => isExcludedCapturePath(entryPathOf(entry))))
       || (Array.isArray(story?.references) && story.references.some(isExcludedRef))));
   if (!hasExcluded) return capture;
 
   const next = { ...capture };
   if (Array.isArray(capture.files)) {
-    next.files = capture.files.filter(entry => !isExcludedPromptSvgPath(entryPathOf(entry)));
+    next.files = capture.files.filter(entry => !isExcludedCapturePath(entryPathOf(entry)));
   }
   if (Array.isArray(capture.sources)) {
-    next.sources = capture.sources.filter(entry => !isExcludedPromptSvgPath(entryPathOf(entry)));
+    next.sources = capture.sources.filter(entry => !isExcludedCapturePath(entryPathOf(entry)));
   }
   if (Array.isArray(capture.clauses)) {
-    next.clauses = capture.clauses.filter(item => !isExcludedPromptSvgPath(item?.path));
+    next.clauses = capture.clauses.filter(item => !isExcludedCapturePath(item?.path));
   }
   if (Array.isArray(capture.dirty_files)) {
-    next.dirty_files = capture.dirty_files.filter(path => !isExcludedPromptSvgPath(path));
+    next.dirty_files = capture.dirty_files.filter(path => !isExcludedCapturePath(path));
     if (capture.source_dirty !== null && capture.source_dirty !== undefined) {
       next.source_dirty = next.dirty_files.length > 0;
     }
   }
   if (Array.isArray(capture.reads)) {
-    next.reads = capture.reads.filter(item => !isExcludedPromptSvgPath(entryPathOf(item)));
+    next.reads = capture.reads.filter(item => !isExcludedCapturePath(entryPathOf(item)));
   }
   if (Array.isArray(capture.references)) {
     next.references = capture.references.filter(ref => !isExcludedRef(ref));
   }
   if (Array.isArray(capture.prunedSiblingPaths)) {
-    next.prunedSiblingPaths = capture.prunedSiblingPaths.filter(path => !isExcludedPromptSvgPath(path));
+    next.prunedSiblingPaths = capture.prunedSiblingPaths.filter(path => !isExcludedCapturePath(path));
   }
   if (capture.raw_file_hashes && typeof capture.raw_file_hashes === 'object') {
     next.raw_file_hashes = Object.fromEntries(
-      Object.entries(capture.raw_file_hashes).filter(([path]) => !isExcludedPromptSvgPath(path)),
+      Object.entries(capture.raw_file_hashes).filter(([path]) => !isExcludedCapturePath(path)),
     );
   }
   if (Array.isArray(capture.stories)) {
@@ -1249,7 +1471,7 @@ export function stripExcludedPromptSvgsFromCapture(capture) {
       if (!story || typeof story !== 'object') return story;
       const updated = { ...story };
       if (Array.isArray(story.files)) {
-        updated.files = story.files.filter(entry => !isExcludedPromptSvgPath(entryPathOf(entry)));
+        updated.files = story.files.filter(entry => !isExcludedCapturePath(entryPathOf(entry)));
       }
       if (Array.isArray(story.references)) {
         updated.references = story.references.filter(ref => !isExcludedRef(ref));
@@ -1502,7 +1724,7 @@ export function buildHostPorts({
     discoverAgents: () => [],
     askAgent: async () => { throw new Error('Agent chat requires an agent adapter.'); },
     parseProductDocuments: parseProductDocsSimple,
-    parseProductWorldWriters: () => [],
+    parseProductWorldWriters,
     evidenceEligibility: () => ({ state: 'eligible' }),
     ...(liveLocal ? { liveLocal: createLiveLocalHost(env, terminalOutput) } : {}),
   };
@@ -1927,6 +2149,12 @@ async function main() {
         return exitFor(rows, ...args);
       };
     }
+    const archGraphPath = typeof payload.arch_graph_path === 'string' && payload.arch_graph_path.trim()
+      ? payload.arch_graph_path.trim()
+      : undefined;
+    const checkPorts = archGraphPath
+      ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
+      : ports;
     let code;
     try {
       code = await mod.runCheck(
@@ -1935,13 +2163,14 @@ async function main() {
           words: payload.words ?? [],
           options,
           cache: payload.cache !== false,
+          ...(archGraphPath ? { archGraphPath } : {}),
           client: {
             version: ports.clientVersion,
             pddVersion: ports.clientVersion,
             runtimeClientVersion: located.version,
           },
         },
-        ports,
+        checkPorts,
       );
     } finally {
       filteredStderr?.flush();
@@ -1988,18 +2217,25 @@ async function main() {
     if (!process.stdout.isTTY && payload.options?.['--agent'] === undefined) ports.agentBridge = false;
     const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
     if (websiteClose) ports.fetch = websiteClose.fetch;
+    const archGraphPath = typeof payload.arch_graph_path === 'string' && payload.arch_graph_path.trim()
+      ? payload.arch_graph_path.trim()
+      : undefined;
+    const tryPorts = archGraphPath
+      ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
+      : ports;
     const code = await mod.runTry(
       {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
         options: payload.options ?? {},
+        ...(archGraphPath ? { archGraphPath } : {}),
         client: {
           version: ports.clientVersion,
           pddVersion: ports.clientVersion,
           runtimeClientVersion: located.version,
         },
       },
-      ports,
+      tryPorts,
     );
     const closed = Boolean(websiteClose && await websiteClose.closedFromWebsite());
     const result = finishTryExit(code, closed);

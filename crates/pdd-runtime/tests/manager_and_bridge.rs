@@ -822,3 +822,132 @@ cp download "$2/node_modules/@promptdriven/runtime-client/package.json"
     assert!(!base.join("attempted").exists());
     assert_eq!(find_managed_runtime_client(&env).unwrap().version, "2.11.0");
 }
+
+#[cfg(unix)]
+#[test]
+fn bridge_attaches_arch_graph_for_hosted_check_and_try_and_skips_dry_runs() {
+    use pdd_runtime::bridge::{run_check, run_try, CheckOptions, TryOptions};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let client = root.join("client");
+    write_fake_runtime_client(&client, "2.5.0");
+    let log = tmp.path().join("payloads.jsonl");
+    let runner = root.join("probe.mjs");
+    fs::write(
+        &runner,
+        format!(
+            r#"import fs from 'node:fs';
+const sub = process.argv[2];
+const fd = process.env.PDD_RUNTIME_PAYLOAD_FD ? Number(process.env.PDD_RUNTIME_PAYLOAD_FD) : null;
+const raw = fd !== null ? fs.readFileSync(fd, 'utf8')
+  : process.env.PDD_RUNTIME_PAYLOAD_FILE ? fs.readFileSync(process.env.PDD_RUNTIME_PAYLOAD_FILE, 'utf8')
+  : process.env.PDD_RUNTIME_PAYLOAD || '{{}}';
+const payload = JSON.parse(raw);
+fs.appendFileSync({log:?}, JSON.stringify({{ sub, arch_graph_path: payload.arch_graph_path ?? null, has_key: Object.hasOwn(payload, 'arch_graph_path') }}) + '\n');
+"#
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("prompts")).unwrap();
+    fs::write(root.join("prompts/app.prompt.md"), "# App\n\nRuns.\n").unwrap();
+    fs::create_dir_all(root.join("contracts")).unwrap();
+    fs::write(
+        root.join("contracts/world.md"),
+        "# World\n\n| Key | Writer |\n|---|---|\n| `orders` | `prompts/app.prompt.md` |\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("product")).unwrap();
+    fs::write(
+        root.join("product/plan.md"),
+        "# Plan\n\n## Boundaries\n\n| From | To | What crosses | Contract |\n|---|---|---|---|\n| caller | app | req | [World](../contracts/world.md#orders) |\n",
+    )
+    .unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    let env = BTreeMap::from([
+        (
+            RUNTIME_CLIENT_PATH_ENV.to_string(),
+            client.display().to_string(),
+        ),
+        (
+            RUNTIME_RUNNER_PATH_ENV.to_string(),
+            runner.display().to_string(),
+        ),
+    ]);
+
+    // Dry-run and stop flags must NOT create .pdd/arch-graph.json or emit arch_graph_path.
+    assert_eq!(
+        run_check(
+            root,
+            &[],
+            &CheckOptions {
+                files: true,
+                ..CheckOptions::default()
+            },
+            &env,
+        ),
+        0
+    );
+    assert_eq!(
+        run_check(
+            root,
+            &[],
+            &CheckOptions {
+                read: Some(None),
+                ..CheckOptions::default()
+            },
+            &env,
+        ),
+        0
+    );
+    assert_eq!(
+        run_try(
+            root,
+            &[],
+            &TryOptions {
+                stop: true,
+                ..TryOptions::default()
+            },
+            &env,
+        ),
+        0
+    );
+    assert!(!root.join(".pdd/arch-graph.json").exists());
+
+    // Hosted check and try attach .pdd/arch-graph.json and keep it normalized & gitignored.
+    assert_eq!(run_check(root, &[], &CheckOptions::default(), &env), 0);
+    assert!(root.join(".pdd/arch-graph.json").is_file());
+    let doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join(".pdd/arch-graph.json")).unwrap())
+            .unwrap();
+    assert_eq!(doc["schema_version"], "pdd.arch-graph.v1");
+    assert_eq!(doc["world_writers"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["boundaries"][0]["contract"], "contracts/world.md");
+    assert!(doc["boundaries"][0].get("contracts").is_none());
+
+    assert_eq!(
+        run_try(
+            root,
+            &["prompts/app.prompt.md".to_string()],
+            &TryOptions::default(),
+            &env,
+        ),
+        0
+    );
+
+    let lines: Vec<serde_json::Value> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[0]["has_key"], false);
+    assert_eq!(lines[1]["has_key"], false);
+    assert_eq!(lines[2]["has_key"], false);
+    assert_eq!(lines[3]["arch_graph_path"], ".pdd/arch-graph.json");
+    assert_eq!(lines[4]["arch_graph_path"], ".pdd/arch-graph.json");
+}
