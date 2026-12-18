@@ -1,6 +1,8 @@
 // Prompt: prompts/cli/repo-hygiene-lint.prompt.md
 
+use crate::autofix::{apply_safe_lint_fixes, LintFixApplied};
 use crate::exit_status::lint_exit_status;
+use crate::rules::config::load_project_lint_config;
 use crate::rules::diff_spotlight::{run_diff_spotlight_with_options, DiffSpotlightResult};
 use crate::rules::scenario_compile_lint::collect_planned_scenario_findings;
 use crate::rules::scope::{is_fixture_dir, resolve_lint_scope, LintScope, LintScopeRequest};
@@ -11,7 +13,7 @@ use crate::rules::{
 use pdd_core::discovery::discover_project_for_lint;
 use pdd_core::discovery::preflight::{standalone_prompt_problems, PreflightCache};
 use pdd_core::discovery::story_plan::{plan_for_lint, PlanOptions, MIGRATION_WARNING};
-use pdd_core::workspace::WorkspaceError;
+use pdd_core::workspace::{load_workspace_policy, WorkspaceError};
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_files, git_root, walk_workspace_files};
 use pdd_infra::redact::{format_diagnostic_line, DiagnosticSpec};
@@ -44,6 +46,14 @@ impl<'a> LocalLintRequest<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalLintOptions {
+    pub no_git: bool,
+    pub metrics: bool,
+    pub max_warnings: Option<usize>,
+    pub fix: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct LocalLintPayload<'a> {
     schema_version: &'static str,
@@ -63,6 +73,8 @@ struct LocalLintPayload<'a> {
     notes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diff: Option<&'a DiffSpotlightResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixes_applied: Option<Vec<LintFixApplied>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,6 +131,7 @@ fn write_lint_failure(
             findings: Vec::new(),
             notes: Vec::new(),
             diff: None,
+            fixes_applied: None,
         };
         stdout_buf.push_str(&format!(
             "{}\n",
@@ -148,9 +161,21 @@ pub fn run_local_lint_with_warning_limit(
     metrics: bool,
     max_warnings: Option<usize>,
 ) -> i32 {
+    run_local_lint_with_opts(
+        req,
+        LocalLintOptions {
+            no_git,
+            metrics,
+            max_warnings,
+            fix: false,
+        },
+    )
+}
+
+pub fn run_local_lint_with_opts(req: &LocalLintRequest<'_>, opts: LocalLintOptions) -> i32 {
     let mut out = String::new();
     let mut err = String::new();
-    let code = run_lint(req, no_git, metrics, max_warnings, &mut out, &mut err);
+    let code = run_lint(req, opts, &mut out, &mut err);
     if !err.is_empty() {
         write_stderr_safe(&err);
     }
@@ -174,7 +199,15 @@ pub fn run_local_lint_buffered_with_warning_limit(
     stdout_buf: &mut String,
     stderr_buf: &mut String,
 ) -> i32 {
-    run_lint(req, false, false, max_warnings, stdout_buf, stderr_buf)
+    run_lint(
+        req,
+        LocalLintOptions {
+            max_warnings,
+            ..LocalLintOptions::default()
+        },
+        stdout_buf,
+        stderr_buf,
+    )
 }
 
 pub fn run_local_lint_buffered_with_no_git(
@@ -183,17 +216,52 @@ pub fn run_local_lint_buffered_with_no_git(
     stdout_buf: &mut String,
     stderr_buf: &mut String,
 ) -> i32 {
-    run_lint(req, no_git, false, None, stdout_buf, stderr_buf)
+    run_lint(
+        req,
+        LocalLintOptions {
+            no_git,
+            ..LocalLintOptions::default()
+        },
+        stdout_buf,
+        stderr_buf,
+    )
+}
+
+pub fn run_local_lint_buffered_with_opts(
+    req: &LocalLintRequest<'_>,
+    opts: LocalLintOptions,
+    stdout_buf: &mut String,
+    stderr_buf: &mut String,
+) -> i32 {
+    run_lint(req, opts, stdout_buf, stderr_buf)
+}
+
+fn list_repo_files(root: &Path, no_git: bool, is_git_repo: bool) -> Result<Vec<String>, String> {
+    if no_git || !is_git_repo {
+        walk_workspace_files(root)
+    } else {
+        git_files(root).or_else(|err| {
+            if git_root(root).is_none() {
+                walk_workspace_files(root)
+            } else {
+                Err(err)
+            }
+        })
+    }
 }
 
 fn run_lint(
     req: &LocalLintRequest<'_>,
-    no_git: bool,
-    metrics: bool,
-    max_warnings: Option<usize>,
+    opts: LocalLintOptions,
     stdout_buf: &mut String,
     stderr_buf: &mut String,
 ) -> i32 {
+    let LocalLintOptions {
+        no_git,
+        metrics,
+        max_warnings,
+        fix,
+    } = opts;
     let is_diff_requested = req.diff.is_some();
     if no_git && is_diff_requested {
         let msg = "pdd lint --no-git cannot be used with --diff; --diff requires a Git repository.";
@@ -212,6 +280,7 @@ fn run_lint(
                 findings: Vec::new(),
                 notes: Vec::new(),
                 diff: None,
+                fixes_applied: None,
             };
             stdout_buf.push_str(&format!(
                 "{}\n",
@@ -236,17 +305,7 @@ fn run_lint(
             false,
         )
     };
-    let listed_files = if no_git || !is_git_repo {
-        walk_workspace_files(&root)
-    } else {
-        git_files(&root).or_else(|err| {
-            if git_root(&root).is_none() {
-                walk_workspace_files(&root)
-            } else {
-                Err(err)
-            }
-        })
-    };
+    let listed_files = list_repo_files(&root, no_git, is_git_repo);
     let Ok(repo_files) = listed_files else {
         let msg = "Local lint failed to list repository files: git ls-files failed. Run inside a Git repository.";
         return write_lint_failure(req.json, metrics, msg, stdout_buf, stderr_buf);
@@ -284,6 +343,7 @@ fn run_lint(
                         findings: Vec::new(),
                         notes: Vec::new(),
                         diff: None,
+                        fixes_applied: None,
                     };
                     stdout_buf.push_str(&format!(
                         "{}\n",
@@ -316,6 +376,7 @@ fn run_lint(
                     findings: Vec::new(),
                     notes: Vec::new(),
                     diff: Some(&dr),
+                    fixes_applied: None,
                 };
                 stdout_buf.push_str(&format!(
                     "{}\n",
@@ -374,6 +435,7 @@ fn run_lint(
                 findings: Vec::new(),
                 notes: Vec::new(),
                 diff: None,
+                fixes_applied: None,
             };
             stdout_buf.push_str(&format!(
                 "{}\n",
@@ -385,6 +447,82 @@ fn run_lint(
             }
         }
         return 2;
+    }
+
+    let mut applied_fixes: Vec<LintFixApplied> = Vec::new();
+    if fix {
+        let lint_config = load_project_lint_config(&root);
+        if lint_config.config_errors().is_empty() && lint_config.json_errors().is_empty() {
+            if let Ok(workspace_policy) = load_workspace_policy(&root) {
+                let lint_policy = lint_config.effective_policy(None);
+                let include_fixtures = !scope.is_full_repo()
+                    && scope.direct_files().iter().any(|path| is_fixture_dir(path));
+                let target_prompts: Vec<String> = if scope.is_full_repo() {
+                    scope
+                        .allowed_files()
+                        .iter()
+                        .filter(|p| p.ends_with(".prompt.md") && !is_fixture_dir(p))
+                        .cloned()
+                        .collect()
+                } else {
+                    scope
+                        .prompts()
+                        .iter()
+                        .filter(|p| include_fixtures || !is_fixture_dir(p))
+                        .cloned()
+                        .collect()
+                };
+                match apply_safe_lint_fixes(
+                    &root,
+                    &target_prompts,
+                    scope.allowed_files(),
+                    &lint_policy,
+                    &workspace_policy,
+                ) {
+                    Ok(fixes) => {
+                        applied_fixes = fixes;
+                        if !applied_fixes.is_empty() {
+                            if let Ok(refreshed_files) = list_repo_files(&root, no_git, is_git_repo)
+                            {
+                                if is_diff_requested {
+                                    let refreshed_dr = run_diff_spotlight_with_options(
+                                        &root,
+                                        resolved_diff_base,
+                                        None,
+                                        false,
+                                    );
+                                    if refreshed_dr.base_available() {
+                                        diff_result = Some(refreshed_dr);
+                                    }
+                                }
+                                scope = resolve_lint_scope(&LintScopeRequest {
+                                    root: &root,
+                                    cwd: req.cwd,
+                                    files: &refreshed_files,
+                                    words: req.words,
+                                    diff_base_sha: diff_result.as_ref().and_then(|d| d.base_sha()),
+                                    touched_files: diff_result.as_ref().map(|d| d.touched_files()),
+                                    diff_entries: diff_result.as_ref().map(|d| d.changed_entries()),
+                                    extra_deleted_paths: diff_result
+                                        .as_ref()
+                                        .map(|d| d.deleted_paths()),
+                                    workspace_policy: None,
+                                });
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        return write_lint_failure(
+                            req.json,
+                            metrics,
+                            &format!("Local lint --fix failed. Reason: {msg}"),
+                            stdout_buf,
+                            stderr_buf,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     if is_diff_requested && !req.words.is_empty() {
@@ -540,6 +678,7 @@ fn run_lint(
             findings,
             notes,
             diff: diff_result.as_ref(),
+            fixes_applied: fix.then_some(applied_fixes),
         };
         stdout_buf.push_str(&format!(
             "{}\n",
@@ -548,6 +687,12 @@ fn run_lint(
         return exit_code;
     }
 
+    for item in &applied_fixes {
+        stdout_buf.push_str(&format!(
+            "Fixed: {} [{}] {}\n",
+            item.path, item.code, item.description
+        ));
+    }
     for n in &notes {
         stdout_buf.push_str(&format!("{n}\n"));
     }
