@@ -1,0 +1,67 @@
+{
+  "entry_path": "prompts/cli/pdd-cli.prompt.md",
+  "initial_world": { "unused": [] },
+  "simulation": {
+    "package.readVersion": "port.write(/unused)",
+    "skills.findSkills": "port.write(/unused)",
+    "diagnostics.pathDiagnostic": "port.write(/unused)",
+    "setup.setupSkills": "port.write(/unused)",
+    "setup.setupProject": "port.write(/unused)",
+    "setup.setupAgentMcp": "port.write(/unused)",
+    "dispatch.prove": "port.write(/unused)",
+    "dispatch.startRun": "port.write(/unused)",
+    "dispatch.requestUptake": "port.write(/unused)",
+    "agents.checkWorkflowAgents": "port.write(/unused)"
+  },
+  "steps": [
+    {
+      "id": "lint-help-shows-fix",
+      "op": "runPdd",
+      "input": { "argv": ["lint", "--help"] },
+      "checks": {
+        "reject-incompatible-modes": [
+          ["result", "/stdout", "contains", "--fix"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-fix-with-remote",
+      "op": "runPdd",
+      "input": { "argv": ["lint", "--remote", "--fix"] },
+      "checks": {
+        "reject-incompatible-modes": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--fix"],
+          ["result", "/exit_code", "=", 2],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-fix-with-graph",
+      "op": "runPdd",
+      "input": { "argv": ["lint", "--graph", "--fix"] },
+      "checks": {
+        "reject-incompatible-modes": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--graph"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "reject-fix-with-ai",
+      "op": "runPdd",
+      "input": { "argv": ["lint", "--ai", "--fix"] },
+      "checks": {
+        "reject-incompatible-modes": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--ai"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    }
+  ]
+}

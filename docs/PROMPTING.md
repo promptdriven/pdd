@@ -177,7 +177,7 @@ For example: the kitchen marks `ord-42` ready a second time at 08:20. The answer
 ### Fixed top order (five structural rules)
 
 1. **Top order:**
-   - Optional YAML frontmatter for `kind: native-only` adapters only (`kind` and `reason` keys only).
+   - Optional YAML frontmatter for `kind: native-only` adapters (`kind`, `reason`, optional `owns`, and optional `prompt_svg: true|false`) or `prompt_svg: true|false` alone.
    - `# Title`
    - **One self-contained plain sentence** saying what the module does. Never open with `"Own crates/..."` or jargon that requires another page. If a part's name is not self-explanatory, define it right there (for example, `"the relay is the server between the phone and the computers"`).
    - **One or two plain reason sentences** naming the harm the rules prevent. Never put a `"Why:"` label in front.
