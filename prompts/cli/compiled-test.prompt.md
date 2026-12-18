@@ -19,6 +19,7 @@ Developers need fast offline proof that real compiled code satisfies the same St
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `execute_code_test_report` | `{ root: text, words: text[], implementation_root?, dry: bool, ports: "sim" \| "real" }` | `{ exit: int, report, runs, error? }` | `git_required`, `selection_error` | `story-test-plan.plan`, `story-test-plan.summarize`, `code-binding.resolve_code_binding`, `code-checks.evaluate_code_check`, `code-transports.run_cli_step`, `code-transports.create_http_session`, `code-transports.create_mcp_session` |
+| `plan_code_scenario_steps` | `{ steps: object[], affected_mode?: "prompt-only" \| "code-affected" \| "code-full" }` | `{ runnable_step_ids: text[], skipped_prompt_only_ids: text[], skipped_prompt_only: int, eligible_for_code_record: bool, empty_exit_code: int }` | — | — |
 | `run_compiled_test` | `{ root: text, words: text[], json: bool, verbose: bool, ports: "sim" \| "real" }` | `{ exit_code: int }` | `git_required`, `selection_error` | `execute_code_test_report`, `fs.write` |
 
 ## External ports
@@ -68,7 +69,7 @@ For example: Maya runs `pdd test --target code` in default `sim` mode on a Story
 
 Runs selected scenarios in memory and returns `{ exit, report, runs, error? }` without printing or writing files, so `target-both` and `blind-build` can compare exact-integer results. **Preflight runs in one batched pass across selected scenarios, and every HTTP or MCP server started for a scenario is always closed when that scenario finishes.**
 
-- Executes only the selected scenarios in the shared plan. The plan reads sibling definitions for Story coverage. The shared summary reports results by criterion name. A passing file can exit `0` with a partial Story when the Story has full planned coverage. `kind: native-only` targets and malformed or stale scenarios stay honestly `not run`.
+- Executes only the selected scenarios in the shared plan. Under `--affected`, a prompt-only diff (`affected_mode: "prompt-only"`) skips code execution cleanly and exits `0` with zero false failures on unchanged code; a code diff runs only the scenarios for changed code modules. Steps tagged inline with `"target": "prompt"` inside a single `tests/<name>.json` are skipped cleanly (`skipped_prompt_only`) on `--target code` without triggering a partial `not run` exit-1 failure, while remaining untagged steps execute normally against compiled code and `code` verification records are withheld until `"target": "prompt"` is removed. The plan reads sibling definitions for Story coverage. The shared summary reports results by criterion name. A passing file can exit `0` with a partial Story when the Story has full planned coverage. `kind: native-only` targets and malformed or stale scenarios stay honestly `not run`.
 - Resolves `cli`, `http`, `mcp`, and `door` bindings through `resolve_code_binding` (`shell: false`). A `door` binding stays honestly `not run` until a door kernel runtime is attached.
 - Resolves nested `$step_result` references from earlier passing steps and reuses one HTTP or MCP session per `(binding, cwd)` inside each scenario.
 - Populates `runs` with every runnable `cli` and `http` step.
@@ -79,6 +80,20 @@ It says no when:
 - an explicit selection matches no known or tested Story → `selection_error` (exit `2`)
 
 For example: `place-order` has 3 HTTP steps sharing the same server binding. Step 2 reads `$step_result` from step 1 on the same running server, and the server shuts down cleanly after step 3.
+
+### `plan_code_scenario_steps`
+
+Partitions a scenario's ordered `steps` for `pdd test --target code` into code-runnable steps and inline `"target": "prompt"` steps, and determines whether the scenario may emit a `code` verification record.
+
+**Inline `"target": "prompt"` steps are skipped cleanly on `--target code` without failing Code Space, and any skipped prompt-only step withholds `code` verification credit until Code Space catches up.**
+
+- If `affected_mode` is `"prompt-only"`, return `{ runnable_step_ids: [], skipped_prompt_only_ids: [], skipped_prompt_only: 0, eligible_for_code_record: false, empty_exit_code: 0 }` so prompt-only PRs never fail `--target code --affected`.
+- Otherwise, preserve step order: every step with `"target": "prompt"` goes into `skipped_prompt_only_ids`, and every other step (omitting `"target"` or setting `"target": "both"`) goes into `runnable_step_ids`.
+- `skipped_prompt_only` equals the length of `skipped_prompt_only_ids`.
+- `eligible_for_code_record` is `true` only when `skipped_prompt_only` is `0` and `runnable_step_ids` is non-empty; otherwise `false`.
+- `empty_exit_code` is `0` when `runnable_step_ids` is non-empty, and `5` when `runnable_step_ids` is empty outside `"prompt-only"` mode.
+
+For example: a 2-step scenario where `step-1` omits `"target"` and `step-2` sets `"target": "prompt"` returns `{ runnable_step_ids: ["step-1"], skipped_prompt_only_ids: ["step-2"], skipped_prompt_only: 1, eligible_for_code_record: false, empty_exit_code: 0 }`.
 
 ### `run_compiled_test`
 

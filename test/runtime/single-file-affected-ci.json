@@ -1,0 +1,296 @@
+{
+  "entry_path": "prompts/cli/test-selection.prompt.md",
+  "steps": [
+    {
+      "id": "prompt-only-diff-skips-code",
+      "op": "planAffectedCiScope",
+      "input": {
+        "changed_files": ["prompts/orders.prompt.md", "user_stories/orders.md", "tests/orders.json"],
+        "code_owners": {
+          "src/orders.ts": "prompts/orders.prompt.md",
+          "src/billing.ts": "prompts/billing.prompt.md"
+        },
+        "stories_by_prompt": {
+          "prompts/orders.prompt.md": ["tests/orders.json"],
+          "prompts/billing.prompt.md": ["tests/billing.json"]
+        }
+      },
+      "checks": {
+        "prompt-only-skips-code-ci": [
+          ["result", "/mode", "=", "prompt-only"],
+          ["result", "/run_prompt_space", "=", true],
+          ["result", "/run_code_space", "=", false],
+          ["result", "/selected_code_scenarios", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "code-diff-scopes-only-billing",
+      "op": "planAffectedCiScope",
+      "input": {
+        "changed_files": ["src/billing.ts", "prompts/orders.prompt.md"],
+        "code_owners": {
+          "src/orders.ts": "prompts/orders.prompt.md",
+          "src/billing.ts": "prompts/billing.prompt.md"
+        },
+        "stories_by_prompt": {
+          "prompts/orders.prompt.md": ["tests/orders.json"],
+          "prompts/billing.prompt.md": ["tests/billing.json"]
+        }
+      },
+      "checks": {
+        "code-pr-scopes-to-changed-module": [
+          ["result", "/mode", "=", "code-affected"],
+          ["result", "/run_prompt_space", "=", true],
+          ["result", "/run_code_space", "=", true],
+          ["result", "/selected_code_scenarios", "=", ["tests/billing.json"]]
+        ]
+      }
+    },
+    {
+      "id": "shared-config-triggers-code-full",
+      "op": "planAffectedCiScope",
+      "input": {
+        "changed_files": ["pdd.json"],
+        "code_owners": { "src/billing.ts": "prompts/billing.prompt.md" },
+        "stories_by_prompt": { "prompts/billing.prompt.md": ["tests/billing.json"] }
+      },
+      "checks": {
+        "code-pr-scopes-to-changed-module": [
+          ["result", "/mode", "=", "code-full"],
+          ["result", "/run_code_space", "=", true],
+          ["result", "/fallback_reason", "=", "shared-config-or-unowned-code"]
+        ]
+      }
+    },
+    {
+      "id": "compile-inline-prompt-target",
+      "entry_path": "prompts/cli/scenario-compile.prompt.md",
+      "op": "compileScenario",
+      "input": {
+        "path": "tests/orders.json",
+        "storyPath": "user_stories/orders.md",
+        "storySource": "# Orders\n\n## Acceptance criteria\n\n1. **create-order** Creates order.\n2. **apply-coupon** Applies coupon.\n",
+        "doc": {
+          "entry_path": "prompts/orders.prompt.md",
+          "steps": [
+            {
+              "id": "s1",
+              "op": "place_order",
+              "input": { "id": "ord-1" },
+              "checks": { "create-order": [["result", "/ok", "=", true]] }
+            },
+            {
+              "id": "s2-coupon",
+              "op": "apply_coupon",
+              "target": "prompt",
+              "input": { "code": "SAVE10" },
+              "checks": { "apply-coupon": [["result", "/discount", "=", 10]] }
+            }
+          ]
+        }
+      },
+      "checks": {
+        "inline-prompt-target-compiles-wire-clean": [
+          ["result", "/changed", "=", true],
+          ["result", "/refusal", "=", null],
+          ["result", "/prompt_only_steps", "=", ["s2-coupon"]],
+          ["result", "/doc/steps/1/target", "exists", false]
+        ]
+      }
+    },
+    {
+      "id": "reject-unknown-inline-target",
+      "entry_path": "prompts/cli/scenario-compile.prompt.md",
+      "op": "compileScenario",
+      "input": {
+        "path": "tests/orders.json",
+        "doc": {
+          "entry_path": "prompts/orders.prompt.md",
+          "steps": [
+            {
+              "id": "s1",
+              "op": "place_order",
+              "target": "code-only",
+              "input": { "id": "ord-1" },
+              "checks": { "create-order": [["result", "/ok", "=", true]] }
+            }
+          ]
+        }
+      },
+      "checks": {
+        "inline-prompt-target-compiles-wire-clean": [
+          ["error", "/code", "=", "invalid-document"]
+        ]
+      }
+    },
+    {
+      "id": "code-runner-partitions-prompt-only-step",
+      "entry_path": "prompts/cli/compiled-test.prompt.md",
+      "op": "plan_code_scenario_steps",
+      "input": {
+        "affected_mode": "code-affected",
+        "steps": [
+          { "id": "s1", "op": "place_order" },
+          { "id": "s2-coupon", "op": "apply_coupon", "target": "prompt" }
+        ]
+      },
+      "checks": {
+        "code-runner-skips-prompt-only-steps": [
+          ["result", "/runnable_step_ids", "=", ["s1"]],
+          ["result", "/skipped_prompt_only_ids", "=", ["s2-coupon"]],
+          ["result", "/skipped_prompt_only", "=", 1],
+          ["result", "/eligible_for_code_record", "=", false],
+          ["result", "/empty_exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "code-runner-prompt-only-mode-exits-zero",
+      "entry_path": "prompts/cli/compiled-test.prompt.md",
+      "op": "plan_code_scenario_steps",
+      "input": {
+        "affected_mode": "prompt-only",
+        "steps": [
+          { "id": "s1", "op": "place_order" }
+        ]
+      },
+      "checks": {
+        "code-runner-skips-prompt-only-steps": [
+          ["result", "/runnable_step_ids", "=", []],
+          ["result", "/skipped_prompt_only", "=", 0],
+          ["result", "/eligible_for_code_record", "=", false],
+          ["result", "/empty_exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "detect-dropped-negative-probe-on-surviving-criterion",
+      "entry_path": "prompts/cli/scenario-hygiene.prompt.md",
+      "op": "check_negative_probe_retention",
+      "input": {
+        "story_path": "user_stories/vault.md",
+        "surviving_criteria": ["read-file", "deny-traversal"],
+        "base_scenarios": [
+          {
+            "steps": [
+              {
+                "id": "bad-path",
+                "op": "read_file",
+                "checks": {
+                  "deny-traversal": [
+                    ["error", "/code", "=", "path_traversal"],
+                    ["calls", "vault.write", "=", 0]
+                  ]
+                }
+              }
+            ]
+          }
+        ],
+        "head_scenarios": [
+          {
+            "steps": [
+              {
+                "id": "happy-only",
+                "op": "read_file",
+                "checks": {
+                  "read-file": [["result", "/ok", "=", true]],
+                  "deny-traversal": [["result", "/ok", "=", true]]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "checks": {
+        "detect-dropped-negative-probes": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "dropped-negative-probes"],
+          ["result", "/findings/0/severity", "=", "error"],
+          ["result", "/findings/0/message", "contains", "deny-traversal"]
+        ]
+      }
+    },
+    {
+      "id": "retained-negative-probe-passes",
+      "entry_path": "prompts/cli/scenario-hygiene.prompt.md",
+      "op": "check_negative_probe_retention",
+      "input": {
+        "story_path": "user_stories/vault.md",
+        "surviving_criteria": ["deny-traversal"],
+        "base_scenarios": [
+          {
+            "steps": [
+              {
+                "id": "bad-path",
+                "op": "read_file",
+                "checks": {
+                  "deny-traversal": [["error", "/code", "=", "path_traversal"]]
+                }
+              }
+            ]
+          }
+        ],
+        "head_scenarios": [
+          {
+            "steps": [
+              {
+                "id": "bad-path",
+                "op": "read_file",
+                "target": "prompt",
+                "checks": {
+                  "deny-traversal": [["calls", "vault.write", "=", 0]]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "checks": {
+        "keep-retained-or-removed-criteria-clean": [
+          ["result", "/findings", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "removed-criterion-has-no-false-finding",
+      "entry_path": "prompts/cli/scenario-hygiene.prompt.md",
+      "op": "check_negative_probe_retention",
+      "input": {
+        "story_path": "user_stories/vault.md",
+        "surviving_criteria": ["read-file"],
+        "base_scenarios": [
+          {
+            "steps": [
+              {
+                "id": "old-rule",
+                "op": "read_file",
+                "checks": {
+                  "retired-rule": [["error", "/code", "=", "forbidden"]]
+                }
+              }
+            ]
+          }
+        ],
+        "head_scenarios": [
+          {
+            "steps": [
+              {
+                "id": "happy-only",
+                "op": "read_file",
+                "checks": {
+                  "read-file": [["result", "/ok", "=", true]]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "checks": {
+        "keep-retained-or-removed-criteria-clean": [
+          ["result", "/findings", "=", []]
+        ]
+      }
+    }
+  ]
+}
