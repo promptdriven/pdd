@@ -23,6 +23,7 @@ path = "tests/support/cloud_401_hint.rs"
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
