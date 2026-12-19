@@ -109,6 +109,7 @@ Writes managed Codex credentials under `${stateDir}/codex-home` (`0700` director
 
 - For `pddg_lse_*` gateway grants, write a `0600` native `chatgpt`-mode `auth.json` containing the revocable `pddg_*` grant and deterministic unsigned synthetic ID token, keeping Codex on its native `"openai"` provider (`openai_base_url` and `chatgpt_base_url` routed to the gateway or `<backend_api_url>/codex`, with `model_providers.pdd_codex_gateway` as compatibility alias).
 - Mirror only safe non-isolated `~/.codex` entries (`AGENTS.md`, `agents`, `skills`, `plugins`, `hooks.json`, `sessions`, `memories`, thread databases) while keeping `auth.json*`, `config.toml*`, lockfiles, sockets, logs, and `.tmp` isolated. Verified external dotfile symlinks on user configs are honored.
+- During `config.toml` writeback normalization, omit any `hooks.state` entry whose key references a PDD temporary runtime path (`codex-runtime/pane-*`, `codex-runtime/pdd-codex-pin-*`, `codex-runtime/pdd-codex-*`, `agy-runtime/*/home/.codex`, `agy-rt/*/h/.codex`, `pdd/codex-home`, or the active runtime home) while preserving real `~/.codex/hooks.json:...` and plugin hook entries and keeping user comments intact; ignore `.pdd-*` runtime bookkeeping files (such as `.pdd-pane.pid`) during new-entry writeback.
 - Enforce `REQUIRED_CODEX_SUBSHELL_EXCLUDES` (`PDD_*`, `PDD_TOKEN`, `PDD_ACCOUNTS_TOKEN`, `PDD_CODEX_GATEWAY_GRANT`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `CODEX_CONNECTORS_TOKEN`, `CODEX_HOME`) inside `shell_environment_policy.filters`.
 
 It says no when:

@@ -25,7 +25,10 @@ use crate::config::codex_mirror::{
     ensure_user_codex_home_baseline, needs_codex_config_writeback_normalization,
     normalize_codex_config_writeback, write_back_new_codex_runtime_entries,
 };
-use crate::config::codex_rollout_repair::repair_codex_rollouts_for_env;
+use crate::config::codex_rollout_repair::{
+    repair_codex_rollouts_for_env, sweep_orphaned_codex_pane_dirs_with,
+    DEFAULT_LEGACY_PANE_STALE_SECS,
+};
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
@@ -1425,6 +1428,23 @@ pub(crate) fn build_clean_codex_child_env_with_refresh(
         next.remove("CODEX_REFRESH_TOKEN_URL_OVERRIDE");
     }
     next
+}
+
+pub(super) fn sweep_orphaned_codex_panes(
+    runtime_root: &Path,
+    current_pane_dir: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    codex_bin: Option<&str>,
+) -> usize {
+    sweep_orphaned_codex_pane_dirs_with(
+        runtime_root,
+        current_pane_dir,
+        DEFAULT_LEGACY_PANE_STALE_SECS,
+        default_is_pid_alive,
+        |pane_path| {
+            let _ = stop_codex_app_server_daemon(pane_path, env, codex_bin);
+        },
+    )
 }
 
 pub(super) fn normalize_writeback_under_lock(

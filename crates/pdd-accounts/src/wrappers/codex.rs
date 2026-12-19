@@ -21,7 +21,8 @@ use super::codex_session::{
     build_clean_codex_child_env_with_refresh, inspect_codex_invocation,
     normalize_writeback_under_lock, parse_codex_args, release_pinned_codex_session,
     release_shared_codex_session_for_lease, run_pdd_codex_logout, start_codex_heartbeat,
-    LOCAL_MCP_SUBCOMMANDS, LOCAL_OFFLINE_SUBCOMMANDS, NO_LEASE_SUBCOMMANDS,
+    sweep_orphaned_codex_panes, LOCAL_MCP_SUBCOMMANDS, LOCAL_OFFLINE_SUBCOMMANDS,
+    NO_LEASE_SUBCOMMANDS,
 };
 use super::seat_visibility::{resolve_codex_seat_notice, CodexSeatMeta, CodexSeatNoticeInput};
 use super::session::resolve_launch_pin;
@@ -40,6 +41,8 @@ use crate::config::codex_mirror::{
     build_codex_home_mirror_cli_args, write_back_new_codex_runtime_entries,
 };
 use crate::config::codex_rollout_repair::repair_codex_rollouts_for_env;
+#[cfg(unix)]
+use crate::config::codex_rollout_repair::write_pane_pid_marker;
 use crate::config::wrapper_native_parity::{resolve_codex_launch_policy, CodexLaunchPolicyInput};
 use crate::leases::{
     format_paid_credits_launch_notice, format_preferred_unavailable_fallback_notice,
@@ -76,6 +79,7 @@ fn pane_home(session: &CodexRuntimeSession) -> Option<tempfile::TempDir> {
     // Replace the mirror link itself. Never write through it to personal hooks.
     pdd_infra::fs_safe::write_atomic_private(&path, settings.to_string().as_bytes(), 0o700, 0o600)
         .ok()?;
+    write_pane_pid_marker(home.path(), std::process::id()).ok()?;
     Some(home)
 }
 
@@ -223,6 +227,7 @@ fn run_codex(
                 Some(&rt_root),
                 &[],
             );
+            let _ = sweep_orphaned_codex_panes(&rt_root, None, env, Some(codex_bin));
         }
         let res = spawn_wrapped_binary(codex_bin, codex_args, cwd, &passthrough_env);
         if let Some(err) = res.spawn_error() {
@@ -297,6 +302,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         let rt_root = resolve_absolute(&resolve_codex_runtime_root(env, None));
         let _ =
             repair_codex_rollouts_for_env(&u_home, u_cfg_text.as_deref(), env, Some(&rt_root), &[]);
+        let _ = sweep_orphaned_codex_panes(&rt_root, None, env, Some(codex_bin));
         let res = spawn_wrapped_binary(codex_bin, codex_args, cwd, &passthrough_env);
         if let Some(err) = res.spawn_error() {
             let _ = writeln!(
@@ -386,6 +392,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                             Some(&root),
                             &local_active,
                         );
+                        let _ = sweep_orphaned_codex_panes(&root, None, env, Some(codex_bin));
                         let res = spawn_wrapped_binary(codex_bin, &all_args, cwd, &child_env);
                         normalize_writeback_under_lock(
                             &u_home,
@@ -463,6 +470,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                     Some(&rt_root),
                     &[],
                 );
+                let _ = sweep_orphaned_codex_panes(&rt_root, None, env, Some(codex_bin));
                 let res = spawn_wrapped_binary(codex_bin, codex_args, cwd, &passthrough_env);
                 if let Some(se) = res.spawn_error() {
                     let _ = writeln!(
@@ -608,6 +616,12 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             env,
             Some(&rt_root),
             &active_runtime_dirs,
+        );
+        let _ = sweep_orphaned_codex_panes(
+            &rt_root,
+            pane.as_ref().map(|d| d.path()),
+            env,
+            Some(codex_bin),
         );
         let res = spawn_wrapped_binary(codex_bin, &full_args, cwd, &child_env);
         if pane.is_some() {

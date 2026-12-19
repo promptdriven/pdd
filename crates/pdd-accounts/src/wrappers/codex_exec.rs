@@ -8,7 +8,8 @@ use super::codex_session::{
     acquire_shared_codex_session_with_options, build_clean_codex_child_env_with_refresh,
     evict_shared_codex_lease, normalize_writeback_under_lock, release_pinned_codex_session,
     release_shared_codex_session_for_lease, release_shared_codex_session_pid,
-    resolve_codex_runtime_root, start_codex_heartbeat, CodexRuntimeSession,
+    resolve_codex_runtime_root, start_codex_heartbeat, sweep_orphaned_codex_panes,
+    CodexRuntimeSession,
 };
 use super::session::{
     is_auto_fail_open_lease_error, spawn_wrapped_binary_tee, write_misplaced_wrapper_flag_hint,
@@ -482,6 +483,7 @@ pub(super) fn run_codex_exec_with_failover(
             Some(&rt_root),
             &active_runtime_dirs,
         );
+        let _ = sweep_orphaned_codex_panes(&rt_root, None, ctx.env, Some(ctx.codex_bin));
         let res =
             spawn_wrapped_binary_tee(ctx.codex_bin, &full_args, ctx.cwd, &child_env, stdin_mode);
         normalize_writeback_under_lock(

@@ -4,6 +4,7 @@
 //! matching `src/accounts/codex-mirror.mjs`.
 
 use crate::cloud::state::resolve_home_dir;
+use crate::config::codex_rollout_repair::is_pdd_temporary_codex_runtime_hook_key;
 use crate::core::toml_codec::{
     format_toml_key, format_toml_value, parse_codex_toml_quiet, serialize_toml_config,
 };
@@ -605,6 +606,28 @@ fn collect_runtime_writeback_prefixes(
     (resolved_rt, real_rt, prefixes)
 }
 
+fn contains_pdd_temp_runtime_marker(content: &str) -> bool {
+    content.contains("codex-runtime/")
+        || content.contains("codex-runtime\\")
+        || content.contains("agy-runtime/")
+        || content.contains("agy-runtime\\")
+        || content.contains("agy-rt/")
+        || content.contains("agy-rt\\")
+        || content.contains("codex-home/")
+        || content.contains("codex-home\\")
+}
+
+fn collect_user_writeback_prefixes(user_codex_home: &Path) -> (PathBuf, Vec<String>) {
+    let resolved_user = resolve_absolute(user_codex_home);
+    let real_user = canonicalize_codex_path(&resolved_user);
+    let mut set = BTreeSet::new();
+    set.insert(real_user.to_string_lossy().into_owned());
+    set.insert(resolved_user.to_string_lossy().into_owned());
+    let mut prefixes: Vec<String> = set.into_iter().collect();
+    prefixes.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    (resolved_user, prefixes)
+}
+
 pub fn needs_codex_config_writeback_normalization(
     runtime_codex_home: &Path,
     user_config_path: &Path,
@@ -622,12 +645,39 @@ pub fn needs_codex_config_writeback_normalization(
     let Ok(after_content) = fs::read_to_string(read_path) else {
         return false;
     };
-    if before_content.is_some_and(|b| b == after_content) {
+    let has_active_prefix = prefixes
+        .iter()
+        .any(|p| !p.is_empty() && after_content.contains(p.as_str()));
+    let has_temp_marker = contains_pdd_temp_runtime_marker(&after_content);
+    if !has_active_prefix && !has_temp_marker {
         return false;
     }
-    prefixes
-        .iter()
-        .any(|p| !p.is_empty() && after_content.contains(p.as_str()))
+    if before_content.is_some_and(|b| b == after_content) {
+        let user_prefixes = user_config_path
+            .parent()
+            .map(|p| collect_user_writeback_prefixes(p).1)
+            .unwrap_or_default();
+        let empty_env = BTreeMap::new();
+        return parse_codex_toml_quiet(Some(&after_content))
+            .and_then(|doc| {
+                doc.get("hooks")
+                    .and_then(Value::as_object)
+                    .and_then(|h| h.get("state"))
+                    .and_then(Value::as_object)
+                    .map(|state_tbl| {
+                        state_tbl.keys().any(|k| {
+                            is_pdd_temporary_codex_runtime_hook_key(
+                                k,
+                                &user_prefixes,
+                                &prefixes,
+                                &empty_env,
+                            )
+                        })
+                    })
+            })
+            .unwrap_or(false);
+    }
+    true
 }
 
 pub fn normalize_codex_config_writeback(
@@ -637,7 +687,7 @@ pub fn normalize_codex_config_writeback(
     before_content: Option<&str>,
     env: &BTreeMap<String, String>,
 ) -> bool {
-    let resolved_user = resolve_absolute(user_codex_home);
+    let (resolved_user, user_prefixes) = collect_user_writeback_prefixes(user_codex_home);
     let (resolved_rt, real_rt, prefixes) = collect_runtime_writeback_prefixes(runtime_codex_home);
     let Ok(target) =
         resolve_user_codex_config_target(user_config_path, &[resolved_rt, real_rt], false)
@@ -650,69 +700,66 @@ pub fn normalize_codex_config_writeback(
     let Ok(after_content) = fs::read_to_string(read_path) else {
         return false;
     };
-    if before_content.is_some_and(|b| b == after_content) {
-        return false;
-    }
-    if !prefixes
+    let has_active_prefix = prefixes
         .iter()
-        .any(|p| !p.is_empty() && after_content.contains(p.as_str()))
-    {
+        .any(|p| !p.is_empty() && after_content.contains(p.as_str()));
+    let has_temp_marker = contains_pdd_temp_runtime_marker(&after_content);
+    if !has_active_prefix && !has_temp_marker {
         return false;
     }
+    let unchanged_from_before = before_content.is_some_and(|b| b == after_content);
     let Some(parsed) = parse_codex_toml_quiet(Some(&after_content)) else {
         return false;
     };
 
     let mut changed = false;
     let mut next = parsed.clone();
-    if let Some(markets) = parsed.get("marketplaces").and_then(Value::as_object) {
-        let mut next_markets = markets.clone();
-        let mut m_changed = false;
-        for (name, table_val) in markets {
-            let Some(table) = table_val.as_object() else {
-                continue;
-            };
-            let Some(source) = table.get("source").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(rel) = strip_codex_home_prefix(source.trim(), &prefixes, env) else {
-                continue;
-            };
-            if !is_mirrored_codex_relative_path(&rel) {
-                continue;
+    if !unchanged_from_before {
+        if let Some(markets) = parsed.get("marketplaces").and_then(Value::as_object) {
+            let mut next_markets = markets.clone();
+            let mut m_changed = false;
+            for (name, table_val) in markets {
+                let Some(table) = table_val.as_object() else {
+                    continue;
+                };
+                let Some(source) = table.get("source").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(rel) = strip_codex_home_prefix(source.trim(), &prefixes, env) else {
+                    continue;
+                };
+                if !is_mirrored_codex_relative_path(&rel) {
+                    continue;
+                }
+                let mut dest = resolved_user.clone();
+                for seg in rel.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                    dest.push(seg);
+                }
+                let mut new_tbl = table.clone();
+                new_tbl.insert(
+                    "source".to_string(),
+                    Value::String(dest.to_string_lossy().into_owned()),
+                );
+                next_markets.insert(name.clone(), Value::Object(new_tbl));
+                m_changed = true;
             }
-            let mut dest = resolved_user.clone();
-            for seg in rel.split(['/', '\\']).filter(|s| !s.is_empty()) {
-                dest.push(seg);
+            if m_changed {
+                next.insert("marketplaces".to_string(), Value::Object(next_markets));
+                changed = true;
             }
-            let mut new_tbl = table.clone();
-            new_tbl.insert(
-                "source".to_string(),
-                Value::String(dest.to_string_lossy().into_owned()),
-            );
-            next_markets.insert(name.clone(), Value::Object(new_tbl));
-            m_changed = true;
-        }
-        if m_changed {
-            next.insert("marketplaces".to_string(), Value::Object(next_markets));
-            changed = true;
         }
     }
 
+    let mut stripped_hook_keys = BTreeSet::new();
     if let Some(hooks) = parsed.get("hooks").and_then(Value::as_object) {
         if let Some(state_tbl) = hooks.get("state").and_then(Value::as_object) {
             let mut next_state = Map::new();
             let mut hooks_changed = false;
-            let user_str = resolved_user.to_string_lossy();
             for (key, entry) in state_tbl {
-                if let Some(rest) = strip_codex_home_prefix(key, &prefixes, env) {
-                    if entry.is_object()
-                        && is_mirrored_codex_relative_path(rest.split(':').next().unwrap_or(""))
-                    {
-                        next_state.insert(format!("{user_str}/{rest}"), entry.clone());
-                        hooks_changed = true;
-                        continue;
-                    }
+                if is_pdd_temporary_codex_runtime_hook_key(key, &user_prefixes, &prefixes, env) {
+                    stripped_hook_keys.insert(key.clone());
+                    hooks_changed = true;
+                    continue;
                 }
                 if !next_state.contains_key(key) {
                     next_state.insert(key.clone(), entry.clone());
@@ -720,8 +767,16 @@ pub fn normalize_codex_config_writeback(
             }
             if hooks_changed {
                 let mut next_hooks = hooks.clone();
-                next_hooks.insert("state".to_string(), Value::Object(next_state));
-                next.insert("hooks".to_string(), Value::Object(next_hooks));
+                if next_state.is_empty() {
+                    next_hooks.remove("state");
+                } else {
+                    next_hooks.insert("state".to_string(), Value::Object(next_state));
+                }
+                if next_hooks.is_empty() {
+                    next.remove("hooks");
+                } else {
+                    next.insert("hooks".to_string(), Value::Object(next_hooks));
+                }
                 changed = true;
             }
         }
@@ -737,6 +792,7 @@ pub fn normalize_codex_config_writeback(
         &next,
         &resolved_user,
         &prefixes,
+        &stripped_hook_keys,
         env,
     ) {
         return write_atomic_private(write_path, surgical.as_bytes(), 0o700, 0o600).is_ok();
@@ -922,68 +978,220 @@ fn rewrite_toml_quoted_strings(source: &str, replacements: &[(String, String)]) 
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TomlMultiStringState {
+    None,
+    BasicMulti,
+    LiteralMulti,
+}
+
+fn advance_toml_multiline_state(line: &str, state: &mut TomlMultiStringState) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match *state {
+            TomlMultiStringState::None => {
+                if bytes[i] == b'#' {
+                    break;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    *state = TomlMultiStringState::BasicMulti;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"'''") {
+                    *state = TomlMultiStringState::LiteralMulti;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 1;
+                            if i < bytes.len() {
+                                i += line[i..].chars().next().map_or(0, char::len_utf8);
+                            }
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                i += line[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            TomlMultiStringState::BasicMulti => {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i < bytes.len() {
+                        i += line[i..].chars().next().map_or(0, char::len_utf8);
+                    }
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    i += 3;
+                    while i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                    }
+                    *state = TomlMultiStringState::None;
+                    continue;
+                }
+                i += line[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            TomlMultiStringState::LiteralMulti => {
+                if bytes[i..].starts_with(b"'''") {
+                    i += 3;
+                    while i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                    }
+                    *state = TomlMultiStringState::None;
+                    continue;
+                }
+                i += line[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+}
+
+fn extract_hook_state_table_header_key(trimmed_line: &str) -> Option<String> {
+    if !trimmed_line.starts_with('[') || trimmed_line.starts_with("[[") {
+        return None;
+    }
+    let probe = format!("{trimmed_line}\n__pdd_probe = 1\n");
+    let doc: toml::Value = toml::from_str(&probe).ok()?;
+    let root = doc.as_table()?;
+    if root.len() != 1 {
+        return None;
+    }
+    let hooks = root.get("hooks")?.as_table()?;
+    if hooks.len() != 1 {
+        return None;
+    }
+    let state = hooks.get("state")?.as_table()?;
+    if state.len() != 1 {
+        return None;
+    }
+    let (key, val) = state.iter().next()?;
+    if val.is_table() {
+        Some(key.clone())
+    } else {
+        None
+    }
+}
+
+fn remove_toml_hook_state_sections(source: &str, stripped_hook_keys: &BTreeSet<String>) -> String {
+    if stripped_hook_keys.is_empty() {
+        return source.to_string();
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut state = TomlMultiStringState::None;
+    let mut skipping = false;
+    let mut pending_leading: Vec<&str> = Vec::new();
+
+    for raw_line in source.split_inclusive('\n') {
+        let trimmed = raw_line.trim();
+        if state == TomlMultiStringState::None && trimmed.starts_with('[') {
+            if let Some(hook_key) = extract_hook_state_table_header_key(trimmed) {
+                if stripped_hook_keys.contains(&hook_key) {
+                    pending_leading.clear();
+                    skipping = true;
+                    continue;
+                }
+            }
+            if skipping {
+                for line in pending_leading.drain(..) {
+                    out.push_str(line);
+                }
+                skipping = false;
+            }
+        }
+        let prev_state = state;
+        advance_toml_multiline_state(raw_line, &mut state);
+        if skipping {
+            if prev_state == TomlMultiStringState::None
+                && state == TomlMultiStringState::None
+                && (trimmed.is_empty() || trimmed.starts_with('#'))
+            {
+                pending_leading.push(raw_line);
+            } else {
+                pending_leading.clear();
+            }
+        } else {
+            out.push_str(raw_line);
+        }
+    }
+    out
+}
+
 fn surgically_normalize_codex_toml(
     after_content: &str,
     parsed: &Map<String, Value>,
     expected_next: &Map<String, Value>,
     resolved_user: &Path,
     prefixes: &[String],
+    stripped_hook_keys: &BTreeSet<String>,
     env: &BTreeMap<String, String>,
 ) -> Option<String> {
     let mut replacements: Vec<(String, String)> = Vec::new();
-    let user_str = resolved_user.to_string_lossy();
 
-    if let Some(markets) = parsed.get("marketplaces").and_then(Value::as_object) {
-        for table_val in markets.values() {
-            let Some(source) = table_val
-                .as_object()
-                .and_then(|t| t.get("source"))
-                .and_then(Value::as_str)
-            else {
-                continue;
-            };
-            let trimmed = source.trim();
-            let Some(rel) = strip_codex_home_prefix(trimmed, prefixes, env) else {
-                continue;
-            };
-            if !is_mirrored_codex_relative_path(&rel) {
-                continue;
+    if expected_next.get("marketplaces") != parsed.get("marketplaces") {
+        if let Some(markets) = parsed.get("marketplaces").and_then(Value::as_object) {
+            for table_val in markets.values() {
+                let Some(source) = table_val
+                    .as_object()
+                    .and_then(|t| t.get("source"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let trimmed = source.trim();
+                let Some(rel) = strip_codex_home_prefix(trimmed, prefixes, env) else {
+                    continue;
+                };
+                if !is_mirrored_codex_relative_path(&rel) {
+                    continue;
+                }
+                let mut dest = resolved_user.to_path_buf();
+                for seg in rel.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                    dest.push(seg);
+                }
+                replacements.push((trimmed.to_string(), dest.to_string_lossy().into_owned()));
             }
-            let mut dest = resolved_user.to_path_buf();
-            for seg in rel.split(['/', '\\']).filter(|s| !s.is_empty()) {
-                dest.push(seg);
-            }
-            replacements.push((trimmed.to_string(), dest.to_string_lossy().into_owned()));
         }
     }
 
-    if let Some(state_tbl) = parsed
-        .get("hooks")
-        .and_then(Value::as_object)
-        .and_then(|h| h.get("state"))
-        .and_then(Value::as_object)
-    {
-        for (key, entry) in state_tbl {
-            if !entry.is_object() {
-                continue;
-            }
-            let Some(rest) = strip_codex_home_prefix(key, prefixes, env) else {
-                continue;
-            };
-            if !is_mirrored_codex_relative_path(rest.split(':').next().unwrap_or("")) {
-                continue;
-            }
-            replacements.push((key.clone(), format!("{user_str}/{rest}")));
-        }
-    }
-
-    if replacements.is_empty() {
+    if replacements.is_empty() && stripped_hook_keys.is_empty() {
         return None;
     }
-    replacements.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
-    replacements.dedup();
 
-    let rewritten = rewrite_toml_quoted_strings(after_content, &replacements);
+    let after_strip = if stripped_hook_keys.is_empty() {
+        after_content.to_string()
+    } else {
+        remove_toml_hook_state_sections(after_content, stripped_hook_keys)
+    };
+
+    let rewritten = if replacements.is_empty() {
+        after_strip
+    } else {
+        replacements.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+        replacements.dedup();
+        rewrite_toml_quoted_strings(&after_strip, &replacements)
+    };
     if rewritten == after_content {
         return None;
     }
@@ -1245,6 +1453,7 @@ mod windows_toml_normalization_tests {
             &expected_next,
             resolved_user,
             &prefixes,
+            &BTreeSet::new(),
             &env,
         )
         .expect("surgical rewrite should succeed for Windows basic TOML strings");
@@ -1270,6 +1479,7 @@ mod windows_toml_normalization_tests {
             &lit_expected,
             resolved_user,
             &prefixes,
+            &BTreeSet::new(),
             &env,
         )
         .expect("surgical rewrite should succeed for Windows literal TOML strings");
@@ -1297,6 +1507,7 @@ mod windows_toml_normalization_tests {
                 &apo_expected,
                 apo_user,
                 &prefixes,
+                &BTreeSet::new(),
                 &env,
             )
             .is_none(),
@@ -1345,6 +1556,7 @@ mod windows_toml_normalization_tests {
             &expected_next,
             resolved_user,
             &prefixes,
+            &BTreeSet::new(),
             &env,
         )
         .expect("multiline UTF-8 TOML should normalize cleanly without panic");
@@ -1383,5 +1595,121 @@ mod windows_toml_normalization_tests {
             !rt.join("brand-new.jsonl").exists(),
             "source file must be unlinked after atomic hard_link write-back"
         );
+    }
+
+    #[test]
+    fn normalize_writeback_strips_temp_pane_hook_state_preserves_user_plugin_and_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_codex = tmp.path().join("home/.codex");
+        let rt_dir = tmp.path().join("state/codex-runtime/pane-active1");
+        fs::create_dir_all(&user_codex).unwrap();
+        fs::create_dir_all(&rt_dir).unwrap();
+        let cfg_path = user_codex.join("config.toml");
+
+        let user_hook_key = format!("{}/hooks.json:session_start:0:0", user_codex.display());
+        let plugin_hook_key = "gitkraken-hooks@gitkraken:hooks/hooks.json:session_start:0:0";
+        let dead_pane_key =
+            "/Users/alice/.local/state/pdd/codex-runtime/pane-rsvJk9/hooks.json:session_start:2:0";
+        let active_pane_key = format!("{}/hooks.json:session_start:2:0", rt_dir.display());
+        let agy_hook_key =
+            "/Users/alice/.local/state/pdd/agy-runtime/session-z1/home/.codex/hooks.json:session_start:0:0";
+
+        let raw = format!(
+            "# Top user comment\nmodel = \"gpt-5.4\"\n\n# Real user hook\n[hooks.state.{u}]\ntrusted_hash = \"sha256:user111\"\n\n[hooks.state.{d}]\ntrusted_hash = \"sha256:dead222\"\n\n[hooks.state.{a}]\ntrusted_hash = \"sha256:act333\"\n\n[hooks.state.{g}]\ntrusted_hash = \"sha256:agy444\"\n\n# Plugin hook comment\n[hooks.state.{p}]\ntrusted_hash = \"sha256:plug555\"\n",
+            u = serde_json::to_string(&user_hook_key).unwrap(),
+            d = serde_json::to_string(dead_pane_key).unwrap(),
+            a = serde_json::to_string(&active_pane_key).unwrap(),
+            g = serde_json::to_string(agy_hook_key).unwrap(),
+            p = serde_json::to_string(plugin_hook_key).unwrap(),
+        );
+        fs::write(&cfg_path, &raw).unwrap();
+
+        let env = BTreeMap::new();
+        assert!(needs_codex_config_writeback_normalization(
+            &rt_dir,
+            &cfg_path,
+            Some(&raw)
+        ));
+        assert!(normalize_codex_config_writeback(
+            &user_codex,
+            &rt_dir,
+            &cfg_path,
+            Some(&raw),
+            &env
+        ));
+
+        let cleaned = fs::read_to_string(&cfg_path).unwrap();
+        assert!(cleaned.contains("# Top user comment"), "{cleaned}");
+        assert!(cleaned.contains("# Real user hook"), "{cleaned}");
+        assert!(cleaned.contains("# Plugin hook comment"), "{cleaned}");
+        assert!(!cleaned.contains("pane-rsvJk9"), "{cleaned}");
+        assert!(!cleaned.contains("pane-active1"), "{cleaned}");
+        assert!(!cleaned.contains("agy-runtime"), "{cleaned}");
+        let parsed = parse_codex_toml_quiet(Some(&cleaned)).unwrap();
+        let state_tbl = parsed["hooks"]["state"].as_object().unwrap();
+        assert_eq!(state_tbl.len(), 2, "{state_tbl:?}");
+        assert!(state_tbl.contains_key(&user_hook_key));
+        assert!(state_tbl.contains_key(plugin_hook_key));
+        assert!(!needs_codex_config_writeback_normalization(
+            &rt_dir,
+            &cfg_path,
+            Some(&cleaned)
+        ));
+    }
+
+    #[test]
+    fn write_back_new_codex_runtime_entries_ignores_pdd_pane_pid_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user");
+        let rt = tmp.path().join("pane-test1");
+        fs::create_dir_all(&user).unwrap();
+        fs::create_dir_all(&rt).unwrap();
+        fs::write(rt.join(".pdd-pane.pid"), b"12345\n").unwrap();
+
+        let moved = write_back_new_codex_runtime_entries(&user, &rt);
+        assert_eq!(moved, 0);
+        assert!(!user.join(".pdd-pane.pid").exists());
+    }
+
+    #[test]
+    fn normalize_writeback_strips_windows_codex_home_and_custom_active_rt_when_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_codex = tmp.path().join("home/.codex");
+        let custom_rt = tmp.path().join("custom-isolated-dir");
+        fs::create_dir_all(&user_codex).unwrap();
+        fs::create_dir_all(&custom_rt).unwrap();
+        let cfg_path = user_codex.join("config.toml");
+
+        let win_ch_key = r"C:\Users\alice\.local\state\pdd\codex-home\hooks.json:session_start:0:0";
+        let custom_rt_key = format!("{}/hooks.json:session_start:0:0", custom_rt.display());
+        let plugin_key = "gitkraken-hooks@gitkraken:hooks/hooks.json:session_start:0:0";
+        let raw = format!(
+            "# Keep me\n[hooks.state.{w}]\ntrusted_hash = \"sha256:win1\"\n\n[hooks.state.{c}]\ntrusted_hash = \"sha256:cust2\"\n\n# Keep plugin comment\n[hooks.state.{p}]\ntrusted_hash = \"sha256:plug3\"\n",
+            w = serde_json::to_string(win_ch_key).unwrap(),
+            c = serde_json::to_string(&custom_rt_key).unwrap(),
+            p = serde_json::to_string(plugin_key).unwrap(),
+        );
+        fs::write(&cfg_path, &raw).unwrap();
+
+        let env = BTreeMap::new();
+        assert!(needs_codex_config_writeback_normalization(
+            &custom_rt,
+            &cfg_path,
+            Some(&raw)
+        ));
+        assert!(normalize_codex_config_writeback(
+            &user_codex,
+            &custom_rt,
+            &cfg_path,
+            Some(&raw),
+            &env
+        ));
+
+        let cleaned = fs::read_to_string(&cfg_path).unwrap();
+        assert!(cleaned.contains("# Keep me"), "{cleaned}");
+        assert!(cleaned.contains("# Keep plugin comment"), "{cleaned}");
+        assert!(!cleaned.contains("codex-home"), "{cleaned}");
+        assert!(!cleaned.contains("custom-isolated-dir"), "{cleaned}");
+        assert!(cleaned.contains(plugin_key), "{cleaned}");
     }
 }

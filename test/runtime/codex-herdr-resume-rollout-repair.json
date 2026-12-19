@@ -35,25 +35,56 @@
             "rollout_path": "state/codex-runtime/pdd-codex-pin-77/archived_sessions/2026/12/17/rollout-b.jsonl"
           },
           {
+            "id": "thr-agy",
+            "rollout_path": "home/.local/state/pdd/agy-runtime/session-abc1/home/.codex/sessions/2026/12/18/rollout-agy.jsonl"
+          },
+          {
+            "id": "thr-codex-home",
+            "rollout_path": "home/.local/state/pdd/codex-home/sessions/2026/12/16/rollout-ch.jsonl"
+          },
+          {
             "id": "thr-durable",
             "rollout_path": "home/.codex/sessions/2026/12/19/rollout-c.jsonl"
+          }
+        ],
+        "skipped_rollout_rows": [
+          {
+            "migration_id": "mig-1",
+            "rollout_path": "old-state/codex-runtime/pane-dead9/sessions/2026/12/18/rollout-a.jsonl"
+          },
+          {
+            "migration_id": "mig-2",
+            "rollout_path": "home/.local/state/pdd/codex-home/sessions/2026/12/16/rollout-ch.jsonl"
+          },
+          {
+            "migration_id": "mig-2",
+            "rollout_path": "home/.codex/sessions/2026/12/16/rollout-ch.jsonl"
           }
         ],
         "existing_user_files": [
           "home/.codex/sessions/2026/12/18/rollout-a.jsonl",
           "home/.codex/archived_sessions/2026/12/17/rollout-b.jsonl",
+          "home/.codex/sessions/2026/12/18/rollout-agy.jsonl",
+          "home/.codex/sessions/2026/12/16/rollout-ch.jsonl",
           "home/.codex/sessions/2026/12/19/rollout-c.jsonl"
         ]
       },
       "checks": {
         "auto-heal-vanished-pane-rows": [
-          ["result", "/scanned", "=", 3],
-          ["result", "/repaired", "=", 2],
+          ["result", "/scanned", "=", 5],
+          ["result", "/repaired", "=", 4],
           ["result", "/skipped", "=", 1],
           ["result", "/updates/0/id", "=", "thr-pane"],
           ["result", "/updates/0/new_path", "=", "home/.codex/sessions/2026/12/18/rollout-a.jsonl"],
           ["result", "/updates/1/id", "=", "thr-pin"],
-          ["result", "/updates/1/new_path", "=", "home/.codex/archived_sessions/2026/12/17/rollout-b.jsonl"]
+          ["result", "/updates/1/new_path", "=", "home/.codex/archived_sessions/2026/12/17/rollout-b.jsonl"],
+          ["result", "/updates/2/id", "=", "thr-agy"],
+          ["result", "/updates/2/new_path", "=", "home/.codex/sessions/2026/12/18/rollout-agy.jsonl"],
+          ["result", "/updates/3/id", "=", "thr-codex-home"],
+          ["result", "/updates/3/new_path", "=", "home/.codex/sessions/2026/12/16/rollout-ch.jsonl"],
+          ["result", "/skipped_rollouts_repaired", "=", 1],
+          ["result", "/skipped_rollout_updates/0/migration_id", "=", "mig-1"],
+          ["result", "/skipped_rollout_updates/0/new_path", "=", "home/.codex/sessions/2026/12/18/rollout-a.jsonl"]
         ]
       }
     },
@@ -90,6 +121,22 @@
       }
     },
     {
+      "id": "reject-agy-session-traversal-attempt",
+      "op": "canonicalize_rollout_path",
+      "input": {
+        "rollout_path": "state/agy-runtime/../home/.codex/sessions/2026/12/19/rollout-1.jsonl",
+        "user_codex_home": "home/.codex",
+        "runtime_root": "state/codex-runtime",
+        "existing_user_files": ["home/.codex/sessions/2026/12/19/rollout-1.jsonl"]
+      },
+      "checks": {
+        "reject-path-traversal": [
+          ["result", "/rewritten", "=", false],
+          ["result", "/reason", "=", "unsafe_path"]
+        ]
+      }
+    },
+    {
       "id": "leave-unrelated-path-alone",
       "op": "canonicalize_rollout_path",
       "input": {
@@ -102,6 +149,123 @@
         "preserve-unrelated-paths": [
           ["result", "/rewritten", "=", false],
           ["result", "/reason", "=", "not_runtime_path"]
+        ]
+      }
+    },
+    {
+      "id": "sweep-orphaned-pane-dirs",
+      "op": "plan_orphaned_pane_sweep",
+      "input": {
+        "now_epoch_secs": 10000,
+        "legacy_stale_secs": 3600,
+        "current_pane_name": "pane-current",
+        "entries": [
+          {
+            "name": "pane-dead-pid",
+            "is_dir": true,
+            "is_symlink": false,
+            "owned_by_user": true,
+            "owner_pid": 4242,
+            "pid_alive": false,
+            "mtime_epoch_secs": 9990
+          },
+          {
+            "name": "pane-live-pid",
+            "is_dir": true,
+            "is_symlink": false,
+            "owned_by_user": true,
+            "owner_pid": 5252,
+            "pid_alive": true,
+            "mtime_epoch_secs": 1000
+          },
+          {
+            "name": "pane-current",
+            "is_dir": true,
+            "is_symlink": false,
+            "owned_by_user": true,
+            "owner_pid": 6262,
+            "pid_alive": false,
+            "mtime_epoch_secs": 1000
+          },
+          {
+            "name": "pane-legacy-stale",
+            "is_dir": true,
+            "is_symlink": false,
+            "owned_by_user": true,
+            "mtime_epoch_secs": 6000
+          },
+          {
+            "name": "pane-legacy-fresh",
+            "is_dir": true,
+            "is_symlink": false,
+            "owned_by_user": true,
+            "mtime_epoch_secs": 9500
+          },
+          {
+            "name": "pane-symlink",
+            "is_dir": true,
+            "is_symlink": true,
+            "owned_by_user": true,
+            "owner_pid": 7272,
+            "pid_alive": false,
+            "mtime_epoch_secs": 1000
+          },
+          {
+            "name": "pane-foreign",
+            "is_dir": true,
+            "is_symlink": false,
+            "owned_by_user": false,
+            "owner_pid": 8282,
+            "pid_alive": false,
+            "mtime_epoch_secs": 1000
+          },
+          {
+            "name": "pdd-codex-501",
+            "is_dir": true,
+            "is_symlink": false,
+            "owned_by_user": true,
+            "mtime_epoch_secs": 1000
+          }
+        ]
+      },
+      "checks": {
+        "sweep-dead-pane-dirs-safely": [
+          ["result", "/remove", "=", ["pane-dead-pid", "pane-legacy-stale"]],
+          ["result", "/keep", "=", ["pane-live-pid", "pane-current", "pane-legacy-fresh", "pane-symlink", "pane-foreign", "pdd-codex-501"]]
+        ]
+      }
+    },
+    {
+      "id": "strip-temporary-runtime-hook-state-keys",
+      "op": "filter_codex_hook_state_writeback",
+      "input": {
+        "user_codex_home": "/Users/alice/.codex",
+        "runtime_codex_home": "/tmp/custom-active-rt",
+        "hook_state_keys": [
+          "/Users/alice/.codex/hooks.json:session_start:0:0",
+          "gitkraken-hooks@gitkraken:hooks/hooks.json:session_start:0:0",
+          "/Users/alice/.local/state/pdd/codex-runtime/pane-rsvJk9/hooks.json:session_start:2:0",
+          "/Users/alice/.local/state/pdd/codex-runtime/pdd-codex-pin-7/hooks.json:session_start:0:0",
+          "/Users/alice/.local/state/pdd/codex-runtime/pdd-codex-501/hooks.json:session_start:0:0",
+          "/Users/alice/.local/state/pdd/agy-runtime/session-abc/home/.codex/hooks.json:session_start:0:0",
+          "/Users/alice/.local/state/pdd/codex-home/hooks.json:session_start:0:0",
+          "/tmp/custom-active-rt/hooks.json:session_start:1:0"
+        ]
+      },
+      "checks": {
+        "strip-temp-runtime-hook-state": [
+          ["result", "/keep", "=", [
+            "/Users/alice/.codex/hooks.json:session_start:0:0",
+            "gitkraken-hooks@gitkraken:hooks/hooks.json:session_start:0:0"
+          ]],
+          ["result", "/strip", "=", [
+            "/Users/alice/.local/state/pdd/codex-runtime/pane-rsvJk9/hooks.json:session_start:2:0",
+            "/Users/alice/.local/state/pdd/codex-runtime/pdd-codex-pin-7/hooks.json:session_start:0:0",
+            "/Users/alice/.local/state/pdd/codex-runtime/pdd-codex-501/hooks.json:session_start:0:0",
+            "/Users/alice/.local/state/pdd/agy-runtime/session-abc/home/.codex/hooks.json:session_start:0:0",
+            "/Users/alice/.local/state/pdd/codex-home/hooks.json:session_start:0:0",
+            "/tmp/custom-active-rt/hooks.json:session_start:1:0"
+          ]]
         ]
       }
     }

@@ -260,23 +260,89 @@ fn herdr_pane_pdd_codex_binary_repairs_new_and_existing_dead_rollouts() {
     let home_dir = tmp.path().join("home");
     let user_codex = home_dir.join(".codex");
     let state_dir = tmp.path().join("state");
-    let runtime_root = state_dir.join("pdd").join("codex-runtime");
+    let runtime_root = state_dir.join("pdd/codex-runtime");
     fs::create_dir_all(user_codex.join("sessions/2026/12/18")).unwrap();
+    fs::create_dir_all(user_codex.join("sessions/2026/12/17")).unwrap();
+    fs::create_dir_all(user_codex.join("sessions/2026/12/16")).unwrap();
     fs::create_dir_all(user_codex.join("sessions/2026/12/19")).unwrap();
     fs::create_dir_all(&runtime_root).unwrap();
 
-    // Durable rollout for a previously closed Herdr pane (`pane-dead99` no longer exists).
+    // Durable rollout files under ~/.codex/sessions/
     let old_durable = user_codex.join("sessions/2026/12/18/rollout-old.jsonl");
+    let agy_durable = user_codex.join("sessions/2026/12/17/rollout-agy.jsonl");
+    let ch_durable = user_codex.join("sessions/2026/12/16/rollout-ch.jsonl");
     fs::write(
         &old_durable,
         "{\"type\":\"session_meta\",\"id\":\"thr-old\"}\n",
     )
     .unwrap();
+    fs::write(
+        &agy_durable,
+        "{\"type\":\"session_meta\",\"id\":\"thr-agy\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        &ch_durable,
+        "{\"type\":\"session_meta\",\"id\":\"thr-ch\"}\n",
+    )
+    .unwrap();
+
     let old_dead_pane_path = runtime_root
         .join("pane-dead99")
         .join("sessions/2026/12/18/rollout-old.jsonl");
+    let agy_dead_path = state_dir
+        .join("pdd/agy-runtime/session-agy42/home/.codex")
+        .join("sessions/2026/12/17/rollout-agy.jsonl");
+    let ch_dead_path = state_dir
+        .join("pdd/codex-home")
+        .join("sessions/2026/12/16/rollout-ch.jsonl");
 
-    // Pre-existing Codex SQLite state DB with the dead pane path.
+    // Pre-existing dead pane dir (with an exited PID) AND a live sibling pane dir (current test PID).
+    let dead_pid = {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    };
+    let leaked_dead_pane = runtime_root.join("pane-deadleak");
+    fs::create_dir_all(&leaked_dead_pane).unwrap();
+    fs::write(
+        leaked_dead_pane.join(".pdd-pane.pid"),
+        format!("{dead_pid}\n"),
+    )
+    .unwrap();
+
+    let live_sibling_pane = runtime_root.join("pane-liveother");
+    fs::create_dir_all(&live_sibling_pane).unwrap();
+    fs::write(
+        live_sibling_pane.join(".pdd-pane.pid"),
+        format!("{}\n", std::process::id()),
+    )
+    .unwrap();
+
+    // Pre-existing ~/.codex/config.toml with user comment, real user hook, plugin hook,
+    // AND a polluted dead pane-* hooks.state section.
+    let user_hook_key = format!("{}/hooks.json:session_start:0:0", user_codex.display());
+    let plugin_hook_key = "gitkraken-hooks@gitkraken:hooks/hooks.json:session_start:0:0";
+    let stale_pane_hook_key =
+        "/Users/alice/.local/state/pdd/codex-runtime/pane-rsvJk9/hooks.json:session_start:2:0";
+    let user_cfg_path = user_codex.join("config.toml");
+    fs::write(
+        &user_cfg_path,
+        format!(
+            "# Keep user config comment\nmodel = \"gpt-5.4\"\n\n[hooks.state.{u}]\ntrusted_hash = \"sha256:user111\"\n\n[hooks.state.{s}]\ntrusted_hash = \"sha256:dead222\"\n\n[hooks.state.{p}]\ntrusted_hash = \"sha256:plug333\"\n",
+            u = serde_json::to_string(&user_hook_key).unwrap(),
+            s = serde_json::to_string(&stale_pane_hook_key).unwrap(),
+            p = serde_json::to_string(&plugin_hook_key).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    // Pre-existing Codex SQLite state DB with dead pane, agy-runtime, codex-home,
+    // AND rollout_migration_skipped_rollouts rows.
     let db_path = user_codex.join("state_5.sqlite");
     {
         let conn = Connection::open(&db_path).unwrap();
@@ -285,6 +351,15 @@ fn herdr_pane_pdd_codex_binary_repairs_new_and_existing_dead_rollouts() {
                 id TEXT PRIMARY KEY,
                 rollout_path TEXT NOT NULL,
                 title TEXT NOT NULL
+            );
+            CREATE TABLE rollout_migration_skipped_rollouts (
+                migration_id TEXT NOT NULL,
+                rollout_path TEXT NOT NULL,
+                rollout_size_bytes INTEGER NOT NULL,
+                rollout_modified_at_ns INTEGER NOT NULL,
+                skip_reason TEXT NOT NULL,
+                skipped_at INTEGER NOT NULL,
+                PRIMARY KEY (migration_id, rollout_path)
             );",
         )
         .unwrap();
@@ -297,13 +372,28 @@ fn herdr_pane_pdd_codex_binary_repairs_new_and_existing_dead_rollouts() {
             ],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO threads (id, rollout_path, title) VALUES (?1, ?2, ?3)",
+            params!["thr-agy", agy_dead_path.to_string_lossy(), "AGY Chat"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads (id, rollout_path, title) VALUES (?1, ?2, ?3)",
+            params!["thr-ch", ch_dead_path.to_string_lossy(), "Codex Home Chat"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rollout_migration_skipped_rollouts VALUES ('mig-1', ?1, 42, 1000, 'err', 1)",
+            params![old_dead_pane_path.to_string_lossy()],
+        )
+        .unwrap();
     }
 
-    // Fake codex binary that simulates codex-cli 0.179.0:
-    // 1. Verifies CODEX_HOME is a Herdr `pane-*` runtime dir.
-    // 2. Verifies `thr-old` was ALREADY healed on startup before codex ran.
-    // 3. Writes a new rollout file through `$CODEX_HOME/sessions/...` and records the
-    //    temporary `$CODEX_HOME/sessions/...` path into `$HOME/.codex/state_5.sqlite`.
+    // Fake codex binary that simulates codex-cli:
+    // 1. Verifies CODEX_HOME is a Herdr `pane-*` dir with `.pdd-pane.pid`.
+    // 2. Verifies dead pane dir was swept on startup while live sibling pane survived.
+    // 3. Verifies thr-old, thr-agy, thr-ch, AND rollout_migration_skipped_rollouts were healed on startup.
+    // 4. Writes a new rollout file + threads row + active pane hooks.state entry into config.toml.
     let observed_pane_file = tmp.path().join("observed_pane_home.txt");
     let fake_codex = write_executable_script(
         tmp.path(),
@@ -315,13 +405,22 @@ if [ "${{1:-}}" = "app-server" ]; then
   exit 0
 fi
 printf '%s' "$CODEX_HOME" > "{observed}"
-python3 - "$CODEX_HOME" "{db}" "{old_durable}" <<'PY'
-import os, sqlite3, sys
-codex_home, db_path, expected_old = sys.argv[1], sys.argv[2], sys.argv[3]
+python3 - "$CODEX_HOME" "{db}" "{old_durable}" "{agy_durable}" "{ch_durable}" "{dead_pane}" "{live_pane}" <<'PY'
+import json, os, sqlite3, sys
+codex_home, db_path, exp_old, exp_agy, exp_ch, dead_pane, live_pane = sys.argv[1:8]
 assert "/pane-" in codex_home, f"expected Herdr pane-* CODEX_HOME, got {{codex_home}}"
+pid_file = os.path.join(codex_home, ".pdd-pane.pid")
+assert os.path.isfile(pid_file) and int(open(pid_file).read().strip()) > 0, "missing .pdd-pane.pid"
+assert not os.path.exists(dead_pane), f"dead pane should have been swept on startup: {{dead_pane}}"
+assert os.path.isdir(live_pane), f"live sibling pane must NOT be swept: {{live_pane}}"
+
 conn = sqlite3.connect(db_path)
-row = conn.execute("SELECT rollout_path FROM threads WHERE id = 'thr-old'").fetchone()
-assert row and row[0] == expected_old, f"expected startup auto-heal to {{expected_old}}, got {{row}}"
+for tid, exp in [("thr-old", exp_old), ("thr-agy", exp_agy), ("thr-ch", exp_ch)]:
+    row = conn.execute("SELECT rollout_path FROM threads WHERE id = ?", (tid,)).fetchone()
+    assert row and row[0] == exp, f"expected {{tid}} healed on startup to {{exp}}, got {{row}}"
+sk = conn.execute("SELECT rollout_path FROM rollout_migration_skipped_rollouts WHERE migration_id = 'mig-1'").fetchone()
+assert sk and sk[0] == exp_old, f"expected skipped_rollouts healed to {{exp_old}}, got {{sk}}"
+
 new_rel = "sessions/2026/12/19/rollout-new.jsonl"
 pane_rollout = os.path.join(codex_home, new_rel)
 os.makedirs(os.path.dirname(pane_rollout), exist_ok=True)
@@ -333,11 +432,21 @@ conn.execute(
 )
 conn.commit()
 conn.close()
+
+# Simulate codex writing a pane-scoped hooks.state trust entry into ~/.codex/config.toml (via symlink).
+cfg_path = os.path.join(codex_home, "config.toml")
+pane_hook_key = f"{{codex_home}}/hooks.json:session_start:2:0"
+with open(cfg_path, "a") as f:
+    f.write(f"\n[hooks.state.{{json.dumps(pane_hook_key)}}]\ntrusted_hash = \"sha256:active999\"\n")
 PY
 "#,
             observed = observed_pane_file.display(),
             db = db_path.display(),
             old_durable = old_durable.display(),
+            agy_durable = agy_durable.display(),
+            ch_durable = ch_durable.display(),
+            dead_pane = leaked_dead_pane.display(),
+            live_pane = live_sibling_pane.display(),
         ),
     );
 
@@ -370,18 +479,20 @@ PY
         String::from_utf8_lossy(&status.stderr)
     );
 
-    // 1. Temporary pane dir was deleted on exit.
+    // 1. Temporary pane dir was deleted on exit; live sibling pane still exists; .pdd-pane.pid never leaked to ~/.codex.
     let pane_dir_str = fs::read_to_string(&observed_pane_file).unwrap();
     assert!(
         !PathBuf::from(&pane_dir_str).exists(),
         "temporary Herdr pane dir should be deleted on exit: {pane_dir_str}"
     );
+    assert!(live_sibling_pane.is_dir());
+    assert!(!user_codex.join(".pdd-pane.pid").exists());
 
     // 2. New rollout file exists durably in ~/.codex/sessions/...
     let new_durable = user_codex.join("sessions/2026/12/19/rollout-new.jsonl");
     assert!(new_durable.is_file());
 
-    // 3. BOTH old and new threads in state_5.sqlite point to durable ~/.codex/sessions/... paths!
+    // 3. ALL threads (old pane, agy-runtime, codex-home, new pane) point to durable ~/.codex/sessions/... paths!
     {
         let conn = Connection::open(&db_path).unwrap();
         let mut stmt = conn
@@ -396,6 +507,16 @@ PY
             rows,
             vec![
                 (
+                    "thr-agy".to_string(),
+                    agy_durable.to_string_lossy().into_owned(),
+                    "AGY Chat".to_string()
+                ),
+                (
+                    "thr-ch".to_string(),
+                    ch_durable.to_string_lossy().into_owned(),
+                    "Codex Home Chat".to_string()
+                ),
+                (
                     "thr-new".to_string(),
                     new_durable.to_string_lossy().into_owned(),
                     "New Herdr Chat".to_string()
@@ -409,7 +530,19 @@ PY
         );
     }
 
-    // 4. Simulate a SIGKILLed pane leaving a fresh dead row, then run `pdd-codex resume --all`
+    // 4. Verify ~/.codex/config.toml stripped BOTH stale pane-rsvJk9 AND active pane hooks.state,
+    //    while preserving user comment, real user hook, and plugin hook!
+    let final_cfg = fs::read_to_string(&user_cfg_path).unwrap();
+    assert!(
+        final_cfg.contains("# Keep user config comment"),
+        "{final_cfg}"
+    );
+    assert!(final_cfg.contains(&user_hook_key), "{final_cfg}");
+    assert!(final_cfg.contains(plugin_hook_key), "{final_cfg}");
+    assert!(!final_cfg.contains("pane-rsvJk9"), "{final_cfg}");
+    assert!(!final_cfg.contains(&pane_dir_str), "{final_cfg}");
+
+    // 5. Simulate a SIGKILLed pane leaving a fresh dead row, then run `pdd-codex resume --all`
     //    and verify startup auto-heal repairs it BEFORE `codex resume --all` reads SQLite!
     let crashed_durable = user_codex.join("sessions/2026/12/19/rollout-crashed.jsonl");
     fs::write(
