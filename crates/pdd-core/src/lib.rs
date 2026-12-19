@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod graph;
 pub mod markdown;
 pub mod ownership;
+pub mod project_entry;
 pub mod prompt_meta;
 pub mod runtime_scope;
 pub mod scenario;

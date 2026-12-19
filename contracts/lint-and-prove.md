@@ -137,10 +137,10 @@ Emitted by offline `pdd lint` and advisory `pdd lint --ai` for one violation wit
 | path | text | yes | Canonical repo-relative file path (prompt, Story, [ScenarioSpec](#scenariospec), contract, drawing, or code). |
 | line | integer | yes | 1-based line number. |
 | code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `pdd-config-invalid`, `broken-prompt-header`, `prompt-dependency-cycle`, `dropped-negative-probes`). |
-| category | text | yes | `prompt dependency`, `product boundary`, `prompt ownership`, `Story hygiene`, `svg layout`, `markdown integrity`, or `ai-lint`. |
+| category | text | yes | `prompt dependency`, `product boundary`, `prompt ownership`, `Story hygiene`, `svg layout`, `markdown integrity`, `diff gate`, or `ai-lint`. |
 | severity | text | yes | `error`, `warn`, or `info`; Offline errors exit `1`. Offline warnings exit `1` when the count exceeds the requested limit. AI findings stay advisory. |
 | message | text | yes | Violation detail, invariant, and fix; AI findings require verified file:line quotes. |
-| rerun | text | no | Suggested command (`pdd lint`, `pdd prove`). |
+| rerun | text | no | Suggested command (`pdd lint`, `pdd lint --diff`, `pdd prove`). |
 
 ### PromptCardSvg
 Produced by `pdd draw [PATH...] [--check] [--theme auto|light|dark] [--out-dir PATH]` from a [PromptSpine](#promptspine); deterministic static SVG output (`920` px compact width, expanding up to `1120` px when structured object tables are present) or check result, never saved as runtime state.
