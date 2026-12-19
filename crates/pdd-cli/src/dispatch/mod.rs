@@ -938,6 +938,20 @@ fn run_post_command_skill_sync<W: std::io::Write>(
             names.join(", ")
         );
     }
+    if !outcome.updated_instructions.is_empty() {
+        let home_str = home.to_string_lossy();
+        let names: Vec<String> = outcome
+            .updated_instructions
+            .iter()
+            .map(|p| {
+                pdd_infra::path::display_path(
+                    &p.to_string_lossy(),
+                    (!home_str.is_empty()).then_some(home_str.as_ref()),
+                )
+            })
+            .collect();
+        let _ = writeln!(stderr, "Refreshed PDD instructions ({}).", names.join(", "));
+    }
     for warning in &outcome.warnings {
         let _ = writeln!(stderr, "{warning}");
     }

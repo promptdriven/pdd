@@ -10,7 +10,13 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod block_check;
 mod global_file;
+pub use block_check::{
+    find_deprecated_refs, global_instruction_candidates, inspect_global_pdd_blocks,
+    inspect_pdd_block_bytes, inspect_pdd_blocks, refresh_existing_global_pdd_blocks, BlockScope,
+    BlockState, InspectedBlockStatus, InspectedInstructionFile,
+};
 #[cfg(windows)]
 pub(crate) use global_file::global_instruction_owned_by_user;
 

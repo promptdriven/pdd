@@ -43,9 +43,9 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | `pdd status --changed [PATH...] [--from RANGE] [--branch] [--all] [--check] [--json]` | Inspect changed code files against their owning prompts and changed symbols using local Git and working files only (read-only, zero AI calls). --from, --branch, or --check implies --changed; --check fails with exit 1 on broken ownership links or stale legacy hashes. |
 | `pdd owner <file...> [--json]` | Show which prompt owns each file from top-of-file Prompt: comments (including Generated from comments); local files only. |
 | `pdd migrate` | Move prompt owners into file comments and convert Story tests to named criteria. |
-| `pdd update [--dry-run]` | Update pdd through npm, Volta, uv tool, or pipx and refresh skills. |
+| `pdd update [--dry-run]` | Update pdd through npm, Volta, uv tool, or pipx and refresh skills and global instruction blocks. |
 | `pdd install <tool> [--yes] [--dry-run] [--json]` | Install optional companion tools (supported: herdr). Checks whether the tool is already installed before running the official platform installer; asks [y/N] on an interactive TTY unless --yes is passed; pass --dry-run to preview the command without executing. |
-| `pdd doctor [--json]` | Run read-only health checks for Node (>= 22.16.0), competing pdd installs, login-shell PATH splits, legacy shell blocks, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found. |
+| `pdd doctor [--json]` | Run read-only health checks for Node (>= 22.16.0), competing pdd installs, login-shell PATH splits, legacy shell blocks, agent skills, MCP configs, instruction blocks, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found. |
 | `pdd request-access [--accept-terms --use-case CASE \| --status \| --wait]` | Request PDD Cloud access, check waitlist status, or wait for review. |
 | `pdd telemetry [--json]` | Show coding-agent timing sync status (local ~/.pdd/telemetry.json, PDD_TELEMETRY env override, and PDD Cloud preference). Only active time numbers are shared — never code, prompt text, or file names. |
 | `pdd telemetry status [--json]` | Show coding-agent timing sync status (local ~/.pdd/telemetry.json, PDD_TELEMETRY env override, and PDD Cloud preference). |

@@ -1,5 +1,6 @@
 // Prompt: prompts/cli/project-setup.prompt.md
 
+use super::block_check::{inspect_pdd_block_bytes, BlockState};
 use super::{instruction_content, END, START};
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -125,6 +126,84 @@ pub(super) fn update(path: &Path) -> Result<bool, Failure> {
         .open_file(&target_name, FileAccess::Update)
         .map_err(access)?;
     commit(path, &original, &mut writer, &old, &content).map(|()| true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefreshOutcome {
+    Updated,
+    Unchanged,
+    Skipped,
+}
+
+/// Safely refresh ONLY an existing regular global file owned by the current user that already
+/// contains a `<!-- pdd:start -->`...`<!-- pdd:end -->` span. Never creates files or directories,
+/// never modifies files without markers, and never touches non-regular or foreign-owned files.
+pub(super) fn has_git_ancestor(dir: &Path) -> bool {
+    dir.ancestors().any(|anc| anc.join(".git").exists())
+}
+
+pub(super) fn refresh_existing(path: &Path) -> Result<RefreshOutcome, Failure> {
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(RefreshOutcome::Skipped);
+    }
+    let Ok(target) = fs::canonicalize(path) else {
+        return Ok(RefreshOutcome::Skipped);
+    };
+    let Ok(metadata) = fs::symlink_metadata(&target) else {
+        return Ok(RefreshOutcome::Skipped);
+    };
+    if !metadata.is_file() || is_reparse_point(&metadata) {
+        return Ok(RefreshOutcome::Skipped);
+    }
+    let (Some(directory_path), Some(target_name)) = (target.parent(), target.file_name()) else {
+        return Ok(RefreshOutcome::Skipped);
+    };
+    // Never write into any Git repository worktree (e.g. a symlink into a repo or nested $HOME).
+    if has_git_ancestor(directory_path) {
+        return Ok(RefreshOutcome::Skipped);
+    }
+    let Ok(directory) = Directory::open(directory_path, false) else {
+        return Ok(RefreshOutcome::Skipped);
+    };
+    let Ok(mut original) = directory.open_file(target_name, FileAccess::Read) else {
+        return Ok(RefreshOutcome::Skipped);
+    };
+    if check_metadata(&original).is_err() {
+        return Ok(RefreshOutcome::Skipped);
+    }
+    let mut old = Vec::new();
+    original.read_to_end(&mut old).map_err(access)?;
+    match inspect_pdd_block_bytes(&old) {
+        BlockState::Absent => return Ok(RefreshOutcome::Skipped),
+        BlockState::Current => return Ok(RefreshOutcome::Unchanged),
+        BlockState::Malformed => {
+            return Err((
+                format!(
+                    "malformed_markers: expected exactly one {START} line followed by one {END} line"
+                ),
+                "Repair the marker pair or remove all managed marker lines.",
+            ));
+        }
+        BlockState::Stale { .. } => {}
+    }
+    let Some(content) = instruction_content(&old) else {
+        return Err((
+            format!(
+                "malformed_markers: expected exactly one {START} line followed by one {END} line"
+            ),
+            "Repair the marker pair or remove all managed marker lines.",
+        ));
+    };
+    if !path_matches(path, &original) {
+        return Err(drift());
+    }
+    if content == old {
+        return Ok(RefreshOutcome::Unchanged);
+    }
+    let mut writer = directory
+        .open_file(target_name, FileAccess::Update)
+        .map_err(access)?;
+    commit(path, &original, &mut writer, &old, &content).map(|()| RefreshOutcome::Updated)
 }
 
 fn create(directory: &Directory, name: &OsStr, content: &[u8]) -> Result<(), Failure> {

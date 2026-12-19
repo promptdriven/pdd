@@ -3,6 +3,7 @@
 pub(crate) mod bundled;
 pub mod roots;
 
+use crate::install::path_diag::shorten_home_path;
 pub use bundled::{BUNDLED_VERSION, PDD_SKILL_NAMES, RETIRED_SKILL_NAMES};
 pub(crate) use roots::{
     canonical_path, canonical_user_skill_roots, default_primary_skill_root,
@@ -107,9 +108,33 @@ pub struct SyncSkillsOptions<'a> {
 #[derive(Debug, Clone)]
 pub struct SyncSkillsOutcome {
     pub updated: Vec<PathBuf>,
+    pub updated_instructions: Vec<PathBuf>,
     pub errors: Vec<(PathBuf, String)>,
     pub newer_skills: Vec<NewerSkillEntry>,
     pub warnings: Vec<String>,
+}
+
+fn sync_refresh_global_blocks(
+    opts: &SyncSkillsOptions<'_>,
+    home_opt: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    let mut env_copy = opts.env.clone();
+    if let Some(cc) = opts.claude_config_dir {
+        env_copy.insert(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            cc.to_string_lossy().into_owned(),
+        );
+    }
+    if let Some(ch) = opts.codex_home {
+        env_copy.insert("CODEX_HOME".to_string(), ch.to_string_lossy().into_owned());
+    }
+    let outcome = crate::project::refresh_existing_global_pdd_blocks(opts.home, &env_copy);
+    for err in outcome.errors {
+        let shown = shorten_home_path(&err.path.to_string_lossy(), home_opt);
+        warnings.push(format!("Warning: {shown}: {} ({})", err.reason, err.fix));
+    }
+    outcome.updated_files
 }
 
 struct RetiredCtx {
@@ -1319,6 +1344,7 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
     if opts.home.as_os_str().is_empty() {
         return SyncSkillsOutcome {
             updated: Vec::new(),
+            updated_instructions: Vec::new(),
             errors: Vec::new(),
             newer_skills: Vec::new(),
             warnings: Vec::new(),
@@ -1343,6 +1369,7 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
         let warnings = format_cli_skill_skew_warnings(&newer_skills, home_opt);
         return SyncSkillsOutcome {
             updated: Vec::new(),
+            updated_instructions: Vec::new(),
             errors: Vec::new(),
             newer_skills,
             warnings,
@@ -1380,6 +1407,8 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
     }
 
     if owned_roots.is_empty() && retired_only_roots.is_empty() {
+        let mut warnings = Vec::new();
+        let updated_instructions = sync_refresh_global_blocks(opts, home_opt, &mut warnings);
         let any_retired = inspected_roots
             .iter()
             .any(|r| !find_retired_in(r, &ctx).is_empty());
@@ -1388,9 +1417,10 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
         }
         return SyncSkillsOutcome {
             updated: Vec::new(),
+            updated_instructions,
             errors: Vec::new(),
             newer_skills: Vec::new(),
-            warnings: Vec::new(),
+            warnings,
         };
     }
 
@@ -1409,6 +1439,7 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
                 ));
                 return SyncSkillsOutcome {
                     updated,
+                    updated_instructions: Vec::new(),
                     errors,
                     newer_skills,
                     warnings: Vec::new(),
@@ -1469,9 +1500,15 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
         write_sync_state(&sync_file, &version);
     }
 
-    let warnings = format_cli_skill_skew_warnings(&newer_skills, home_opt);
+    let mut warnings = format_cli_skill_skew_warnings(&newer_skills, home_opt);
+    let updated_instructions = if newer_skills.is_empty() {
+        sync_refresh_global_blocks(opts, home_opt, &mut warnings)
+    } else {
+        Vec::new()
+    };
     SyncSkillsOutcome {
         updated,
+        updated_instructions,
         errors,
         newer_skills,
         warnings,
