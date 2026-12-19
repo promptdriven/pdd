@@ -517,7 +517,8 @@ fn doctor_passes_on_current_blocks_and_flags_malformed_markers() {
 
 #[test]
 fn setup_update_and_skill_sync_auto_refresh_stale_global_blocks_without_touching_repo() {
-    use pdd_setup::skills::{sync_owned_user_skills, SyncSkillsOptions};
+    use pdd_setup::project::sync_owned_user_skills_and_global_blocks;
+    use pdd_setup::skills::SyncSkillsOptions;
 
     let home = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
@@ -589,7 +590,7 @@ fn setup_update_and_skill_sync_auto_refresh_stale_global_blocks_without_touching
 
     // Now test skill auto-sync refreshing a stale global block on a version pass.
     fs::write(home.path().join(".codex/AGENTS.md"), stale_codex).unwrap();
-    let sync = sync_owned_user_skills(&SyncSkillsOptions {
+    let sync = sync_owned_user_skills_and_global_blocks(&SyncSkillsOptions {
         package_root: None,
         home: home.path(),
         claude_config_dir: None,
@@ -616,9 +617,10 @@ fn setup_update_and_skill_sync_auto_refresh_stale_global_blocks_without_touching
 fn refresh_global_blocks_skips_git_repo_symlinks_preserves_dotfiles_crlf_and_handles_overrides_and_skew(
 ) {
     use pdd_setup::project::{
-        inspect_pdd_blocks, refresh_existing_global_pdd_blocks, BlockScope, InspectedBlockStatus,
+        inspect_pdd_blocks, refresh_existing_global_pdd_blocks,
+        sync_owned_user_skills_and_global_blocks, BlockScope, InspectedBlockStatus,
     };
-    use pdd_setup::skills::{sync_owned_user_skills, SyncSkillsOptions};
+    use pdd_setup::skills::SyncSkillsOptions;
 
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -754,7 +756,7 @@ fn refresh_global_blocks_skips_git_repo_symlinks_preserves_dotfiles_crlf_and_han
     let newer_block = "# Keep newer\n<!-- pdd:start -->\nNewer future block.\n<!-- pdd:end -->\n";
     fs::write(skew_home.join(".codex/AGENTS.md"), newer_block).unwrap();
     let skew_env = BTreeMap::from([("HOME".to_string(), skew_home.to_string_lossy().into_owned())]);
-    let skew_sync = sync_owned_user_skills(&SyncSkillsOptions {
+    let skew_sync = sync_owned_user_skills_and_global_blocks(&SyncSkillsOptions {
         package_root: None,
         home: &skew_home,
         claude_config_dir: None,
@@ -776,7 +778,7 @@ fn refresh_global_blocks_skips_git_repo_symlinks_preserves_dotfiles_crlf_and_han
         "---\nname: pdd\nmetadata:\n  pdd-skills: 0.1.0\n---\nolder\n",
     )
     .unwrap();
-    let upgrade_sync = sync_owned_user_skills(&SyncSkillsOptions {
+    let upgrade_sync = sync_owned_user_skills_and_global_blocks(&SyncSkillsOptions {
         package_root: None,
         home: &skew_home,
         claude_config_dir: None,

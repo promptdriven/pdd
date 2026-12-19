@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/project-setup.prompt.md
 
-use super::block_check::{inspect_pdd_block_bytes, BlockState};
+use super::block_check::{has_git_ancestor, inspect_pdd_block_bytes, BlockState};
 use super::{instruction_content, END, START};
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -138,10 +138,6 @@ pub(super) enum RefreshOutcome {
 /// Safely refresh ONLY an existing regular global file owned by the current user that already
 /// contains a `<!-- pdd:start -->`...`<!-- pdd:end -->` span. Never creates files or directories,
 /// never modifies files without markers, and never touches non-regular or foreign-owned files.
-pub(super) fn has_git_ancestor(dir: &Path) -> bool {
-    dir.ancestors().any(|anc| anc.join(".git").exists())
-}
-
 pub(super) fn refresh_existing(path: &Path) -> Result<RefreshOutcome, Failure> {
     if fs::symlink_metadata(path).is_err() {
         return Ok(RefreshOutcome::Skipped);

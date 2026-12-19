@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/project-setup.prompt.md
 
-use super::{global_file, GlobalInstructionError, GlobalPromptSpaceOutcome, END, PDD_BLOCK, START};
+use super::{END, PDD_BLOCK, START};
 use crate::skills::{parse_abs_env_path, RETIRED_SKILL_NAMES};
 use pdd_infra::git::git_root;
 use std::collections::{BTreeMap, HashSet};
@@ -140,6 +140,10 @@ pub fn inspect_pdd_block_bytes(raw: &[u8]) -> BlockState {
     }
 }
 
+pub(super) fn has_git_ancestor(dir: &Path) -> bool {
+    dir.ancestors().any(|anc| anc.join(".git").exists())
+}
+
 /// Ordered deduplicated list of known user-global instruction file paths.
 pub fn global_instruction_candidates(home: &Path, env: &BTreeMap<String, String>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -167,7 +171,7 @@ pub fn global_instruction_candidates(home: &Path, env: &BTreeMap<String, String>
         push(home.join(".agents").join("AGENTS.md"));
         // Avoid treating $HOME/AGENTS.md as a global file if $HOME lies inside a Git worktree.
         let home_check = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-        if !global_file::has_git_ancestor(&home_check) {
+        if !has_git_ancestor(&home_check) {
             push(home.join("AGENTS.md"));
         }
     }
@@ -191,7 +195,7 @@ fn inspect_candidate_file(
     // Keep global inspection aligned with `refresh_existing`: never classify a file inside a
     // Git worktree as a global target (which would recommend `pdd setup` even though setup
     // refuses to write into Git repositories).
-    if scope == BlockScope::Global && canon.parent().is_some_and(global_file::has_git_ancestor) {
+    if scope == BlockScope::Global && canon.parent().is_some_and(has_git_ancestor) {
         return None;
     }
     if !seen_canon.insert(canon) {
@@ -301,39 +305,6 @@ pub fn inspect_global_pdd_blocks(
         }
     }
     results
-}
-
-/// Auto-refresh stale `<!-- pdd:start -->`...`<!-- pdd:end -->` spans inside already-existing
-/// user-global instruction files only. Never creates new files, never edits text outside the
-/// markers, and never touches repository files.
-pub fn refresh_existing_global_pdd_blocks(
-    home: &Path,
-    env: &BTreeMap<String, String>,
-) -> GlobalPromptSpaceOutcome {
-    let mut outcome = GlobalPromptSpaceOutcome {
-        updated_files: Vec::new(),
-        unchanged_files: Vec::new(),
-        errors: Vec::new(),
-    };
-    let mut seen_canon = HashSet::new();
-
-    for path in global_instruction_candidates(home, env) {
-        let Ok(canon) = fs::canonicalize(&path) else {
-            continue;
-        };
-        if !seen_canon.insert(canon) {
-            continue;
-        }
-        match global_file::refresh_existing(&path) {
-            Ok(global_file::RefreshOutcome::Updated) => outcome.updated_files.push(path),
-            Ok(global_file::RefreshOutcome::Unchanged) => outcome.unchanged_files.push(path),
-            Ok(global_file::RefreshOutcome::Skipped) => {}
-            Err((reason, fix)) => outcome
-                .errors
-                .push(GlobalInstructionError { path, reason, fix }),
-        }
-    }
-    outcome
 }
 
 #[cfg(test)]

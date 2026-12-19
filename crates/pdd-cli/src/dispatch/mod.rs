@@ -37,9 +37,10 @@ use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::path::{posix_basename, rel_posix};
 use pdd_infra::subprocess::{lookup_env_ci, write_stderr_safe, write_stdout_epipe_safe};
 use pdd_setup::install::path_diag::path_diagnostic;
+use pdd_setup::project::sync_owned_user_skills_and_global_blocks;
 use pdd_setup::skills::{
-    complete_legacy_update_skill_handoff, parse_abs_env_path, sync_owned_user_skills,
-    user_skill_root_paths, SyncSkillsOptions,
+    complete_legacy_update_skill_handoff, parse_abs_env_path, user_skill_root_paths,
+    SyncSkillsOptions,
 };
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -921,7 +922,7 @@ fn run_post_command_skill_sync<W: std::io::Write>(
         env: opts.env,
         force: false,
     };
-    let outcome = sync_owned_user_skills(&sync_opts);
+    let outcome = sync_owned_user_skills_and_global_blocks(&sync_opts);
     if !opts.stderr_is_tty {
         return;
     }
