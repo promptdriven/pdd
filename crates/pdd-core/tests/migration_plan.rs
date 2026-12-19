@@ -135,7 +135,10 @@ fn published_sample_plans_match_the_fixtures() {
             fs::write(&path, &got).expect("write fixture");
         }
         let want = fs::read_to_string(&path).unwrap_or_default();
-        assert_eq!(got, want, "{name}: run with PDD_WRITE_FIXTURES=1 to refresh the published sample");
+        assert_eq!(
+            got, want,
+            "{name}: run with PDD_WRITE_FIXTURES=1 to refresh the published sample"
+        );
     }
 }
 
