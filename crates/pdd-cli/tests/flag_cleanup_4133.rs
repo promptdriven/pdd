@@ -58,38 +58,26 @@ fn unsupported_and_retired_flags_exit_2_without_network() {
             &["test", "calc", "--fresh", "--lf", "--json"],
             "--cache-clear",
         ),
+        (&["--agent", "codex", "."], "unknown option \"--agent\""),
+        (&[".", "--verbose"], "unknown option \"--verbose\""),
         (
-            &["run", "--agent", "codex", "."],
-            "unknown option \"--agent\"",
-        ),
-        (&["run", ".", "--verbose"], "unknown option \"--verbose\""),
-        (
-            &["run", ".", "--app-map", "map.json"],
+            &[".", "--app-map", "map.json"],
             "unknown option \"--app-map\"",
         ),
         (&["lint", "--verbose"], "unknown option \"--verbose\""),
         (
-            &["run", "prompts/app.prompt.md", "--agent", "codex"],
+            &["prompts/app.prompt.md", "--agent", "codex"],
             "unknown option \"--agent\"",
         ),
         (
-            &[
-                "run",
-                "prompts/app.prompt.md",
-                "--page",
-                "--app-map",
-                "map.json",
-            ],
+            &["prompts/app.prompt.md", "--page", "--app-map", "map.json"],
             "unknown option \"--app-map\"",
         ),
         (
-            &["run", "prompts/app.prompt.md", "--serve", "070"],
+            &["prompts/app.prompt.md", "--serve", "070"],
             "Invalid value \"070\" for --serve",
         ),
-        (
-            &["prompts/app.prompt.md", "--agent", "codex"],
-            "Unsupported command or options",
-        ),
+        (&["run", "prompts/app.prompt.md"], "pdd run was removed"),
     ];
     for (words, expected) in cases {
         let out = run_pdd(repo.path(), home.path(), &origin, words);
@@ -126,15 +114,14 @@ fn serve_accepts_zero_and_bare_flag_and_refuses_leading_zeros() {
 #[test]
 fn trailing_retired_options_and_bad_ports_say_no_like_the_prefix_forms() {
     for argv in [
-        &["run", "prompts/app.prompt.md", "--agent", "codex"][..],
-        &["run", "prompts/app.prompt.md", "--app-map", "map.json"],
-        &["run", "prompts/app.prompt.md", "--page", "--agent", "codex"],
-        &["run", "prompts/app.prompt.md", "--serve", "070"],
-        &["run", "prompts/app.prompt.md", "--serve", "65536"],
-        &["run", "prompts/app.prompt.md", "--no-open", "--serve", "00"],
+        &["prompts/app.prompt.md", "--agent", "codex"][..],
         &["prompts/app.prompt.md", "--app-map", "map.json"],
-        &["run", "--agent", "codex", "prompts/app.prompt.md"],
-        &["run", "--serve", "070", "prompts/app.prompt.md"],
+        &["prompts/app.prompt.md", "--page", "--agent", "codex"],
+        &["prompts/app.prompt.md", "--serve", "070"],
+        &["prompts/app.prompt.md", "--serve", "65536"],
+        &["prompts/app.prompt.md", "--no-open", "--serve", "00"],
+        &["--agent", "codex", "prompts/app.prompt.md"],
+        &["--serve", "070", "prompts/app.prompt.md"],
     ] {
         let err =
             parse_argv(&args(argv), |_| None).expect_err(&format!("{argv:?} must be refused"));
@@ -146,27 +133,27 @@ fn trailing_retired_options_and_bad_ports_say_no_like_the_prefix_forms() {
 fn ordinary_program_arguments_after_a_prompt_file_still_pass_through() {
     let cases: &[(&[&str], &[&str])] = &[
         (
-            &["run", "prompts/calc.prompt.md", "add", "1", "2"],
+            &["prompts/calc.prompt.md", "add", "1", "2"],
             &["prompts/calc.prompt.md", "add", "1", "2"],
         ),
         (
-            &["run", "prompts/calc.prompt.md", "--verbose"],
+            &["prompts/calc.prompt.md", "--verbose"],
             &["prompts/calc.prompt.md", "--verbose"],
         ),
         (
-            &["run", "prompts/calc.prompt.md", "add", "--agent", "codex"],
+            &["prompts/calc.prompt.md", "add", "--agent", "codex"],
             &["prompts/calc.prompt.md", "add", "--agent", "codex"],
         ),
         (
-            &["run", "prompts/calc.prompt.md", "--agent", "codex", "add"],
+            &["prompts/calc.prompt.md", "--agent", "codex", "add"],
             &["prompts/calc.prompt.md", "--agent", "codex", "add"],
         ),
         (
-            &["run", "prompts/calc.prompt.md", "--", "--agent", "codex"],
+            &["prompts/calc.prompt.md", "--", "--agent", "codex"],
             &["prompts/calc.prompt.md", "--agent", "codex"],
         ),
         (
-            &["run", "prompts/calc.prompt.md", "--serve", "070", "add"],
+            &["prompts/calc.prompt.md", "--serve", "070", "add"],
             &["prompts/calc.prompt.md", "--serve", "070", "add"],
         ),
         (
@@ -183,7 +170,7 @@ fn ordinary_program_arguments_after_a_prompt_file_still_pass_through() {
     }
 
     let session = parse_argv(
-        &args(&["run", "prompts/app.prompt.md", "--serve", "0", "--no-open"]),
+        &args(&["prompts/app.prompt.md", "--serve", "0", "--no-open"]),
         |_| None,
     )
     .unwrap();

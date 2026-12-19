@@ -1244,7 +1244,7 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     for flag in CALL_ONLY_TRY_FLAGS {
         if plan.options.contains_key(*flag) {
             write_stderr_safe(&format!(
-                "{flag} on pdd run requires --call <operation>. Run pdd run --help.\n"
+                "{flag} requires --call <operation>. Run pdd . --help.\n"
             ));
             return 2;
         }
@@ -1294,7 +1294,7 @@ fn dispatch_try_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
             return emit_call_input_error(
                 json,
                 "incompatible_options",
-                &format!("{flag} cannot be combined with --call. Run pdd run --help."),
+                &format!("{flag} cannot be combined with --call. Run pdd . --help."),
             );
         }
     }
@@ -1302,7 +1302,7 @@ fn dispatch_try_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         return emit_call_input_error(
             json,
             "unexpected_arguments",
-            "pdd run --call accepts one <STORY|PROMPT.md> target (pass arguments via --input, --input-file, or --stdin).",
+            "pdd --call accepts one <STORY|PROMPT.md> target (pass arguments via --input, --input-file, or --stdin).",
         );
     }
     let target = plan.operands.first().map(String::as_str).unwrap_or("");
@@ -1332,7 +1332,7 @@ fn dispatch_try_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         let code = checked.error_code.as_deref().unwrap_or("invalid_input");
         let message = match code {
             "missing_target_or_operation" => {
-                "pdd run --call requires <STORY|PROMPT.md> and --call <operation>. Run pdd run --help."
+                "pdd --call requires <STORY|PROMPT.md> and --call <operation>. Run pdd . --help."
             }
             "conflicting_input_sources" => {
                 "Choose at most one of --input, --input-file, or --stdin."
@@ -1341,7 +1341,7 @@ fn dispatch_try_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
                 "--prompt must be a clean repository-relative path without '..' segments."
             }
             "invalid_max_calls" => "--max-calls must be an integer from 1 to 1000.",
-            _ => "Invalid arguments for pdd run --call. Run pdd run --help.",
+            _ => "Invalid arguments for pdd --call. Run pdd . --help.",
         };
         return emit_call_input_error(json, code, message);
     }
