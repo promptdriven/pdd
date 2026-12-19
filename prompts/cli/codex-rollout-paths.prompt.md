@@ -1,13 +1,13 @@
 # Codex rollout path normalization
 
-Plans canonical user-home repairs for Codex SQLite thread rollout paths that point through a PDD temporary runtime folder.
+Plans and applies canonical user-home repairs for Codex SQLite thread rollout paths that point through a PDD temporary runtime folder.
 
-When a Herdr pane closes and removes its temporary runtime folder, any saved conversation whose rollout path still points inside that folder disappears from `pdd codex resume --all` even though the real rollout file remains under `~/.codex`. Rewriting only verified runtime rollout paths back to `~/.codex` keeps saved conversations resumable without touching other paths or missing files.
+When a Herdr pane closes and removes its temporary runtime folder, any saved conversation whose rollout path still points inside that folder disappears from `pdd codex resume --all` even though the real rollout file remains under `~/.codex`. Rewriting only verified runtime rollout paths back to `~/.codex` keeps saved conversations resumable without touching other paths, missing files, or blocking on locked databases.
 
 **In short**
-- Starts before `pdd codex` spawns `codex` and again on exit before removing a temporary `pane-*` runtime folder.
-- Scope: only `pane-*` and `pdd-codex-*` runtime folders under `runtime_root`, only the `sessions` and `archived_sessions` buckets, and a single short SQLite update transaction with at most a `2`-second busy timeout.
-- When a row does not qualify or its target file is missing: the planner skips it with a reason code and leaves the database row untouched.
+- Starts before `pdd codex` spawns `codex` and again on every exit before removing a temporary `pane-*` runtime folder.
+- Scope: only `pane-<id>` and `pdd-codex-<id>` folders under `runtime_root`, only the `sessions` and `archived_sessions` buckets, and a bounded SQLite busy timeout of `1` to `2000` milliseconds on both reads and writes.
+- When a row does not qualify, its target file is missing, or a database is absent or locked: the pass skips it safely without modifying unrelated rows or blocking `pdd codex`.
 
 ![Inputs, outputs and dependencies of cli/codex-rollout-paths](../../.pdd/cards/cli/codex-rollout-paths.prompt.svg)
 
@@ -19,12 +19,19 @@ When a Herdr pane closes and removes its temporary runtime folder, any saved con
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `plan_codex_rollout_path_repairs` | `{ user_codex_home: text, runtime_root: text, rows: { thread_id: text, rollout_path: text, user_file_exists: bool }[] }` | `{ repairs: { thread_id: text, old_path: text, new_path: text }[], skipped: { thread_id: text, rollout_path: text, reason: text }[] }` | — | — |
+| `apply_codex_rollout_path_repairs` | `{ user_codex_home: text, runtime_root: text, sqlite_paths: text[], busy_timeout_ms: int }` | `{ repaired_count: int, files: { db_path: text, status: text, repaired_count: int, skipped_count: int }[] }` | — | `sqlite.read_thread_rollouts`, `fs.is_regular_file`, `sqlite.update_thread_rollout_paths` |
+
+## External ports
+
+- `sqlite.read_thread_rollouts` — `{ db_path: text, busy_timeout_ms: int }` → `{ status: text, rows: { thread_id: text, rollout_path: text }[] }`
+- `fs.is_regular_file` — `{ path: text }` → `{ exists: bool }`
+- `sqlite.update_thread_rollout_paths` — `{ db_path: text, busy_timeout_ms: int, repairs: { thread_id: text, old_path: text, new_path: text }[] }` → `{ status: text, updated: int }`
 
 </details>
 
 ## Keeping saved conversations resumable after a pane closes
 
-Sam works in a Herdr pane running `pdd codex`, which launches Codex inside `<stateDir>/codex-runtime/pane-abc123` while sharing the SQLite thread index in `~/.codex`. Codex saves thread `t-1` with rollout path `<stateDir>/codex-runtime/pane-abc123/sessions/2026/12/19/rollout-t1.jsonl`, even though the real file lives at `~/.codex/sessions/2026/12/19/rollout-t1.jsonl`. Before the pane closes and deletes `pane-abc123`, `pdd codex` checks the index and rewrites `t-1` to `~/.codex/sessions/2026/12/19/rollout-t1.jsonl`. If a previous pane died unexpectedly, the next `pdd codex resume --all` launch runs the same pass before Codex opens the index. **Every saved Codex conversation stays visible and resumable in `pdd codex resume --all` after its temporary PDD runtime folder is gone.**
+Sam works in a Herdr pane running `pdd codex`, which launches Codex inside `<stateDir>/codex-runtime/pane-abc123` while sharing Codex's SQLite thread index files under `~/.codex/state_*.sqlite`. Codex saves thread `t-1` with rollout path `<stateDir>/codex-runtime/pane-abc123/sessions/2026/12/19/rollout-t1.jsonl`, even though the real file lives at `~/.codex/sessions/2026/12/19/rollout-t1.jsonl`. Before the pane closes and deletes `pane-abc123`, `pdd codex` calls `apply_codex_rollout_path_repairs` on `~/.codex/state_*.sqlite`, checks that the canonical file exists, and rewrites `t-1` to `~/.codex/sessions/2026/12/19/rollout-t1.jsonl` in one short transaction. If a previous pane died unexpectedly, the next `pdd codex resume --all` launch runs the same pass before Codex opens the index. **Every saved Codex conversation stays visible and resumable in `pdd codex resume --all` after its temporary PDD runtime folder is gone.**
 
 ### `plan_codex_rollout_path_repairs`
 
@@ -41,30 +48,42 @@ flowchart TD
   D -- Yes --> E["Plan repair to user home"]
 ```
 
-First normalize `user_codex_home` and `runtime_root` by replacing every `\` with `/` and stripping trailing `/` characters while preserving `"/"` if the normalized path is root. For each row in `rows`, normalize every `\` to `/` on a working copy of `rollout_path` for inspection while preserving the original `row.rollout_path` verbatim in `old_path` and `skipped.rollout_path`.
+First check `user_codex_home` and `runtime_root`. If either is empty after trimming whitespace, skip every row in `rows` with `reason` `"outside-runtime-root"` and emit `0` repairs so an empty string never collapses to `"/"`. Otherwise normalize `user_codex_home` and `runtime_root` by replacing every `\` with `/` and stripping trailing `/` characters while preserving `"/"` if the normalized value is root. Define a root's prefix as `"/"` when the normalized root is `"/"`, and `<normalized_root>/` otherwise so sibling directories such as `/home/sam/.codex-other` never match `/home/sam/.codex`.
+
+For each row in `rows`, normalize every `\` to `/` on a working copy of `row.rollout_path` for inspection while preserving `row.rollout_path` verbatim in `old_path` and `skipped.rollout_path` for exact SQLite matching. Prefix comparisons are case-sensitive (fail-safe), and every planned `new_path` uses forward slashes `/`.
 
 Evaluate each row in strict top-to-bottom order and stop at the first matching rule:
 
 | # | Case | Result |
 |---|---|---|
-| 1 | The normalized `rollout_path` starts with `<user_codex_home>/` (or `"/"` when `user_codex_home` is `"/"`). | Skip with `reason` `"already-canonical"`. |
-| 2 | The normalized `rollout_path` does not start with `<runtime_root>/` (or `"/"` when `runtime_root` is `"/"`). | Skip with `reason` `"outside-runtime-root"`. |
-| 3 | Split the suffix after `<runtime_root>/` (or `"/"` when `runtime_root` is `"/"`) by `/`. Any segment is empty (`""`, such as `//`), `"."`, or `".."`. | Skip with `reason` `"unsafe-path"`. |
-| 4 | The suffix has fewer than `3` segments `[runtime_dir, bucket, ...rest]`, or `runtime_dir` does not start with `"pane-"` or `"pdd-codex-"`. | Skip with `reason` `"outside-runtime-root"`. |
-| 5 | `bucket` is neither `"sessions"` nor `"archived_sessions"`, or `rest` is empty. | Skip with `reason` `"not-session-rollout"`. |
+| 1 | The normalized `rollout_path` starts with the `user_codex_home` prefix. | Skip with `reason` `"already-canonical"`. |
+| 2 | The normalized `rollout_path` does not start with the `runtime_root` prefix. | Skip with `reason` `"outside-runtime-root"`. |
+| 3 | Split the suffix after the `runtime_root` prefix by `/`. Any segment is empty (`""`, such as `//` or a trailing `/`), `"."`, or `".."`. | Skip with `reason` `"unsafe-path"`. |
+| 4 | The suffix has fewer than `2` segments, or segment `0` (`runtime_dir`) does not start with `"pane-"` followed by at least `1` character or `"pdd-codex-"` followed by at least `1` character. | Skip with `reason` `"outside-runtime-root"`. |
+| 5 | Segment `1` (`bucket`) is neither `"sessions"` nor `"archived_sessions"`, or there are fewer than `3` segments (`rest` is empty, such as `pane-abc/sessions` or `pane-abc/logs`). | Skip with `reason` `"not-session-rollout"`. |
 | 6 | Build `new_path` as `<user_codex_home>/<bucket>/<rest joined by "/">` (or `"/<bucket>/<rest joined by "/">"` when `user_codex_home` is `"/"`). `row.user_file_exists` is `false`. | Skip with `reason` `"target-missing"` so the planner never rewrites to a non-existent file. |
 | 7 | `row.user_file_exists` is `true`. | Add `{ thread_id: row.thread_id, old_path: row.rollout_path, new_path }` to `repairs`. |
 
-Each skipped entry records `{ thread_id: row.thread_id, rollout_path: row.rollout_path, reason }`. Sort `repairs` lexicographically by `thread_id`, then `old_path`. Sort `skipped` lexicographically by `thread_id`, then `rollout_path`.
+Each skipped entry records `{ thread_id: row.thread_id, rollout_path: row.rollout_path, reason }`. Sort `repairs` in Unicode code-point order by `thread_id`, then `old_path`. Sort `skipped` in Unicode code-point order by `thread_id`, then `rollout_path`.
 
-For example: with `user_codex_home` `"/home/sam/.codex"` and `runtime_root` `"/home/sam/.local/state/pdd/codex-runtime"`, thread `t-1` at `"/home/sam/.local/state/pdd/codex-runtime/pane-abc123/sessions/2026/12/19/rollout-t1.jsonl"` with `user_file_exists` `true` goes into `repairs` with `new_path` `"/home/sam/.codex/sessions/2026/12/19/rollout-t1.jsonl"`, while the same path with `user_file_exists` `false` goes into `skipped` with `reason` `"target-missing"`.
+For example: with `user_codex_home` `"/home/sam/.codex"` and `runtime_root` `"/home/sam/.local/state/pdd/codex-runtime"`, thread `t-1` at `"/home/sam/.local/state/pdd/codex-runtime/pane-abc123/sessions/2026/12/19/rollout-t1.jsonl"` with `user_file_exists` `true` goes into `repairs` with `new_path` `"/home/sam/.codex/sessions/2026/12/19/rollout-t1.jsonl"`, while `"pane-abc/sessions"` goes into `skipped` with `reason` `"not-session-rollout"` and `"pane-/sessions/r.jsonl"` goes into `skipped` with `reason` `"outside-runtime-root"`.
 
-## Applying planned repairs to Codex's SQLite index
+### `apply_codex_rollout_path_repairs`
 
-**`pdd codex` runs this repair pass on launch and on exit against `<sqlite_home>/state_*.sqlite`, updating only verified `threads.rollout_path` rows and failing open when the database is absent or locked.**
+**Scans each `<user_codex_home>/state_*.sqlite` index read-only with a bounded busy timeout, verifies candidate target files on disk, and writes repairs in one short transaction per database while failing open on missing or locked files.**
 
-- On launch before spawning `codex`, `pdd codex` inspects `threads.rollout_path` in `<sqlite_home>/state_*.sqlite` so pre-existing or `SIGKILL`-orphaned pane paths are repaired before `pdd codex resume --all` reads the index.
-- On exit after stopping any runtime app-server daemon and before deleting `pane-*`, `pdd codex` runs the same repair pass so conversations saved during the session point to `~/.codex` before the temporary folder disappears.
-- Each pass scans the database read-only first so zero write lock is taken when `repairs` is empty.
-- When `repairs` is non-empty, `pdd codex` updates only `threads.rollout_path` matching both `id` and `old_path` inside one short transaction with a busy timeout of at most `2` seconds, leaving conversation contents, thread IDs, and archived flags untouched.
-- If a database file is missing or locked, the pass fails open without error so `pdd codex` is never blocked.
+`sqlite_paths` lists the `<user_codex_home>/state_*.sqlite` index files (Codex's `sqlite_home` defaults to `user_codex_home`, `~/.codex`) and `runtime_root` is `<stateDir>/codex-runtime`. Clamp `busy_timeout_ms` to the closed range `[1, 2000]` (at least `1` and at most `2000` milliseconds) and pass that bounded timeout to both `sqlite.read_thread_rollouts` and `sqlite.update_thread_rollout_paths` so a locked database can never block launch or exit. Sort `sqlite_paths` in Unicode code-point order and process each `db_path` independently so one missing or locked database never stops later files from being repaired.
+
+For each `db_path` in sorted order:
+
+1. Call `sqlite.read_thread_rollouts` with `{ db_path, busy_timeout_ms: effective_timeout }` to read `{ status, rows }` read-only (`status` is `"ok"`, `"missing"`, or `"locked"`).
+2. If `status` is `"missing"`, record `{ db_path, status: "skipped_missing", repaired_count: 0, skipped_count: 0 }` and continue to the next file without calling `fs.is_regular_file` or `sqlite.update_thread_rollout_paths`.
+3. If `status` is `"locked"`, record `{ db_path, status: "skipped_locked", repaired_count: 0, skipped_count: 0 }` and continue to the next file without calling `fs.is_regular_file` or `sqlite.update_thread_rollout_paths`.
+4. When `status` is `"ok"`, inspect each row against the blank-root guard and Rules 1–5 of `plan_codex_rollout_path_repairs`. Only for rows that structurally pass Rules 1–5 and yield a candidate canonical `new_path`, call `fs.is_regular_file` with `{ path: new_path }` at scan time (following symlinks to verify a regular file exists) to set `user_file_exists`. For rows that fail the blank-root guard or Rules 1–5, skip the filesystem check and pass `user_file_exists: false`.
+5. Run `plan_codex_rollout_path_repairs` with `{ user_codex_home, runtime_root, rows: enriched_rows }` to produce sorted `repairs` and `skipped`.
+6. If `repairs` is empty, do not call `sqlite.update_thread_rollout_paths` (taking zero write lock) and record `{ db_path, status: "unchanged", repaired_count: 0, skipped_count: skipped.length }`.
+7. When `repairs` is non-empty, call `sqlite.update_thread_rollout_paths` once for that database with `{ db_path, busy_timeout_ms: effective_timeout, repairs }`. The update runs in one short transaction matching both `id = thread_id` and `rollout_path = old_path` on `threads.rollout_path`, leaving conversation contents, thread IDs, and archived flags untouched. If `sqlite.update_thread_rollout_paths` returns `status` `"locked"`, fail open and record `{ db_path, status: "skipped_locked", repaired_count: 0, skipped_count: skipped.length }`. Otherwise (`status` `"ok"`), record `{ db_path, status: "repaired", repaired_count: updated, skipped_count: skipped.length }`.
+
+Return `{ repaired_count, files }` where `files` is sorted in Unicode code-point order by `db_path` and top-level `repaired_count` is the sum of `file.repaired_count` across `files`.
+
+For example: given `busy_timeout_ms` `9000` and three files (`state_1.sqlite` missing, `state_2.sqlite` locked on read, and `state_3.sqlite` with one qualifying pane thread whose target file exists), both SQLite ports receive `busy_timeout_ms` `2000`, `files` reports `"skipped_missing"`, `"skipped_locked"`, and `"repaired"` (`repaired_count` `1`) in `db_path` order, and top-level `repaired_count` is `1`.
