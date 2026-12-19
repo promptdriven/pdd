@@ -1901,3 +1901,4 @@ fn pd_detailed_version_token_deadline_redirects_and_quiet_help() {
 }
 
 mod direct_entry;
+mod telemetry;

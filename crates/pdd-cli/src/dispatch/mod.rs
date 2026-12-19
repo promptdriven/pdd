@@ -10,6 +10,7 @@ mod ecosystem;
 mod jit;
 pub mod readonly_agent;
 mod request_access;
+mod telemetry;
 
 use crate::catalog::{render_help_with_docs_and_options, render_topic_with_docs};
 use crate::completion::render_completion;
@@ -188,6 +189,7 @@ const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "install",
     "uninstall",
     "request-access",
+    "telemetry",
     "doctor",
     "update",
 ];
@@ -791,6 +793,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "setup" => dispatch_setup(&plan, opts),
         "uninstall" => dispatch_uninstall(&plan, opts),
         "request-access" => request_access::run(&plan.options, opts),
+        "telemetry" => telemetry::dispatch_telemetry(&plan, opts),
         "init" => dispatch_init(opts),
         "doctor" => dispatch_doctor(&plan, opts),
         "update" => dispatch_update(&plan, opts),
